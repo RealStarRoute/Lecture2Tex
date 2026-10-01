@@ -1,0 +1,368 @@
+"""PaddleOCR-VL-1.6 识别模块。
+
+设计说明
+--------
+**必须使用 transformers 5.x 的内置实现，绝对不要加 `trust_remote_code=True`。**
+
+这是踩了大坑换来的结论。模型仓库里自带一份 `modeling_paddleocr_vl.py`
+（remote code），但那份是 PaddleOCR-VL-1.5 时代的遗留版本，和 transformers 5.x
+的接口已经对不上了。用它加载出来的模型参数量是 0.959 B，**能跑但输出全是乱码**
+（示例图读出藏文、无限重复"我读完了《中国》…"）。原因是它把 3 维的 mrope
+`position_ids` 直接传给了 `create_causal_mask`，而 5.x 期望 2 维，注意力掩码
+在部分路径上退化成 `None`。
+
+transformers 5.x 已经**原生内置** `models/paddleocr_vl/`（建模/处理/图像处理/
+配置四件套齐全），官方 README 的示例也是不带 `trust_remote_code` 的写法。
+用原生实现加载，参数量 0.906 B，识别结果逐字正确：
+
+    simple_text.png → 'Hello OCR 2026\\nSum = 42 items'
+
+另一件重要的事：**不需要安装 PaddlePaddle**。模型本体就是纯 PyTorch，
+而 PaddlePaddle 官方轮子最高只到 cp313，本机 Python 3.14 根本装不上。
+
+官方说明：transformers 路径只支持**元素级识别**（element-level），
+不支持整页文档解析。对本项目来说这恰好合适——我们是先裁出板书/幻灯片
+区域，再逐区域识别，本来就是元素级的。
+
+用法
+----
+    from ocr_paddle import PaddleOCRVL
+
+    ocr = PaddleOCRVL()
+    text = ocr.recognize(frame, task="formula")     # 手写公式
+    text = ocr.recognize(frame, task="ocr")         # 普通文字
+    ocr.unload()                                    # 8GB 显存要串行，用完即卸
+
+命令行自测：
+
+    python src/ocr_paddle.py 图片路径 --task formula
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import os
+import sys
+from pathlib import Path
+from typing import Any, Iterable
+
+# ---------------------------------------------------------------------------
+# 这两个环境变量必须在 import torch / transformers 之前设好，否则不生效。
+# ---------------------------------------------------------------------------
+# 1) torch 2.14 会给 aten::bmm 注册一个 Triton 实现的 override（针对外积形状），
+#    触发后要 JIT 编译 triton/backends/nvidia/driver.c，而它需要 Python.h
+#    （python3.14-dev 包）。本机没装头文件 → 生成崩在 subprocess。
+#    关掉 native JIT 就会走正常的 cuBLAS 路径，数值同样正确。
+os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
+
+# 2) HuggingFace 直连不通，走国内镜像。模型已缓存时此项无副作用。
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+# Xet 后端在国内镜像下会 401，禁用后走普通 HTTP 下载。
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+MODEL_ID = "PaddlePaddle/PaddleOCR-VL-1.6"
+
+# 原生实现从 transformers 5.0 开始提供，之前的版本只能走那份有 bug 的 remote code。
+MIN_TRANSFORMERS_MAJOR = 5
+
+# 官方定义的六种任务提示词，不要改动措辞——模型是按这些前缀训练的。
+TASKS: dict[str, str] = {
+    "ocr": "OCR:",
+    "formula": "Formula Recognition:",
+    "table": "Table Recognition:",
+    "chart": "Chart Recognition:",
+    "spotting": "Spotting:",
+    "seal": "Seal Recognition:",
+}
+
+# 官方给的像素预算：普通任务 1280*28*28，spotting 需要更高分辨率
+_MAX_PIXELS_DEFAULT = 1280 * 28 * 28
+_MAX_PIXELS_SPOTTING = 2048 * 28 * 28
+
+# 下界兜底值，等于 preprocessor_config.json 里的 min_pixels，也是 28*28*144
+_MIN_PIXELS_DEFAULT = 112896
+
+# spotting 任务在两边都太小时的放大阈值
+_SPOTTING_UPSCALE_THRESHOLD = 1500
+
+
+def _min_pixels_of(image_processor: Any) -> int:
+    """取预处理器的短边下界。
+
+    注意别写成 `image_processor.min_pixels`——原生的
+    `PaddleOCRVLImageProcessor` 没有这个属性，它把上下界都收在
+    `self.size` 这个 SizeDict 里（键名沿用 torchvision 风格的
+    `shortest_edge` / `longest_edge`）。
+    """
+    size = getattr(image_processor, "size", None)
+    if size is not None:
+        try:
+            value = size["shortest_edge"]           # SizeDict 是 dict 子类
+        except (TypeError, KeyError, IndexError):
+            value = getattr(size, "shortest_edge", None)
+        if value:
+            return int(value)
+    return _MIN_PIXELS_DEFAULT
+
+
+def _to_pil(image: Any):
+    """把各种输入统一成 RGB 的 PIL.Image。
+
+    支持：路径 / PIL.Image / numpy 数组。
+    numpy 数组默认按 OpenCV 的 BGR 处理（因为上游抽帧是 cv2）。
+    """
+    from PIL import Image
+
+    if isinstance(image, (str, Path)):
+        return Image.open(image).convert("RGB")
+
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+
+    # numpy 数组（H, W, C）或（H, W）
+    try:
+        import numpy as np
+
+        if isinstance(image, np.ndarray):
+            arr = image
+            if arr.ndim == 2:                      # 灰度
+                return Image.fromarray(arr).convert("RGB")
+            if arr.shape[2] == 4:                  # BGRA
+                return Image.fromarray(arr[:, :, :3][:, :, ::-1]).convert("RGB")
+            if arr.shape[2] == 3:                  # 默认按 BGR 处理
+                return Image.fromarray(arr[:, :, ::-1]).convert("RGB")
+    except ImportError:  # pragma: no cover
+        pass
+
+    raise TypeError(f"不支持的图像类型: {type(image)}")
+
+
+def _check_transformers_version() -> str:
+    """原生实现要求 transformers>=5。版本不对就直接报错，别退化成乱码。"""
+    import transformers
+
+    version = transformers.__version__
+    major = int(version.split(".")[0])
+    if major < MIN_TRANSFORMERS_MAJOR:
+        raise RuntimeError(
+            f"需要 transformers>={MIN_TRANSFORMERS_MAJOR}.0.0（内置 paddleocr_vl），"
+            f"当前是 {version}。\n"
+            f"旧版本只能加载模型仓库里的 remote code，而那份代码在 5.x 接口下"
+            f"会产生乱码输出，不要用。\n"
+            f"升级：pip install -U 'transformers>=5.0.0'"
+        )
+    return version
+
+
+class PaddleOCRVL:
+    """PaddleOCR-VL-1.6 的轻量封装。
+
+    参数
+    ----
+    model_id : 模型仓库名，默认官方 1.6 版
+    device   : "cuda" / "cpu"，默认自动选择
+    dtype    : 默认 bfloat16（模型权重就是 bf16，RTX 5060 原生支持）
+    max_new_tokens : 单次生成上限；普通文字几十个 token 够用，
+                     整页识别/表格可以给 512~1024
+    """
+
+    def __init__(
+        self,
+        model_id: str = MODEL_ID,
+        device: str | None = None,
+        dtype: str = "bfloat16",
+        max_new_tokens: int = 512,
+        attn_implementation: str = "sdpa",
+    ) -> None:
+        self.model_id = model_id
+        self.dtype_name = dtype
+        self.max_new_tokens = max_new_tokens
+        # 默认 sdpa。不要用 flex_attention：它会拉起 Triton，而 Triton 需要
+        # 编译一个依赖 Python.h 的 CUDA 辅助库（要 python3.x-dev 包），
+        # 在缺头文件的环境里会直接崩。sdpa 是 torch 原生，无此依赖。
+        self.attn_implementation = attn_implementation
+
+        self._model = None
+        self._processor = None
+
+        if device is None:
+            import torch
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = device
+
+        print(f"[PaddleOCR-VL] 设备={self.device} dtype={dtype} 模型={model_id}")
+
+    # ---------------------------------------------------------------- 加载
+    def load(self) -> "PaddleOCRVL":
+        """加载模型与处理器（幂等，重复调用不会重复加载）。"""
+        if self._model is not None:
+            return self
+
+        import torch
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        version = _check_transformers_version()
+
+        # dtype 参数名在 transformers 5.x 从 torch_dtype 改成了 dtype。
+        # 传错名字会被当成 config 的额外字段转发给 __init__ 而报 TypeError。
+        # 原生实现只在 5.x 有，所以这里就是 dtype。
+        model = AutoModelForImageTextToText.from_pretrained(
+            self.model_id,
+            dtype=getattr(torch, self.dtype_name),
+            attn_implementation=self.attn_implementation,
+        )
+        processor = AutoProcessor.from_pretrained(self.model_id)
+
+        self._model = model.to(self.device).eval()
+        self._processor = processor
+
+        n_param = sum(p.numel() for p in self._model.parameters())
+        print(
+            f"[PaddleOCR-VL] 加载完成 transformers {version}，"
+            f"参数量 {n_param / 1e9:.3f} B（原生实现应为 0.906 B）"
+        )
+        return self
+
+    def unload(self) -> None:
+        """释放模型与显存。
+
+        8GB 显存要串行跑多个模型，这一步是必须的——不卸载，
+        下一个模型加载时就会 OOM。
+        """
+        self._model = None
+        self._processor = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:  # pragma: no cover
+            pass
+        print("[PaddleOCR-VL] 已卸载")
+
+    # 上下文管理器：with PaddleOCRVL() as ocr: ...
+    def __enter__(self) -> "PaddleOCRVL":
+        return self.load()
+
+    def __exit__(self, *exc: object) -> None:
+        self.unload()
+
+    # ---------------------------------------------------------------- 推理
+    def recognize(self, image: Any, task: str = "ocr") -> str:
+        """识别单张图，返回模型输出的文本。
+
+        image : 路径 / PIL.Image / numpy 数组（BGR 或灰度）
+        task  : ocr | formula | table | chart | spotting | seal
+        """
+        return self.recognize_batch([image], task=task)[0]
+
+    def recognize_batch(
+        self, images: Iterable[Any], task: str = "ocr", verbose: bool = False
+    ) -> list[str]:
+        """逐张识别。真正的批处理会因图像尺寸不同而收益有限，故串行。"""
+        if task not in TASKS:
+            raise ValueError(f"未知任务 {task!r}，可选：{list(TASKS)}")
+
+        self.load()
+        import torch
+
+        prompt = TASKS[task]
+        max_pixels = (
+            _MAX_PIXELS_SPOTTING if task == "spotting" else _MAX_PIXELS_DEFAULT
+        )
+        images = list(images)
+        results: list[str] = []
+
+        for idx, raw in enumerate(images):
+            pil = _to_pil(raw)
+
+            # spotting 需要更高分辨率，官方建议两边都不足阈值时先放大
+            if task == "spotting":
+                w, h = pil.size
+                if w < _SPOTTING_UPSCALE_THRESHOLD and h < _SPOTTING_UPSCALE_THRESHOLD:
+                    from PIL import Image
+
+                    try:
+                        filt = Image.Resampling.LANCZOS
+                    except AttributeError:  # 老版本 Pillow
+                        filt = Image.LANCZOS
+                    pil = pil.resize((w * 2, h * 2), filt)
+
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": pil},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ]
+
+            inputs = self._processor.apply_chat_template(
+                messages,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+                # 5.x 的正确嵌套是 processor_kwargs → images_kwargs。
+                # 直接写 images_kwargs= 也能生效，但它会落进 **kwargs，
+                # transformers 会打一条 "have to be in processor_kwargs dict" 警告。
+                processor_kwargs={
+                    "images_kwargs": {
+                        "size": {
+                            "shortest_edge": _min_pixels_of(
+                                self._processor.image_processor
+                            ),
+                            "longest_edge": max_pixels,
+                        }
+                    }
+                },
+            ).to(self._model.device)
+
+            with torch.inference_mode():
+                outputs = self._model.generate(
+                    **inputs, max_new_tokens=self.max_new_tokens
+                )
+
+            # 切掉输入部分与结尾的 EOS
+            gen = outputs[0][inputs["input_ids"].shape[-1] : -1]
+            text = self._processor.decode(gen)
+            results.append(text)
+
+            if verbose:
+                print(f"  [{idx + 1}/{len(images)}] {task} → {text[:80]}")
+
+        return results
+
+
+# ------------------------------------------------------------------ CLI
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="PaddleOCR-VL-1.6 自测")
+    ap.add_argument("image", help="图片路径")
+    ap.add_argument(
+        "--task", default="ocr", choices=list(TASKS), help="识别任务类型"
+    )
+    ap.add_argument("--max-new-tokens", type=int, default=512)
+    args = ap.parse_args(argv)
+
+    path = Path(args.image)
+    if not path.exists():
+        print(f"❌ 图片不存在: {path}")
+        return 1
+
+    with PaddleOCRVL(max_new_tokens=args.max_new_tokens) as ocr:
+        out = ocr.recognize(str(path), task=args.task)
+
+    print("\n" + "=" * 60)
+    print(f"任务: {args.task}")
+    print("-" * 60)
+    print(out)
+    print("=" * 60)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
