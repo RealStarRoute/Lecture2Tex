@@ -201,6 +201,31 @@ def _check_transformers_version() -> str:
     return version
 
 
+def _disable_native_jit() -> None:
+    """确保 torch 的 native Triton op override 处于关闭状态。
+
+    模块顶部已经 `os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")`，
+    但那个变量**只在 op 注册时被读取一次**（见
+    `torch/_native/common_utils.check_native_jit_disabled`）。如果调用方
+    在 import 本模块之前就 `import torch` 了，注册已经发生，再设环境变量
+    也来不及——于是推理时触发 Triton，编译 driver.c 缺 Python.h 而崩，
+    报一个和 OCR 毫无关系的 gcc 错误。
+
+    所以这里再走运行期的 `deregister_op_overrides()` 兜一次，
+    不管 import 顺序如何都安全。整个过程是幂等的。
+    """
+    import torch
+
+    try:
+        from torch._native.triton_utils import deregister_op_overrides
+    except ImportError:
+        return  # 老版本 torch 没有这套机制，本来也不会触发
+    try:
+        deregister_op_overrides()
+    except Exception:  # noqa: BLE001 - 补救失败不该阻断推理
+        pass
+
+
 class PaddleOCRVL:
     """PaddleOCR-VL-1.6 的轻量封装。
 
@@ -209,8 +234,10 @@ class PaddleOCRVL:
     model_id : 模型仓库名，默认官方 1.6 版
     device   : "cuda" / "cpu"，默认自动选择
     dtype    : 默认 bfloat16（模型权重就是 bf16，RTX 5060 原生支持）
-    max_new_tokens : 单次生成上限；普通文字几十个 token 够用，
-                     整页识别/表格可以给 512~1024
+    max_new_tokens : 单次生成上限。**默认 2048**——单张小图几十个 token 就
+                     输出 EOS 提前结束，设大不吃亏；但一整版报纸实测要 1621
+                     个 token，给 512 会在半句话上被硬截断。
+                     被截断时会有明确告警，不会静默丢内容。
     """
 
     def __init__(
@@ -218,7 +245,7 @@ class PaddleOCRVL:
         model_id: str = MODEL_ID,
         device: str | None = None,
         dtype: str = "bfloat16",
-        max_new_tokens: int = 512,
+        max_new_tokens: int = 2048,
         attn_implementation: str = "sdpa",
     ) -> None:
         self.model_id = model_id
@@ -250,6 +277,7 @@ class PaddleOCRVL:
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         version = _check_transformers_version()
+        _disable_native_jit()
 
         # dtype 参数名在 transformers 5.x 从 torch_dtype 改成了 dtype。
         # 传错名字会被当成 config 的额外字段转发给 __init__ 而报 TypeError。
@@ -373,13 +401,36 @@ class PaddleOCRVL:
                     **inputs, max_new_tokens=self.max_new_tokens
                 )
 
-            # 切掉输入部分与结尾的 EOS
-            gen = outputs[0][inputs["input_ids"].shape[-1] : -1]
+            # 切掉输入部分，得到新生成的那段。
+            #
+            # ⚠️ 不要照抄官方 README 的 `outputs[0][n_in:-1]`——那是**无条件**
+            # 砍掉最后一个 token，前提是"最后一个必定是 EOS"。一旦生成撞上
+            # max_new_tokens 被截断，最后一个就是**正文**，会被白白吃掉一个字。
+            # 正确做法是只在它真的是 EOS 时才切。
+            gen = outputs[0][inputs["input_ids"].shape[-1] :]
+            eos_id = getattr(
+                self._processor.tokenizer, "eos_token_id", None
+            )
+            truncated = (
+                gen.numel() >= self.max_new_tokens
+                and (eos_id is None or gen[-1].item() != eos_id)
+            )
+            if eos_id is not None and gen.numel() and gen[-1].item() == eos_id:
+                gen = gen[:-1]
+
             text = self._processor.decode(gen)
             results.append(text)
 
             if verbose:
                 print(f"  [{idx + 1}/{len(images)}] {task} → {text[:80]}")
+
+            if truncated:
+                print(
+                    f"  ⚠️ 第 {idx + 1} 张的识别结果**被截断**了（正好用满 "
+                    f"{self.max_new_tokens} 个 token 且没输出结束符）。\n"
+                    f"     内容可能不完整，请调大 max_new_tokens 重跑，"
+                    f"例如 PaddleOCRVL(max_new_tokens=4096)。"
+                )
 
         return results
 
@@ -400,7 +451,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--task", default="ocr", choices=list(TASKS), help="识别任务类型"
     )
-    ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=2048,
+        help="单张图的生成上限，默认 2048；整版内容可调到 4096",
+    )
     ap.add_argument("--out", help="把识别结果写入这个文本文件（UTF-8）")
     args = ap.parse_args(argv)
 
