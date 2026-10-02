@@ -61,6 +61,52 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 # Xet 后端在国内镜像下会 401，禁用后走普通 HTTP 下载。
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
+
+def _sanitize_no_proxy() -> None:
+    """修掉 no_proxy 里会让 httpx 崩掉的条目。
+
+    问题
+    ----
+    Windows 侧代理软件（Steam++/Clash 等）导出的 bypass 列表里常有
+    `[::1]` 这种**已经带方括号**的 IPv6。httpx 在
+    `_utils.get_environment_proxies` 里对 no_proxy 逐条拼接::
+
+        elif is_ipv6_hostname(hostname):      # 裸写 ::1 走这里 → all://[::1] ✅
+            mounts[f"all://[{hostname}]"] = None
+        else:                                  # [::1] 走这里 → all://*[::1] ❌
+            mounts[f"all://*{hostname}"] = None
+
+    `is_ipv6_hostname("[::1]")` 是 False，于是落到 else 拼出 `all://*[::1]`，
+    httpx 把它当 host:port 解析 → `InvalidURL: Invalid port: ':1]'`。
+
+    恶心之处在于：**只有真的发 HTTP 请求时才会炸**（httpx 的 client 是懒创建的）。
+    模型已缓存时一切正常，等哪天缓存失效去访问 Hub，才突然报一个看起来
+    和 OCR 毫无关系的 URL 解析错误。
+
+    修法
+    ----
+    把 `[xxx]` 拆成裸写 `xxx`，再去重。列表里本来就有的裸 `::1` 会正常
+    命中 IPv6 分支。只动 no_proxy，不改代理本身的配置。
+    """
+    for name in ("no_proxy", "NO_PROXY"):
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        fixed: list[str] = []
+        for entry in (item.strip() for item in raw.split(",")):
+            if not entry:
+                continue
+            if entry.startswith("[") and entry.endswith("]"):
+                entry = entry[1:-1]
+            if entry not in fixed:
+                fixed.append(entry)
+        cleaned = ",".join(fixed)
+        if cleaned != raw:
+            os.environ[name] = cleaned
+
+
+_sanitize_no_proxy()
+
 MODEL_ID = "PaddlePaddle/PaddleOCR-VL-1.6"
 
 # 原生实现从 transformers 5.0 开始提供，之前的版本只能走那份有 bug 的 remote code。
@@ -340,27 +386,49 @@ class PaddleOCRVL:
 
 # ------------------------------------------------------------------ CLI
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="PaddleOCR-VL-1.6 自测")
-    ap.add_argument("image", help="图片路径")
+    ap = argparse.ArgumentParser(
+        description="PaddleOCR-VL-1.6 命令行识别",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "示例：\n"
+            "  python src/ocr_paddle.py 板书.jpg\n"
+            "  python src/ocr_paddle.py 板书.jpg --task formula\n"
+            "  python src/ocr_paddle.py data/frames/*.png --out 识别结果.txt\n"
+        ),
+    )
+    ap.add_argument("images", nargs="+", help="图片路径，可以给多个")
     ap.add_argument(
         "--task", default="ocr", choices=list(TASKS), help="识别任务类型"
     )
     ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--out", help="把识别结果写入这个文本文件（UTF-8）")
     args = ap.parse_args(argv)
 
-    path = Path(args.image)
-    if not path.exists():
-        print(f"❌ 图片不存在: {path}")
+    paths = [Path(p) for p in args.images]
+    missing = [p for p in paths if not p.exists()]
+    if missing:
+        for p in missing:
+            print(f"❌ 图片不存在: {p}")
         return 1
 
     with PaddleOCRVL(max_new_tokens=args.max_new_tokens) as ocr:
-        out = ocr.recognize(str(path), task=args.task)
+        results = ocr.recognize_batch([str(p) for p in paths], task=args.task)
 
-    print("\n" + "=" * 60)
-    print(f"任务: {args.task}")
-    print("-" * 60)
-    print(out)
+    for path, text in zip(paths, results):
+        print("\n" + "=" * 60)
+        print(f"文件: {path}    任务: {args.task}")
+        print("-" * 60)
+        print(text)
     print("=" * 60)
+
+    if args.out:
+        out = Path(args.out)
+        if out.parent != Path(""):
+            out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
+            for path, text in zip(paths, results):
+                fh.write(f"===== {path.name} =====\n{text}\n\n")
+        print(f"\n💾 已写入 {out.resolve()}")
     return 0
 
 
