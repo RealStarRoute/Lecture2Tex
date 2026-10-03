@@ -68,6 +68,9 @@ _COMPUTE_TYPE_CPU = "int8"
 NO_SPEECH_THRESHOLD = 0.6
 HALLUCINATION_END_MARGIN = 1.0
 
+# Whisper 的特征提取器固定要 16 kHz。自己解码做响度归一时必须对上。
+_SAMPLE_RATE = 16000
+
 # VAD 参数**故意留空**，用 faster-whisper 自己的默认值
 # （min_silence_duration_ms=2000, speech_pad_ms=400）。
 #
@@ -188,6 +191,79 @@ def _hf_repo_id(model_size: str) -> str:
     if "/" in model_size:
         return model_size
     return f"Systran/faster-whisper-{model_size}"
+
+
+# ------------------------------------------------------------------ 响度归一化
+#
+# 为什么必须有这一步（实测，详见 环境搭建.md §7.5）：
+#
+# 录屏来的音频音量往往偏低。同一门课的两段录音：mean 音量 −20.6 dB 的那段
+# 识别全对；−24.5 dB 的那段把「集合」「无理数」「无理数集」分别识别成
+# 「气壳」「五里数」「五里数级」——**只差 4 dB，术语全错**。
+#
+# 对照实验（命令完全相同，只换音频预处理）：
+#     原始             → 气壳 / 五里数 / 五里数级   ❌
+#     固定增益  +4 dB  → 集合 / 无理数 / 无理数集   ✅
+#     固定增益  +8 dB  → 记忆核档                    ❌（削波）
+#     固定增益 +12 dB  → 有几何当叫                  ❌（削波）
+#     RMS 归一         → 机盒 / 无理数               ⚠️
+#     降噪+归一        → 机盒 / 无理数级 + 重复段    ❌
+#
+# 结论：小幅提增益收益极大，但**增益过大削波后反而更差**。所以要「按实际
+# 响度自适应 + 严格防削波」，而不是无脑放大。降噪（ffmpeg afftdn）实测有害，
+# 不要加。
+NORMALIZE_TARGET_DBFS = -20.0
+NORMALIZE_MAX_GAIN_DB = 12.0
+
+
+def _normalize_loudness(
+    audio: "Any", target_dbfs: float = NORMALIZE_TARGET_DBFS
+) -> "tuple[Any, float]":
+    """把音频的语音部分调到目标响度，返回 (新音频, 实际增益 dB)。
+
+    只在 **VAD 判定为语音的区间**上估 RMS——这和 ffmpeg `loudnorm` 的门控是
+    同一个思路：拿静音一起算增益会把语音段推得过大甚至削波。
+
+    VAD 不可用时退回整段估 RMS，不影响主流程。
+    """
+    import numpy as np
+
+    audio = np.asarray(audio, dtype=np.float32)
+    peak = float(np.abs(audio).max())
+    if peak <= 1e-6:  # 全静音，没什么可做的
+        return audio, 0.0
+
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        spans = get_speech_timestamps(audio, VadOptions())
+        if spans:
+            idx = np.concatenate(
+                [np.arange(s["start"], s["end"], dtype=np.int64) for s in spans]
+            )
+            reference = audio[idx]
+        else:
+            reference = audio
+    except Exception:  # pragma: no cover - VAD 出问题不该拖垮转写
+        reference = audio
+
+    rms = float(np.sqrt((reference.astype(np.float64) ** 2).mean() + 1e-12))
+    # ⚠️ 必须 float() 包一层：np.log10 返回的是 np.float64 **标量**，
+    #    而 `float32数组 * np.float64标量` 会按 NEP 50 提升成 **float64**。
+    #    那样喂给 faster-whisper 的 VAD 会直接报
+    #        Unexpected input data type. Actual: (tensor(double))
+    #    而且只在「增益为正、不触发防削波」时才复现，极难查。
+    gain = float(10 ** ((target_dbfs - 20 * np.log10(rms + 1e-12)) / 20))
+
+    # 上限：别把一段本来就偏小的录音硬拉到失真
+    gain = min(gain, 10 ** (NORMALIZE_MAX_GAIN_DB / 20))
+    # 防削波，留 1 dB 余量——这是关键，+8/+12 dB 之所以变差就是削波了
+    ceiling = 10 ** (-1.0 / 20)
+    if peak * gain > ceiling:
+        gain = ceiling / peak
+
+    # 出口再兜一次 dtype，别让上游任何数值类型泄漏出去
+    return (audio * gain).astype(np.float32, copy=False), float(20 * np.log10(gain))
 
 
 # --------------------------------------------------------------------- 兼容补丁
@@ -422,6 +498,7 @@ class WhisperASR:
         initial_prompt: str | None = None,
         hotwords: str | None = None,
         word_timestamps: bool = False,
+        normalize: bool = True,
     ) -> Transcript:
         """识别一个音频/视频文件。
 
@@ -443,12 +520,41 @@ class WhisperASR:
         initial_prompt : 喂给模型的提示，可用来固定专业术语的写法
                    （例如"本次讲座涉及：雅可比矩阵、特征值分解…"）。
         hotwords : 热词，比 initial_prompt 更轻量，适合少量术语。
+                   实测对专业术语有效：加了「无理数,集合」之后
+                   「气壳」→「集合」、「五里数」→「无理数」。
+        normalize : 默认 **True**，转写前做响度归一。这是实测出来的必要步骤：
+                   同一门课两段录音只差 4 dB，音量偏低的那个把
+                   「集合/无理数/无理数集」全听错了。原理见 _normalize_loudness。
         """
         self.load()
         assert self._model is not None
 
+        # faster-whisper 既能收文件路径，也能收 numpy 波形数组
+        # （它内部就是 `if not isinstance(audio, np.ndarray): decode_audio(...)`）。
+        # 只有路径才需要转成 str——对数组调 str() 会把它变成一串数字文本，
+        # 然后被当成文件名去打开，报 FileNotFoundError。
+        source: Any = (
+            str(audio) if isinstance(audio, (str, bytes, os.PathLike)) else audio
+        )
+
+        if normalize:
+            import numpy as np
+
+            if not isinstance(source, np.ndarray):
+                from faster_whisper.audio import decode_audio
+
+                source = decode_audio(source, sampling_rate=_SAMPLE_RATE)
+            source, gain_db = _normalize_loudness(source)
+            # 增益特别大意味着原始录音音量很低——这本身就是个信号，
+            # 值得提醒一句，因为录得响一点识别会明显更准。
+            if gain_db > 6.0:
+                print(
+                    f"⚠️  录音音量偏低，已提升 {gain_db:.1f} dB。"
+                    f"下次录制时把系统音量调大，识别会更准。"
+                )
+
         segments_iter, info = self._model.transcribe(
-            str(audio),
+            source,
             language=language,
             task=task,
             beam_size=self.beam_size,
@@ -578,6 +684,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ap.add_argument("--srt", help="把带时间戳的字幕写到这个文件")
     ap.add_argument("--json", dest="json_out", help="把结构化结果写到这个 JSON")
+    ap.add_argument(
+        "--no-normalize",
+        action="store_true",
+        help="关闭响度归一（默认开启；音频本身已经录得够响时可以关）",
+    )
     ap.add_argument("--quiet", action="store_true", help="只输出纯文本")
     args = ap.parse_args(argv)
 
@@ -595,6 +706,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             vad_filter=not args.no_vad,
             initial_prompt=args.prompt,
             hotwords=args.hotwords,
+            normalize=not args.no_normalize,
         )
 
     if args.quiet:
