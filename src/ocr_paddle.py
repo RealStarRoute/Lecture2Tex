@@ -226,6 +226,51 @@ def _disable_native_jit() -> None:
         pass
 
 
+def _local_snapshot(model_id: str, required: str = "config.json") -> str | None:
+    """找本地 HuggingFace 缓存里的模型快照目录，有就返回路径，否则 None。
+
+    **这不是优化，是必需的。**
+
+    transformers 5.5.0 的 tokenizer 初始化里，
+    `tokenization_utils_tokenizers._patch_mistral_regex` 会调用
+    `is_base_mistral()`，而它**无视 `local_files_only=True`**，直接调
+    `huggingface_hub.model_info()` 去联网查模型标签：
+
+        tokenization_utils_tokenizers.py:1287   is_base_mistral
+          → huggingface_hub.hf_api.model_info
+          → httpx.Client()  ← 就在这一步炸
+
+    只要 `all_proxy` 配得不合适（例如误写成 `socks5://`），httpx 创建 client
+    时就 `ImportError: Using SOCKS proxy, but the 'socksio' package is not
+    installed`——模型明明在本地，却因为一次**根本不需要的网络调用**加载不了。
+
+    唯一能绕过它的办法是让它走 `is_local=True` 那条分支，也就是
+    **传本地目录路径而不是仓库名**。所以这里自己把快照目录找出来。
+    """
+    try:
+        from huggingface_hub import constants
+
+        hub = Path(constants.HF_HUB_CACHE)
+    except Exception:  # pragma: no cover - 退回到默认位置
+        hub = Path(
+            os.environ.get("HF_HUB_CACHE")
+            or Path.home() / ".cache" / "huggingface" / "hub"
+        )
+
+    snapshots = hub / ("models--" + model_id.replace("/", "--")) / "snapshots"
+    if not snapshots.is_dir():
+        return None
+
+    complete = [
+        p
+        for p in snapshots.iterdir()
+        if p.is_dir() and (p / required).exists()
+    ]
+    if not complete:
+        return None
+    return str(max(complete, key=lambda p: p.stat().st_mtime))
+
+
 class PaddleOCRVL:
     """PaddleOCR-VL-1.6 的轻量封装。
 
@@ -282,12 +327,21 @@ class PaddleOCRVL:
         # dtype 参数名在 transformers 5.x 从 torch_dtype 改成了 dtype。
         # 传错名字会被当成 config 的额外字段转发给 __init__ 而报 TypeError。
         # 原生实现只在 5.x 有，所以这里就是 dtype。
-        model = AutoModelForImageTextToText.from_pretrained(
-            self.model_id,
-            dtype=getattr(torch, self.dtype_name),
-            attn_implementation=self.attn_implementation,
-        )
-        processor = AutoProcessor.from_pretrained(self.model_id)
+        #
+        # 本地有缓存就直接把【目录路径】喂进去，这样 transformers 会走
+        # is_local 分支，不联网（详见 _local_snapshot 的说明）。
+        # 只有本地没有（第一次用）才退回仓库名，让它去下载。
+        local = _local_snapshot(self.model_id)
+        source = local or self.model_id
+        if not local:
+            print(f"[PaddleOCR-VL] 本地没有 {self.model_id}，开始联网下载…")
+
+        model_kwargs = {
+            "dtype": getattr(torch, self.dtype_name),
+            "attn_implementation": self.attn_implementation,
+        }
+        model = AutoModelForImageTextToText.from_pretrained(source, **model_kwargs)
+        processor = AutoProcessor.from_pretrained(source)
 
         self._model = model.to(self.device).eval()
         self._processor = processor

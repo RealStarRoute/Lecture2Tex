@@ -138,6 +138,58 @@ def _preload_cuda12_libs() -> list[str]:
     return loaded
 
 
+# --------------------------------------------------------------------- 本地缓存
+def _local_snapshot(model_id: str, required: str) -> str | None:
+    """找本地 HuggingFace 缓存里的模型快照目录，有就返回路径，否则 None。
+
+    **为什么非要自己算出这个路径**
+
+    传**仓库名**（如 "large-v3"）时，faster-whisper 会走
+    `huggingface_hub.snapshot_download`，即使模型早就在本地，它也要联网查一次
+    最新版本号。传**本地目录**则完全不碰网络。
+
+    对 `ocr_paddle.py` 那条路更要命：transformers 5.5.0 的 tokenizer 初始化里
+    （`tokenization_utils_tokenizers._patch_mistral_regex` → `is_base_mistral`）
+    会**无视 `local_files_only=True`** 去调 `huggingface_hub.model_info()`，
+    只有当它判定"这是个本地目录"（`is_local=True`）时才会短路跳过。
+    实测把 `all_proxy` 配成 `socks5://` 时，httpx 在创建 client 阶段就
+    `ImportError`，模型明明躺在本地却加载不了。
+
+    required : 用哪个文件判断这个快照是完整的（whisper 用 model.bin，
+               transformers 用 config.json）。多个快照时取最新的那个。
+    """
+    try:
+        from huggingface_hub import constants
+
+        hub = Path(constants.HF_HUB_CACHE)
+    except Exception:  # pragma: no cover - 退回到默认位置
+        hub = Path(
+            os.environ.get("HF_HUB_CACHE")
+            or Path.home() / ".cache" / "huggingface" / "hub"
+        )
+
+    snapshots = hub / ("models--" + model_id.replace("/", "--")) / "snapshots"
+    if not snapshots.is_dir():
+        return None
+
+    complete = [
+        p
+        for p in snapshots.iterdir()
+        if p.is_dir() and (p / required).exists()
+    ]
+    if not complete:
+        return None
+    # 取最近修改的：多快照并存时它最可能是可用的那个
+    return str(max(complete, key=lambda p: p.stat().st_mtime))
+
+
+def _hf_repo_id(model_size: str) -> str:
+    """把 "large-v3" 这类短名换成完整仓库名；已经是仓库名/路径的原样返回。"""
+    if "/" in model_size:
+        return model_size
+    return f"Systran/faster-whisper-{model_size}"
+
+
 # --------------------------------------------------------------------- 兼容补丁
 def _av_supports_metadata_errors() -> bool:
     """探测当前 av 的 `open()` 是否还认 metadata_errors 参数。"""
@@ -319,7 +371,17 @@ class WhisperASR:
         if self.download_root:
             kwargs["download_root"] = self.download_root
 
-        self._model = WhisperModel(self.model_size, **kwargs)
+        # 本地有缓存就直接把【目录路径】喂进去，完全不联网。
+        # 只有本地没有（第一次用）才退回仓库名，让它去下载。
+        local = _local_snapshot(_hf_repo_id(self.model_size), "model.bin")
+        if local:
+            source = local
+        else:
+            source = self.model_size
+            print(f"[Whisper] 本地没有 {self.model_size}，开始联网下载…")
+
+        self._model = WhisperModel(source, **kwargs)
+
         n_param = sum(
             p.numel() for p in getattr(self._model.model, "parameters", lambda: [])()
         )
