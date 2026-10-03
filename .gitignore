@@ -7,6 +7,11 @@ __pycache__/
 # 虚拟环境（本项目约定放 Linux 侧 ~/venvs，见 环境搭建.md §4）
 .venv/
 venv/
+# Paddle 系子环境（2026-10 已废弃，见 环境搭建.md §3.6）。
+# 留着这两条只是防止别人重蹈覆辙时把几百 MB 蹭进仓库。
+.venv_paddle
+.paddlex_cache/
+.hf_cache/
 
 # 数据与产出（体积大、可重建）
 data/
