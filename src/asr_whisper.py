@@ -1,0 +1,566 @@
+"""Whisper 语音识别模块（faster-whisper）。
+
+设计说明
+--------
+**用 faster-whisper，不用 openai-whisper。** 底层是 CTranslate2，同一份权重
+推理快约 4 倍、显存也更省；而且它自带 VAD（`silero_vad_v6.onnx` 随包附带），
+离线可用，不用另外下模型。
+
+**不需要装 ffmpeg。** 解码走 PyAV，PyAV 自带 ffmpeg 库。
+（但注意 av 的版本，见下面「兼容性」。）
+
+**输出必须带时间戳。** 这不是可选项——项目要把语音文本和幻灯片/板书帧对齐，
+没有时间戳就做不了对齐。所以这里返回的是 `Transcript`（含 `Segment` 列表），
+而不是一个字符串。
+
+兼容性
+------
+`faster-whisper 1.2.1` 调用 `av.open(..., metadata_errors="ignore")`，
+但 **`av>=19` 删掉了这个参数**，会报
+`TypeError: open() got an unexpected keyword argument 'metadata_errors'`。
+
+本机已把 av 固定到 **16.1.0**（见 `环境搭建.md` §7.1）；模块里另有
+`_patch_av_open()` 兜底，万一装了新版 av 也不会崩。
+
+用法
+----
+    from asr_whisper import WhisperASR
+
+    asr = WhisperASR(model_size="large-v3")
+    t = asr.transcribe("lecture.mp4", language="zh")
+    print(t.text)                      # 全文
+    for s in t.segments:               # 分段带时间
+        print(f"[{s.start:7.2f} → {s.end:7.2f}] {s.text}")
+    asr.unload()                       # 8GB 显存要串行
+
+命令行：
+
+    python src/asr_whisper.py 讲座.mp4 --language zh --srt out.srt
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+# 与 ocr_paddle 保持一致：镜像 + 禁用 Xet（国内镜像下 Xet 会 401）。
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+# 官方仓库的 CT2 转换版；直接用名字也行，但写全名更明确。
+DEFAULT_MODEL = "large-v3"
+
+# CTranslate2 的量化方式。CUDA 上用 float16；CPU 只能 int8。
+_COMPUTE_TYPE_CUDA = "float16"
+_COMPUTE_TYPE_CPU = "int8"
+
+# 幻觉过滤阈值。
+#
+# `NO_SPEECH_THRESHOLD = 0.6` 是 OpenAI 官方 whisper 实现的
+# `no_speech_threshold` 默认值——模型自己判定「这段没人说话」的门槛。
+# `HALLUCINATION_END_MARGIN`：段的结束时间比音频总长还晚超过这么多秒，
+# 就物理上不可能，判为幻觉。
+NO_SPEECH_THRESHOLD = 0.6
+HALLUCINATION_END_MARGIN = 1.0
+
+# VAD 参数**故意留空**，用 faster-whisper 自己的默认值
+# （min_silence_duration_ms=2000, speech_pad_ms=400）。
+#
+# 曾经在这里手调成更激进的 500ms/200ms，但在「讲座式」音频（说话 + 60 秒静音
+# + 说话）上实测，库默认值表现完全正确，激进参数没有任何证据支撑，所以不要了。
+# 要调就从 transcribe(vad_parameters=...) 传。
+
+
+# --------------------------------------------------------------------- CUDA 库
+def _preload_cuda12_libs() -> list[str]:
+    """预加载 CUDA 12 版的 cuBLAS / cuDNN。
+
+    **为什么必须做这一步**
+
+    CTranslate2 4.8.2（当前最新）是**按 CUDA 12 编译**的，运行时 `dlopen`
+    找 `libcublas.so.12`。而本机 torch 装的是 **cu130**，只提供
+    `libcublas.so.13`——于是报：
+
+        RuntimeError: Library libcublas.so.12 is not found or cannot be loaded
+
+    驱动 592.25 向下兼容 CUDA 12，所以缺的只是那几个 `.so.12` 文件，
+    补装 `nvidia-cublas-cu12` + `nvidia-cudnn-cu12` 即可（见 §7.1 坑 3）。
+
+    **但 CT2 不会自动去 pip 的 `nvidia/*/lib` 目录找**，所以还得让它们
+    能被找到。这里用 `ctypes.CDLL(..., RTLD_GLOBAL)` 按依赖顺序预加载，
+    之后 CT2 内部按 soname `dlopen("libcublas.so.12")` 就能命中已加载的库。
+
+    ⚠️ 注意：**从 Python 里改 `os.environ["LD_LIBRARY_PATH"]` 是无效的**，
+    动态链接器在进程启动时就把搜索路径定死了。必须用预加载。
+    """
+    import ctypes
+    import sysconfig
+    from pathlib import Path
+
+    site = Path(sysconfig.get_paths()["purelib"])
+    # 顺序有讲究：cublasLt 先于 cublas；cuDNN 的子库先于 libcudnn 本体
+    plan = [
+        ("cublas", ["libcublasLt.so.12", "libcublas.so.12"]),
+        (
+            "cudnn",
+            [
+                "libcudnn_graph.so.9",
+                "libcudnn_ops.so.9",
+                "libcudnn_heuristic.so.9",
+                "libcudnn_engines_precompiled.so.9",
+                "libcudnn_engines_runtime_compiled.so.9",
+                "libcudnn_engines_tensor_ir.so.9",
+                "libcudnn_cnn.so.9",
+                "libcudnn_adv.so.9",
+                "libcudnn_ext.so.9",
+                "libcudnn.so.9",
+            ],
+        ),
+    ]
+
+    loaded: list[str] = []
+    for sub, names in plan:
+        for name in names:
+            path = site / "nvidia" / sub / "lib" / name
+            if not path.exists():
+                continue
+            try:
+                ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+                loaded.append(name)
+            except OSError:
+                # 装不上不至于致命：如果本来就不需要（例如纯 CPU），忽略即可
+                pass
+    return loaded
+
+
+# --------------------------------------------------------------------- 兼容补丁
+def _av_supports_metadata_errors() -> bool:
+    """探测当前 av 的 `open()` 是否还认 metadata_errors 参数。"""
+    import io
+
+    import av
+
+    try:
+        av.open(io.BytesIO(b""), metadata_errors="ignore")
+    except TypeError as exc:
+        # 只有当 TypeError 明确指向这个参数时，才是「不支持」
+        return "metadata_errors" not in str(exc)
+    except Exception:
+        # 别的异常说明参数已经通过了校验（只是数据不合法）
+        return True
+    return True
+
+
+def _patch_av_open() -> None:
+    """给 `av.open` 套一层，丢掉它不认识的 `metadata_errors`。
+
+    只在 av 真的不支持时才打补丁——因为这个参数本身有用（有些文件的
+    元数据是坏的，需要 ignore），能保留就保留。
+    """
+    import av
+
+    if getattr(av.open, "_dsh_patched", False):
+        return
+    if _av_supports_metadata_errors():
+        return
+
+    _original_open = av.open
+
+    def _open(*args: Any, **kwargs: Any):  # noqa: ANN401
+        kwargs.pop("metadata_errors", None)
+        return _original_open(*args, **kwargs)
+
+    _open._dsh_patched = True  # type: ignore[attr-defined]
+    av.open = _open  # type: ignore[assignment]
+
+
+# --------------------------------------------------------------------- 数据结构
+@dataclass
+class Segment:
+    """一段识别结果，时间是**秒**（浮点）。
+
+    `avg_logprob` / `no_speech_prob` / `compression_ratio` 是 Whisper 自带的
+    质量指标，留着方便下游排查（也是幻觉过滤的依据，见 `MIN_AVG_LOGPROB`）。
+    """
+
+    start: float
+    end: float
+    text: str
+    avg_logprob: float = 0.0
+    no_speech_prob: float = 0.0
+    compression_ratio: float = 0.0
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start
+
+
+@dataclass
+class Transcript:
+    """一次识别的完整结果。"""
+
+    text: str
+    segments: list[Segment] = field(default_factory=list)
+    language: str = ""
+    language_probability: float = 0.0
+    duration: float = 0.0
+
+    def to_plain_text(self, sep: str = "\n") -> str:
+        return sep.join(s.text.strip() for s in self.segments if s.text.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "language": self.language,
+            "language_probability": round(self.language_probability, 4),
+            "duration": round(self.duration, 3),
+            "segments": [
+                {
+                    "start": round(s.start, 3),
+                    "end": round(s.end, 3),
+                    "text": s.text.strip(),
+                }
+                for s in self.segments
+            ],
+        }
+
+    def to_srt(self) -> str:
+        """转成 SRT 字幕。
+
+        复盘和人工校对时很好用——播放器里直接能看到每句话对应哪一秒。
+        """
+        blocks = []
+        for i, seg in enumerate(self.segments, 1):
+            blocks.append(
+                f"{i}\n{_fmt_timestamp(seg.start)} --> {_fmt_timestamp(seg.end)}\n"
+                f"{seg.text.strip()}\n"
+            )
+        return "\n".join(blocks)
+
+
+def _fmt_timestamp(seconds: float) -> str:
+    """秒 → SRT 的 `HH:MM:SS,mmm`。"""
+    if seconds < 0:
+        seconds = 0.0
+    total_ms = int(round(seconds * 1000))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+# --------------------------------------------------------------------- 主类
+class WhisperASR:
+    """faster-whisper 的轻量封装。
+
+    参数
+    ----
+    model_size : "large-v3"（默认，最准）| "large-v3-turbo"（快约 8 倍，质量接近）
+                 | "medium" | "small" ...
+    device     : "cuda" / "cpu"，默认自动
+    compute_type : 默认 CUDA 用 float16、CPU 用 int8
+    beam_size  : 默认 5。调到 1 更快但更差。
+    """
+
+    def __init__(
+        self,
+        model_size: str = DEFAULT_MODEL,
+        device: str | None = None,
+        compute_type: str | None = None,
+        beam_size: int = 5,
+        download_root: str | None = None,
+    ) -> None:
+        self.model_size = model_size
+        self.beam_size = beam_size
+        self.download_root = download_root
+        self._model = None
+
+        if device is None:
+            try:
+                import torch
+
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+            except ImportError:  # pragma: no cover - 没装 torch 时退化到 CPU
+                device = "cpu"
+        self.device = device
+
+        if compute_type is None:
+            compute_type = (
+                _COMPUTE_TYPE_CUDA if device == "cuda" else _COMPUTE_TYPE_CPU
+            )
+        self.compute_type = compute_type
+
+        print(
+            f"[Whisper] 设备={self.device} compute_type={compute_type} "
+            f"模型={model_size}"
+        )
+
+    # ---------------------------------------------------------------- 加载
+    def load(self) -> "WhisperASR":
+        """加载模型（幂等）。"""
+        if self._model is not None:
+            return self
+
+        _patch_av_open()
+        if self.device == "cuda":
+            _preload_cuda12_libs()
+
+        from faster_whisper import WhisperModel
+
+        kwargs: dict[str, Any] = {
+            "device": self.device,
+            "compute_type": self.compute_type,
+        }
+        if self.download_root:
+            kwargs["download_root"] = self.download_root
+
+        self._model = WhisperModel(self.model_size, **kwargs)
+        n_param = sum(
+            p.numel() for p in getattr(self._model.model, "parameters", lambda: [])()
+        )
+        print(
+            f"[Whisper] 加载完成{f'，参数量 {n_param / 1e6:.0f} M' if n_param else ''}"
+        )
+        return self
+
+    def unload(self) -> None:
+        """释放模型与显存。8GB 显存要串行跑多个模型，这一步必须做。"""
+        self._model = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:  # pragma: no cover
+            pass
+        print("[Whisper] 已卸载")
+
+    def __enter__(self) -> "WhisperASR":
+        return self.load()
+
+    def __exit__(self, *exc: object) -> None:
+        self.unload()
+
+    # ---------------------------------------------------------------- 推理
+    def transcribe(
+        self,
+        audio: str | Path,
+        language: str | None = "zh",
+        task: str = "transcribe",
+        vad_filter: bool = True,
+        vad_parameters: dict[str, Any] | None = None,
+        filter_hallucinations: bool = True,
+        condition_on_previous_text: bool = False,
+        initial_prompt: str | None = None,
+        hotwords: str | None = None,
+        word_timestamps: bool = False,
+    ) -> Transcript:
+        """识别一个音频/视频文件。
+
+        audio : 路径即可。**视频文件也能直接传**（PyAV 会取出音轨），
+                所以不用先抽音频。
+        language : "zh" / "en" / None（自动检测）。**讲座建议明确指定**，
+                   自动检测在长音频上偶尔会飘。
+        vad_filter : 默认 **True**，这是有实测依据的，不是拍脑袋：
+                   「说话 + 60 秒静音 + 说话」的 81 秒音频上，
+                   **关掉 VAD 会在静音里幻觉出 "Thank you for watching."**
+                   （重复两次）；开着 VAD 则两段语音都正确、零幻觉。
+                   这正是 Whisper 在真实讲座录音上最常见的翻车方式。
+        vad_parameters : VAD 细调参数，默认 None（用 faster-whisper 的默认
+                   `min_silence_duration_ms=2000, speech_pad_ms=400`）。
+                   需要切得更碎（例如为了和幻灯片对齐）可以调小前者。
+        condition_on_previous_text : 默认 **False**。设 True 上下文更连贯，
+                   但长音频上更容易陷入重复循环——这是 Whisper 的已知毛病。
+                   追求连贯可以打开，但要盯着输出看有没有复读。
+        initial_prompt : 喂给模型的提示，可用来固定专业术语的写法
+                   （例如"本次讲座涉及：雅可比矩阵、特征值分解…"）。
+        hotwords : 热词，比 initial_prompt 更轻量，适合少量术语。
+        """
+        self.load()
+        assert self._model is not None
+
+        segments_iter, info = self._model.transcribe(
+            str(audio),
+            language=language,
+            task=task,
+            beam_size=self.beam_size,
+            vad_filter=vad_filter,
+            vad_parameters=vad_parameters,
+            condition_on_previous_text=condition_on_previous_text,
+            initial_prompt=initial_prompt,
+            hotwords=hotwords,
+            word_timestamps=word_timestamps,
+        )
+
+        # segments 是生成器，必须遍历才会真正开始计算
+        segments = [
+            Segment(
+                start=float(s.start),
+                end=float(s.end),
+                text=s.text,
+                avg_logprob=float(getattr(s, "avg_logprob", 0.0) or 0.0),
+                no_speech_prob=float(getattr(s, "no_speech_prob", 0.0) or 0.0),
+                compression_ratio=float(
+                    getattr(s, "compression_ratio", 0.0) or 0.0
+                ),
+            )
+            for s in segments_iter
+        ]
+
+        duration = float(getattr(info, "duration", 0.0) or 0.0)
+
+        # ---------------------------------------------------------- 幻觉过滤
+        # Whisper 在**静音 / 补齐出来的空白**上会凭空编出文本。这是它在真实
+        # 讲座录音上最常见的翻车方式，实测过两种：
+        #
+        #   1) 60 秒静音里编出 "Thank you for watching."（重复两次）
+        #      → 靠 vad_filter=True 解决
+        #   2) 10.4 秒音频末尾多出一段 [10.42 → 40.40] "Thank you."
+        #      → VAD 挡不住（它确实落在音频长度之内），只能看质量指标
+        #
+        # 第 2 种实测指标（3 次运行完全一致，是确定性的）：
+        #
+        #   真实语音   avg_logprob=-0.045  compression_ratio=1.44  no_speech_prob=0.001
+        #   幻觉段     avg_logprob=-0.285  compression_ratio=0.56  no_speech_prob=0.903
+        #
+        # ⚠️ 注意 avg_logprob 差得**不够多**（-0.285 并没低到 OpenAI 那个
+        #    -1.0 阈值以下），所以单靠它是抓不住的。真正干净利落的两个信号是：
+        #
+        #   ① no_speech_prob = 0.903 —— 模型自己说"这里没人说话"，
+        #      真实语音只有 0.001，差三个数量级。阈值 0.6 就是 OpenAI
+        #      whisper 实现的 no_speech_threshold 默认值。
+        #   ② end=40.40 远超音频总长 10.435 —— 一段语音不可能延伸到
+        #      音频结束之后 30 秒，物理上说不通。
+        #
+        # 两者取「或」：任一条命中就丢弃，比单用一条更稳。
+        def _is_hallucination(s: Segment) -> bool:
+            if duration > 0 and s.end > duration + HALLUCINATION_END_MARGIN:
+                return True
+            return s.no_speech_prob > NO_SPEECH_THRESHOLD
+
+        if duration > 0 and filter_hallucinations:
+            kept = [s for s in segments if not _is_hallucination(s)]
+            dropped = [s for s in segments if _is_hallucination(s)]
+            if dropped:
+                # 不静默：丢内容一定要让人看见
+                print(
+                    f"  ⚠️ 丢弃 {len(dropped)} 个幻觉段："
+                    + "; ".join(
+                        f"[{s.start:.1f}] {s.text.strip()[:20]!r} "
+                        f"(ns={s.no_speech_prob:.2f} end={s.end:.1f})"
+                        for s in dropped[:3]
+                    )
+                )
+            segments = kept
+
+        return Transcript(
+            text="".join(s.text for s in segments).strip(),
+            segments=segments,
+            language=getattr(info, "language", "") or "",
+            language_probability=float(
+                getattr(info, "language_probability", 0.0) or 0.0
+            ),
+            duration=duration,
+        )
+
+    def transcribe_batch(
+        self,
+        audios: Iterable[str | Path],
+        language: str | None = "zh",
+        verbose: bool = False,
+        **kwargs: Any,
+    ) -> list[Transcript]:
+        """逐个识别多个文件（模型只加载一次）。"""
+        audios = [Path(a) for a in audios]
+        results: list[Transcript] = []
+        for idx, audio in enumerate(audios):
+            result = self.transcribe(audio, language=language, **kwargs)
+            results.append(result)
+            if verbose:
+                print(
+                    f"  [{idx + 1}/{len(audios)}] {audio.name} → "
+                    f"{len(result.segments)} 段，{result.duration:.1f} 秒"
+                )
+        return results
+
+
+# ------------------------------------------------------------------ CLI
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="faster-whisper 语音识别",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "示例：\n"
+            "  python src/asr_whisper.py 讲座.mp4\n"
+            "  python src/asr_whisper.py 讲座.mp4 --language zh --srt 字幕.srt\n"
+            "  python src/asr_whisper.py 讲座.mp4 --model large-v3-turbo\n"
+            "  python src/asr_whisper.py 讲座.mp4 --prompt '涉及：雅可比矩阵、特征值'\n"
+        ),
+    )
+    ap.add_argument("audio", help="音频或视频文件（视频可直接传，会自动取音轨）")
+    ap.add_argument(
+        "--language", default="zh", help="语言代码，默认 zh；传 auto 则自动检测"
+    )
+    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"默认 {DEFAULT_MODEL}")
+    ap.add_argument("--beam-size", type=int, default=5)
+    ap.add_argument("--prompt", help="initial_prompt，用来固定专业术语写法")
+    ap.add_argument("--hotwords", help="热词，逗号分隔")
+    ap.add_argument(
+        "--no-vad", action="store_true", help="关闭 VAD（默认开启）"
+    )
+    ap.add_argument("--srt", help="把带时间戳的字幕写到这个文件")
+    ap.add_argument("--json", dest="json_out", help="把结构化结果写到这个 JSON")
+    ap.add_argument("--quiet", action="store_true", help="只输出纯文本")
+    args = ap.parse_args(argv)
+
+    path = Path(args.audio)
+    if not path.exists():
+        print(f"❌ 文件不存在: {path}")
+        return 1
+
+    language = None if args.language.lower() == "auto" else args.language
+
+    with WhisperASR(model_size=args.model, beam_size=args.beam_size) as asr:
+        t = asr.transcribe(
+            path,
+            language=language,
+            vad_filter=not args.no_vad,
+            initial_prompt=args.prompt,
+            hotwords=args.hotwords,
+        )
+
+    if args.quiet:
+        print(t.to_plain_text())
+    else:
+        print("\n" + "=" * 60)
+        print(f"文件: {path.name}")
+        print(
+            f"语言: {t.language}（置信度 {t.language_probability:.2f}）"
+            f"    时长: {t.duration:.1f} 秒    分段: {len(t.segments)}"
+        )
+        print("-" * 60)
+        for s in t.segments:
+            print(f"[{s.start:8.2f} → {s.end:8.2f}] {s.text.strip()}")
+        print("=" * 60)
+
+    if args.srt:
+        Path(args.srt).write_text(t.to_srt(), encoding="utf-8")
+        print(f"\n💾 字幕已写入 {Path(args.srt).resolve()}")
+    if args.json_out:
+        import json
+
+        Path(args.json_out).write_text(
+            json.dumps(t.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"💾 JSON 已写入 {Path(args.json_out).resolve()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
