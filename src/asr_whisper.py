@@ -61,12 +61,16 @@ _COMPUTE_TYPE_CPU = "int8"
 
 # 幻觉过滤阈值。
 #
-# `NO_SPEECH_THRESHOLD = 0.6` 是 OpenAI 官方 whisper 实现的
-# `no_speech_threshold` 默认值——模型自己判定「这段没人说话」的门槛。
 # `HALLUCINATION_END_MARGIN`：段的结束时间比音频总长还晚超过这么多秒，
-# 就物理上不可能，判为幻觉。
-NO_SPEECH_THRESHOLD = 0.6
+# 就物理上不可能，判为幻觉。**这是唯一在用的判据**（理由见 transcribe() 里
+# 那段长注释——用 no_speech_prob 会把真实讲课内容成片删掉）。
 HALLUCINATION_END_MARGIN = 1.0
+
+# ⚠️ 保留但**故意不再用于过滤**。
+# 0.6 是 OpenAI 官方 whisper 的 no_speech_threshold 默认值，但
+# no_speech_prob 是「每 30 秒窗口」一个值而非每段一个，拿它做段级过滤
+# 会误删整个窗口的真实内容。留在这里只作参考。
+NO_SPEECH_THRESHOLD = 0.6
 
 # Whisper 的特征提取器固定要 16 kHz。自己解码做响度归一时必须对上。
 _SAMPLE_RATE = 16000
@@ -491,7 +495,7 @@ class WhisperASR:
         audio: str | Path,
         language: str | None = "zh",
         task: str = "transcribe",
-        vad_filter: bool = True,
+        vad_filter: bool = False,
         vad_parameters: dict[str, Any] | None = None,
         filter_hallucinations: bool = True,
         condition_on_previous_text: bool = False,
@@ -506,11 +510,16 @@ class WhisperASR:
                 所以不用先抽音频。
         language : "zh" / "en" / None（自动检测）。**讲座建议明确指定**，
                    自动检测在长音频上偶尔会飘。
-        vad_filter : 默认 **True**，这是有实测依据的，不是拍脑袋：
-                   「说话 + 60 秒静音 + 说话」的 81 秒音频上，
-                   **关掉 VAD 会在静音里幻觉出 "Thank you for watching."**
-                   （重复两次）；开着 VAD 则两段语音都正确、零幻觉。
-                   这正是 Whisper 在真实讲座录音上最常见的翻车方式。
+        vad_filter : 默认 **False**（⚠️ 曾一度设为 True，实测后改回来了，见
+                   `环境搭建.md` §7.6）。开着 VAD 会在**长音频上丢真实内容**：
+                   faster-whisper 把 VAD 圈出的语音块用 `collect_chunks()`
+                   **首尾相接地拼接**再解码，块一多就会崩。实测 data/2.mp4
+                   （5 个语音块、其中 0–8 秒是你确认过的真实讲课内容）：
+                       前 4 块（12.9s）→ 内容完整 ✅
+                       前 5 块（21.2s）→ **整段塌掉，只剩最后一块** ❌
+                   45 分钟的讲座会有几百个语音块，风险只会更大。
+                   静音幻觉交给 faster-whisper 自己的 no_speech_threshold 处理
+                   （它本来就是标准 Whisper 的行为），不需要 VAD 插手。
         vad_parameters : VAD 细调参数，默认 None（用 faster-whisper 的默认
                    `min_silence_duration_ms=2000, speech_pad_ms=400`）。
                    需要切得更碎（例如为了和幻灯片对齐）可以调小前者。
@@ -597,20 +606,34 @@ class WhisperASR:
         #   真实语音   avg_logprob=-0.045  compression_ratio=1.44  no_speech_prob=0.001
         #   幻觉段     avg_logprob=-0.285  compression_ratio=0.56  no_speech_prob=0.903
         #
-        # ⚠️ 注意 avg_logprob 差得**不够多**（-0.285 并没低到 OpenAI 那个
-        #    -1.0 阈值以下），所以单靠它是抓不住的。真正干净利落的两个信号是：
+        # ============================================================
+        # ⚠️⚠️ 下面这段是踩过大坑之后重写的，改之前务必读完 ⚠️⚠️
+        # ============================================================
         #
-        #   ① no_speech_prob = 0.903 —— 模型自己说"这里没人说话"，
-        #      真实语音只有 0.001，差三个数量级。阈值 0.6 就是 OpenAI
-        #      whisper 实现的 no_speech_threshold 默认值。
-        #   ② end=40.40 远超音频总长 10.435 —— 一段语音不可能延伸到
-        #      音频结束之后 30 秒，物理上说不通。
+        # 我一开始用「no_speech_prob > 0.6」当过滤条件（0.6 抄的是 OpenAI
+        # whisper 的 no_speech_threshold 默认值），依据就是上面那个 0.903 vs
+        # 0.001 的对比。**这个依据来自一段人造音频（说话+60秒纯静音+说话），
+        # 推广到真实讲座上直接把真实内容删了。**
         #
-        # 两者取「或」：任一条命中就丢弃，比单用一条更稳。
+        # 根因：**no_speech_prob 是「每 30 秒窗口」一个值，不是每段的**。
+        # 同一窗口被切成多个段时，这些段拿到的是**完全相同**的 no_speech_prob。
+        # 实测 data/2.mp4 的最后一个窗口 ns=0.69，于是该窗口下
+        # 「我们知道」「集合」「无理数」「无理数集」**整段被当成幻觉删掉**——
+        # 全都是老师真实讲的内容。
+        #
+        #   过滤开 →  9 段，尾段止于 29.5s，"集合"丢失
+        #   过滤关 → 14 段，完整到 40.5s，"集合"保留
+        #
+        # 而且真实讲座里安静段落 ns>0.6 非常正常，这个判据本身就不安全。
+        #
+        # 【原则】对讲座转写，**漏掉真实内容的代价远大于留下一个幻觉**：
+        # 幻觉在后面喂给 LLM 时还能靠上下文剔除，被删掉的内容永远找不回来。
+        # 所以这里只保留**物理上不可能**的那一条判据。
         def _is_hallucination(s: Segment) -> bool:
-            if duration > 0 and s.end > duration + HALLUCINATION_END_MARGIN:
-                return True
-            return s.no_speech_prob > NO_SPEECH_THRESHOLD
+            # 唯一的判据：段的结束时间远超音频总长。
+            # 一段语音不可能延伸到音频结束之后 30 秒，这是物理事实，
+            # 与模型置信度无关，因此不会误伤真实内容。
+            return duration > 0 and s.end > duration + HALLUCINATION_END_MARGIN
 
         if duration > 0 and filter_hallucinations:
             kept = [s for s in segments if not _is_hallucination(s)]
@@ -680,7 +703,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--prompt", help="initial_prompt，用来固定专业术语写法")
     ap.add_argument("--hotwords", help="热词，逗号分隔")
     ap.add_argument(
-        "--no-vad", action="store_true", help="关闭 VAD（默认开启）"
+        "--vad",
+        action="store_true",
+        help="开启 VAD（默认关闭；长音频上开它可能丢内容，见 环境搭建.md §7.6）",
     )
     ap.add_argument("--srt", help="把带时间戳的字幕写到这个文件")
     ap.add_argument("--json", dest="json_out", help="把结构化结果写到这个 JSON")
@@ -703,7 +728,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         t = asr.transcribe(
             path,
             language=language,
-            vad_filter=not args.no_vad,
+            vad_filter=args.vad,
             initial_prompt=args.prompt,
             hotwords=args.hotwords,
             normalize=not args.no_normalize,
