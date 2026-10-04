@@ -8,6 +8,7 @@
 |---|---|
 | `m12test.py` | ⭐ **参考实现**：M1 ECC 对齐 → M2 中值底板 → YOLOE 掩码 → **差分投票累积** → 行切分 → 行图渲染 |
 | `m3_lines.py` | 阶段 ⑤~⑨：逐板 DBNet → 照片内清理 → 跨照片去重 → 质量选优 → 书写顺序 |
+| `m3_boards.py` | 板面定位 → 分板 → 透视矫正 → 每板选帧 top-K 候选。⚠️ 与 `m3_lines.py` 一起接过主链路并实测，**结论是不适用于板书课**（它假定整段视频板面不动），已退回 `src/board_lines_batch.py` 的分块方案；四条实测原因见 `黑板与幻灯片识别方案.md` §3.10.1 |
 | `dbnet_detect.py` | DBNet 独立入口（子进程调用，避免 conda/venv 两个环境互相污染） |
 | `dbnet_test.py` | DBNet 试验 |
 | `1.py` / `1_extract.py` | version0：单图 YOLOE 裁剪 + OCR 前处理（几何矫正/去模糊/去高光） |
