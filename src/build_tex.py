@@ -109,7 +109,11 @@ _STRONG = set("\\{}_^=<>")
 # 数学候选：ASCII 字母数字 + 常见数学符号 + 空格（空格后面会被裁掉）
 _MATHISH = re.compile(r"[A-Za-z0-9\\{}_^=+\-*/<>|().,:;\[\] ]+")
 # 非数学片段（中文、全角标点等）
-_NONMATH = re.compile(r"[^A-Za-z0-9\\{}_^=+\-*/<>|().,:;\[\] ]+")
+# ⚠️ `$` 必须在「允许集」里 —— 也就是**不能**被 _NONMATH 匹配到。
+#    不排除的话，`中文$$x$$中文` 会被整段当成文本转义成 `中文\$\$x\$\$中文`，
+#    数学定界符直接毁掉（实测 data/6 有 `$$\frac{1}{2}x^{2}+y^{2}=1$$` 这样的行）。
+#    `$` 由 ocrmix_to_tex 里 s[i] == "$" 那个分支专门处理。
+_NONMATH = re.compile(r"[^A-Za-z0-9\\{}_^=+\-*/<>|().,:;\[\] $]+")
 
 
 def _esc_text(t: str) -> str:
@@ -137,6 +141,95 @@ def _split_punct(run: str):
     return run[:i0], run[i0:i1], run[i1:]
 
 
+def _balance_braces(body: str) -> str:
+    r"""把数学段里**配不平**的 `{` `}` 转义掉，保证整篇文档括号平衡。
+
+    OCR 会吐出不闭合的括号：实测 `data/6` 有一条板书原文是 `exists {0`，
+    直接塞进 `$...$` 会让整篇 1818 行的文档少一个 `}`，
+    LaTeX 编译直接失败（`check_tex` 只能提前警告，拦不住）。
+
+    **本来就配平的必须原样保留** —— `\frac{1}{2}` 里的括号是真的分组，
+    转义了就变成字面花括号，公式就毁了。所以这里先判断、只在配不平时动手。
+    """
+    # ① 本来就配平？直接返回，一个字符都不动
+    depth, i, ok = 0, 0, True
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):   # 跳过 \{ \} \\ \frac 这类
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                ok = False
+                break
+        i += 1
+    if ok and depth == 0:
+        return body
+
+    # ② 配不平：标出该转义的位置
+    #    - 多余的 `}`（栈空时遇到）就地转义
+    #    - 到末尾还没闭合的 `{` 全部转义
+    esc: set[int] = set()
+    stack: list[int] = []
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            i += 2
+            continue
+        if ch == "{":
+            stack.append(i)
+        elif ch == "}":
+            if stack:
+                stack.pop()
+            else:
+                esc.add(i)
+        i += 1
+    esc.update(stack)
+    return "".join(("\\" + c) if k in esc else c for k, c in enumerate(body))
+
+
+def _fix_scripts(body: str) -> str:
+    r"""把数学段里**落单**的 `_` `^` 转义掉。
+
+    `_` 和 `^` 在数学模式里是「下标/上标」，后面必须跟一个参数。
+    落单就报 `Missing { inserted`，整篇编译失败。
+    实测 `data/6` 有一条板书 OCR 成 `_√_`，转出来是 `$_$√$_$`，
+    TeX 停在 `notes.tex:1577: Missing { inserted`。
+
+    转义写法是**真编译实测过的**（`/tmp/textest/t.tex`）：
+        `_`  ->  `\_`            数学模式里合法，印出下划线
+        `^`  ->  `\text{\^{}}`   印出真正的脱字符（`\hat{}` 也能过，但会画成帽子，语义不对）
+    """
+    out, i, n = [], 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:          # 跳过 \{ \frac 之类
+            out.append(body[i:i + 2])
+            i += 2
+            continue
+        if ch in "_^":
+            j = i + 1
+            while j < n and body[j] == " ":
+                j += 1
+            # 后面还有合法参数吗？没有就转义
+            if j >= n or body[j] in "_^}":
+                out.append("\\_" if ch == "_" else r"\text{\^{}}")
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _safe_math(body: str) -> str:
+    """数学段进 `$...$` 前统一过一遍。"""
+    return _fix_scripts(_balance_braces(body))
+
+
 def ocrmix_to_tex(s: str) -> str:
     r"""把 OCR 的「中文+LaTeX 混排」转成能编译的 TeX。
 
@@ -149,6 +242,11 @@ def ocrmix_to_tex(s: str) -> str:
     多出来的那个 `$,` 是 TeX 错误。
     """
     s = s.replace(r"\(", "$").replace(r"\)", "$")
+    # $$...$$ 是「行间公式」，但本管线每条板书都塞在 \item 里、只能用行内 $...$
+    # （TeX 要求 $$ 严格成对，而 OCR 吐出来的 $$ 长短不一 —— data/6 里 567/584 两条
+    #  是规整的 $$...$$，另外还有 $$$…、$$$$… 混着来的。直接放行必然报
+    #  "Display math should end with $$"）。把连续 2 个以上的 $ 折成一个。
+    s = re.sub(r"\${2,}", "$", s)
     out, i, n = [], 0, len(s)
     while i < n:
         if s[i] == "$":                       # 已标记的数学片段
@@ -156,14 +254,21 @@ def ocrmix_to_tex(s: str) -> str:
             if j == -1:                       # 不闭合 -> 当文本处理
                 out.append(_esc_text(s[i:]))
                 break
-            out.append("$" + s[i + 1:j].strip() + "$")
+            inner = s[i + 1:j].strip()
+            if inner:
+                out.append("$" + _safe_math(inner) + "$")
+            else:
+                # 空数学段（`$ $`）必须拦住：两个相邻的 $ 会被 TeX 读成 $$（行间公式），
+                # 于是报 "Display math should end with $$"。当字面量处理最安全。
+                out.append(_esc_text(s[i:j + 1]))
             i = j + 1
             continue
         m = _MATHISH.match(s, i)
         if m:
             head, body, tail = _split_punct(m.group(0))
             if _looks_math(body):
-                out.append(_esc_text(head) + "$" + body + "$" + _esc_text(tail))
+                out.append(_esc_text(head) + "$" + _safe_math(body) + "$"
+                           + _esc_text(tail))
             else:
                 out.append(_esc_text(m.group(0)))
             i = m.end()
@@ -196,6 +301,12 @@ def check_tex(src: str) -> list[str]:
     body_nodollar = body.replace(r"\$", "")
     if body_nodollar.count("$") % 2:
         problems.append(f"$ 不成对（{body_nodollar.count('$')} 个）")
+    # 注意：`$$` 本身**不是**错误 —— 两个相邻的行内数学段（`$a$`+`$b$`）拼出来就是
+    # `$a$$b$`，TeX 认它是「行内 a 后面跟行内 b」，实测能编译（/tmp/textest/t2.tex）。
+    # 真正会出事的是**空数学段**：`$ $` 产出的裸 `$$` 才会被读成行间公式。
+    n_empty = sum(1 for x in re.findall(r"\$([^$]*)\$", body_nodollar) if not x.strip())
+    if n_empty:
+        problems.append(f"有 {n_empty} 个空数学段（$ $），会被 TeX 读成行间公式 $$")
     depth = 0
     for ch in body.replace(r"\{", "").replace(r"\}", ""):
         if ch == "{":
@@ -431,6 +542,19 @@ def main(argv=None) -> int:
         cuts = detect_cuts(vid, sigma=args.sigma)
     # 去掉落在文档外的切点
     cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
+
+    # 把切点落盘，供重复调用复用（省掉重扫全片帧 —— 5.mp4 是 62195 帧 / 约 15 分钟）。
+    #
+    # 为什么由这里写、而不是外面从日志里抠：切点是本函数算出来的，它自己落盘才是
+    # 唯一真源。run.sh 原来从 build1.log 里正则抠，而且只看 `硬切检测` 之后的
+    # **400 个字符** —— data/4、data/5 切点少（32 处约 200 字符）时侥幸够用，
+    # data/6 有 100 处切点、那一行 18532 字符，于是只抠出 55 个，
+    # 触发 assert 直接炸掉。上限这种东西不该出现在解析里。
+    try:
+        (d / "cuts.json").write_text(json.dumps(cuts), encoding="utf-8")
+        print(f"  切点已缓存 -> {d/'cuts.json'}（{len(cuts)} 处）")
+    except OSError as e:
+        print(f"  ⚠️ 切点缓存写失败（不影响本次生成）：{e}")
 
     segments = assign_segments(lines, cuts, duration, gap=args.merge_gap)
     title = args.title or "高等数学 2.0 · 第一讲（%s）" % d.name

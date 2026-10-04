@@ -69,35 +69,41 @@ fi
 # ─────────────────────────────────────────────────────────── 5 档1
 if ! skip 5; then
   say "5/6 档1：素材稿（确定性，不用 LLM）"
-  "$PY" -u src/build_tex.py "$V" --out "$V/notes.tex" > "$V/logs/build1.log" 2>&1
-  tail -4 "$V/logs/build1.log"
+  # 第 5 步为什么要跑两遍 build_tex：第一遍不带 --cuts，它会重扫全片帧做硬切检测
+  # 并把结果落盘成 cuts.json —— 这是整步唯一的慢环节（5.mp4 是 62195 帧 / 约 15 分钟）；
+  # 第二遍带上切点，秒级出稿。**已经有缓存就别再扫了。**
+  if [[ -f "$V/cuts.json" ]]; then
+    echo "  已有切点缓存，跳过重扫全片帧（下面复用切点那一遍生成 notes.tex）"
+  else
+    "$PY" -u src/build_tex.py "$V" --out "$V/notes.tex" > "$V/logs/build1.log" 2>&1
+    tail -4 "$V/logs/build1.log"
+  fi
 fi
 
-# 硬切点缓存：不缓存的话每次都要重扫全部帧（5.mp4 是 62195 帧 / 约 15 分钟）
+# 硬切点缓存：不缓存的话每次都要重扫全部帧（5.mp4 是 62195 帧 / 约 15 分钟）。
+# 切点由第 5 步的 build_tex.py 自己落盘 —— 它是算出切点的地方，是唯一真源。
+# 这里只读，不再从 build1.log 里正则抠：抠日志那段曾因为窗口只开 400 字符，
+# 在 100 处切点的 6.mp4 上只解析出 55 个而 assert 崩溃。
 if [[ ! -f "$V/cuts.json" ]]; then
-  say "缓存硬切点 -> $V/cuts.json"
-  "$PY" - "$V" <<'PYEOF'
-import re, pathlib, json, sys
-V = sys.argv[1]
-seg = pathlib.Path(V + '/logs/build1.log').read_text(errors='ignore')
-i = seg.index('硬切检测'); seg = seg[i:i+400]
-n = int(re.search(r'->\s*(\d+)\s*处', seg).group(1))
-cuts = [float(x) for x in re.findall(r'([\d.]+)s', seg.split('\n', 1)[1])][:n]
-assert len(cuts) == n, '切点解析出 %d 个，日志说 %d 个' % (len(cuts), n)
-pathlib.Path(V + '/cuts.json').write_text(json.dumps(cuts))
-print('%d 处切点：%s' % (n, ', '.join('%.0fs' % c for c in cuts)))
-PYEOF
+  echo "❌ 没找到 $V/cuts.json —— 第 5 步会生成它，请先跑第 5 步。" >&2
+  exit 1
 fi
 CUTS=$("$PY" -c "import json;print(','.join(map(str,json.load(open('$V/cuts.json')))))")
-echo "复用切点 $(wc -c <<<"$CUTS") 字节"
+echo "复用切点：$(wc -c <<<"$CUTS") 字节"
 
 if ! skip 5; then
   say "档1 重跑（复用切点，秒级）"
   "$PY" -u src/build_tex.py "$V" --out "$V/notes.tex" --cuts "$CUTS" \
       > "$V/logs/build1.log" 2>&1
   tail -3 "$V/logs/build1.log"
-  "$TECTONIC" -X compile "$V/notes.tex" --outdir "$V/build" >/dev/null 2>&1 \
-      && echo "✅ $V/build/notes.pdf"
+  # tectonic **不会自己建输出目录**（报 error: output directory ... does not exist），
+  # 而这一步的报错原来被 >/dev/null 2>&1 吞掉，于是全新目录上编译静默失败、只有
+  # data/4、data/5 因为目录是以前留下的才碰巧能出 PDF。
+  mkdir -p "$V/build"
+  "$TECTONIC" -X compile "$V/notes.tex" --outdir "$V/build" \
+      > "$V/logs/tex1.log" 2>&1 \
+      && echo "✅ $V/build/notes.pdf" \
+      || { echo "❌ tectonic 编译失败，看 $V/logs/tex1.log"; tail -5 "$V/logs/tex1.log"; }
 fi
 
 # ─────────────────────────────────────────────────────────── 6 档2
