@@ -134,7 +134,8 @@ else
 fi
 
 echo
-echo "  ── 视觉前处理（队友链路 + 早期探索模块）──"
+echo "  ── 视觉前处理（队友链路 + 已归档的早期探索模块）──"
+echo "     标"已归档"的三项在 archive/ 下，只做回归验证，不属于主链路"
 
 # board_timeline：YOLOE 掩码 + DBNet 行检测
 [ -n "$FRAMES" ] && run_t "board_timeline（YOLOE+DBNet）" 900 "$TMP/tl.log" \
@@ -145,11 +146,11 @@ echo "  ── 视觉前处理（队友链路 + 早期探索模块）──"
 [ -n "$FRAMES" ] && run_t "detect_board（含 MobileCLIP）" 600 "$TMP/db.log" \
   "$PY" src/detect_board.py "$FRAMES" --json "$TMP/boards.json"
 
-[ -n "$FRAMES" ] && run_t "compose_board（多帧中位数融合）" 600 "$TMP/cb.log" \
-  "$PY" src/compose_board.py "$FRAMES" --start 0 --end 6 --out "$TMP/clean.png"
+[ -n "$FRAMES" ] && run_t "compose_board（已归档）" 600 "$TMP/cb.log" \
+  "$PY" archive/compose_board.py "$FRAMES" --start 0 --end 6 --out "$TMP/clean.png"
 
-[ -n "$FRAMES" ] && run_t "segment_board（按内容切段）" 600 "$TMP/sb.log" \
-  "$PY" src/segment_board.py "$FRAMES" --out "$TMP/seg"
+[ -n "$FRAMES" ] && run_t "segment_board（已归档）" 600 "$TMP/sb.log" \
+  "$PY" archive/segment_board.py "$FRAMES" --out "$TMP/seg"
 
 echo
 echo "  ── 语音与文字识别 ──"
@@ -160,8 +161,8 @@ echo "  ── 语音与文字识别 ──"
 
 # extract_frames 需要 asr.json
 if [ -f "$TMP/asr.json" ]; then
-  run_t "extract_frames（ffmpeg 抽帧+融合）" 600 "$TMP/ex.log" \
-    "$PY" src/extract_frames.py "$CLIP" --asr "$TMP/asr.json" --out "$TMP/ex"
+  run_t "extract_frames（已归档）" 600 "$TMP/ex.log" \
+    "$PY" archive/extract_frames.py "$CLIP" --asr "$TMP/asr.json" --out "$TMP/ex"
 else
   skip "extract_frames（没有 asr.json）"
 fi

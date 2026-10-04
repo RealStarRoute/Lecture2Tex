@@ -303,6 +303,42 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 """
 
 
+def load_segments(data_dir, cuts=None, merge_gap: float = 60.0):
+    """载入「档1 的产物」并切成片段，返回 (segs, asr)。
+
+    ⚠️ 重复实验脚手架（`eval/repeat_tier2.py`）**必须走这里**，不能自己再实现
+       一遍。否则「冻结档1输入、只测档1→档2」就只是口头保证 —— 两边的片段
+       切法（keep 过滤、cuts 过滤、gap 合并）可能悄悄分叉，测出来的就不是
+       同一个东西了。
+
+    cuts=None 时会去 data_dir 里找第一个 *.mp4 自动检测硬切点。
+    """
+    d = Path(data_dir)
+    asr = json.loads((d / "asr.json").read_text(encoding="utf-8"))
+    lines = json.loads((d / "ocr.json").read_text(encoding="utf-8"))["lines"]
+    box = {}
+    if (d / "lines.json").exists():
+        for r in json.loads((d / "lines.json").read_text(encoding="utf-8"))["lines"]:
+            box[r["id"]] = r.get("bbox_native")
+    rows = []
+    for r in lines:
+        # 与档1（build_tex）保持一致：refine_lines 判掉的行（水印/播放器 UI/
+        # 重复行）不能喂给模型。原来档1 有这句、档2 漏了。
+        if not r.get("keep", True):
+            continue
+        r = dict(r)
+        r["bbox_native"] = box.get(r["id"]) or [0, 0, 0, 0]
+        rows.append(r)
+    duration = float(asr.get("duration") or 0.0)
+
+    if cuts is None:
+        vid = next(d.glob("*.mp4"), None)
+        cuts = (detect_cuts(vid) if vid else [])
+    cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
+    segs = assign_segments(rows, cuts, duration, gap=merge_gap)
+    return segs, asr
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="档 2：LLM 把素材稿写成真笔记")
     ap.add_argument("data_dir")
@@ -323,31 +359,10 @@ def main(argv=None) -> int:
     ap.add_argument("--compile", action="store_true", help="跑完调 tectonic 编译")
     args = ap.parse_args(argv)
 
-    d = Path(args.data_dir)
-    asr = json.loads((d / "asr.json").read_text(encoding="utf-8"))
-    lines = json.loads((d / "ocr.json").read_text(encoding="utf-8"))["lines"]
-    box = {}
-    if (d / "lines.json").exists():
-        for r in json.loads((d / "lines.json").read_text(encoding="utf-8"))["lines"]:
-            box[r["id"]] = r.get("bbox_native")
-    rows = []
-    for r in lines:
-        # 与档1（build_tex）保持一致：refine_lines 判掉的行（水印/播放器 UI/
-        # 重复行）不能喂给模型。原来档1 有这句、档2 漏了。
-        if not r.get("keep", True):
-            continue
-        r = dict(r)
-        r["bbox_native"] = box.get(r["id"]) or [0, 0, 0, 0]
-        rows.append(r)
-    duration = float(asr.get("duration") or 0.0)
-
+    cuts = None
     if args.cuts:
         cuts = [float(x) for x in args.cuts.split(",") if x.strip()]
-    else:
-        vid = next(d.glob("*.mp4"), None)
-        cuts = (detect_cuts(vid) if vid else [])
-    cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
-    segs = assign_segments(rows, cuts, duration, gap=args.merge_gap)
+    segs, asr = load_segments(args.data_dir, cuts=cuts, merge_gap=args.merge_gap)
 
     system, user_template = load_prompt(args.prompt_file)
     print("=" * 70)

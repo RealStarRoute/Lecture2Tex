@@ -63,11 +63,12 @@
 | **`src/ocr_paddle.py`** | **OCR 模块**（PaddleOCR-VL-1.6 封装）。✅ 已实测跑通，用法见 `环境搭建.md` §7.2 |
 | **`src/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `环境搭建.md` §7.1、§7.5 |
 | **`src/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `环境搭建.md` §3.5 |
-| **`src/compose_board.py`** | **多帧时序累积**：把同一块板的多帧拼成一张干净图，**抹掉老师**。逐像素取可见帧中位数 + inpaint。✅ 已实测跑通，见 `黑板与幻灯片识别方案.md` §3.7 |
-| **`src/extract_frames.py`** | ⭐ **按 ASR 时间戳抽帧**：每个语音片段出一张拼干净的黑板图。112 段 → 112 张，覆盖全片。✅ 已实测跑通，见 `黑板与幻灯片识别方案.md` §3.8 |
-| **`src/segment_board.py`** | ⭐⭐ **按内容切段**（推荐）：先按内容相似度找板书状态边界，再段内融合。切段点准确落在「开始写字」「擦黑板」上。484s → 40 段，每段带时间区间。✅ 已实测跑通，见 `黑板与幻灯片识别方案.md` §3.9 |
+| `archive/compose_board.py` | 🗄 **已归档**。早期方案：多帧时序累积把板拼干净、抹掉老师。已被 `board_timeline` 取代，见 `archive/README.md` |
+| `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。已被 `board_lines_batch` 取代，见 `archive/README.md` |
+| `archive/segment_board.py` | 🗄 **已归档**。早期方案：按内容切段。已被 `board_lines_batch` 取代，见 `archive/README.md` |
 | **`src/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
+| **`eval/repeat_tier2.py`** | ⭐ **档1→档2 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `运行流程.md` §8 |
 | **`eval/asr_terms.py`** | **ASR 术语召回评测**。⭐ 改 ASR 之前先跑它——`--hotwords` 把术语召回从 **25% 提到 98%** 就是靠它量出来的，见 `环境搭建.md` §7.8 |
 | `test_env.py` | 环境配好后跑这个自检 |
 

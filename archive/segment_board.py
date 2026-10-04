@@ -40,10 +40,17 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass, field
+import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+# ⚠️ 本文件已归档到 archive/，不再属于主链路（见 archive/README.md）。
+#    board_timeline.py + board_lines_batch.py 已取代它的功能。
+#    下面这行是因为它原来靠「以 src/ 为脚本目录运行」才能 import detect_board，
+#    移到 archive/ 之后 sys.path[0] 变成了 archive/，得自己把 src/ 加回来。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from detect_board import BoardDetector
 from compose_board import order_points, chalk_mask
