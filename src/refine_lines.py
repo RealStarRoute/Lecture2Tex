@@ -228,6 +228,10 @@ def main(argv=None) -> int:
     ap.add_argument("--vis-ncc", type=float, default=0.72,
                     help="视觉 NCC >= 此值判为同内容（默认 0.72）")
     ap.add_argument("--dry-run", action="store_true", help="只打印诊断，不写文件")
+    ap.add_argument("--prune", action="store_true",
+                    help="清理：删掉被剔除的行图，并把 lines.json/ocr.json 精简成"
+                         "只剩保留的行（被剔除的审计信息收进顶层 `dropped` 字段，"
+                         "不丢信息）")
     ap.add_argument("--only-id", default=None, help="只处理这些 id，逗号分隔（调试）")
     args = ap.parse_args(argv)
 
@@ -374,6 +378,28 @@ def main(argv=None) -> int:
         od["kept_ids"] = [rows[i]["id"] for i in kept]
         ocr_p.write_text(json.dumps(od, ensure_ascii=False, indent=2),
                          encoding="utf-8")
+        # ── --prune：删掉被剔除的行图，并把两个表精简成只剩保留的行 ──
+        if args.prune:
+            dropped = [r for r in rows if not r.get("keep")]
+            for r in dropped:
+                f = lines_dir / r["image"]
+                if f.exists():
+                    f.unlink()
+            keep_rows = [r for r in rows if r.get("keep")]
+            tbl["lines"] = keep_rows
+            tbl["dropped"] = dropped          # 审计信息保留在顶层，不丢
+            tbl["n_lines"] = len(keep_rows)
+            tbl_p.write_text(json.dumps(tbl, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+            d_ids = {d["id"] for d in dropped}
+            od["lines"] = [r for r in od.get("lines", []) if r["id"] not in d_ids]
+            od["n_lines"] = len(od["lines"])
+            od["dropped"] = [{"id": d["id"], "reason": d.get("drop_reason")}
+                             for d in dropped]
+            ocr_p.write_text(json.dumps(od, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+            print(f"\n  [--prune] 删掉 {len(dropped)} 张被剔除的行图，"
+                  f"两张表精简为 {len(keep_rows)} 行（审计信息收进 dropped 字段）")
         print(f"\n  已更新 {tbl_p}")
         print(f"  已更新 {ocr_p}")
         print(f"  ===== 最终 {len(kept)} 行板书 =====")

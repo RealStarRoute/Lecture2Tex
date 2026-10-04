@@ -96,7 +96,9 @@ def main(argv=None) -> int:
             n_empty += 1
         out_rows.append({
             "id": r["id"], "image": r["image"],
-            "t_first": r.get("t_first"), "t_picked": r.get("t_picked"),
+            "t_first": r.get("t_first"), "t_last": r.get("t_last"),
+            "t_picked": r.get("t_picked"),
+            "present_frac": r.get("present_frac"),
             "w": r.get("w"), "h": r.get("h"), "quality": r.get("quality"),
             "text": text,
         })
