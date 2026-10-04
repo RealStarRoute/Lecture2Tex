@@ -234,9 +234,10 @@ def run_segment(video: Path, t0: float, t1: float, seg_dir: Path,
             "--start", str(t0), "--end", str(t1),
             "--outdir", str(boards_out),
             "--expect-panels", str(args.expect_panels),
-            "--topk", str(args.topk),
+            "--topk", str(args.topk_eff),
             "--work-width", str(args.work_width),
-            "--yolo-weights", str(args.yolo_weights)]
+            "--yolo-weights", str(args.yolo_weights),
+            "--topk-spread" if args.topk_spread else "--no-topk-spread"]
     if args.segment_frames > 0:
         cmd1 += ["--frames", str(args.segment_frames)]
     else:
@@ -324,7 +325,13 @@ def main(argv=None) -> int:
     ap.add_argument("--no-global-firstseen", dest="global_firstseen",
                     action="store_false")
 
-    ap.add_argument("--topk", type=int, default=3, help="每块板保留几张候选照片")
+    ap.add_argument("--topk", type=int, default=0,
+                    help="每块板保留几张候选照片。0=自动（段长/20s，至少 3）。"
+                         "为什么按段长走：候选照片的时间跨度只有约 20s，"
+                         "400s 的段配 topk=3 等于只看了 3%% 的视频 —— 见文件头。")
+    ap.add_argument("--topk-spread", action="store_true", default=True,
+                    help="透传给 m3_boards 的 --topk-spread（默认开）：候选按时间分桶取")
+    ap.add_argument("--no-topk-spread", dest="topk_spread", action="store_false")
     ap.add_argument("--expect-panels", type=int, default=1,
                     help="预期几块板。直播间那种一整块黑板用 1（默认）；"
                          "四块拼接的黑板用 4。")
@@ -370,6 +377,9 @@ def main(argv=None) -> int:
         print("[错误] 视频太短或时长读不到")
         return 2
 
+    # topk=0 表示自动：候选照片的时间跨度约 20s，所以每 20s 至少留一张
+    args.topk_eff = args.topk if args.topk > 0 else max(3, int(round(args.segment / 20.0)))
+
     only = None
     if args.only_seg:
         only = {int(x) for x in str(args.only_seg).split(",") if x.strip()}
@@ -378,7 +388,10 @@ def main(argv=None) -> int:
     print(f"视频    : {video}   {native_wh[0]}x{native_wh[1]}   时长 {duration:.1f}s")
     print(f"分段    : {len(bounds)} 段，每段 {args.segment:.0f}s")
     print(f"去重    : 归一化本地框 IoU>={args.iou}  且  视觉 NCC>={args.ncc}")
-    print(f"板数    : 预期 {args.expect_panels} 块    每板候选 {args.topk} 张")
+    print(f"板数    : 预期 {args.expect_panels} 块    "
+          f"每板候选 {args.topk_eff} 张"
+          f"（{'时间分桶' if args.topk_spread else '按画质取前 K'}，"
+          f"约每 {args.segment/max(1,args.topk_eff):.0f}s 一张）")
     print("=" * 72)
 
     global_fs = None
@@ -395,7 +408,8 @@ def main(argv=None) -> int:
         seg_dir = tmp / f"seg_{k:03d}"
         sig_p = seg_dir / "seg_sig.json"
         sig = {"video": video.name, "size": video.stat().st_size,
-               "t0": t0, "t1": t1, "topk": args.topk,
+               "t0": t0, "t1": t1, "topk": args.topk_eff,
+               "topk_spread": bool(args.topk_spread),
                "expect_panels": args.expect_panels,
                "work_width": args.work_width,
                "frame_interval": args.frame_interval,
@@ -506,7 +520,8 @@ def main(argv=None) -> int:
 
     tbl = {
         "video": str(video), "duration": duration,
-        "params": {"segment": args.segment, "topk": args.topk,
+        "params": {"segment": args.segment, "topk": args.topk_eff,
+                   "topk_spread": bool(args.topk_spread),
                    "expect_panels": args.expect_panels,
                    "work_width": args.work_width, "iou": args.iou, "ncc": args.ncc,
                    "pipeline": "m3_boards.py + m3_lines.py（队友实现，按段驱动）"},

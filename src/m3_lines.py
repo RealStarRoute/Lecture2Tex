@@ -356,6 +356,15 @@ def main() -> int:
                     default=str(Path.home() / "venvs/paddle_det/bin/python"))
     # 队友原版默认是同目录的 dbnet_detect.py；本仓库把它作为队友原始件存档在
     # yolo26/reference/ 下（见该目录 README），所以默认指过去。
+    ap.add_argument("--crop-source", choices=("clean", "candidate"), default="candidate",
+                    help="行图从哪张图裁。candidate（默认）=从**检测到这一行的那张候选照片**裁；"
+                         "clean=一律从 board_XX_clean.png（唯一最佳帧）裁（原行为）。"
+                         "原行为会让「不在最佳帧上」的内容裁出空白 —— 见裁剪处的长注释。")
+    ap.add_argument("--quantize-scope", choices=("photo", "global"), default="photo",
+                    help="行带量化的作用范围。photo（默认）=每张候选照片各自量化；"
+                         "global=把全部候选照片的框叠在一张掩模上量化（原行为）。"
+                         "为什么改成 photo：global 会让不同时刻写的内容互相挤占行带 —— "
+                         "见 quantize 调用处的长注释。")
     ap.add_argument("--det-helper",
                     default=str(Path(__file__).resolve().parent.parent
                                / "yolo26/reference/dbnet_detect.py"))
@@ -431,6 +440,20 @@ def main() -> int:
                                            flags=cv2.INTER_NEAREST)
         print(f"\n[板{bi}] {W}x{H}  候选 {len(b['candidates'])} 张")
 
+        # 量化参数只写一处，photo / global 两种范围共用
+        def _quantize(items: list[dict], bgr):
+            return quantize_lines(items, bgr, thr_ratio=args.band_thr_ratio,
+                                  min_gap_ratio=args.band_min_gap_ratio,
+                                  min_h=args.min_line_height // 2,
+                                  max_hgap_ratio=args.band_max_hgap_ratio,
+                                  pad=args.band_pad,
+                                  max_h_factor=args.band_max_height_factor,
+                                  band_pad_y=args.band_pad_y,
+                                  min_band_ratio=args.band_min_height_ratio,
+                                  grow_to_ink=args.band_grow_to_ink,
+                                  allow_overlap=args.band_allow_overlap,
+                                  band_max_grow_ratio=args.band_max_grow_ratio)
+
         # ---- ⑤ 逐候选检测 + ⑥ 照片内清理 ----
         per_cand: list[list[dict]] = []
         for c in b["candidates"]:
@@ -465,9 +488,16 @@ def main() -> int:
                                   frame=c["frame"], t_cand=c["time"], occlusion=c["occlusion"],
                                   sharpness=round(sharp, 1), quality=quality,
                                   vis=visual_key(crop)))
+            n_pre_q = len(items)
+            if args.quantize and args.quantize_scope == "photo" and items:
+                items = _quantize(items, img)
+                q_note = f"，行带量化 {n_pre_q}→{len(items)}"
+            else:
+                q_note = ""
             per_cand.append(items)
             print(f"    {c['file']}: 检出→过滤后 {len(polys) if items else 0}  "
                   f"（形状丢弃 {drop_shape}，合并后 {n_before}，包含去重后 {len(items)}）"
+                  f"{q_note}"
                   f"  遮挡 {c['occlusion'] * 100:.1f}%  清晰度 {c['sharpness']:.0f}")
 
         flat = [it for items in per_cand for it in items]
@@ -513,22 +543,27 @@ def main() -> int:
         print(f"    去重：合并 {dup_merges} 个、灰色地带 {dup_gray} 个、保留 {len(kept)} 行")
 
         # ---- 量化成"一行一个框" ----
-        if args.quantize and kept:
+        #
+        # ⚠️ 与原实现的偏差（--quantize-scope photo，默认）：
+        #
+        # 原实现在**跨照片去重之后**把全部候选照片的框叠在同一张掩模上量化。
+        # 板面 1600x867、行高中位 88px，竖着只塞得下约 10 条带 —— 于是**不同时刻**
+        # 写的内容被硬压进同一批行带，互相挤占。
+        #
+        # 实测 data/5 第 1200~1600s 段（20 张候选铺满整段）：
+        #     候选合计 181 个框 → 跨照片去重保留 115 行 → 行带量化 115 个框 → 10 行
+        # 一步砍掉 91%，而段尾 1439~1488s 的复合映射公式 (f∘g)(x)=f[g(x)] 就在被砍掉的那部分。
+        #
+        # 为什么按单张照片量化才对：**一张照片里板面是一个连贯状态**，行结构是真实的；
+        # 不同时刻的照片之间，同一条 y 带上是**不同的内容**，合并它们没有依据。
+        # 所以改成 ⑤ 里逐照片量化 → 再跨照片去重（去重的判据本来就是几何+视觉，
+        # 不依赖量化）。--quantize-scope global 可退回原行为。
+        if args.quantize and args.quantize_scope == "global" and kept:
             before = len(kept)
             board_clean = cv2.imread(str(indir / f"board_{bi:02d}_clean.png"))
-            kept = quantize_lines(kept, board_clean, thr_ratio=args.band_thr_ratio,
-                                  min_gap_ratio=args.band_min_gap_ratio,
-                                  min_h=args.min_line_height // 2,
-                                  max_hgap_ratio=args.band_max_hgap_ratio,
-                                  pad=args.band_pad,
-                                  max_h_factor=args.band_max_height_factor,
-                                  band_pad_y=args.band_pad_y,
-                                  min_band_ratio=args.band_min_height_ratio,
-                                  grow_to_ink=args.band_grow_to_ink,
-                                  allow_overlap=args.band_allow_overlap,
-                                  band_max_grow_ratio=args.band_max_grow_ratio)
+            kept = _quantize(kept, board_clean)
             hs = [it["bbox"][3] - it["bbox"][1] for it in kept]
-            print(f"    行带量化：{before} 个框 → {len(kept)} 行"
+            print(f"    行带量化(全局)：{before} 个框 → {len(kept)} 行"
                   f"（行高中位 {np.median(hs):.0f}px）")
 
         # ---- ⑨ t_first（书写顺序）----
@@ -545,8 +580,13 @@ def main() -> int:
                     it["first_frame"] = fi
                     t_first = times[fi] if fi < len(times) else None
             it["t_first"] = t_first
-            # 最终像素来源：该板的 clean 图（最清晰 + 无老师）
-            it["board_img_file"] = f"board_{bi:02d}_clean.png"
+            # 最终像素来源。原实现一律用 clean 图（该板最清晰、无老师的那一帧），
+            # 但候选照片**也已经用中值补过遮挡**（见 m3_boards 的 comp[prec] = med_rect[prec]），
+            # 所以改从"检测到这一行的那张候选照片"取像素，信息只会更多不会更少。
+            if args.crop_source == "candidate" and it.get("cand_file"):
+                it["board_img_file"] = it["cand_file"]
+            else:
+                it["board_img_file"] = f"board_{bi:02d}_clean.png"
             _ = board_img
         all_lines.extend(kept)
 
@@ -564,9 +604,25 @@ def main() -> int:
     print(f"\n[⑨] 共 {len(all_lines)} 行，按书写顺序编号")
 
     table = []
+    # ⚠️ 与原实现的偏差（--crop-source candidate，默认）：
+    #
+    # 原实现这里一律读 board_XX_clean.png —— **整块板只有一帧的像素**。
+    # 候选照片只参与"检测"，不参与"取像素"。后果：任何**不在那一帧上**的内容，
+    # 即使候选照片检测到了、行带也切出来了，剪出来也是一张空白图。
+    #
+    # 实测 data/5 第 1200~1600s 段：把量化改成逐照片后行数 10 → 107，看似大好，
+    # 但 OCR 这 107 行里 1400~1600s 的那 10 行只出 7 个字符（几乎全空）
+    # —— 因为那段内容不在最佳帧上，裁的就是空白。**这才是内容丢失的真正根因**：
+    # 前面查到的候选照片覆盖不足（3%）和全局行带量化（115→10）都是它的上游表现。
+    #
+    # 改成从 it["cand_file"]（检测到该行的那张候选照片）裁，坐标系天然一致
+    # （所有候选都透视矫正到同一个 rect_size），且候选已补过遮挡。
+    # --crop-source clean 可退回原行为。
     for i, it in enumerate(all_lines, 1):
         bi = it["board"]
         img = cv2.imread(str(indir / it["board_img_file"]))
+        if img is None:                     # 候选图缺失时退回 clean 图
+            img = cv2.imread(str(indir / f"board_{bi:02d}_clean.png"))
         crop, box = crop_with_pad(img, it["bbox"], args.crop_pad)
         if crop.size == 0:
             continue

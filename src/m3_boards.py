@@ -370,6 +370,12 @@ def main() -> int:
     ap.add_argument("--expect-panels", type=int, default=4, help="预期几块板")
     ap.add_argument("--min-panel-area", type=float, default=0.02, help="板面积占画面比例下限")
     ap.add_argument("--topk", type=int, default=3, help="每块板保存几张候选照片（供跨照片去重）")
+    ap.add_argument("--topk-spread", action="store_true", default=True,
+                    help="候选照片按时间分桶取（每桶一张），而不是按画质取前 K 张。"
+                         "默认开。原实现取前 K 张会退化成几个相邻帧、覆盖不了整段，"
+                         "段内后写的内容会整段丢失 —— 见候选选择处的长注释。")
+    ap.add_argument("--no-topk-spread", dest="topk_spread", action="store_false",
+                    help="退回原行为（按画质取前 K 张），用于复现队友的原始结果")
     ap.add_argument("--quad-pad", type=float, default=0.03,
                     help="板四边形向外扩张比例（给贴边文字留安全边，0 关闭）")
     ap.add_argument("--outdir", default="m3_out")
@@ -459,7 +465,50 @@ def main() -> int:
         cv2.imwrite(str(outdir / f"board_{bi:02d}_clean.png"), clean)
 
         # 另外保存 top-K 候选照片：跨照片去重需要"同一块板的多张照片"才有对象可比
-        order_idx = list(np.argsort(scores)[::-1][:max(1, args.topk)])
+        #
+        # ⚠️ 与原实现的唯一偏差（--topk-spread，默认开，可用 --no-topk-spread 关掉）：
+        #
+        # 原实现是 `argsort(scores)[::-1][:topk]`，即**按画质取前 K 张**。
+        # 问题是画质最好的帧天然是**相邻帧**（画面几乎一样），于是 K 张照片只覆盖
+        # 短短几秒。实测 data/5 第 1200~1600s 段（400s 长）：
+        #
+        #     候选1 t=1337.4s  候选2 t=1329.3s  候选3 t=1341.4s
+        #     → 覆盖 1329~1341s，400 秒里只看了 12 秒（3%）
+        #
+        # 后果：段中间和段尾写过擦过的内容**根本不在候选里**，直接丢失。
+        # 实测该段 400s 只出 10 行，而其中后段（1439~1488s）的「复合映射」公式
+        # (f∘g)(x)=f[g(x)]、fog:X→Z 全部没拿到；同一区域改用 80s 段就能拿到。
+        # 而且 --topk 调大到 12 也没用（实测 10 行 → 9 行），因为前 12 名还是挤在
+        # 同一 20 秒里 —— 这也说明这不是"取几张"的问题，是"取在哪"的问题。
+        #
+        # 所以这里改成：把整段按**时间**均分 K 个桶，每桶取该桶内画质最好的一张。
+        # 这样 K 张照片铺满整段。rank 仍按画质降序（rank1 依然是全场最佳帧），
+        # 保持 m3_lines.py 第⑧步"质量选优"的语义不变。
+        #
+        # 注意：桶宽 = 段长 / topk，要和候选照片反映的"板面状态"跨度同量级才有意义。
+        # 段长 400s、topk=3 时桶宽 133s，仍然粗 —— 所以 m3_batch.py 会按段长
+        # 自动把 topk 提到 段长/20s（见那边的 --topk 0=自动）。
+        k_top = max(1, args.topk)
+        if getattr(args, "topk_spread", False) and len(scores) > k_top:
+            if times is not None and len(times) == len(scores):
+                tv = np.asarray(times, dtype=np.float64)
+            else:
+                tv = np.arange(len(scores), dtype=np.float64)
+            # scores 是普通 list，索引前先转成 ndarray
+            sa = np.asarray(scores, dtype=np.float64)
+            edges = np.linspace(tv[0], tv[-1] + 1e-6, k_top + 1)
+            picked: list[int] = []
+            for a, b in zip(edges[:-1], edges[1:]):
+                sel = np.where((tv >= a) & (tv < b))[0]
+                if sel.size == 0:            # 空桶：退回到离桶心最近的那张
+                    sel = np.array([int(np.argmin(np.abs(tv - (a + b) / 2.0)))])
+                picked.append(int(sel[int(np.argmax(sa[sel]))]))
+            # 按画质降序，并去重（同一帧可能被相邻桶都选中，极端情况）
+            order_idx = sorted(set(picked), key=lambda i: -scores[i])
+            spread_note = f"时间分桶 {k_top} 桶，覆盖 {len(order_idx)} 个时刻"
+        else:
+            order_idx = list(np.argsort(scores)[::-1][:k_top])
+            spread_note = "按画质取前 K"
         cand_meta = []
         for rank, ci in enumerate(order_idx, 1):
             rect_i, prec_i, occ_i, sharp_i = rect_cache[ci]
@@ -528,7 +577,8 @@ def main() -> int:
     print(f"\n产出目录: {outdir.resolve()}")
     print("  overview_boards.png  板四边形总览（**先看这张**）")
     print("  board_XX_clean.png   每块板的干净照片（最佳帧 + 中值补遮挡）")
-    print(f"  board_XX_cand1..{args.topk}.png  每块板的候选照片（供第 ⑦ 步跨照片去重）")
+    print(f"  board_XX_cand1..{args.topk}.png  每块板的候选照片"
+          f"（供第 ⑦ 步跨照片去重；{'时间分桶' if args.topk_spread else '按画质取前 K'}）")
     print("  board_XX_median.png  该板的中值底板")
     print("  boards.json / first_seen.npy / report.txt")
     print(f"耗时 {time.time() - t_start:.1f}s")
