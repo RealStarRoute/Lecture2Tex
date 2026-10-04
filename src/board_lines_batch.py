@@ -40,6 +40,7 @@ import argparse
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -167,6 +168,101 @@ def video_duration(video: Path) -> float:
     return total / fps if fps > 0 else 0.0
 
 
+def _scan_warnings(text: str) -> list[str]:
+    """从内层输出里捞出降级/警告行（去重）。"""
+    raw = [ln.strip() for ln in (text or "").splitlines()
+           if ("[警告]" in ln or "[错误]" in ln or "回退" in ln or "失败" in ln)]
+    return list(dict.fromkeys(raw))
+
+
+def _print_warnings(warn: list[str], prefix: str = "      ") -> None:
+    if not warn:
+        return
+    print("%s⚠️ 内层有 %d 条降级/警告（可能影响行框质量）：" % (prefix, len(warn)))
+    for w in warn[:5]:
+        print("%s   %s" % (prefix, w[:110]))
+    if len(warn) > 5:
+        print("%s   …还有 %d 条" % (prefix, len(warn) - 5))
+
+
+def _load_rows(outdir: Path, t0: float, t1: float) -> list[dict]:
+    """读一个块目录里的 lines/lines.json，转成跨块去重用的行字典。"""
+    lines_json = outdir / "lines" / "lines.json"
+    if not lines_json.exists():
+        return []
+    rows = json.loads(lines_json.read_text(encoding="utf-8"))
+    out = []
+    for r in rows:
+        p = outdir / r["crop"]
+        if not p.exists():
+            continue
+        out.append({"src": str(p), "bbox_native": r["bbox_native"],
+                    "t_picked": r["t_picked"], "sharpness": r["sharpness"],
+                    "chunk": [t0, t1]})
+    return out
+
+
+def run_chunks(video: Path, specs: list[dict], extra: list[str]
+               ) -> dict[int, dict]:
+    """**一个子进程**跑完所有需要重跑的块。
+
+    specs: [{"t0":..,"t1":..,"outdir":Path}, ...]，索引即返回值里的键。
+
+    为什么要合并：`board_timeline.py` 每起一次都要读 YOLOE 权重、用 MobileCLIP
+    编码类名（`set_classes` 实测 6.6 秒）、再起一次 DBNet 子进程。
+    42 块的整片切割如果逐块起进程，这套开销就要付 42 遍。
+    合并成一个进程 + 进程内模型缓存后，实测三块省 20%。
+
+    返回 {索引: {"rows": [...], "warn": [...], "err": str|None}}
+    """
+    if not specs:
+        return {}
+    cl = Path(tempfile.mkdtemp(prefix="bl_chunks_")) / "chunks.json"
+    cl.write_text(json.dumps(
+        [{"start": s["t0"], "end": s["t1"], "outdir": str(s["outdir"])}
+         for s in specs], ensure_ascii=False), encoding="utf-8")
+
+    cmd = [sys.executable, str(SRC / "board_timeline.py"), str(video),
+           "--chunk-list", str(cl)]
+    cmd += extra
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+
+    # 内层每块前后打 @@CHUNK_BEGIN i / @@CHUNK_END i rc=N，
+    # 这样整段 capture 的 stdout 也能按块切分，把警告归到正确的块上。
+    out = (proc.stdout or "").splitlines()
+    blocks: dict[int, list[str]] = {}
+    cur = None
+    for ln in out:
+        if ln.startswith("@@CHUNK_BEGIN "):
+            cur = int(ln.split()[1])
+            blocks[cur] = []
+        elif ln.startswith("@@CHUNK_END "):
+            cur = None
+        elif cur is not None:
+            blocks[cur].append(ln)
+    if not blocks:
+        # 连标记都没有 → 内层整体崩了，把所有输出当错误抛出来
+        tail = ((proc.stderr or "") + (proc.stdout or ""))[-800:]
+        raise RuntimeError(f"批处理失败（退出码 {proc.returncode}），内层无块标记:\n{tail}")
+
+    res: dict[int, dict] = {}
+    for i, s in enumerate(specs):
+        body = "\n".join(blocks.get(i, []))
+        warn = _scan_warnings(body)
+        if i not in blocks:
+            res[i] = {"rows": [], "warn": warn,
+                      "err": "内层没有产出这一块的标记（该块被跳过）"}
+            continue
+        res[i] = {"rows": _load_rows(s["outdir"], s["t0"], s["t1"]),
+                  "warn": warn, "err": None}
+    try:
+        cl.unlink()
+        cl.parent.rmdir()
+    except Exception:
+        pass
+    return res
+
+
 def run_chunk(video: Path, outdir: Path, t0: float, t1: float,
               frames: int, extra: list[str], quiet: bool = True) -> list[dict]:
     """跑一个时间块的完整链路，返回该块切出的行。"""
@@ -187,29 +283,8 @@ def run_chunk(video: Path, outdir: Path, t0: float, t1: float,
     #    这些一旦发生，行框质量会明显变差，而外层只打印 "→ N 行"，
     #    用户完全无感（中间产物默认还被 rmtree 删掉）。
     #    所以这里扫一遍内层输出，把降级/警告捞出来报给用户。
-    warn = [ln.strip() for ln in (proc.stdout or "").splitlines()
-            if ("[警告]" in ln or "[错误]" in ln or "回退" in ln or "失败" in ln)]
-    if warn:
-        uniq = list(dict.fromkeys(warn))
-        print("      ⚠️ 内层有 %d 条降级/警告（可能影响行框质量）：" % len(uniq))
-        for w in uniq[:5]:
-            print("         %s" % w[:110])
-        if len(uniq) > 5:
-            print("         …还有 %d 条" % (len(uniq) - 5))
-
-    lines_json = outdir / "lines" / "lines.json"
-    if not lines_json.exists():
-        return []
-    rows = json.loads(lines_json.read_text(encoding="utf-8"))
-    out = []
-    for r in rows:
-        p = outdir / r["crop"]
-        if not p.exists():
-            continue
-        out.append({"src": str(p), "bbox_native": r["bbox_native"],
-                    "t_picked": r["t_picked"], "sharpness": r["sharpness"],
-                    "chunk": [t0, t1]})
-    return out
+    _print_warnings(_scan_warnings(proc.stdout))
+    return _load_rows(outdir, t0, t1)
 
 
 def main(argv=None) -> int:
@@ -232,6 +307,10 @@ def main(argv=None) -> int:
     ap.add_argument("--reuse", action="store_true", default=True,
                     help="复用已完成的块（默认开，可断点续跑）")
     ap.add_argument("--no-reuse", dest="reuse", action="store_false")
+    ap.add_argument("--no-batch", action="store_true",
+                    help="逐块起子进程（原行为）。默认会把所有要重跑的块合到"
+                         "一个进程里，模型只加载一次；代价是拿不到每块的单独耗时。"
+                         "要逐块计时或定位某一块的问题时用这个。")
     ap.add_argument("--keep-tmp", action="store_true", help="保留每块的中间产物")
     # 透传给 board_timeline.py 的参数。
     #
@@ -313,7 +392,20 @@ def main(argv=None) -> int:
         extra.append("--merge-fragments")
 
     # ---------- ① 逐块跑 ----------
+    # 分两趟：先判定哪些块能复用、哪些要重跑，再把要重跑的块**合到一个
+    # board_timeline 进程**里跑完。
+    #
+    # 为什么要合并：board_timeline 每起一次都要读 YOLOE 权重、并用 MobileCLIP
+    # 文本编码器把类名编成向量（set_classes 实测 6.6 秒），还要再起一次 DBNet
+    # 子进程。42 块的整片切割逐块起进程 = 这套完全相同的开销付 42 遍。
+    # 合成一个进程后模型走进程内缓存，实测三块省 20%。
+    #
+    # 代价：合批后**拿不到每块各自的耗时**（大家是一起跑完的），
+    #       只报总耗时。要逐块计时用 --no-batch。
     all_lines: list[dict] = []
+    todo: list[dict] = []
+    reuse_rows: dict[int, list[dict]] = {}
+
     for k, (t0, t1) in enumerate(bounds, 1):
         cdir = tmp / f"chunk_{k:03d}"
         marker = cdir / "lines" / "lines.json"
@@ -337,30 +429,68 @@ def main(argv=None) -> int:
                 print(f"  [{k}/{len(bounds)}] {t0:6.0f}~{t1:6.0f}s"
                       f"  参数变了，忽略旧缓存重跑")
         if reuse_ok:
-            rows = json.loads(marker.read_text(encoding="utf-8"))
-            got = []
-            for r in rows:
-                p = cdir / r["crop"]
-                if p.exists():
-                    got.append({"src": str(p), "bbox_native": r["bbox_native"],
-                                "t_picked": r["t_picked"],
-                                "sharpness": r["sharpness"], "chunk": [t0, t1]})
+            got = _load_rows(cdir, t0, t1)
+            reuse_rows[k] = got
             print(f"  [{k}/{len(bounds)}] {t0:6.0f}~{t1:6.0f}s  复用 → {len(got)} 行")
         else:
+            todo.append({"k": k, "t0": t0, "t1": t1, "cdir": cdir,
+                         "sig_p": sig_p, "sig": sig})
+
+    new_rows: dict[int, list[dict]] = {}
+
+    if todo and args.no_batch:
+        # 逐块子进程（保留原行为，便于定位某一块的问题 / 逐块计时）
+        for s in todo:
             t_start = time.time()
             try:
-                got = run_chunk(video, cdir, t0, t1, args.frames, extra)
+                got = run_chunk(video, s["cdir"], s["t0"], s["t1"],
+                                args.frames, extra)
             except RuntimeError as e:
-                print(f"  [{k}/{len(bounds)}] {t0:6.0f}~{t1:6.0f}s  ✗ {e}")
+                print(f"  [{s['k']}/{len(bounds)}] {s['t0']:6.0f}~{s['t1']:6.0f}s  ✗ {e}")
                 continue
             try:
-                sig_p.write_text(json.dumps(sig, ensure_ascii=False),
-                                 encoding="utf-8")
+                s["sig_p"].write_text(json.dumps(s["sig"], ensure_ascii=False),
+                                      encoding="utf-8")
             except Exception:
                 pass
-            print(f"  [{k}/{len(bounds)}] {t0:6.0f}~{t1:6.0f}s  → {len(got)} 行"
-                  f"   ({time.time()-t_start:.0f}s)")
-        all_lines.extend(got)
+            new_rows[s["k"]] = got
+            print(f"  [{s['k']}/{len(bounds)}] {s['t0']:6.0f}~{s['t1']:6.0f}s"
+                  f"  → {len(got)} 行   ({time.time()-t_start:.0f}s)")
+
+    elif todo:
+        print(f"\n  待跑 {len(todo)} 块 → 合到一个进程（模型只加载一次）")
+        t_all = time.time()
+        specs = [{"t0": s["t0"], "t1": s["t1"], "outdir": s["cdir"]} for s in todo]
+        try:
+            res = run_chunks(video, specs, extra)
+        except RuntimeError as e:
+            print(f"  ✗ 批处理整体失败：{e}")
+            res = {}
+        dt_all = time.time() - t_all
+        n_ok = 0
+        for i, s in enumerate(todo):
+            r = res.get(i, {"rows": [], "warn": [], "err": "批处理没有返回这一块"})
+            if r.get("err"):
+                print(f"  [{s['k']}/{len(bounds)}] {s['t0']:6.0f}~{s['t1']:6.0f}s"
+                      f"  ✗ {r['err']}")
+                continue
+            _print_warnings(r.get("warn") or [])
+            try:
+                s["sig_p"].write_text(json.dumps(s["sig"], ensure_ascii=False),
+                                      encoding="utf-8")
+            except Exception:
+                pass
+            got = r["rows"]
+            new_rows[s["k"]] = got
+            n_ok += 1
+            print(f"  [{s['k']}/{len(bounds)}] {s['t0']:6.0f}~{s['t1']:6.0f}s"
+                  f"  → {len(got)} 行")
+        if n_ok:
+            print(f"  ── {n_ok} 块合计 {dt_all:.0f}s"
+                  f"（平均 {dt_all/max(n_ok,1):.1f}s/块，合批后只有总耗时）")
+
+    for k, (t0, t1) in enumerate(bounds, 1):
+        all_lines.extend(reuse_rows.get(k) or new_rows.get(k) or [])
 
     if not all_lines:
         print("[错误] 一块都没切出内容")

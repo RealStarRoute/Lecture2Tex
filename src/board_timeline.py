@@ -195,6 +195,29 @@ def fill_holes(mask: np.ndarray) -> np.ndarray:
     return ((m | holes) > 0)
 
 
+# YOLOE 模型缓存：键是 (权重路径, 类名元组)。
+#
+# 为什么必须有这个缓存：`YOLOE(weights)` 要读权重，`set_classes(classes)` 还要用
+# MobileCLIP 文本编码器把类名编成向量 —— 实测 set_classes 单独一项就要 6.6 秒。
+# 而整片批量切割是按时间块反复调用的（一个 34 分钟的视频有 42 块），
+# 不缓存就是把这套完全相同的开销重复几十遍。
+#
+# 实测（data/5，42 块）：每块固定开销 19.4 秒，其中 13.6 分钟是 42 次重复加载，
+# 而真正处理 1260 帧只要 5.8 分钟。
+_YOLOE_CACHE: dict[tuple, object] = {}
+
+
+def _yoloe_cached(weights: str, classes: list[str]):
+    """取一个已 set_classes 的 YOLOE 模型，同一个 (权重, 类名) 只构建一次。"""
+    key = (str(weights), tuple(classes))
+    if key not in _YOLOE_CACHE:
+        from ultralytics import YOLOE
+        m = YOLOE(weights)
+        m.set_classes(classes)
+        _YOLOE_CACHE[key] = m
+    return _YOLOE_CACHE[key]
+
+
 def extract_board_person_masks(frames: list[np.ndarray], weights: str,
                                classes: list[str], conf: float = 0.25,
                                every: int = 3, max_frames: int = 10,
@@ -209,7 +232,7 @@ def extract_board_person_masks(frames: list[np.ndarray], weights: str,
     返回 (board_mask, person_mask, info) —— 都是 bool 数组，尺寸同 frames[0]。
     """
     try:
-        from ultralytics import YOLOE
+        import ultralytics  # noqa: F401
     except Exception as e:                                    # noqa: BLE001
         return None, None, f"未安装 ultralytics（{e}）"
 
@@ -218,8 +241,7 @@ def extract_board_person_masks(frames: list[np.ndarray], weights: str,
     person = np.zeros((h, w), bool)
 
     try:
-        model = YOLOE(weights)
-        model.set_classes(classes)
+        model = _yoloe_cached(weights, classes)
     except Exception as e:                                    # noqa: BLE001
         return None, None, f"加载 YOLOE 失败（{e}）"
 
@@ -836,6 +858,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--motion", default="euclidean",
                     choices=["translation", "euclidean", "affine"], help="ECC 运动模型")
     ap.add_argument("--outdir", default="board_tl_out", help="输出目录")
+    ap.add_argument("--chunk-list", default=None, metavar="JSON",
+                    help="批处理模式：一个 JSON 文件，内容是 "
+                         "[{\"start\":0,\"end\":50,\"frames\":30,\"outdir\":\"...\"}, ...]。"
+                         "在同一个进程里依次跑完所有块，"
+                         "YOLOE 权重与类名编码只做一次（整片批量切割用这个，"
+                         "比逐块起子进程快很多 —— 实测每块省约 10 秒）。"
+                         "配合 --video 使用，其余参数是所有块共用的默认值。")
     ap.add_argument("--no-lines", dest="lines", action="store_false",
                     help="跳过行切分（默认执行，产出写进 <outdir>/lines/）")
     ap.add_argument("--polarity", default="auto", choices=["auto", "light", "dark"],
@@ -1376,8 +1405,48 @@ def run(args) -> int:
     return 0
 
 
+def run_batch(args) -> int:
+    """批处理模式：在一个进程里依次跑完 chunk-list 里的所有时间块。
+
+    为什么要这样：`YOLOE(weights)` + `set_classes(classes)` 是**每块都要付一次**的
+    固定开销（实测每块 19.4 秒，其中 set_classes 单项 6.6 秒），
+    而整片批量切割会把一个视频切成几十块。逐块起子进程 = 把这套开销重复几十遍。
+
+    每块前后打 @@CHUNK_BEGIN / @@CHUNK_END 标记，
+    这样外层即使把整段 stdout 一起 capture，也能把警告按块归属。
+    """
+    specs = json.loads(Path(args.chunk_list).read_text(encoding="utf-8"))
+    if not isinstance(specs, list) or not specs:
+        print("[错误] chunk-list 必须是非空 JSON 数组")
+        return 2
+    print(f"[批处理] 共 {len(specs)} 块，模型只加载一次")
+    rc_all = 0
+    for i, sp in enumerate(specs):
+        args.start = float(sp.get("start", 0.0))
+        args.end = sp.get("end", None)
+        if args.end is not None:
+            args.end = float(args.end)
+        if "frames" in sp:
+            args.frames = int(sp["frames"])
+        if "outdir" in sp:
+            args.outdir = str(sp["outdir"])
+        print(f"@@CHUNK_BEGIN {i}", flush=True)
+        try:
+            rc = run(args)
+        except Exception as e:                                # noqa: BLE001
+            print(f"[错误] 块 {i} 异常：{type(e).__name__}: {e}")
+            rc = 1
+        print(f"@@CHUNK_END {i} rc={rc}", flush=True)
+        if rc != 0:
+            rc_all = rc
+    print(f"[批处理] 完成，{len(specs)} 块")
+    return rc_all
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "chunk_list", None):
+        return run_batch(args)
     return run(args)
 
 

@@ -350,8 +350,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="⑤~⑨：检测 / 清理 / 去重 / 选优 / 书写顺序输出")
     ap.add_argument("--indir", default="m3_out", help="m3_boards.py 的产出目录")
     ap.add_argument("--outdir", default="m3_lines")
-    ap.add_argument("--paddle-python", default=".venv_paddle/bin/python")
-    ap.add_argument("--det-helper", default="dbnet_detect.py")
+    # ⚠️ 队友原版默认是 .venv_paddle/bin/python（他 Windows 侧的相对路径）。
+    #    本仓库的 paddle 环境按 环境搭建.md §3.6 约定放 Linux 侧 ~/venvs/paddle_det。
+    ap.add_argument("--paddle-python",
+                    default=str(Path.home() / "venvs/paddle_det/bin/python"))
+    # 队友原版默认是同目录的 dbnet_detect.py；本仓库把它作为队友原始件存档在
+    # yolo26/reference/ 下（见该目录 README），所以默认指过去。
+    ap.add_argument("--det-helper",
+                    default=str(Path(__file__).resolve().parent.parent
+                               / "yolo26/reference/dbnet_detect.py"))
     ap.add_argument("--det-model", default="PP-OCRv5_mobile_det")
     ap.add_argument("--det-limit-side", type=int, default=1600)
     ap.add_argument("--det-thresh", type=float, default=0.3)
