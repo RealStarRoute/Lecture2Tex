@@ -342,17 +342,24 @@ def main(argv=None) -> int:
                              x["bbox_native"][1], x["bbox_native"][0]))
 
     # ---------- ④ 落盘 ----------
-    old = list(outdir.glob("line_*.png"))
-    for f in old:
-        f.unlink()
+    # 布局：图片一律放 <outdir>/lines/，image 字段带 "lines/" 前缀；
+    # 行表 <outdir>/lines.json 留在顶层。这样 refine_lines / ocr_lines 只要
+    # 拿 `lines_dir / r["image"]` 就能取到图，和 board_timeline.py 的
+    # `crop: "lines/xxx.png"` 口径一致。
+    #
+    # ⚠️ 原来是图片直接写到 outdir 顶层、image 只存裸文件名，建了 lines/ 却不用，
+    #    导致 data/4 和 data/5 两个数据集布局不一样（只能手工搬）。
     lines_dir = outdir / "lines"
     lines_dir.mkdir(exist_ok=True)
+    old = list(lines_dir.glob("line_*.png")) + list(outdir.glob("line_*.png"))
+    for f in old:                       # 后一项是清理旧布局的残留
+        f.unlink()
     manifest = []
     for i, k in enumerate(kept, 1):
         name = f"line_{i:04d}.png"
-        cv2.imwrite(str(outdir / name), k["img"])
+        cv2.imwrite(str(lines_dir / name), k["img"])
         manifest.append({
-            "id": i, "image": name,
+            "id": i, "image": f"lines/{name}",
             "t_first": k["t_first"], "t_picked": k["t_picked"],
             "bbox_native": [int(v) for v in k["bbox_native"]],
             "sharpness": k["sharpness"], "quality": round(k["q"], 1),
@@ -366,12 +373,12 @@ def main(argv=None) -> int:
         "n_geo_hits": n_geo, "n_vis_dups": n_vis,
         "lines": manifest}, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"\n  最终 {len(manifest)} 行 → {outdir.resolve()}/line_0001.png …")
+    print(f"\n  最终 {len(manifest)} 行 → {outdir.resolve()}/lines/line_0001.png …")
     print(f"  行表: {outdir.resolve()}/lines.json")
     print()
-    print("  %-16s %9s %9s %6s %8s" % ("文件", "t_first", "t_picked", "尺寸", "质量分"))
+    print("  %-24s %9s %9s %6s %8s" % ("文件", "t_first", "t_picked", "尺寸", "质量分"))
     for m in manifest:
-        print("  %-16s %8s %8s %6s %8.0f"
+        print("  %-24s %8s %8s %6s %8.0f"
               % (m["image"],
                  ("%.0fs" % m["t_first"]) if m["t_first"] is not None else "?",
                  ("%.0fs" % m["t_picked"]) if m["t_picked"] is not None else "?",
