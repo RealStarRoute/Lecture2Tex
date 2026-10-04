@@ -5,7 +5,7 @@
 ═══════════════════════════════════════════════════════════════════════
 `board_timeline.py` 每跑一次只产出**一个内容状态**：它把全片帧累积成一张图，
 DBNet 跑在「全片中值底板」上——而中值只反映**多数时间存在**的那个状态。
-实测 data/videos/4.mp4 全片只剩 3 行，但视频里黑板被写过、擦过、重写过多次，
+实测 data/4/4.mp4 全片只剩 3 行，但视频里黑板被写过、擦过、重写过多次，
 大部分内容都不在那 3 行里。
 
 队友的完整设计里，这一步是 `m3_boards.py` 产出**多张候选板图**
@@ -30,8 +30,8 @@ DBNet 跑在「全片中值底板」上——而中值只反映**多数时间存
   ⑤ 存 `line_0001.png` …（编号即书写顺序）+ `lines.json`
 
 用法：
-    python src/board_lines_batch.py data/videos/4.mp4 --outdir data/images/4_lines
-    python src/board_lines_batch.py data/videos/4.mp4 --outdir data/images/4_lines \\
+    python src/board_lines_batch.py data/4/4.mp4 --outdir data/4
+    python src/board_lines_batch.py data/4/4.mp4 --outdir data/4 \\
         --chunk 50 --frames 30
 """
 from __future__ import annotations

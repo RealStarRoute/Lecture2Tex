@@ -19,8 +19,8 @@
 两者分开存，任何一边重跑都不用重跑另一边。下游按 `id` join 即可。
 
 用法：
-    python src/ocr_lines.py data/images/4_lines
-    python src/ocr_lines.py data/images/4_lines --task ocr --limit 5   # 先试 5 张
+    python src/ocr_lines.py data/4
+    python src/ocr_lines.py data/4 --task ocr --limit 5   # 先试 5 张
 """
 from __future__ import annotations
 

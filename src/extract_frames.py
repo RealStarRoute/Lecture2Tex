@@ -25,10 +25,10 @@
 ----
     # 1) 先要 ASR 的时间戳
     python src/asr_whisper.py 讲座.mp4 --language zh \
-        --json data/videos/4.asr.json --srt data/videos/4.srt
+        --json data/4/asr.json --srt data/4/4.srt
 
     # 2) 按时间戳抽帧
-    python src/extract_frames.py 讲座.mp4 --asr data/videos/4.asr.json \
+    python src/extract_frames.py 讲座.mp4 --asr data/4/asr.json \
         --out data/images/4
 
 产出

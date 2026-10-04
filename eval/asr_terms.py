@@ -14,13 +14,13 @@
 用法
 ----
     # 1) 跑 ASR，导出纯文本
-    python src/asr_whisper.py data/videos/4.mp4 --language zh --quiet > /tmp/a.txt
+    python src/asr_whisper.py data/4/4.mp4 --language zh --quiet > /tmp/a.txt
 
     # 2) 对比
-    python eval/asr_terms.py --ref data/videos/4.ref.txt --hyp /tmp/a.txt
+    python eval/asr_terms.py --ref data/4/4.ref.txt --hyp /tmp/a.txt
 
     # 3) 两个版本对比（如 默认 vs 加热词）
-    python eval/asr_terms.py --ref data/videos/4.ref.txt \
+    python eval/asr_terms.py --ref data/4/4.ref.txt \
         --hyp /tmp/default.txt --hyp2 /tmp/hotwords.txt
 """
 

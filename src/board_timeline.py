@@ -49,8 +49,8 @@
   行图渲染   回原始分辨率 → 逐行挑最清晰帧 → 多边形掩码隔离 + Otsu → USM → 放大
 
 用法：
-    python src/board_timeline.py data/videos/4.mp4 --outdir data/images/4_tl
-    python src/board_timeline.py data/videos/4.mp4 --outdir data/images/4_tl \
+    python src/board_timeline.py data/4/4.mp4 --outdir data/images/4_tl
+    python src/board_timeline.py data/4/4.mp4 --outdir data/images/4_tl \
         --line-method morph          # 没有 paddle 环境时用形态学行切分
 """
 from __future__ import annotations
@@ -417,7 +417,7 @@ def dbnet_lines(median_bgr: np.ndarray, board_mask, person_mask, args, outdir: P
     if args.panels > 0:
         # 手动指定分板数（诊断用）。--panels 1 = 不分板。
         # 【为什么需要】队友的"等分 4 块"是针对【四块板教室】的假设；
-        # 对单块板的特写视频（如 data/videos/4.mp4）会强行切成 4 条 210px 窄条，
+        # 对单块板的特写视频（如 data/4/4.mp4）会强行切成 4 条 210px 窄条，
         # 实测 DBNet 全图检出 8~9 个合格框，切成 4 条后只剩 5 个。
         if board_mask is not None and board_mask.any():
             ys, xs = np.where(board_mask)
@@ -485,7 +485,7 @@ def dbnet_lines(median_bgr: np.ndarray, board_mask, person_mask, args, outdir: P
             continue
         if person_mask is not None and args.person_filter < 1.0:
             # 【为什么这个过滤很危险】person_mask 是【跨帧并集】，覆盖老师出现过的
-            # 所有位置。实测 data/videos/4.mp4 上它盖住 **49% 的板面面积**
+            # 所有位置。实测 data/4/4.mp4 上它盖住 **49% 的板面面积**
             # （人∩板 = 44.2% 画面），所以"框内人占比 > 0.5 就丢"会误杀大量真行框：
             # 一次运行里 5 个框丢了 2 个。老师走动越多，这个过滤越伤。
             reg = person_mask[bb[1]:bb[3], bb[0]:bb[2]]
