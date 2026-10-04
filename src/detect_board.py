@@ -349,8 +349,16 @@ class BoardDetector:
 
         这是「多面板黑板」策略的最小实现：老师挡住左板时，自动选右板。
         更完整的方案（时序累积、关键帧选择）见 `黑板与幻灯片识别方案.md` §3。
+
+        ⚠️ 这会**重新跑一次 detect()**。批量处理时请直接用 pick_best(detect(x))，
+        否则每帧要推理两遍。
         """
-        bs = self.boards(image)
+        return self.pick_best(self.detect(image))
+
+    @staticmethod
+    def pick_best(boards: list[Board]) -> Board | None:
+        """从**已经检测好**的列表里挑最优板，不重新推理。"""
+        bs = [b for b in boards if b.is_board]
         if not bs:
             return None
         return sorted(bs, key=lambda b: (not b.is_clean, -b.area))[0]
@@ -420,9 +428,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import cv2
 
+        img_cache = None
         for f in files:
             boards = det.detect(str(f))
             all_out[str(f)] = [b.to_dict() for b in boards]
+            # 从已经检测好的列表里挑，不要再调 best_board()（那会重跑一遍推理）
+            best = det.pick_best(boards)
+
+            # ⚠️ --quiet 只该关掉打印，绝不能跳过裁剪。
+            # （之前 continue 放在裁剪之前，导致 --quiet 时一张图都不导出。）
+            if crop_dir and best is not None:
+                img_cache = cv2.imread(str(f))
+                if img_cache is not None:
+                    cv2.imwrite(str(crop_dir / ("%s_board.png" % f.stem)),
+                                best.crop(img_cache))
+
             if args.quiet:
                 continue
 
@@ -439,14 +459,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("  %-18s conf %.3f  框 [%.0f,%.0f,%.0f,%.0f]%s"
                       % (b.label, b.conf, *b.bbox, flag))
 
-            best = det.best_board(str(f))
             if best:
                 print("  → 送去 OCR 的板: %s (遮挡 %.1f%%, 面积 %d)"
                       % (best.label, best.occlusion * 100, best.area))
-                if crop_dir:
-                    img = cv2.imread(str(f))
-                    cv2.imwrite(str(crop_dir / ("%s_board.png" % f.stem)),
-                                best.crop(img))
     finally:
         det.unload()
 
