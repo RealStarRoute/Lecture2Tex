@@ -112,6 +112,25 @@ def order_points(pts: np.ndarray) -> np.ndarray:
                     np.float32)
 
 
+def chalk_mask(gray: np.ndarray) -> np.ndarray:
+    """提取粉笔笔画掩码。
+
+    ⚠️ 别用全局 Otsu。黑板板面本身有明暗渐变、擦痕、粉笔灰，Otsu 会在
+    **板面内部**找到阈值，而不是把粉笔分出来。实测全局 Otsu 把 836x469 板面
+    里的 216859 px（**55%**）判成"粉笔"，而真实粉笔只有 5~15%。
+    那样算出来的"板书变化"其实是板面在变，不是字在变。
+
+    正确的出发点是粉笔的物理特征：**局部亮、细**。所以先估局部背景
+    （大核中值），再取"明显亮于局部背景"的像素。这样对光照渐变和擦痕免疫。
+    """
+    bg = cv2.medianBlur(gray, 31)
+    diff = gray.astype(np.int16) - bg.astype(np.int16)
+    m = (diff > 20).astype(np.uint8)
+    # 去掉零星噪点，避免 JPEG 噪声被当成新笔画
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    return m.astype(bool)
+
+
 def four_point_transform(
     img: np.ndarray, quad: np.ndarray, out_w: int, out_h: int,
     src_mask: np.ndarray | None = None,
