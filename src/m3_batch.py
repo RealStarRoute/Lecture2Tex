@@ -513,7 +513,10 @@ def main(argv=None) -> int:
         saved.append({
             "id": i, "image": f"lines/{name}", "board": r["board"],
             "t_first": r["t_first"], "t_picked": r["t_picked"],
-            "bbox_native": [round(v, 1) for v in r["bbox_native"]],
+            # bbox_native 落盘成**整数**：下游 refine_lines 拿它当切片下标用
+            # （presence_profile 里的 fr[y1:y2, x1:x2]），浮点会 TypeError。
+            # 透视反投影的结果天生是浮点，所以在这里收口。
+            "bbox_native": [int(round(v)) for v in r["bbox_native"]],
             "bbox_local_norm": [round(v, 4) for v in r["bbox_local_norm"]],
             "sharpness": r["sharpness"], "quality": r["quality"],
             "w": r["w"], "h": r["h"], "chunk": r["chunk"]})

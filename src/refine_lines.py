@@ -135,6 +135,9 @@ def presence_profile(video: Path, crops: list[np.ndarray],
         seen += 1
         H, W = fr.shape[:2]
         for bi, (x1, y1, x2, y2) in enumerate(boxes):
+            # ⚠️ 必须取整：上游（m3_batch/board_lines_batch）的 bbox_native 可能是
+            #    浮点（透视反投影的结果天生是浮点），而切片下标只接受整数。
+            x1, y1, x2, y2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
             x1c, y1c = max(0, x1), max(0, y1)
             x2c, y2c = min(W, x2), min(H, y2)
             if x2c - x1c < 6 or y2c - y1c < 6:
