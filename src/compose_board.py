@@ -139,6 +139,17 @@ def four_point_transform(
 # ---------------------------------------------------------------- 主流程
 
 
+def median_quad(quads: Sequence[np.ndarray]) -> np.ndarray:
+    """对多帧的四边形逐点取中位数，得到一个稳定的「参照四边形」。
+
+    ⚠️ 为什么需要它：YOLOE 的分割掩码固定输出 352×640，再被 INTER_NEAREST
+    放大回原图，**角点是量化的**（854px 宽时一格掩码≈2.4px）。逐帧各用自己的
+    四边形做透视校正，这些 ±2~3px 的抖动会累加成明显拖影。
+    镜头固定的场景里，用同一个参照四边形校正，对齐误差直接归零。
+    """
+    return np.median(np.stack([order_points(q) for q in quads]), axis=0).astype(np.float32)
+
+
 def compose_board(
     frames: str | Path | Sequence[str | Path],
     start: float | None = None,
@@ -148,6 +159,10 @@ def compose_board(
     detector: BoardDetector | None = None,
     min_conf: float = 0.25,
     inpaint: bool = True,
+    align: str = "reference",
+    person_dilate: int = 4,
+    method: str = "median",
+    max_dev: float | None = None,
     verbose: bool = True,
 ) -> ComposeResult:
     """把一段视频帧里同一块黑板合成成一张干净图。
@@ -161,6 +176,24 @@ def compose_board(
     canon_width : 规范坐标系宽度，None 则按检出的板宽自动定。
     detector    : 复用已有的 BoardDetector（不传就自己建一个）。
     inpaint     : 对「从未可见」的像素做 cv2.inpaint 修补。
+    align       : `"reference"`（默认）= 所有帧用同一个参照四边形校正。
+                  ⭐ **这是除鬼影的关键**：镜头固定时图像内容本就在同一位置，
+                  逐帧各用自己的四边形反而会把检测抖动（实测中位 17.3px、
+                  最坏 203px）变成真实错位，多帧一叠就是重影。
+                  `"per-frame"` = 每帧各用自己的四边形，只在镜头确实会漂移时用。
+    person_dilate : 把老师掩码向外膨胀几个像素再排除。**除边界鬼影用**：
+                  YOLOE 的人掩码盖不住头发/深色衣物的边缘，那些边界像素在
+                  每一帧里都混着一点老师，若被判成「可见」，中位数就会把那点
+                  残影留下来。膨胀几像素等于「只信任离老师足够远的黑板像素」。
+    method      : `"median"`（默认）取可见帧的中位数，抗噪但反映的是
+                  「最常出现的状态」；`"last"` / `"first"` 取最晚/最早可见帧，
+                  反映最新/最早状态，但单次观测噪声大；
+                  `"max"` 取最亮值，粉笔是板上最亮的，适合压掉老师身上的暗部。
+    max_dev     : 剔除离群四边形的阈值（像素）。角点偏离稳健参照超过这个值的帧
+                  会被整帧丢弃。实测分布是双峰的（20px 保留 69%、30px 保留 94%），
+                  所以默认取 `max(12, 板宽的 4%)` 只砍掉真正的坏检测。
+                  ⚠️ align="reference" 时检测抖动不影响画面错位，这个阈值
+                  **不必卡紧**，卡紧了只会白白损失覆盖率。
     """
     import json
 
@@ -179,15 +212,17 @@ def compose_board(
     files = files[lo:hi]
     if not files:
         raise ValueError("时间窗 [%s, %s) 里没有帧" % (start, end))
+    if method not in {"median", "last", "first", "max"}:
+        raise ValueError("method 只能是 median/last/first/max，收到 %r" % method)
 
     own = detector is None
     det = detector or BoardDetector(conf=0.05)      # 阈值放低，让检测器尽量给框
     notes: list[str] = []
 
     try:
-        # ---------- 第一遍：检测 + 确定规范尺寸 ----------
-        picked: list[tuple[int, Path, np.ndarray, float, np.ndarray]] = []
-        sizes = []
+        # ---------- 第一遍：检测 + 确定规范尺寸与参照四边形 ----------
+        picked: list[tuple[Path, np.ndarray, np.ndarray, np.ndarray]] = []
+        sizes, quads = [], []
         if verbose:
             print("  第一遍：检测 %d 帧…" % len(files))
         for i, f in enumerate(files):
@@ -203,8 +238,22 @@ def compose_board(
             h = float(np.linalg.norm(quad[3] - quad[0]))
             if w < 16 or h < 16:
                 continue
-            picked.append((i, f, quad, best.conf, best.mask))
+
+            # 可见掩码 = 黑板掩码 & ~膨胀后的老师掩码
+            vis = best.mask.astype(np.uint8).copy()
+            people = [b for b in boards if b.label == "person"]
+            if people and person_dilate >= 0:
+                pm = np.zeros(vis.shape, np.uint8)
+                for p in people:
+                    pm |= p.mask.astype(np.uint8)
+                if person_dilate > 0:
+                    k = 2 * person_dilate + 1
+                    pm = cv2.dilate(pm, np.ones((k, k), np.uint8))
+                vis &= ~pm
+
+            picked.append((f, quad, vis.astype(bool), boards and img))
             sizes.append((w, h))
+            quads.append(quad)
 
         if not picked:
             raise RuntimeError("这一时间窗内没有一帧检出黑板")
@@ -216,6 +265,47 @@ def compose_board(
         notes.append("规范尺寸 %dx%d（检出板中位 %.0fx%.0f，%d/%d 帧可用）"
                      % (out_w, out_h, med_w, med_h, len(picked), len(files)))
 
+        # ---------- 剔除离群四边形 ----------
+        # 实测 data/videos/4.mp4 全片 484 帧，各帧角点相对中位参照的最大偏离：
+        #     p50 17.3px   p80 21.4px   p90 28.0px   p95 58.4px   p100 202.8px
+        # 分布明显【双峰】：阈值 20px 只保留 69%，30px 一下就保留 94%。
+        # 说明检测有两种稳定模式，另外 ~5% 是真正的坏检测（偏 58~203 px）。
+        #
+        # ⚠️ 但注意：align="reference" 时，检测抖动【并不会】造成画面错位——
+        # 所有帧都用同一个变换，图像永远映射到同一位置，抖动只影响掩码准确度。
+        # 所以这里剔除的是"掩码也会摆错位置"的坏帧，阈值不必卡太紧，
+        # 卡紧了只会白白损失覆盖率。
+        Q = np.stack([order_points(q) for q in quads])
+        max_dev = max_dev if max_dev is not None else max(12.0, 0.04 * out_w)
+        keep = np.ones(len(Q), bool)
+        for _ in range(4):
+            ref = np.median(Q[keep], axis=0)
+            d = np.linalg.norm(Q - ref[None], axis=2).max(axis=1)
+            nk = d <= max_dev
+            if nk.sum() <= 3 or nk.sum() == keep.sum():
+                keep = nk if nk.sum() > 3 else keep
+                break
+            keep = nk
+        ref = np.median(Q[keep], axis=0).astype(np.float32)
+        dropped = int((~keep).sum())
+        if dropped:
+            notes.append("剔除 %d/%d 帧的离群四边形（角点偏离参照 > %.1f px）"
+                         % (dropped, len(Q), max_dev))
+            picked = [p for p, k in zip(picked, keep) if k]
+        if verbose and dropped:
+            print("  剔除 %d 帧离群检测（阈值 %.1f px）" % (dropped, max_dev))
+
+        # ---------- 参照四边形 ----------
+        M = None
+        if align == "reference":
+            dst = np.array([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1],
+                            [0, out_h - 1]], np.float32)
+            M = cv2.getPerspectiveTransform(ref, dst)
+            spread = float(np.linalg.norm(Q[keep] - ref[None], axis=2).max())
+            notes.append("参照四边形对齐，保留帧的角点偏差 ≤ %.1f px" % spread)
+        else:
+            ref = order_points(quads[0])
+
         # ---------- 第二遍：逐帧透视矫正 + 累积 ----------
         n = len(picked)
         stack = np.zeros((n, out_h, out_w), np.uint8)     # 灰度，省内存
@@ -223,30 +313,46 @@ def compose_board(
         if verbose:
             print("  第二遍：透视矫正 + 累积 %d 帧…" % n)
 
-        ref_quad = None
-        for k, (i, f, quad, _conf, bmask) in enumerate(picked):
+        for k, (f, quad, vis, img) in enumerate(picked):
             img = cv2.imread(str(f))
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            # ⚠️ 传黑板分割掩码，不是全 1——洞是要跨帧补的部分
-            warped, wmask = four_point_transform(gray, quad, out_w, out_h,
-                                                 src_mask=bmask)
+            if M is not None:
+                warped = cv2.warpPerspective(gray, M, (out_w, out_h),
+                                             flags=cv2.INTER_LINEAR)
+                wmask = cv2.warpPerspective(vis.astype(np.uint8), M,
+                                            (out_w, out_h),
+                                            flags=cv2.INTER_NEAREST).astype(bool)
+            else:
+                # 逐帧各用自己的四边形
+                warped, wmask = four_point_transform(gray, quad, out_w, out_h,
+                                                     src_mask=vis)
             stack[k] = warped
             seen[k] = wmask
-            if ref_quad is None:
-                ref_quad = quad
 
-        # ---------- 合成：逐像素取「可见帧的中位数」 ----------
-        big = np.where(seen, stack.astype(np.int16), 32767)   # 不可见 → 大值
-        big.sort(axis=0)                                       # 沿帧轴排序
+        # ---------- 合成 ----------
         coverage = seen.sum(axis=0)
-        # first_seen：第一个可见的帧序号
         any_seen = seen.any(axis=0)
         first_seen = np.where(any_seen, seen.argmax(axis=0), -1).astype(np.int32)
-        # 中位数 = 排序后第 coverage//2 个（只在前 coverage 个里取）
-        mid = np.clip((coverage - 1) // 2, 0, max(0, n - 1))
-        med = np.take_along_axis(big, mid[None, :, :], axis=0)[0]
         comp = np.zeros((out_h, out_w), np.uint8)
-        comp[any_seen] = med[any_seen].astype(np.uint8)
+
+        if method == "median":
+            big = np.where(seen, stack.astype(np.int16), 32767)   # 不可见 → 大值
+            big.sort(axis=0)                                       # 沿帧轴排序
+            mid = np.clip((coverage - 1) // 2, 0, max(0, n - 1))
+            med = np.take_along_axis(big, mid[None, :, :], axis=0)[0]
+            comp[any_seen] = med[any_seen].astype(np.uint8)
+        elif method == "last":
+            rev = seen[::-1]
+            idx = np.where(any_seen, n - 1 - rev.argmax(axis=0), 0)
+            comp[any_seen] = np.take_along_axis(
+                stack, idx[None, :, :], axis=0)[0][any_seen]
+        elif method == "first":
+            idx = np.where(any_seen, seen.argmax(axis=0), 0)
+            comp[any_seen] = np.take_along_axis(
+                stack, idx[None, :, :], axis=0)[0][any_seen]
+        else:  # max：粉笔是板上最亮的，取最亮能压掉老师身上的暗部
+            mx = np.where(seen, stack, 0).max(axis=0)
+            comp[any_seen] = mx[any_seen]
 
         if inpaint and (~any_seen).any():
             holes = (~any_seen).astype(np.uint8) * 255
@@ -259,7 +365,7 @@ def compose_board(
             coverage=coverage.astype(np.int32),
             first_seen=first_seen,
             n_frames=len(files), n_used=n,
-            quad=ref_quad if ref_quad is not None else np.zeros((4, 2), np.float32),
+            quad=np.asarray(ref, np.float32),
             notes=notes,
         )
         if verbose:
@@ -290,6 +396,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--canon-width", type=int, default=None)
     ap.add_argument("--no-inpaint", action="store_true")
     ap.add_argument("--min-conf", type=float, default=0.25)
+    ap.add_argument("--align", choices=["reference", "per-frame"],
+                    default="reference",
+                    help="reference=所有帧用同一参照四边形（默认，⭐除鬼影关键）；"
+                         "per-frame=逐帧各用自己的四边形，会把检测抖动变成错位")
+    ap.add_argument("--person-dilate", type=int, default=4,
+                    help="老师掩码外扩几像素再排除，除边界鬼影用；0=不扩，"
+                         "-1=完全不用人掩码（默认 4）")
+    ap.add_argument("--method", choices=["median", "last", "first", "max"],
+                    default="median",
+                    help="median=可见帧中位数（默认）；last=最新可见；"
+                         "first=最早可见；max=最亮（压暗部老师）")
+    ap.add_argument("--max-dev", type=float, default=None,
+                    help="剔除离群四边形的阈值（像素），None=自动取 max(12, 板宽 4%%)")
     ap.add_argument("--save-maps", action="store_true",
                     help="额外导出 coverage / first_seen 可视化")
     ap.add_argument("--quiet", action="store_true")
@@ -297,7 +416,10 @@ def main(argv: list[str] | None = None) -> int:
 
     res = compose_board(args.frames, start=args.start, end=args.end, fps=args.fps,
                         canon_width=args.canon_width, min_conf=args.min_conf,
-                        inpaint=not args.no_inpaint, verbose=not args.quiet)
+                        inpaint=not args.no_inpaint, align=args.align,
+                        person_dilate=args.person_dilate, method=args.method,
+                        max_dev=args.max_dev,
+                        verbose=not args.quiet)
 
     print()
     for x in res.notes:
