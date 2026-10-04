@@ -304,7 +304,15 @@ def check_tex(src: str) -> list[str]:
     # 注意：`$$` 本身**不是**错误 —— 两个相邻的行内数学段（`$a$`+`$b$`）拼出来就是
     # `$a$$b$`，TeX 认它是「行内 a 后面跟行内 b」，实测能编译（/tmp/textest/t2.tex）。
     # 真正会出事的是**空数学段**：`$ $` 产出的裸 `$$` 才会被读成行间公式。
-    n_empty = sum(1 for x in re.findall(r"\$([^$]*)\$", body_nodollar) if not x.strip())
+    #
+    # ⚠️ 但扫描前必须先把 `$$` 摘掉，否则会**误报**：
+    #   档 1（build_tex）只产行内 `$...$`，可档 2 的 LLM **会自己输出行间公式**
+    #   —— `$$ \lim_{x\to0} ... $$` 独占若干行。`re.findall(r"\$([^$]*)\$")`
+    #   会把这两个 `$` 之间那个**空串**算成一个空数学段，于是一篇编译通过的
+    #   notes2.tex 被报「有 90 个空数学段」（实测 data/6 就是这样）。
+    #   摘掉 `$$` 之后，真正的 `$ $` 仍然抓得到。
+    n_empty = sum(1 for x in re.findall(r"\$([^$]*)\$", body_nodollar.replace("$$", ""))
+                  if not x.strip())
     if n_empty:
         problems.append(f"有 {n_empty} 个空数学段（$ $），会被 TeX 读成行间公式 $$")
     depth = 0
