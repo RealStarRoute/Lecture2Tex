@@ -1,6 +1,6 @@
 """ocr_lines.py —— 对切好的板书行图批量 OCR，产出与行表对齐的 JSON。
 
-输入：`<lines_dir>/lines.json`（`board_lines_batch.py` 的产出）
+输入：`<lines_dir>/lines.json`（`m3_batch.py` 的产出）
 输出：`<lines_dir>/ocr.json`
 
 ```json
@@ -41,7 +41,7 @@ from ocr_paddle import PaddleOCRVL  # noqa: E402
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="批量 OCR 板书行图 -> ocr.json")
-    ap.add_argument("lines_dir", help="board_lines_batch.py 的输出目录")
+    ap.add_argument("lines_dir", help="m3_batch.py 的输出目录（含 lines.json 与 lines/）")
     ap.add_argument("--task", default="ocr",
                     help="PaddleOCR-VL 任务：ocr | formula | table | chart | spotting | seal")
     ap.add_argument("--out", default=None, help="输出 JSON（默认 <lines_dir>/ocr.json）")

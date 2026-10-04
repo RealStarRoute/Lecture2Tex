@@ -63,10 +63,12 @@
 | **`src/ocr_paddle.py`** | **OCR 模块**（PaddleOCR-VL-1.6 封装）。✅ 已实测跑通，用法见 `环境搭建.md` §7.2 |
 | **`src/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `环境搭建.md` §7.1、§7.5 |
 | **`src/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `环境搭建.md` §3.5 |
-| `archive/compose_board.py` | 🗄 **已归档**。早期方案：多帧时序累积把板拼干净、抹掉老师。已被 `board_timeline` 取代，见 `archive/README.md` |
-| `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。已被 `board_lines_batch` 取代，见 `archive/README.md` |
-| `archive/segment_board.py` | 🗄 **已归档**。早期方案：按内容切段。已被 `board_lines_batch` 取代，见 `archive/README.md` |
-| **`src/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
+| **`src/m3_boards.py`** | ⭐⭐⭐ **队友实现（板面定位→分板→透视矫正→每板选帧）**：抽帧 → ECC 对齐 → 时序中值 + `first_seen` → YOLOE 黑板/人掩码 → 连通域分板 → 每板**凸包最小外接四边形**（不是外接矩形）→ 透视矫正 → 每板选帧 top-K 候选 |
+| **`src/m3_lines.py`** | ⭐⭐⭐ **队友实现（逐板检测→去重→选优→书写顺序）**：逐板 DBNet → 照片内清理 → 跨照片去重（几何键 + 视觉键）→ 质量选优 → 按 `first_seen` 中位帧号排书写顺序 |
+| **`src/m3_batch.py`** | ⭐⭐⭐ **按时间段驱动上面两个模块并合并**（`run.sh` 第 1 步）。⚠️ 队友的 `m3_boards.py` 假定「整段视频里板面不动」，整片跑只留 top-K 张候选照片，会把中后段写过擦过的内容丢掉——实测 data/5 整片跑只有 9 行且 `t_first` 全 ≤416s，按 400s 分段则 57 行覆盖全程。见文件头 |
+| `archive/compose_board.py` | 🗄 **已归档**。早期方案：多帧时序累积把板拼干净、抹掉老师。见 `archive/README.md` |
+| `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。见 `archive/README.md` |
+| `archive/segment_board.py` | 🗄 **已归档**。早期方案：按内容切段。见 `archive/README.md` |
 | **`archive/`** | 🗄 已归档的早期探索代码 + `已清理的临时数据.md`（删掉了哪些 `data/` 子目录、为什么、能否重建） |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
 | **`eval/repeat_tier2.py`** | ⭐ **档1→档2 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `运行流程.md` §8 |
