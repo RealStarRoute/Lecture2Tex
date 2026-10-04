@@ -123,6 +123,7 @@ def presence_profile(video: Path, crops: list[np.ndarray],
     ts = np.linspace(0, max(0.0, dur - 1.0 / max(vfps, 1)), n)
 
     hits = np.zeros((len(boxes), len(ts)), dtype=bool)
+    gray = [dict() for _ in boxes]
     seen = 0
     for ti, t in enumerate(ts):
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
@@ -136,20 +137,34 @@ def presence_profile(video: Path, crops: list[np.ndarray],
             x2c, y2c = min(W, x2), min(H, y2)
             if x2c - x1c < 6 or y2c - y1c < 6:
                 continue
-            if float((_norm_patch(fr[y1c:y2c, x1c:x2c]) * keys[bi]).mean()) >= thresh:
+            patch = fr[y1c:y2c, x1c:x2c]
+            if float((_norm_patch(patch) * keys[bi]).mean()) >= thresh:
                 hits[bi, ti] = True
+                gray[bi][ti] = cv2.resize(
+                    cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY), (24, 24),
+                    interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
     cap.release()
 
-    t_first, t_last, frac = [], [], []
+    t_first, t_last, frac, flux = [], [], [], []
     for bi in range(len(boxes)):
         row = hits[bi]
         idx = np.where(row)[0]
         t_first.append(float(ts[idx[0]]) if idx.size else None)
         t_last.append(float(ts[idx[-1]]) if idx.size else None)
         frac.append(float(row.mean()))
+        # 时间抖动：该行「在场」的相邻帧之间，框内灰度的平均绝对变化（相对自身对比度）
+        # 合成上去的图形（水印）逐帧几乎不变 -> 很小；
+        # 实拍板书有压缩噪声/阴影/老师走动 -> 大得多。比单纯看存在比例更本质。
+        vals = [gray[bi][t] for t in idx if gray[bi].get(t) is not None]
+        if len(vals) >= 3:
+            a = np.asarray(vals, dtype=np.float32)
+            base = float(np.abs(a - a.mean()).mean()) or 1.0
+            flux.append(float(np.abs(np.diff(a)).mean() / base))
+        else:
+            flux.append(None)
     if verbose:
         print(f"  存在比例扫描：{seen} 帧 × {len(boxes)} 行（NCC>={thresh}）")
-    return t_first, t_last, frac
+    return t_first, t_last, frac, flux
 
 
 # ── ② 包含关系去重 ────────────────────────────────────────────────────
@@ -197,12 +212,13 @@ def main(argv=None) -> int:
     ap.add_argument("--fps", type=float, default=1.0, help="存在比例采样率（默认 1fps）")
     ap.add_argument("--static-frac", type=float, default=0.90,
                     help="【判据一】内容存在比例 >= 此值判为静止叠加（水印/台标），默认 0.90")
-    ap.add_argument("--intro-t", type=float, default=2.0,
-                    help="【判据二】t_first <= 此值（秒）表示视频一开始就在画面上，默认 2.0")
+    ap.add_argument("--intro-t", type=float, default=-1.0,
+                    help="【判据二，默认关闭(-1)】t_first <= 此值（秒）表示视频一开始就在"
+                         "画面上。⚠️ **实测这个判据是错的**：4.mp4 开头 156s 老师就在黑板上"
+                         "写了标题《高等数学》2.0版 主讲：宋浩，157s 擦掉开讲 —— 那是真板书，"
+                         "却被这条判据当成'片头图形卡'删掉了。留着仅供实验")
     ap.add_argument("--intro-until", type=float, default=0.6,
-                    help="【判据二】且 t_last <= 此比例×时长（即中途就消失了），默认 0.6。"
-                         "两条同时满足才算片头叠加——这样能放过'一开始就写好、"
-                         "且一直留到最后'的真板书")
+                    help="【判据二】且 t_last <= 此比例×时长（即中途就消失了），默认 0.6")
     ap.add_argument("--presence-ncc", type=float, default=0.45,
                     help="判「这一行此刻在不在」的 NCC 阈值（默认 0.45）")
     ap.add_argument("--overlap", type=float, default=0.60,
@@ -250,8 +266,8 @@ def main(argv=None) -> int:
 
     # ── ① 静止叠加元素 ──
     print("\n[① 静止叠加元素剔除]")
-    tf, tl, frac = presence_profile(video, images, boxes, args.fps,
-                                    thresh=args.presence_ncc)
+    tf, tl, frac, flux = presence_profile(video, images, boxes, args.fps,
+                                          thresh=args.presence_ncc)
     dur = 0.0
     _c = cv2.VideoCapture(str(video))
     _f = _c.get(cv2.CAP_PROP_FPS) or 25.0
@@ -261,27 +277,33 @@ def main(argv=None) -> int:
     intro_cut = args.intro_until * dur
 
     print()
-    print("  %-16s %8s %8s %8s  %s" % ("行", "t_first", "t_last", "存在比例", "OCR"))
+    print("  %-16s %8s %8s %8s %8s  %s"
+          % ("行", "t_first", "t_last", "存在比例", "时间抖动", "OCR"))
     static, intro = set(), set()
     for i in range(N):
         gi = keep_idx[i]
         if frac[i] >= args.static_frac:
             mark = "  <== 静止叠加(水印)"
             static.add(gi)
-        elif (tf[i] is not None and tf[i] <= args.intro_t
+        elif (args.intro_t >= 0 and tf[i] is not None and tf[i] <= args.intro_t
               and tl[i] is not None and tl[i] <= intro_cut):
             mark = "  <== 片头叠加"
             intro.add(gi)
         else:
             mark = ""
-        print("  %-16s %7s %7s %7.0f%%  %-30s%s"
+        print("  %-16s %7s %7s %7.0f%% %8s  %-30s%s"
               % (rows[gi]["image"],
                  ("%.0fs" % tf[i]) if tf[i] is not None else "?",
                  ("%.0fs" % tl[i]) if tl[i] is not None else "?",
-                 100 * frac[i], texts[i][:30], mark))
+                 100 * frac[i],
+                 ("%.3f" % flux[i]) if flux[i] is not None else "?",
+                 texts[i][:30], mark))
     print(f"\n  【判据一】存在比例 >= {args.static_frac:.0%}   -> 静止叠加 {len(static)} 行")
-    print(f"  【判据二】t_first <= {args.intro_t:.0f}s 且 t_last <= {intro_cut:.0f}s"
-          f"   -> 片头叠加 {len(intro)} 行")
+    if args.intro_t >= 0:
+        print(f"  【判据二】t_first <= {args.intro_t:.0f}s 且 t_last <= {intro_cut:.0f}s"
+              f"   -> 片头叠加 {len(intro)} 行")
+    else:
+        print("  【判据二】已关闭（实测它在 4.mp4 上会把真板书标题删掉）")
     overlay = static | intro
     print(f"  合计剔除 {len(overlay)}/{N} 行")
 
@@ -316,6 +338,7 @@ def main(argv=None) -> int:
         r["present_frac"] = round(frac[li], 4)
         r["t_first"] = tf[li]
         r["t_last"] = tl[li]
+        r["temporal_flux"] = round(flux[li], 4) if flux[li] is not None else None
         if i in static:
             r["keep"] = False
             r["drop_reason"] = "static_overlay"
@@ -346,6 +369,7 @@ def main(argv=None) -> int:
                 r["present_frac"] = row.get("present_frac")
                 r["t_first"] = row.get("t_first")
                 r["t_last"] = row.get("t_last")
+                r["temporal_flux"] = row.get("temporal_flux")
         od["n_kept"] = len(kept)
         od["kept_ids"] = [rows[i]["id"] for i in kept]
         ocr_p.write_text(json.dumps(od, ensure_ascii=False, indent=2),
