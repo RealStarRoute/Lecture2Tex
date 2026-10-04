@@ -708,7 +708,7 @@ def render_lines_native(video: Path, times: list[float], warps: list[np.ndarray]
                         mask_work: np.ndarray, native_w: int, native_h: int,
                         sharpen: float, upscale: float, polarity: str = "light",
                         isolate: bool = True, isolate_dilate: int = 2,
-                        polys_work: list | None = None):
+                        polys_work: list | None = None, pad_x: int = 0):
     """回到原始分辨率视频，为每一行挑"最清晰的一帧"并裁出该行。
 
     为什么这样做：
@@ -723,6 +723,12 @@ def render_lines_native(video: Path, times: list[float], warps: list[np.ndarray]
     """
     nat_warps = [_compose_native_warp(w, scale) for w in warps]
     boxes_nat = [[int(round(v / scale)) for v in b] for b in boxes_work]
+    # 【为什么需要横向扩张】DBNet 的多边形是贴着字的，poly_bbox 出来的框自然也贴着字
+    # （实测只比多边形宽 3px），而隔离掩码又把多边形外的像素清零 —— 结果是首尾
+    # 两个字被切掉。实测 7/7 行的行图都有内容触到左右边界。
+    # 注意：**框和掩码必须一起扩**，只扩框的话多出来的部分仍会被掩码清零。
+    if pad_x > 0:
+        boxes_nat = [[b[0] - pad_x, b[1], b[2] + pad_x, b[3]] for b in boxes_nat]
     mask_nat = cv2.resize(mask_work, (native_w, native_h),
                           interpolation=cv2.INTER_NEAREST)
     if isolate and isolate_dilate > 0:
@@ -742,6 +748,9 @@ def render_lines_native(video: Path, times: list[float], warps: list[np.ndarray]
             cv2.fillPoly(m, [pn], 255)
             if isolate_dilate > 0:
                 m = cv2.dilate(m, np.ones((isolate_dilate * 2 + 1,) * 2, np.uint8))
+            if pad_x > 0:
+                # 只横向膨胀：行是横排的，左右才需要补，上下补会把邻行的字带进来
+                m = cv2.dilate(m, np.ones((1, pad_x * 2 + 1), np.uint8))
             poly_masks[li] = m
 
     n_lines = len(boxes_nat)
@@ -873,6 +882,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="行图放大倍数（只为 OCR 输入尺寸，不产生新信息；1=不放大）")
     ap.add_argument("--line-sharpen", type=float, default=0.6,
                     help="行图 USM 锐化强度，0=不锐化")
+    ap.add_argument("--pad-x", type=float, default=0.0,
+                    help="行框左右各扩多少**工作分辨率**像素（默认 0 = 队友原值）。"
+                         "DBNet 多边形贴字，实测 7/7 行首尾字被切；"
+                         "扩 12~20 可救回。**框和隔离掩码会一起扩**")
     return ap
 
 
@@ -1244,7 +1257,8 @@ def run(args) -> int:
             native_jobs = render_lines_native(
                 video, list(times), warps, scale, boxes_full, mask_full,
                 w0, h0, args.line_sharpen, args.line_upscale, polarity,
-                polys_work=line_polys if line_polys else None)
+                polys_work=line_polys if line_polys else None,
+                pad_x=int(round(args.pad_x / max(scale, 1e-6))))
 
         for i, (bx1, by1, bx2, by2) in enumerate(boxes, 1):
             pad = 2
