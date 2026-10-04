@@ -1,13 +1,11 @@
-"""refine_lines.py —— 对 `m3_batch.py` 的产出做两道后处理。
+"""refine_lines.py —— 对 `board_lines_batch.py` 的产出做两道后处理。
 
 ═══════════════════════════════════════════════════════════════════════
-这一步补的是队友第 ⑥ 步里最容易被跳过的一环
+这一步补的是队友 m3_lines.py 里被我漏掉的那一步
 ═══════════════════════════════════════════════════════════════════════
-上游现在是队友自己的 m3_boards.py + m3_lines.py（由 m3_batch.py 按段驱动）。
-他的第 ⑥ 步「照片内清理」做了形状过滤、合并同行碎片，但**没有做包含关系去重**：
-DBNet 会把同一行拆成「残缺部分行 + 完整行」两个框，两者几何上重叠不到能判重的
-程度，于是都被保留下来。
-实测 4.mp4 的 24 行里因此留下 4 组这样的重复。
+`board_lines_batch.py` 实现了队友的 ⑦（跨照片去重：几何键 + 视觉键）和
+⑧（质量选优），但**漏了第 ⑥ 步「照片内清理」里的包含关系去重**。
+实测 4.mp4 的 24 行里因此留下 4 组「残缺部分行 + 完整行」的重复。
 
 本脚本做两件事：
 
@@ -44,7 +42,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# ── 视觉键沿用队友第⑦步的 48x48 灰度 NCC 口径（m3_batch.py 同）──────────
+# ── 与 board_lines_batch.py 保持一致的视觉键 ────────────────────────────
 _KEY_N = 32
 
 
@@ -113,7 +111,7 @@ def presence_profile(video: Path, crops: list[np.ndarray],
     t_first / t_last : 该行**内容**最早 / 最晚出现的时刻
     present_frac     : 它在全片的存在比例
 
-    判据与该行内容的「首次出现」判定一致：拿该行自己的图
+    判据和 `board_lines_batch.first_appearance` 一致：拿该行自己的图
     （32x32 归一化灰度）去和每一时刻框内的图做互相关，NCC >= thresh 即算出现。
     """
     keys = [_norm_patch(c) for c in crops]
@@ -135,9 +133,6 @@ def presence_profile(video: Path, crops: list[np.ndarray],
         seen += 1
         H, W = fr.shape[:2]
         for bi, (x1, y1, x2, y2) in enumerate(boxes):
-            # ⚠️ 必须取整：上游（m3_batch/board_lines_batch）的 bbox_native 可能是
-            #    浮点（透视反投影的结果天生是浮点），而切片下标只接受整数。
-            x1, y1, x2, y2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
             x1c, y1c = max(0, x1), max(0, y1)
             x2c, y2c = min(W, x2), min(H, y2)
             if x2c - x1c < 6 or y2c - y1c < 6:
@@ -236,7 +231,7 @@ def dedup_containment(idx: list[int], boxes, texts, keys,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="行表后处理：剔静止叠加元素 + 包含关系去重")
-    ap.add_argument("lines_dir", help="m3_batch.py 的输出目录（含 lines.json 与 lines/）")
+    ap.add_argument("lines_dir", help="board_lines_batch.py 的输出目录")
     ap.add_argument("--video", required=True, help="原视频（用于扫存在比例）")
     ap.add_argument("--fps", type=float, default=1.0, help="存在比例采样率（默认 1fps）")
     ap.add_argument("--static-frac", type=float, default=0.90,

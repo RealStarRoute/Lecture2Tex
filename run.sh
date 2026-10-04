@@ -30,9 +30,9 @@ say()  { printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"; }
 
 # ─────────────────────────────────────────────────────────── 1 抽板书行
 if ! skip 1; then
-  say "1/6 抽板书行（队友 m3_boards + m3_lines，34.6min 视频约 9 分钟）"
-  "$PY" -u src/m3_batch.py "$VID" \
-      --outdir "$V" --segment 400 > "$V/logs/batch.log" 2>&1
+  say "1/6 抽板书行（最慢，34.6min 视频约 31 分钟）"
+  "$PY" -u src/board_lines_batch.py "$VID" \
+      --outdir "$V" --chunk 50 --frames 30 > "$V/logs/batch.log" 2>&1
   tail -3 "$V/logs/batch.log"
 fi
 

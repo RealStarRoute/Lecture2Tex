@@ -137,10 +137,10 @@ echo
 echo "  ── 视觉前处理（队友链路 + 已归档的早期探索模块）──"
 echo "     标"已归档"的三项在 archive/ 下，只做回归验证，不属于主链路"
 
-# m3_batch：队友的板面定位/分板/选帧 + 逐板 DBNet/去重/顺序（按段驱动）
-[ -n "$FRAMES" ] && run_t "m3_batch（队友链路，YOLOE+DBNet）" 900 "$TMP/tl.log" \
-  "$PY" src/m3_batch.py "$CLIP" --outdir "$TMP/tl" --segment 400 \
-  --expect-panels 1 --work-width 480
+# board_timeline：YOLOE 掩码 + DBNet 行检测
+[ -n "$FRAMES" ] && run_t "board_timeline（YOLOE+DBNet）" 900 "$TMP/tl.log" \
+  "$PY" src/board_timeline.py "$CLIP" --outdir "$TMP/tl" --start 0 --end 10 \
+  --frames 8 --polarity light --panels 1 --person-filter 1.0 --pad-x 16
 
 # detect_board：最难的一项 —— 它的 set_classes() 会拉 MobileCLIP 的 .ts
 [ -n "$FRAMES" ] && run_t "detect_board（含 MobileCLIP）" 600 "$TMP/db.log" \

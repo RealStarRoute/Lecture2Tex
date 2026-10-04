@@ -260,9 +260,8 @@ def assign_segments(lines: list[dict], cuts: list[float], duration: float,
     unknown: list[dict] = []
     for r in lines:
         tf = r.get("t_first")
-        # ⚠️ t_first 可能是 None —— 产生行表的那一步（早期是
-        #    board_lines_batch.first_appearance()，现在是队友 m3_lines 取
-        #    first_seen 的中位帧号）在该行的内容**一次都没匹配上**时会给出 None。
+        # ⚠️ t_first 可能是 None —— `board_lines_batch.first_appearance()`
+        #    在该行的内容于采样帧里**一次都没匹配上**时返回 None。
         #    **绝不能把它当 0.0**：那样这些行会落进第 1 片段、配上片头的
         #    ASR 讲解，排序键也从「最后」跳到「最前」，而且完全静默。
         #    实测 data/5 的 id 108/109/110 就是 t_first=None。
