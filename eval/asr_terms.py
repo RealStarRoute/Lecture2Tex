@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -49,9 +50,33 @@ _STRIP = re.compile(r"[\s，。、；：？！“”‘’（）()\[\]0-9A-Za-z.
 
 
 def load_text(path: str | Path) -> str:
-    """读入转写文本并去掉时间戳与标点，只留可比对的字。"""
-    t = Path(path).read_text(encoding="utf-8")
-    return _STRIP.sub("", _TIMESTAMP.sub("", t))
+    """读入转写文本并去掉时间戳与标点，只留可比对的字。
+
+    ⚠️ JSON 必须单独处理。`asr_whisper.py --json` 的产物里，`text` 是全文、
+    `segments[].text` 是逐段文本——**两者内容重复**。第一版这里直接当纯文本读，
+    于是同一句话被算了两遍：4.asr.json 实际 1858 字，却被统计成 5031 字，
+    术语次数也跟着翻倍。虽然召回率（比值）碰巧还接近，但次数是错的。
+    """
+    path = Path(path)
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if isinstance(d, dict):
+                segs = d.get("segments") or d.get("chunks")
+                if isinstance(segs, list) and segs:
+                    # 用逐段文本（带时间边界，比全文更贴近原始输出）
+                    t = "".join(str(x.get("text", "")) for x in segs
+                                if isinstance(x, dict))
+                else:
+                    t = str(d.get("text", ""))
+            else:
+                t = raw
+            return _STRIP.sub("", _TIMESTAMP.sub("", t))
+    return _STRIP.sub("", _TIMESTAMP.sub("", raw))
 
 
 def term_recall(hyp: str, terms: dict[str, list[str]]) -> dict[str, tuple[int, int]]:
