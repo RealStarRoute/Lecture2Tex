@@ -1,0 +1,150 @@
+"""ASR 术语召回评测。
+
+为什么要单独写这个
+------------------
+本项目前面所有 ASR 调参（响度归一、VAD、幻觉过滤）都只有一两句话的样本，
+我因此得出过互相矛盾的结论（见 `环境搭建.md` §7.6）。
+`--hotwords` 把术语召回从 25% 提到 98%，是**第一个有真值支撑的量化结论**——
+靠的就是这个脚本。以后每次改 ASR 都应该先跑它。
+
+⚠️ 参考文本是【受版权保护的课程内容】，不能进仓库。
+把它放在 `data/` 下（已 gitignore），本脚本只读不写。
+术语表本身只是词汇，可以安全入库。
+
+用法
+----
+    # 1) 跑 ASR，导出纯文本
+    python src/asr_whisper.py data/videos/4.mp4 --language zh --quiet > /tmp/a.txt
+
+    # 2) 对比
+    python eval/asr_terms.py --ref data/videos/4.ref.txt --hyp /tmp/a.txt
+
+    # 3) 两个版本对比（如 默认 vs 加热词）
+    python eval/asr_terms.py --ref data/videos/4.ref.txt \
+        --hyp /tmp/default.txt --hyp2 /tmp/hotwords.txt
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+#: 术语表：正确写法 -> 已知的错法（同音/近音字）。
+#: 按课程维护。新增一讲课时照抄这份结构再改。
+DEFAULT_TERMS: dict[str, list[str]] = {
+    "映射": ["影射"],
+    "定义域": ["定义语", "定意域"],
+    "值域": ["直语", "直域", "值语"],
+    "原像": ["原相", "原向"],
+    "像": ["相", "向"],
+    "对应法则": ["对应发则"],
+    "专升本": ["专业本", "专生本"],
+    "线性代数": ["现代数", "线性带数"],
+}
+
+_TIMESTAMP = re.compile(r"^\[\s*[\d.]+\s*→\s*[\d.]+\]\s*", re.M)
+_STRIP = re.compile(r"[\s，。、；：？！“”‘’（）()\[\]0-9A-Za-z.]")
+
+
+def load_text(path: str | Path) -> str:
+    """读入转写文本并去掉时间戳与标点，只留可比对的字。"""
+    t = Path(path).read_text(encoding="utf-8")
+    return _STRIP.sub("", _TIMESTAMP.sub("", t))
+
+
+def term_recall(hyp: str, terms: dict[str, list[str]]) -> dict[str, tuple[int, int]]:
+    """算每个术语的 (正确次数, 总提及次数)。
+
+    「总提及」= 正确次数 + 所有已知错法次数。这样即使模型全听错，
+    分母也能反映老师实际讲了多少次。
+    """
+    out: dict[str, tuple[int, int]] = {}
+    for right, wrongs in terms.items():
+        n_right = hyp.count(right)
+        n_wrong = sum(hyp.count(w) for w in wrongs)
+        out[right] = (n_right, n_right + n_wrong)
+    return out
+
+
+def _fmt(stats: dict[str, tuple[int, int]]) -> tuple[list[str], float]:
+    lines, tot_r, tot_n = [], 0, 0
+    for term, (r, n) in stats.items():
+        if n == 0:
+            continue
+        tot_r += r
+        tot_n += n
+        lines.append("    %-8s %3d/%-3d  %5.0f%%" % (term, r, n, 100 * r / n))
+    return lines, (100 * tot_r / tot_n if tot_n else 0.0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="ASR 术语召回评测",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    ap.add_argument("--ref", required=True, help="人工校对的参考文本")
+    ap.add_argument("--hyp", required=True, help="ASR 输出（可带时间戳）")
+    ap.add_argument("--hyp2", default=None, help="第二个 ASR 输出，用于对比")
+    ap.add_argument("--label", default="当前", help="--hyp 的标签")
+    ap.add_argument("--label2", default="对比", help="--hyp2 的标签")
+    ap.add_argument("--json", default=None, help="把结果写到这里")
+    args = ap.parse_args(argv)
+
+    ref = load_text(args.ref)
+    h1 = load_text(args.hyp)
+    h2 = load_text(args.hyp2) if args.hyp2 else None
+
+    s1 = term_recall(h1, DEFAULT_TERMS)
+    l1, t1 = _fmt(s1)
+
+    print("  参考文本 %d 字    %s %d 字" % (len(ref), args.label, len(h1)))
+    if h2 is not None:
+        print("  %s %d 字" % (args.label2, len(h2)))
+    print()
+    print("  术语召回（正确/提及）")
+    print("  " + "-" * 46)
+    print("  【%s】" % args.label)
+    for ln in l1:
+        print(ln)
+    print("    合计 %.0f%%" % t1)
+
+    s2 = None
+    if h2 is not None:
+        s2 = term_recall(h2, DEFAULT_TERMS)
+        l2, t2 = _fmt(s2)
+        print()
+        print("  【%s】" % args.label2)
+        for ln in l2:
+            print(ln)
+        print("    合计 %.0f%%" % t2)
+        print()
+        print("  " + "-" * 46)
+        print("  %-8s %10s %10s" % ("术语", args.label, args.label2))
+        for term in DEFAULT_TERMS:
+            a, b = s1.get(term, (0, 0)), s2.get(term, (0, 0))
+            if a[1] == 0 and b[1] == 0:
+                continue
+            pa = 100 * a[0] / a[1] if a[1] else 0
+            pb = 100 * b[0] / b[1] if b[1] else 0
+            mark = "  ⬆" if pb > pa else ("  ⬇" if pb < pa else "")
+            print("  %-8s %9.0f%% %9.0f%%%s" % (term, pa, pb, mark))
+        print("  %-8s %9.0f%% %9.0f%%" % ("合计", t1, t2))
+
+    if args.json:
+        import json
+
+        Path(args.json).write_text(json.dumps(
+            {"ref_chars": len(ref),
+             args.label: {"chars": len(h1), "terms": s1, "recall": t1},
+             **({args.label2: {"chars": len(h2), "terms": s2, "recall": t2}}
+                if h2 is not None else {})},
+            ensure_ascii=False, indent=2), encoding="utf-8")
+        print("\n  结果已写入 %s" % args.json)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

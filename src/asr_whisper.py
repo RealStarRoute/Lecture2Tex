@@ -528,9 +528,15 @@ class WhisperASR:
                    追求连贯可以打开，但要盯着输出看有没有复读。
         initial_prompt : 喂给模型的提示，可用来固定专业术语的写法
                    （例如"本次讲座涉及：雅可比矩阵、特征值分解…"）。
-        hotwords : 热词，比 initial_prompt 更轻量，适合少量术语。
-                   实测对专业术语有效：加了「无理数,集合」之后
-                   「气壳」→「集合」、「五里数」→「无理数」。
+        hotwords : 专业术语热词，逗号分隔。**中文讲座术语纠错最有效的手段。**
+                   实测（data/videos/4.mp4，8 分钟高等数学，有人工校对文本）：
+                   术语召回 **25% → 98%**，逐词数据见 `环境搭建.md` §7.8。
+
+                   ⚠️ **关键技巧：最要紧的词重复写三遍，一次不够。**
+                   Whisper 对 hotwords 里只出现一次的词加权不足。实测「映射」：
+                       --hotwords '映射'             → 映射×1   影射×15  ❌
+                       --hotwords '映射,映射,映射'   → 映射×16  影射×0   ✅
+                   只改重复次数，就从几乎全错变成全对。
         normalize : 默认 **True**，转写前做响度归一。这是实测出来的必要步骤：
                    同一门课两段录音只差 4 dB，音量偏低的那个把
                    「集合/无理数/无理数集」全听错了。原理见 _normalize_loudness。
@@ -701,7 +707,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"默认 {DEFAULT_MODEL}")
     ap.add_argument("--beam-size", type=int, default=5)
     ap.add_argument("--prompt", help="initial_prompt，用来固定专业术语写法")
-    ap.add_argument("--hotwords", help="热词，逗号分隔")
+    ap.add_argument(
+        "--hotwords",
+        help="专业术语热词，逗号分隔。最要紧的词【重复写三遍】效果最好，"
+             "见 环境搭建.md §7.8",
+    )
     ap.add_argument(
         "--vad",
         action="store_true",
