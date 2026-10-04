@@ -168,6 +168,30 @@ def presence_profile(video: Path, crops: list[np.ndarray],
 
 
 # ── ② 包含关系去重 ────────────────────────────────────────────────────
+def ui_overlay(box, w, h, frac, band: float, corner: float, corner_y: float,
+               min_frac: float):
+    """判据三：**播放器 UI / 台标**。
+
+    为什么判据一（存在比例 >= 90%）不够：B 站的**水印**是常驻的（100%），
+    但**播放器控制栏**（弹幕开关/设置/全屏/投屏那些图标）会随鼠标自动隐藏，
+    存在比例只有 63~75%，**正好卡在 90% 阈值下面逃掉**。
+
+    实测 `5.mp4`：13 个垃圾行全是水印或控制栏，它们的共性是**位置固定**——
+    要么在底部条带（cy >= 0.90），要么在右上角（cx >= 0.80 且 cy <= 0.15）。
+    而 95 个真板书行的 cy 全都在 [0.17, 0.64]。
+
+    所以用「**位置 + 持续性**」双条件：光看位置不够（板书可能占满整帧），
+    光看比例也不够（控制栏只有 63%）。两个一起就非常干净。
+    实测这条规则在 `5.mp4` 上命中 9 行、在 `4.mp4` 的 11 行上命中 0 行。
+    """
+    x1, y1, x2, y2 = box
+    cx = (x1 + x2) / 2.0 / max(w, 1)
+    cy = (y1 + y2) / 2.0 / max(h, 1)
+    in_band = band > 0 and cy >= band
+    in_corner = corner > 0 and cx >= corner and cy <= corner_y
+    return (in_band or in_corner) and frac >= min_frac
+
+
 def dedup_containment(idx: list[int], boxes, texts, keys,
                       overlap_thr: float, sim_thr: float, vis_thr: float,
                       names=None, verbose: bool = True):
@@ -227,6 +251,13 @@ def main(argv=None) -> int:
                     help="归一化文本相似度 >= 此值判为同内容（默认 0.72）")
     ap.add_argument("--vis-ncc", type=float, default=0.72,
                     help="视觉 NCC >= 此值判为同内容（默认 0.72）")
+    ap.add_argument("--ui-band", type=float, default=0.90,
+                    help="【判据三】底部条带阈值 cy>=此值 且存在比例>=--ui-min-frac "
+                         "判为播放器 UI（0 关闭，默认 0.90）")
+    ap.add_argument("--ui-corner", type=float, default=0.80,
+                    help="【判据三】右上角阈值 cx>=此值（默认 0.80，0 关闭）")
+    ap.add_argument("--ui-min-frac", type=float, default=0.50,
+                    help="【判据三】位置命中时还要求的最小存在比例（默认 0.50）")
     ap.add_argument("--dry-run", action="store_true", help="只打印诊断，不写文件")
     ap.add_argument("--prune", action="store_true",
                     help="清理：删掉被剔除的行图，并把 lines.json/ocr.json 精简成"
@@ -276,6 +307,8 @@ def main(argv=None) -> int:
     _c = cv2.VideoCapture(str(video))
     _f = _c.get(cv2.CAP_PROP_FPS) or 25.0
     _n = int(_c.get(cv2.CAP_PROP_FRAME_COUNT))
+    FRAME_W = int(_c.get(cv2.CAP_PROP_FRAME_WIDTH))
+    FRAME_H = int(_c.get(cv2.CAP_PROP_FRAME_HEIGHT))
     _c.release()
     dur = _n / _f if _f > 0 else 0.0
     intro_cut = args.intro_until * dur
@@ -283,12 +316,16 @@ def main(argv=None) -> int:
     print()
     print("  %-16s %8s %8s %8s %8s  %s"
           % ("行", "t_first", "t_last", "存在比例", "时间抖动", "OCR"))
-    static, intro = set(), set()
+    static, intro, ui = set(), set(), set()
     for i in range(N):
         gi = keep_idx[i]
         if frac[i] >= args.static_frac:
             mark = "  <== 静止叠加(水印)"
             static.add(gi)
+        elif ui_overlay(boxes[i], FRAME_W, FRAME_H, frac[i], args.ui_band,
+                        args.ui_corner, 0.15, args.ui_min_frac):
+            mark = "  <== 播放器UI(位置)"
+            ui.add(gi)
         elif (args.intro_t >= 0 and tf[i] is not None and tf[i] <= args.intro_t
               and tl[i] is not None and tl[i] <= intro_cut):
             mark = "  <== 片头叠加"
@@ -308,7 +345,12 @@ def main(argv=None) -> int:
               f"   -> 片头叠加 {len(intro)} 行")
     else:
         print("  【判据二】已关闭（实测它在 4.mp4 上会把真板书标题删掉）")
-    overlay = static | intro
+    if args.ui_band > 0 or args.ui_corner > 0:
+        print(f"  【判据三】cy>={args.ui_band:.2f} 或 "
+              f"(cx>={args.ui_corner:.2f} 且 cy<=0.15)，"
+              f"且存在比例>={args.ui_min_frac:.0%}"
+              f"   -> 播放器UI {len(ui)} 行")
+    overlay = static | intro | ui
     print(f"  合计剔除 {len(overlay)}/{N} 行")
 
     # ── ② 包含关系去重 ──
@@ -343,9 +385,12 @@ def main(argv=None) -> int:
         r["t_first"] = tf[li]
         r["t_last"] = tl[li]
         r["temporal_flux"] = round(flux[li], 4) if flux[li] is not None else None
-        if i in static:
+        # ⚠️ 这里必须把 ui 也列进条件。我第一版只改了 drop_reason 的表达式、
+        # 忘了加 `or i in ui`，结果 5 行播放器 UI 全落到 else 分支 keep=True，
+        # 于是 kept_ids 记 62 行、lines 里却有 67 行，对不上。
+        if i in static or i in ui:
             r["keep"] = False
-            r["drop_reason"] = "static_overlay"
+            r["drop_reason"] = "static_overlay" if i in static else "player_ui"
         elif i in intro:
             r["keep"] = False
             r["drop_reason"] = "intro_overlay"
