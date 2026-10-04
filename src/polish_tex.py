@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.request
@@ -51,121 +52,90 @@ from build_tex import (  # noqa: E402
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Prompt
+# Prompt —— 全部放在外部文件里，改 prompt 不用碰代码
 # ═══════════════════════════════════════════════════════════════════════════
-SYSTEM = (
-    "你是一位数学助教，负责把课堂录像的板书和讲解整理成规范的 LaTeX 笔记。"
-    "你输出的内容会被直接放进 .tex 文件里用 XeLaTeX 编译，所以必须是可以编译的"
-    "合法 LaTeX，不能有 markdown 代码围栏，不能有解释性前后缀。"
-)
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PROMPT_FILE = ROOT / "prompts" / "notes.zh.txt"
 
-# ⚠️ 这是 raw 字符串 + `str.format()` 模板，两个坑：
-#   ① 必须用 raw（r"""），否则 `\section` 会触发 SyntaxWarning；
-#   ② LaTeX 的 `{` `}` 必须写成 `{{` `}}`，否则 .format() 会当成字段
-#      （实测 `\section{本节标题}` 直接抛 KeyError: '本节标题'）。
-PROMPT = r"""下面是一节课堂录像中**同一段时间**的【板书】和【讲解】。
-
-【板书】是老师写在黑板上的字，按黑板上的阅读顺序排列（OCR 结果，可能有错字）。
-【讲解】是老师同时说的话，语音转写结果（有口语冗余、口误、同音错字）。
-
-请你**以板书为骨架、以讲解为血肉**，写出这一节的 LaTeX 笔记正文。
-
-要求：
-
-**A. 准确性（最重要）**
-
-1. **数学记号以板书为准，讲解只用来补充上下文。**
-   板书是老师斟酌后写下的，讲解是即兴口语、常有口误。
-   实测反例：讲解说"原来的这个 X，我们给它一个名字，叫做原像"，
-   但板书写的是小写 `x 原像 y 像` —— 正确说法是
-   **元素 $x$ 是原像、元素 $y$ 是像**（集合 $X$/$Y$ 是定义域/陪域）。
-   照抄口语就会写出"$X$ 称为原像"这种错误。
-2. 板书 OCR 有错字时，结合讲解判断正确写法，但**不要凭空编造**。
-   例如板书 OCR 成 `2.0 片反`、讲解说"我们今天的课叫做一个 2.0 版"，
-   正确写法是 **2.0 版**（不是"2.0 版反"）。
-3. 板书里已经给出的 LaTeX 公式（形如 $...$）原文照用，不要改写。
-   **但如果公式本身自相矛盾，按数学含义修正。**
-   实测反例：板书 OCR 成 `f: x \rightarrow Y`（左端小写、右端大写），
-   而同一段的文字都在说"从集合 $X$ 到集合 $Y$ 的映射"，
-   正确写法是 **$f: X \rightarrow Y$**（两端都是大写集合）——
-   OCR 把小写 x 和大写 X 认混了。**记号在同一篇输出里必须一致。**
-
-**B. 结构**
-
-3b. **【板书】是骨架，不是正文。绝对不要逐行照抄板书。**
-   板书的作用是告诉你"这一节有哪些数学对象、哪些公式、什么顺序"，
-   具体行文要用你自己的话重新组织，把板书和讲解**融合成通顺的段落**。
-   板书里的公式和记号必须**全部出现在笔记里**，但排列方式由你决定。
-
-4. **第一行输出 `\section{{本节标题}}`**，标题要短（不超过 12 字）、
-   概括本节的数学内容，**不要用时间戳**。
-   如果这一段是**课程封面**（书名、版本、主讲人），
-   就**不要输出 section**，改用 `\begin{{center}}...\end{{center}}` 排出来。
-5. 判断层级：
-   - 板书上写明是"定义"的内容 -> `\begin{{definition}}[名称]...\end{{definition}}`
-   - 板书上写明是"定理"的内容 -> `\begin{{theorem}}[名称]...\end{{theorem}}`
-   - 其余讲解和说明 -> 普通正文段落
-   **本节的第一个板书写的就是"映射的定义"，那它就必须用 definition 环境。**
-
-**C. 内容取舍**
-
-6b. **严禁编造。只写板书和讲解里确实有的内容。**
-   **被禁止的是「评价、鼓励、课程意义」这类话**，
-   以及讲解里根本没提过的具体事实。
-   数学性的补充说明**不算编造**——例如老师说到"映射比函数更广、
-   矩阵到矩阵的线性变换也是映射"，这是讲课内容，必须保留。
-   实测反例：板书只有"《高等数学》/2.0版/主讲：宋浩"、讲解只有
-   "各位同学上午好""我们今天又开始了高等数学的学习"，
-   模型却写出"本次课程内容进行了更新和优化""希望大家认真听讲、积极参与"
-   —— **这些全是编的**。
-   **宁可写得很短，也不要凑字数。** 一段内容少，输出就短。
-6c. 板书上出现过的记号（例如 $D_{{f}}$、$R_{{f}}$）**要保留**，
-   不要在改写时把记号丢掉、只用文字代替。
-
-6. 讲解里补充了、但板书上没有的**数学内容**（推导、例子、记号来源的解释）
-   要写进去 —— 这正是讲解的价值。例如"$D$ 来自 Domain、$R$ 来自 Range"
-   这种记号来源就该保留。
-7. 删掉纯口语（"对不对""是吧""啊""老师""大家"）和与数学无关的闲聊。
-   但**数学性的题外话要保留**，例如"映射比函数更广，矩阵到矩阵的线性变换
-   也是映射"——这是内容，不是闲聊。
-
-**D. 格式**
-
-8. 只输出这一节的正文，不要 \documentclass / \begin{{document}} 等导言区内容
-9. 不要在正文里出现"板书""讲解""OCR"这类字样
-10. 直接给 LaTeX，不要 markdown 代码围栏，也不要任何前言后语
-
-**E. 示例（照这个风格写）**
-
-板书：`1. (1) 映射三要素: $D_{{f}}=X$, $R_{{f}} \subset Y$, $f$.` / `2. (2) $x$ 的像 $y$`
-讲解：[363s] 那下面是说啊,映射的三要素,第一个就是它的定义域,定义域就等于X……
-
-✅ 正确写法（注意：用了 definition 环境、列了 enumerate、没有照抄板书原文）：
-
-    \section{{映射的三要素}}
-    映射 $f$ 由以下三个要素唯一确定：
-    \begin{{definition}}[映射的三要素]
-    \begin{{enumerate}}
-      \item 定义域 $D_{{f}} = X$；
-      \item 值域 $R_{{f}} \subset Y$；
-      \item 对应法则 $f$。
-    \end{{enumerate}}
-    \end{{definition}}
-
-❌ 错误写法（照抄板书原文，这不是笔记）：
-
-    (1) 映射三要素: $D_{{f}}=X$, $R_{{f}} \subset Y$, $f$.
-    (2) $x$ 的像 $y$
-
-【板书】（共 {n_lines} 行，按黑板阅读顺序）
-{board}
-
-【讲解】（共 {n_asr} 句）
-{asr}
-"""
+_SYS_MARK = "===SYSTEM==="
+_USR_MARK = "===USER==="
 
 
-def build_prompt(seg: dict, asr: list[dict]) -> str:
+def load_prompt(path) -> tuple[str, str]:
+    r"""读外部 prompt 文件，返回 (system, user模板)。
+
+    文件格式 —— 两个标记行各出现一次，顺序固定：
+
+        ===SYSTEM===
+        <system prompt 原文>
+        ===USER===
+        <user prompt 模板，可含 {{占位符}}>
+
+    ⭐ **占位符是双花括号 `{{name}}`，单个 `{` `}` 就是字面字符。**
+
+    这是刻意反过来的。原来的 prompt 硬编码在源码里用 `str.format()`，
+    于是 **LaTeX 的每一个花括号都得写成 `{{` `}}`** —— 2600 字的 prompt 里
+    有 21 处（`\section{{标题}}`、`$D_{{f}}$`…），而且漏一个就抛
+    `KeyError: '本节标题'`。改一次 prompt 要数一遍花括号，体验很差。
+
+    换到外部文件后语法反过来：**你直接写 `\section{标题}`、`$D_{f}$`，
+    只有真正要插入内容的地方才写 `{{board}}`。** 一个转义都不需要。
+    """
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(
+            "❌ 找不到 prompt 文件：%s\n"
+            "   仓库里应该自带 prompts/notes.zh.txt；\n"
+            "   也可以用 --prompt-file <路径> 指定别的。" % p)
+    txt = p.read_text(encoding="utf-8")
+
+    if txt.count(_SYS_MARK) != 1 or txt.count(_USR_MARK) != 1:
+        raise SystemExit(
+            "❌ %s 里 %s 和 %s 必须**各出现恰好一次**"
+            "（现在分别是 %d 次和 %d 次）。"
+            % (p, _SYS_MARK, _USR_MARK,
+               txt.count(_SYS_MARK), txt.count(_USR_MARK)))
+
+    i, j = txt.index(_SYS_MARK), txt.index(_USR_MARK)
+    if i > j:
+        raise SystemExit("❌ %s 里 %s 必须排在 %s 之前。" % (p, _SYS_MARK, _USR_MARK))
+
+    system = txt[i + len(_SYS_MARK):j].strip()
+    # user 段**原样保留**，只去掉标记行本身那个换行 —— 文件里写什么就是什么。
+    # （用 .strip("\n") 会把结尾换行也吃掉，实测和旧 prompt 差 1 个字符）
+    user = txt[j + len(_USR_MARK):]
+    if user.startswith("\n"):
+        user = user[1:]
+    if not system or not user.strip():
+        raise SystemExit("❌ %s 的 system 或 user 段是空的。" % p)
+
+    # 占位符检查：模板里出现但 fill() 不认识的，说明是笔误，早点报出来
+    known = {"n_lines", "board", "n_asr", "asr"}
+    used = set(re.findall(r"\{\{(\w+)\}\}", user))
+    unknown = used - known
+    if unknown:
+        raise SystemExit(
+            "❌ %s 里有不认识的占位符 %s\n"
+            "   可用的只有：%s"
+            % (p, sorted(unknown), sorted(known)))
+    missing = known - used - {"n_lines", "n_asr"}     # 只强求 board/asr
+    if "board" not in used or "asr" not in used:
+        print("  ⚠️  %s 里没有 {{board}} 或 {{asr}}，模型将拿不到内容。"
+              % p, file=sys.stderr)
+    return system, user
+
+
+def fill(template: str, **kw) -> str:
+    """把模板里的 `{{name}}` 换成 kw[name]。单花括号原样保留。"""
+    def sub(m):
+        k = m.group(1)
+        if k not in kw:
+            raise SystemExit("❌ 模板里的占位符 {{%s}} 没有提供值" % k)
+        return str(kw[k])
+    return re.sub(r"\{\{(\w+)\}\}", sub, template)
+
+
+def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
     # ⚠️ 给模型的板书必须是 ocrmix_to_tex() 转过的版本。
     # 直接给原始 OCR（`x_{1}为非空集合`）模型会**原样抄进 TeX**，
     # 实测直接导致 `! Missing $ inserted.` 编译失败。
@@ -174,8 +144,8 @@ def build_prompt(seg: dict, asr: list[dict]) -> str:
         for i, r in enumerate(seg["lines"], 1))
     rows = [s for s in asr if seg["t0"] <= s["start"] < seg["t1"]]
     spoken = "\n".join("[%.0fs] %s" % (s["start"], s["text"]) for s in rows)
-    return PROMPT.format(n_lines=len(seg["lines"]), board=board,
-                         n_asr=len(rows), asr=spoken or "（这段时间没有语音）")
+    return fill(template, n_lines=len(seg["lines"]), board=board,
+                n_asr=len(rows), asr=spoken or "（这段时间没有语音）")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -196,9 +166,54 @@ def chat(api: str, model: str, system: str, user: str, *,
     req = urllib.request.Request(
         api.rstrip("/") + "/chat/completions", data=body,
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        d = json.loads(r.read().decode("utf-8"))
-    return d["choices"][0]["message"]["content"], d.get("usage", {})
+
+    # ⚠️ 必须对 503 重试。llama-server **在加载模型期间 /health 就返回
+    #    HTTP 503 + {"error":{"message":"Loading model"}}**，而加载要 20~60 秒。
+    #    原来这里没有重试，于是"刚起服务就跑档2"必然崩在第一段：
+    #      urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+    #    实测就是这么踩的（netns 断网自检里暴露出来）。
+    #    顺带把连接被拒也一起重试 —— 服务还没起来的场景是同一回事。
+    last = None
+    for attempt in range(1, 61):          # 最多等 ~5 分钟
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            content = d["choices"][0]["message"]["content"]
+            if content is None:
+                raise RuntimeError("模型返回的 content 是 null")
+            return content, d.get("usage", {})
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in (503, 502, 504, 429):
+                raise
+            if attempt == 1:
+                print("      ⏳ 服务端 %d（多半在加载模型），等待中就绪…" % e.code)
+            time.sleep(5)
+        except urllib.error.URLError as e:
+            last = e
+            if attempt == 1:
+                print("      ⏳ 连不上服务端（%s），等待中就绪…" % e.reason)
+            time.sleep(5)
+    raise RuntimeError("等了 ~5 分钟服务端仍未就绪：%s" % last)
+
+
+def _canon(cmd: str) -> str:
+    """把等价的数学命令归一，免得 `\to` 和 `\rightarrow` 互相判成漏。"""
+    return _MATH_ALIAS.get(cmd, cmd)
+
+
+# 等价写法表：同一个意思、不同命令，不该算"漏"。
+# ⚠️ 必须把每个变体都映到**同一个代表元**，不能写成 A->B、B->A 的对称表 ——
+#    对称表归一化后两边永远不相等，等于没做（这是我第一版的错，靠实测才发现）。
+_MATH_ALIAS = {
+    r"\rightarrow": r"\to",
+    r"\leq": r"\le",
+    r"\geq": r"\ge",
+    r"\wedge": r"\land",
+    r"\vee": r"\lor",
+    r"\varnothing": r"\emptyset",
+    r"\subseteq": r"\subset",
+}
 
 
 def coverage(seg: dict, out: str) -> dict:
@@ -224,7 +239,17 @@ def coverage(seg: dict, out: str) -> dict:
         math += re.findall(r"[A-Za-z]_[A-Za-z0-9]", r["text"])
     math = list(dict.fromkeys(norm(m) for m in math))
     flat = norm(out)
-    math_hit = [m for m in math if m in flat]
+    # ⚠️ 公式匹配原来是**裸子串** `m in flat`，有真假两类错：
+    #    假阳：`\subset` 是 `\subseteq` 的前缀、`\in` 是 `\infty` 的前缀
+    #          -> 模型写 `\subseteq` 会被当成"命中了 \subset"
+    #    假阴：板书写 `\rightarrow`、模型写等价的 `\to` -> 判成"漏了"
+    #    改成：① 等价命令规范化  ② 按 token 边界（而不是裸子串）匹配。
+    # ⚠️ 命令必须从**原始输出** out 里抽，不能从 flat 里抽。
+    #    norm() 会把空格和 $ 去掉，于是 `\subseteq Y` 变成 `\subseteqY` ——
+    #    命令名和后面的字母粘成一个 token，永远匹配不上（实测就踩了这个）。
+    toks = set(re.findall(r"\\[a-zA-Z]+", out))
+    canon_out = {_canon(t) for t in toks}
+    math_hit = [m for m in math if _canon(m) in canon_out]
 
     # 中文：2-gram 覆盖率
     grams: list[str] = []
@@ -235,20 +260,29 @@ def coverage(seg: dict, out: str) -> dict:
     gram_hit = [g for g in grams if g in flat]
 
     return {"math_hit": len(math_hit), "math_tot": len(math),
-            "math_miss": [m for m in math if m not in flat],
+            "math_miss": [m for m in math if _canon(m) not in canon_out],
             "gram_hit": len(gram_hit), "gram_tot": len(grams),
             "gram_miss": [g for g in grams if g not in flat]}
 
 
 def strip_fences(t: str) -> str:
-    """模型爱用 markdown 代码围栏把 LaTeX 包起来，去掉。"""
+    r"""模型爱用 markdown 代码围栏把 LaTeX 包起来，去掉。
+
+    ⚠️ 原来只处理"整段以 ``` 开头"的情况，实测两个边界都漏：
+      ① "以下是笔记：\n```latex\n\section{…}\n```" -> 围栏原样留下
+      ② "```\n…\n```\n希望有帮助"               -> 结尾 ``` 留下
+    围栏行进 .tex 会直接编译失败，而 check_tex() 查不出来（只看 $/{}/环境）。
+    改成：只要出现过围栏行，就取**第一个围栏行之后、最后一个围栏行之前**的内容。
+    """
     t = t.strip()
-    if t.startswith("```"):
-        lines = t.splitlines()
-        lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        t = "\n".join(lines).strip()
+    lines = t.splitlines()
+    fence = [i for i, ln in enumerate(lines) if ln.strip().startswith("```")]
+    if fence:
+        first, last = fence[0], fence[-1]
+        if last > first:
+            t = "\n".join(lines[first + 1:last]).strip()
+        else:                       # 只有一个围栏行，直接去掉它
+            t = "\n".join(lines[:first] + lines[first + 1:]).strip()
     return t
 
 
@@ -281,6 +315,10 @@ def main(argv=None) -> int:
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.2)
     ap.add_argument("--title", default=None)
+    ap.add_argument("--prompt-file", default=str(DEFAULT_PROMPT_FILE),
+                    help="prompt 文件（默认 prompts/notes.zh.txt）")
+    ap.add_argument("--show-prompt", action="store_true",
+                    help="只渲染并打印第一个片段的 prompt 就退出（调 prompt 用，不调模型）")
     ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")
     ap.add_argument("--compile", action="store_true", help="跑完调 tectonic 编译")
     args = ap.parse_args(argv)
@@ -294,6 +332,10 @@ def main(argv=None) -> int:
             box[r["id"]] = r.get("bbox_native")
     rows = []
     for r in lines:
+        # 与档1（build_tex）保持一致：refine_lines 判掉的行（水印/播放器 UI/
+        # 重复行）不能喂给模型。原来档1 有这句、档2 漏了。
+        if not r.get("keep", True):
+            continue
         r = dict(r)
         r["bbox_native"] = box.get(r["id"]) or [0, 0, 0, 0]
         rows.append(r)
@@ -307,15 +349,37 @@ def main(argv=None) -> int:
     cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
     segs = assign_segments(rows, cuts, duration, gap=args.merge_gap)
 
+    system, user_template = load_prompt(args.prompt_file)
     print("=" * 70)
     print("档 2：%d 个片段 -> %s" % (len(segs), args.api))
+    print("prompt : %s" % args.prompt_file)
+    print("         system %d 字 / user 模板 %d 字"
+          % (len(system), len(user_template)))
     print("=" * 70)
     raw_dir = d / "llm_raw"
     raw_dir.mkdir(exist_ok=True)
 
+    # --show-prompt：只渲染第一个片段的 prompt 就退出。
+    # 调 prompt 时用这个，秒出，不用等模型、也不用跑完整片。
+    if args.show_prompt:
+        seg = segs[0]
+        print("─" * 70)
+        print("片段 %d  t=%.0f--%.0fs  (%d 行板书)"
+              % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])))
+        print("─" * 70)
+        print("▼ SYSTEM")
+        print(system)
+        print("▼ USER")
+        print(build_prompt(seg, asr["segments"], user_template))
+        print("─" * 70)
+        print("（--show-prompt：只渲染，没调模型。共 %d 个片段，"
+              "用 --dry-run 可以看全部）" % len(segs))
+        return 0
+
     bodies: list[tuple[dict, str]] = []
+    empty_segs: list[int] = []
     for seg in segs:
-        prompt = build_prompt(seg, asr["segments"])
+        prompt = build_prompt(seg, asr["segments"], user_template)
         (raw_dir / ("seg_%02d.prompt.txt" % seg["label"])).write_text(
             prompt, encoding="utf-8")
         if args.dry_run:
@@ -331,10 +395,18 @@ def main(argv=None) -> int:
         t0 = time.time()
         print("\n片段 %d  t=%.0f--%.0fs  (%d 行板书) 生成中…"
               % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])), flush=True)
-        txt, usage = chat(args.api, args.model, SYSTEM, prompt,
+        txt, usage = chat(args.api, args.model, system, prompt,
                           max_tokens=args.max_tokens,
                           temperature=args.temperature)
         txt = strip_fences(txt)
+        # ⚠️ 空输出原来会被当成成功：coverage 全 miss、日志显示"中文2-gram 0%"，
+        #    但空串照样 append 进 bodies，最终文档**静默少一节**。
+        #    这是实测"同一输入 71% -> 0%"最可能的真相。直接当失败处理。
+        if not txt.strip():
+            print("      ❌ 片段 %d 返回空内容（模型拒答或接口异常），"
+                  "本节会缺失" % seg["label"])
+            empty_segs.append(seg["label"])
+            continue
         (raw_dir / ("seg_%02d.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         dt = time.time() - t0
         cov = coverage(seg, txt)
@@ -348,12 +420,17 @@ def main(argv=None) -> int:
                  if cov["math_miss"] else ""))
         bodies.append((seg, txt))
 
+    if empty_segs:
+        print("\n  ⚠️ 有 %d 个片段输出为空：%s（这些节会缺失）"
+              % (len(empty_segs), empty_segs))
+
     if args.dry_run:
         return 0
 
     title = args.title or "高等数学 2.0 · 第一讲（%s）" % d.name
     out = Path(args.out) if args.out else (d / "notes2.tex")
-    L = [PREAMBLE % {"title": title, "author": "档 2：本地 Qwen3-8B 生成"}]
+    L = [PREAMBLE % {"title": title,
+                     "author": "档 2：%s 生成" % args.model}]
     for seg, body in bodies:
         # section 标题由模型在第一行给出（脚本加时间戳当标题很难看，
         # 而且"这一节讲什么"只有模型知道）

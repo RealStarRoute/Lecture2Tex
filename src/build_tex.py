@@ -257,9 +257,20 @@ def assign_segments(lines: list[dict], cuts: list[float], duration: float,
     """
     bounds = [0.0] + list(cuts) + [duration]
     segs: dict[int, list[dict]] = {}
+    unknown: list[dict] = []
     for r in lines:
         tf = r.get("t_first")
-        tf = 0.0 if tf is None else float(tf)
+        # ⚠️ t_first 可能是 None —— `board_lines_batch.first_appearance()`
+        #    在该行的内容于采样帧里**一次都没匹配上**时返回 None。
+        #    **绝不能把它当 0.0**：那样这些行会落进第 1 片段、配上片头的
+        #    ASR 讲解，排序键也从「最后」跳到「最前」，而且完全静默。
+        #    实测 data/5 的 id 108/109/110 就是 t_first=None。
+        #    正确做法：单列「时刻未知」桶，排在最后，**不配任何 ASR**
+        #    （我们确实不知道它们是什么时候写的，就不该假装知道）。
+        if tf is None:
+            unknown.append(r)
+            continue
+        tf = float(tf)
         idx = len(bounds) - 2
         for i in range(len(bounds) - 1):
             if bounds[i] <= tf < bounds[i + 1]:
@@ -274,6 +285,18 @@ def assign_segments(lines: list[dict], cuts: list[float], duration: float,
         ordered.append({"index": i + 1, "t0": bounds[i], "t1": bounds[i + 1],
                         "lines": rs})
     ordered = [x for x in ordered if x["lines"]]
+
+    # 「时刻未知」的板书行单独一节挂最后：t0 == t1 == duration，
+    # 于是 ASR 配对窗口 `t0 <= start < t1` 恒为空 —— 它们不会配上任何讲解，
+    # 这正是我们想要的（不知道时间就不硬配）。
+    if unknown:
+        rs = sorted(unknown, key=lambda r: (
+            _ord_mark(r.get("text")) if _ord_mark(r.get("text")) is not None else 10 ** 6,
+            r["bbox_native"][1], r["bbox_native"][0]))
+        ordered.append({"index": len(ordered) + 1, "t0": duration, "t1": duration,
+                        "lines": rs, "unknown": True})
+        print("  ⚠️ %d 行板书无法定位出现时刻（t_first=None），"
+              "单独归入「时刻未知」一节，不配讲解" % len(rs))
 
     # 只给有板书行的片段连续编号（空片段会让编号出现 1,4,5,7 这样的跳号）
     for k, seg in enumerate(ordered, 1):

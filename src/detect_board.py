@@ -113,7 +113,10 @@ BOARD_LABELS: frozenset[str] = frozenset(
 OCCLUSION_TOLERANCE = 0.03  # 3%
 
 #: 权重文件名（放在仓库根目录，已由 .gitignore 的 *.pt 排除）。
-DEFAULT_WEIGHTS = "yoloe-26s-seg.pt"
+# ⚠️ 用相对 __file__ 的绝对路径，不要裸文件名。
+#    裸文件名按 CWD 解析，换个目录运行就找不到；而 ultralytics 找不到权重时
+#    会**自己去 GitHub 下载**，断网直接失败（失败还会被上层吞掉，掩码静默丢失）。
+DEFAULT_WEIGHTS = str(Path(__file__).resolve().parent.parent / "yoloe-26s-seg.pt")
 
 #: 模型输出掩码的固定尺寸（见模块文档「坑一」）。
 _MASK_HW = (352, 640)

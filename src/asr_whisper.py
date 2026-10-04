@@ -146,7 +146,8 @@ def _preload_cuda12_libs() -> list[str]:
 
 
 # --------------------------------------------------------------------- 本地缓存
-def _local_snapshot(model_id: str, required: str) -> str | None:
+def _local_snapshot(model_id: str, required: str,
+                    extra_roots: list[str] | None = None) -> str | None:
     """找本地 HuggingFace 缓存里的模型快照目录，有就返回路径，否则 None。
 
     **为什么非要自己算出这个路径**
@@ -165,18 +166,30 @@ def _local_snapshot(model_id: str, required: str) -> str | None:
     required : 用哪个文件判断这个快照是完整的（whisper 用 model.bin，
                transformers 用 config.json）。多个快照时取最新的那个。
     """
+    # ⚠️ 缓存根目录要**多找几个地方**，否则模型明明在本地却找不到，
+    #    于是退回仓库名 -> 发起网络请求 -> 断网机器上卡到超时。
+    #    搜的顺序：显式 download_root > HF_HUB_CACHE > HF_HOME/hub > 默认。
+    cands: list[Path] = [Path(x) for x in (extra_roots or [])]
     try:
         from huggingface_hub import constants
 
-        hub = Path(constants.HF_HUB_CACHE)
+        cands.append(Path(constants.HF_HUB_CACHE))
     except Exception:  # pragma: no cover - 退回到默认位置
-        hub = Path(
-            os.environ.get("HF_HUB_CACHE")
-            or Path.home() / ".cache" / "huggingface" / "hub"
-        )
+        pass
+    if os.environ.get("HF_HUB_CACHE"):
+        cands.append(Path(os.environ["HF_HUB_CACHE"]))
+    if os.environ.get("HF_HOME"):
+        cands.append(Path(os.environ["HF_HOME"]) / "hub")
+    cands.append(Path.home() / ".cache" / "huggingface" / "hub")
 
-    snapshots = hub / ("models--" + model_id.replace("/", "--")) / "snapshots"
-    if not snapshots.is_dir():
+    sub = "models--" + model_id.replace("/", "--")
+    snapshots = None
+    for hub in cands:
+        d = hub / sub / "snapshots"
+        if d.is_dir():
+            snapshots = d
+            break
+    if snapshots is None:
         return None
 
     complete = [
@@ -453,12 +466,18 @@ class WhisperASR:
 
         # 本地有缓存就直接把【目录路径】喂进去，完全不联网。
         # 只有本地没有（第一次用）才退回仓库名，让它去下载。
-        local = _local_snapshot(_hf_repo_id(self.model_size), "model.bin")
+        local = _local_snapshot(
+            _hf_repo_id(self.model_size), "model.bin",
+            [self.download_root] if self.download_root else None)
         if local:
             source = local
         else:
             source = self.model_size
-            print(f"[Whisper] 本地没有 {self.model_size}，开始联网下载…")
+            # 断网机器上这里会先发起网络请求再超时报错，很迷惑。
+            # 明确告诉用户：本地没有，接下来要联网。
+            print(f"[Whisper] ⚠️ 本地缓存里没找到 {self.model_size} 的完整快照，"
+                  f"接下来会尝试联网下载；如果这台机器断网，请先把模型放到 "
+                  f"$HF_HUB_CACHE 下（见运行流程.md §5）。")
 
         self._model = WhisperModel(source, **kwargs)
 
@@ -706,7 +725,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"默认 {DEFAULT_MODEL}")
     ap.add_argument("--beam-size", type=int, default=5)
-    ap.add_argument("--prompt", help="initial_prompt，用来固定专业术语写法")
+    ap.add_argument("--prompt", help="initial_prompt，用来固定专业术语写法。"
+                    "⚠️ 与 --hotwords 互斥，同时给的话 hotwords 会被忽略")
     ap.add_argument(
         "--hotwords",
         help="专业术语热词，逗号分隔。最要紧的词【重复写三遍】效果最好，"

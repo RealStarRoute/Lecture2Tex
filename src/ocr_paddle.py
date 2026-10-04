@@ -247,25 +247,46 @@ def _local_snapshot(model_id: str, required: str = "config.json") -> str | None:
     唯一能绕过它的办法是让它走 `is_local=True` 那条分支，也就是
     **传本地目录路径而不是仓库名**。所以这里自己把快照目录找出来。
     """
+    # ⚠️ 缓存根目录要多找几个地方。只认 HF_HUB_CACHE 的话，模型明明在
+    #    HF_HOME 或别处也会"找不到"，于是退回仓库名 -> 发起网络请求 ->
+    #    断网机器上卡到超时（而不是干脆利落地报"本地没有"）。
+    cands: list[Path] = []
     try:
         from huggingface_hub import constants
 
-        hub = Path(constants.HF_HUB_CACHE)
-    except Exception:  # pragma: no cover - 退回到默认位置
-        hub = Path(
-            os.environ.get("HF_HUB_CACHE")
-            or Path.home() / ".cache" / "huggingface" / "hub"
-        )
+        cands.append(Path(constants.HF_HUB_CACHE))
+    except Exception:  # pragma: no cover
+        pass
+    if os.environ.get("HF_HUB_CACHE"):
+        cands.append(Path(os.environ["HF_HUB_CACHE"]))
+    if os.environ.get("HF_HOME"):
+        cands.append(Path(os.environ["HF_HOME"]) / "hub")
+    cands.append(Path.home() / ".cache" / "huggingface" / "hub")
 
-    snapshots = hub / ("models--" + model_id.replace("/", "--")) / "snapshots"
+    sub = "models--" + model_id.replace("/", "--")
+    snapshots = None
+    for hub in cands:
+        d = hub / sub / "snapshots"
+        if d.is_dir():
+            snapshots = d
+            break
+    if snapshots is None:
+        return None
     if not snapshots.is_dir():
         return None
 
-    complete = [
-        p
-        for p in snapshots.iterdir()
-        if p.is_dir() and (p / required).exists()
-    ]
+    # ⚠️ 不能只看 required（默认 config.json）。HF 下载是**先落 config.json** 的，
+    #    所以下载中断会留下一个"有 config、没权重"的新快照；按 mtime 取最新
+    #    正好挑中它，from_pretrained 在本地找不到权重而失败 ——
+    #    而旁边可能就躺着一个完整的旧快照。所以权重文件必须一起验。
+    def _ok(q):
+        if not (q.is_dir() and (q / required).exists()):
+            return False
+        return any((q / w).exists() for w in (
+            "model.safetensors", "model.safetensors.index.json",
+            "pytorch_model.bin", "model_state.pdparams"))
+
+    complete = [q for q in snapshots.iterdir() if _ok(q)]
     if not complete:
         return None
     return str(max(complete, key=lambda p: p.stat().st_mtime))

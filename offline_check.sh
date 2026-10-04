@@ -1,35 +1,41 @@
 #!/usr/bin/env bash
 # 断网自检：确认这台机器现在能不能不联网跑完整条链路。
 #
-#   ./offline_check.sh data/5
+#   ./offline_check.sh [data/5]
 #
-# 它做两件事：
+# 它做三件事：
 #   ① 静态检查所有必需的模型/字体/二进制是不是都在本地
-#   ② 用 unshare -rn 造一个真的无外网 netns，把各步骤实跑一遍
+#   ② 用 unshare -rn 造一个真的无外网 netns
+#   ③ 在 netns 里**逐个模块**实跑一遍 —— 12 个模块一个不落
 #
 # 退出码 0 = 可以断网跑；非 0 = 有东西缺。
-set -uo pipefail
-cd "$(dirname "$0")"
+#
+# ⚠️ 为什么必须逐个模块跑，而不是只跑几个"代表性"的
+#    这个脚本原来只测 refine / OCR / tectonic，于是 detect_board.py 里
+#    「权重按 CWD 解析、找不到就联网下载」这种问题**完全测不出来**。
+#    "整条链路可离线"如果没有逐模块证据，就只是一句口号。
+set -u
 
 V=${1:-data/5}
 PY=${PY:-$HOME/venvs/scinote/bin/python}
 TECTONIC=${TECTONIC:-/tmp/tectonic}
+CLIP=${CLIP:-/tmp/offtest/clip.mp4}
 FAIL=0
+SKIP=0
 ok()   { printf '  \033[32m✅\033[0m %s\n' "$*"; }
 bad()  { printf '  \033[31m❌\033[0m %s\n' "$*"; FAIL=1; }
 warn() { printf '  \033[33m⚠️\033[0m  %s\n' "$*"; }
+skip() { printf '  \033[90m⏭\033[0m  %s\n' "$*"; SKIP=$((SKIP+1)); }
 
 echo "════ ① 静态检查：本地资源是否齐全 ════"
 
-# unshare
 unshare -rn true 2>/dev/null && ok "unshare -rn 可用（能做断网实测）" \
   || warn "unshare -rn 不可用，只能做静态检查"
 
-# 模型缓存（三个都要）
 check_hub() {
   local repo=$1 req=$2
   local d=~/.cache/huggingface/hub/models--${repo//\//--}
-  if [ -f "$d/snapshots" ] || ls "$d"/snapshots/*/"$req" >/dev/null 2>&1; then
+  if ls "$d"/snapshots/*/"$req" >/dev/null 2>&1; then
     ok "HF 缓存 $repo（$(du -sm "$d" 2>/dev/null | cut -f1) MB）"
   else
     bad "HF 缓存缺 $repo —— 断网会失败"
@@ -38,81 +44,208 @@ check_hub() {
 check_hub "Systran/faster-whisper-large-v3" "model.bin"
 check_hub "PaddlePaddle/PaddleOCR-VL-1.6"   "config.json"
 
-# yolo 权重
-ls ./*.pt >/dev/null 2>&1 && ok "YOLOE 权重 $(ls ./*.pt | tr '\n' ' ')" \
-  || bad "缺 ./*.pt（YOLOE 分割权重）"
+# YOLOE 权重：两个都要，缺一个就有模块会去联网
+for w in yoloe-26s-seg.pt mobileclip2_b.ts; do
+  [ -f "$w" ] && ok "本地权重 $w（$(du -h "$w" | cut -f1)）" \
+    || bad "缺 $w —— ultralytics 会尝试联网下载"
+done
 
-# DBNet 环境
 [ -x ~/venvs/paddle_det/bin/python ] && ok "DBNet 环境 ~/venvs/paddle_det" \
   || bad "缺 ~/venvs/paddle_det"
 
-# LLM
 [ -f ~/llm/models/Qwen3-8B-Q4_K_M.gguf ] && ok "LLM 模型 $(du -h ~/llm/models/Qwen3-8B-Q4_K_M.gguf | cut -f1)" \
   || bad "缺 ~/llm/models/Qwen3-8B-Q4_K_M.gguf"
 [ -x ~/llm/bin13/llama-b11382/llama-server ] && ok "llama-server" \
   || bad "缺 llama-server"
 
 # tectonic 缓存 —— 这是最容易漏的一项
+[ -x "$TECTONIC" ] && ok "tectonic 二进制 $TECTONIC" \
+  || bad "缺 tectonic（$TECTONIC）"
 if [ -d ~/.cache/Tectonic ]; then
   ok "tectonic 缓存 $(du -sh ~/.cache/Tectonic | cut -f1)"
 else
-  bad "没有 ~/.cache/Tectonic —— 断网编译必失败"
+  bad "没有 ~/.cache/Tectonic —— 断网编译必失败（联网预热一次即可）"
 fi
 
-# ffmpeg
+# prompt 文件（档2 现在从外部读，缺了直接跑不了）
+[ -f prompts/notes.zh.txt ] && ok "prompt 文件 prompts/notes.zh.txt" \
+  || bad "缺 prompts/notes.zh.txt —— 档2 会直接退出"
+
 command -v ffmpeg >/dev/null || [ -x ~/.local/bin/ffmpeg ] \
   && ok "ffmpeg" || bad "缺 ffmpeg"
 
 echo
-echo "════ ② 实测：造无外网 netns 跑一遍 ════"
+echo "════ ② 造无外网 netns ════"
 if ! unshare -rn true 2>/dev/null; then
-  echo "  跳过（unshare 不可用）"; exit $FAIL
+  echo "  跳过实测（unshare 不可用）"; exit $FAIL
 fi
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; pkill -f "llama-serve[r].*$TMP" 2>/dev/null' EXIT
 
-# 确认 netns 真的没外网
 if unshare -rn bash -c 'timeout 3 bash -c "echo > /dev/tcp/1.1.1.1/443" 2>/dev/null'; then
   warn "netns 里居然能连外网，下面的测试不算数"
 else
   ok "netns 外网确认不通"
 fi
 
-# ── 编译：最容易失败的一步
-mkdir -p "$TMP/t"
-if [ -f "$V/notes.tex" ]; then
-  if unshare -rn "$TECTONIC" -X compile "$V/notes.tex" --outdir "$TMP/t" >"$TMP/t.log" 2>&1; then
-    ok "断网编译 $V/notes.tex"
-  else
-    bad "断网编译 $V/notes.tex 失败 —— 看 $TMP/t.log，多半要联网预热字体"
-    grep -iE "network|font|error" "$TMP/t.log" | head -3 | sed 's/^/       /'
+# netns 里没有 lo up 的话 curl/localhost 都不通，先解决
+NETRUN=(unshare -rn bash -c 'ip link set lo up 2>/dev/null; exec "$@"' _)
+
+# ── 通用跑法：在 netns 里跑一条命令，带超时 ──────────────────────────
+run_t() {                       # run_t <名称> <超时秒> <日志> <命令...>
+  local name=$1 tmo=$2 log=$3; shift 3
+  local t0=$SECONDS
+  # ⚠️ 必须**先**把 $? 存下来再判断。写成
+  #      if timeout ...; then ok; fi
+  #      local rc=$?
+  #    的话，if 语句在没有 else 分支时自身返回 0，rc 永远是 0，
+  #    于是失败也报"退出码 0"——我第一版就是这么写的。
+  timeout "$tmo" "${NETRUN[@]}" "$@" >"$log" 2>&1
+  local rc=$?
+  if [ $rc -eq 0 ]; then
+    ok "$name（$((SECONDS-t0))s）"
+    return 0
   fi
+  if [ $rc -eq 124 ]; then
+    bad "$name —— 超时 ${tmo}s（多半在等网络）"
+  else
+    bad "$name —— 退出码 $rc"
+  fi
+  grep -iE "error|network|offline|unreachable|download|Traceback|No such|not found" "$log" \
+    | head -3 | sed 's/^/       /'
+  return 1
+}
+
+echo
+echo "════ ③ 逐模块断网实跑 ════"
+
+# 公共素材：从短片抽几帧，给视觉类模块当输入（ffmpeg 本地，不联网）
+if [ -f "$CLIP" ]; then
+  mkdir -p "$TMP/frames"
+  # 24 帧：segment_board 的参照四边形迭代至少需要 8 个有效样本，
+  # 6 帧会崩（已给它加了明确报错，但自检本身也要喂够）
+  ffmpeg -loglevel error -i "$CLIP" -vf fps=2 -frames:v 24 "$TMP/frames/f%04d.jpg" -y 2>/dev/null
+  FRAMES=$TMP/frames
+  ok "素材：$CLIP → $TMP/frames（$(ls "$TMP/frames" | wc -l) 帧）"
 else
-  warn "$V/notes.tex 不存在，跳过编译测试"
-fi
-
-# ── refine（纯 cv2，应该永远能过）
-if [ -f "$V/lines.json" ]; then
-  unshare -rn "$PY" src/refine_lines.py "$V" --video "$V"/*.mp4 --dry-run \
-      >"$TMP/r.log" 2>&1 && ok "断网跑 refine_lines" \
-      || bad "断网跑 refine_lines 失败（看 $TMP/r.log）"
-fi
-
-# ── OCR（取 2 张，只验能不能加载模型）
-if ls "$V"/line_*.png >/dev/null 2>&1; then
-  if timeout 600 unshare -rn "$PY" src/ocr_lines.py "$V" --limit 2 \
-       --out "$TMP/o.json" >"$TMP/o.log" 2>&1; then
-    ok "断网跑 OCR（模型从本地缓存加载）"
-  else
-    bad "断网跑 OCR 失败（看 $TMP/o.log）"
-    grep -iE "error|network|offline" "$TMP/o.log" | head -3 | sed 's/^/       /'
-  fi
+  FRAMES=""
+  warn "没有测试短片 $CLIP，视觉类模块会被跳过（设 CLIP= 指定）"
 fi
 
 echo
+echo "  ── 视觉前处理（队友链路 + 早期探索模块）──"
+
+# board_timeline：YOLOE 掩码 + DBNet 行检测
+[ -n "$FRAMES" ] && run_t "board_timeline（YOLOE+DBNet）" 900 "$TMP/tl.log" \
+  "$PY" src/board_timeline.py "$CLIP" --outdir "$TMP/tl" --start 0 --end 10 \
+  --frames 8 --polarity light --panels 1 --person-filter 1.0 --pad-x 16
+
+# detect_board：最难的一项 —— 它的 set_classes() 会拉 MobileCLIP 的 .ts
+[ -n "$FRAMES" ] && run_t "detect_board（含 MobileCLIP）" 600 "$TMP/db.log" \
+  "$PY" src/detect_board.py "$FRAMES" --json "$TMP/boards.json"
+
+[ -n "$FRAMES" ] && run_t "compose_board（多帧中位数融合）" 600 "$TMP/cb.log" \
+  "$PY" src/compose_board.py "$FRAMES" --start 0 --end 6 --out "$TMP/clean.png"
+
+[ -n "$FRAMES" ] && run_t "segment_board（按内容切段）" 600 "$TMP/sb.log" \
+  "$PY" src/segment_board.py "$FRAMES" --out "$TMP/seg"
+
+echo
+echo "  ── 语音与文字识别 ──"
+
+# asr_whisper：确认走的是本地快照而不是仓库名
+[ -f "$CLIP" ] && run_t "asr_whisper（faster-whisper local）" 1200 "$TMP/asr.log" \
+  "$PY" src/asr_whisper.py "$CLIP" --json "$TMP/asr.json" --quiet
+
+# extract_frames 需要 asr.json
+if [ -f "$TMP/asr.json" ]; then
+  run_t "extract_frames（ffmpeg 抽帧+融合）" 600 "$TMP/ex.log" \
+    "$PY" src/extract_frames.py "$CLIP" --asr "$TMP/asr.json" --out "$TMP/ex"
+else
+  skip "extract_frames（没有 asr.json）"
+fi
+
+# OCR：PaddleOCR-VL，本地快照
+if [ -f "$V/lines.json" ]; then
+  run_t "ocr_lines / ocr_paddle（PaddleOCR-VL）" 900 "$TMP/oc.log" \
+    "$PY" src/ocr_lines.py "$V" --limit 2 --out "$TMP/ocr.json"
+else
+  skip "ocr_lines（$V/lines.json 不存在）"
+fi
+
+echo
+echo "  ── 精筛与成稿（纯本地）──"
+
+[ -f "$V/lines.json" ] && run_t "refine_lines（cv2）" 600 "$TMP/rf.log" \
+  "$PY" src/refine_lines.py "$V" --video "$V"/*.mp4 --dry-run
+
+if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
+  CUTS=$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$V/cuts.json")
+  run_t "build_tex（档1，纯标准库）" 600 "$TMP/bt.log" \
+    "$PY" src/build_tex.py "$V" --out "$TMP/n1.tex" --cuts "$CUTS"
+else
+  skip "build_tex（缺 lines.json / cuts.json）"
+fi
+
+# ── 断网编译 ────────────────────────────────────────────────────────
+if [ -f "$V/notes.tex" ]; then
+  mkdir -p "$TMP/t"
+  run_t "tectonic 编译 $V/notes.tex" 600 "$TMP/tc.log" \
+    "$TECTONIC" -X compile "$V/notes.tex" --outdir "$TMP/t"
+else
+  skip "tectonic（$V/notes.tex 不存在）"
+fi
+
+echo
+echo "  ── 档2：netns 里起 LLM 再跑（最接近真实断网场景）──"
+if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
+  CUTS=${CUTS:-$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$V/cuts.json")}
+  # netns 有自己的 loopback，**连不到宿主机的服务**，所以必须在 netns 内另起一个
+  unshare -rn bash -c "
+    ip link set lo up 2>/dev/null
+    ~/llm/bin13/llama-b11382/llama-server \
+      -m ~/llm/models/Qwen3-8B-Q4_K_M.gguf --host 127.0.0.1 --port 8099 \
+      -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja > '$TMP/llm.log' 2>&1 &
+    LLM=\$!
+    # ⚠️ 不能只判断"curl 有没有拿到响应"—— 加载模型期间 /health 返回
+    #    HTTP 503，curl 拿到响应所以退出码是 0，会误判成就绪。
+    #    必须等 body 里出现 "status":"ok"。
+    READY=0
+    for i in \$(seq 1 60); do
+      sleep 3
+      if curl -s --max-time 2 http://127.0.0.1:8099/health 2>/dev/null | grep -q '"status":"ok"'; then
+        READY=1; break
+      fi
+    done
+    if [ \$READY -ne 1 ]; then
+      echo 'LLM 起不来（等了 180s）'; tail -5 '$TMP/llm.log'; kill \$LLM 2>/dev/null; exit 3
+    fi
+    $PY src/polish_tex.py '$V' --out '$TMP/n2.tex' --cuts '$CUTS' \
+      --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
+    RC=\$?
+    kill \$LLM 2>/dev/null
+    exit \$RC
+  " >"$TMP/pt_outer.log" 2>&1
+  if [ $? -eq 0 ]; then
+    ok "polish_tex（档2，netns 内自起 LLM）"
+  else
+    bad "polish_tex 断网失败（$TMP/pt.log / $TMP/pt_outer.log）"
+    grep -iE "error|Traceback|健康|起不来|connection" "$TMP/pt.log" "$TMP/pt_outer.log" 2>/dev/null \
+      | head -3 | sed 's/^/       /'
+  fi
+else
+  skip "polish_tex（缺 lines.json / cuts.json）"
+fi
+
+echo
+echo "════════════════════════════════════════"
 if [ $FAIL -eq 0 ]; then
-  printf '\033[32m可以断网跑。\033[0m\n'
+  if [ $SKIP -gt 0 ]; then
+    printf '\033[32m可以断网跑。\033[0m（%d 项因缺素材跳过）\n' "$SKIP"
+  else
+    printf '\033[32m可以断网跑，12 个模块全部实测通过。\033[0m\n'
+  fi
 else
   printf '\033[31m有缺失，断网跑不了。\033[0m 联网状态下先做一次预热（见 运行流程.md §5）。\n'
 fi

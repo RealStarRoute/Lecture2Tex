@@ -278,13 +278,18 @@ def main(argv=None) -> int:
         return 2
     tbl = json.loads(tbl_p.read_text(encoding="utf-8"))
     rows = tbl["lines"]
-    ocr = {}
+    ocr, od = {}, None
     if ocr_p.exists():
         od = json.loads(ocr_p.read_text(encoding="utf-8"))
         ocr = {r["id"]: r for r in od["lines"]}
     images, texts, boxes = [], [], []
     keep_idx = []
+    only = None
+    if args.only_id:
+        only = {int(x) for x in str(args.only_id).split(",") if x.strip()}
     for i, r in enumerate(rows):
+        if only is not None and r["id"] not in only:
+            continue
         img = cv2.imread(str(lines_dir / r["image"]))
         if img is None:
             continue
@@ -309,7 +314,19 @@ def main(argv=None) -> int:
     _n = int(_c.get(cv2.CAP_PROP_FRAME_COUNT))
     FRAME_W = int(_c.get(cv2.CAP_PROP_FRAME_WIDTH))
     FRAME_H = int(_c.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    # ⚠️ CAP_PROP_FRAME_WIDTH/HEIGHT 在某些容器/后端会返回 0，而且不 open
+    #    也不报错。这两个值直接喂给判据三的位置计算：
+    #    若 h==0，ui_overlay 里 cy=(y1+y2)/2/max(h,1) 会变成几十上百，
+    #    `cy >= ui_band(0.9)` 恒真 -> **所有 frac>=ui_min_frac 的行会被
+    #    静默判成播放器 UI 删掉**（大规模误删，无任何提示）。
+    #    所以以「真读一帧的 shape」为准，读不到就直接失败。
+    _ok, _fr = _c.read()
     _c.release()
+    if _ok and _fr is not None:
+        FRAME_H, FRAME_W = _fr.shape[:2]
+    if FRAME_W <= 0 or FRAME_H <= 0:
+        print("[错误] 读不出视频尺寸，判据三无法工作")
+        return 2
     dur = _n / _f if _f > 0 else 0.0
     intro_cut = args.intro_until * dur
 
@@ -370,7 +387,14 @@ def main(argv=None) -> int:
                 for j, (k, _) in drop_local.items()}
     print(f"  丢掉 {len(dup)} 行重复")
 
-    kept = [i for i in range(N) if keep_idx[i] not in overlay
+    # ⚠️ 这里必须装**全局行号 gi**（= keep_idx[i]），不能装局部下标 i。
+    #    下游一律按 gi 用：`rows[i]["id"]`、`rows[i]["image"]`、
+    #    `tf[keep_idx.index(i)]`。装了 li 的话——
+    #      · 只要有一行图读不出来（keep_idx != range(N)），kept_ids 就会
+    #        混进已删行的 id、漏掉真实保留的 id（数量对、身份错，最难发现）；
+    #      · `keep_idx.index(i)` 会抛 ValueError。
+    #    这是和「ui 条件写漏」同一族的索引口径 bug。
+    kept = [keep_idx[i] for i in range(N) if keep_idx[i] not in overlay
             and keep_idx[i] not in dup]
     print(f"\n  最终保留 {N} -> {len(kept)} 行")
 
@@ -406,6 +430,10 @@ def main(argv=None) -> int:
             "intro_t": args.intro_t, "intro_until": args.intro_until,
             "overlap": args.overlap, "text_sim": args.text_sim,
             "vis_ncc": args.vis_ncc, "n_before": N, "n_kept": len(kept),
+            # 判据三的参数也要记 —— 否则换个 --ui-band 重跑之后，
+            # 从 lines.json 里看不出这 N 行是按什么参数删的
+            "fps": args.fps, "ui_band": args.ui_band,
+            "ui_corner": args.ui_corner, "ui_min_frac": args.ui_min_frac,
         }
         tbl["kept_ids"] = [rows[i]["id"] for i in kept]
         tbl_p.write_text(json.dumps(tbl, ensure_ascii=False, indent=2),
@@ -419,8 +447,9 @@ def main(argv=None) -> int:
                 r["t_first"] = row.get("t_first")
                 r["t_last"] = row.get("t_last")
                 r["temporal_flux"] = row.get("temporal_flux")
-        od["n_kept"] = len(kept)
-        od["kept_ids"] = [rows[i]["id"] for i in kept]
+        if od is not None:      # 没有 ocr.json 时不能无条件写 od
+            od["n_kept"] = len(kept)
+            od["kept_ids"] = [rows[i]["id"] for i in kept]
         ocr_p.write_text(json.dumps(od, ensure_ascii=False, indent=2),
                          encoding="utf-8")
         # ── --prune：删掉被剔除的行图，并把两个表精简成只剩保留的行 ──

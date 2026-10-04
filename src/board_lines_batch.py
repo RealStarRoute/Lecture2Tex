@@ -179,6 +179,24 @@ def run_chunk(video: Path, outdir: Path, t0: float, t1: float,
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "")[-600:]
         raise RuntimeError(f"block {t0:.0f}~{t1:.0f}s 失败（{proc.returncode}）:\n{tail}")
+    # ⚠️ 子进程成功时 stdout/stderr 原来被整段丢掉。但内层把大量**降级**
+    #    信息只打在 stdout 上：
+    #      [警告] DBNet 失败（...），回退到形态学行切分
+    #      [警告] 未能得到黑板掩码，退回纯启发式路径
+    #      [提示] 内容累积为空，回退到单帧极性分割
+    #    这些一旦发生，行框质量会明显变差，而外层只打印 "→ N 行"，
+    #    用户完全无感（中间产物默认还被 rmtree 删掉）。
+    #    所以这里扫一遍内层输出，把降级/警告捞出来报给用户。
+    warn = [ln.strip() for ln in (proc.stdout or "").splitlines()
+            if ("[警告]" in ln or "[错误]" in ln or "回退" in ln or "失败" in ln)]
+    if warn:
+        uniq = list(dict.fromkeys(warn))
+        print("      ⚠️ 内层有 %d 条降级/警告（可能影响行框质量）：" % len(uniq))
+        for w in uniq[:5]:
+            print("         %s" % w[:110])
+        if len(uniq) > 5:
+            print("         …还有 %d 条" % (len(uniq) - 5))
+
     lines_json = outdir / "lines" / "lines.json"
     if not lines_json.exists():
         return []
@@ -215,15 +233,44 @@ def main(argv=None) -> int:
                     help="复用已完成的块（默认开，可断点续跑）")
     ap.add_argument("--no-reuse", dest="reuse", action="store_false")
     ap.add_argument("--keep-tmp", action="store_true", help="保留每块的中间产物")
-    # 透传给 board_timeline.py 的参数（**默认值就是队友原值**）
-    ap.add_argument("--polarity", default="light")
-    ap.add_argument("--panels", type=int, default=1)
-    ap.add_argument("--person-filter", type=float, default=1.0)
-    ap.add_argument("--pad-x", type=float, default=16.0)
-    ap.add_argument("--merge-fragments", action="store_true", default=True)
+    # 透传给 board_timeline.py 的参数。
+    #
+    # ⚠️ 这里**不是**"内层原值的照抄"，三个值是有实测依据的刻意覆盖，
+    #    原因见方案 §3.10（都在 data/4/4.mp4 上验证过）：
+    #      · --polarity light  内层默认 auto，但在 4.mp4 上 auto **判反**
+    #      · --person-filter 1.0  内层默认 0.5，但人掩码并集会盖住 49% 的板面
+    #      · --panels 1        内层默认 0，强制切 4 格会让 DBNet 漏掉 8~9 个框
+    #    三个全关掉（用内层原值）实测从 7 行掉到 1 行。
+    ap.add_argument("--polarity", default="light",
+                    help="内层默认 auto（在 4.mp4 上判反，故这里用 light）")
+    ap.add_argument("--panels", type=int, default=1,
+                    help="内层默认 0=不切；强制切格会漏检，故用 1")
+    ap.add_argument("--person-filter", type=float, default=1.0,
+                    help="1.0=关闭人掩码过滤（内层默认 0.5，会盖住 49%% 板面）")
+    ap.add_argument("--pad-x", type=float, default=16.0,
+                    help="行框左右各扩多少**工作分辨率**像素（内层默认 0）")
+    # ⚠️ 这个原来写成 `action="store_true", default=True` —— 那是个**死开关**：
+    #    恒为 True，用户没有任何办法关掉它。而内层 board_timeline.py 明确
+    #    把"合并碎片"默认关掉，注释写着"独立验证显示不合并的结果明显更好"。
+    #    于是外层偷偷开着内层已经否掉的功能，行为和内层验证过的路径不一致。
+    #    改用 BooleanOptionalAction：既能 --merge-fragments 也能 --no-merge-fragments，
+    #    默认跟随内层（关）。
+    ap.add_argument("--merge-fragments", action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help="合并同行的相邻碎片（内层默认关；开启易链式过度合并）")
     ap.add_argument("--line-upscale", type=float, default=2.0)
     ap.add_argument("--line-sharpen", type=float, default=0.6)
-    ap.add_argument("--yolo-weights", default="yoloe-26s-seg.pt")
+    # 内层默认写死 ~/venvs/paddle_det/bin/python（DBNet 跑在另一个 venv 里）。
+    # 不暴露的话换台机器 DBNet 子进程起不来，内层会**静默**退回形态学行切分，
+    # 行框质量明显下降而外层看不到任何提示。
+    ap.add_argument("--paddle-python",
+                    default=str(Path.home() / "venvs/paddle_det/bin/python"),
+                    help="跑 DBNet 的解释器（需要 paddleocr）")
+    # ⚠️ 用相对 __file__ 的绝对路径。内层 ultralytics 的 YOLOE(weights)
+    #    在文件不存在时会**自己去 GitHub 下载权重**，断网就失败；而失败被
+    #    extract_board_person_masks 吞掉后板面/人掩码会静默丢失。
+    #    按 CWD 解析的话，换个目录运行就会踩这个坑。
+    ap.add_argument("--yolo-weights", default=str(SRC.parent / "yoloe-26s-seg.pt"))
     args = ap.parse_args(argv)
 
     video = Path(args.video)
@@ -260,7 +307,8 @@ def main(argv=None) -> int:
              "--pad-x", str(args.pad_x),
              "--line-upscale", str(args.line_upscale),
              "--line-sharpen", str(args.line_sharpen),
-             "--yolo-weights", args.yolo_weights]
+             "--yolo-weights", args.yolo_weights,
+             "--paddle-python", args.paddle_python]
     if args.merge_fragments:
         extra.append("--merge-fragments")
 
@@ -269,7 +317,26 @@ def main(argv=None) -> int:
     for k, (t0, t1) in enumerate(bounds, 1):
         cdir = tmp / f"chunk_{k:03d}"
         marker = cdir / "lines" / "lines.json"
-        if args.reuse and marker.exists():
+        # ⚠️ 复用前必须比对**产生这块时用的参数**。原来只看 marker 在不在，
+        #    于是 `--chunk 50` 跑过一次后改成 `--chunk 30` 重跑时，
+        #    chunk_001 仍是旧的 0~50s 产物，却被当成 0~30s 复用：
+        #      30~50s 的内容被错记进 chunk_001（且往往去重不掉），
+        #      30~50s 又被 chunk_002 覆盖一遍 —— 行数虚高、chunk 字段是错的。
+        #    改 --frames/--polarity/--pad-x 同理全部静默失效。
+        #    现在把参数指纹写进块目录，不一致就忽略缓存重跑该块。
+        sig_p = cdir / "batch_sig.json"
+        sig = {"video": video.name, "size": video.stat().st_size,
+               "chunk": args.chunk, "frames": args.frames, "extra": extra}
+        reuse_ok = False
+        if args.reuse and marker.exists() and sig_p.exists():
+            try:
+                reuse_ok = json.loads(sig_p.read_text(encoding="utf-8")) == sig
+            except Exception:
+                reuse_ok = False
+            if not reuse_ok:
+                print(f"  [{k}/{len(bounds)}] {t0:6.0f}~{t1:6.0f}s"
+                      f"  参数变了，忽略旧缓存重跑")
+        if reuse_ok:
             rows = json.loads(marker.read_text(encoding="utf-8"))
             got = []
             for r in rows:
@@ -286,6 +353,11 @@ def main(argv=None) -> int:
             except RuntimeError as e:
                 print(f"  [{k}/{len(bounds)}] {t0:6.0f}~{t1:6.0f}s  ✗ {e}")
                 continue
+            try:
+                sig_p.write_text(json.dumps(sig, ensure_ascii=False),
+                                 encoding="utf-8")
+            except Exception:
+                pass
             print(f"  [{k}/{len(bounds)}] {t0:6.0f}~{t1:6.0f}s  → {len(got)} 行"
                   f"   ({time.time()-t_start:.0f}s)")
         all_lines.extend(got)
@@ -325,9 +397,12 @@ def main(argv=None) -> int:
         else:
             n_vis += 1
             if it["q"] > dup["q"]:          # 队友第 ⑧ 步：质量选优
+                # ⚠️ 必须带上 "chunk"。少了它的话：后出现的那份质量更高、
+                #    替换掉先出现的那份之后，image 指向赢家的图，但导出的
+                #    chunk（时间范围）仍是输家所在块的 —— 元数据自相矛盾。
                 dup.update({kk: it[kk] for kk in
                             ("src", "img", "key", "q", "bbox_native",
-                             "t_picked", "sharpness")})
+                             "t_picked", "sharpness", "chunk")})
     print(f"  {len(items)} → {len(kept)}（几何命中 {n_geo} 次，视觉确认重复 {n_vis} 次）")
 
     # ---------- ③ 书写顺序 ----------

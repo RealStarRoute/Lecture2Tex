@@ -248,6 +248,17 @@ def segment_board(
         sub, both, full = _chalk_change(sig[t], sgood[t], sig[u], sgood[u])
         diffs.append((t, u, sub, both, full))
 
+    # ⚠️ diffs 可能为空：帧数太少、或没有任何一对帧满足"共同可见区足够"
+    #    的条件时，一个 pair 都凑不出来。原代码直接往下走，
+    #    在 np.percentile(空数组, 95) 处抛
+    #      IndexError: index -1 is out of bounds for axis 0 with size 0
+    #    报错完全看不出是"输入帧不够"（实测 6 帧必崩、12 帧正常）。
+    if not diffs:
+        raise RuntimeError(
+            "没有任何一对可比较的帧（diffs 为空）—— 抽帧太少，或者各帧之间"
+            "没有足够大的共同可见区域。请给更长的片段或更高的抽帧率"
+            "（实测至少需要约 12 帧）。")
+
     cuts = [t for (t, u, sub, both, full) in diffs if sub >= change]
     if verbose:
         subs = np.array([d[2] for d in diffs])
