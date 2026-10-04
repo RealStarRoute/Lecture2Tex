@@ -67,6 +67,7 @@
 | `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。已被 `board_lines_batch` 取代，见 `archive/README.md` |
 | `archive/segment_board.py` | 🗄 **已归档**。早期方案：按内容切段。已被 `board_lines_batch` 取代，见 `archive/README.md` |
 | **`src/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
+| **`archive/`** | 🗄 已归档的早期探索代码 + `已清理的临时数据.md`（删掉了哪些 `data/` 子目录、为什么、能否重建） |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
 | **`eval/repeat_tier2.py`** | ⭐ **档1→档2 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `运行流程.md` §8 |
 | **`eval/asr_terms.py`** | **ASR 术语召回评测**。⭐ 改 ASR 之前先跑它——`--hotwords` 把术语召回从 **25% 提到 98%** 就是靠它量出来的，见 `环境搭建.md` §7.8 |

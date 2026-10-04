@@ -359,6 +359,7 @@ def main(argv=None) -> int:
     ap.add_argument("--compile", action="store_true", help="跑完调 tectonic 编译")
     args = ap.parse_args(argv)
 
+    d = Path(args.data_dir)
     cuts = None
     if args.cuts:
         cuts = [float(x) for x in args.cuts.split(",") if x.strip()]
