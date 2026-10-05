@@ -1,0 +1,514 @@
+r"""polish_tex.py —— 档 2：用本地 LLM 把「板书骨架 + 讲解原文」写成真笔记。
+
+═══════════════════════════════════════════════════════════════════════
+档 2 补的是档 1 补不了的那一环
+═══════════════════════════════════════════════════════════════════════
+档 1（`build_tex.py`）产出的是**素材稿**：板书行原样列出，讲解原文贴在下面。
+它把「片段切分 + 几何排序 + 时间配对」这条骨架链路验证对了，但：
+
+- 板书是碎片（`映射：` / `range` / `(2) x 的像 y`），不成句
+- 讲解是口语稿（"对不对""是吧"），不能直接读
+- **这两者都不含「这句话在笔记里该是哪一级标题」的信息**
+
+所以档 2 干的事只有一件：**逐片段把「板书 + 讲解」交给 LLM，让它写出一节
+真正的 LaTeX 笔记**（定义/定理环境、公式整理、口语删减、层级判断）。
+
+═══════════════════════════════════════════════════════════════════════
+本机部署（实测）
+═══════════════════════════════════════════════════════════════════════
+llama.cpp b11382（**CUDA 13.4 版**，直接吃系统的 `/usr/local/cuda/lib64`，
+不需要那 594MB 的 cudart 包）+ Qwen3-8B-Q4_K_M（ModelScope 下载，6.15 MB/s）：
+
+    ~/llm/bin13/llama-b11382/llama-server \
+      -m ~/llm/models/Qwen3-8B-Q4_K_M.gguf \
+      --host 127.0.0.1 --port 8080 \
+      -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja
+
+实测：显存 5292/8151 MiB，**生成 ~58 t/s**（CPU 只有 6.9 t/s）。
+服务暴露 OpenAI 兼容接口 `/v1/chat/completions`，所以本脚本只用标准库调它，
+不依赖任何 SDK。
+
+用法：
+    # 看 prompt（不调模型）
+    python steps/06_tier2_llm/polish_tex.py data/4 --dry-run
+    # 真跑
+    python steps/06_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex
+    # 跑完自动编译验证
+    python steps/06_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex --compile
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent            # steps/06_tier2_llm
+ROOT = HERE.parents[1]                            # 仓库根目录
+
+
+def find_tectonic() -> str:
+    """定位 tectonic：显式 $TECTONIC → ~/bin → /tmp → PATH。
+
+    ⚠️ 原来这里写死 `/tmp/tectonic`（见 代码审计报告.md §281）。本机 /tmp 是
+    每次调用都重建的 tmpfs，写死的路径下一分钟就没了，所以必须解析。
+    """
+    for c in (os.environ.get("TECTONIC"), str(Path.home() / "bin/tectonic"),
+              "/tmp/tectonic"):
+        if c and Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    return shutil.which("tectonic") or "/tmp/tectonic"
+
+# 档1 的 build_tex.py 是上一个流程（05_tier1_tex），跨文件夹 import。
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "steps" / "05_tier1_tex"))
+from build_tex import (  # noqa: E402
+    assign_segments, check_tex, detect_cuts, ocrmix_to_tex,
+)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Prompt —— 全部放在外部文件里，改 prompt 不用碰代码
+# ═══════════════════════════════════════════════════════════════════════════
+DEFAULT_PROMPT_FILE = HERE / "prompts" / "notes.zh.txt"
+
+_SYS_MARK = "===SYSTEM==="
+_USR_MARK = "===USER==="
+
+
+def load_prompt(path) -> tuple[str, str]:
+    r"""读外部 prompt 文件，返回 (system, user模板)。
+
+    文件格式 —— 两个标记行各出现一次，顺序固定：
+
+        ===SYSTEM===
+        <system prompt 原文>
+        ===USER===
+        <user prompt 模板，可含 {{占位符}}>
+
+    ⭐ **占位符是双花括号 `{{name}}`，单个 `{` `}` 就是字面字符。**
+
+    这是刻意反过来的。原来的 prompt 硬编码在源码里用 `str.format()`，
+    于是 **LaTeX 的每一个花括号都得写成 `{{` `}}`** —— 2600 字的 prompt 里
+    有 21 处（`\section{{标题}}`、`$D_{{f}}$`…），而且漏一个就抛
+    `KeyError: '本节标题'`。改一次 prompt 要数一遍花括号，体验很差。
+
+    换到外部文件后语法反过来：**你直接写 `\section{标题}`、`$D_{f}$`，
+    只有真正要插入内容的地方才写 `{{board}}`。** 一个转义都不需要。
+    """
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(
+            "❌ 找不到 prompt 文件：%s\n"
+            "   仓库里应该自带 prompts/notes.zh.txt；\n"
+            "   也可以用 --prompt-file <路径> 指定别的。" % p)
+    txt = p.read_text(encoding="utf-8")
+
+    if txt.count(_SYS_MARK) != 1 or txt.count(_USR_MARK) != 1:
+        raise SystemExit(
+            "❌ %s 里 %s 和 %s 必须**各出现恰好一次**"
+            "（现在分别是 %d 次和 %d 次）。"
+            % (p, _SYS_MARK, _USR_MARK,
+               txt.count(_SYS_MARK), txt.count(_USR_MARK)))
+
+    i, j = txt.index(_SYS_MARK), txt.index(_USR_MARK)
+    if i > j:
+        raise SystemExit("❌ %s 里 %s 必须排在 %s 之前。" % (p, _SYS_MARK, _USR_MARK))
+
+    system = txt[i + len(_SYS_MARK):j].strip()
+    # user 段**原样保留**，只去掉标记行本身那个换行 —— 文件里写什么就是什么。
+    # （用 .strip("\n") 会把结尾换行也吃掉，实测和旧 prompt 差 1 个字符）
+    user = txt[j + len(_USR_MARK):]
+    if user.startswith("\n"):
+        user = user[1:]
+    if not system or not user.strip():
+        raise SystemExit("❌ %s 的 system 或 user 段是空的。" % p)
+
+    # 占位符检查：模板里出现但 fill() 不认识的，说明是笔误，早点报出来
+    known = {"n_lines", "board", "n_asr", "asr"}
+    used = set(re.findall(r"\{\{(\w+)\}\}", user))
+    unknown = used - known
+    if unknown:
+        raise SystemExit(
+            "❌ %s 里有不认识的占位符 %s\n"
+            "   可用的只有：%s"
+            % (p, sorted(unknown), sorted(known)))
+    missing = known - used - {"n_lines", "n_asr"}     # 只强求 board/asr
+    if "board" not in used or "asr" not in used:
+        print("  ⚠️  %s 里没有 {{board}} 或 {{asr}}，模型将拿不到内容。"
+              % p, file=sys.stderr)
+    return system, user
+
+
+def fill(template: str, **kw) -> str:
+    """把模板里的 `{{name}}` 换成 kw[name]。单花括号原样保留。"""
+    def sub(m):
+        k = m.group(1)
+        if k not in kw:
+            raise SystemExit("❌ 模板里的占位符 {{%s}} 没有提供值" % k)
+        return str(kw[k])
+    return re.sub(r"\{\{(\w+)\}\}", sub, template)
+
+
+def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
+    # ⚠️ 给模型的板书必须是 ocrmix_to_tex() 转过的版本。
+    # 直接给原始 OCR（`x_{1}为非空集合`）模型会**原样抄进 TeX**，
+    # 实测直接导致 `! Missing $ inserted.` 编译失败。
+    board = "\n".join(
+        "%d. %s" % (i, ocrmix_to_tex(r["text"]))
+        for i, r in enumerate(seg["lines"], 1))
+    rows = [s for s in asr if seg["t0"] <= s["start"] < seg["t1"]]
+    spoken = "\n".join("[%.0fs] %s" % (s["start"], s["text"]) for s in rows)
+    return fill(template, n_lines=len(seg["lines"]), board=board,
+                n_asr=len(rows), asr=spoken or "（这段时间没有语音）")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# LLM 调用（只用标准库，服务是 OpenAI 兼容接口）
+# ═══════════════════════════════════════════════════════════════════════════
+def chat(api: str, model: str, system: str, user: str, *,
+         max_tokens: int = 2048, temperature: float = 0.2,
+         timeout: int = 900) -> tuple[str, dict]:
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.9,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        api.rstrip("/") + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json"})
+
+    # ⚠️ 必须对 503 重试。llama-server **在加载模型期间 /health 就返回
+    #    HTTP 503 + {"error":{"message":"Loading model"}}**，而加载要 20~60 秒。
+    #    原来这里没有重试，于是"刚起服务就跑档2"必然崩在第一段：
+    #      urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+    #    实测就是这么踩的（netns 断网自检里暴露出来）。
+    #    顺带把连接被拒也一起重试 —— 服务还没起来的场景是同一回事。
+    last = None
+    for attempt in range(1, 61):          # 最多等 ~5 分钟
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            content = d["choices"][0]["message"]["content"]
+            if content is None:
+                raise RuntimeError("模型返回的 content 是 null")
+            return content, d.get("usage", {})
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in (503, 502, 504, 429):
+                raise
+            if attempt == 1:
+                print("      ⏳ 服务端 %d（多半在加载模型），等待中就绪…" % e.code)
+            time.sleep(5)
+        except urllib.error.URLError as e:
+            last = e
+            if attempt == 1:
+                print("      ⏳ 连不上服务端（%s），等待中就绪…" % e.reason)
+            time.sleep(5)
+    raise RuntimeError("等了 ~5 分钟服务端仍未就绪：%s" % last)
+
+
+def _canon(cmd: str) -> str:
+    """把等价的数学命令归一，免得 `\to` 和 `\rightarrow` 互相判成漏。"""
+    return _MATH_ALIAS.get(cmd, cmd)
+
+
+# 等价写法表：同一个意思、不同命令，不该算"漏"。
+# ⚠️ 必须把每个变体都映到**同一个代表元**，不能写成 A->B、B->A 的对称表 ——
+#    对称表归一化后两边永远不相等，等于没做（这是我第一版的错，靠实测才发现）。
+_MATH_ALIAS = {
+    r"\rightarrow": r"\to",
+    r"\leq": r"\le",
+    r"\geq": r"\ge",
+    r"\wedge": r"\land",
+    r"\vee": r"\lor",
+    r"\varnothing": r"\emptyset",
+    r"\subseteq": r"\subset",
+}
+
+
+def coverage(seg: dict, out: str) -> dict:
+    r"""检查板书内容有多少出现在 LLM 输出里。**这是防止模型悄悄漏内容的主要手段。**
+
+    ⚠️ 度量本身踩过两个坑，改过一次：
+      ① 数学记号没归一化：板书是 `D_{f}`、输出是 `D_f`，被误报成"漏了"。
+         必须把 `{}` `\` `$` 空格全去掉再比。
+      ② 中文锚点原来是"最长的连续汉字串"，那会把 `x_{1}为非空集合` 里的
+         `为非空集合` 整段当一个锚点（"为"其实是数学式的尾巴）。
+         模型改写成"两个非空集合"就匹配不上。改成 **2-gram 比例**更稳。
+    """
+    import re
+
+    def norm(t: str) -> str:
+        return re.sub(r"[\${}\s]", "", t)
+
+    # 公式：反斜杠命令 + 带下标的记号
+    math = []
+    for r in seg["lines"]:
+        math += re.findall(r"\\[a-zA-Z]+", r["text"])
+        math += re.findall(r"[A-Za-z]_\{[^}]+\}", r["text"])
+        math += re.findall(r"[A-Za-z]_[A-Za-z0-9]", r["text"])
+    math = list(dict.fromkeys(norm(m) for m in math))
+    flat = norm(out)
+    # ⚠️ 公式匹配原来是**裸子串** `m in flat`，有真假两类错：
+    #    假阳：`\subset` 是 `\subseteq` 的前缀、`\in` 是 `\infty` 的前缀
+    #          -> 模型写 `\subseteq` 会被当成"命中了 \subset"
+    #    假阴：板书写 `\rightarrow`、模型写等价的 `\to` -> 判成"漏了"
+    #    改成：① 等价命令规范化  ② 按 token 边界（而不是裸子串）匹配。
+    # ⚠️ 命令必须从**原始输出** out 里抽，不能从 flat 里抽。
+    #    norm() 会把空格和 $ 去掉，于是 `\subseteq Y` 变成 `\subseteqY` ——
+    #    命令名和后面的字母粘成一个 token，永远匹配不上（实测就踩了这个）。
+    toks = set(re.findall(r"\\[a-zA-Z]+", out))
+    canon_out = {_canon(t) for t in toks}
+    math_hit = [m for m in math if _canon(m) in canon_out]
+
+    # 中文：2-gram 覆盖率
+    grams: list[str] = []
+    for r in seg["lines"]:
+        zh = re.sub(r"[^\u4e00-\u9fff]", "", r["text"])
+        grams += [zh[i:i + 2] for i in range(len(zh) - 1)]
+    grams = list(dict.fromkeys(grams))
+    gram_hit = [g for g in grams if g in flat]
+
+    return {"math_hit": len(math_hit), "math_tot": len(math),
+            "math_miss": [m for m in math if _canon(m) not in canon_out],
+            "gram_hit": len(gram_hit), "gram_tot": len(grams),
+            "gram_miss": [g for g in grams if g not in flat]}
+
+
+def strip_fences(t: str) -> str:
+    r"""模型爱用 markdown 代码围栏把 LaTeX 包起来，去掉。
+
+    ⚠️ 原来只处理"整段以 ``` 开头"的情况，实测两个边界都漏：
+      ① "以下是笔记：\n```latex\n\section{…}\n```" -> 围栏原样留下
+      ② "```\n…\n```\n希望有帮助"               -> 结尾 ``` 留下
+    围栏行进 .tex 会直接编译失败，而 check_tex() 查不出来（只看 $/{}/环境）。
+    改成：只要出现过围栏行，就取**第一个围栏行之后、最后一个围栏行之前**的内容。
+    """
+    t = t.strip()
+    lines = t.splitlines()
+    fence = [i for i, ln in enumerate(lines) if ln.strip().startswith("```")]
+    if fence:
+        first, last = fence[0], fence[-1]
+        if last > first:
+            t = "\n".join(lines[first + 1:last]).strip()
+        else:                       # 只有一个围栏行，直接去掉它
+            t = "\n".join(lines[:first] + lines[first + 1:]).strip()
+    return t
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 组装
+# ═══════════════════════════════════════════════════════════════════════════
+PREAMBLE = r"""\documentclass[11pt]{ctexart}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\newtheorem{definition}{定义}[section]
+\newtheorem{theorem}{定理}[section]
+\title{%(title)s}
+\author{%(author)s}
+\date{}
+\begin{document}
+\maketitle
+"""
+
+
+def load_segments(data_dir, cuts=None, merge_gap: float = 60.0):
+    """载入「档1 的产物」并切成片段，返回 (segs, asr)。
+
+    ⚠️ 重复实验脚手架（`eval/repeat_tier2.py`）**必须走这里**，不能自己再实现
+       一遍。否则「冻结档1输入、只测档1→档2」就只是口头保证 —— 两边的片段
+       切法（keep 过滤、cuts 过滤、gap 合并）可能悄悄分叉，测出来的就不是
+       同一个东西了。
+
+    cuts=None 时会去 data_dir 里找第一个 *.mp4 自动检测硬切点。
+    """
+    d = Path(data_dir)
+    asr = json.loads((d / "asr.json").read_text(encoding="utf-8"))
+    lines = json.loads((d / "ocr.json").read_text(encoding="utf-8"))["lines"]
+    box = {}
+    if (d / "lines.json").exists():
+        for r in json.loads((d / "lines.json").read_text(encoding="utf-8"))["lines"]:
+            box[r["id"]] = r.get("bbox_native")
+    rows = []
+    for r in lines:
+        # 与档1（build_tex）保持一致：refine_lines 判掉的行（水印/播放器 UI/
+        # 重复行）不能喂给模型。原来档1 有这句、档2 漏了。
+        if not r.get("keep", True):
+            continue
+        r = dict(r)
+        r["bbox_native"] = box.get(r["id"]) or [0, 0, 0, 0]
+        rows.append(r)
+    duration = float(asr.get("duration") or 0.0)
+
+    if cuts is None:
+        vid = next(d.glob("*.mp4"), None)
+        cuts = (detect_cuts(vid) if vid else [])
+    cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
+    segs = assign_segments(rows, cuts, duration, gap=merge_gap)
+    return segs, asr
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="档 2：LLM 把素材稿写成真笔记")
+    ap.add_argument("data_dir")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--api", default="http://127.0.0.1:8080/v1",
+                    help="OpenAI 兼容接口的基地址")
+    ap.add_argument("--model", default="qwen3-8b")
+    ap.add_argument("--cuts", default=None, help="切点秒数，逗号分隔")
+    ap.add_argument("--merge-gap", type=float, default=60.0)
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--temperature", type=float, default=0.2)
+    ap.add_argument("--title", default=None)
+    ap.add_argument("--prompt-file", default=str(DEFAULT_PROMPT_FILE),
+                    help="prompt 文件（默认 steps/06_tier2_llm/prompts/notes.zh.txt）")
+    ap.add_argument("--show-prompt", action="store_true",
+                    help="只渲染并打印第一个片段的 prompt 就退出（调 prompt 用，不调模型）")
+    ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")
+    ap.add_argument("--compile", action="store_true", help="跑完调 tectonic 编译")
+    args = ap.parse_args(argv)
+
+    d = Path(args.data_dir)
+    cuts = None
+    if args.cuts:
+        cuts = [float(x) for x in args.cuts.split(",") if x.strip()]
+    segs, asr = load_segments(args.data_dir, cuts=cuts, merge_gap=args.merge_gap)
+
+    system, user_template = load_prompt(args.prompt_file)
+    print("=" * 70)
+    print("档 2：%d 个片段 -> %s" % (len(segs), args.api))
+    print("prompt : %s" % args.prompt_file)
+    print("         system %d 字 / user 模板 %d 字"
+          % (len(system), len(user_template)))
+    print("=" * 70)
+    raw_dir = d / "llm_raw"
+    raw_dir.mkdir(exist_ok=True)
+
+    # --show-prompt：只渲染第一个片段的 prompt 就退出。
+    # 调 prompt 时用这个，秒出，不用等模型、也不用跑完整片。
+    if args.show_prompt:
+        seg = segs[0]
+        print("─" * 70)
+        print("片段 %d  t=%.0f--%.0fs  (%d 行板书)"
+              % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])))
+        print("─" * 70)
+        print("▼ SYSTEM")
+        print(system)
+        print("▼ USER")
+        print(build_prompt(seg, asr["segments"], user_template))
+        print("─" * 70)
+        print("（--show-prompt：只渲染，没调模型。共 %d 个片段，"
+              "用 --dry-run 可以看全部）" % len(segs))
+        return 0
+
+    bodies: list[tuple[dict, str]] = []
+    empty_segs: list[int] = []
+    for seg in segs:
+        prompt = build_prompt(seg, asr["segments"], user_template)
+        (raw_dir / ("seg_%02d.prompt.txt" % seg["label"])).write_text(
+            prompt, encoding="utf-8")
+        if args.dry_run:
+            print("\n" + "─" * 70)
+            print("片段 %d  t=%.0f--%.0fs  (%d 行板书)"
+                  % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])))
+            print("─" * 70)
+            print(prompt[:1500])
+            if len(prompt) > 1500:
+                print("…（prompt 共 %d 字，完整版见 %s）"
+                      % (len(prompt), raw_dir / ("seg_%02d.prompt.txt" % seg["label"])))
+            continue
+        t0 = time.time()
+        print("\n片段 %d  t=%.0f--%.0fs  (%d 行板书) 生成中…"
+              % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])), flush=True)
+        txt, usage = chat(args.api, args.model, system, prompt,
+                          max_tokens=args.max_tokens,
+                          temperature=args.temperature)
+        txt = strip_fences(txt)
+        # ⚠️ 空输出原来会被当成成功：coverage 全 miss、日志显示"中文2-gram 0%"，
+        #    但空串照样 append 进 bodies，最终文档**静默少一节**。
+        #    这是实测"同一输入 71% -> 0%"最可能的真相。直接当失败处理。
+        if not txt.strip():
+            print("      ❌ 片段 %d 返回空内容（模型拒答或接口异常），"
+                  "本节会缺失" % seg["label"])
+            empty_segs.append(seg["label"])
+            continue
+        (raw_dir / ("seg_%02d.tex" % seg["label"])).write_text(txt, encoding="utf-8")
+        dt = time.time() - t0
+        cov = coverage(seg, txt)
+        print("  ✅ %.1fs  输出 %d 字  (prompt %s tok / completion %s tok)"
+              % (dt, len(txt), usage.get("prompt_tokens"),
+                 usage.get("completion_tokens")))
+        gp = cov["gram_hit"] / cov["gram_tot"] * 100 if cov["gram_tot"] else 100.0
+        print("     公式 %d/%d   中文2-gram %.0f%%%s"
+              % (cov["math_hit"], cov["math_tot"], gp,
+                 ("   公式漏: " + ", ".join(cov["math_miss"][:6]))
+                 if cov["math_miss"] else ""))
+        bodies.append((seg, txt))
+
+    if empty_segs:
+        print("\n  ⚠️ 有 %d 个片段输出为空：%s（这些节会缺失）"
+              % (len(empty_segs), empty_segs))
+
+    if args.dry_run:
+        return 0
+
+    title = args.title or "高等数学 2.0 · 第一讲（%s）" % d.name
+    out = Path(args.out) if args.out else (d / "notes2.tex")
+    L = [PREAMBLE % {"title": title,
+                     "author": "档 2：%s 生成" % args.model}]
+    for seg, body in bodies:
+        # section 标题由模型在第一行给出（脚本加时间戳当标题很难看，
+        # 而且"这一节讲什么"只有模型知道）
+        L.append(body)
+        L.append("")
+    L.append(r"\end{document}")
+    src = "\n".join(L) + "\n"
+    out.write_text(src, encoding="utf-8")
+
+    print()
+    probs = check_tex(src)
+    if probs:
+        print("  ⚠️ 结构校验：")
+        for p in probs:
+            print("     - %s" % p)
+    else:
+        print("  ✅ 结构校验通过（$ 成对 / {} 配平 / 环境配对）")
+    print("  -> %s  (%d 行)" % (out.resolve(), len(src.splitlines())))
+
+    if args.compile:
+        import subprocess
+        bd = d / "build2"
+        bd.mkdir(exist_ok=True)
+        print("\n  编译…")
+        tex_engine = find_tectonic()
+        print("  引擎: %s" % tex_engine)
+        r = subprocess.run([tex_engine, "-X", "compile", str(out),
+                            "--outdir", str(bd), "--keep-logs"],
+                           capture_output=True, text=True, timeout=2400)
+        log = bd / (out.stem + ".log")
+        print("  tectonic 退出码 %d" % r.returncode)
+        if log.exists():
+            import re as _re
+            bad = [ln for ln in log.read_text(errors="ignore").splitlines()
+                   if _re.match(r"^!", ln)]
+            print("  错误 %d 条" % len(bad))
+            for ln in bad[:8]:
+                print("    %s" % ln)
+        pdf = bd / (out.stem + ".pdf")
+        if pdf.exists():
+            print("  ✅ -> %s (%.1f KB)" % (pdf, pdf.stat().st_size / 1024))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

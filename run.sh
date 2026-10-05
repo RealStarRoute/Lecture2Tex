@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
-# 一个视频 -> 一份 TeX 笔记。完整说明见 运行流程.md
+# 一个视频 -> 一份 TeX 笔记。怎么跑见 运行手册.md；环境/坑/评测见 experience.md
 #
 #   ./run.sh data/5 5.mp4
 #   HOTWORDS='极限,极限,极限,导数' ./run.sh data/6 6.mp4
 #
+# 项目结构（每个流程一个文件夹，程序都在里面）：
+#   steps/00_env          环境自检        test_env.py
+#   steps/01_board_lines  ① 抽板书行      board_lines_batch.py -> board_timeline.py / detect_board.py
+#   steps/02_asr          ② 语音转写      asr_whisper.py
+#   steps/03_ocr          ③ 板书行 OCR    ocr_lines.py -> ocr_paddle.py
+#   steps/04_refine       ④ 精筛          refine_lines.py
+#   steps/05_tier1_tex    ⑤ 档1 素材稿    build_tex.py
+#   steps/06_tier2_llm    ⑥ 档2 LLM 笔记  polish_tex.py + prompts/
+#
 # 环境变量：
-#   PY        主 Python 解释器（默认 ~/venvs/scinote/bin/python）
-#   HOTWORDS  ASR 热词（最要紧的词重复三遍；默认按"映射"这一讲给）
-#   TECTONIC  tectonic 路径（默认 /tmp/tectonic）
+#   PY        主 Python 解释器（覆盖自动解析，默认见下）
+#   CONDA_ENV 本机默认 conda 环境名（默认 20260930）
+#   HOTWORDS  ASR 热词；默认读 steps/02_asr/hotwords-default.txt（每行一个词，
+#             最要紧的词重复三遍）。给了就覆盖默认值。
+#   TECTONIC  tectonic 路径（默认解析 ~/bin/tectonic → /tmp/tectonic）
 #   SKIP      逗号分隔要跳过的步骤，例如 SKIP=2,4
 #   START_LLM =1 时自动拉起 llama-server（跑档2 前）
 set -euo pipefail
@@ -15,12 +26,36 @@ set -euo pipefail
 V=${1:?用法: ./run.sh <工作目录> <视频文件名>}
 NAME=${2:?用法: ./run.sh <工作目录> <视频文件名>}
 VID="$V/$NAME"
-PY=${PY:-$HOME/venvs/scinote/bin/python}
-TECTONIC=${TECTONIC:-/tmp/tectonic}
-HOTWORDS=${HOTWORDS:-'集合,集合,集合,元素,元素,元素,子集,子集,子集,真子集,空集,空集,空集,全集,并集,并集,并集,交集,交集,交集,差集,补集,补集,补集,对称差,笛卡尔积,笛卡尔积,笛卡尔积,幂集,映射,映射,映射,函数,函数,函数,定义域,定义域,定义域,值域,值域,值域,陪域,单射,单射,单射,满射,满射,满射,双射,双射,双射,逆映射,复合映射,恒等映射,常值映射,像,原像,原像,原像,原像,限制,延拓,自然数,整数,有理数,实数,实数,实数,复数,复数,复数,完备性,稠密性,阿基米德性质,区间,邻域,去心邻域,数列,数列,数列,极限,极限,极限,收敛,收敛,收敛,发散,发散,发散,子列,上下极限,柯西列,单调有界,夹逼,夹逼,夹逼,施托尔茨,函数极限,左右极限,无穷小,无穷小,无穷小,无穷大,无穷大,无穷大,阶,等价无穷小,洛必达,洛必达,洛必达,泰勒,泰勒,泰勒,麦克劳林,麦克劳林,麦克劳林,中值定理,中值定理,中值定理,罗尔,罗尔,罗尔,拉格朗日,拉格朗日,拉格朗日,柯西,柯西,柯西,连续,连续,连续,一致连续,间断点,第一类间断,第二类间断,介值定理,最值定理,零点定理,康托尔定理,导数,导数,导数,导函数,微分,微分,微分,可导,可导,可导,可微,可微,可微,切线,法线,高阶导数,莱布尼茨公式,隐函数求导,参数方程求导,相关变化率,单调性,凹凸性,拐点,渐近线,曲率,曲率半径,不定积分,定积分,定积分,定积分,黎曼积分,黎曼积分,黎曼积分,达布和,可积,可积,可积,牛顿-莱布尼茨,换元积分,分部积分,有理函数积分,三角有理式,反常积分,反常积分,反常积分,瑕积分,无穷积分,含参量积分,欧拉积分,伽马函数,贝塔函数,面积,体积,弧长,旋转体,功,压力,质心,数项级数,正项级数,交错级数,绝对收敛,条件收敛,收敛判别法,比较,比值,根值,积分,莱布尼茨,阿贝尔,狄利克雷,幂级数,幂级数,幂级数,收敛半径,收敛区间,泰勒级数,麦克劳林级数,傅里叶级数,傅里叶级数,傅里叶级数,傅里叶变换,三角级数,正交函数系,贝塞尔不等式,帕塞瓦尔,多元函数,多元函数,多元函数,二重极限,累次极限,偏导数,偏导数,偏导数,全微分,全微分,全微分,方向导数,梯度,梯度,梯度,海森矩阵,雅可比矩阵,隐函数定理,反函数定理,条件极值,条件极值,条件极值,拉格朗日乘数法,拉格朗日乘数法,拉格朗日乘数法,多元泰勒,重积分,重积分,重积分,二重积分,二重积分,二重积分,三重积分,三重积分,三重积分,曲线积分,曲线积分,曲线积分,曲面积分,曲面积分,曲面积分,格林公式,格林公式,格林公式,高斯公式,高斯公式,高斯公式,斯托克斯公式,斯托克斯公式,斯托克斯公式,场论,散度,散度,散度,旋度,旋度,旋度,拉普拉斯算子,拉普拉斯算子,拉普拉斯算子,微分方程,微分方程,微分方程,常微分方程,常微分方程,常微分方程,偏微分方程,偏微分方程,偏微分方程,阶,线性,非线性,齐次,齐次,齐次,非齐次,非齐次,非齐次,通解,通解,通解,特解,特解,特解,初值问题,边值问题,可分离变量,一阶线性,伯努利,全微分方程,积分因子,二阶常系数,特征方程,特征方程,特征方程,待定系数,待定系数,待定系数,常数变易,常数变易,常数变易,欧拉方程,欧拉方程,欧拉方程,拉普拉斯变换,拉普拉斯变换,拉普拉斯变换,幂级数解法,方程组,稳定性,多项式,多项式,多项式,次数,整除,带余除法,最大公因式,最大公因式,最大公因式,互素,互素,互素,不可约,不可约,不可约,重因式,有理根,本原多项式,艾森斯坦,对称多项式,结式,判别式,韦达定理,韦达定理,韦达定理,代数基本定理,代数基本定理,代数基本定理,行列式,行列式,行列式,排列,逆序数,代数余子式,余子式,拉普拉斯展开,范德蒙德,克拉默法则,克拉默法则,克拉默法则,行列式性质,矩阵,矩阵,矩阵,行,列,零矩阵,单位矩阵,对角矩阵,三角矩阵,对称矩阵,对称矩阵,对称矩阵,反对称矩阵,正交矩阵,正交矩阵,正交矩阵,伴随矩阵,逆矩阵,逆矩阵,逆矩阵,转置,共轭,秩,秩,秩,初等变换,行阶梯形,行阶梯形,行阶梯形,行最简形,行最简形,行最简形,矩阵乘法,分块矩阵,矩阵的迹,幂等,对合,幂零,矩阵范数,条件数,线性方程组,线性方程组,线性方程组,齐次,非齐次,解,通解,通解,通解,特解,特解,特解,基础解系,基础解系,基础解系,解空间,解空间,解空间,零空间,零空间,零空间,列空间,列空间,列空间,行空间,秩定理,相容,不相容,高斯消元,高斯消元,高斯消元,高斯-若尔当,向量,向量,向量,线性组合,线性组合,线性组合,线性表示,线性表示,线性表示,线性相关,线性相关,线性相关,线性无关,线性无关,线性无关,极大无关组,极大无关组,极大无关组,秩,基,基,基,维数,维数,维数,坐标,过渡矩阵,过渡矩阵,过渡矩阵,子空间,子空间,子空间,生成子空间,和,直和,直和,直和,商空间,商空间,商空间,同构,同构,同构,欧几里得空间,欧几里得空间,欧几里得空间,内积,内积,内积,范数,范数,范数,距离,正交,正交,正交,正交补,施密特正交化,施密特正交化,施密特正交化,标准正交基,标准正交基,标准正交基,投影,投影,投影,线性变换,线性变换,线性变换,线性映射,线性映射,线性映射,核,核,核,像,像,像,零度,矩阵表示,矩阵表示,矩阵表示,相似,相似,相似,相似矩阵,相似矩阵,相似矩阵,特征值,特征值,特征值,特征向量,特征向量,特征向量,特征多项式,特征多项式,特征多项式,特征方程,特征方程,特征方程,最小多项式,最小多项式,最小多项式,对角化,对角化,对角化,可对角化,不变子空间,不变子空间,不变子空间,若尔当标准型,若尔当标准型,若尔当标准型,约当标准型,λ-矩阵,λ-矩阵,λ-矩阵,初等因子,初等因子,初等因子,不变因子,不变因子,不变因子,行列式因子,行列式因子,行列式因子,有理标准型,有理标准型,有理标准型,二次型,二次型,二次型,标准形,标准形,标准形,规范形,规范形,规范形,惯性定理,惯性定理,惯性定理,正定,正定,正定,半正定,半正定,半正定,负定,负定,负定,合同,合同,合同,正交变换,正交变换,正交变换,对称变换,对称变换,对称变换,埃尔米特变换,埃尔米特变换,埃尔米特变换,酉变换,酉变换,酉变换,正规变换,正规变换,正规变换,谱定理,谱定理,谱定理,实对称矩阵,实对称矩阵,实对称矩阵,正交对角化,奇异值分解,奇异值分解,奇异值分解,SVD,极分解,极分解,极分解,双线性函数,双线性函数,双线性函数,辛空间,辛空间,辛空间'}
+TECTONIC=${TECTONIC:-}
+if [ -z "$TECTONIC" ]; then            # 本机 /tmp 每次调用都重建，优先 ~/bin
+  for c in "$HOME/bin/tectonic" /tmp/tectonic; do
+    [ -x "$c" ] && { TECTONIC="$c"; break; }
+  done
+  TECTONIC=${TECTONIC:-/tmp/tectonic}
+fi
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"      # 仓库根目录，从这里解析所有路径
+S="$ROOT/steps"                            # 各流程文件夹
+cd "$ROOT"
+
+# ── 解释器：本机默认用 conda 环境 20260930 ───────────────────────────────
+# 解析顺序：显式 PY → conda $CONDA_ENV → ~/venvs/scinote → python3
+CONDA_ENV=${CONDA_ENV:-20260930}
+CONDA_ROOT=${CONDA_ROOT:-$HOME/miniconda3}
+_pick_py() {
+  local c
+  for c in "${PY:-}" "$CONDA_ROOT/envs/$CONDA_ENV/bin/python" \
+           "$HOME/venvs/scinote/bin/python"; do
+    [ -n "$c" ] && [ -x "$c" ] && { printf '%s' "$c"; return; }
+  done
+  command -v python3
+}
+PY=$(_pick_py)
+
+# 默认热词放在 02_asr/ 里（和用它的程序同目录），改热词只改那个文件。
+HOTWORDS=${HOTWORDS:-$(paste -sd, "$S/02_asr/hotwords-default.txt")}
 SKIP=",${SKIP:-},"
 
-cd "$(dirname "$0")"
 mkdir -p "$V/logs"
 
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
@@ -28,10 +63,20 @@ say()  { printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"; }
 
 [[ -f "$VID" ]] || { echo "找不到视频: $VID" >&2; exit 1; }
 
+# ── 预检：解释器 + 外部资源。只警告不中断（缺的项联网时会自己下）──────
+echo "环境: PY=$PY"
+ASSETS=$("$S/00_env/download_models.sh" --check 2>&1) || true
+if ! grep -q '全部就位' <<<"$ASSETS"; then
+  echo "      ⚠️ 外部资源不全："
+  grep '❌' <<<"$ASSETS" | sed 's/^/      /'
+  echo "      补齐：$S/00_env/download_models.sh   （清单见 steps/00_env/MODELS.md）"
+fi
+unset ASSETS
+
 # ─────────────────────────────────────────────────────────── 1 抽板书行
 if ! skip 1; then
   say "1/6 抽板书行（最慢，34.6min 视频约 31 分钟）"
-  "$PY" -u src/board_lines_batch.py "$VID" \
+  "$PY" -u "$S/01_board_lines/board_lines_batch.py" "$VID" \
       --outdir "$V" --chunk 50 --frames 30 > "$V/logs/batch.log" 2>&1
   tail -3 "$V/logs/batch.log"
 fi
@@ -39,7 +84,7 @@ fi
 # ─────────────────────────────────────────────────────────── 2 ASR
 if ! skip 2; then
   say "2/6 ASR 转写"
-  "$PY" -u src/asr_whisper.py "$VID" \
+  "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
       --language zh --model large-v3 --beam-size 5 \
       --hotwords "$HOTWORDS" \
       --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" > "$V/logs/asr.log" 2>&1
@@ -50,18 +95,18 @@ fi
 # 必须在第 4 步之前：refine_lines 的包含关系去重要用 OCR 文本算相似度
 if ! skip 3; then
   say "3/6 OCR 板书行"
-  "$PY" -u src/ocr_lines.py "$V" > "$V/logs/ocr.log" 2>&1
+  "$PY" -u "$S/03_ocr/ocr_lines.py" "$V" > "$V/logs/ocr.log" 2>&1
   tail -3 "$V/logs/ocr.log"
 fi
 
 # ─────────────────────────────────────────────────────────── 4 精筛
 if ! skip 4; then
   say "4/6 精筛（水印 / 播放器 UI / 重复）"
-  "$PY" -u src/refine_lines.py "$V" --video "$VID" --dry-run \
+  "$PY" -u "$S/04_refine/refine_lines.py" "$V" --video "$VID" --dry-run \
       > "$V/logs/refine_dry.log" 2>&1
   grep -E "判据|合计剔除|丢掉|最终保留" "$V/logs/refine_dry.log" || true
   echo "── 上面是要删的，确认后再删 ──"
-  "$PY" -u src/refine_lines.py "$V" --video "$VID" --prune \
+  "$PY" -u "$S/04_refine/refine_lines.py" "$V" --video "$VID" --prune \
       > "$V/logs/refine.log" 2>&1
   tail -2 "$V/logs/refine.log"
 fi
@@ -75,7 +120,8 @@ if ! skip 5; then
   if [[ -f "$V/cuts.json" ]]; then
     echo "  已有切点缓存，跳过重扫全片帧（下面复用切点那一遍生成 notes.tex）"
   else
-    "$PY" -u src/build_tex.py "$V" --out "$V/notes.tex" > "$V/logs/build1.log" 2>&1
+    "$PY" -u "$S/05_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" \
+        > "$V/logs/build1.log" 2>&1
     tail -4 "$V/logs/build1.log"
   fi
 fi
@@ -93,7 +139,7 @@ echo "复用切点：$(wc -c <<<"$CUTS") 字节"
 
 if ! skip 5; then
   say "档1 重跑（复用切点，秒级）"
-  "$PY" -u src/build_tex.py "$V" --out "$V/notes.tex" --cuts "$CUTS" \
+  "$PY" -u "$S/05_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" --cuts "$CUTS" \
       > "$V/logs/build1.log" 2>&1
   tail -3 "$V/logs/build1.log"
   # tectonic **不会自己建输出目录**（报 error: output directory ... does not exist），
@@ -123,9 +169,10 @@ if ! skip 6; then
     }
   fi
   curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok \
-    || { echo "❌ llama-server 没起，先跑 运行流程.md §0.6" >&2; exit 1; }
+    || { echo "❌ llama-server 没起，先跑 experience.md §8.2" >&2; exit 1; }
 
-  "$PY" -u src/polish_tex.py "$V" --out "$V/notes2.tex" --cuts "$CUTS" --compile \
+  "$PY" -u "$S/06_tier2_llm/polish_tex.py" "$V" --out "$V/notes2.tex" \
+      --cuts "$CUTS" --compile \
       > "$V/logs/build2.log" 2>&1
   grep -E "公式 |结构校验|错误" "$V/logs/build2.log" || true
   echo "✅ 成品: $V/build2/notes2.pdf"
