@@ -104,7 +104,7 @@ def load_prompt(path) -> tuple[str, str]:
     if not p.exists():
         raise SystemExit(
             "❌ 找不到 prompt 文件：%s\n"
-            "   仓库里应该自带 prompts/notes.zh.txt；\n"
+            f"   仓库里应该自带 {DEFAULT_PROMPT_FILE}；\n"
             "   也可以用 --prompt-file <路径> 指定别的。" % p)
     txt = p.read_text(encoding="utf-8")
 

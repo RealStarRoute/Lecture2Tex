@@ -739,6 +739,25 @@ class WhisperASR:
         return results
 
 
+def _audio_stream_count(path: Path) -> int | None:
+    """数一下文件里有几条音轨；打不开、或没有 PyAV 时返回 None（表示「查不了」）。
+
+    ⚠️ 没有音轨的视频会让 faster_whisper 内部抛出一句完全指不到问题的
+    `IndexError: tuple index out of range`（栈底是 av 的 `streams.get`）。
+    实测来源：用 `ffmpeg -an` 抽出来的测试短片。
+    这里提前查一次，把它变成一句能看懂的话。查不了就放行，不阻断正常流程。
+    """
+    try:
+        import av
+    except ImportError:
+        return None
+    try:
+        with av.open(str(path)) as container:
+            return len(container.streams.audio)
+    except Exception:
+        return None
+
+
 # ------------------------------------------------------------------ CLI
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
@@ -783,6 +802,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     path = Path(args.audio)
     if not path.exists():
         print(f"❌ 文件不存在: {path}")
+        return 1
+
+    # 没有音轨就别往下走了：whisper 会把 av 的 IndexError 原样抛出来，看不懂。
+    if _audio_stream_count(path) == 0:
+        print(f"❌ {path} 里没有音轨 —— 没声音就没法转写。")
+        print("   常见于用 `ffmpeg -an` 生成的测试短片。先确认源文件本身带音轨：")
+        print(f"     ffprobe -v error -show_entries stream=codec_type -of csv=p=0 {path}")
         return 1
 
     language = None if args.language.lower() == "auto" else args.language

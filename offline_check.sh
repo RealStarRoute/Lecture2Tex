@@ -23,7 +23,8 @@ if [ -z "$TECTONIC" ]; then
   for c in "$HOME/bin/tectonic" /tmp/tectonic; do
     [ -x "$c" ] && { TECTONIC="$c"; break; }
   done
-  TECTONIC=${TECTONIC:-/tmp/tectonic}
+  # 最后再试 PATH（和 polish_tex.py / steps/00_env/MODELS.md 的约定一致）
+  TECTONIC=${TECTONIC:-$(command -v tectonic 2>/dev/null || echo /tmp/tectonic)}
 fi
 # 各流程的程序在 steps/<流程>/ 下；从这里解析绝对路径，脚本可从任意 CWD 调用。
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -82,8 +83,9 @@ else
 fi
 
 # prompt 文件（档2 现在从外部读，缺了直接跑不了）
-[ -f prompts/notes.zh.txt ] && ok "prompt 文件 prompts/notes.zh.txt" \
-  || bad "缺 prompts/notes.zh.txt —— 档2 会直接退出"
+[ -f steps/06_tier2_llm/prompts/notes.zh.txt ] \
+  && ok "prompt 文件 steps/06_tier2_llm/prompts/notes.zh.txt" \
+  || bad "缺 steps/06_tier2_llm/prompts/notes.zh.txt —— 档2 会直接退出"
 
 command -v ffmpeg >/dev/null || [ -x ~/.local/bin/ffmpeg ] \
   && ok "ffmpeg" || bad "缺 ffmpeg"
