@@ -24,11 +24,11 @@
 用法
 ----
     # 1) 先要 ASR 的时间戳
-    python src/asr_whisper.py 讲座.mp4 --language zh \
+    python steps/02_asr/asr_whisper.py 讲座.mp4 --language zh \
         --json data/4/asr.json --srt data/4/4.srt
 
     # 2) 按时间戳抽帧
-    python src/extract_frames.py 讲座.mp4 --asr data/4/asr.json \
+    python archive/extract_frames.py 讲座.mp4 --asr data/4/asr.json \
         --out data/images/4
 
 产出
@@ -50,9 +50,11 @@ import numpy as np
 
 # ⚠️ 本文件已归档到 archive/，不再属于主链路（见 archive/README.md）。
 #    board_timeline.py + board_lines_batch.py 已取代它的功能。
-#    下面这行是因为它原来靠「以 src/ 为脚本目录运行」才能 import detect_board，
-#    移到 archive/ 之后 sys.path[0] 变成了 archive/，得自己把 src/ 加回来。
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+#    下面这行是因为它原来靠「把代码目录加进 sys.path」才能 import detect_board，
+#    移到 archive/ 之后 sys.path[0] 变成了 archive/，得自己把代码目录加回来。
+#    ⚠️ 代码已按流程分目录：detect_board.py 现在住在 steps/01_board_lines/。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent
+                       / "steps" / "01_board_lines"))
 
 from detect_board import BoardDetector
 from compose_board import order_points, chalk_mask

@@ -3,7 +3,7 @@
 为什么要单独写这个
 ------------------
 本项目前面所有 ASR 调参（响度归一、VAD、幻觉过滤）都只有一两句话的样本，
-我因此得出过互相矛盾的结论（见 `环境搭建.md` §7.6）。
+我因此得出过互相矛盾的结论（见 `experience.md` §7.6）。
 `--hotwords` 把术语召回从 25% 提到 98%，是**第一个有真值支撑的量化结论**——
 靠的就是这个脚本。以后每次改 ASR 都应该先跑它。
 
@@ -14,7 +14,7 @@
 用法
 ----
     # 1) 跑 ASR，导出纯文本
-    python src/asr_whisper.py data/4/4.mp4 --language zh --quiet > /tmp/a.txt
+    python steps/02_asr/asr_whisper.py data/4/4.mp4 --language zh --quiet > /tmp/a.txt
 
     # 2) 对比
     python eval/asr_terms.py --ref data/4/4.ref.txt --hyp /tmp/a.txt

@@ -18,7 +18,17 @@ set -u
 
 V=${1:-data/5}
 PY=${PY:-$HOME/venvs/scinote/bin/python}
-TECTONIC=${TECTONIC:-/tmp/tectonic}
+TECTONIC=${TECTONIC:-}
+if [ -z "$TECTONIC" ]; then
+  for c in "$HOME/bin/tectonic" /tmp/tectonic; do
+    [ -x "$c" ] && { TECTONIC="$c"; break; }
+  done
+  TECTONIC=${TECTONIC:-/tmp/tectonic}
+fi
+# 各流程的程序在 steps/<流程>/ 下；从这里解析绝对路径，脚本可从任意 CWD 调用。
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+S="$ROOT/steps"
+cd "$ROOT"
 CLIP=${CLIP:-/tmp/offtest/clip.mp4}
 FAIL=0
 SKIP=0
@@ -45,8 +55,12 @@ check_hub "Systran/faster-whisper-large-v3" "model.bin"
 check_hub "PaddlePaddle/PaddleOCR-VL-1.6"   "config.json"
 
 # YOLOE 权重：两个都要，缺一个就有模块会去联网
+# ⚠️ 查找位置与 steps/01_board_lines/weights.py 保持一致：仓库根优先，其次 yolo26/
+#    （yolo26/ 是队友存档目录，他的脚本用裸文件名，所以那份权重不搬家）
+find_weight() { for p in "$1" "yolo26/$1"; do [ -f "$p" ] && { printf '%s' "$p"; return; }; done; }
 for w in yoloe-26s-seg.pt mobileclip2_b.ts; do
-  [ -f "$w" ] && ok "本地权重 $w（$(du -h "$w" | cut -f1)）" \
+  p=$(find_weight "$w")
+  [ -n "$p" ] && ok "本地权重 $w（$p, $(du -h "$p" | cut -f1)）" \
     || bad "缺 $w —— ultralytics 会尝试联网下载"
 done
 
@@ -139,12 +153,12 @@ echo "     标"已归档"的三项在 archive/ 下，只做回归验证，不属
 
 # board_timeline：YOLOE 掩码 + DBNet 行检测
 [ -n "$FRAMES" ] && run_t "board_timeline（YOLOE+DBNet）" 900 "$TMP/tl.log" \
-  "$PY" src/board_timeline.py "$CLIP" --outdir "$TMP/tl" --start 0 --end 10 \
+  "$PY" $S/01_board_lines/board_timeline.py "$CLIP" --outdir "$TMP/tl" --start 0 --end 10 \
   --frames 8 --polarity light --panels 1 --person-filter 1.0 --pad-x 16
 
 # detect_board：最难的一项 —— 它的 set_classes() 会拉 MobileCLIP 的 .ts
 [ -n "$FRAMES" ] && run_t "detect_board（含 MobileCLIP）" 600 "$TMP/db.log" \
-  "$PY" src/detect_board.py "$FRAMES" --json "$TMP/boards.json"
+  "$PY" $S/01_board_lines/detect_board.py "$FRAMES" --json "$TMP/boards.json"
 
 [ -n "$FRAMES" ] && run_t "compose_board（已归档）" 600 "$TMP/cb.log" \
   "$PY" archive/compose_board.py "$FRAMES" --start 0 --end 6 --out "$TMP/clean.png"
@@ -157,7 +171,7 @@ echo "  ── 语音与文字识别 ──"
 
 # asr_whisper：确认走的是本地快照而不是仓库名
 [ -f "$CLIP" ] && run_t "asr_whisper（faster-whisper local）" 1200 "$TMP/asr.log" \
-  "$PY" src/asr_whisper.py "$CLIP" --json "$TMP/asr.json" --quiet
+  "$PY" $S/02_asr/asr_whisper.py "$CLIP" --json "$TMP/asr.json" --quiet
 
 # extract_frames 需要 asr.json
 if [ -f "$TMP/asr.json" ]; then
@@ -170,7 +184,7 @@ fi
 # OCR：PaddleOCR-VL，本地快照
 if [ -f "$V/lines.json" ]; then
   run_t "ocr_lines / ocr_paddle（PaddleOCR-VL）" 900 "$TMP/oc.log" \
-    "$PY" src/ocr_lines.py "$V" --limit 2 --out "$TMP/ocr.json"
+    "$PY" $S/03_ocr/ocr_lines.py "$V" --limit 2 --out "$TMP/ocr.json"
 else
   skip "ocr_lines（$V/lines.json 不存在）"
 fi
@@ -179,12 +193,12 @@ echo
 echo "  ── 精筛与成稿（纯本地）──"
 
 [ -f "$V/lines.json" ] && run_t "refine_lines（cv2）" 600 "$TMP/rf.log" \
-  "$PY" src/refine_lines.py "$V" --video "$V"/*.mp4 --dry-run
+  "$PY" $S/04_refine/refine_lines.py "$V" --video "$V"/*.mp4 --dry-run
 
 if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
   CUTS=$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$V/cuts.json")
   run_t "build_tex（档1，纯标准库）" 600 "$TMP/bt.log" \
-    "$PY" src/build_tex.py "$V" --out "$TMP/n1.tex" --cuts "$CUTS"
+    "$PY" $S/05_tier1_tex/build_tex.py "$V" --out "$TMP/n1.tex" --cuts "$CUTS"
 else
   skip "build_tex（缺 lines.json / cuts.json）"
 fi
@@ -222,7 +236,7 @@ if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
     if [ \$READY -ne 1 ]; then
       echo 'LLM 起不来（等了 180s）'; tail -5 '$TMP/llm.log'; kill \$LLM 2>/dev/null; exit 3
     fi
-    $PY src/polish_tex.py '$V' --out '$TMP/n2.tex' --cuts '$CUTS' \
+    $PY $S/06_tier2_llm/polish_tex.py '$V' --out '$TMP/n2.tex' --cuts '$CUTS' \
       --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
     RC=\$?
     kill \$LLM 2>/dev/null
@@ -248,6 +262,6 @@ if [ $FAIL -eq 0 ]; then
     printf '\033[32m可以断网跑，12 个模块全部实测通过。\033[0m\n'
   fi
 else
-  printf '\033[31m有缺失，断网跑不了。\033[0m 联网状态下先做一次预热（见 运行流程.md §5）。\n'
+  printf '\033[31m有缺失，断网跑不了。\033[0m 联网状态下先做一次预热（见 experience.md §16）。\n'
 fi
 exit $FAIL

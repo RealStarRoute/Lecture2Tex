@@ -47,12 +47,12 @@
 
     # A/B 对比两个 prompt
     python eval/repeat_tier2.py data/5 --runs 5 \\
-        --ab prompts/notes.zh.txt prompts/exp-a.txt
+        --ab steps/06_tier2_llm/prompts/notes.zh.txt steps/06_tier2_llm/prompts/exp-a.txt
 
     # 快速看一眼（只测前 4 段）
     python eval/repeat_tier2.py data/5 --runs 3 --limit 4
 
-⚠️ 跑之前先起 llama-server（见 运行流程.md §4）。显存要够，
+⚠️ 跑之前先起 llama-server（见 experience.md §8.2）。显存要够，
    跑这个的时候别同时跑抽帧/OCR。
 """
 from __future__ import annotations
@@ -67,7 +67,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
+# 档1 / 档2 现在分处两个流程文件夹，两个都要进 sys.path。
+sys.path.insert(0, str(ROOT / "steps" / "05_tier1_tex"))
+sys.path.insert(0, str(ROOT / "steps" / "06_tier2_llm"))
 
 from build_tex import check_tex  # noqa: E402  返回"问题列表"，空列表=没问题
 from polish_tex import (  # noqa: E402
@@ -288,7 +290,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     if not health(args.api):
-        print("❌ 连不上 %s —— 先起 llama-server（见 运行流程.md §4）" % args.api)
+        print("❌ 连不上 %s —— 先起 llama-server（见 experience.md §8.2）" % args.api)
         print("   提示：llama-server 加载模型期间 /health 返回 503，要等它变 ok。")
         return 2
 

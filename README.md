@@ -54,24 +54,40 @@
 
 ## 文件导航
 
+**代码按流程分文件夹**：一个流程一个 `steps/<流程>/`，改哪一步只动哪个文件夹。
+
+| 文件夹 | 流程 | 什么时候看 |
+|---|---|---|
+| `steps/00_env/` | 环境自检 | 环境配好后先跑 `test_env.py` |
+| `steps/01_board_lines/` | ① 抽板书行 | `board_lines_batch.py` → `board_timeline.py` / `detect_board.py` |
+| `steps/02_asr/` | ② 语音转写 | `asr_whisper.py`（+ `hotwords-default.txt`） |
+| `steps/03_ocr/` | ③ 板书行 OCR | `ocr_lines.py` → `ocr_paddle.py` |
+| `steps/04_refine/` | ④ 精筛 | `refine_lines.py` |
+| `steps/05_tier1_tex/` | ⑤ 档1 素材稿 | `build_tex.py` |
+| `steps/06_tier2_llm/` | ⑥ 档2 LLM 笔记 | `polish_tex.py` + `prompts/` |
+
+**入口**：`./run.sh <工作目录> <视频>`。
+**怎么跑**看 **`运行手册.md`**（一页命令手册）；**环境搭建、参数依据、踩过的坑、评测方法**看 **`experience.md`**。
+
 | 文件 | 什么时候看 |
 |---|---|
 | **`方案-挑战杯版.md`** | **主文档**。先通读一遍，再按 §5 的周次推进 |
-| **`环境搭建.md`** | **第一天就看**。里面有我实测出的两个大坑 |
+| **`运行手册.md`** | ⭐ **怎么跑**：前置检查、一键跑、分步跑、跳步、产物速查、出错先看哪里 |
+| **`experience.md`** | ⭐ **第一天就看**：环境搭建（§1–§14，含两个实测大坑）、参数依据、踩过的坑、断网、评测与迭代 |
 | **`黑板与幻灯片识别方案.md`** | 做感知层时看（**YOLO 检测 / 多块黑板分块 / 遮挡判定 / 关键帧 / 混合场景**） |
 | **`结构化输入与笔记生成.md`** | 做后端时看（**发什么给 LLM / 提示词 / 分块 / 接地验证**）——**当前关键路径** |
-| **`src/ocr_paddle.py`** | **OCR 模块**（PaddleOCR-VL-1.6 封装）。✅ 已实测跑通，用法见 `环境搭建.md` §7.2 |
-| **`src/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `环境搭建.md` §7.1、§7.5 |
-| **`src/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `环境搭建.md` §3.5 |
+| **`steps/03_ocr/ocr_paddle.py`** | **OCR 模块**（PaddleOCR-VL-1.6 封装）。✅ 已实测跑通，用法见 `experience.md` §7.2 |
+| **`steps/02_asr/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `experience.md` §7.1、§7.5 |
+| **`steps/01_board_lines/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `experience.md` §3.5 |
 | `archive/compose_board.py` | 🗄 **已归档**。早期方案：多帧时序累积把板拼干净、抹掉老师。已被 `board_timeline` 取代，见 `archive/README.md` |
 | `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。已被 `board_lines_batch` 取代，见 `archive/README.md` |
 | `archive/segment_board.py` | 🗄 **已归档**。早期方案：按内容切段。已被 `board_lines_batch` 取代，见 `archive/README.md` |
-| **`src/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
+| **`steps/01_board_lines/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
 | **`archive/`** | 🗄 已归档的早期探索代码 + `已清理的临时数据.md`（删掉了哪些 `data/` 子目录、为什么、能否重建） |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
-| **`eval/repeat_tier2.py`** | ⭐ **档1→档2 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `运行流程.md` §8 |
-| **`eval/asr_terms.py`** | **ASR 术语召回评测**。⭐ 改 ASR 之前先跑它——`--hotwords` 把术语召回从 **25% 提到 98%** 就是靠它量出来的，见 `环境搭建.md` §7.8 |
-| `test_env.py` | 环境配好后跑这个自检 |
+| **`eval/repeat_tier2.py`** | ⭐ **档1→档2 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `experience.md` §20 |
+| **`eval/asr_terms.py`** | **ASR 术语召回评测**。⭐ 改 ASR 之前先跑它——`--hotwords` 把术语召回从 **25% 提到 98%** 就是靠它量出来的，见 `experience.md` §7.8 |
+| `steps/00_env/test_env.py` | 环境配好后跑这个自检 |
 
 ---
 
@@ -140,12 +156,15 @@
 
 ### 第 1 步：配环境
 
-读 **`环境搭建.md`**，重点是这两点：
+读 **`运行手册.md`** 第一部分（§1–§14），重点是这两点：
 
 1. ✅ **用 WSL，GPU 在 WSL 里完全可用**（`nvidia-smi` + `/dev/dxg` 都正常，已实测）
 2. ⚠️ **RTX 5060 是新架构（sm_120）**——装 **cu130 版 PyTorch**（匹配你本机的 CUDA 13.0）
 
-验收：`python test_env.py` 看到 `✅ GPU 矩阵运算成功`
+本机默认解释器是 **conda 环境 `20260930`**（`run.sh` 自动解析，不用 activate）。
+
+验收：`~/miniconda3/envs/20260930/bin/python steps/00_env/test_env.py` 看到 `✅ GPU 矩阵运算成功`；
+再跑 `./steps/00_env/download_models.sh --check` 确认外部资源齐（清单见 `steps/00_env/MODELS.md`）。
 
 ### 第 2 步：拿时间表
 
@@ -190,7 +209,7 @@ W25–W26 缓冲                     ⚠️ 留给考试周，不要排满
 
 ## 现在最该做的三件事
 
-- [ ] 读 `环境搭建.md`，把环境配好（目标：`torch.cuda.is_available()` 为 `True`）
+- [ ] 读 `experience.md` §1–§14，把环境配好（目标：`torch.cuda.is_available()` 为 `True`）
 - [ ] 找学院团委要本年度挑战杯的准确时间表
 - [ ] 找一位能问问题的老师或师兄师姐（哪怕只加个微信）
 

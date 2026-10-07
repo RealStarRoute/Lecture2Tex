@@ -84,10 +84,14 @@ def main() -> int:
             continue
         canvas = img.copy()
         h, w = canvas.shape[:2]
-        n_poly = n_box = 0
+        n_poly = n_box = n_susp = 0
         for r in items:
             rid = int(r.get("id", 0))
-            if args.color == "dup" and r.get("dup_group") is not None:
+            # 优先级：红色(suspect，框太小基本是笔画碎片/贴边伪行) > 橙色(去重灰区) > 绿色(确定)
+            if r.get("suspect"):
+                color = (0, 0, 255)            # 红：过小，建议复核（不丢弃，避免丢字）
+                n_susp += 1
+            elif args.color == "dup" and r.get("dup_group") is not None:
                 color = (0, 165, 255)          # 橙：处于灰色地带，建议复核
             else:
                 color = (0, 220, 0)            # 绿：确定
@@ -114,10 +118,19 @@ def main() -> int:
         cv2.imwrite(str(dst), canvas)
         done += 1
         print(f"  板{bi}: 画了 {n_poly} 个多边形 / {n_box} 个矩形 → {dst.name}")
-        report.append(f"[板{bi}] {w}x{h}  多边形 {n_poly} 个，矩形 {n_box} 个 → {dst.name}")
+        report.append(f"[板{bi}] {w}x{h}  多边形 {n_poly} 个，矩形 {n_box} 个"
+                      + (f"，**suspect(红) {n_susp} 个**" if n_susp else "")
+                      + f" → {dst.name}")
+        for r in items:
+            if r.get("suspect"):
+                bb = r.get("bbox_local") or [0, 0, 0, 0]
+                report.append(f"    ⚠ line {int(r.get('id', 0)):04d}: {r.get('suspect_reason', '过小')}"
+                              f"  bbox={[int(v) for v in bb]}")
+
 
     report.append("")
-    report.append("颜色说明：绿=确定；橙=处于灰色地带（视觉相似度介于两阈值之间，建议人工复核）")
+    report.append("颜色说明：绿=确定；橙=处于灰色地带（视觉相似度介于两阈值之间，建议人工复核）；"
+                  "红=suspect（墨迹密度过低或框过小，疑似板框/噪点伪行或笔画碎片）")
     (outdir / "boxes_report.txt").write_text("\n".join(report), encoding="utf-8")
 
     print(f"\n完成 {done} 块板；报告 {outdir / 'boxes_report.txt'}")

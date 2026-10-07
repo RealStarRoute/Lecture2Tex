@@ -12,6 +12,7 @@ lines_tune.py —— 调整 lines/ 里的文本框照片，使其更容易被 OC
     python lines_tune.py                                  # 处理 m3_lines/lines → m3_lines/lines_tuned
     python lines_tune.py --indir m3_lines/lines --outdir m3_lines/lines_tuned
     python lines_tune.py --mode gray        # 只出灰度版；both=灰度+二值（默认）
+    python lines_tune.py --bin-c 45         # 二值版太黑就调大 C（>45 会吃掉淡笔画）
     python lines_tune.py --preview 8        # 另出一张 8 组的前后对比图
 
 产出：
@@ -302,6 +303,9 @@ def tune_one(bgr: np.ndarray, args) -> tuple[np.ndarray, np.ndarray, dict]:
     info["out_size"] = (out.shape[1], out.shape[0])
 
     # ---- 8) 二值版（可选的第二个候选）----
+    # C 是"比局部均值严格多少"：T = 局部均值 - C。C 太小（如 10）会把笔画边缘的
+    # 抗锯齿晕圈一起判成墨 → 字发胖发黑；C=30 左右笔画粗细最接近灰度版，
+    # C>45 开始吃掉淡粉笔笔画（实测 line_0005/0006 这类淡字会断）。
     binimg = np.zeros_like(out)
     if args.mode in ("bin", "both"):
         blk = max(15, (min(out.shape) // 3) | 1)
@@ -372,7 +376,8 @@ def main() -> int:
     ap.add_argument("--target-height", type=int, default=96, help="统一到该高度；0=不缩放")
     ap.add_argument("--max-upscale", type=float, default=3.0, help="放大的倍数上限")
     ap.add_argument("--only-upscale", action="store_true", help="只放大不缩小")
-    ap.add_argument("--bin-c", type=int, default=10, help="自适应二值化的 C 值")
+    ap.add_argument("--bin-c", type=int, default=30,
+                    help="自适应二值化的 C 值；阈值 T=局部均值-C，C 越大字越细越白（太黑就调大，10 会发胖，>45 会吃掉淡笔画）")
     ap.add_argument("--preview", type=int, default=8, help="前后对比图里放几组（0=不出）")
     ap.add_argument("--poly", dest="poly", action="store_true", default=True,
                     help="用 lines.json 的四点多边形做透视矫正（默认开，需 m3_out/ 板图）")
@@ -405,7 +410,7 @@ def main() -> int:
     print("=" * 70)
     print(f"输入 {indir}  共 {len(files)} 张（不使用 mask）")
     print(f"输出 {outdir}  模式={args.mode}  gain={args.gain} clahe={args.clahe} "
-          f"sharpen={args.sharpen} 目标高={args.target_height}")
+          f"sharpen={args.sharpen} 目标高={args.target_height} bin_c={args.bin_c}")
     print("=" * 70)
 
     rep = [f"输入 {indir}  共 {len(files)} 张", f"模式 {args.mode}", ""]

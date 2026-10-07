@@ -1,0 +1,618 @@
+% !TEX program = xelatex
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage[fontset=none]{ctex}
+\setCJKmainfont{Droid Sans Fallback}
+\setCJKsansfont{Droid Sans Fallback}
+\setCJKmonofont{Droid Sans Fallback}
+% Droid Sans Fallback 缺少弯引号与破折号，改由西文字体渲染
+\xeCJKDeclareCharClass{Default}{"2018, "2019, "201C, "201D, "2013, "2014, "00B7}
+
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{srcblue}{RGB}{20,80,160}
+\definecolor{codegray}{RGB}{245,245,245}
+\definecolor{codekey}{RGB}{150,40,140}
+
+\titleformat{\section}{\Large\bfseries\color{srcblue}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries}{\thesubsubsection}{0.6em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small YOLOE-26 开放词汇目标检测 · 中文教程}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codekey}\bfseries,
+  commentstyle=\color{gray!80!black}\itshape,
+  stringstyle=\color{teal!70!black},
+  backgroundcolor=\color{codegray},
+  frame=single,
+  rulecolor=\color{gray!40},
+  framesep=5pt,
+  xleftmargin=8pt,
+  xrightmargin=4pt,
+  columns=flexible,
+  keepspaces=true,
+  breaklines=true,
+  breakatwhitespace=false,
+  extendedchars=true,
+  showstringspaces=false,
+  numbers=none,
+  aboveskip=8pt,
+  belowskip=8pt
+}
+
+\newcommand{\term}[1]{\textbf{#1}}
+\newcommand{\figsrc}{（图源：PyImageSearch 原文，pyimg.co/mzpx3）}
+\newcommand{\imgw}[3]{%
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=#3\linewidth]{#1}
+\caption{#2}
+\end{figure}}
+\sloppy
+\emergencystretch=2em
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries YOLO26 开放词汇目标检测与 YOLOE-26}\\[6pt]
+{\large 中文教程（依据 PyImageSearch 教程目录逐节整理）}\\[10pt]
+\end{center}
+
+\noindent\colorbox{codegray}{%
+\begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule}
+\textbf{来源（Source）}\\[3pt]
+原文标题：\textit{YOLO26 Open-Vocabulary Object Detection with YOLOE-26}（YOLOE-26 与开放词汇检测系列第 1 篇）\\
+作者：Vikram Singh（PyImageSearch）\quad 发布：2026 年 8 月 24 日\\
+原文链接：\href{https://pyimagesearch.com/2026/08/24/yolo26-open-vocabulary-object-detection-with-yoloe-26/}{https://pyimagesearch.com/2026/08/24/yolo26-open-vocabulary-object-detection-with-yoloe-26/}\\
+短链：\href{https://pyimg.co/mzpx3}{https://pyimg.co/mzpx3}\\[4pt]
+\textbf{整理说明}：本文覆盖原文目录（Table of Contents）的全部 18 个小节，正文为中文\textbf{译述整理}（并非逐字全文翻译），代码示例按原文工作流重新整理，插图按原文顺序直接取自源站。原文及其文字、图片、代码的著作权归作者与 PyImageSearch 所有，本稿仅供个人学习研究使用。
+\end{minipage}}
+
+\vspace{10pt}
+
+\section{YOLO26 开放词汇检测与 YOLOE-26（引言）}
+
+本课要回答的问题是：YOLOE 如何演化为 YOLOE-26、开放词汇检测到底是怎么工作的，以及怎样用 Ultralytics 跑通文本提示、视觉提示与无提示三种推理。它是“YOLOE-26 与开放词汇检测”两篇系列教程中的第 1 篇——本篇先建立概念模型，不做任何微调；第 2 篇再把工作流推进到“用开放词汇模型自动标注、训练一个更小的封闭集检测器”。
+
+上一课我们停留在闭集世界里：加载一个现代 YOLO 检测器，在图像和视频上运行，感受 Ultralytics 流水线的速度与完成度。但闭集检测有一个硬上限——模型只能检测训练时学过的类别。
+
+这在实践中很容易撞墙。你可能想检测万用表、条码扫描器、显微镜载玻片盒、电烙铁，或者仓库照片里的某个特定 logo。标准 YOLO 不会因为你打出这些名字就突然理解这些类别：只要该类不在训练集中，模型要么漏检，要么把它归到已知的最近类别上。YOLOE 正是为解决这个问题而生。
+
+本课你将学到：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item 用大白话解释“开放词汇检测”究竟意味着什么；
+\item YOLOE 为 YOLO 家族引入了什么；
+\item YOLOE-26 如何把这一思想延伸到 YOLO26 世代；
+\item 如何运行文本提示、视觉提示与无提示推理；
+\item 什么时候该用 YOLOE-26，什么时候标准 YOLO26 仍是更好的选择。
+\end{itemize}
+
+\section{理解闭集 YOLO 目标检测}
+
+标准 YOLO26 检测器在它训练过的类别上表现优异，但它始终在一个固定的\term{标签空间（label space）}内工作。若类别不在这个空间里，模型没有任何机制在推理时动态把它加进去。
+
+下面这个例子用一个标准的 YOLO26 检测器跑 Ultralytics 自带的 \texttt{bus.jpg} 示例图：
+
+\begin{lstlisting}
+from ultralytics import YOLO
+from ultralytics.utils import ASSETS
+
+baseline_model = YOLO("yolo26s.pt")
+baseline_results = baseline_model.predict(ASSETS / "bus.jpg", conf=0.25)
+baseline_results[0].show()
+\end{lstlisting}
+
+在这张图上，YOLO26 的表现完全符合预期：它找到了人和公交车这些明显的闭集类别。
+
+问题出现在应用从“跑 benchmark”变成“面对真实世界”的时候。生产环境里的目标清单往往杂乱、狭窄且不稳定：机器人流水线也许要找一个只在某条产线上出现的夹具；电商流程也许要找一个上一季度刚换过包装的产品系列；实验室自动化也许要区分两种设备托盘。
+
+在这些场景里，闭集模型只会把你逼进两种情况之一：类别已在模型里（没问题），或者类别不在（需要重新采集数据、重新训练）。第二条路很贵：要图像、要标注、要训练时间、要评估，而且第一版通常不够干净，还得反复迭代。这正是开放词汇检测的价值所在——它不会永久取代训练，但提供了一个灵活得多的第一步。
+
+\imgw{images/fig01_yolo26_closed_set.png}{标准 YOLO26 在示例公交车图像上的推理结果，体现闭集检测的起点。\figsrc}{0.62}
+
+这是全文的关键心智转变：YOLOE 不是把 YOLO 变得“好一点点”，而是改变了\term{你指定模型该找什么}的方式。
+
+\section{YOLO 在目标检测模型谱系中的位置}
+
+在继续之前，先明确 YOLO 在目标检测模型总体格局中的位置，因为并非所有检测器内部机制都一样。
+
+多数目标检测模型属于两大架构家族之一。\term{两阶段检测器}（例如 Detectron2 中可用的 Faster R-CNN 实现）先在图像中提出候选区域，再逐个分类。它往往精度很强，但两遍式设计牺牲速度。\term{单阶段检测器}——YOLO 所属的家族——在一次前向传播中同时预测框与类别。这个速度优势使 YOLO 成为实时应用的常见选择，历史上以一部分精度换取显著更快的推理。
+
+不过架构划分只是图景的一半，而且恰恰是多数教程止步的地方。对本课而言，还有一条同等重要的独立坐标轴：\term{类别表是封闭的还是开放的}。无论单阶段还是两阶段，绝大多数检测器共享同一个约束——一组固定的类别，通常取自 COCO 这类 benchmark，在训练时就被锁定。要检测列表之外的东西，你必须采集新图像、标注、并在更新后的数据上从头训练。这套流程可行，但很慢，而且每换一次目标类别就得重来一遍。
+
+YOLO26 是一个快速、单阶段、闭集的检测器：它擅长它被训练去识别的类别，但在其它地方都被同一套 COCO 式约束束缚。YOLOE-26 保留了 YOLO 的单阶段速度，同时打破了第二条约束——这正是本课后续要讲的变化。
+
+\section{为什么开放词汇与零样本检测重要}
+
+在接触 YOLOE 之前，先把 “open vocabulary” 讲具体。闭集检测器的标签列表是事先固定的；开放词汇检测器则可以基于\term{语言提示}、\term{视觉参考}或\term{内置的更大词表}工作，而不是单一硬编码的类别表。
+
+实际好处很直接：问题变了，你不必重建整个模型就能向检测器提出新概念。当目标超出日常 benchmark 类别、当标签列表频繁变化、或你想为后续微调工作引导（bootstrap）一批标注时，这一点尤其有用。
+
+这与研究文献中的\term{零样本检测（zero-shot detection）}密切相关：检测模型从未被显式训练过的类别。开放词汇检测是这一思想更宽、更灵活的版本——它围绕“推理时接受任意提示”来设计，而不是固定的若干未见类别。
+
+更早的系统（GLIP、OWL-ViT、\href{https://github.com/IDEA-Research/GroundingDINO}{Grounding DINO}）证明了开放词汇检测可行，但也清楚暴露了常见视觉--语言路线有多昂贵。YOLOE 的意义在于：它试图在保持实时 YOLO 量级的同时，保留这种可提示（promptable）行为。
+
+对已经训练过检测器的读者，正确的定位是：YOLOE-26 并不是要取代所有旧的 YOLO 工作流，而是在你熟悉的 YOLO 部署模式之上，增加的一层新能力。
+
+\section{YOLOE 带来了什么}
+
+YOLOE 出自论文 \href{https://arxiv.org/abs/2503.07465}{YOLOE: Real-Time Seeing Anything}，它在熟悉的 YOLO 工作流之上加入了开放词汇行为。它不再被固定类别表锁死，而是通过三种提示模式工作：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \term{文本提示}：用文字告诉模型要找哪些类别；
+\item \term{视觉提示}：给模型看一个示例目标，让它去找更多相似的；
+\item \term{无提示模式}：推理时不提供你自己的提示，改用内置的开放词表。
+\end{itemize}
+
+这是最该记住的核心：YOLOE 仍属于 YOLO 家族，用起来仍像 Ultralytics，但它把“只能用固定类别表”的假设替换成了更灵活的提示接口。
+
+它为什么重要？因为在文本提示场景下，检测器不再只是问“这张图里有没有我标签空间里已有的类别”，它同时在问：“这个区域与我拿到的提示概念有多匹配？”这就是概念上的跨越。
+
+你不需要理解论文的每个细节才能受益。本课的要点是：YOLOE 在\term{图像特征}与\term{可提示概念}之间搭了一座桥。概念有时来自文本，有时来自视觉示例，有时来自预置的更宽词表。
+
+\imgw{images/fig02_three_prompt_modes.png}{YOLOE 支持的三种提示模式（原文此图取自 Ultralytics 文档资源）。\figsrc}{0.98}
+
+此时最有用的问题不是“每个模块怎么工作”，而是“我们现在能让模型做哪些新事情”。答案是：YOLOE 提供了多种指定感兴趣目标的方式，而这正是闭集检测器所缺少的。
+
+\section{YOLOE-26 如何把开放词汇能力扩展到 YOLO26}
+
+早期的 YOLOE 发布在基于 YOLOv8 与 YOLO11 的模型家族中，YOLOE-26 则把同一套开放词汇思想带入 YOLO26 家族。
+
+有两点值得注意：YOLO26 引入了更干净的端到端设计，原生\term{无 NMS} 推理、更简单的检测头，以及更好的精度--延迟平衡；YOLOE-26 继承了这一基础，同时保留了让 YOLOE 有价值的可提示模式。
+
+在架构上，它仍是熟悉的 YOLO 套路：主干做特征提取，颈部做多尺度融合，预测头把融合特征变成框、掩码与区域级表示。
+
+按 Ultralytics 文档，YOLOE-26：把 YOLOE 家族扩展到 YOLO26 主干上；继承 YOLO26 的无 NMS 端到端设计；支持文本提示、视觉提示与无提示推理；提供 \texttt{n}、\texttt{s}、\texttt{m}、\texttt{l}、\texttt{x} 五个尺度。
+
+\subsection{模型家族与检查点命名}
+
+第一次看到模型文件时很容易忽略命名约定：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \texttt{yoloe-26n-*}：nano 变体
+\item \texttt{yoloe-26s-*}：small 变体
+\item \texttt{yoloe-26m-*}：medium 变体
+\item \texttt{yoloe-26l-*}：large 变体
+\item \texttt{yoloe-26x-*}：extra-large 变体
+\end{itemize}
+
+本课使用 \texttt{s} 尺度，让工作流足够轻、便于复现；同时使用 \texttt{-seg} 检查点，因为叠加的掩码更容易做视觉检查，也与 Ultralytics 官方示例一致。官方发布的 YOLOE 预训练权重是“分割优先”的，所以即使概念讨论聚焦于检测行为，本课仍使用分割权重。
+
+\subsection{如何选择正确的检查点}
+
+实践中真正需要分清的是两族检查点：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \texttt{yoloe-26*-seg.pt}：用于文本提示与视觉提示；
+\item \texttt{yoloe-26*-seg-pf.pt}：用于无提示推理。
+\end{itemize}
+
+尺度后缀则控制常见的“体积--速度--精度”权衡：\texttt{n} 面向最小最轻的部署目标；\texttt{s} 是实用的小模型起点；\texttt{m} 与 \texttt{l} 用于愿意多花算力换更好质量时；\texttt{x} 用于该家族中的最高端模型。
+
+对第 1 课而言，\texttt{s} 变体是最合适的教学检查点：足够大，能把行为展示清楚；又足够轻，读者无需重型环境即可复现。
+
+这也是第 2 课开始显形的地方：我们不会在这里复现完整的 YOLOE 训练流程，但后面会借用同一个高层思路——用开放词汇模型为更窄的下游检测器生成标注。
+
+\imgw{images/fig03_yoloe_architecture.png}{YOLOE 架构总览（原文此图取自官方文档/论文）。\figsrc}{0.98}
+
+看图时有三处架构细节值得点出：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \term{RepRTA}（Re-parameterizable Region-Text Alignment，可重参数化区域--文本对齐）：支撑文本提示检测；
+\item \term{SAVPE}（Semantic-Activated Visual Prompt Encoder，语义激活视觉提示编码器）：支撑视觉提示检测；
+\item \term{LRPC}（Lazy Region-Prompt Contrast，惰性区域--提示对比）：支撑无提示开放词汇推理。
+\end{itemize}
+
+这些名字不需要背。实用结论是：YOLOE 为每种提示模式都加了专门的机制，同时保留了熟悉的 YOLO 部署手感。
+
+\section{YOLOE-26 的工作流程}
+
+这里值得放慢，建立稍机械一点的心智模型。在高层次上，YOLOE-26 仍然像普通 YOLO 流水线：输入图像先经过主干提取视觉特征，再经过颈部跨尺度融合，使小、中、大目标都能被良好表示。到这里为止，用过 YOLO 的人都会觉得非常熟悉。
+
+开放词汇的转折发生在视觉特征构建完成之后。概念上可以把 YOLOE-26 看成五个阶段：
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+\item \term{输入图像 → 视觉特征}：主干把图像转成多尺度特征图；
+\item \term{特征融合}：颈部跨尺度组合信息，让目标证据在多个分辨率上可用；
+\item \term{区域预测}：模型预测框，并在本课使用的分割检查点中同时预测掩码；
+\item \term{提示对齐}：模型还需要一种方式，把每个候选区域与“你所要的东西”做比较；
+\item \term{相似度打分 → 最终检测}：区域级视觉特征与提示嵌入匹配，最佳匹配成为具名检测结果。
+\end{enumerate}
+
+关于检测头还有一个有用的理解方式：框与掩码仍来自普通 YOLO 式预测路径，但\term{类别打分不再是固定标签表上的 logits}。取而代之的是把每个候选区域与提示嵌入做比较，这个相似度分数接管了标准检测器中固定类别分数所扮演的角色。
+
+一个直观类比：标准 YOLO 回答的是“标签空间里的物体在哪里？”，YOLOE-26 同时回答两个问题——“候选目标在哪里？”以及“这些候选区域中哪一个最匹配给定的提示概念？”
+
+需要说明：下图是\term{概念性教学图}，并非论文里一对一的张量图。这是有意为之——博客课程的目标是先让流水线直观，再让读者进入实现细节。
+
+\imgw{images/fig04_inference_flow.png}{YOLOE-26 推理流程概念图：候选区域特征如何与文本、视觉或内置词表表示进行匹配。\figsrc}{0.66}
+
+\subsection{每种提示模式改变了什么}
+
+理解架构最干净的方式，是问三种提示模式之间到底什么变了。
+
+对\term{文本提示}，YOLOE 使用 \term{RepRTA}。按论文描述，该模块通过一个轻量辅助网络细化预训练文本嵌入，使提示表示更好地对齐检测器的视觉区域特征。关键的部署细节是：这种轻量细化可以在推理时折回模型内部，因此文本提示不会带来许多视觉--语言模型那种沉重的运行时惩罚。
+
+对\term{视觉提示}，YOLOE 使用 \term{SAVPE}。它不从文字出发，而从参考目标出发：提示编码器利用该参考的语义与激活线索，让检测器能在别处寻找视觉相似的区域。这也是视觉提示感觉更接近“单样本检索”而非普通闭集分类的原因。
+
+\imgw{images/fig05_visual_prompt_flow.png}{YOLOE-26 视觉提示概念流程：从参考目标到匹配区域。\figsrc}{0.98}
+
+对\term{无提示模式}，YOLOE 使用 \term{LRPC}。此时模型完全不等待外部文本提示：它使用内置词表与专门的内部嵌入，对候选区域在该内部词表上打分。Ultralytics 文档把这一机制描述为“使用在大词表上训练的内部嵌入做开集识别”，这也正是无提示模式推理时不需要外部提示编码器的原因。
+
+这也解释了一个重要的检查点细节：文本提示与视觉提示使用同一族主检查点，而无提示模式使用单独的 \texttt{-pf} 权重，因为后者是作为“内置大词表”变体训练的，而非提示条件化的模型。
+
+\subsection{YOLO26 改变了什么底层}
+
+再加上 YOLO26 这一侧。早期 YOLOE 家族建立在更早的 YOLO 主干上，YOLOE-26 则继承 YOLO26 更轻、原生的端到端设计。按 YOLO26 论文，这包括无 NMS 的端到端推理、移除了 DFL（Distribution Focal Loss）的更轻检测头，以及为更好匹配推理期检测头而设计的训练配方。实践上这意味着 YOLOE-26 不是“改了名字的 YOLOE”，而是跑在更干净、面向部署的检测器主干上的 YOLOE。
+
+关键直觉是：\term{YOLOE 贡献可提示的对齐机制，YOLO26 贡献更快更简单的端到端检测器底座。}
+
+\section{YOLOE-26 如何训练开放词汇检测}
+
+读者通常不需要完整训练配方，但理解“训练上有什么不同”是有益的。
+
+\subsection{文本、视觉与无提示训练的差异}
+
+对文本提示，论文说明预训练文本嵌入会先被轻量辅助网络细化，再与视觉区域特征对齐。这一步细化很大程度上解释了为什么 YOLOE 能有效使用提示，而不必把庞大的语言分支拖进完整部署路径。
+
+对视觉提示，模型学习的是把参考目标转成有用的提示表示，而不是把裁剪块当作原始图块匹配——这正是 SAVPE 概念上在做的事：学习一个紧凑的视觉提示，用来与候选区域比较。
+
+对无提示模式，模型针对内置词表与内部嵌入空间训练，因此即使没有外部提示也能做开放词汇识别。
+
+再说一次，本课要带走的不是每个训练细节，而是：YOLOE 被训练成把\term{区域与提示映射进一个可比较的嵌入空间}，而 YOLOE-26 把这一行为放到更利于部署的 YOLO26 检测器之上。
+
+\imgw{images/fig06_reprta_training.png}{RepRTA 的训练直觉概念图：缓存的文本提示先被细化并与检测器的目标嵌入对齐，再被重参数化以支持高效推理。\figsrc}{0.98}
+
+\section{配置开发环境}
+
+要跟着本指南操作，需要安装 Ultralytics 包。幸运的是，它可以直接用 pip 安装：
+
+\begin{lstlisting}
+$ pip install -U ultralytics
+\end{lstlisting}
+
+如果希望本地运行更稳妥，可以用：
+
+\begin{lstlisting}
+$ pip install -U ultralytics opencv-python matplotlib
+\end{lstlisting}
+
+若在配置 OpenCV 开发环境时需要帮助，原文推荐阅读其 \href{https://pyimagesearch.com/2018/09/19/pip-install-opencv/}{pip install OpenCV 指南}。原文同时提示：如果不想折腾命令行、包管理器与虚拟环境，可以加入 PyImageSearch University，使用预配置好的 Jupyter Notebook（可在 Google Colab 生态中直接运行，支持 Windows/macOS/Linux）。
+
+\section{YOLOE-26 基准与性能}
+
+写代码之前，先校准预期。Ultralytics 报告称，YOLOE-L 与 YOLOE-26L 在增加开放词汇能力的同时，推理速度与其对应的闭集版本几乎相同；同一份文档也报告了基于 YOLO26 的分支在 LVIS 上有更强的开放词汇表现。
+
+\imgw{images/tab01_benchmarks.png}{基准快照：闭集 YOLO 与 YOLOE / YOLOE-26 在 COCO、LVIS 与 T4 推理速度上的对比。\figsrc}{0.98}
+
+重要的规律不只是“YOLOE-26 在 LVIS 上得分更高”，而是它在做到这一点的同时，保持了与 YOLO11-L、YOLOE-L 相同的 T4 延迟——这正是开放词汇这条路“可用”而非“只是学术”的原因。
+
+文档还给出一个重要实践结论：在常规闭集场景下，YOLOE 的开放世界附加模块可以被重参数化回标准 YOLO 路径，因此你不会仅仅因为“带着这个能力”而多付推理成本。
+
+也有必要把 benchmark 术语讲清楚，别把数字当魔法：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \term{LVIS} 是长尾检测基准，讨论开放词汇行为时比“日常短类别表”的基准更有意义；
+\item \term{AP} 是平均精度，越高越好；
+\item \term{T4 延迟}给出在标准 GPU 参考点上的大致运行时成本。
+\end{itemize}
+
+这里的 benchmark 故事比宣传口径更窄、也更实用：YOLOE-26 改善了开放词汇一侧，同时仍处在从业者对现代 YOLO 模型所期待的性能区间内。
+
+\section{文本提示实战}
+
+现在从概念走向代码。对初学者最友好的入门方式是\term{文本提示}：加载 YOLOE 模型，调用一次 \texttt{set\_classes()}，然后像普通 Ultralytics 模型一样 \texttt{predict()}。
+
+\begin{lstlisting}
+from ultralytics import YOLOE
+from ultralytics.utils import ASSETS
+
+text_model = YOLOE("yoloe-26s-seg.pt")
+text_model.set_classes(["person", "bus"])
+text_results = text_model.predict(ASSETS / "bus.jpg", conf=0.25)
+text_results[0].show()
+\end{lstlisting}
+
+有两点值得注意：API 简单到近乎无趣；类别列表不再像标准闭集检测器那样被硬连线进检查点——你是在\term{推理时}告诉模型该关心什么。
+
+这个例子刻意保守，使用 \texttt{person} 与 \texttt{bus}，因为它们在官方示例图上稳定、易复现。理解工作流后，你就可以换成与自身数据匹配的更有意思的提示。
+
+\imgw{images/fig07_text_prompt.png}{YOLOE-26 在示例公交车图像上的文本提示推理结果。\figsrc}{0.62}
+
+真正体现价值的地方是\term{修改提示列表}。
+
+\subsection{如何理解提示设计}
+
+读者常在这里犯一个微妙的错误：把提示当成关键词搜索。开放词汇检测不只是字符串匹配，所以提示质量很重要。几条实用规则：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item 从简短、具体的名词开始；
+\item 避免含糊的“多目标”短语；
+\item 除非必要，不要过度描述目标；
+\item 第一次提示效果不好时，尝试同义词；
+\item 尽量在试过最简单的基础词之后，再去测试单复数形式。
+\end{itemize}
+
+例如，\texttt{soldering iron} 通常比 \texttt{small metal electronics repair tool with handle} 更好——后者词更多，但不代表更好。
+
+也要接受某些提示因为完全正常的原因而失败：目标可能太小；提示语义可能太宽；目标可能被严重遮挡；提示可能描述了一个模型视觉基础很弱的类别。这不过是让一个灵活模型去泛化到固定短类别表之外所要付出的代价。
+
+\subsection{好提示与弱提示}
+
+几个具体例子更容易内化：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \texttt{soldering iron} 强于 \texttt{tool}
+\item \texttt{traffic light} 强于 \texttt{street object}
+\item \texttt{barcode scanner} 强于 \texttt{electronics device}
+\item \texttt{bus} 强于 \texttt{large road vehicle with windows}
+\end{itemize}
+
+规律是一致的：好提示通常简短、具体、有视觉基础；弱提示往往太宽、太抽象或太啰嗦。若第一个提示表现不佳，先试一个近义说法，再下结论说模型完全处理不了这个类别。
+
+\subsection{读结果，而不只是看图}
+
+标注图像有用，但结果对象比图片提供更多信息。打印顶层类别名与置信度，能更方便地用程序检查输出。开放词汇工作常常是一个短循环：试一个提示 → 检查检测结果 → 修改提示 → 重跑推理。这个反馈回路正适合第 1 课的交互式工作流：你还没在构建打包应用，而是在迭代探索检测器的行为。
+
+\subsection{检查结果对象}
+
+如果想比截图更进一步，可以直接检查预测对象：
+
+\begin{lstlisting}
+result = text_results[0]
+
+print(result.names)
+print(result.boxes.xyxy[:3])
+print(result.boxes.conf[:3])
+print(result.boxes.cls[:3])
+
+if result.masks is not None:
+    print(result.masks.data.shape)
+\end{lstlisting}
+
+这次快速检查几乎能给出下游工作所需的全部信息：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \texttt{result.names}：类别 ID 到标签名的映射；
+\item \texttt{result.boxes.xyxy}：框坐标；
+\item \texttt{result.boxes.conf}：置信度；
+\item \texttt{result.boxes.cls}：预测类别 ID；
+\item \texttt{result.masks}：因为我们用的是分割优先检查点，所以框之外还有掩码张量。
+\end{itemize}
+
+这是从“好看的 demo”通往“可用的积木”最省事的桥：一旦明白预测结果存在哪里，就能保存检测、过滤结果，或把它们送进更大的流水线。
+
+\section{为什么视觉提示才是真正的杀手锏}
+
+文本提示是最容易的入口，但视觉提示才是 YOLOE-26 与普通检测器真正拉开差距的地方。有时语言不够用：目标可能是非常特定的工业零件，文本标签可能有歧义，或者你想找的东西“画出来比说出来更容易”。
+
+\subsection{视觉提示的结构}
+
+使用视觉提示时，你给模型一个或多个框住参考目标的边界框，YOLOE-26 用这些示例去找视觉相似的实例。
+
+下面这个例子同样使用官方示例图 \texttt{bus.jpg}。为了让第一次视觉提示工作流稳定易复现，我们只放一个框住人的提示框：
+
+\begin{lstlisting}
+import numpy as np
+
+from ultralytics import YOLOE
+from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
+from ultralytics.utils import ASSETS
+
+visual_model = YOLOE("yoloe-26s-seg.pt")
+visual_model.set_classes(["person"])
+visual_prompts = dict(
+    bboxes=np.array(
+        [
+            [221.52, 405.8, 344.98, 857.54],
+        ]
+    ),
+    cls=np.array([0]),
+)
+
+visual_result = visual_model.predict(
+    ASSETS / "bus.jpg",
+    visual_prompts=visual_prompts,
+    predictor=YOLOEVPSegPredictor,
+    conf=0.25,
+)[0]
+visual_result.names = {0: "person"}
+visual_result.show()
+\end{lstlisting}
+
+唯一稍显特别的是 \texttt{visual\_prompts} 字典：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \texttt{bboxes}：参考框；
+\item \texttt{cls}：把该框与某个提示类别关联起来的顺序 ID。
+\end{itemize}
+
+这些不是全局 COCO 类别 ID，而是这次提示会话的临时标识符。为了可视化，我们还重新标注了这个临时提示 ID，让绘制结果显示 \texttt{person} 而不是 \texttt{object0}。
+
+\imgw{images/fig08_reference_box.png}{同一张示例图，在 YOLOE-26 推理前先标注出“人”的参考框。\figsrc}{0.52}
+
+这是许多教程会跳过的模式，却极其实用：只要你能给模型看一次某物体长什么样，就能把它变成一个轻量的单样本检索工作流。
+
+\imgw{images/fig09_visual_prompt.png}{YOLOE-26 使用“人”参考框做视觉提示推理，检索出视觉相似的实例。\figsrc}{0.52}
+
+\subsection{视觉提示何时胜过文本提示}
+
+当目标“展示比描述更容易”时，视觉提示最有用。假设你要找一个非常特定的扳手、连接器或控制旋钮：文本标签“金属连接器”可能太宽，而一个仔细绘制的参考框能告诉模型“找出更多长得像这个的东西”。实践中要让提示框贴合目标、具有代表性、尽量少包含背景杂物；过小的提示区域容易脆弱，学习工作流时先从较大、视觉上更独特的示例开始。
+
+\section{可选扩展：从独立参考图提示}
+
+还有一个可选演示值得提：提示不必来自与目标相同的图像，\texttt{refer\_image} 参数就是处理这种情况的。这更接近真实的检索工作流——你有一个已知样例，想在另一批帧或另一个批次里搜索相似目标。
+
+一个最小可运行示例如下：
+
+\begin{lstlisting}
+import numpy as np
+
+from ultralytics import YOLOE
+from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
+from ultralytics.utils import ASSETS
+
+reference_model = YOLOE("yoloe-26s-seg.pt")
+reference_model.set_classes(["person"])
+
+reference_prompts = dict(
+    bboxes=np.array([[221.52, 405.8, 344.98, 857.54]]),
+    cls=np.array([0]),
+)
+
+reference_result = reference_model.predict(
+    ASSETS / "zidane.jpg",
+    refer_image=ASSETS / "bus.jpg",
+    visual_prompts=reference_prompts,
+    predictor=YOLOEVPSegPredictor,
+    conf=0.10,
+)[0]
+reference_result.names = {0: "person"}
+reference_result.show()
+\end{lstlisting}
+
+\imgw{images/fig10_cross_image.png}{可选的跨图像视觉提示：YOLOE-26 用 \texttt{bus.jpg} 中的人体参考，在 \texttt{zidane.jpg} 中搜索相似实例。\figsrc}{0.98}
+
+把它当作进阶扩展即可，不是第一遍学习必须掌握的内容。
+
+\section{YOLOE-26 无提示开放词汇检测}
+
+YOLOE-26 还有\term{无提示变体}。这些模型自带内置开放词表，推理时不需要你自己的文本提示或视觉提示。
+
+\subsection{无提示推理在实践中如何工作}
+
+对应的代码如下：
+
+\begin{lstlisting}
+from ultralytics import YOLOE
+from ultralytics.utils import ASSETS
+
+prompt_free_model = YOLOE("yoloe-26s-seg-pf.pt")
+prompt_free_results = prompt_free_model.predict(ASSETS / "bus.jpg", conf=0.25)
+prompt_free_results[0].show()
+\end{lstlisting}
+
+当你想以最小配置获得更大的内置词表时，这个模式很有用。按 Ultralytics 文档，无提示模型使用内置大词表与内部嵌入做开集识别。
+
+但有一个权衡，而且重要到必须说清楚：\term{无提示的便利性是以精度为代价的}。
+
+\imgw{images/fig11_prompt_free.png}{使用内置词表的无提示 YOLOE-26 推理结果。\figsrc}{0.52}
+
+无提示模式吸引人，是因为它显得毫不费力：加载模型、跑推理，无需先决定提示，就能得到宽词表结果。实践中它最适合探索性分析和快速发现性扫描，而不是“需要在某一个窄概念上追求最强精度”的场合。如果文本提示相当于你说“去找这个”，无提示模式更接近“让我看看内置词表认为这里有什么”。
+
+\section{YOLOE-26 优于 YOLO26 之处，以及不足之处}
+
+只要目标类别是动态的、长尾的，或者干脆落在固定闭集标签空间之外，YOLOE-26 就胜过标准 YOLO26。如果你的环境经常变化，或者你需要搜索不寻常的物体又不想从头训练检测器，YOLOE-26 是更灵活的工具。
+
+它也有很强的头条基准成绩。Ultralytics 报告 \texttt{x} 模型达到：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \textbf{40.6 AP}：LVIS minival，文本提示；
+\item \textbf{38.5 AP}：视觉提示；
+\item \textbf{31.1 AP}：无提示的非 E2E 设置。
+\end{itemize}
+
+这个跨度很有意义：无提示模式很方便，但这份便利要用精度来换。
+
+\imgw{images/tab02_prompt_tradeoff.png}{YOLOE-26 在 LVIS minival 上的提示模式权衡：从显式提示走向无提示推理的精度代价。\figsrc}{0.98}
+
+规律很直白：你给 YOLOE-26 的指导越明确，它的表现越好。无提示模式仍有用，但应被视为一种便利模式，而不是精度最重要时的默认路径。
+
+\imgw{images/tab03_at_a_glance.png}{YOLO26 与 YOLOE-26 速览对比。\figsrc}{0.98}
+
+\subsection{一个实用决策框架}
+
+同时也要清楚：YOLOE-26 并非在每个生产负载上都“自动优于”YOLO26。如果你的类别表固定、延迟预算紧张、且已经明确知道自己要检测什么，那么一个标准微调过的 YOLO26 模型往往是更简单的生产件。
+
+一个清晰的决策框架：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \term{YOLO26}：类别固定、最看重精简生产件时选它；
+\item \term{YOLOE-26 文本提示}：概念已知，但希望在不重训的前提下灵活更换类别时选它；
+\item \term{YOLOE-26 视觉提示}：目标“展示比描述更容易”时选它；
+\item \term{YOLOE-26 无提示}：想要宽泛的探索性覆盖，并愿意用精度换便利时选它。
+\end{itemize}
+
+这个框架也正是为什么第 1 课要在第 2 课之前：你得先明白 YOLOE-26 在哪些地方发光，之后才能把它当作标注引擎来聪明地使用。
+
+\section{常见失败模式与调试方法}
+
+开放词汇检测很强大，但不是魔法。以下是首次运行可能让你失望的最常见原因：
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=5pt]
+\item \term{提示太宽泛}。像 \texttt{tool} 或 \texttt{electronics device} 这样的提示语义上成立，但视觉上太宽，模型有太多方式满足它，检测结果会变噪。\textbf{修复}：从更窄的开始，用你能给出的最具体的名词。
+\item \term{提示太生僻}。有时情况相反：你用了一个非常领域特定的术语，而模型对它的视觉基础很弱。\textbf{修复}：先试更简单的同义词或更常见的上位概念。
+\item \term{目标太小}。微小目标对几乎所有检测器都困难，开放词汇能力并不能消除这一挑战。\textbf{修复}：加大输入尺寸、裁剪图像，或先在更近的例子上测试，再评判提示好坏。
+\item \term{视觉提示框质量差}。如果参考框包含太多背景或切掉了目标，你就在教模型一个错误的视觉概念。\textbf{修复}：重新画得更贴合，然后重试。
+\item \term{期待无提示模式表现得像精心设计的提示}。无提示是便利，不是最优。结果不理想不代表 YOLOE-26 整体很弱，往往只是说明你该转向文本或视觉提示。\textbf{修复}：换成更可控的提示模式再下结论。
+\item \term{提示之间语义重叠}。有些提示集彼此太接近：如果你同时要重叠概念（例如 \texttt{person}/\texttt{pedestrian}/\texttt{worker}，或 \texttt{tool}/\texttt{hand tool}/\texttt{screwdriver}），检测器可能给出混乱或合并的行为，因为多个提示都可能合理地匹配同一区域。\textbf{修复}：先用明显分离的类别，等粗粒度类别表现符合预期后，再加入更细粒度的提示。
+\end{enumerate}
+
+正确的问题不是“某个随机提示第一次是否完美工作”，而是“我们能获得多少可控性，以及通过提示能多快改进结果”。
+
+\section{一个不应忽视的部署细节}
+
+Ultralytics 文档里有一个运维细节值得明确关注：\term{当你导出 YOLOE 模型时，已配置的类别会被固化进导出的权重里}。此后，你就不能在导出件上继续更换提示类别了；要改，必须从原始检查点重新导出。
+
+在实验阶段这没什么大不了：改提示、重跑代码即可。但如果你在准备可部署产物，提示配置就成了你所导出内容的一部分。
+
+这是理解“实验”与“生产”分界线最清楚的方式之一：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \term{探索模式}：YOLOE-26 高度灵活；
+\item \term{部署模式}：其中一部分灵活性会被冻结进导出产物。
+\end{itemize}
+
+这个细节在第 2 课会变得很重要，因为第 2 课讲的正是“当你停止探索、开始收敛到一个更窄的检测器工作流”时会发生什么。
+
+\section{总结}
+
+理解本课最省事的方式是记住三句话：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \term{YOLO26}：你那个快速的闭集基线；
+\item \term{YOLOE}：为 YOLO 家族引入了可提示的开放词汇检测；
+\item \term{YOLOE-26}：把同一思想带入 YOLO26 世代，拥有更强的开放词汇表现与同样的实时思路。
+\end{itemize}
+
+到这里你已经见过三个具体工作流：文本提示（用 \texttt{set\_classes()} 推理）、视觉提示（用参考框推理）、无提示推理（用内置词表推理）。你也看到了这些工作流背后更深的一点：YOLOE-26 改变的是我们从“心里有个目标”到“有一个检测器在做有用的事”之间能有多快。
+
+这已经足够开始实验，但也引出了下一个实际问题：如果你并不想要一个永久灵活的开放词汇检测器呢？如果你想用 YOLOE-26 去发现并预标注某个小众类别，然后把它变成一个又小又快的可部署闭集检测器呢？这正是第 2 课要做的事。
+
+\vspace{6pt}
+\noindent\rule{\linewidth}{0.3pt}
+
+\section*{来源、引用与版权说明}
+\addcontentsline{toc}{section}{来源、引用与版权说明}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \textbf{[本文来源]} Vikram Singh, \textit{YOLO26 Open-Vocabulary Object Detection with YOLOE-26}, PyImageSearch, eds. S. Huot, A. Sharma, P. Thakur, 2026.\\
+\href{https://pyimagesearch.com/2026/08/24/yolo26-open-vocabulary-object-detection-with-yoloe-26/}{https://pyimagesearch.com/2026/08/24/yolo26-open-vocabulary-object-detection-with-yoloe-26/}（短链 \href{https://pyimg.co/mzpx3}{pyimg.co/mzpx3}）
+\item 系列第 2 篇：\textit{Train YOLO26 on a Custom Dataset with YOLOE-26 Auto-Labeling}（2026-08-31）\\
+\href{https://pyimagesearch.com/2026/08/31/train-yolo26-on-a-custom-dataset-with-yoloe-26-auto-labeling/}{https://pyimagesearch.com/2026/08/31/train-yolo26-on-a-custom-dataset-with-yoloe-26-auto-labeling/}
+\item Ultralytics YOLOE 文档：\href{https://docs.ultralytics.com/models/yoloe/}{https://docs.ultralytics.com/models/yoloe/}
+\item YOLOE 论文：Wang et al., \textit{YOLOE: Real-Time Seeing Anything}, \href{https://arxiv.org/abs/2503.07465}{arXiv:2503.07465}
+\item Grounding DINO：\href{https://github.com/IDEA-Research/GroundingDINO}{https://github.com/IDEA-Research/GroundingDINO}
+\end{itemize}
+
+\noindent{\footnotesize 版权声明：本稿为个人学习用途的中文译述整理，正文由整理者用自己的语言重述，插图与表格（Figure 1--11、Table 1--3）直接复制自上述 PyImageSearch 原文页面，版权归原作者 Vikram Singh 与 PyImageSearch 所有；其中 Figure 2、Figure 3 在原站亦标注了 Ultralytics / YOLOE 官方来源。请勿将本稿用于商业用途或公开再分发；引用请以原文为准并遵守原站条款。}
+
+\end{document}

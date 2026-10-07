@@ -1,0 +1,495 @@
+% !TEX program = xelatex
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage[fontset=none]{ctex}
+\setCJKmainfont{Droid Sans Fallback}
+\setCJKsansfont{Droid Sans Fallback}
+\setCJKmonofont{Droid Sans Fallback}
+\xeCJKDeclareCharClass{Default}{"2018, "2019, "201C, "201D, "2013, "2014, "00B7}
+
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{srcblue}{RGB}{20,80,160}
+\definecolor{codegray}{RGB}{245,245,245}
+
+\titleformat{\section}{\Large\bfseries\color{srcblue}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries}{\thesubsubsection}{0.6em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small YOLO（You Only Look Once）中文精读}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codegray},
+  frame=single,
+  rulecolor=\color{gray!40},
+  framesep=5pt,
+  xleftmargin=8pt,
+  xrightmargin=4pt,
+  columns=flexible,
+  keepspaces=true,
+  breaklines=true,
+  extendedchars=true,
+  numbers=none,
+  aboveskip=8pt,
+  belowskip=8pt
+}
+
+\newcommand{\term}[1]{\textbf{#1}}
+\sloppy
+\emergencystretch=2em
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries YOLO 中文精读}\\[6pt]
+{\large 《You Only Look Once：统一、实时的目标检测》}\\[4pt]
+{\normalsize 逐节讲解 · 公式复现 · 数据速查 · 中英术语对照}\\[10pt]
+\end{center}
+
+\noindent\colorbox{codegray}{%
+\begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule}
+\textbf{精读对象（Source）}\\[3pt]
+原文标题：\textit{You Only Look Once: Unified, Real-Time Object Detection}\\
+作者：Joseph Redmon, Santosh Divvala, Ross Girshick, Ali Farhadi\\
+单位：University of Washington / Allen Institute for AI / Facebook AI Research\\
+出处：arXiv:1506.02640v5（2016-05-09），CVPR 2016，共 10 页\\[4pt]
+\textbf{关于本文件}：本文是整理者依据该论文内容、用自己的语言重写的\textbf{中文精读与讲解}，\textbf{不是该论文的译本}，不逐句对应原文，也不替代原文。论文全部版权归原作者所有（arXiv 采用 arXiv 非独占许可，未授予公众翻译/演绎权）。所有实验数值均为对原文表格数据的引述与解读；如需原始表述、图表与引用，请查阅论文本体。
+\end{minipage}}
+
+\vspace{10pt}
+
+\section{一句话概括}
+
+这篇论文把目标检测从"先找候选区域、再逐个分类"的多阶段流水线，改写成一个\textbf{单一神经网络、单次前向评估、直接回归出边界框与类别概率}的问题。由此带来的结果是：检测第一次真正跑进了实时区间（基础版 45 FPS，Fast 版 155 FPS），同时它还表现出一种出人意料的性质——\textbf{学到的特征泛化能力很强}，从自然图像迁移到艺术画上依然能打。
+
+这也是"YOLO"（You Only Look Once，你只需看一次）这个名字的由来：不像 R-CNN 那样对同一张图反复看很多遍（上千个候选区域各看一次），YOLO 整张图只看一次。
+
+\section{摘要要点拆解}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \term{出发点}：以往检测工作是把分类器"改装"成检测器；YOLO 反其道而行，把检测\emph{直接当作回归问题}——回归到空间上分离的边界框及其对应的类别概率。
+\item \term{单一网络}：一个神经网络直接从整幅图像预测所有边界框与类别概率，\emph{一次评估}完成。
+\item \term{端到端}：因为整条检测流水线就是一个网络，所以可以直接针对检测性能做端到端优化，而不必分阶段各自调优。
+\item \term{速度}：基础版 YOLO 实时 45 FPS；更小的 Fast YOLO 达到 155 FPS，同时 mAP 仍是当时其它实时检测器的两倍以上。
+\item \term{错误画像}：与当时最好的检测系统相比，YOLO 的\textbf{定位错误更多}，但\textbf{在背景上产生误检的概率低得多}。
+\item \term{泛化性}：YOLO 学到的是很通用的目标表示，从自然图像迁移到艺术作品（Picasso 数据集、People-Art 数据集）时，明显优于 DPM 与 R-CNN 等方法。
+\end{itemize}
+
+\section{引言：YOLO 之前，检测是怎么做的}
+
+\subsection{旧范式：把分类器改装成检测器}
+
+论文开篇梳理了当时主流的检测思路：无论 DPM 这类基于滑动窗口加可变形部件的方法，还是 R-CNN 这类基于区域提议的方法，本质上都\textbf{复用了图像分类器}来做检测。它们的共同流程是"两段式"：
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+\item 先在图像上生成一批可能的候选框（DPM 用滑动窗口，R-CNN 用 Selective Search）；
+\item 再对每个候选框单独跑分类器，判断它是不是目标、是哪一类；
+\item 最后做后处理：修正边框、用非极大值抑制（NMS）去掉重复检测、根据场景中其它目标重新打分。
+\end{enumerate}
+
+问题很明确：\textbf{这条流水线又慢又难优化}。每个组件都必须单独训练、单独调参，组件之间无法联合优化，而测试时又要重复计算成千上万次。
+
+\subsection{新范式：把检测当成一个回归问题}
+
+论文主张彻底换一个框架：不再"先提议、再分类"，而是直接从图像像素回归到边界框坐标与类别概率。这样：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item 模型能\textbf{全局地}看整张图以及图中所有目标，而不是只看到局部窗口（这一点直接带来了更少的背景误检）；
+\item 训练与推理统一在\textbf{单个网络}里，损失函数可以直接逼近检测指标；
+\item 速度不再受"候选框数量"拖累，因为根本不需要生成候选框。
+\end{itemize}
+
+\section{统一检测框架（原文 §2）}
+
+这是全文最核心的一节，值得逐要素拆开看。
+
+\subsection{网格划分与"谁负责哪个目标"}
+
+YOLO 把输入图像划分为 $S\times S$ 个网格单元（grid cell）。判定归属的规则很干脆：
+
+\begin{quote}
+\term{若某个目标的中心落在某个网格单元内，该网格单元就负责检测这个目标。}
+\end{quote}
+
+对 PASCAL VOC 数据集，论文取 $S=7$，即 7$\times$7 = 49 个单元。
+
+\subsection{每个单元预测什么}
+
+每个网格单元负责两部分预测：
+
+\textbf{（1）$B$ 个边界框及其置信度。} 论文取 $B=2$，即每个单元预测 2 个框。每个框包含 5 个量：$x,\ y,\ w,\ h$ 以及 confidence。
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item $(x,y)$：框中心相对于\emph{该网格单元边界}的坐标（即偏移量，因此被限制在 0\textasciitilde1 之间）；
+\item $w,h$：宽高，相对于\emph{整幅图像}归一化；
+\item confidence：框的置信度。
+\end{itemize}
+
+\textbf{置信度的定义}是理解全文的关键：
+
+\[
+\text{confidence} = \Pr(\text{Object}) \times \mathrm{IOU}^{\text{truth}}_{\text{pred}}
+\]
+
+含义是"这个框里有目标的概率 $\times$ 这个框与真实框的交并比"。因此：若该单元内没有目标，置信度应为 0；若有目标，则希望置信度等于预测框与真实框的 IOU。也就是说，\textbf{置信度同时编码了"有没有目标"和"框得准不准"两件事}。
+
+\textbf{（2）$C$ 个条件类别概率。} 每个单元还预测 $\Pr(\text{Class}_i \mid \text{Object})$，即在"该单元确实包含目标"的前提下，目标属于第 $i$ 类的概率。注意这是\emph{按单元}预测的，而不是按框预测的——一个单元只给出一组类别概率。
+
+\subsection{测试时如何合并}
+
+测试时把两者相乘，得到每个框的\emph{类别相关置信度}：
+
+\[
+\Pr(\text{Class}_i \mid \text{Object}) \times \Pr(\text{Object}) \times \mathrm{IOU} = \Pr(\text{Class}_i) \times \mathrm{IOU}
+\]
+
+这个分数既表达"它属于第 $i$ 类的概率"，也表达"这个框贴合目标的程度"。得到全部框后，再做非极大值抑制（NMS）去掉重复检测。
+
+\subsection{输出张量}
+
+对 VOC（20 类）而言：$S=7$、$B=2$、$C=20$，于是每个单元输出 $2\times 5 + 20 = 30$ 个值，整幅图的最终预测是一个
+
+\[
+7 \times 7 \times 30
+\]
+
+的张量。整幅图一次前向就产出 $7\times7\times2 = 98$ 个候选框，而不是 Selective Search 那种约 2000 个。
+
+\section{网络设计（原文 §2.1）}
+
+\subsection{整体架构}
+
+YOLO 用卷积神经网络实现，设计受 \term{GoogLeNet}（图像分类）启发，但**没有使用 Inception 模块**，而是采用更朴素的组合：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \textbf{24 个卷积层 + 2 个全连接层}；
+\item 交替使用 \textbf{1$\times$1 降维卷积}（压缩上一层特征空间，思路来自 Network in Network）与 \textbf{3$\times$3 卷积}；
+\item 卷积层负责从图像提取特征，全连接层负责预测类别概率与坐标。
+\end{itemize}
+
+\subsection{输入分辨率与预训练}
+
+检测往往需要更精细的视觉信息，因此网络先在 ImageNet 分类任务上以 \textbf{224$\times$224} 的分辨率预训练，然后\textbf{把分辨率翻倍到 448$\times$448} 用于检测。
+
+\subsection{Fast YOLO}
+
+论文还训练了一个追求极致速度的版本 \term{Fast YOLO}：卷积层从 24 层减到 \textbf{9 层}，每层通道数也更少。除网络规模外，YOLO 与 Fast YOLO 的全部训练与测试参数完全相同——这使得两者的对比成为一个干净的"容量—速度"实验。
+
+\section{训练（原文 §2.2）}
+
+\subsection{预训练与改造}
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+\item 先在 \textbf{ImageNet 1000 类}数据集上预训练：取前面 \textbf{20 个卷积层}，接一个平均池化层与一个全连接层。训练约一周，在 ImageNet 2012 验证集上单裁剪 top-5 准确率约 \textbf{88\%}（与当时 Caffe Model Zoo 里的 GoogLeNet 相当）。
+\item 然后改造成检测网络：按 Ren 等人的经验，在预训练网络上再加 \textbf{4 个卷积层与 2 个全连接层}（权重随机初始化），并把输入分辨率从 224 提到 448。
+\end{enumerate}
+
+训练与推理都使用 \term{Darknet} 框架。
+
+\subsection{输出参数化}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item 最后一层同时输出类别概率与框坐标；
+\item 宽高按图像宽高归一化，落在 0\textasciitilde1；
+\item $x,y$ 参数化为相对某个网格单元的偏移量，同样落在 0\textasciitilde1。
+\end{itemize}
+
+激活函数方面：最后一层用线性激活，其余各层使用 \term{leaky ReLU}：
+
+\[
+\varphi(x)=
+\begin{cases}
+x, & x>0\\
+0.1x, & \text{否则}
+\end{cases}
+\]
+
+\subsection{损失函数：为什么需要精心设计权重}
+
+论文用\textbf{平方和误差（sum-squared error）}做优化目标，因为它容易优化。但作者明确指出了它和"最大化平均精度"这一真实目标之间的三处不匹配，并分别做了补救——这一段是全文最值得学习的工程细节：
+
+\textbf{问题一：定位误差与分类误差被等权对待}，这未必理想。
+\textbf{问题二：多数网格单元不含目标}，这些单元的置信度会被推向 0，其梯度往往淹没含目标单元的梯度，导致训练早期不稳定甚至发散。
+
+补救办法是引入两个权重系数：$\lambda_{\text{coord}}=5$（\emph{提高}坐标预测的损失权重）、$\lambda_{\text{noobj}}=0.5$（\emph{降低}不含目标框的置信度损失权重）。
+
+\textbf{问题三：平方和误差对大框与小框一视同仁}，但同样的小偏移，在大框上无所谓，在小框上却会显著拉低 IOU。补救办法是\textbf{预测宽高的平方根}而不是宽高本身。
+
+此外还有一个"责任分配"机制：每个单元预测多个框，但训练时只让\textbf{与真实框当前 IOU 最大的那个预测器}对目标负责。这会促使不同预测器各自专精于特定尺寸、长宽比或类别的目标，从而提升整体召回。
+
+最终的多项损失函数为：
+
+\[
+\begin{aligned}
+& \lambda_{\text{coord}}\sum_{i=0}^{S^2}\sum_{j=0}^{B}\mathbb{1}^{\text{obj}}_{ij}\Big[(x_i-\hat{x}_i)^2+(y_i-\hat{y}_i)^2\Big] \\
++\ & \lambda_{\text{coord}}\sum_{i=0}^{S^2}\sum_{j=0}^{B}\mathbb{1}^{\text{obj}}_{ij}\Big[(\sqrt{w_i}-\sqrt{\hat{w}_i})^2+(\sqrt{h_i}-\sqrt{\hat{h}_i})^2\Big] \\
++\ & \sum_{i=0}^{S^2}\sum_{j=0}^{B}\mathbb{1}^{\text{obj}}_{ij}(C_i-\hat{C}_i)^2 \\
++\ & \lambda_{\text{noobj}}\sum_{i=0}^{S^2}\sum_{j=0}^{B}\mathbb{1}^{\text{noobj}}_{ij}(C_i-\hat{C}_i)^2 \\
++\ & \sum_{i=0}^{S^2}\mathbb{1}^{\text{obj}}_{i}\sum_{c\in\text{classes}}(p_i(c)-\hat{p}_i(c))^2
+\end{aligned}
+\]
+
+其中 $\mathbb{1}^{\text{obj}}_{i}$ 表示"第 $i$ 个单元中存在目标"，$\mathbb{1}^{\text{obj}}_{ij}$ 表示"第 $i$ 个单元的第 $j$ 个框预测器对该目标负责"。两个只惩罚"该管的部分"的规则值得记住：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \textbf{只有单元中存在目标时，才惩罚分类误差}（这正是前面那个"条件类别概率"的由来）；
+\item \textbf{只有负责该真实框的预测器，才惩罚坐标误差}。
+\end{itemize}
+
+\subsection{训练设置}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item 数据：PASCAL VOC 2007 与 2012 的训练+验证集，约训练 \textbf{135 个 epoch}；在 2012 上测试时，还会把 VOC 2007 的测试数据也并入训练。
+\item 超参：batch size \textbf{64}，momentum \textbf{0.9}，weight decay \textbf{0.0005}。
+\item 学习率调度：第一个 epoch 把学习率从 $10^{-3}$ \emph{缓慢抬升}到 $10^{-2}$（若一开始就用高学习率，梯度不稳定会导致模型发散）；随后以 $10^{-2}$ 训练 75 个 epoch，再以 $10^{-3}$ 训练 30 个 epoch，最后以 $10^{-4}$ 训练 30 个 epoch。
+\item 抗过拟合：第一个全连接层之后加 \textbf{dropout（rate = 0.5）}以抑制层间共适应；数据增强包括随机缩放、随机平移（幅度可达原图尺寸的 \textbf{20\%}），以及在 HSV 色彩空间中随机调整曝光与饱和度（幅度可达 \textbf{1.5 倍}）。
+\end{itemize}
+
+\section{推理（原文 §2.3）}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item 与训练一样，\textbf{一张测试图只需一次网络评估}。在 PASCAL VOC 上，网络每张图预测 \textbf{98 个框}及其类别概率。
+\item 速度优势正来源于此：不像基于分类器的方法那样要跑成千上万次，YOLO 只跑一次网络。
+\item \textbf{网格设计天然带来空间多样性}：多数情况下目标落在哪个单元是明确的，网络只需为它预测一个框；但大目标或跨越多个单元边界的目标，可能被多个单元同时检出，这时用 NMS 去除重复。论文指出，NMS 在这里不像在 R-CNN/DPM 中那样关键，但仍能带来 \textbf{2\textasciitilde3\% mAP} 的提升。
+\end{itemize}
+
+\section{YOLO 的局限（原文 §2.4）}
+
+作者非常坦率地列出了五点，这些也是后续版本 YOLOv2/v3 重点改进的方向：
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=4pt]
+\item \term{强空间约束}：每个网格单元只预测 2 个框、且只能有 1 个类别。这直接限制了模型对"彼此靠近的多个目标"的预测能力。
+\item \term{小目标与成群目标}：对成群出现的小物体（如一群鸟）表现不佳。
+\item \term{新形态泛化差}：因为框是从数据里学出来的，遇到训练中没见过的长宽比或构型时表现较弱。
+\item \term{特征偏粗}：网络有多次下采样，用于预测框的特征相对粗糙。
+\item \term{大小框误差同权}：损失函数在小框与大框上把误差一视同仁；大框里的小误差通常无伤大雅，小框里的小误差却会显著影响 IOU。作者自认\textbf{主要误差来源是不正确的定位}。
+\end{enumerate}
+
+\section{与其它检测系统的比较（原文 §3）}
+
+论文用"对照+差异"的方式把 YOLO 放进当时的检测版图中：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=4pt]
+\item \term{DPM（可变形部件模型）}：滑动窗口思路，由特征提取、区域分类、框预测等一堆互不相干的模块拼成。YOLO 用\emph{单个卷积网络}把这些环节——特征提取、框预测、NMS、上下文推理——全部并行完成；而且特征不是静态的，而是\emph{为检测任务在线训练与优化}的，因此更快也更准。
+\item \term{R-CNN}：用 Selective Search 生成候选框，再由 CNN 提特征、SVM 打分、线性模型修框、NMS 去重。每一级都要独立精细调参，测试时每张图要 40 秒以上。YOLO 与它有相似之处（都用卷积特征给框打分），但 YOLO 对单元提议施加了\emph{空间约束}，从而抑制同一目标的重复检测；而且候选框数量少得多（98 对约 2000），并且把各组件合并成一个联合优化的模型。
+\item \term{Fast / Faster R-CNN}：通过共享计算、用神经网络代替 Selective Search 来提速，精度有提升，但\textbf{仍未达到实时}。
+\item \term{Deep MultiBox}：也用 CNN 直接预测感兴趣区域，甚至能通过替换置信度预测做单目标检测；但它\textbf{不能做通用目标检测}，仍只是更大流水线中的一环，后续还需对图像块做分类。YOLO 则是一个完整的检测系统。
+\item \term{OverFeat}：高效地做滑动窗口检测，但仍是"拼接式"系统；它优化的是定位而非检测性能，且只看局部信息、无法推理全局上下文，因此需要大量后处理才能得到连贯的检测结果。
+\item \term{MultiGrasp}：YOLO 的网格式框预测受其启发，但抓取检测要简单得多——只需在一张只含一个目标的图上预测一个可抓取区域，不必估计尺寸、位置、边界或类别；YOLO 要在多类别、多目标下同时预测框与类别概率。
+\end{itemize}
+
+\section{实验（原文 §4）}
+
+\subsection{与其它实时系统的对比（VOC 2007）}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{系统} & \textbf{训练数据} & \textbf{mAP} & \textbf{FPS} \\
+\midrule
+100Hz DPM & 2007 & 16.0 & 100 \\
+30Hz DPM & 2007 & 26.1 & 30 \\
+\textbf{Fast YOLO} & 2007+2012 & \textbf{52.7} & \textbf{155} \\
+\textbf{YOLO} & 2007+2012 & \textbf{63.4} & \textbf{45} \\
+\midrule
+Fastest DPM & 2007 & 30.4 & 15 \\
+R-CNN minus R & 2007 & 53.5 & 6 \\
+Fast R-CNN & 2007+2012 & 70.0 & 0.5 \\
+Faster R-CNN (VGG-16) & 2007+2012 & 73.2 & 7 \\
+Faster R-CNN (ZF) & 2007+2012 & 62.1 & 18 \\
+YOLO VGG-16 & 2007+2012 & 66.4 & 21 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+数据解读：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item 当时真正达到实时（30 FPS 以上）的检测系统极少；\textbf{Fast YOLO 是 PASCAL 上已知最快的目标检测器}。
+\item Fast YOLO 以 \textbf{52.7\% mAP} 达到此前实时检测工作精度的\textbf{两倍以上}；YOLO 把 mAP 推到 \textbf{63.4\%} 且仍保持实时。
+\item 论文还训练了 VGG-16 版 YOLO（\textbf{66.4\% mAP}）：更准但明显更慢，仅用于与依赖 VGG-16 的其它系统做对照，正文其余部分聚焦更快的模型。
+\item 对照组的共同特征：Fast R-CNN 精度高但只有 0.5 FPS（Selective Search 生成候选框本身就要约 2 秒/图）；Faster R-CNN 把候选框生成也交给网络，最准的版本 7 FPS、更小更快的版本 18 FPS——VGG-16 版比 YOLO 高约 10 mAP，但慢 6 倍。
+\end{itemize}
+
+\subsection{VOC 2007 误差分析}
+
+论文借用 Hoiem 等人的方法，把每类的前 N 个预测归类为：正确（类别对且 IOU $>$ 0.5）、定位错误（类别对但 $0.1<$ IOU $<0.5$）、相似类错误（类别相近且 IOU $>0.1$）、其它错误（类别错且 IOU $>0.1$）、背景误检（与任何目标的 IOU $<0.1$）。
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{错误类型} & \textbf{Fast R-CNN} & \textbf{YOLO} \\
+\midrule
+正确 (Correct) & 71.6\% & 65.5\% \\
+定位错误 (Localization) & 8.6\% & \textbf{19.0\%} \\
+相似类 (Similar) & 4.3\% & 6.75\% \\
+其它 (Other) & 1.9\% & 4.0\% \\
+\textbf{背景误检 (Background)} & \textbf{13.6\%} & \textbf{4.75\%} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+结论非常清晰：\textbf{YOLO 的定位错误比其它所有错误来源加起来还多}；而 Fast R-CNN 定位错误少得多，但背景误检多得多——它的前 N 个检测里有 13.6\% 落在完全不含目标的区域，是 YOLO 的近 3 倍。\textbf{"一个更会框、一个更不乱框"}，这个差异正是下一节组合实验成立的原因。
+
+\subsection{把 Fast R-CNN 与 YOLO 组合}
+
+既然两者犯的是不同种类的错，把 YOLO 用来剔除 Fast R-CNN 的背景误检就能涨点：对 R-CNN 的每个预测框，检查 YOLO 是否预测了相似的框；若有，就根据 YOLO 给出的概率与两框重叠度对该预测加权。
+
+\begin{center}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{模型} & \textbf{单独 mAP} & \textbf{组合后 mAP} & \textbf{增益} \\
+\midrule
+Fast R-CNN（最佳） & 71.8 & -- & -- \\
+Fast R-CNN（仅 2007 数据） & 66.9 & 72.4 & +0.6 \\
+Fast R-CNN（VGG-M） & 59.2 & 72.4 & +0.6 \\
+Fast R-CNN（CaffeNet） & 57.1 & 72.1 & +0.3 \\
+\textbf{YOLO} & 63.4 & \textbf{75.0} & \textbf{+3.2} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+关键论证：这个提升\textbf{不是简单的模型集成效应}——把不同版本的 Fast R-CNN 互相组合只能带来 0.3\textasciitilde0.6\% 的微小增益；而 YOLO 带来 +3.2\%，恰恰是因为它在测试时\emph{犯的是不同类型的错误}。代价是这套组合失去了 YOLO 的速度优势（两个模型分别跑再合并），不过因为 YOLO 本身极快，相对于 Fast R-CNN 几乎不增加可观的计算时间。
+
+\subsection{VOC 2012 结果}
+
+在 VOC 2012 测试集上，YOLO 得 \textbf{57.9\% mAP}，低于当时的最好水平，接近用 VGG-16 的初代 R-CNN。它在\textbf{小目标}上吃亏：在 bottle、sheep、tv/monitor 等类别上比 R-CNN 或 Feature Edit 低约 \textbf{8\textasciitilde10\%}；而在 cat、train 等类别上反而更高。
+
+而 \textbf{Fast R-CNN + YOLO} 达到 \textbf{70.7\% mAP}，比单独的 Fast R-CNN 提升 \textbf{2.3\%}，在当时的公开榜单（comp4，允许使用外部数据，截至 2015-11-06）上升了 5 位，位列第四；YOLO 是其中\emph{唯一}的实时检测器。
+
+\subsection{泛化能力：艺术品中的人体检测}
+
+学术数据集的训练与测试通常同分布，而现实应用难以预知所有场景。论文用 Picasso 数据集与 People-Art 数据集考察"跨域"表现（模型分别在 VOC 2012 / VOC 2010 上训练）：
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{方法} & \textbf{VOC 2007 AP} & \textbf{Picasso AP} & \textbf{Picasso 最佳 F1} & \textbf{People-Art AP} \\
+\midrule
+\textbf{YOLO} & 59.2 & \textbf{53.3} & \textbf{0.590} & \textbf{45} \\
+R-CNN & 54.2 & 10.4 & 0.226 & 26 \\
+DPM & 43.2 & 37.8 & 0.458 & 32 \\
+Poselets & 36.5 & 17.8 & 0.271 & -- \\
+D\&T & -- & 1.9 & 0.051 & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+解读：R-CNN 在 VOC 2007 上 AP 很高，但迁移到艺术作品时\textbf{断崖式下跌}——它的 Selective Search 是针对自然图像调过的，而分类器只看很小的区域、高度依赖好的候选框。DPM 迁移后保持得不错（此前研究认为是因为它有强的目标形状与布局空间模型），但起点本就较低。\textbf{YOLO 两头都占}：VOC 2007 上表现好，迁移到艺术作品时下降也最小。
+
+作者给出的解释很有启发：艺术画与自然图像在\textbf{像素层面}差别巨大，但在\textbf{目标的尺寸与形状、以及目标之间的关系和常见位置}上是相似的；YOLO 正是在建模这些层面，因此仍能给出不错的框与检测。
+
+\section{野外实时检测（原文 §5）}
+
+论文把 YOLO 接到摄像头上做了演示：\textbf{把从相机取帧到绘制检测结果的时间都算进去}，仍能保持实时。演示系统具有交互性——虽然 YOLO 逐帧独立处理，但接上摄像头后，随着目标移动和外观变化持续给出检测，用起来很像一个跟踪系统。论文附带公开了演示与源码（项目主页 \texttt{http://pjreddie.com/yolo/}）。
+
+\section{结论（原文 §6）}
+
+论文给出的结论可以归纳为四点：
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+\item YOLO 是一个\textbf{统一的}检测模型，结构简单、可直接在完整图像上训练；
+\item 不同于基于分类器的方法，YOLO 的损失函数\emph{直接对应检测性能}，整个模型\textbf{联合训练}；
+\item \textbf{Fast YOLO 是文献中最快的通用目标检测器}，而 YOLO 把实时目标检测的精度推到了新的水平；
+\item YOLO 对新领域\emph{泛化良好}，适合依赖快速、鲁棒检测的应用。
+\end{enumerate}
+
+\section{这篇论文的历史影响}
+
+作为"一阶段检测"的开山之作，YOLO 把检测从多阶段流水线拉回到单网络回归，此后整个检测领域的技术路线都受其影响：
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \textbf{速度与精度可以兼得}：它证明了实时检测不必以大幅牺牲精度为代价，实时检测从此成为一个正式的研究目标；
+\item \textbf{全局推理的价值}：把"背景误检少"归因于看到整幅图，这一观点被后续工作反复验证；
+\item \textbf{一阶段路线成为主流}：SSD、RetinaNet、以及后续 YOLO 系列都在这一路线上发展；后来引入锚框（anchor）、特征金字塔、标签分配策略等，逐步补上了原版在小目标与定位精度上的短板；
+\item \textbf{工程范式}：单一网络端到端训练、按检测指标设计损失、用权重平衡不同误差来源，这些做法今天仍然是检测器设计的常规操作。
+\end{itemize}
+
+\section{关键公式与超参速查}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{5.4cm}p{9.4cm}@{}}
+\toprule
+\textbf{项目} & \textbf{取值 / 公式} \\
+\midrule
+网格与框 & $S=7$，$B=2$，VOC 类别数 $C=20$ \\
+输出张量 & $S\times S\times(B\times 5+C)=7\times7\times30$ \\
+每图候选框 & $7\times7\times2=98$ \\
+框参数 & $(x,y,w,h,\text{confidence})$；$x,y$ 为单元内偏移，$w,h$ 按图像归一化 \\
+置信度 & $\Pr(\text{Object})\times\mathrm{IOU}^{\text{truth}}_{\text{pred}}$ \\
+条件类别概率 & $\Pr(\text{Class}_i\mid\text{Object})$ \\
+测试时类别分数 & $\Pr(\text{Class}_i\mid\text{Object})\times\Pr(\text{Object})\times\mathrm{IOU}$ \\
+激活函数 & 末层线性；其余 leaky ReLU：$\varphi(x)=x\,(x>0)$，否则 $0.1x$ \\
+损失权重 & $\lambda_{\text{coord}}=5$，$\lambda_{\text{noobj}}=0.5$；宽高用平方根 \\
+架构 & 24 卷积层 + 2 全连接层；Fast YOLO 为 9 卷积层 \\
+输入分辨率 & 预训练 224$\times$224 $\rightarrow$ 检测 448$\times$448 \\
+训练轮数 & 约 135 epochs（VOC 2007+2012 trainval） \\
+优化超参 & batch 64，momentum 0.9，decay 0.0005 \\
+学习率 & $10^{-3}\!\rightarrow\!10^{-2}$（首个 epoch 内爬升）$\rightarrow$ 75 轮 $10^{-2}$ $\rightarrow$ 30 轮 $10^{-3}$ $\rightarrow$ 30 轮 $10^{-4}$ \\
+正则与增强 & dropout 0.5；随机缩放/平移 $\le 20\%$；HSV 曝光与饱和度 $\le 1.5\times$ \\
+主要成绩 & YOLO 63.4 mAP @45 FPS；Fast YOLO 52.7 mAP @155 FPS；VOC 2012 57.9 mAP \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{中英术语对照表}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{4.9cm}p{4.5cm}p{5.4cm}@{}}
+\toprule
+\textbf{英文} & \textbf{中文} & \textbf{一句话说明} \\
+\midrule
+Unified detection & 统一检测 & 单网络同时完成定位与分类 \\
+Regression problem & 回归问题 & 直接回归框坐标与类别概率 \\
+Grid cell & 网格单元 & 目标中心落在哪个单元，就由它负责 \\
+Bounding box & 边界框 & 目标的矩形定位结果 \\
+Confidence & 置信度 & 有目标的概率 $\times$ 与真实框的 IOU \\
+Conditional class probability & 条件类别概率 & 在"有目标"前提下的类别概率 \\
+IOU (intersection over union) & 交并比 & 两个框重叠程度的度量 \\
+Non-maximal suppression (NMS) & 非极大值抑制 & 去掉重复检测框 \\
+Two-stage / one-stage detector & 两阶段 / 一阶段检测器 & 先提议再分类 vs 一步到位 \\
+Region proposal & 区域提议 / 候选框 & 如 Selective Search 生成的候选区域 \\
+Sliding window & 滑动窗口 & DPM 等方法的逐窗扫描 \\
+Deformable parts model (DPM) & 可变形部件模型 & 经典的手工特征检测方法 \\
+Leaky ReLU & 带泄漏的 ReLU & 负半轴保留 $0.1x$，避免梯度为 0 \\
+Sum-squared error & 平方和误差 & 本文使用的损失形式 \\
+Dropout & 随机失活 & 抑制神经元共适应 \\
+Data augmentation & 数据增强 & 缩放、平移、色彩扰动 \\
+Localization error & 定位错误 & 类别对但 IOU 不够 \\
+Background false positive & 背景误检 & 在无目标处报出检测 \\
+Generalization & 泛化 & 迁移到新领域（如艺术作品）的能力 \\
+Real-time & 实时 & 通常指 30 FPS 及以上 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\vspace{6pt}
+\noindent\rule{\linewidth}{0.3pt}
+
+\section*{来源与说明}
+
+\noindent{\footnotesize 本精读依据 Joseph Redmon、Santosh Divvala、Ross Girshick、Ali Farhadi 的论文 \textit{You Only Look Once: Unified, Real-Time Object Detection}（arXiv:1506.02640v5，CVPR 2016）撰写，内容对应原文的摘要、§1 引言、§2 统一检测（含 §2.1 网络设计、§2.2 训练、§2.3 推理、§2.4 局限）、§3 与其它检测系统的比较、§4 实验（含 §4.1\textasciitilde §4.5）、§5 野外实时检测、§6 结论。\\
+本文为整理者用自己的语言撰写的\textbf{中文精读与讲解}，\textbf{不是该论文的逐句译本}，也不包含原文的连续文本；其中的公式、方法与实验数值为对论文内容的引述、复现与解读，著作权归原作者所有。论文在 arXiv 上采用 arXiv 非独占许可，如需原始表述、插图与完整引用列表，请查阅论文原文：\href{https://arxiv.org/abs/1506.02640}{https://arxiv.org/abs/1506.02640}。}
+
+\end{document}
