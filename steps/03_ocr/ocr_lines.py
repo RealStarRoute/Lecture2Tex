@@ -50,6 +50,8 @@ def main(argv=None) -> int:
                     help="行图再放大多少倍后送 OCR（0=不动）。行图已经 ×2 过了，"
                          "通常不用再放")
     ap.add_argument("--only", default=None, help="只跑这些 id，逗号分隔（调试用）")
+    ap.add_argument("--image-source", choices=["original", "fused"],
+                    default="fused", help="OCR 优先读取多帧去人物行图；无融合图时回退原始行图")
     args = ap.parse_args(argv)
 
     lines_dir = Path(args.lines_dir)
@@ -75,7 +77,9 @@ def main(argv=None) -> int:
     n_ok = n_empty = 0
     t_start = time.time()
     for i, r in enumerate(rows, 1):
-        p = lines_dir / r["image"]
+        image_key = (r.get("image_fused") if args.image_source == "fused" else None)
+        image_key = image_key or r["image"]
+        p = lines_dir / image_key
         img = cv2.imread(str(p))
         if img is None:
             print(f"  [{i}/{len(rows)}] {r['image']}  ✗ 读不到图")
@@ -96,6 +100,7 @@ def main(argv=None) -> int:
             n_empty += 1
         out_rows.append({
             "id": r["id"], "image": r["image"],
+            "ocr_image": image_key,
             "t_first": r.get("t_first"), "t_last": r.get("t_last"),
             "t_picked": r.get("t_picked"),
             "present_frac": r.get("present_frac"),
@@ -111,6 +116,7 @@ def main(argv=None) -> int:
         "video": tbl.get("video"),
         "model": "PaddleOCR-VL-1.6",
         "task": args.task,
+        "image_source": args.image_source,
         "n_lines": len(out_rows),
         "n_ok": n_ok,
         "n_empty": n_empty,

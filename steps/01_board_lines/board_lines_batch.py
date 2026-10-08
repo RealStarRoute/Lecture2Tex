@@ -74,6 +74,7 @@ SRC = HERE                                  # board_timeline.py 与本文件同�
 sys.path.insert(0, str(HERE))
 from weights import find as find_weights  # noqa: E402  权重定位，见 weights.py
 from pyenv import pick_paddle_python      # noqa: E402  DBNet 解释器定位，见 pyenv.py
+from video_sampling import sampled_frames  # noqa: E402
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -155,11 +156,9 @@ def first_appearance(video: Path, crops: list[np.ndarray],
 
     out: list[float | None] = [None] * len(boxes)
     n_done = 0
-    for t in ts:
+    for t, ok, fr in sampled_frames(cap, ts, vfps):
         if n_done >= len(boxes):
             break
-        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-        ok, fr = cap.read()
         if not ok or fr is None:
             continue
         H, W = fr.shape[:2]
@@ -221,7 +220,9 @@ def _load_rows(outdir: Path, t0: float, t1: float) -> list[dict]:
         p = outdir / r["crop"]
         if not p.exists():
             continue
+        fused = outdir / r["crop_fused"] if r.get("crop_fused") else None
         out.append({"src": str(p), "bbox_native": r["bbox_native"],
+                    "fused_src": str(fused) if fused and fused.exists() else None,
                     "t_picked": r["t_picked"], "sharpness": r["sharpness"],
                     "chunk": [t0, t1]})
     return out
@@ -244,7 +245,8 @@ def run_chunks(video: Path, specs: list[dict], extra: list[str]
         return {}
     cl = Path(tempfile.mkdtemp(prefix="bl_chunks_")) / "chunks.json"
     cl.write_text(json.dumps(
-        [{"start": s["t0"], "end": s["t1"], "outdir": str(s["outdir"])}
+        [{"start": s["t0"], "end": s["t1"], "frames": s["frames"],
+          "outdir": str(s["outdir"])}
          for s in specs], ensure_ascii=False), encoding="utf-8")
 
     cmd = [sys.executable, str(SRC / "board_timeline.py"), str(video),
@@ -320,6 +322,18 @@ def main(argv=None) -> int:
     ap.add_argument("--outdir", required=True)
     ap.add_argument("--chunk", type=float, default=50.0, help="每块多少秒（默认 50）")
     ap.add_argument("--frames", type=int, default=30, help="每块抽多少帧（默认 30）")
+    ap.add_argument("--adaptive-frames", action=argparse.BooleanOptionalAction,
+                    default=True, help="自适应选帧（默认开；可用 --no-adaptive-frames 对照旧模式）")
+    ap.add_argument("--adaptive-min-frames", type=int, default=12,
+                    help="每块至少保留多少帧（默认 12）")
+    ap.add_argument("--adaptive-change-fraction", type=float, default=0.10,
+                    help="局部变化触发补帧的比例阈值（默认 0.10）")
+    ap.add_argument("--fuse-board", action=argparse.BooleanOptionalAction,
+                    default=True, help="每块导出去人物板面融合图（默认开）")
+    ap.add_argument("--line-method", choices=["dbnet", "morph"], default="dbnet",
+                    help="行检测方法；缺少 DBNet 权重时可用 morph")
+    ap.add_argument("--no-yolo", action="store_true",
+                    help="跳过 YOLOE 板面/人物检测，使用融合笔画行检测时可用")
     ap.add_argument("--fps", type=float, default=1.0,
                     help="t_first 扫描的采样率（默认 1 fps）")
     ap.add_argument("--first-ncc", type=float, default=0.45,
@@ -407,7 +421,11 @@ def main(argv=None) -> int:
     print(f"去重    : 几何 IoU>={args.iou}  且  视觉 NCC>={args.ncc}")
     print("=" * 70)
 
-    extra = ["--line-method", "dbnet",
+    extra = ["--line-method", args.line_method,
+             "--adaptive-frames" if args.adaptive_frames else "--no-adaptive-frames",
+             "--adaptive-min-frames", str(args.adaptive_min_frames),
+             "--adaptive-change-fraction", str(args.adaptive_change_fraction),
+             "--fuse-board" if args.fuse_board else "--no-fuse-board",
              "--polarity", args.polarity,
              "--panels", str(args.panels),
              "--person-filter", str(args.person_filter),
@@ -416,6 +434,8 @@ def main(argv=None) -> int:
              "--line-sharpen", str(args.line_sharpen),
              "--yolo-weights", args.yolo_weights,
              "--paddle-python", args.paddle_python]
+    if args.no_yolo:
+        extra.append("--no-yolo")
     if args.merge_fragments:
         extra.append("--merge-fragments")
 
@@ -446,7 +466,8 @@ def main(argv=None) -> int:
         #    现在把参数指纹写进块目录，不一致就忽略缓存重跑该块。
         sig_p = cdir / "batch_sig.json"
         sig = {"video": video.name, "size": video.stat().st_size,
-               "chunk": args.chunk, "frames": args.frames, "extra": extra}
+               "chunk": args.chunk, "frames": args.frames, "extra": extra,
+               "board_fusion_version": 3}
         reuse_ok = False
         if args.reuse and marker.exists() and sig_p.exists():
             try:
@@ -488,7 +509,8 @@ def main(argv=None) -> int:
     elif todo:
         print(f"\n  待跑 {len(todo)} 块 → 合到一个进程（模型只加载一次）")
         t_all = time.time()
-        specs = [{"t0": s["t0"], "t1": s["t1"], "outdir": s["cdir"]} for s in todo]
+        specs = [{"t0": s["t0"], "t1": s["t1"], "frames": args.frames,
+                  "outdir": s["cdir"]} for s in todo]
         try:
             res = run_chunks(video, specs, extra)
         except RuntimeError as e:
@@ -560,7 +582,7 @@ def main(argv=None) -> int:
                 #    chunk（时间范围）仍是输家所在块的 —— 元数据自相矛盾。
                 dup.update({kk: it[kk] for kk in
                             ("src", "img", "key", "q", "bbox_native",
-                             "t_picked", "sharpness", "chunk")})
+                             "t_picked", "sharpness", "chunk", "fused_src")})
     print(f"  {len(items)} → {len(kept)}（几何命中 {n_geo} 次，视觉确认重复 {n_vis} 次）")
 
     # ---------- ③ 书写顺序 ----------
@@ -591,8 +613,13 @@ def main(argv=None) -> int:
     for i, k in enumerate(kept, 1):
         name = f"line_{i:04d}.png"
         cv2.imwrite(str(lines_dir / name), k["img"])
+        fused_name = None
+        if k.get("fused_src"):
+            fused_name = f"line_{i:04d}_fused.png"
+            (lines_dir / fused_name).write_bytes(Path(k["fused_src"]).read_bytes())
         manifest.append({
             "id": i, "image": f"lines/{name}",
+            "image_fused": f"lines/{fused_name}" if fused_name else None,
             "t_first": k["t_first"], "t_picked": k["t_picked"],
             "bbox_native": [int(v) for v in k["bbox_native"]],
             "sharpness": k["sharpness"], "quality": round(k["q"], 1),

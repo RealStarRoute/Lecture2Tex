@@ -18,7 +18,7 @@
 
 | | |
 |---|---|
-| 输入 | `<工作目录>/lines.json`（第 1 步的产出）+ `lines/line_XXXX.png` |
+| 输入 | `<工作目录>/lines.json`（第 1 步的产出）+ `lines/line_XXXX.png`；有融合图时使用 `lines/line_XXXX_fused.png` |
 | 输出 | `<工作目录>/ocr.json` |
 
 ```jsonc
@@ -27,6 +27,7 @@
   "n_lines": 24, "n_ok": 24, "n_empty": 0,
   "lines": [
     { "id": 1, "image": "lines/line_0001.png",   // ⚠️ 沿用 lines.json 的值，带 lines/ 前缀
+      "ocr_image": "lines/line_0001_fused.png",  // 实际送入 OCR 的图片
       "t_first": 0.0, "t_picked": 483.0,
       "w": 412, "h": 48, "quality": 874,
       "text": "..." }
@@ -42,11 +43,36 @@
 
 ## 怎么跑
 
+### WSL 部署（RTX 5060、驱动 573.24 的实测配置）
+
+先用 `nvidia-smi` 看驱动报告的 CUDA 版本，再选对应的 PyTorch wheel。
+当前机器报告 CUDA 12.8，使用 cu128；直接照另一台机器的 cu130 配置安装，
+`torch.cuda.is_available()` 会返回 `False`。
+
+```bash
+python3.11 -m venv ~/venvs/lecture2tex
+~/venvs/lecture2tex/bin/python -m pip install 'torch==2.11.0+cu128' \
+  --index-url https://download.pytorch.org/whl/cu128
+~/venvs/lecture2tex/bin/python -m pip install 'transformers>=5,<6' \
+  accelerate safetensors sentencepiece pillow numpy opencv-python-headless huggingface_hub
+HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1 \
+  ~/venvs/lecture2tex/bin/python -c "from huggingface_hub import snapshot_download; print(snapshot_download('PaddlePaddle/PaddleOCR-VL-1.6'))"
+~/venvs/lecture2tex/bin/python -c 'import torch; print(torch.cuda.is_available())'
+```
+
+把代码和待处理视频放在 WSL 的 Linux 文件系统后，用此解释器运行下面的命令。
+在当前机器上，模型以 transformers 5.19.0 原生实现加载为 0.906B 参数，
+测试图 `Hello OCR 2026 / Sum = 42 items` 被逐字识别。
+
 ```bash
 python steps/03_ocr/ocr_lines.py <工作目录>            # 全部
 python steps/03_ocr/ocr_lines.py <工作目录> --limit 5  # 先试 5 张
+python steps/03_ocr/ocr_lines.py <工作目录> --image-source original  # 原图对照
 python steps/03_ocr/ocr_paddle.py 板书.jpg --task formula   # 单图自测
 ```
+
+默认优先使用多帧融合行图；该行没有融合图时自动回退原图。
+`ocr.json` 的 `image_source` 和每行 `ocr_image` 记录实际使用的输入。
 
 实测：`5.mp4` 110 行 / 3807 字 / 500 秒。模型加载约 20 秒（第一张图 20.3s），之后约 1s/张。
 

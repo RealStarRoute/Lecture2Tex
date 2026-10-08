@@ -69,6 +69,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from weights import find as find_weights  # noqa: E402
 from pyenv import pick_paddle_python      # noqa: E402
+from video_sampling import sampled_frames  # noqa: E402
+from adaptive_frames import select_frame_indices  # noqa: E402
+from board_fusion import fuse_board_frames, split_board_states  # noqa: E402
 
 VIDEO_EXT = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".webm", ".m4v", ".ts")
 
@@ -735,7 +738,8 @@ def render_lines_native(video: Path, times: list[float], warps: list[np.ndarray]
                         mask_work: np.ndarray, native_w: int, native_h: int,
                         sharpen: float, upscale: float, polarity: str = "light",
                         isolate: bool = True, isolate_dilate: int = 2,
-                        polys_work: list | None = None, pad_x: int = 0):
+                        polys_work: list | None = None, pad_x: int = 0,
+                        line_frame_ranges: list[tuple[int, int]] | None = None):
     """回到原始分辨率视频，为每一行挑"最清晰的一帧"并裁出该行。
 
     为什么这样做：
@@ -786,9 +790,8 @@ def render_lines_native(video: Path, times: list[float], warps: list[np.ndarray]
     best_idx = [-1] * n_lines
 
     cap = cv2.VideoCapture(str(video))
-    for ti, t in enumerate(times):
-        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-        ok, frame = cap.read()
+    native_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    for ti, (t, ok, frame) in enumerate(sampled_frames(cap, times, native_fps)):
         if not ok or frame is None:
             continue
         if frame.shape[1] != native_w or frame.shape[0] != native_h:
@@ -798,6 +801,10 @@ def render_lines_native(video: Path, times: list[float], warps: list[np.ndarray]
                                  borderMode=cv2.BORDER_REPLICATE)
         gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
         for li, (x1, y1, x2, y2) in enumerate(boxes_nat):
+            if line_frame_ranges is not None:
+                first, stop = line_frame_ranges[li]
+                if not first <= ti < stop:
+                    continue
             cx1, cy1 = max(0, x1), max(0, y1)
             cx2, cy2 = min(native_w, x2), min(native_h, y2)
             if cx2 - cx1 < 2 or cy2 - cy1 < 2:
@@ -857,6 +864,14 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("video", help="视频路径")
     ap.add_argument("--frames", type=int, default=40, help="抽帧数量（默认 40）")
+    ap.add_argument("--adaptive-frames", action=argparse.BooleanOptionalAction,
+                    default=True, help="自适应保留稳定区间的代表帧和变化前后帧（默认开）")
+    ap.add_argument("--adaptive-min-frames", type=int, default=12,
+                    help="每块至少保留的均匀采样帧数（默认 12）")
+    ap.add_argument("--adaptive-change-fraction", type=float, default=0.10,
+                    help="局部图块变化比例达到此值时保留变化前后帧（默认 0.10）")
+    ap.add_argument("--fuse-board", action=argparse.BooleanOptionalAction,
+                    default=True, help="多帧融合生成去人物板面图 board_fused.png（默认开）")
     ap.add_argument("--start", type=float, default=0.0, help="起始时间（秒）")
     ap.add_argument("--end", type=float, default=None, help="结束时间（秒），默认到片尾")
     ap.add_argument("--work-width", type=int, default=1280, help="工作分辨率宽度（默认 1280）")
@@ -964,7 +979,7 @@ def run(args) -> int:
         return 2
 
     n = max(2, args.frames)
-    times = np.linspace(t0, t1, n)
+    candidate_times = np.linspace(t0, t1, n)
 
     print("=" * 68)
     print(f"视频      : {video}")
@@ -976,10 +991,9 @@ def run(args) -> int:
     # ---- 抽帧 ----
     grays_small: list[np.ndarray] = []
     frames_small: list[np.ndarray] = []
+    valid_times: list[float] = []
     skipped_degenerate = 0
-    for t in times:
-        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-        ok, frame = cap.read()
+    for t, ok, frame in sampled_frames(cap, candidate_times, fps):
         # 抽到黑帧/纯色帧时（视频开头淡入很常见），顺序再读几帧找一张有效帧
         tries = 0
         while ok and frame is not None and is_degenerate(frame) and tries < 8:
@@ -1001,6 +1015,7 @@ def run(args) -> int:
                                interpolation=cv2.INTER_AREA)
         grays_small.append(g)
         frames_small.append(frame)
+        valid_times.append(t)
     cap.release()
 
     if skipped_degenerate:
@@ -1008,6 +1023,25 @@ def run(args) -> int:
     if len(grays_small) < 3:
         print("[错误] 有效帧太少，无法验证。请检查视频或时间区间。")
         return 2
+
+    if args.adaptive_frames:
+        try:
+            selected, change_scores = select_frame_indices(
+                grays_small, colors=frames_small,
+                min_frames=args.adaptive_min_frames,
+                change_fraction=args.adaptive_change_fraction)
+        except ValueError as exc:
+            print(f"[错误] 自适应选帧参数无效: {exc}")
+            return 2
+        before = len(grays_small)
+        grays_small = [grays_small[i] for i in selected]
+        frames_small = [frames_small[i] for i in selected]
+        times = np.asarray([valid_times[i] for i in selected])
+        n_change = sum(s >= args.adaptive_change_fraction for s in change_scores)
+        print(f"  自适应选帧       : {before} → {len(selected)} 帧"
+              f"（局部变化 {n_change} 处，均匀保底 {args.adaptive_min_frames} 帧）")
+    else:
+        times = np.asarray(valid_times)
 
     # 对齐基准选"最清晰的一帧"，而不是固定用第 0 帧
     sharp_all = [float(cv2.Laplacian(g, cv2.CV_64F).var()) for g in grays_small]
@@ -1084,6 +1118,29 @@ def run(args) -> int:
     print("\n[M2] 时序中值背景建模")
     stack = np.stack(frames_small, axis=0)                       # (N, H, W, 3) uint8
     median_bg = np.median(stack.astype(np.float32), axis=0).astype(np.uint8)
+    fusion_results = []
+    state_rows = []
+    if args.fuse_board:
+        states = split_board_states(frames_small)
+        for state_id, (first, stop) in enumerate(states, 1):
+            fusion = fuse_board_frames(
+                frames_small[first:stop], median_bg if len(states) == 1 else None)
+            fusion_results.append(fusion)
+            stem = f"board_state_{state_id:02d}"
+            cv2.imwrite(str(outdir / f"{stem}.png"), fusion.clean)
+            cv2.imwrite(str(outdir / f"{stem}_ocr.png"), fusion.ocr)
+            cv2.imwrite(str(outdir / f"{stem}_mask.png"), fusion.ink_mask)
+            state_rows.append({"id": state_id, "start": float(times[first]),
+                               "end": float(times[stop - 1]), "frames": stop - first,
+                               "mode": fusion.mode, "image": f"{stem}.png",
+                               "ocr_image": f"{stem}_ocr.png"})
+        cv2.imwrite(str(outdir / "board_fused.png"), fusion.clean)
+        cv2.imwrite(str(outdir / "board_ocr.png"), fusion.ocr)
+        cv2.imwrite(str(outdir / "board_ink_mask.png"), fusion.ink_mask)
+        (outdir / "board_states.json").write_text(
+            json.dumps(state_rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"  多帧融合板面       : {len(states)} 个板面状态；"
+              "board_states.json / board_state_XX.png / board_state_XX_ocr.png")
 
     diffs = np.abs(stack.astype(np.int16) - median_bg.astype(np.int16)).max(axis=3)
     mad = float(np.median(np.abs(diffs - np.median(diffs))))
@@ -1252,6 +1309,7 @@ def run(args) -> int:
                   f"（去掉 {100 * (1 - n_after / max(1, n_before)):.1f}% 的散点）")
 
         seg_stats = dict(blobs_dropped=0, shape_dropped=0)
+        box_state_indices = []
         if args.line_method == "dbnet":
             print("  [⑨-a] 方案 B：逐板 DBNet 检测")
             try:
@@ -1266,9 +1324,27 @@ def run(args) -> int:
                 print(f"  [警告] DBNet 失败（{e}），回退到形态学行切分")
                 args.line_method = "morph"
         if args.line_method == "morph":
-            boxes, seg_stats = segment_lines(mask,
-                                             min_line_height=args.min_line_height,
-                                             min_blob_area=args.min_blob_area)
+            if fusion_results:
+                boxes = []
+                state_masks = []
+                for state_index, fused in enumerate(fusion_results):
+                    state_mask = clean_mask_blobs(
+                        fused.ink_mask[oy:oy + board.shape[0], ox:ox + board.shape[1]],
+                        min_area=args.min_blob_area)
+                    state_boxes, state_stats = segment_lines(
+                        state_mask, min_line_height=args.min_line_height,
+                        min_blob_area=args.min_blob_area)
+                    boxes.extend(state_boxes)
+                    box_state_indices.extend([state_index] * len(state_boxes))
+                    state_masks.append(state_mask)
+                    for key in seg_stats:
+                        seg_stats[key] += state_stats[key]
+                mask = np.bitwise_or.reduce(state_masks)
+                pol_detail = f"来自 {len(fusion_results)} 个融合板面状态"
+            else:
+                boxes, seg_stats = segment_lines(mask,
+                                                 min_line_height=args.min_line_height,
+                                                 min_blob_area=args.min_blob_area)
         lines_dir.mkdir(parents=True, exist_ok=True)
 
         stroke_ratio = float((mask > 0).mean())
@@ -1301,7 +1377,9 @@ def run(args) -> int:
                 video, list(times), warps, scale, boxes_full, mask_full,
                 w0, h0, args.line_sharpen, args.line_upscale, polarity,
                 polys_work=line_polys if line_polys else None,
-                pad_x=int(round(args.pad_x / max(scale, 1e-6))))
+                pad_x=int(round(args.pad_x / max(scale, 1e-6))),
+                line_frame_ranges=([states[j] for j in box_state_indices]
+                                   if box_state_indices else None))
 
         for i, (bx1, by1, bx2, by2) in enumerate(boxes, 1):
             pad = 2
@@ -1315,7 +1393,10 @@ def run(args) -> int:
                 crop = nat_crops[i - 1]
                 mcrop = nat_masks[i - 1]
             else:
-                crop = bgr_board[cy1:cy2, cx1:cx2].copy()
+                crop_board = (fusion_results[box_state_indices[i - 1]].clean[
+                    oy:oy + board.shape[0], ox:ox + board.shape[1]]
+                    if box_state_indices else bgr_board)
+                crop = crop_board[cy1:cy2, cx1:cx2].copy()
                 mcrop = mask[cy1:cy2, cx1:cx2].copy()
 
             if crop.size == 0:
@@ -1327,6 +1408,20 @@ def run(args) -> int:
             if native_jobs is not None and i - 1 < len(nat_picked):
                 idx, tp, sc = nat_picked[i - 1]
                 picked = dict(t_picked=tp, sharp=sc, bbox_native=nat_boxes[i - 1])
+            fused_crop_name = None
+            if fusion_results:
+                full_x1, full_y1 = cx1 + ox, cy1 + oy
+                full_x2, full_y2 = cx2 + ox, cy2 + oy
+                # The sharpest original crop can be from after an erasure.
+                # Select the state that actually contains the row's strokes.
+                state_index = (box_state_indices[i - 1] if box_state_indices else int(np.argmax([
+                    int((f.ink_mask[full_y1:full_y2, full_x1:full_x2] > 0).sum())
+                    for f in fusion_results])))
+                fused_ocr = fusion_results[state_index].ocr[
+                    2 * full_y1:2 * full_y2, 2 * full_x1:2 * full_x2]
+                if fused_ocr.size and (fused_ocr < 128).any():
+                    fused_crop_name = f"lines/{name}_fused.png"
+                    cv2.imwrite(str(outdir / fused_crop_name), fused_ocr)
             line_table.append({
                 "id": i,
                 "bbox": [cx1 + ox, cy1 + oy, cx2 + ox, cy2 + oy],   # 工作分辨率、全帧坐标
@@ -1334,6 +1429,7 @@ def run(args) -> int:
                 "bbox_native": picked["bbox_native"],
                 "w": int(crop.shape[1]), "h": int(crop.shape[0]),
                 "crop": f"lines/{name}.png",
+                "crop_fused": fused_crop_name,
                 "mask": f"lines/{name}_mask.png",
                 "poly": ([[round(float(x), 1), round(float(y), 1)]
                           for x, y in line_polys[i - 1]]

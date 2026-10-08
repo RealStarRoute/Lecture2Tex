@@ -14,6 +14,48 @@
 
 ## 为什么这一步最慢，以及为什么它不能只跑一次
 
+抽帧现在使用 `video_sampling.py`：同一段内按时间顺序取样，近邻帧用
+`VideoCapture.grab()` 前进，跨越较长时间才随机 seek。这样避免每张截图都从
+关键帧反复解码；整片 `t_first` 定位、单块工作帧和原分辨率裁行都走同一个
+采样器。可用 `python steps/01_board_lines/bench_sampling.py <视频> --seconds 300`
+在自己的视频上比较原抽帧与新抽帧耗时、逐像素一致帧数。
+在 852×480、29.97 FPS 的 34 分钟样本上，每秒一帧的 2075 张截图由
+32.12 秒缩至 10.51 秒，2075/2075 张逐像素一致；50 秒后段的 30 张采样
+由 0.53 秒缩至 0.26 秒，30/30 张一致。数值只代表这段视频和当前机器。
+
+`adaptive_frames.py` 在解码后的候选帧上做轻量预览：每块均匀保留至少 12 帧，
+板书颜色或灰度出现局部变化时保留变化前后两帧，镜头突变也保留边界。
+教师走动造成的普通像素差分会频繁误报，因此有明显彩色笔迹时优先比较彩色笔迹；
+其他视频仍采用保守的灰度变化判断。重计算的 ECC、YOLO 和投票只接收筛后的帧，
+原视频裁行和全片 `t_first` 扫描照常进行。可用 `--no-adaptive-frames` 做质量对照，
+`--adaptive-min-frames`、`--adaptive-change-fraction` 调整保底密度和变化敏感度。
+外层缓存指纹包含这些参数，修改后会重新处理对应块。
+
+在本机 34 分钟彩色板书样片上，`python steps/01_board_lines/bench_adaptive.py <视频>`
+测得 1259 张候选帧保留 1000 张（79.4%），预览判断约 0.09 秒/块。
+450–500 秒块保留 18/30 帧；在无 YOLO、形态学行检测的可运行配置下，
+单块用时约 8.6 秒，对照固定 30 帧约 10.7 秒，均切出 3 行。
+该数字不包含正式 YOLO/DBNet 链路的运行时间，也不能替代人工核对是否漏行。
+
+默认还会进行多帧板书融合。它从每帧提取细笔画，并按教师的宽区域和肤色区域
+掩码排除遮挡；只把实际观测到的笔画放到统一底色上，因此老师即使长时间站在
+同一位置，也不会在板面上留下人形的中值残影。彩色笔迹、白色粉笔以及白板上的
+深色笔迹均可处理。检测到持续的大面积擦板或镜头切换时，每个板面状态分别融合，
+避免擦除前后的内容叠在一起。输出 `board_states.json`、
+`board_state_XX.png`（彩色板面）、`board_state_XX_ocr.png`（黑字白底、2 倍尺寸）
+和 `board_state_XX_mask.png`；`board_fused.png`、`board_ocr.png` 指向最后一个状态。
+每个有融合笔画的行还会写出 `lines/line_XX_fused.png`，外层行表里对应
+`image_fused`。形态学行检测按板面状态分别切行，原帧行图也只从对应状态选帧。
+OCR 默认优先使用融合行图；缺失时回退原图，可用
+`ocr_lines.py --image-source original` 强制使用原图。差分投票继续使用
+`median.png` 底板。
+可用 `--no-fuse-board` 关闭融合。教师始终挡住且从未露出的笔画无法恢复；
+极短暂的笔画可能达不到跨帧投票门槛。样片内 450 秒彩色板书和 2000 秒白色粉笔
+的整板 OCR 对比保存在工作区 `adaptive_frame_preview/ocr_comparison*.txt`。
+450 秒块同一行的融合图在 PaddleOCR-VL-1.6 上约 10 秒读出主要中文和集合关系；
+原图约 47 秒且输出重复的错误公式，达到 384 token 上限。这只是样片实例，
+不代表所有视频均会提升。
+
 **只跑一次 `board_timeline.py` 是不够的**，这是本文件夹存在的根本原因：
 
 `board_timeline.py` 把全片帧累积成一张图，DBNet 跑在「全片中值底板」上 ——
@@ -33,6 +75,7 @@
 |---|---|---|
 | `board_lines_batch.py` | **外层**：分块、断点续跑、跨块去重、质量选优、编号、落盘 | 用户直接调用 |
 | `board_timeline.py` | **内层**：单块的完整链路（对齐 → 底板 → 掩码 → 差分投票 → 行检测 → 回原始分辨率裁行） | 被外层用 `subprocess` 调用 |
+| `board_fusion.py` | 多帧笔画融合、人物遮挡抑制、擦板状态切分，生成清洁板面与 OCR 图 | 被内层调用 |
 | `weights.py` | 定位 YOLOE 权重（仓库根 → `yolo26/`） | 被上面两个 import |
 | `pyenv.py` | 定位 **DBNet 的 paddle 解释器**（`~/venvs/paddle_det` → 本机 conda `20260930`） | 被上面两个 import |
 
@@ -102,6 +145,10 @@
 # 整片（推荐走 run.sh 的第 1 步）
 python steps/01_board_lines/board_lines_batch.py <视频> --outdir <工作目录> \
     --chunk 50 --frames 30
+
+# 没有 YOLOE / DBNet 权重时，可运行融合笔画的形态学行检测
+python steps/01_board_lines/board_lines_batch.py <视频> --outdir <工作目录> \
+    --chunk 50 --line-method morph --no-yolo
 
 # 单块调试：保留中间产物，对比不同参数下的行数
 python steps/01_board_lines/board_timeline.py <视频> --start 0 --end 60 \
