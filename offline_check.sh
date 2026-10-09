@@ -97,7 +97,36 @@ if ! unshare -rn true 2>/dev/null; then
 fi
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"; pkill -f "llama-serve[r].*$TMP" 2>/dev/null' EXIT
+
+# ── 收尾：杀掉本脚本在 netns 里起的 llama-server ──────────────────
+# 为什么不能靠内层 `kill $LLM`：那一套依赖 netns 内的 PID 记账，实测漏过 ——
+# 自检全绿之后 netns 里仍留着一个占 5292 MiB 的 llama-server，而它会把下一次
+# 第①步（需要 7110 MiB）活活饿死。
+# 为什么不能靠 `pkill -f "llama-server.*$TMP"`（上一版的写法）：服务的命令行里
+# **没有 $TMP**，只有日志重定向里有，所以那个模式永远匹配不到，等于没有兜底。
+#
+# 可靠判据：**网络命名空间**。宿主机上的 llama-server 是别人的，绝不动；
+# 只要它待在**非宿主机**的 netns 里，就只可能是本脚本起的。
+HOST_NETNS=$(readlink /proc/self/ns/net)
+_llm_alive() {                                  # /proc 存在 ≠ 活着（僵尸也有）
+  [ -n "${1:-}" ] && [ -d "/proc/$1" ] || return 1
+  [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != "Z" ]
+}
+_stop_netns_llm() {
+  local p
+  for p in $(pgrep -x llama-server 2>/dev/null); do
+    [ "$(readlink "/proc/$p/ns/net" 2>/dev/null)" = "$HOST_NETNS" ] && continue
+    echo "  收尾：关闭 netns 里的 llama-server（PID $p）"
+    kill "$p" 2>/dev/null || true
+    for _ in $(seq 1 40); do
+      _llm_alive "$p" || break
+      sleep 0.5
+    done
+    _llm_alive "$p" && kill -9 "$p" 2>/dev/null || true
+  done
+  rm -rf "$TMP"
+}
+trap _stop_netns_llm EXIT
 
 if unshare -rn bash -c 'timeout 3 bash -c "echo > /dev/tcp/1.1.1.1/443" 2>/dev/null'; then
   warn "netns 里居然能连外网，下面的测试不算数"
@@ -241,7 +270,11 @@ if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
     $PY $S/06_tier2_llm/polish_tex.py '$V' --out '$TMP/n2.tex' --cuts '$CUTS' \
       --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
     RC=\$?
+    # 关掉 LLM：SIGTERM → 等它真的走 → 兜底 SIGKILL。
+    # 只发 SIGTERM 不等是不够的，见文件里 _stop_netns_llm 上面的注释。
     kill \$LLM 2>/dev/null
+    for _ in \$(seq 1 40); do kill -0 \$LLM 2>/dev/null || break; sleep 0.5; done
+    kill -9 \$LLM 2>/dev/null
     exit \$RC
   " >"$TMP/pt_outer.log" 2>&1
   if [ $? -eq 0 ]; then

@@ -1607,13 +1607,18 @@ curl -s http://127.0.0.1:8080/health     # {"status":"ok"}
 **用完记得停**，不然抽帧/OCR 会显存不够：
 
 ```bash
-# ⚠️ 用 -x（只按进程名匹配），不要用 -f（匹配完整命令行）——
-#    -f 会匹配到你自己的 shell。下面这行原本写的是 pgrep -f "bin13/llam[a]"，
-#    在"同一条命令里还有 ~/llm/bin13/llama-b11382/llama-server 这个路径"时
-#    照样自杀。详见 §18 坑 1。
-pkill -x llama-server
+# ⚠️ 手动停的时候，`pkill -x llama-server` 是**能**用的（-x 只按进程名匹配，
+#    不会匹配到自己的 shell）；但它会把你**所有**同名服务一起杀掉。
+#    如果机器上还有别的 llama-server（比如你在另一个端口上开的实验），
+#    就别用 pkill —— 先 pgrep 看清楚，再按 PID 单独 kill：
+pgrep -ax llama-server          # 先看清楚有哪几个、别误伤
+kill <PID>                      # 只杀你要停的那个
 nvidia-smi --query-gpu=memory.used --format=csv,noheader   # 应为 0 MiB
 ```
+
+> **脚本里绝不要用 `pkill` 做收尾。** 脚本"只关自己拉起的那个"这个需求，
+> `pkill` 语义上就做不到（它按名字杀，不认"谁拉起的"）。必须记下自己的 PID
+> 再按 PID 关。这条是真金白银踩出来的，见 §18 坑 1b。
 
 ---
 
@@ -2135,6 +2140,19 @@ $ unshare -rn ~/bin/tectonic -X compile data/5/notes.tex --outdir /tmp/t4
 可以断网跑。
 ```
 
+> ⚠️ **自检需要一个测试短片 `/tmp/offtest/clip.mp4`，而 `/tmp` 会被系统清空。**
+> 短片不在时，视觉类模块（`board_timeline` / `detect_board` / `compose_board` /
+> `segment_board` / `extract_frames`）**会被静默跳过**，自检照样退出 0，最后只多一句
+> 「N 项因缺素材跳过」—— 很容易被当成全绿。看到那行就去重建：
+>
+> ```bash
+> mkdir -p /tmp/offtest
+> ffmpeg -y -logerror -ss 300 -t 60 -i data/5/5.mp4 \
+>   -vf scale=640:-2 -c:v libx264 -preset veryfast -crf 28 -c:a aac /tmp/offtest/clip.mp4
+> ```
+>
+> 约 1.6 MB / 60 s。用 `CLIP=/别的路径` 可以换素材。
+
 ### 16.5 哪些步骤**必须**联网（只做一次）
 
 只有**第一部分「环境搭建」**里那批下载：
@@ -2300,6 +2318,79 @@ cv2.imwrite(str(outdir / name), k["img"])       # 图却写到 outdir 顶层
 
    规律：**`-f`（匹配完整命令行）本质上就不可靠**，因为你自己的命令行
    总是包含你正在搜的那个词。`-x` 绕开了整个问题。
+
+   **1b. 但 `-x` 只解决"别杀自己"，解决不了"别杀别人" —— 而脚本要的恰恰是后者。**
+
+   写 `run.sh` 的收尾时我的需求是「跑完关掉**自己拉起的** llama-server」。
+   我用了 `pkill -x llama-server`，理由写得很自信：「`-x` 只看进程名，安全」。
+   它确实没杀自己 —— 它把机器上**所有**同名进程都杀了，包括用户自己
+   在 8099 端口开的两个调试服务。**实测误伤，不可恢复。**
+
+   `pkill` 的语义就是"按名字杀"，它**不认"谁拉起的"**。这个需求用 `pkill`
+   根本表达不出来。唯一正确的办法是**记下自己的 PID**：
+
+   ```bash
+   # 起的时候：exec 让子 shell 被服务取代，于是 $! 就是服务自己的 PID
+   ( cd ~/llm && exec nohup ./bin13/llama-b11382/llama-server ... > logs/server.log 2>&1 ) &
+   LLM_PID=$!
+   # 收尾时：只按这个 PID 关
+   kill "$LLM_PID"
+   ```
+
+   怎么验证「只关自己的」真的成立？**造一个假的同名进程当诱饵**
+   （`python3 -c "open('/proc/self/comm','w').write('llama-server'); import time; time.sleep(600)"`，
+   0 显存），然后看 A/B：
+
+   | 写法 | 诱饵（别人的服务） | 我方服务 |
+   |---|---|---|
+   | `pkill -x llama-server` | **被杀 ❌ 误伤** | 被杀 ✅ |
+   | `kill $LLM_PID` | **存活 ✅** | 已关 ✅ |
+
+   （顺带：`cp /bin/sleep /tmp/llama-server` 当诱饵**不行** —— coreutils 是多合一
+   二进制，按 argv[0] 分派，`llama-server` 不是它的子命令，进程当场就退了，
+   测试会静默变成"两个都死了"的假象。要用 `prctl`/`/proc/self/comm` 才改得动进程名。）
+
+   **1c. 关的时候还必须「等」，并且不能用 `/proc` 判活。**
+
+   ```bash
+   kill "$PID"; [ -d "/proc/$PID" ] && echo "还活着"     # ❌ 判断是错的
+   ```
+
+   `/proc/<pid>` 存在 **≠** 活着：正在退出的进程、以及**僵尸进程**都有 `/proc` 条目。
+   我因此得到过一个荒谬结论——「`kill -9` 都杀不掉它」。真相是它**早就死了**，
+   只是没人 `wait()` 回收，僵尸对 `SIGKILL` 本来就不响应。要读状态：
+
+   ```bash
+   [ "$(awk '{print $3}' "/proc/$PID/stat" 2>/dev/null)" != "Z" ]
+   ```
+
+   而且只发 `SIGTERM` 不等就走，会在下一步抢显存时踩空。正确收尾：
+   `SIGTERM` → 轮询等它真的走 → 兜底 `SIGKILL`。
+
+   **1d. `offline_check.sh` 里那个兜底 trap 是彻底无效的，白留了一个 5292 MiB 的进程。**
+
+   ```bash
+   trap 'rm -rf "$TMP"; pkill -f "llama-serve[r].*$TMP" 2>/dev/null' EXIT
+   ```
+
+   看着挺严谨，其实 `$TMP` **根本不在服务的命令行里** —— 命令行只有
+   `-m ... --host ... --port 8099 ...`，`$TMP` 只出现在日志重定向 `> $TMP/llm.log` 里，
+   而重定向不是 `cmdline` 的一部分。所以这个模式永远匹配不到任何进程：
+   **一个永远不生效的兜底比没有兜底更危险**，因为它让人以为已经兜住了。
+
+   实测：自检 12/12 全绿退出，netns 里却留着一个占 **5292 / 8151 MiB** 的
+   llama-server 在后台。它会安静地把下一次第①步（需要 7110 MiB）饿死。
+
+   netns 里起的服务怎么从外面认出来？**看网络命名空间**（这个判据不依赖
+   任何命名约定，是内核事实）：
+
+   ```bash
+   HOST_NETNS=$(readlink /proc/self/ns/net)
+   for p in $(pgrep -x llama-server); do
+     [ "$(readlink /proc/$p/ns/net)" = "$HOST_NETNS" ] && continue   # 宿主机上的，别动
+     kill "$p"                                                       # 只可能是本次自检起的
+   done
+   ```
 
 2. **`b=$(pgrep -fc "pat" || echo 0)` 这个写法是坏的 —— 我因此空转了 90 分钟。**
 
