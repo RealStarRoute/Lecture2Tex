@@ -93,4 +93,4 @@ python steps/04_refine/refine_lines.py <工作目录> --video <视频> --prune
 
 ## 相关
 
-- 下一步：`../05_tier1_tex/`
+- 下一步：`../06_tier1_tex/`

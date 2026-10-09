@@ -1,4 +1,4 @@
-# 05_tier1_tex —— 档 1：素材稿
+# 06_tier1_tex —— 档 1：素材稿
 
 ## 运行目标
 
@@ -79,11 +79,11 @@ x_{1}为非空集合，存在法则f，对x中每个元素x，按法则
 
 ```bash
 # 第一遍：不带 --cuts，它会扫全片并把结果写进 <工作目录>/cuts.json
-python steps/05_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes.tex
+python steps/06_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes.tex
 
 # 之后所有命令都复用（秒级）
 CUTS=$(python -c "import json;print(','.join(map(str,json.load(open('<工作目录>/cuts.json')))))")
-python steps/05_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes.tex --cuts "$CUTS"
+python steps/06_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes.tex --cuts "$CUTS"
 ```
 
 > **不要再从日志里正则抠切点。** 这里原来这么写过，而且只看「硬切检测」之后的
@@ -94,9 +94,9 @@ python steps/05_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes
 ## 怎么跑
 
 ```bash
-python steps/05_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes.tex --cuts "$CUTS"
-python steps/05_tier1_tex/build_tex.py <工作目录> --asr-mode comment   # 讲解以注释形式附上
-python steps/05_tier1_tex/build_tex.py <工作目录> --asr-mode none      # 只要板书
+python steps/06_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes.tex --cuts "$CUTS"
+python steps/06_tier1_tex/build_tex.py <工作目录> --asr-mode comment   # 讲解以注释形式附上
+python steps/06_tier1_tex/build_tex.py <工作目录> --asr-mode none      # 只要板书
 ```
 
 编译（本文件不自带编译）：
@@ -116,4 +116,4 @@ mkdir -p <工作目录>/build && ~/bin/tectonic -X compile <工作目录>/notes.
 ## 相关
 
 - 后端设计（发什么给 LLM / 接地验证）：`../../结构化输入与笔记生成.md`
-- 下一步：`../06_tier2_llm/`
+- 下一步：`../07_tier2_llm/`

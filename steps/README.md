@@ -24,9 +24,11 @@ steps/
 │   └── ocr_paddle.py   ← PaddleOCR-VL-1.6 封装
 ├── 04_refine/         ④ 精筛（水印 / 播放器 UI / 包含式重复）
 │   └── refine_lines.py
-├── 05_tier1_tex/      ⑤ 档1：确定性素材稿（不用 LLM）
+├── 05_tuneOcrAsr/     ⑤ OCR/ASR 调优（程序未就位，run.sh 缺则跳过）
+│   └── tune_ocr_asr.py ← 入口约定；见本文件夹 README
+├── 06_tier1_tex/      ⑥ 档1：确定性素材稿（不用 LLM）
 │   └── build_tex.py    ← 硬切检测 + 片段划分 + 板书写 ASR 配对 → notes.tex
-└── 06_tier2_llm/      ⑥ 档2：本地 LLM 写成真笔记
+└── 07_tier2_llm/      ⑦ 档2：本地 LLM 写成真笔记
     ├── polish_tex.py   ← 逐片段调 llama-server，结构校验 + 覆盖率统计
     └── prompts/        ← system / user prompt 模板（改 prompt 不用碰代码）
 ```
@@ -40,8 +42,9 @@ steps/
 | [`02_asr/README.md`](02_asr/README.md) | 语音转成**带时间戳**的文字，术语要准 |
 | [`03_ocr/README.md`](03_ocr/README.md) | 每行板书图识别成文字，按 `id` 与行表对齐 |
 | [`04_refine/README.md`](04_refine/README.md) | 删掉水印/播放器 UI/重复行，只留真板书 |
-| [`05_tier1_tex/README.md`](05_tier1_tex/README.md) | 板书 + 讲解按时间拼成确定性素材稿，并缓存硬切点 |
-| [`06_tier2_llm/README.md`](06_tier2_llm/README.md) | 逐片段交给本地 LLM，写成能读的真笔记 |
+| [`05_tuneOcrAsr/README.md`](05_tuneOcrAsr/README.md) | 校正 OCR/ASR 两路证据，削幻觉、标冲突（程序待实现） |
+| [`06_tier1_tex/README.md`](06_tier1_tex/README.md) | 板书 + 讲解按时间拼成确定性素材稿，并缓存硬切点 |
+| [`07_tier2_llm/README.md`](07_tier2_llm/README.md) | 逐片段交给本地 LLM，写成能读的真笔记 |
 
 ## 数据流
 

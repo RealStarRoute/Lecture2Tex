@@ -1,4 +1,4 @@
-# 06_tier2_llm —— 档 2：本地 LLM 生成真笔记
+# 07_tier2_llm —— 档 2：本地 LLM 生成真笔记
 
 ## 运行目标
 
@@ -17,7 +17,7 @@
 | | |
 |---|---|
 | 输入 | `ocr.json` + `asr.json` + `lines.json`（走 `polish_tex.load_segments` 复用档 1 的切分） |
-| 输入 | `steps/06_tier2_llm/prompts/notes.zh.txt` —— prompt 模板 |
+| 输入 | `steps/07_tier2_llm/prompts/notes.zh.txt` —— prompt 模板 |
 | 输入 | 本地 `llama-server` 服务（OpenAI 兼容接口） |
 | 输出 | `<工作目录>/notes2.tex` —— 成品笔记 ⭐ |
 | 输出 | `<工作目录>/llm_raw/` —— **每个片段的 prompt 与裸输出**（调 prompt 时看这里最有用） |
@@ -41,7 +41,7 @@ curl -s http://127.0.0.1:8080/health     # {"status":"ok"}
 然后（`run.sh` 里 `START_LLM=1` 可以自动拉起模型）：
 
 ```bash
-python steps/06_tier2_llm/polish_tex.py <工作目录> --out <工作目录>/notes2.tex \
+python steps/07_tier2_llm/polish_tex.py <工作目录> --out <工作目录>/notes2.tex \
     --cuts "$CUTS" --compile
 ```
 
@@ -50,8 +50,8 @@ python steps/06_tier2_llm/polish_tex.py <工作目录> --out <工作目录>/note
 调 prompt 时的两个利器：
 
 ```bash
-python steps/06_tier2_llm/polish_tex.py <工作目录> --show-prompt   # 只渲染第一段的 prompt
-python steps/06_tier2_llm/polish_tex.py <工作目录> --dry-run       # 打印 prompt，不调模型
+python steps/07_tier2_llm/polish_tex.py <工作目录> --show-prompt   # 只渲染第一段的 prompt
+python steps/07_tier2_llm/polish_tex.py <工作目录> --dry-run       # 打印 prompt，不调模型
 ```
 
 ## prompt 全在外部文件里
@@ -60,9 +60,9 @@ python steps/06_tier2_llm/polish_tex.py <工作目录> --dry-run       # 打印 
 **改 prompt 不用碰代码**。做 A/B 实验就复制一份改：
 
 ```bash
-cp steps/06_tier2_llm/prompts/notes.zh.txt steps/06_tier2_llm/prompts/exp-a.txt
+cp steps/07_tier2_llm/prompts/notes.zh.txt steps/07_tier2_llm/prompts/exp-a.txt
 # 改 exp-a.txt，然后
-python steps/06_tier2_llm/polish_tex.py <工作目录> --prompt-file steps/06_tier2_llm/prompts/exp-a.txt ...
+python steps/07_tier2_llm/polish_tex.py <工作目录> --prompt-file steps/07_tier2_llm/prompts/exp-a.txt ...
 ```
 
 ## 跑完会报两个数，⚠️ 先看懂再下结论

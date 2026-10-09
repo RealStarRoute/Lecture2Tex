@@ -30,11 +30,11 @@ llama.cpp b11382（**CUDA 13.4 版**，直接吃系统的 `/usr/local/cuda/lib64
 
 用法：
     # 看 prompt（不调模型）
-    python steps/06_tier2_llm/polish_tex.py data/4 --dry-run
+    python steps/08_tier2_llm/polish_tex.py data/4 --dry-run
     # 真跑
-    python steps/06_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex
+    python steps/08_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex
     # 跑完自动编译验证
-    python steps/06_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex --compile
+    python steps/08_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex --compile
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent            # steps/06_tier2_llm
+HERE = Path(__file__).resolve().parent            # steps/08_tier2_llm
 ROOT = HERE.parents[1]                            # 仓库根目录
 
 
@@ -64,9 +64,9 @@ def find_tectonic() -> str:
             return c
     return shutil.which("tectonic") or "/tmp/tectonic"
 
-# 档1 的 build_tex.py 是上一个流程（05_tier1_tex），跨文件夹 import。
+# 档1 的 build_tex.py 是上一个流程（07_tier1_tex），跨文件夹 import。
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(ROOT / "steps" / "05_tier1_tex"))
+sys.path.insert(0, str(ROOT / "steps" / "07_tier1_tex"))
 from build_tex import (  # noqa: E402
     assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
 )
@@ -379,7 +379,7 @@ def main(argv=None) -> int:
     ap.add_argument("--provenance", default=None,
                     help="覆盖 PDF 页脚的出处文字（默认自动取 git commit + 时间）")
     ap.add_argument("--prompt-file", default=str(DEFAULT_PROMPT_FILE),
-                    help="prompt 文件（默认 steps/06_tier2_llm/prompts/notes.zh.txt）")
+                    help="prompt 文件（默认 steps/08_tier2_llm/prompts/notes.zh.txt）")
     ap.add_argument("--show-prompt", action="store_true",
                     help="只渲染并打印第一个片段的 prompt 就退出（调 prompt 用，不调模型）")
     ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")

@@ -30,9 +30,9 @@ ASR 是口语稿（"对不对""是吧"）。**判断"这是定义还是定理""�
   3. 剩下的当文本，转义 TeX 特殊字符
 
 用法：
-    python steps/05_tier1_tex/build_tex.py data/4 --out data/4/notes.tex
-    python steps/05_tier1_tex/build_tex.py data/4 --out data/4/notes.tex --asr-mode comment
-    python steps/05_tier1_tex/build_tex.py data/4 --out data/4/notes.tex --cuts 2,8,40,213,308,313,322
+    python steps/07_tier1_tex/build_tex.py data/4 --out data/4/notes.tex
+    python steps/07_tier1_tex/build_tex.py data/4 --out data/4/notes.tex --asr-mode comment
+    python steps/07_tier1_tex/build_tex.py data/4 --out data/4/notes.tex --cuts 2,8,40,213,308,313,322
 """
 from __future__ import annotations
 

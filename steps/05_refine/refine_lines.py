@@ -26,9 +26,9 @@
 
 用法：
     # 先看诊断（不写文件）
-    python steps/04_refine/refine_lines.py data/4 --video data/4/4.mp4 --dry-run
+    python steps/05_refine/refine_lines.py data/4 --video data/4/4.mp4 --dry-run
     # 确认阈值后落盘
-    python steps/04_refine/refine_lines.py data/4 --video data/4/4.mp4
+    python steps/05_refine/refine_lines.py data/4 --video data/4/4.mp4
 """
 from __future__ import annotations
 

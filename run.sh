@@ -9,9 +9,11 @@
 #   steps/01_board_lines  ① 抽板书行      board_lines_batch.py -> board_timeline.py / detect_board.py
 #   steps/02_asr          ② 语音转写      asr_whisper.py
 #   steps/03_ocr          ③ 板书行 OCR    ocr_lines.py -> ocr_paddle.py
-#   steps/04_refine       ④ 精筛          refine_lines.py
-#   steps/05_tier1_tex    ⑤ 档1 素材稿    build_tex.py
-#   steps/06_tier2_llm    ⑥ 档2 LLM 笔记  polish_tex.py + prompts/
+#   steps/04_pictures     ④ 板书手绘图    extract_pictures.py（程序未就位时本步自动跳过）
+#   steps/05_refine       ⑤ 精筛          refine_lines.py
+#   steps/06_tuneOcrAsr   ⑥ OCR/ASR 调优  tune_ocr_asr.py（程序未就位时本步自动跳过）
+#   steps/07_tier1_tex    ⑦ 档1 素材稿    build_tex.py
+#   steps/08_tier2_llm    ⑧ 档2 LLM 笔记  polish_tex.py + prompts/
 #
 # 环境变量：
 #   PY        主 Python 解释器（覆盖自动解析，默认见下）
@@ -115,7 +117,7 @@ unset ASSETS
 
 # ─────────────────────────────────────────────────────────── 1 抽板书行
 if ! skip 1; then
-  say "1/6 抽板书行（最慢，34.6min 视频约 31 分钟）"
+  say "1/8 抽板书行（最慢，34.6min 视频约 31 分钟）"
   "$PY" -u "$S/01_board_lines/board_lines_batch.py" "$VID" \
       --outdir "$V" --chunk 50 --frames 30 > "$V/logs/batch.log" 2>&1
   tail -3 "$V/logs/batch.log"
@@ -123,7 +125,7 @@ fi
 
 # ─────────────────────────────────────────────────────────── 2 ASR
 if ! skip 2; then
-  say "2/6 ASR 转写"
+  say "2/8 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
       --language zh --model large-v3 --beam-size 5 \
       --hotwords "$HOTWORDS" \
@@ -132,54 +134,96 @@ if ! skip 2; then
 fi
 
 # ─────────────────────────────────────────────────────────── 3 OCR
-# 必须在第 4 步之前：refine_lines 的包含关系去重要用 OCR 文本算相似度
+# 必须在精筛之前：refine_lines 的包含关系去重要用 OCR 文本算相似度
 if ! skip 3; then
-  say "3/6 OCR 板书行"
+  say "3/8 OCR 板书行"
   "$PY" -u "$S/03_ocr/ocr_lines.py" "$V" > "$V/logs/ocr.log" 2>&1
   tail -3 "$V/logs/ocr.log"
 fi
 
-# ─────────────────────────────────────────────────────────── 4 精筛
+# ─────────────────────────────────────────────────────────── 4 板书手绘图
+# 第 1 步用 DBNet 做**文字行**检测，切的是「一行字」；手绘图不是一行字 ——
+# DBNet 在图上要么漏检，要么把一条曲线切成十几个碎片（实测 data/test2 的 68 个
+# "行"里有 43 个是 bbox 高 <40px 的矮碎片，宽高比最小到 2.4）。所以图单独走一路。
+# 它拿第 1 步融合板面的笔画掩码减去 lines.json 的文字框，剩下的笔画就是图的候选，
+# 不再重新抽帧、不重跑模型。
+# 排在精筛之前：精筛那套「水印 / 播放器 UI / 重复」判据要连图一起过。
+# 和调优那步一样，它**不产出下游必需的文件**，程序没就位时跳过而不是报错。
+# ⚠️ 接线前先看 steps/04_pictures/README.md：第 1 步成功结束时会把 _chunks/ 删掉，
+#    board_state_XX.png 不在工作目录里 —— 入口程序需要先拿到板面图。
+PICS="$S/04_pictures/extract_pictures.py"
 if ! skip 4; then
-  say "4/6 精筛（水印 / 播放器 UI / 重复）"
-  "$PY" -u "$S/04_refine/refine_lines.py" "$V" --video "$VID" --dry-run \
+  if [[ -f "$PICS" ]]; then
+    say "4/8 板书手绘图"
+    "$PY" -u "$PICS" "$V" --video "$VID" > "$V/logs/pictures.log" 2>&1
+    tail -3 "$V/logs/pictures.log"
+  else
+    say "4/8 板书手绘图（程序未就位，跳过）"
+    echo "  入口约定：$PICS —— 见 steps/04_pictures/README.md"
+  fi
+fi
+
+# ─────────────────────────────────────────────────────────── 5 精筛
+if ! skip 5; then
+  say "5/8 精筛（水印 / 播放器 UI / 重复）"
+  "$PY" -u "$S/05_refine/refine_lines.py" "$V" --video "$VID" --dry-run \
       > "$V/logs/refine_dry.log" 2>&1
   grep -E "判据|合计剔除|丢掉|最终保留" "$V/logs/refine_dry.log" || true
   echo "── 上面是要删的，确认后再删 ──"
-  "$PY" -u "$S/04_refine/refine_lines.py" "$V" --video "$VID" --prune \
+  "$PY" -u "$S/05_refine/refine_lines.py" "$V" --video "$VID" --prune \
       > "$V/logs/refine.log" 2>&1
   tail -2 "$V/logs/refine.log"
 fi
 
-# ─────────────────────────────────────────────────────────── 5 档1
-if ! skip 5; then
-  say "5/6 档1：素材稿（确定性，不用 LLM）"
-  # 第 5 步为什么要跑两遍 build_tex：第一遍不带 --cuts，它会重扫全片帧做硬切检测
+# ─────────────────────────────────────────────────────────── 6 OCR/ASR 调优
+# 位置是卡死的，两侧都有硬依赖：
+#   必须在第 5 步**之后** —— 精筛的包含式去重要拿 OCR 文本算相似度，
+#     文本得先校正；在第 5 步前改文本，判据就作用在未校正的数据上。
+#   必须在第 7 步**之前** —— 档1 把 OCR 文本和 ASR 讲解拼进素材稿，
+#     拼进去之后再改就得连第 7、8 步一起重跑。
+# 这一步只校正/标注 ocr.json / asr.json，**不产出下游必需的文件**，
+# 所以程序没就位时跳过而不是报错 —— 整条流水线仍然能跑完。
+TUNE="$S/06_tuneOcrAsr/tune_ocr_asr.py"
+if ! skip 6; then
+  if [[ -f "$TUNE" ]]; then
+    say "6/8 OCR/ASR 调优"
+    "$PY" -u "$TUNE" "$V" --video "$VID" > "$V/logs/tune.log" 2>&1
+    tail -3 "$V/logs/tune.log"
+  else
+    say "6/8 OCR/ASR 调优（程序未就位，跳过）"
+    echo "  入口约定：$TUNE —— 见 steps/06_tuneOcrAsr/README.md"
+  fi
+fi
+
+# ─────────────────────────────────────────────────────────── 7 档1
+if ! skip 7; then
+  say "7/8 档1：素材稿（确定性，不用 LLM）"
+  # 第 7 步为什么要跑两遍 build_tex：第一遍不带 --cuts，它会重扫全片帧做硬切检测
   # 并把结果落盘成 cuts.json —— 这是整步唯一的慢环节（5.mp4 是 62195 帧，**实测 1:41**）;
   # 第二遍带上切点，秒级出稿（实测出稿 0.7s + tectonic 编译 3.3s）。**已经有缓存就别再扫了。**
   if [[ -f "$V/cuts.json" ]]; then
     echo "  已有切点缓存，跳过重扫全片帧（下面复用切点那一遍生成 notes.tex）"
   else
-    "$PY" -u "$S/05_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" \
+    "$PY" -u "$S/07_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" \
         > "$V/logs/build1.log" 2>&1
     tail -4 "$V/logs/build1.log"
   fi
 fi
 
 # 硬切点缓存：不缓存的话每次都要重扫全部帧（5.mp4 是 62195 帧，实测 1:41）。
-# 切点由第 5 步的 build_tex.py 自己落盘 —— 它是算出切点的地方，是唯一真源。
+# 切点由第 7 步的 build_tex.py 自己落盘 —— 它是算出切点的地方，是唯一真源。
 # 这里只读，不再从 build1.log 里正则抠：抠日志那段曾因为窗口只开 400 字符，
 # 在 100 处切点的 6.mp4 上只解析出 55 个而 assert 崩溃。
 if [[ ! -f "$V/cuts.json" ]]; then
-  echo "❌ 没找到 $V/cuts.json —— 第 5 步会生成它，请先跑第 5 步。" >&2
+  echo "❌ 没找到 $V/cuts.json —— 第 7 步会生成它，请先跑第 7 步。" >&2
   exit 1
 fi
 CUTS=$("$PY" -c "import json;print(','.join(map(str,json.load(open('$V/cuts.json')))))")
 echo "复用切点：$(wc -c <<<"$CUTS") 字节"
 
-if ! skip 5; then
+if ! skip 7; then
   say "档1 重跑（复用切点，秒级）"
-  "$PY" -u "$S/05_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" --cuts "$CUTS" \
+  "$PY" -u "$S/07_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" --cuts "$CUTS" \
       > "$V/logs/build1.log" 2>&1
   tail -3 "$V/logs/build1.log"
   # tectonic **不会自己建输出目录**（报 error: output directory ... does not exist），
@@ -192,9 +236,9 @@ if ! skip 5; then
       || { echo "❌ tectonic 编译失败，看 $V/logs/tex1.log"; tail -5 "$V/logs/tex1.log"; }
 fi
 
-# ─────────────────────────────────────────────────────────── 6 档2
-if ! skip 6; then
-  say "6/6 档2：本地 LLM 生成笔记"
+# ─────────────────────────────────────────────────────────── 8 档2
+if ! skip 8; then
+  say "8/8 档2：本地 LLM 生成笔记"
   if [[ "${START_LLM:-0}" == "1" ]]; then
     curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok || {
       echo "拉起 llama-server…"
@@ -216,7 +260,7 @@ if ! skip 6; then
   curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok \
     || { echo "❌ llama-server 没起，先跑 experience.md §8.2" >&2; exit 1; }
 
-  "$PY" -u "$S/06_tier2_llm/polish_tex.py" "$V" --out "$V/notes2.tex" \
+  "$PY" -u "$S/08_tier2_llm/polish_tex.py" "$V" --out "$V/notes2.tex" \
       --cuts "$CUTS" --compile \
       > "$V/logs/build2.log" 2>&1
   grep -E "公式 |结构校验|错误" "$V/logs/build2.log" || true
