@@ -1,4 +1,4 @@
-# 04_refine —— 精筛（水印 / 播放器 UI / 重复）
+# 05_refine —— 精筛（水印 / 播放器 UI / 重复）
 
 ## 路线图位置
 
@@ -80,10 +80,10 @@ line_0018  63%  ☒ 🔍 🔍 ⚡ ⚡ ⚫ ☕
 
 ```bash
 # ① 先看要删什么 —— 这一步别省
-python steps/04_refine/refine_lines.py <工作目录> --video <视频> --dry-run
+python steps/05_refine/refine_lines.py <工作目录> --video <视频> --dry-run
 
 # ② 确认没问题再真删
-python steps/04_refine/refine_lines.py <工作目录> --video <视频> --prune
+python steps/05_refine/refine_lines.py <工作目录> --video <视频> --prune
 ```
 
 实测耗时约 1.5 分钟（要按 1fps 扫全片算每行的存在比例）。
@@ -97,4 +97,4 @@ python steps/04_refine/refine_lines.py <工作目录> --video <视频> --prune
 
 ## 相关
 
-- 下一步：`../06_tier1_tex/`
+- 下一步：`../06_tuneOcrAsr/`（OCR/ASR 调优，**可选步骤**）→ `../07_tier1_tex/`（档1 素材稿）

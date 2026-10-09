@@ -219,10 +219,10 @@ request (16708 tokens) exceeds the available context size (8192 tokens), try inc
 
 ```bash
 # 只看第一个片段的 prompt（秒出，不调模型）
-python steps/07_tier2_llm/polish_tex.py data/5 --cuts "$(cat data/5/cuts.json | tr -d '[] ')" --show-prompt
+python steps/08_tier2_llm/polish_tex.py data/5 --cuts "$(cat data/5/cuts.json | tr -d '[] ')" --show-prompt
 
 # 看全部片段（每个片段只在本地渲染，不调模型）
-python steps/07_tier2_llm/polish_tex.py data/5 --cuts "..." --dry-run
+python steps/08_tier2_llm/polish_tex.py data/5 --cuts "..." --dry-run
 ```
 
 `--dry-run` 会把每个片段的完整 prompt 写到 `data/N/llm_raw/seg_NN.prompt.txt`。
@@ -231,7 +231,7 @@ python steps/07_tier2_llm/polish_tex.py data/5 --cuts "..." --dry-run
 
 ```bash
 # 先起模型服务（见 experience.md §8）
-python steps/07_tier2_llm/polish_tex.py data/5 --cuts "..." --out data/5/notes2.tex --compile
+python steps/08_tier2_llm/polish_tex.py data/5 --cuts "..." --out data/5/notes2.tex --compile
 ```
 
 每次运行的**原始输出**都留在 `data/N/llm_raw/seg_NN.tex`，出问题可以逐片段对比。
@@ -239,9 +239,9 @@ python steps/07_tier2_llm/polish_tex.py data/5 --cuts "..." --out data/5/notes2.
 指定别的 prompt 文件（做 A/B 对比时用）：
 
 ```bash
-cp steps/07_tier2_llm/prompts/notes.zh.txt steps/07_tier2_llm/prompts/exp-a.txt
-$EDITOR steps/07_tier2_llm/prompts/exp-a.txt
-python steps/07_tier2_llm/polish_tex.py data/5 --prompt-file steps/07_tier2_llm/prompts/exp-a.txt --out /tmp/a.tex
+cp steps/08_tier2_llm/prompts/notes.zh.txt steps/08_tier2_llm/prompts/exp-a.txt
+$EDITOR steps/08_tier2_llm/prompts/exp-a.txt
+python steps/08_tier2_llm/polish_tex.py data/5 --prompt-file steps/08_tier2_llm/prompts/exp-a.txt --out /tmp/a.tex
 ```
 
 ---

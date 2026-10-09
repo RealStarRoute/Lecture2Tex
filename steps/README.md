@@ -13,16 +13,19 @@
 | 步骤 | 对应路线图项 |
 |---|---|
 | `00_env/` | **第 9 项** 非 API 调用处的离线自检脚本 ✅ 已有 |
-| `01_board_lines/` | **第 1 项** 融帧截图算法重构（书写完成检测、自动追踪黑板）、**第 2 项** 提取手绘图 |
+| `01_board_lines/` | **第 1 项** 融帧截图算法重构（书写完成检测、自动追踪黑板） |
 | `02_asr/` | **第 4 项** ASR / turbo 性能比较 |
 | `03_ocr/` | **第 3 项** OCR 本地 / API 可自选（**默认本地，防隐私泄露**） |
-| `04_refine/` | 支撑**第 3 项**与**第 5 项** |
-| `05_tier1_tex/` | **第 6 项** 时间戳笔记、**第 7 项** 生成 tex |
-| `06_tier2_llm/` | **第 7 项** 校验与编译、**第 8 项** 自检评测算法、**第 6 项** 时间戳 |
+| `04_pictures/` | **第 2 项** 提取板书中的手绘图（⬜ 留位，程序未就位） |
+| `05_refine/` | 支撑**第 3 项**与**第 5 项** |
+| `06_tuneOcrAsr/` | **第 5 项** API 辅助的 OCR × ASR 互证互补（⬜ 留位，程序未就位） |
+| `07_tier1_tex/` | **第 6 项** 时间戳笔记、**第 7 项** 生成 tex |
+| `08_tier2_llm/` | **第 7 项** 校验与编译、**第 6 项** 时间戳 |
+| `09_test/` | **第 8 项** 自检评测算法（针对 step1–8 逐步骤建评测） |
 
-> ⚠️ **第 5 项（OCR × ASR 互证互补）目前没有对应文件夹。**
+> ⚠️ **第 5 项（OCR × ASR 互证互补）已留位 `06_tuneOcrAsr/`，但程序未就位。**
 > 设计意图见 `../结构化输入与笔记生成.md` §4.5。
-> 落地时是**新增一步**还是并进 03/04，**开工前先定**——
+> 落地时是**在这一步写全**还是并进 `03_ocr`/`05_refine`，**开工前先定**——
 > 否则容易写成两份半成品。
 
 ```
@@ -41,15 +44,19 @@ steps/
 ├── 03_ocr/            ③ 板书行 OCR
 │   ├── ocr_lines.py    ← 批量跑行图，产出 ocr.json
 │   └── ocr_paddle.py   ← PaddleOCR-VL-1.6 封装
-├── 04_refine/         ④ 精筛（水印 / 播放器 UI / 包含式重复）
+├── 04_pictures/       ④ 板书手绘图（程序未就位，run.sh 缺则跳过）
+│   └── extract_pictures.py ← 入口约定；见本文件夹 README
+├── 05_refine/         ⑤ 精筛（水印 / 播放器 UI / 包含式重复）
 │   └── refine_lines.py
-├── 05_tuneOcrAsr/     ⑤ OCR/ASR 调优（程序未就位，run.sh 缺则跳过）
+├── 06_tuneOcrAsr/     ⑥ OCR/ASR 调优（程序未就位，run.sh 缺则跳过）
 │   └── tune_ocr_asr.py ← 入口约定；见本文件夹 README
-├── 06_tier1_tex/      ⑥ 档1：确定性素材稿（不用 LLM）
+├── 07_tier1_tex/      ⑦ 档1：确定性素材稿（不用 LLM）
 │   └── build_tex.py    ← 硬切检测 + 片段划分 + 板书写 ASR 配对 → notes.tex
-└── 07_tier2_llm/      ⑦ 档2：本地 LLM 写成真笔记
-    ├── polish_tex.py   ← 逐片段调 llama-server，结构校验 + 覆盖率统计
-    └── prompts/        ← system / user prompt 模板（改 prompt 不用碰代码）
+├── 08_tier2_llm/      ⑧ 档2：本地 LLM 写成真笔记
+│   ├── polish_tex.py   ← 逐片段调 llama-server，结构校验 + 覆盖率统计
+│   └── prompts/        ← system / user prompt 模板（改 prompt 不用碰代码）
+└── 09_test/           评测算法（**不在 run.sh 里**）
+    └── 针对 step1–8 各建一份，只测性能、不干扰主流程
 ```
 
 各步的运行目标（点进去看）：
@@ -60,10 +67,12 @@ steps/
 | [`01_board_lines/README.md`](01_board_lines/README.md) | 把整片出现过的板书行逐行切出来并标上最早出现时刻 |
 | [`02_asr/README.md`](02_asr/README.md) | 语音转成**带时间戳**的文字，术语要准 |
 | [`03_ocr/README.md`](03_ocr/README.md) | 每行板书图识别成文字，按 `id` 与行表对齐 |
-| [`04_refine/README.md`](04_refine/README.md) | 删掉水印/播放器 UI/重复行，只留真板书 |
-| [`05_tuneOcrAsr/README.md`](05_tuneOcrAsr/README.md) | 校正 OCR/ASR 两路证据，削幻觉、标冲突（程序待实现） |
-| [`06_tier1_tex/README.md`](06_tier1_tex/README.md) | 板书 + 讲解按时间拼成确定性素材稿，并缓存硬切点 |
-| [`07_tier2_llm/README.md`](07_tier2_llm/README.md) | 逐片段交给本地 LLM，写成能读的真笔记 |
+| [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（函数图像/数轴/几何图），单独切出来当插图（程序待实现） |
+| [`05_refine/README.md`](05_refine/README.md) | 删掉水印/播放器 UI/重复行，只留真板书 |
+| [`06_tuneOcrAsr/README.md`](06_tuneOcrAsr/README.md) | 校正 OCR/ASR 两路证据，削幻觉、标冲突（程序待实现） |
+| [`07_tier1_tex/README.md`](07_tier1_tex/README.md) | 板书 + 讲解按时间拼成确定性素材稿，并缓存硬切点 |
+| [`08_tier2_llm/README.md`](08_tier2_llm/README.md) | 逐片段交给本地 LLM，写成能读的真笔记 |
+| [`09_test/README.md`](09_test/README.md) | 给 step1–8 各建一份评测算法，量性能且不干扰主流程 |
 
 ## 数据流
 
@@ -75,13 +84,20 @@ video
   │
   └─(3) ocr_lines ─────────→ ocr.json（按 id join lines.json）
         │
-        (4) refine_lines ──→ 删掉水印/UI/重复行（审计信息留在 lines.json）
+        (4) extract_pictures → pictures/fig_XXXX.png + pictures.json（手绘图）
         │
-        (5) build_tex ─────→ cuts.json（硬切点，缓存）+ notes.tex（档1）
+        (5) refine_lines ──→ 删掉水印/UI/重复行（审计信息留在 lines.json）
         │
-        (6) polish_tex ────→ notes2.tex + llm_raw/（每段 prompt 与裸输出）
+        (6) tune_ocr_asr ──→ 校正 ocr.json / asr.json（削幻觉、标冲突）
+        │
+        (7) build_tex ─────→ cuts.json（硬切点，缓存）+ notes.tex（档1）
+        │
+        (8) polish_tex ────→ notes2.tex + llm_raw/（每段 prompt 与裸输出）
                              └→ tectonic → build2/notes2.pdf
 ```
+
+> (4)(6) 是**可选步骤**：它们不产出下游必需的文件，入口程序不存在时
+> `run.sh` 打印提示并跳过。全部跑完的编排见 `../run.sh`。
 
 ## 约定
 

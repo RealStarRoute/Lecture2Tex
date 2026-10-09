@@ -80,7 +80,7 @@ python steps/03_ocr/ocr_paddle.py 板书.jpg --task formula   # 单图自测
 
 实测：`5.mp4` 110 行 / 3807 字 / 500 秒。模型加载约 20 秒（第一张图 20.3s），之后约 1s/张。
 
-## ⚠️ 必须在第 4 步（精筛）之前跑
+## ⚠️ 必须在第 5 步（精筛）之前跑
 
 `refine_lines.py` 的**包含关系去重**要用 **OCR 文本算相似度**（`text_sim`）。
 没有 `ocr.json`，那一步的判据就缺一半。
@@ -107,4 +107,4 @@ python steps/03_ocr/ocr_paddle.py 板书.jpg --task formula   # 单图自测
 ## 相关
 
 - `../../experience.md` §7.2
-- 下一步：`../04_refine/`
+- 下一步：`../04_pictures/`（板书手绘图，**可选步骤**）→ `../05_refine/`（精筛）
