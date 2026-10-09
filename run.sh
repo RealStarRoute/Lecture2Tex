@@ -21,7 +21,47 @@
 #   TECTONIC  tectonic 路径（默认解析 ~/bin/tectonic → /tmp/tectonic）
 #   SKIP      逗号分隔要跳过的步骤，例如 SKIP=2,4
 #   START_LLM =1 时自动拉起 llama-server（跑档2 前）
+#   KEEP_LLM  =1 时跑完**不关** llama-server（连续做实验时留着，省十几秒加载）
 set -euo pipefail
+
+# ─────────────────────────────────────────────── llama-server 生命周期
+# 以前是「只起不关」：跑完档2 那个 8G 显存的进程一直挂着。后果很实际 ——
+# 显存被占着，下一次跑第①步的 YOLOE/DBNet 没显存可用。
+# 补上关闭，但**只关自己拉起的那个进程**。
+#
+# ⚠️ 这里踩过一个真实的坑，别再改回去：
+#    第一版用的是 `pkill -x llama-server`。它的语义是**杀掉所有**同名进程 ——
+#    于是把用户自己在 8099 端口开的两个调试服务一起杀了（实测发生）。
+#    「只关自己拉起的」用 pkill 根本做不到，必须**记下自己的 PID 再按 PID 杀**。
+LLM_STARTED=0
+LLM_PID=""
+
+# 判断 PID 是否**活着**。/proc 条目存在 ≠ 活着：正在退出的进程和僵尸进程
+# 都有 /proc 条目，而且对僵尸发 SIGKILL 也没用（它已经死了）。
+# 所以要读 /proc/<pid>/stat 的第 3 个字段看状态，Z 就是僵尸。
+_llm_alive() {
+  [ -n "${1:-}" ] && [ -d "/proc/$1" ] || return 1
+  [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != "Z" ]
+}
+
+_cleanup_llm() {
+  if [ "$LLM_STARTED" = "1" ] && [ -n "$LLM_PID" ] && [ "${KEEP_LLM:-0}" != "1" ]; then
+    echo "关闭 llama-server（PID $LLM_PID，本次由 run.sh 拉起；KEEP_LLM=1 可保留）"
+    kill "$LLM_PID" 2>/dev/null || true
+    for _ in $(seq 1 40); do               # 最多等 20s，别让下一步抢不到显存
+      _llm_alive "$LLM_PID" || break
+      sleep 0.5
+    done
+    if _llm_alive "$LLM_PID"; then         # SIGTERM 不理会时兜底
+      echo "  SIGTERM 未退出，改用 SIGKILL"
+      kill -9 "$LLM_PID" 2>/dev/null || true
+      sleep 1
+    fi
+  fi
+}
+# EXIT 覆盖正常结束与 `exit 1`；INT/TERM 覆盖 Ctrl-C。trap 里再判一次标志，
+# 所以重复触发也无害。
+trap _cleanup_llm EXIT INT TERM
 
 V=${1:?用法: ./run.sh <工作目录> <视频文件名>}
 NAME=${2:?用法: ./run.sh <工作目录> <视频文件名>}
@@ -158,10 +198,15 @@ if ! skip 6; then
   if [[ "${START_LLM:-0}" == "1" ]]; then
     curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok || {
       echo "拉起 llama-server…"
-      ( cd "$HOME/llm" && nohup ./bin13/llama-b11382/llama-server \
+      # `exec` 让子 shell **被 llama-server 取代**，这样 $! 就是服务自己的 PID。
+      # 有了 PID 才能只关自己拉起的那个（用 pkill 会误杀别人的服务，见文件顶部）。
+      ( cd "$HOME/llm" && exec nohup ./bin13/llama-b11382/llama-server \
           -m models/Qwen3-8B-Q4_K_M.gguf --host 127.0.0.1 --port 8080 \
           -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja -a qwen3-8b \
-          > logs/server.log 2>&1 & )
+          > logs/server.log 2>&1 ) &
+      LLM_PID=$!
+      # 记下「是我们拉起的」，退出时才好决定要不要关（见文件顶部的 trap）
+      LLM_STARTED=1
       for _ in $(seq 1 60); do
         curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok && break
         sleep 3

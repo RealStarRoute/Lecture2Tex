@@ -330,6 +330,13 @@ def main(argv=None) -> int:
                     help="局部变化触发补帧的比例阈值（默认 0.10）")
     ap.add_argument("--fuse-board", action=argparse.BooleanOptionalAction,
                     default=True, help="每块导出去人物板面融合图（默认开）")
+    # 逐帧 ECC 迭代次数，直接决定第①步的耗时。
+    # 实测 200→30：单帧 447→129 ms（省 71%），全片 data/5 第①步 18:52→12:53（省 32%）。
+    # ⚠️ 但不是零代价：232 张行图里 1 张（0.43%）因「挑最清晰帧」的近似平局被翻转
+    #    而 OCR 变差（详见 board_timeline.py::ecc_align 的 docstring）。
+    # 暴露出来是为了复现旧行为、以及做对照实验；它会进缓存指纹，改了会重跑对应块。
+    ap.add_argument("--ecc-iters", type=int, default=30, metavar="N",
+                    help="ECC 最大迭代次数（默认 30；旧行为 200，慢 3.5 倍）")
     ap.add_argument("--line-method", choices=["dbnet", "morph"], default="dbnet",
                     help="行检测方法；缺少 DBNet 权重时可用 morph")
     ap.add_argument("--no-yolo", action="store_true",
@@ -426,6 +433,7 @@ def main(argv=None) -> int:
              "--adaptive-min-frames", str(args.adaptive_min_frames),
              "--adaptive-change-fraction", str(args.adaptive_change_fraction),
              "--fuse-board" if args.fuse_board else "--no-fuse-board",
+             "--ecc-iters", str(args.ecc_iters),
              "--polarity", args.polarity,
              "--panels", str(args.panels),
              "--person-filter", str(args.person_filter),

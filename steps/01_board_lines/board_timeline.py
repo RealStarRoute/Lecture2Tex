@@ -117,8 +117,26 @@ def to_gray_small(frame: np.ndarray, work_width: int) -> np.ndarray:
     return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
-def ecc_align(ref_gray: np.ndarray, gray: np.ndarray, motion: str, iters: int = 200):
-    """把 gray 对齐到 ref_gray。返回 (warp 2x3, dx, dy, 角度)。"""
+def ecc_align(ref_gray: np.ndarray, gray: np.ndarray, motion: str, iters: int = 30):
+    """把 gray 对齐到 ref_gray。返回 (warp 2x3, dx, dy, 角度)。
+
+    iters 默认 30（旧行为 200）。**实测（852x480，真实链路尺寸）**：
+
+        单帧耗时   200 次 447 ms  →  30 次 129 ms   （省 71%，3.46x）
+        平移量差   中位 0.000 px，最大 0.026 / 0.053 px
+        对齐后图像 灰度差中位 0.000，最大 0.077/255
+
+    真实全片 data/5 端到端：第①步 **18:52 → 12:53（省 32%）**。
+
+    ⚠️ 但**不是零代价**，别把它当纯优化：
+        232 张行图里 230 张逐字节相同；**1 张（0.43%）OCR 变差**——
+        `g(x)) 包含在f的定义域内` 变成 `包含在于的定义域内`（丢了 `g(x))`，
+        f 认成 于）。原因是本文件会「逐行挑最清晰帧」，亚像素对齐差异翻转了
+        两张近似并列候选帧的胜负，于是裁了另一帧。
+        已用「同一批图 OCR 跑 3 次」做对照，确认 OCR 本身是确定性的，
+        所以这个差异确实由 ECC 引起，不是噪声。
+        要复现旧行为：--ecc-iters 200。
+    """
     motion_map = {
         "translation": cv2.MOTION_TRANSLATION,
         "euclidean": cv2.MOTION_EUCLIDEAN,
@@ -877,6 +895,17 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--work-width", type=int, default=1280, help="工作分辨率宽度（默认 1280）")
     ap.add_argument("--motion", default="euclidean",
                     choices=["translation", "euclidean", "affine"], help="ECC 运动模型")
+    # ⚠️ ECC 迭代次数：**逐帧调用**，是本步最热的循环之一。
+    #    实测（852x480，真实链路尺寸，euclidean）：200 次 → 447 ms/帧，
+    #    30 次 → 129 ms/帧（省 71%），平移量中位差 0.000 px。
+    #    老代码一直用 200，是白等 —— 200 次迭代没有换来任何精度。
+    #    全片 data/5 第①步 18:52 → 12:53（省 32%）。
+    #    ⚠️ 但不是零代价：232 张行图里 1 张（0.43%）因为「挑最清晰帧」的近似
+    #       平局被翻转而 OCR 变差（详见 ecc_align 的 docstring）。
+    #    默认调到 30；要复现旧行为用 --ecc-iters 200。
+    #    注意它会进 board_lines_batch 的缓存指纹（在外层 extra 里），改了就重跑对应块。
+    ap.add_argument("--ecc-iters", type=int, default=30, metavar="N",
+                    help="ECC 最大迭代次数（默认 30；旧行为 200，慢 3.5 倍且几乎无差）")
     ap.add_argument("--outdir", default="board_tl_out", help="输出目录")
     ap.add_argument("--chunk-list", default=None, metavar="JSON",
                     help="批处理模式：一个 JSON 文件，内容是 "
@@ -1063,7 +1092,7 @@ def run(args) -> int:
     used_ecc_fallback = 0
 
     for g in grays_small:
-        warp, dx, dy, ang = ecc_align(ref, g, args.motion)
+        warp, dx, dy, ang = ecc_align(ref, g, args.motion, iters=args.ecc_iters)
         if abs(dx) > 1e6 or abs(dy) > 1e6:
             used_ecc_fallback += 1
         a = cv2.warpAffine(g, warp, (ww, hh),

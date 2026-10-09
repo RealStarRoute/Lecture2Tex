@@ -39,10 +39,49 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+
+def provenance_line(explicit: str | None = None) -> str:
+    r"""生成页脚那一行：这份讲义是谁、什么时候、从哪次提交生成的。
+
+    为什么值得印在 PDF 上
+    ---------------------
+    这份 PDF 会脱离仓库流传（发给同学、交比赛材料）。出问题时最常见的问题是
+    「这是哪一版代码、什么参数跑的」——不印上去就只能靠猜。印一行极小的灰字，
+    读者不被打扰，但可追溯。
+
+    ⚠️ 这一行**刻意用纯 ASCII**，理由不是懒惰：
+      实测本项目产出的 PDF **中文全都不可搜索**（见下方 DEFECT 说明），因为
+      ctex 默认的 Fandol 中文字体是以 `/Identity-H` 嵌入的 Type0 字体，
+      **字体字典里没有 `/ToUnicode` 键**（pypdf 实测：FandolSong 的键只有
+      /BaseFont /DescendantFonts /Encoding /Subtype /Type，没有 /ToUnicode）。
+      后果：读者能看到中文，但**搜索、复制、无障碍朗读全都拿不到文字**。
+      试过两种修法都不行（bundle 里换 HaranoAji 同样无 ToUnicode；
+      `\XeTeXgenerateactualtext=1` 也无效）。
+      所以出处行用 ASCII —— 至少这一行的信息还能被 grep 到。
+      彻底修复需要换 LuaLaTeX 或后处理注入 ToUnicode CMap，见 docs 待办。
+    """
+    if explicit:
+        return explicit
+    bits: list[str] = []
+    try:
+        r = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]),
+                            "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+        c = r.stdout.strip()
+        if c:
+            bits.append("commit " + c)
+    except Exception:
+        pass                       # 没有 git 命令行也照样出稿，只是少一段
+    bits.append("offline build (local LLM, no cloud)")
+    bits.append(time.strftime("%Y-%m-%d %H:%M"))
+    return " | ".join(bits)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # ① 硬切检测 —— 用切点划分「屏幕片段」
@@ -452,13 +491,24 @@ def assign_segments(lines: list[dict], cuts: list[float], duration: float,
     return merged
 
 
-def build_document(segments, asr, meta, asr_mode: str = "quote") -> str:
+def build_document(segments, asr, meta, asr_mode: str = "quote",
+                   provenance: str | None = None) -> str:
     L: list[str] = []
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")
+    # 出处页脚：极小的灰字，每页底部一行，读者几乎看不见，但 PDF 一旦脱离
+    # 仓库流传，靠它才能回答「这是哪版代码、什么时候生成的」。
+    # ⚠️ 这里必须用 fancyhdr 而不是 \fancyfoot 之类的裸命令；ctexart 本身不带
+    #    页脚定制能力。headrule 关掉，避免多出一条横线改变版面。
+    L.append(r"\usepackage{fancyhdr}")
+    L.append(r"\pagestyle{fancy}")
+    L.append(r"\fancyhf{}")
+    L.append(r"\renewcommand{\headrulewidth}{0pt}")
+    L.append(r"\fancyfoot[C]{\tiny\color{gray} %s}"
+             % _esc_text(provenance or provenance_line()))
     L.append(r"\newtheorem{definition}{定义}[section]")
     L.append(r"\newtheorem{theorem}{定理}[section]")
     L.append(r"\title{%s}" % _esc_text(meta["title"]))
@@ -516,6 +566,8 @@ def main(argv=None) -> int:
     ap.add_argument("--title", default=None, help="文档标题")
     ap.add_argument("--merge-gap", type=float, default=60.0,
                     help="时间上相隔多少秒内的「带编号片段」合并成一节（默认 60）")
+    ap.add_argument("--provenance", default=None,
+                    help="覆盖 PDF 页脚的出处文字（默认自动取 git commit + 时间）")
     args = ap.parse_args(argv)
 
     d = Path(args.data_dir)
@@ -567,7 +619,8 @@ def main(argv=None) -> int:
     segments = assign_segments(lines, cuts, duration, gap=args.merge_gap)
     title = args.title or "高等数学 2.0 · 第一讲（%s）" % d.name
     src = build_document(segments, asr["segments"],
-                         {"title": title}, args.asr_mode)
+                         {"title": title}, args.asr_mode,
+                         provenance=args.provenance)
 
     out = Path(args.out) if args.out else (d / "notes.tex")
     out.write_text(src, encoding="utf-8")

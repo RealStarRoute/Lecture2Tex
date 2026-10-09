@@ -2518,6 +2518,48 @@ python eval/repeat_tier2.py data/5 --runs 3 --context-noise 3 \
 - **不做符号计算验证**：推导顺序天然在时间轴里，靠时间戳接地，不靠 SymPy。
 - 首次编译 / 首次下载模型需要联网；之后 `offline_check.sh` 可验证断网可跑
   （唯一例外是 tectonic 的宏包缓存要先联网预热一次，见 §16.3）。
+- ⚠️ **产出的 PDF 中文不可搜索 / 不可复制**（已确认，修法未找到）。读者能看到
+  中文，但搜索、复制、无障碍朗读拿到的全是乱码 —— 一份学习讲义不能搜索是实际
+  问题。根因与已试过的修法见下面 §22.1，换 TeX 引擎前不要在这上面重复花时间。
+
+### 22.1 PDF 中文不可搜索（已确认的缺陷）
+
+**现象**：`data/5/build/notes.pdf` 用文本提取器读，中文全是乱码，数字和英文正常：
+
+```
+第2页提取到的汉字数: 0
+样本: '75–80s္ᄸહඪ଻,୭৯'      ← 本该是中文
+```
+
+`data/6/build2/notes2.pdf` 一样。**不是某一版的问题，是这条链路产出的每份 PDF。**
+
+**根因（结构性证据，不是提取器的锅）**：ctex 默认的 Fandol 中文字体是以
+`/Identity-H` 嵌入的 Type0 字体，**字体字典里根本没有 `/ToUnicode` 键**：
+
+```
+/F1  /IHAIZV+FandolSong-Regular-Identity-H  Subtype=/Type0  ToUnicode=❌ 无
+     ── 该字体字典的全部键 ──
+     /BaseFont /DescendantFonts /Encoding /Subtype /Type
+```
+
+同文档里 `LMRoman*` / `CM*`（拉丁、数学）**都有** ToUnicode，所以只有中文坏。
+
+**已试过、都无效的修法**（别重复）：
+
+| 试法 | 结果 |
+|---|---|
+| 换成 bundle 里的 `HaranoAjiMincho-Regular.otf` | 同样无 ToUnicode，提取仍是 0 汉字 |
+| `\XeTeXgenerateactualtext=1` | 无效（pymupdf 只提出 5 个乱码字） |
+
+**为什么没继续修**：tectonic 只用 XeTeX，而 XeTeX 对这些 OTF CJK 字体不生成
+ToUnicode；系统里 `fc-list :lang=zh` **一个中文字体都没有**，bundle 里也只有
+Fandol 与 HaranoAji 两家（都是 OTF）。可行的路子只有 —— 换 LuaLaTeX（会生成
+ToUnicode），或写后处理把 ToUnicode CMap 注入 PDF（要解开 Identity-H 的
+GID→Unicode 反查）。两条都是独立工程量，**不在当前迭代范围内**。
+
+**已做的缓解**：PDF 页脚的出处行**刻意用纯 ASCII**（`commit xxx | offline build | 时间`），
+所以至少「这份 PDF 是哪版代码产的」还能被 grep 到 —— 见
+`steps/05_tier1_tex/build_tex.py::provenance_line()`。
 
 ---
 

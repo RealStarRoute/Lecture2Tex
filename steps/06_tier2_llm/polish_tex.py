@@ -68,7 +68,7 @@ def find_tectonic() -> str:
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "steps" / "05_tier1_tex"))
 from build_tex import (  # noqa: E402
-    assign_segments, check_tex, detect_cuts, ocrmix_to_tex,
+    assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -312,6 +312,12 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{geometry}
 \geometry{margin=2.5cm}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[C]{\tiny\color{gray} %(provenance)s}
 \newtheorem{definition}{定义}[section]
 \newtheorem{theorem}{定理}[section]
 \title{%(title)s}
@@ -370,6 +376,8 @@ def main(argv=None) -> int:
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.2)
     ap.add_argument("--title", default=None)
+    ap.add_argument("--provenance", default=None,
+                    help="覆盖 PDF 页脚的出处文字（默认自动取 git commit + 时间）")
     ap.add_argument("--prompt-file", default=str(DEFAULT_PROMPT_FILE),
                     help="prompt 文件（默认 steps/06_tier2_llm/prompts/notes.zh.txt）")
     ap.add_argument("--show-prompt", action="store_true",
@@ -465,7 +473,8 @@ def main(argv=None) -> int:
     title = args.title or "高等数学 2.0 · 第一讲（%s）" % d.name
     out = Path(args.out) if args.out else (d / "notes2.tex")
     L = [PREAMBLE % {"title": title,
-                     "author": "档 2：%s 生成" % args.model}]
+                     "author": "档 2：%s 生成" % args.model,
+                     "provenance": provenance_line(args.provenance)}]
     for seg, body in bodies:
         # section 标题由模型在第一行给出（脚本加时间戳当标题很难看，
         # 而且"这一节讲什么"只有模型知道）
