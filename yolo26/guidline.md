@@ -1,3 +1,6 @@
+> 📌 **状态说明**：本文是**参考存档**，**不作为当前施工依据**。
+> 当前权威任务清单是 `方案-挑战杯版.md` §5（12 项路线图）。
+> 与第 1 项「融帧截图算法重构（板书书写完成检测、自动追踪黑板）」相关，仅供思路参考。
 
 
 [YOLO 系列介绍 - PyImageSearch](https://pyimagesearch.com/2022/04/04/introduction-to-the-yolo-family/)

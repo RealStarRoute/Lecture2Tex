@@ -83,9 +83,9 @@ else
 fi
 
 # prompt 文件（档2 现在从外部读，缺了直接跑不了）
-[ -f steps/06_tier2_llm/prompts/notes.zh.txt ] \
-  && ok "prompt 文件 steps/06_tier2_llm/prompts/notes.zh.txt" \
-  || bad "缺 steps/06_tier2_llm/prompts/notes.zh.txt —— 档2 会直接退出"
+[ -f steps/08_tier2_llm/prompts/notes.zh.txt ] \
+  && ok "prompt 文件 steps/08_tier2_llm/prompts/notes.zh.txt" \
+  || bad "缺 steps/08_tier2_llm/prompts/notes.zh.txt —— 档2 会直接退出"
 
 command -v ffmpeg >/dev/null || [ -x ~/.local/bin/ffmpeg ] \
   && ok "ffmpeg" || bad "缺 ffmpeg"
@@ -224,12 +224,12 @@ echo
 echo "  ── 精筛与成稿（纯本地）──"
 
 [ -f "$V/lines.json" ] && run_t "refine_lines（cv2）" 600 "$TMP/rf.log" \
-  "$PY" $S/04_refine/refine_lines.py "$V" --video "$V"/*.mp4 --dry-run
+  "$PY" $S/05_refine/refine_lines.py "$V" --video "$V"/*.mp4 --dry-run
 
 if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
   CUTS=$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$V/cuts.json")
   run_t "build_tex（档1，纯标准库）" 600 "$TMP/bt.log" \
-    "$PY" $S/05_tier1_tex/build_tex.py "$V" --out "$TMP/n1.tex" --cuts "$CUTS"
+    "$PY" $S/07_tier1_tex/build_tex.py "$V" --out "$TMP/n1.tex" --cuts "$CUTS"
 else
   skip "build_tex（缺 lines.json / cuts.json）"
 fi
@@ -267,7 +267,7 @@ if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
     if [ \$READY -ne 1 ]; then
       echo 'LLM 起不来（等了 180s）'; tail -5 '$TMP/llm.log'; kill \$LLM 2>/dev/null; exit 3
     fi
-    $PY $S/06_tier2_llm/polish_tex.py '$V' --out '$TMP/n2.tex' --cuts '$CUTS' \
+    $PY $S/08_tier2_llm/polish_tex.py '$V' --out '$TMP/n2.tex' --cuts '$CUTS' \
       --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
     RC=\$?
     # 关掉 LLM：SIGTERM → 等它真的走 → 兜底 SIGKILL。

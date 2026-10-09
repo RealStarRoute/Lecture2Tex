@@ -172,7 +172,7 @@ class Ctx:
         """解析输入路径。
 
         ⚠️ 这里踩过一个**会静默漏跑的**坑：`inputs` 里写相对路径时，一律按
-        「相对工作目录」拼，于是 `"steps/06_tier2_llm/prompts/notes.zh.txt"`
+        「相对工作目录」拼，于是 `"steps/08_tier2_llm/prompts/notes.zh.txt"`
         被拼成 `data/5/steps/...` —— 不存在 → 哈希恒为 MISSING →
         **改 prompt 完全不会让第⑥步失效**，而界面上显示「指纹未变，跳过」。
         产出是旧的、提示是绿的，最难查的一类 bug。
@@ -267,14 +267,14 @@ def build_steps() -> list[Step]:
     # ④ 就地删行、就地删图 —— 所以 inputs 为空，靠 from_steps 代表输入
     steps.append(Step(
         sid="4", name="精筛（水印 / UI / 重复）",
-        code=["steps/04_refine/refine_lines.py"],
+        code=["steps/05_refine/refine_lines.py"],
         inputs=[], from_steps=["1", "3"],
         params={"prune": True},
         outputs=[],                       # 就地改写，没有独立产物
         # 就地改写的步骤没有独立产物，只能看它留在 lines.json 里的审计字段 ——
         # refine_lines --prune 会把参数和 n_kept 写进 lines.json 的 "refine"。
         evidence=lambda c: _has_refine_audit(c),
-        cmds=lambda c: [([c.py, "-u", str(S / "04_refine/refine_lines.py"),
+        cmds=lambda c: [([c.py, "-u", str(S / "05_refine/refine_lines.py"),
                           str(c.workdir), "--video", str(c.video), "--prune"], {})],
     ))
 
@@ -286,24 +286,24 @@ def build_steps() -> list[Step]:
     #    比漏跑更难察觉。
     steps.append(Step(
         sid="5a", name="算硬切点（重扫全片帧，慢）",
-        code=["steps/05_tier1_tex/build_tex.py"],
+        code=["steps/07_tier1_tex/build_tex.py"],
         inputs=[], from_steps=[],
         params={},
         outputs=["cuts.json"],
         slow=True,
-        cmds=lambda c: [([c.py, "-u", str(S / "05_tier1_tex/build_tex.py"),
+        cmds=lambda c: [([c.py, "-u", str(S / "07_tier1_tex/build_tex.py"),
                           str(c.workdir), "--out", str(c.workdir / "notes.tex")], {})],
     ))
 
     # ⑤b 用切点生成 notes.tex 并编译（秒级）
     steps.append(Step(
         sid="5b", name="档1 成稿 + 编译",
-        code=["steps/05_tier1_tex/build_tex.py"],
+        code=["steps/07_tier1_tex/build_tex.py"],
         inputs=["lines.json", "ocr.json", "asr.json", "cuts.json"], from_steps=["4", "5a"],
         params={"out": "notes.tex"},
         outputs=["notes.tex", "build/notes.pdf"],
         cmds=lambda c: [
-            ([c.py, "-u", str(S / "05_tier1_tex/build_tex.py"), str(c.workdir),
+            ([c.py, "-u", str(S / "07_tier1_tex/build_tex.py"), str(c.workdir),
               "--out", str(c.workdir / "notes.tex"), "--cuts", c.cuts_arg()], {}),
             (["mkdir", "-p", str(c.workdir / "build")], {}),
             ([c.tectonic, "-X", "compile", str(c.workdir / "notes.tex"),
@@ -313,14 +313,14 @@ def build_steps() -> list[Step]:
 
     steps.append(Step(
         sid="6", name="档2：本地 LLM 生成笔记",
-        code=["steps/06_tier2_llm/polish_tex.py"],
+        code=["steps/08_tier2_llm/polish_tex.py"],
         inputs=["asr.json", "ocr.json", "lines.json", "cuts.json",
-                "@steps/06_tier2_llm/prompts/notes.zh.txt"],
+                "@steps/08_tier2_llm/prompts/notes.zh.txt"],
         from_steps=["4", "5b"],
         params={"out": "notes2.tex", "compile": True},
         outputs=["notes2.tex", "build2/notes2.pdf"],
         slow=True,
-        cmds=lambda c: [([c.py, "-u", str(S / "06_tier2_llm/polish_tex.py"),
+        cmds=lambda c: [([c.py, "-u", str(S / "08_tier2_llm/polish_tex.py"),
                           str(c.workdir), "--out", str(c.workdir / "notes2.tex"),
                           "--cuts", c.cuts_arg(), "--compile"], {})],
     ))
@@ -458,8 +458,8 @@ def provenance(ctx: Ctx) -> dict:
         "py_executable": ctx.py,
         "platform": f"{platform.system()} {platform.release()}",
         "models": models,
-        "prompt_sha256": (sha256_file(S / "06_tier2_llm/prompts/notes.zh.txt")
-                          if (S / "06_tier2_llm/prompts/notes.zh.txt").exists() else None),
+        "prompt_sha256": (sha256_file(S / "08_tier2_llm/prompts/notes.zh.txt")
+                          if (S / "08_tier2_llm/prompts/notes.zh.txt").exists() else None),
     }
 
 
