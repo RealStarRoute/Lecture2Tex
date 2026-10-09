@@ -108,6 +108,9 @@ class Step:
     name: str
     #: 本步**读取**的文件/目录（内容哈希）。就地改写的产物不要放这里！
     inputs: list[str] = field(default_factory=list)
+    #: 本步**自己的代码**（仓库相对路径）。改了代码就必须重跑 —— 指纹只看输入
+    #: 的活，「我修了 refine_lines 的 bug、重跑一下」会被判「没变」而跳过。
+    code: list[str] = field(default_factory=list)
     #: 把这几步的指纹折进本步指纹（用于「上游产物被本步就地改写」的场合）
     from_steps: list[str] = field(default_factory=list)
     #: 影响结果但不在文件内容里的参数
@@ -139,6 +142,11 @@ class Step:
         for rel in self.inputs:
             h.update(rel.encode())
             h.update(hash_path(ctx.resolve(rel)).encode())
+        # 本步自己的代码也进指纹：改了脚本就该重跑，哪怕输入一个字节没动。
+        # 少了这一项，「我修了 bug、重跑一下」会静默跳过 —— 最难发现的一类错误。
+        for rel in self.code:
+            h.update(("code:" + rel).encode())
+            h.update(hash_path(ctx.resolve("@" + rel)).encode())
         for up in self.from_steps:
             h.update(f"up:{up}:{done.get(up, {}).get('key', 'NONE')}".encode())
         # 视频指纹：用**内容哈希**，不用 mtime。
@@ -213,6 +221,14 @@ def build_steps() -> list[Step]:
 
     steps.append(Step(
         sid="1", name="抽板书行（最慢）",
+        code=["steps/01_board_lines/board_lines_batch.py",
+              "steps/01_board_lines/board_timeline.py",
+              "steps/01_board_lines/detect_board.py",
+              "steps/01_board_lines/adaptive_frames.py",
+              "steps/01_board_lines/board_fusion.py",
+              "steps/01_board_lines/video_sampling.py",
+              "steps/01_board_lines/weights.py",
+              "steps/01_board_lines/pyenv.py"],
         inputs=[], from_steps=[],
         params={"chunk": 50, "frames": 30, "outdir": W},
         outputs=["lines.json", "lines"],
@@ -224,6 +240,7 @@ def build_steps() -> list[Step]:
 
     steps.append(Step(
         sid="2", name="ASR 转写",
+        code=["steps/02_asr/asr_whisper.py"],
         # 热词表改了就重转：它的内容直接决定这次转写的输出
         inputs=["@steps/02_asr/hotwords-default.txt"],
         # 参数依赖上下文：HOTWORDS 环境变量给的值不在任何文件里，必须进指纹，
@@ -240,6 +257,7 @@ def build_steps() -> list[Step]:
 
     steps.append(Step(
         sid="3", name="OCR 板书行",
+        code=["steps/03_ocr/ocr_lines.py", "steps/03_ocr/ocr_paddle.py"],
         inputs=["lines.json", "lines"], from_steps=["1"],
         params={"image_source": "fused"},
         outputs=["ocr.json"],
@@ -249,6 +267,7 @@ def build_steps() -> list[Step]:
     # ④ 就地删行、就地删图 —— 所以 inputs 为空，靠 from_steps 代表输入
     steps.append(Step(
         sid="4", name="精筛（水印 / UI / 重复）",
+        code=["steps/04_refine/refine_lines.py"],
         inputs=[], from_steps=["1", "3"],
         params={"prune": True},
         outputs=[],                       # 就地改写，没有独立产物
@@ -267,6 +286,7 @@ def build_steps() -> list[Step]:
     #    比漏跑更难察觉。
     steps.append(Step(
         sid="5a", name="算硬切点（重扫全片帧，慢）",
+        code=["steps/05_tier1_tex/build_tex.py"],
         inputs=[], from_steps=[],
         params={},
         outputs=["cuts.json"],
@@ -278,6 +298,7 @@ def build_steps() -> list[Step]:
     # ⑤b 用切点生成 notes.tex 并编译（秒级）
     steps.append(Step(
         sid="5b", name="档1 成稿 + 编译",
+        code=["steps/05_tier1_tex/build_tex.py"],
         inputs=["lines.json", "ocr.json", "asr.json", "cuts.json"], from_steps=["4", "5a"],
         params={"out": "notes.tex"},
         outputs=["notes.tex", "build/notes.pdf"],
@@ -292,6 +313,7 @@ def build_steps() -> list[Step]:
 
     steps.append(Step(
         sid="6", name="档2：本地 LLM 生成笔记",
+        code=["steps/06_tier2_llm/polish_tex.py"],
         inputs=["asr.json", "ocr.json", "lines.json", "cuts.json",
                 "@steps/06_tier2_llm/prompts/notes.zh.txt"],
         from_steps=["4", "5b"],
@@ -354,13 +376,16 @@ def plan(ctx: Ctx, steps: list[Step], manifest: dict, *, why: bool) -> list[dict
     #    哈希一个不存在的路径会恒得 "MISSING"，于是「改了它」永远不会让步骤失效，
     #    而界面显示「指纹未变，跳过」—— 产出是旧的、提示是绿的。这个坑真踩过
     #    （prompt 路径被按工作目录拼错），所以这里宁可吵。
-    dangling = [(st.sid, rel) for st in steps for rel in st.inputs
+    dangling = [(st.sid, rel, ctx.resolve(rel)) for st in steps for rel in st.inputs
                 if not ctx.resolve(rel).exists()]
+    # code 路径写错了同样会恒得 "MISSING"，所以一并报出来
+    dangling += [(st.sid, rel, ctx.resolve("@" + rel)) for st in steps for rel in st.code
+                 if not ctx.resolve("@" + rel).exists()]
     if dangling:
         print("\n⚠️  以下声明的输入不存在 —— 它们**不会**参与指纹，改了也不会触发重跑：")
-        for sid, rel in dangling:
-            print(f"      第{sid}步  {rel}   ->  {ctx.resolve(rel)}")
-        print("    （路径约定：'@' 开头相对仓库根，否则相对工作目录）\n")
+        for sid, rel, p in dangling:
+            print(f"      第{sid}步  {rel}   ->  {p}")
+        print("    （路径约定：'@' 开头相对仓库根，否则相对工作目录；code 一律相对仓库根）\n")
     for st in steps:
         prev = done.get(st.sid)
         # ⚠️ 关键：指纹要用**本轮刚算出来的**上游指纹，不能用清单里存的旧值。
