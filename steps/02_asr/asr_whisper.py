@@ -236,10 +236,23 @@ def _local_snapshot(model_id: str, required: str,
     return str(max(complete, key=lambda p: p.stat().st_mtime))
 
 
+# 短名 → HF 仓库的**例外表**。
+#
+# ⚠️ turbo 只有**第三方 CT2 转换版**：Systran 并不发布 turbo，
+# 按默认规则拼出来的 `Systran/faster-whisper-large-v3-turbo` 是 404
+# （2026-10-10 实测：本地只有 deepdml 那份，拼错名会直接联网失败）。
+_HF_REPO_ALIASES = {
+    "large-v3-turbo": "deepdml/faster-whisper-large-v3-turbo-ct2",
+    "turbo": "deepdml/faster-whisper-large-v3-turbo-ct2",
+}
+
+
 def _hf_repo_id(model_size: str) -> str:
     """把 "large-v3" 这类短名换成完整仓库名；已经是仓库名/路径的原样返回。"""
     if "/" in model_size:
         return model_size
+    if model_size in _HF_REPO_ALIASES:
+        return _HF_REPO_ALIASES[model_size]
     return f"Systran/faster-whisper-{model_size}"
 
 
@@ -438,8 +451,11 @@ class WhisperASR:
 
     参数
     ----
-    model_size : "large-v3"（默认，最准）| "large-v3-turbo"（快约 8 倍，质量接近）
+    model_size : "large-v3"（默认，最准）| "large-v3-turbo"
+                 （**实测快 3.5×、显存省 2.3×，召回持平**——见本目录 README）
                  | "medium" | "small" ...
+                 短名走 `_HF_REPO_ALIASES`；turbo 实际落在
+                 `deepdml/faster-whisper-large-v3-turbo-ct2`（Systran 不发布 turbo）。
     device     : "cuda" / "cpu"，默认自动
     compute_type : 默认 CUDA 用 float16、CPU 用 int8
     beam_size  : 默认 5。调到 1 更快但更差。
