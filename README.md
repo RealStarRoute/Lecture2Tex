@@ -50,13 +50,13 @@
 |---|---|---|
 | **0** | **获取优质的标注数据集** | ⬜ 待做（**真值目前只有 1 讲**） |
 | **1** | **融帧截图算法重构**（板书书写完成检测、自动追踪黑板） | 🟡 零件已有，**成品未做** |
-| **2** | **提取板书中的手绘图**（`includegraphics`/`tikz`） | ⬜ 待做（**板书图 100% 丢失**） |
+| **2** | **提取板书中的手绘图**（`includegraphics`/`tikz`） | ⬜ 待做（**板书图 100% 丢失**）；已留位 `steps/04_pictures/` |
 | **3** | **OCR：本地/API 可自选**（默认本地，防隐私泄露） | 🟡 本地已有；API 三候选已调研，见 `steps/00_env/MODELS.md` |
 | **4** | **ASR / turbo 性能比较** | 🟡 实测 **6.24×**（模型 3.09→1.62 GB），待补 hotwords 组合 |
 | **5** | **API 辅助的 OCR × ASR 互证互补算法** | ⬜ 待做（算法为主，LLM 只裁决歧义） |
 | **6** | **时间戳笔记** | 🟡 档1 有（时间桶覆盖 **90%**）；**档2 为 0——LLM 删光了** |
 | **7** | **调用 LLM 生成 tex、校验与编译** | 🟡 已跑通，**缺校验**；⚠️ 档2 公式保留率仅 **40.3%** |
-| **8** | **建立自检评测算法**（5 项指标） | 🟡 **1/5**（只有公式保真率在算），见 `eval/README.md` |
+| **8** | **建立自检评测算法**（5 项指标） | 🟡 **1/5**（只有公式保真率在算），见 `eval/README.md`；逐步骤评测留位 `steps/09_test/` |
 | **9** | **非 API 调用处的离线自检脚本** | ✅ **已有：12/12 通过** |
 | **10** | **前端网页版实现** | ⬜ 待做（⚠️ 合规边界待定） |
 | **11** | **与学姐的项目「北大问教-智能教学评估系统」深度融合** | ⬜ 待做（**先定接口再谈融合**） |
@@ -90,18 +90,21 @@
 | 文件夹 | 流程 | 什么时候看 |
 |---|---|---|
 | `steps/00_env/` | 环境自检 | 环境配好后先跑 `test_env.py` |
-| `steps/01_board_lines/` | ① 抽板书行 | `board_lines_batch.py` → `board_timeline.py` / `detect_board.py` |
+| `steps/01_wholeboard_capture/` | ① 整板捕获（写完一块板截一张图） | `board_lines_batch.py` → `board_timeline.py` / `detect_board.py`（**现状仍按行切**） |
 | `steps/02_asr/` | ② 语音转写 | `asr_whisper.py`（+ `hotwords-default.txt`） |
 | `steps/03_ocr/` | ③ 板书行 OCR | `ocr_lines.py` → `ocr_paddle.py` |
-| `steps/04_refine/` | ④ 精筛 | `refine_lines.py` |
-| `steps/05_tier1_tex/` | ⑤ 档1 素材稿 | `build_tex.py` |
-| `steps/06_tier2_llm/` | ⑥ 档2 LLM 笔记 | `polish_tex.py` + `prompts/` |
+| `steps/04_pictures/` | ④ 板书手绘图 | `extract_pictures.py`（**程序未就位**，`run.sh` 缺则跳过） |
+| `steps/05_refine/` | ⑤ 精筛 | `refine_lines.py` |
+| `steps/06_tuneOcrAsr/` | ⑥ OCR/ASR 调优 | `tune_ocr_asr.py`（**程序未就位**，`run.sh` 缺则跳过） |
+| `steps/07_tier1_tex/` | ⑦ 档1 素材稿 | `build_tex.py` |
+| `steps/08_tier2_llm/` | ⑧ 档2 LLM 笔记 | `polish_tex.py` + `prompts/` |
+| `steps/09_test/` | 评测算法（**不在 `run.sh` 里**） | 针对 step1–8 各建一份，只测性能、不干扰主流程 |
 
 **入口有三个**：
 
 | 入口 | 用途 |
 |---|---|
-| `./run.sh <工作目录> <视频>` | ⭐ **全链路一键跑**（六步串起来 + 起停本地 LLM） |
+| `./run.sh <工作目录> <视频>` | ⭐ **全链路一键跑**（八步串起来 + 起停本地 LLM） |
 | `python run_incremental.py <工作目录> --video <视频>` | ⭐ **增量重跑**：按内容指纹只跑变了的那几步。`--plan` 先看计划，`--adopt` 认账 |
 | `./offline_check.sh` | ⭐ **断网自检**：验证全本地链路不依赖网络（当前 **12/12 通过**） |
 
@@ -117,11 +120,11 @@
 | **`结构化输入与笔记生成.md`** | 做后端时看（**发什么给 LLM / 提示词 / 分块 / 接地验证**）——**当前关键路径** |
 | **`steps/03_ocr/ocr_paddle.py`** | **OCR 模块**（PaddleOCR-VL-1.6 封装）。✅ 已实测跑通，用法见 `experience.md` §7.2 |
 | **`steps/02_asr/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `experience.md` §7.1、§7.5 |
-| **`steps/01_board_lines/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `experience.md` §3.5 |
+| **`steps/01_wholeboard_capture/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `experience.md` §3.5 |
 | `archive/compose_board.py` | 🗄 **已归档**。早期方案：多帧时序累积把板拼干净、抹掉老师。已被 `board_timeline` 取代，见 `archive/README.md` |
 | `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。已被 `board_lines_batch` 取代，见 `archive/README.md` |
 | `archive/segment_board.py` | 🗄 **已归档**。早期方案：按内容切段。已被 `board_lines_batch` 取代，见 `archive/README.md` |
-| **`steps/01_board_lines/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
+| **`steps/01_wholeboard_capture/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
 | **`archive/`** | 🗄 已归档的早期探索代码 + `已清理的临时数据.md`（删掉了哪些 `data/` 子目录、为什么、能否重建） |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
 | **`eval/repeat_tier2.py`** | ⭐ **档1→档2 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `experience.md` §20 |

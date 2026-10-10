@@ -13,7 +13,7 @@
 | 步骤 | 对应路线图项 |
 |---|---|
 | `00_env/` | **第 9 项** 非 API 调用处的离线自检脚本 ✅ 已有 |
-| `01_board_lines/` | **第 1 项** 融帧截图算法重构（书写完成检测、自动追踪黑板） |
+| `01_wholeboard_capture/` | **第 1 项** 融帧截图算法重构（书写完成检测、自动追踪黑板） |
 | `02_asr/` | **第 4 项** ASR / turbo 性能比较 |
 | `03_ocr/` | **第 3 项** OCR 本地 / API 可自选（**默认本地，防隐私泄露**） |
 | `04_pictures/` | **第 2 项** 提取板书中的手绘图（⬜ 留位，程序未就位） |
@@ -30,32 +30,32 @@
 
 ```
 steps/
-├── 00_env/            环境自检
+├── 00_env/                  环境自检
 │   └── test_env.py
-├── 01_board_lines/    ① 抽板书行   【最慢的一步，约占全程 40%】
+├── 01_wholeboard_capture/   ① 整板捕获（写完一块板截一张图）【最慢，约占全程 40%】
 │   ├── board_lines_batch.py   ← 外层：按 chunk 分块、跨块去重、编号、落盘
 │   ├── board_timeline.py      ← 内层：单块全链路（被上面用 subprocess 调用）
 │   ├── detect_board.py        ← YOLOE-26 开放词汇分割（黑板/白板/幕布/老师）
-│   └── weights.py             ← YOLOE 权重定位（三个模块共用）
+│   ├── weights.py             ← YOLOE 权重定位（三个模块共用）
 │   └── pyenv.py               ← DBNet 解释器定位（paddle_det → conda 20260930）
-├── 02_asr/            ② 语音转写
+├── 02_asr/                  ② 语音转写
 │   ├── asr_whisper.py
 │   └── hotwords-default.txt   ← 默认热词，每行一个词（最要紧的重复三行）
-├── 03_ocr/            ③ 板书行 OCR
+├── 03_ocr/                  ③ 板书行 OCR
 │   ├── ocr_lines.py    ← 批量跑行图，产出 ocr.json
 │   └── ocr_paddle.py   ← PaddleOCR-VL-1.6 封装
-├── 04_pictures/       ④ 板书手绘图（程序未就位，run.sh 缺则跳过）
+├── 04_pictures/             ④ 板书手绘图（程序未就位，run.sh 缺则跳过）
 │   └── extract_pictures.py ← 入口约定；见本文件夹 README
-├── 05_refine/         ⑤ 精筛（水印 / 播放器 UI / 包含式重复）
+├── 05_refine/               ⑤ 精筛（水印 / 播放器 UI / 包含式重复）
 │   └── refine_lines.py
-├── 06_tuneOcrAsr/     ⑥ OCR/ASR 调优（程序未就位，run.sh 缺则跳过）
+├── 06_tuneOcrAsr/           ⑥ OCR/ASR 调优（程序未就位，run.sh 缺则跳过）
 │   └── tune_ocr_asr.py ← 入口约定；见本文件夹 README
-├── 07_tier1_tex/      ⑦ 档1：确定性素材稿（不用 LLM）
+├── 07_tier1_tex/            ⑦ 档1：确定性素材稿（不用 LLM）
 │   └── build_tex.py    ← 硬切检测 + 片段划分 + 板书写 ASR 配对 → notes.tex
-├── 08_tier2_llm/      ⑧ 档2：本地 LLM 写成真笔记
+├── 08_tier2_llm/            ⑧ 档2：本地 LLM 写成真笔记
 │   ├── polish_tex.py   ← 逐片段调 llama-server，结构校验 + 覆盖率统计
 │   └── prompts/        ← system / user prompt 模板（改 prompt 不用碰代码）
-└── 09_test/           评测算法（**不在 run.sh 里**）
+└── 09_test/                 评测算法（**不在 run.sh 里**）
     └── 针对 step1–8 各建一份，只测性能、不干扰主流程
 ```
 
@@ -64,7 +64,7 @@ steps/
 | 文件夹 | 一句话目标 |
 |---|---|
 | [`00_env/README.md`](00_env/README.md) | 跑任何流程之前先确认环境没坏 |
-| [`01_board_lines/README.md`](01_board_lines/README.md) | 把整片出现过的板书行逐行切出来并标上最早出现时刻 |
+| [`01_wholeboard_capture/README.md`](01_wholeboard_capture/README.md) | 等一块黑板写完，截一张干净的整板图（不再按行切） |
 | [`02_asr/README.md`](02_asr/README.md) | 语音转成**带时间戳**的文字，术语要准 |
 | [`03_ocr/README.md`](03_ocr/README.md) | 每行板书图识别成文字，按 `id` 与行表对齐 |
 | [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（函数图像/数轴/几何图），单独切出来当插图（程序待实现） |
@@ -75,6 +75,10 @@ steps/
 | [`09_test/README.md`](09_test/README.md) | 给 step1–8 各建一份评测算法，量性能且不干扰主流程 |
 
 ## 数据流
+
+> ⚠️ **下面这张图画的是「现状」（① 仍按行切）；① 的运行目标已改成「整板截图」**——
+> 见 [`01_wholeboard_capture/README.md`](01_wholeboard_capture/README.md) 的「运行目标」与「迁移清单」。
+> 代码迁移完成后本节要跟着改（`lines.json` → `boards.json`）。
 
 ```
 video
@@ -98,6 +102,12 @@ video
 
 > (4)(6) 是**可选步骤**：它们不产出下游必需的文件，入口程序不存在时
 > `run.sh` 打印提示并跳过。全部跑完的编排见 `../run.sh`。
+>
+> 上面这张图是速览。**步骤递进依赖图、每步输入输出表、四层 join（`id` / `t_first` /
+> 时间窗 / 文档串接）的细节**见 [`数据流图.md`](数据流图.md)。
+>
+> **以文件夹为节点、以文件位置为边权的依赖图（出边 / 入边表 + PNG / DOT / JSON）**见
+> [`依赖图.md`](依赖图.md)（由 `build_dep_graph.py` 生成，改流程后重跑它）。
 
 ## 约定
 

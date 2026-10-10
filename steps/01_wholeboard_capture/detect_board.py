@@ -76,8 +76,8 @@ Ultralytics 代码与权重是 **AGPL-3.0**。挑战杯属非商用学术竞赛�
 
 命令行自测：
 
-    python steps/01_board_lines/detect_board.py 帧.jpg
-    python steps/01_board_lines/detect_board.py data/frames/ --json 结果.json
+    python steps/01_wholeboard_capture/detect_board.py 帧.jpg
+    python steps/01_wholeboard_capture/detect_board.py data/frames/ --json 结果.json
 """
 
 from __future__ import annotations
@@ -401,8 +401,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="YOLOE-26 零样本检测黑板 / 白板 / 幕布 / 老师",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="  python steps/01_board_lines/detect_board.py data/frames/\n"
-               "  python steps/01_board_lines/detect_board.py 帧.jpg --json out.json",
+        epilog="  python steps/01_wholeboard_capture/detect_board.py data/frames/\n"
+               "  python steps/01_wholeboard_capture/detect_board.py 帧.jpg --json out.json",
     )
     ap.add_argument("images", nargs="+", help="图片路径或目录")
     ap.add_argument("--weights", default=None,

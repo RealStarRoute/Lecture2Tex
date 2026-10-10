@@ -51,8 +51,8 @@ DBNet 跑在「全片中值底板」上——而中值只反映**多数时间存
   ⑤ 存 `line_0001.png` …（编号即书写顺序）+ `lines.json`
 
 用法：
-    python steps/01_board_lines/board_lines_batch.py data/4/4.mp4 --outdir data/4
-    python steps/01_board_lines/board_lines_batch.py data/4/4.mp4 --outdir data/4 \\
+    python steps/01_wholeboard_capture/board_lines_batch.py data/4/4.mp4 --outdir data/4
+    python steps/01_wholeboard_capture/board_lines_batch.py data/4/4.mp4 --outdir data/4 \\
         --chunk 50 --frames 30
 """
 from __future__ import annotations
@@ -68,7 +68,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-HERE = Path(__file__).resolve().parent      # steps/01_board_lines
+HERE = Path(__file__).resolve().parent      # steps/01_wholeboard_capture
 SRC = HERE                                  # board_timeline.py 与本文件同目录
 
 sys.path.insert(0, str(HERE))

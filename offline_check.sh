@@ -56,7 +56,7 @@ check_hub "Systran/faster-whisper-large-v3" "model.bin"
 check_hub "PaddlePaddle/PaddleOCR-VL-1.6"   "config.json"
 
 # YOLOE 权重：两个都要，缺一个就有模块会去联网
-# ⚠️ 查找位置与 steps/01_board_lines/weights.py 保持一致：仓库根优先，其次 yolo26/
+# ⚠️ 查找位置与 steps/01_wholeboard_capture/weights.py 保持一致：仓库根优先，其次 yolo26/
 #    （yolo26/ 是队友存档目录，他的脚本用裸文件名，所以那份权重不搬家）
 find_weight() { for p in "$1" "yolo26/$1"; do [ -f "$p" ] && { printf '%s' "$p"; return; }; done; }
 for w in yoloe-26s-seg.pt mobileclip2_b.ts; do
@@ -184,12 +184,12 @@ echo "     标"已归档"的三项在 archive/ 下，只做回归验证，不属
 
 # board_timeline：YOLOE 掩码 + DBNet 行检测
 [ -n "$FRAMES" ] && run_t "board_timeline（YOLOE+DBNet）" 900 "$TMP/tl.log" \
-  "$PY" $S/01_board_lines/board_timeline.py "$CLIP" --outdir "$TMP/tl" --start 0 --end 10 \
+  "$PY" $S/01_wholeboard_capture/board_timeline.py "$CLIP" --outdir "$TMP/tl" --start 0 --end 10 \
   --frames 8 --polarity light --panels 1 --person-filter 1.0 --pad-x 16
 
 # detect_board：最难的一项 —— 它的 set_classes() 会拉 MobileCLIP 的 .ts
 [ -n "$FRAMES" ] && run_t "detect_board（含 MobileCLIP）" 600 "$TMP/db.log" \
-  "$PY" $S/01_board_lines/detect_board.py "$FRAMES" --json "$TMP/boards.json"
+  "$PY" $S/01_wholeboard_capture/detect_board.py "$FRAMES" --json "$TMP/boards.json"
 
 [ -n "$FRAMES" ] && run_t "compose_board（已归档）" 600 "$TMP/cb.log" \
   "$PY" archive/compose_board.py "$FRAMES" --start 0 --end 6 --out "$TMP/clean.png"

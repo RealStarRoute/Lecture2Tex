@@ -1,27 +1,73 @@
-# 01_board_lines —— 抽板书行
+# 01_wholeboard_capture —— 整板捕获（写完一块板，截一张图）
 
 ## 路线图位置
 
-> 对应 `方案-挑战杯版.md` §5 第 1 项「融帧截图算法重构（板书书写完成检测、自动追踪黑板）」和第 2 项「提取板书中的手绘图」。**状态**：🟡 零件已有、成品未做。已有 `board_fusion.py` / `adaptive_frames.py` / `detect_board.py`（YOLOE-26 零样本）/ `scan_board_states.py` / `inspect_board_resets.py`；但「板书书写完成检测」尚未做成成品，它被列为项目头号竞争力。第 2 项完全未做——**全仓库零 `includegraphics`/`tikz`，板书手绘图 100% 丢失**。
+> 对应 `方案-挑战杯版.md` §5 第 1 项「融帧截图算法重构（**板书书写完成检测**、自动追踪黑板）」和第 2 项「提取板书中的手绘图」。
+> **状态**：⚠️ **运行目标已改（见下），程序仍是旧的「按行切」实现，尚未迁移。**
+> 零件已有：`board_fusion.py`（多帧笔画融合 / 人物遮挡抑制 / 擦板状态切分）、
+> `adaptive_frames.py`（保变化抽帧）、`detect_board.py`（YOLOE-26 零样本分割）、
+> `scan_board_states.py` / `inspect_board_resets.py`（板面状态与擦板诊断）。
 
 ## 运行目标
 
-**把整段视频里出现过的板书行，一行一行切出来存成独立小图，并给每行标上「最早出现的时刻」。**
+**盯住一块黑板：等它写完了，截一张干净的整板图。不再按行切。**
 
-这一步是整条流水线的**地基**，它同时产出两样下游都依赖的东西：
+一个「整板」= 一次连续书写过程的结果（写到老师停手、擦板或切镜头为止）。
+产物按**写完的先后**编号，下游拿到的是**整块板**，不是一堆行。
 
-1. **视觉侧**：`lines/line_XXXX.png` —— 每行板书的干净裁剪图，编号即书写顺序；
-2. **时间侧**：`lines.json` 里每行的 `t_first` —— 后面「这几行板书配哪段讲解」全靠它。
+为什么不再按行切：
 
-> 编号就是**书写顺序**，不是从上到下、也不是按画面位置。这条语义是下游把
-> 碎片板书还原成推导过程的前提。
+| 按行切的问题 | 整板截图好在哪 |
+|---|---|
+| DBNet 只认「一行字」，手绘图被切成碎片——实测 `data/test2` 的 68 个「行」里 43 个是高度 <40px 的矮碎片，最小宽高比 2.4 | 图、框线、箭头、多行公式、上下标**留在同一张图里**，版面结构不丢 |
+| 一行文字离开位置就没有意义（`映射：`／`range`／`(2) x 的像 y` 单独看不成话） | 笔记里能出现真正的图（`\includegraphics`），而不是一堆认不出的文字行 |
+| 逐行配对讲解、逐行去重、逐行编号，链路长、每一步都可能错 | 一块板就是一个语义单元，配对和编号都只剩一层 |
+
+**两个判据缺一不可**（都建在 `board_fusion.py` 已经算出来的东西上）：
+
+1. **写完了**：板面在最近 N 秒内**没有新增笔画**（差分投票的新增像素率低于阈值），
+   且没有擦板／硬切——否则同一块板会被截成好几张；
+2. **能看清**：老师不在板前挡着（人物掩码占比低）、无运动模糊、板面在画面里占比足够。
+
+> 「板书书写完成检测」就是路线图第 1 项，也是本项目的头号竞争力——
+> 它决定「截哪一帧」，比后面任何一步都更影响成品质量。
+
+### 目标产物
+
+| | |
+|---|---|
+| 输出 | `<V>/boards/board_XXXX.png` —— 整板彩色图，编号 = **写完的先后顺序** |
+| 输出 | `<V>/boards.json` —— 每块板一条：`id`、`t_done`（写完时刻，未知写 `null`）、`t_picked`、`bbox_native`、`board_state`、`w` / `h`、`quality` |
+
+`t_done` 是这条链路新的**时间锚**（原来的 `t_first` 是「这一行最早出现的时刻」），
+它决定「这块板配哪段讲解」。**未知时写 `null`，绝不能当 0**——写了 0 会被静默配到片头的讲解上。
+
+## ⚠️ 现状 vs 目标（迁移清单）
+
+现在 `board_lines_batch.py` 仍在**逐行切**，产物仍是 `lines.json` + `lines/line_XXXX.png`。
+按新目标，下游的输入契约要从「行表」换成「整板表」：
+
+| 步骤 | 现在读 | 目标改读 | 要动的地方 |
+|---|---|---|---|
+| `03_ocr` | `lines.json` + `lines/*.png`（逐行图） | `boards.json` + `boards/*.png`（整板图） | 改成整板识别（PaddleOCR-VL 本来就是元素级，正好合适）；`id` 语义从「行号」变成「板号」 |
+| `05_refine` | 逐**行**判水印 / 播放器 UI / 重复 | 逐**板**判（水印、播放器 UI、重复板面） | 判据基本可复用，只改粒度 |
+| `07_tier1_tex` | 行 × 屏幕片段配对（键是 `t_first`） | 板 × 屏幕片段配对（键是 `t_done`） | 片段切分逻辑不变，配对键换掉 |
+| `08_tier2_llm` | 同上（复用 ⑦ 的 `assign_segments`） | 同上 | 只跟着 ⑦ 改 |
+| `04_pictures` | 从板面掩码里减掉文字框，剩下的笔画当图 | **不再需要**（整板图里本来就有图） | 这一步可以直接取消 |
+
+> 迁移之前，`数据流图.md` / `依赖图.md` 和两张 PNG 画的都是**现状**（按行切），不是新目标。
+
+---
+
+> ⚠️ **以下各节描述的都是现状实现（旧路线：按行切）**，用于维护现有代码；
+> 新目标见上面的「运行目标」与「迁移清单」。
 
 ## 为什么这一步最慢，以及为什么它不能只跑一次
 
 抽帧现在使用 `video_sampling.py`：同一段内按时间顺序取样，近邻帧用
 `VideoCapture.grab()` 前进，跨越较长时间才随机 seek。这样避免每张截图都从
 关键帧反复解码；整片 `t_first` 定位、单块工作帧和原分辨率裁行都走同一个
-采样器。可用 `python steps/01_board_lines/bench_sampling.py <视频> --seconds 300`
+采样器。可用 `python steps/01_wholeboard_capture/bench_sampling.py <视频> --seconds 300`
 在自己的视频上比较原抽帧与新抽帧耗时、逐像素一致帧数。
 在 852×480、29.97 FPS 的 34 分钟样本上，每秒一帧的 2075 张截图由
 32.12 秒缩至 10.51 秒，2075/2075 张逐像素一致；50 秒后段的 30 张采样
@@ -35,7 +81,7 @@
 `--adaptive-min-frames`、`--adaptive-change-fraction` 调整保底密度和变化敏感度。
 外层缓存指纹包含这些参数，修改后会重新处理对应块。
 
-在本机 34 分钟彩色板书样片上，`python steps/01_board_lines/bench_adaptive.py <视频>`
+在本机 34 分钟彩色板书样片上，`python steps/01_wholeboard_capture/bench_adaptive.py <视频>`
 测得 1259 张候选帧保留 1000 张（79.4%），预览判断约 0.09 秒/块。
 450–500 秒块保留 18/30 帧；在无 YOLO、形态学行检测的可运行配置下，
 单块用时约 8.6 秒，对照固定 30 帧约 10.7 秒，均切出 3 行。
@@ -147,19 +193,19 @@ OCR 默认优先使用融合行图；缺失时回退原图，可用
 
 ```bash
 # 整片（推荐走 run.sh 的第 1 步）
-python steps/01_board_lines/board_lines_batch.py <视频> --outdir <工作目录> \
+python steps/01_wholeboard_capture/board_lines_batch.py <视频> --outdir <工作目录> \
     --chunk 50 --frames 30
 
 # 没有 YOLOE / DBNet 权重时，可运行融合笔画的形态学行检测
-python steps/01_board_lines/board_lines_batch.py <视频> --outdir <工作目录> \
+python steps/01_wholeboard_capture/board_lines_batch.py <视频> --outdir <工作目录> \
     --chunk 50 --line-method morph --no-yolo
 
 # 单块调试：保留中间产物，对比不同参数下的行数
-python steps/01_board_lines/board_timeline.py <视频> --start 0 --end 60 \
+python steps/01_wholeboard_capture/board_timeline.py <视频> --start 0 --end 60 \
     --outdir /tmp/tl --keep-tmp
 
 # 只验检测：看 YOLOE 检出了什么、遮挡比例多少
-python steps/01_board_lines/detect_board.py <帧图或目录> --json out.json
+python steps/01_wholeboard_capture/detect_board.py <帧图或目录> --json out.json
 ```
 
 **换成新视频时先只跑一块试**，用 `--keep-tmp` 对比行数再决定参数。

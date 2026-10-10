@@ -1,4 +1,4 @@
-"""YOLOE 权重定位 —— 01_board_lines 里三个模块共用。
+"""YOLOE 权重定位 —— 01_wholeboard_capture 里三个模块共用。
 
 `board_lines_batch.py` / `board_timeline.py` / `detect_board.py` 都必须给
 ultralytics 一个**存在的绝对路径**：

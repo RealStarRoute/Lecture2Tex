@@ -58,7 +58,7 @@
 |---|---|
 | **衡量** | OCR 出来的公式有没有被下游 LLM 改写 |
 | **算法** | 与 OCR 原文字符串比对（容忍 LaTeX 空格差异） |
-| **代码** | `steps/06_tier2_llm/polish_tex.py:coverage()` |
+| **代码** | `steps/08_tier2_llm/polish_tex.py:coverage()` |
 | **现状** | 🟡 档2 实测 **31/77 = 40.3%**；17 段中**只有 7 段**无公式丢失 |
 
 > ⚠️ **这个数已经在算了，但从来没被汇总**（文件里没有 `sum`/`mean`/`total`）。
@@ -123,7 +123,7 @@
 
 > ⚠️ **所以这个指标现在算出来是 0，不是"没做"，是被删掉了。**
 > 而**档1 已经证明机制可行**——最短路径是改档2 的提示词要求保留时间戳。
-> 见 `steps/06_tier2_llm/prompts/README.md`。
+> 见 `steps/08_tier2_llm/prompts/README.md`。
 
 ---
 
@@ -177,7 +177,7 @@
 | `eval/asr_terms.py` | **ASR 术语召回评测**。改 ASR 前先跑它（`--hotwords` 25% → 98% 就是它量出来的） |
 | `eval/repeat_tier2.py` | **档1→档2 重复实验**，量出同一 prompt 的**抖动幅度（噪声地板）**。改 prompt 后先跑它 |
 | `eval/board_fusion/` | 板面融合的定性对照图与 OCR 对比文本 |
-| `steps/06_tier2_llm/polish_tex.py` | `coverage()` —— 公式保真率 + 中文 2-gram 的计算处 |
+| `steps/08_tier2_llm/polish_tex.py` | `coverage()` —— 公式保真率 + 中文 2-gram 的计算处 |
 | `data/5/logs/build2.log` | 17 段逐段的 `公式 k/n` 原始记录（40.3% 的来源） |
 
 ---

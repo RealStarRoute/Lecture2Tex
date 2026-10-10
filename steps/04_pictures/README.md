@@ -16,7 +16,7 @@
 
 ## 为什么必须单独有这一步
 
-第 1 步（`01_board_lines`）用 **DBNet 做文字行检测**，它切的是「一行字」。
+第 1 步（`01_wholeboard_capture`）用 **DBNet 做文字行检测**，它切的是「一行字」。
 手绘图不是一行字 —— DBNet 在图上要么漏检，要么把一条曲线切成十几个碎片。
 
 在 `data/test2/test2.mp4` 上实测（68 个"行"）：
@@ -124,6 +124,6 @@ $PY steps/04_pictures/extract_pictures.py <工作目录> --video <工作目录>/
 
 - 上一步：`../03_ocr/`（板书行 OCR）
 - 下一步：`../05_refine/`（精筛）
-- 板面融合与人物遮挡抑制：`../01_board_lines/README.md`、`../01_board_lines/board_fusion.py`
+- 板面融合与人物遮挡抑制：`../01_wholeboard_capture/README.md`、`../01_wholeboard_capture/board_fusion.py`
 - 设计背景（区域分类、板书 vs 非板书的判据）：`../../黑板与幻灯片识别方案.md`
 - 评测口径与踩坑记录：`../../experience.md`

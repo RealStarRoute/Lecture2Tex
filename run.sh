@@ -5,15 +5,18 @@
 #   HOTWORDS='极限,极限,极限,导数' ./run.sh data/6 6.mp4
 #
 # 项目结构（每个流程一个文件夹，程序都在里面）：
-#   steps/00_env          环境自检        test_env.py
-#   steps/01_board_lines  ① 抽板书行      board_lines_batch.py -> board_timeline.py / detect_board.py
-#   steps/02_asr          ② 语音转写      asr_whisper.py
-#   steps/03_ocr          ③ 板书行 OCR    ocr_lines.py -> ocr_paddle.py
-#   steps/04_pictures     ④ 板书手绘图    extract_pictures.py（程序未就位时本步自动跳过）
-#   steps/05_refine       ⑤ 精筛          refine_lines.py
-#   steps/06_tuneOcrAsr   ⑥ OCR/ASR 调优  tune_ocr_asr.py（程序未就位时本步自动跳过）
-#   steps/07_tier1_tex    ⑦ 档1 素材稿    build_tex.py
-#   steps/08_tier2_llm    ⑧ 档2 LLM 笔记  polish_tex.py + prompts/
+#   steps/00_env                环境自检        test_env.py
+#   steps/01_wholeboard_capture ① 抽板书行      board_lines_batch.py -> board_timeline.py / detect_board.py
+#   steps/02_asr                ② 语音转写      asr_whisper.py
+#   steps/03_ocr                ③ 板书行 OCR    ocr_lines.py -> ocr_paddle.py
+#   steps/04_pictures           ④ 板书手绘图    extract_pictures.py（程序未就位时本步自动跳过）
+#   steps/05_refine             ⑤ 精筛          refine_lines.py
+#   steps/06_tuneOcrAsr         ⑥ OCR/ASR 调优  tune_ocr_asr.py（程序未就位时本步自动跳过）
+#   steps/07_tier1_tex          ⑦ 档1 素材稿    build_tex.py
+#   steps/08_tier2_llm          ⑧ 档2 LLM 笔记  polish_tex.py + prompts/
+#
+#   steps/09_test               —— 逐步骤评测算法。**不在本脚本里** ——
+#                            评测只测性能，绝不能影响算法正常的运行流程，单独跑。
 #
 # 环境变量：
 #   PY        主 Python 解释器（覆盖自动解析，默认见下）
@@ -118,7 +121,7 @@ unset ASSETS
 # ─────────────────────────────────────────────────────────── 1 抽板书行
 if ! skip 1; then
   say "1/8 抽板书行（最慢，34.6min 视频约 31 分钟）"
-  "$PY" -u "$S/01_board_lines/board_lines_batch.py" "$VID" \
+  "$PY" -u "$S/01_wholeboard_capture/board_lines_batch.py" "$VID" \
       --outdir "$V" --chunk 50 --frames 30 > "$V/logs/batch.log" 2>&1
   tail -3 "$V/logs/batch.log"
 fi

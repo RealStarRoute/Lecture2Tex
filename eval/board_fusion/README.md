@@ -6,7 +6,7 @@
 > ⚠️ **本文是定性样例**（5 个时间块人工对照），**不是准确率指标**。
 > 定量指标见 `../README.md`（5 项自检评测算法）。
 
-样本视频为 852×480、29.97 FPS、约 34 分钟的课堂录像。以下图片是 50 秒时间块的融合结果，不包含原始视频或完整运行缓存。复现方式见 [`steps/01_board_lines/README.md`](../../steps/01_board_lines/README.md)。
+样本视频为 852×480、29.97 FPS、约 34 分钟的课堂录像。以下图片是 50 秒时间块的融合结果，不包含原始视频或完整运行缓存。复现方式见 [`steps/01_wholeboard_capture/README.md`](../../steps/01_wholeboard_capture/README.md)。
 
 | 时间段 | 结果 | 图片 |
 |---|---|---|
@@ -24,7 +24,7 @@ PaddleOCR-VL-1.6 的整板原图与融合图识别文本见 [彩色板书对照]
 
 > ⚠️ **上面这句已部分过时（本次核查）**：当初写"WSL 环境未配齐 YOLOE/DBNet 权重"，
 > 但现在 **`yoloe-26s-seg.pt`（30 M）和 `mobileclip2_b.ts`（243 M）都在仓库根**，
-> `~/venvs/paddle_det` 环境也在——而 `steps/01_board_lines/weights.py`
+> `~/venvs/paddle_det` 环境也在——而 `steps/01_wholeboard_capture/weights.py`
 > **正是优先查仓库根的**（见 `steps/00_env/MODELS.md` 第 3、4 项）。
 >
 > **所以"正式权重通路"很可能已经可用，但本文没验证过**（标注时它们不在这里）。

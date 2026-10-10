@@ -335,10 +335,10 @@ results[0].show()
 > ⚠️ **许可**：Ultralytics 代码与权重是 **AGPL-3.0**。
 > 挑战杯属非商用学术竞赛，可自由使用；商用需注意开源义务。
 
-#### 封装好的模块：`steps/01_board_lines/detect_board.py`
+#### 封装好的模块：`steps/01_wholeboard_capture/detect_board.py`
 
 ```bash
-python steps/01_board_lines/detect_board.py data/frames/ --crop data/frames/crop
+python steps/01_wholeboard_capture/detect_board.py data/frames/ --crop data/frames/crop
 ```
 
 ```python
@@ -463,7 +463,7 @@ person 掩码 ∩ 左黑板掩码    =   676 px   ← 几乎为 0
 | 环境 | `~/venvs/scinote`（唯一） | 另建 `.venv_paddle` 子环境 |
 | 装得上吗 | ✅ 已跑通 | ❌ Python 3.14 装不上 |
 
-队友最初按 PaddlePaddle 路线写了一批脚本（`yolo26/version1/`、`yolo26/m3_lines.py`），
+队友最初按 PaddlePaddle 路线写了一批脚本（原在 `yolo26/version1/`，现连同 `m3_lines.py` 一起存档在 `yolo26/reference/`），
 **为统一到一条路线，已删除**。保留的是不依赖 paddle 的纯图像处理脚本：
 `yolo26/lines_tune.py`、`yolo26/draw_boxes.py`、`yolo26/version0/`（只依赖 cv2/numpy/json）。
 
@@ -517,7 +517,7 @@ $HOME/miniconda3/envs/20260930/bin/python -m venv ~/venvs/paddle_det
 
 `download_models.sh` 里的 `dl_dbnet` 就是上面这套，`--only dbnet` 可单独触发。
 
-`steps/01_board_lines/pyenv.py` 按「`~/venvs/paddle_det/bin/python` → 本机 conda
+`steps/01_wholeboard_capture/pyenv.py` 按「`~/venvs/paddle_det/bin/python` → 本机 conda
 `20260930`」解析解释器（`--paddle-python` 可覆盖）。**`enable_mkldnn=False` 是必须的**，
 代码里已经设好，不要改。
 
@@ -525,7 +525,7 @@ $HOME/miniconda3/envs/20260930/bin/python -m venv ~/venvs/paddle_det
 
 ### 3.8 解释器解析顺序（⚠️ **别写死哪一个是默认**）
 
-`run.sh` / `run_incremental.py` 与 `steps/01_board_lines/pyenv.py` 用同一套解析顺序：
+`run.sh` / `run_incremental.py` 与 `steps/01_wholeboard_capture/pyenv.py` 用同一套解析顺序：
 
 ```
 显式 $PY  →  $CONDA_ROOT/envs/$CONDA_ENV/bin/python（默认 ~/miniconda3/envs/20260930）
@@ -1689,12 +1689,12 @@ HF 镜像、磁盘、ffmpeg。
 ├── README.md
 ├── steps/                      # 代码：一个流程一个文件夹
 │   ├── 00_env/test_env.py          # 环境自检
-│   ├── 01_board_lines/            # ① 抽板书行（board_lines_batch / board_timeline / detect_board / weights）
+│   ├── 01_wholeboard_capture/            # ① 抽板书行（board_lines_batch / board_timeline / detect_board / weights）
 │   ├── 02_asr/                    # ② 语音转写（asr_whisper + hotwords-default.txt）
 │   ├── 03_ocr/                    # ③ 板书行 OCR（ocr_lines / ocr_paddle）
-│   ├── 04_refine/                 # ④ 精筛（refine_lines）
-│   ├── 05_tier1_tex/              # ⑤ 档1 素材稿（build_tex）
-│   └── 06_tier2_llm/              # ⑥ 档2 LLM 笔记（polish_tex + prompts/）
+│   ├── 05_refine/                 # ④ 精筛（refine_lines）
+│   ├── 07_tier1_tex/              # ⑤ 档1 素材稿（build_tex）
+│   └── 08_tier2_llm/              # ⑥ 档2 LLM 笔记（polish_tex + prompts/）
 ├── yoloe-26s-seg.pt            # YOLOE 权重（放仓库根；也认 yolo26/ 下的那份）
 ├── data/N/                     # 每个视频一个工作目录（见 §17.2）
 ├── eval/                       # 评测脚本与结果
@@ -1829,7 +1829,7 @@ mkdir -p $V/logs
 **这是全流程最慢的一步。**
 
 ```bash
-$PY -u steps/01_board_lines/board_lines_batch.py $VID \
+$PY -u steps/01_wholeboard_capture/board_lines_batch.py $VID \
   --outdir $V --chunk 50 --frames 30 \
   > $V/logs/batch.log 2>&1 &
 ```
@@ -1904,14 +1904,14 @@ OCR 文本算相似度。
 先 `--dry-run` 看要删什么（**这一步别省**）：
 
 ```bash
-$PY -u steps/04_refine/refine_lines.py $V --video $VID --dry-run 2>&1 | tee $V/logs/refine_dry.log
+$PY -u steps/05_refine/refine_lines.py $V --video $VID --dry-run 2>&1 | tee $V/logs/refine_dry.log
 ```
 
 确认没问题再正式删（删掉的图片会**真的从磁盘上删掉**，审计信息留在
 `lines.json` 的 `dropped` 字段里）：
 
 ```bash
-$PY -u steps/04_refine/refine_lines.py $V --video $VID --prune 2>&1 | tee $V/logs/refine.log
+$PY -u steps/05_refine/refine_lines.py $V --video $VID --prune 2>&1 | tee $V/logs/refine.log
 ```
 
 三条判据：
@@ -1953,7 +1953,7 @@ $PY -u steps/04_refine/refine_lines.py $V --video $VID --prune 2>&1 | tee $V/log
 约 15 分钟。所以**算一次存下来，之后用 `--cuts` 复用**：
 
 ```bash
-$PY -u steps/05_tier1_tex/build_tex.py $V --out $V/notes.tex 2>&1 | tee $V/logs/build1.log
+$PY -u steps/07_tier1_tex/build_tex.py $V --out $V/notes.tex 2>&1 | tee $V/logs/build1.log
 ```
 
 `build_tex.py` **自己会把切点写进 `$V/cuts.json`**（它是算出切点的地方，是唯一真源），
@@ -1990,7 +1990,7 @@ CUTS=$($PY -c "import json;print(','.join(map(str,json.load(open('$V/cuts.json')
 ### 步骤 6 — 档 1：素材稿（确定性，不用 LLM）　⏱ 3 秒
 
 ```bash
-$PY -u steps/05_tier1_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" \
+$PY -u steps/07_tier1_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" \
   2>&1 | tail -30
 ```
 
@@ -2006,7 +2006,7 @@ $PY -u steps/05_tier1_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" \
 ### 步骤 7 — 档 2：本地 LLM 生成真笔记　⏱ 90 秒
 
 ```bash
-$PY -u steps/06_tier2_llm/polish_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
+$PY -u steps/08_tier2_llm/polish_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
   > $V/logs/build2.log 2>&1
 ```
 
@@ -2215,12 +2215,12 @@ Lecture2Tex/
 ├── offline_check.sh              断网自检
 ├── steps/
 │   ├── 00_env/test_env.py
-│   ├── 01_board_lines/           board_lines_batch.py / board_timeline.py / detect_board.py / weights.py
+│   ├── 01_wholeboard_capture/           board_lines_batch.py / board_timeline.py / detect_board.py / weights.py
 │   ├── 02_asr/                   asr_whisper.py + hotwords-default.txt
 │   ├── 03_ocr/                   ocr_lines.py / ocr_paddle.py
-│   ├── 04_refine/                refine_lines.py
-│   ├── 05_tier1_tex/             build_tex.py
-│   └── 06_tier2_llm/             polish_tex.py + prompts/
+│   ├── 05_refine/                refine_lines.py
+│   ├── 07_tier1_tex/             build_tex.py
+│   └── 08_tier2_llm/             polish_tex.py + prompts/
 ├── eval/                         评测（repeat_tier2.py / asr_terms.py）
 ├── archive/                      已归档的早期方案
 ├── yolo26/                       队友原始实现存档（勿改）+ 本机的 YOLOE 权重
@@ -2232,7 +2232,7 @@ Lecture2Tex/
 - 入口只有两个：`run.sh`（跑流程）、`offline_check.sh`（断网自检）；
 - **程序内部路径全部按 `__file__` 解析到仓库根或本文件夹，和 CWD 无关**，
   在哪个目录下调用都能跑；
-- **YOLOE 权重自动定位**：`steps/01_board_lines/weights.py` 依次找
+- **YOLOE 权重自动定位**：`steps/01_wholeboard_capture/weights.py` 依次找
   仓库根 `yoloe-26s-seg.pt` → `yolo26/yoloe-26s-seg.pt`。⚠️ 给 ultralytics
   一个**不存在**的路径它会自行联网下载，`weights.py` 就是为堵这个而存在；
 - 共享资源：`yolo26/reference/`（队友的 DBNet 实现，**勿改**）；
@@ -2571,10 +2571,10 @@ python eval/repeat_tier2.py data/5 --runs 3 --context-noise 3
 ### 20.3 A/B 对比
 
 ```bash
-cp steps/06_tier2_llm/prompts/notes.zh.txt steps/06_tier2_llm/prompts/exp-a.txt
-$EDITOR steps/06_tier2_llm/prompts/exp-a.txt
+cp steps/08_tier2_llm/prompts/notes.zh.txt steps/08_tier2_llm/prompts/exp-a.txt
+$EDITOR steps/08_tier2_llm/prompts/exp-a.txt
 python eval/repeat_tier2.py data/5 --runs 3 --context-noise 3 \
-    --ab steps/06_tier2_llm/prompts/notes.zh.txt steps/06_tier2_llm/prompts/exp-a.txt
+    --ab steps/08_tier2_llm/prompts/notes.zh.txt steps/08_tier2_llm/prompts/exp-a.txt
 ```
 
 报告里给的是：
@@ -2674,7 +2674,7 @@ GID→Unicode 反查）。两条都是独立工程量，**不在当前迭代范�
 
 **已做的缓解**：PDF 页脚的出处行**刻意用纯 ASCII**（`commit xxx | offline build | 时间`），
 所以至少「这份 PDF 是哪版代码产的」还能被 grep 到 —— 见
-`steps/05_tier1_tex/build_tex.py::provenance_line()`。
+`steps/07_tier1_tex/build_tex.py::provenance_line()`。
 
 ---
 
@@ -2710,7 +2710,7 @@ HOT=${HOTWORDS:-$(paste -sd, steps/02_asr/hotwords-default.txt)}
 mkdir -p $V/logs
 
 echo "═══ 1/6 抽板书行 ═══"
-$PY -u steps/01_board_lines/board_lines_batch.py $VID --outdir $V --chunk 50 --frames 30 \
+$PY -u steps/01_wholeboard_capture/board_lines_batch.py $VID --outdir $V --chunk 50 --frames 30 \
     > $V/logs/batch.log 2>&1
 
 echo "═══ 2/6 ASR ═══"
@@ -2722,19 +2722,19 @@ echo "═══ 3/6 OCR ═══"
 $PY -u steps/03_ocr/ocr_lines.py $V > $V/logs/ocr.log 2>&1
 
 echo "═══ 4/6 精筛 ═══"
-$PY -u steps/04_refine/refine_lines.py $V --video $VID --dry-run > $V/logs/refine_dry.log 2>&1
+$PY -u steps/05_refine/refine_lines.py $V --video $VID --dry-run > $V/logs/refine_dry.log 2>&1
 grep -E "判据|合计剔除|最终保留" $V/logs/refine_dry.log
-$PY -u steps/04_refine/refine_lines.py $V --video $VID --prune > $V/logs/refine.log 2>&1
+$PY -u steps/05_refine/refine_lines.py $V --video $VID --prune > $V/logs/refine.log 2>&1
 
 echo "═══ 5/6 档1 ═══"
 # 有切点缓存就别重扫全片帧（这是本步唯一的慢环节）；
 # 没有的话 build_tex.py 会自己算，并把结果写进 $V/cuts.json
 if [ ! -f $V/cuts.json ]; then
-  $PY -u steps/05_tier1_tex/build_tex.py $V --out $V/notes.tex > $V/logs/build1.log 2>&1
+  $PY -u steps/07_tier1_tex/build_tex.py $V --out $V/notes.tex > $V/logs/build1.log 2>&1
   tail -4 $V/logs/build1.log
 fi
 CUTS=$($PY -c "import json;print(','.join(map(str,json.load(open('$V/cuts.json')))))")
-$PY -u steps/05_tier1_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" > $V/logs/build1.log 2>&1
+$PY -u steps/07_tier1_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" > $V/logs/build1.log 2>&1
 tail -3 $V/logs/build1.log
 # ⚠️ tectonic **不会自己建输出目录**，少了 mkdir 就会
 #    「error: output directory ... does not exist」而静默不出 PDF
@@ -2745,7 +2745,7 @@ $TECTONIC -X compile $V/notes.tex --outdir $V/build > $V/logs/tex1.log 2>&1 \
 
 echo "═══ 6/6 档2 ═══"
 mkdir -p $V/build2
-$PY -u steps/06_tier2_llm/polish_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
+$PY -u steps/08_tier2_llm/polish_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
     > $V/logs/build2.log 2>&1
 tail -6 $V/logs/build2.log
 echo "✅ 成品: $V/build2/notes2.pdf"

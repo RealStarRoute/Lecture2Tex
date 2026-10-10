@@ -129,7 +129,7 @@ python -c "from huggingface_hub import snapshot_download as d; print(d('PaddlePa
 
 ### 3. `yoloe-26s-seg.pt`（① 黑板检测）
 
-仓库里已自带一份（`yolo26/yoloe-26s-seg.pt`）。`steps/01_board_lines/weights.py`
+仓库里已自带一份（`yolo26/yoloe-26s-seg.pt`）。`steps/01_wholeboard_capture/weights.py`
 按「仓库根 → `yolo26/`」顺序查找，**两处都没有就别指望 ultralytics 静默下载** ——
 给不存在的路径它会联网，断网时失败还会被 `extract_board_person_masks()` 吞掉。
 

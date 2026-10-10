@@ -12,8 +12,8 @@
 
 | 文件 | 原用途 | 被谁取代 |
 |---|---|---|
-| `compose_board.py` | 多帧逐像素中位数 + inpaint，把同一块板拼成一张干净图（**抹掉老师**） | `steps/01_board_lines/board_timeline.py` 的 M2 中值底板 + 差分投票累积 |
-| `segment_board.py` | 按内容相似度找板书状态边界，段内融合（484s → 40 段） | `steps/01_board_lines/board_lines_batch.py`（按硬切 + 内容分块） |
+| `compose_board.py` | 多帧逐像素中位数 + inpaint，把同一块板拼成一张干净图（**抹掉老师**） | `steps/01_wholeboard_capture/board_timeline.py` 的 M2 中值底板 + 差分投票累积 |
+| `segment_board.py` | 按内容相似度找板书状态边界，段内融合（484s → 40 段） | `steps/01_wholeboard_capture/board_lines_batch.py`（按硬切 + 内容分块） |
 | `extract_frames.py` | 按 ASR 时间戳抽帧，每段出一张干净板书图（112 段 → 112 张） | 同上 |
 
 ## 为什么归档
@@ -60,9 +60,9 @@ python archive/extract_frames.py data/4/4.mp4 --asr data/4/asr.json --out data/e
 
 ## 什么**没有**归档
 
-`steps/01_board_lines/detect_board.py` 留下了——它被这三个文件 import，但**同时**是一个
+`steps/01_wholeboard_capture/detect_board.py` 留下了——它被这三个文件 import，但**同时**是一个
 可以独立使用的单帧/目录检测 CLI，`experience.md` §3.5 里还在引用：
 
 ```bash
-python steps/01_board_lines/detect_board.py data/frames --json out.json
+python steps/01_wholeboard_capture/detect_board.py data/frames --json out.json
 ```

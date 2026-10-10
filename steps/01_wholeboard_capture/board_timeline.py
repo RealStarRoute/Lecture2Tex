@@ -1,6 +1,6 @@
 """board_timeline.py —— 队友「融合 → 差分 → 行增截图」链路的逐字移植。
 
-来源：队友的 `yolo26/version1/m12test.py`（存档在 `yolo26/reference/m12test.py`）。
+来源：队友的 m12test.py（原 `yolo26/version1/m12test.py`，现存档在 `yolo26/reference/m12test.py`）。
 本文件**不改算法**：函数名、判据、参数默认值都保持原样，只做两件适配——
 ① 路径不再写死，全部走命令行参数；
 ② 在函数上补「为什么这么做」的注释（都是队友踩出来的结论，见下）。
@@ -49,8 +49,8 @@
   行图渲染   回原始分辨率 → 逐行挑最清晰帧 → 多边形掩码隔离 + Otsu → USM → 放大
 
 用法：
-    python steps/01_board_lines/board_timeline.py data/4/4.mp4 --outdir data/images/4_tl
-    python steps/01_board_lines/board_timeline.py data/4/4.mp4 --outdir data/images/4_tl \
+    python steps/01_wholeboard_capture/board_timeline.py data/4/4.mp4 --outdir data/images/4_tl
+    python steps/01_wholeboard_capture/board_timeline.py data/4/4.mp4 --outdir data/images/4_tl \
         --line-method morph          # 没有 paddle 环境时用形态学行切分
 """
 from __future__ import annotations
