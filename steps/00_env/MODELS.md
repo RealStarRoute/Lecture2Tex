@@ -129,8 +129,9 @@ python -c "from huggingface_hub import snapshot_download as d; print(d('PaddlePa
 
 ### 3. `yoloe-26s-seg.pt`（① 黑板检测）
 
-仓库里已自带一份（`yolo26/yoloe-26s-seg.pt`）。`steps/01_wholeboard_capture/weights.py`
-按「仓库根 → `yolo26/`」顺序查找，**两处都没有就别指望 ultralytics 静默下载** ——
+仓库里已自带一份，**位置在仓库根**（`yoloe-26s-seg.pt`，30 M）。
+`steps/01_wholeboard_capture/weights.py` 按「仓库根 → `yolo26/`」顺序查找，
+**⚠️ 本机实测 `yolo26/` 下没有这一份** —— 两处都没有就别指望 ultralytics 静默下载：
 给不存在的路径它会联网，断网时失败还会被 `extract_board_person_masks()` 吞掉。
 
 ### 4. `mobileclip2_b.ts`（① YOLOE 文本编码器）

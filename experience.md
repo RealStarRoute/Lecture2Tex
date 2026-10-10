@@ -2233,8 +2233,9 @@ Lecture2Tex/
 - **程序内部路径全部按 `__file__` 解析到仓库根或本文件夹，和 CWD 无关**，
   在哪个目录下调用都能跑；
 - **YOLOE 权重自动定位**：`steps/01_wholeboard_capture/weights.py` 依次找
-  仓库根 `yoloe-26s-seg.pt` → `yolo26/yoloe-26s-seg.pt`。⚠️ 给 ultralytics
-  一个**不存在**的路径它会自行联网下载，`weights.py` 就是为堵这个而存在；
+  仓库根 `yoloe-26s-seg.pt` → `yolo26/` 下的同名文件。
+  **⚠️ 本机实测只有仓库根那一份**（`yolo26/` 下没有），所以别照抄 `yolo26/` 这个回退路径。
+  ⚠️ 给 ultralytics 一个**不存在**的路径它会自行联网下载，`weights.py` 就是为堵这个而存在；
 - 共享资源：`yolo26/reference/`（队友的 DBNet 实现，**勿改**）；
 - **中间产物全部落在工作目录 `data/N/`**，不写进 `steps/`。
 
