@@ -26,7 +26,7 @@
 ----
     from asr_whisper import WhisperASR
 
-    asr = WhisperASR(model_size="large-v3")
+    asr = WhisperASR(model_size="large-v3-turbo")
     t = asr.transcribe("lecture.mp4", language="zh")
     print(t.text)                      # 全文
     for s in t.segments:               # 分段带时间
@@ -85,8 +85,10 @@ def _sanitize_no_proxy() -> None:
 _sanitize_no_proxy()
 
 
-# 官方仓库的 CT2 转换版；直接用名字也行，但写全名更明确。
-DEFAULT_MODEL = "large-v3"
+# 默认模型。**2026-10-10 起换成 turbo**：实测快 2.7–3.5×、显存省 2.3×
+# （5236 → 2260 MiB），而真值召回持平甚至更好（见本目录 README）。
+# 注意 turbo **没有 Systran 官方版**，短名走下面的 _HF_REPO_ALIASES。
+DEFAULT_MODEL = "large-v3-turbo"
 
 # CTranslate2 的量化方式。CUDA 上用 float16；CPU 只能 int8。
 _COMPUTE_TYPE_CUDA = "float16"
@@ -185,7 +187,7 @@ def _local_snapshot(model_id: str, required: str,
 
     **为什么非要自己算出这个路径**
 
-    传**仓库名**（如 "large-v3"）时，faster-whisper 会走
+    传**仓库名**（如 "large-v3-turbo"）时，faster-whisper 会走
     `huggingface_hub.snapshot_download`，即使模型早就在本地，它也要联网查一次
     最新版本号。传**本地目录**则完全不碰网络。
 
@@ -248,7 +250,7 @@ _HF_REPO_ALIASES = {
 
 
 def _hf_repo_id(model_size: str) -> str:
-    """把 "large-v3" 这类短名换成完整仓库名；已经是仓库名/路径的原样返回。"""
+    """把 "large-v3-turbo" 这类短名换成完整仓库名；已经是仓库名/路径的原样返回。"""
     if "/" in model_size:
         return model_size
     if model_size in _HF_REPO_ALIASES:
@@ -854,7 +856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "示例：\n"
             "  python steps/02_asr/asr_whisper.py 讲座.mp4\n"
             "  python steps/02_asr/asr_whisper.py 讲座.mp4 --language zh --srt 字幕.srt\n"
-            "  python steps/02_asr/asr_whisper.py 讲座.mp4 --model large-v3-turbo\n"
+            "  python steps/02_asr/asr_whisper.py 讲座.mp4 --model small   # 更小更快\n"
             "  python steps/02_asr/asr_whisper.py 讲座.mp4 --prompt '涉及：雅可比矩阵、特征值'\n"
         ),
     )

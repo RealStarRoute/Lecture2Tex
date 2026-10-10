@@ -245,11 +245,11 @@ def build_steps() -> list[Step]:
         inputs=["@steps/02_asr/hotwords-default.txt"],
         # 参数依赖上下文：HOTWORDS 环境变量给的值不在任何文件里，必须进指纹，
         # 否则覆盖热词后第②步会被判成「没变」而跳过。
-        params=lambda c: {"language": "zh", "model": "large-v3", "beam_size": 5,
+        params=lambda c: {"language": "zh", "model": "large-v3-turbo", "beam_size": 5,
                           "hotwords": c.hotwords},
         outputs=["asr.json", f"{name_srt_placeholder}"],
         cmds=lambda c: [([c.py, "-u", str(S / "02_asr/asr_whisper.py"), str(c.video),
-                          "--language", "zh", "--model", "large-v3", "--beam-size", "5",
+                          "--language", "zh", "--model", "large-v3-turbo", "--beam-size", "5",
                           "--hotwords", c.hotwords,
                           "--json", str(c.workdir / "asr.json"),
                           "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],

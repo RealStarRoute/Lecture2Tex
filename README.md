@@ -119,7 +119,7 @@
 | **`黑板与幻灯片识别方案.md`** | 做感知层时看（**YOLO 检测 / 多块黑板分块 / 遮挡判定 / 关键帧 / 混合场景**） |
 | **`结构化输入与笔记生成.md`** | 做后端时看（**发什么给 LLM / 提示词 / 分块 / 接地验证**）——**当前关键路径** |
 | **`steps/03_ocr/ocr_paddle.py`** | **OCR 模块**（PaddleOCR-VL-1.6 封装）。✅ 已实测跑通，用法见 `experience.md` §7.2 |
-| **`steps/02_asr/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `experience.md` §7.1、§7.5 |
+| **`steps/02_asr/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3-turbo 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `experience.md` §7.1、§7.5 |
 | **`steps/01_wholeboard_capture/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `experience.md` §3.5 |
 | `archive/compose_board.py` | 🗄 **已归档**。早期方案：多帧时序累积把板拼干净、抹掉老师。已被 `board_timeline` 取代，见 `archive/README.md` |
 | `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。已被 `board_lines_batch` 取代，见 `archive/README.md` |

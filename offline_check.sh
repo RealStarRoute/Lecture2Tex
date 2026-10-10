@@ -52,7 +52,7 @@ check_hub() {
     bad "HF 缓存缺 $repo —— 断网会失败"
   fi
 }
-check_hub "Systran/faster-whisper-large-v3" "model.bin"
+check_hub "deepdml/faster-whisper-large-v3-turbo-ct2" "model.bin"
 check_hub "PaddlePaddle/PaddleOCR-VL-1.6"   "config.json"
 
 # YOLOE 权重：两个都要，缺一个就有模块会去联网

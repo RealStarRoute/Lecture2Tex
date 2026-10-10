@@ -140,7 +140,7 @@
       "src": "00_env",
       "dst": "02_asr",
       "files": [
-        "~/.cache/huggingface/hub/models--Systran--faster-whisper-large-v3"
+        "~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2"
       ],
       "kind": "resource",
       "proof": "asr_whisper.py:204-216",

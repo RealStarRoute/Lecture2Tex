@@ -130,7 +130,7 @@ fi
 if ! skip 2; then
   say "2/8 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
-      --language zh --model large-v3 --beam-size 5 \
+      --language zh --model large-v3-turbo --beam-size 5 \
       --hotwords "$HOTWORDS" \
       --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" > "$V/logs/asr.log" 2>&1
   tail -3 "$V/logs/asr.log"

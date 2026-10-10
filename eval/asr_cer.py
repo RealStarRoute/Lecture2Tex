@@ -26,8 +26,8 @@ CER = (替换 + 删除 + 插入) / 参考文本字数。
 
     # 两个模型对比
     python eval/asr_cer.py --ref data/4/4.ref.txt \\
-        --hyp /tmp/largev3.txt --label large-v3 \\
-        --hyp2 /tmp/turbo.txt  --label2 large-v3-turbo
+        --hyp /tmp/turbo.txt  --label turbo \\
+        --hyp2 /tmp/medium.txt --label2 medium
 
 ⚠️ 参考文本是【受版权保护的课程内容】，不能进仓库；
 放在 `data/` 下（已 gitignore），本脚本只读不写。

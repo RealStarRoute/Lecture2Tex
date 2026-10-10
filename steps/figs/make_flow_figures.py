@@ -113,7 +113,7 @@ def fig1(out: Path) -> None:
         ("① 01_wholeboard_capture  整板捕获", "board_lines_batch → board_timeline", "step",
          "【目标】等一块黑板写完，截一张干净的整板图（不再按行切）\n"
          "【现状】仍按行切：读视频，写 lines.json（id=书写顺序, t_first, bbox_native）+ lines/line_XXXX.png"),
-        ("② 02_asr  语音转写", "asr_whisper.py（faster-whisper large-v3）", "step",
+        ("② 02_asr  语音转写", "asr_whisper.py（faster-whisper large-v3-turbo）", "step",
          "读：视频音轨（走 PyAV）+ hotwords-default.txt（或 HOTWORDS 环境变量）\n"
          "写：asr.json（segments[start,end) + text + avg_logprob）+ *.srt 副产物"),
         ("③ 03_ocr  板书行 OCR", "ocr_lines.py → ocr_paddle.py", "step",

@@ -763,7 +763,7 @@ gpush origin HEAD
 | **`modelscope.cn`（国内直连）** | **~9.5 MB/s** | ⭐ **首选**，而且不用挂代理 |
 
 ModelScope 上有大量主流模型的镜像，例如
-`Systran/faster-whisper-large-v3` 就有。下载方式：
+`deepdml/faster-whisper-large-v3-turbo-ct2` 就有（⚠️ turbo **不在 Systran 名下**）。下载方式：
 
 ```bash
 # 看文件清单
@@ -774,7 +774,7 @@ curl -L -o model.bin \
   "https://modelscope.cn/models/$REPO/resolve/master/model.bin"
 ```
 
-> 💡 想让 `WhisperModel("large-v3")` 这类按模型名加载的代码直接用上，
+> 💡 想让 `WhisperModel("large-v3-turbo")` 这类按模型名加载的代码直接用上，
 > 就把文件按 **HuggingFace 缓存布局**落盘：
 > `blobs/<sha256>` 存实体，`snapshots/main/<文件名>` 做软链，
 > `refs/main` 写 `main`。这样不碰业务代码。
@@ -878,7 +878,7 @@ curl --noproxy '*' -L -o out.whl <url>
 | 模型 | 体积 | 显存占用 | 用途 |
 |---|---|---|---|
 | `yoloe-26s-seg` | ~30 MB | < 1 GB | 检测黑板/幻灯片 |
-| `faster-whisper large-v3`（int8） | ~3 GB | ~2 GB | 语音转写 |
+| `faster-whisper large-v3-turbo` | ~1.6 GB | **2260 MiB** | 语音转写 |
 | `PaddleOCR-VL-1.6`（GGUF） | **1.82 GB** | ~2 GB | 幻灯片 OCR |
 | `Uni-MuMER`（fp16） | ~4.4 GB | ~4.5 GB | 手写公式 OCR |
 
@@ -905,7 +905,7 @@ ocr = 加载OCR()
 watch -n 1 nvidia-smi
 ```
 
-### 7.1 语音转文字：faster-whisper large-v3
+### 7.1 语音转文字：faster-whisper large-v3-turbo
 
 **用 faster-whisper，不要用 openai-whisper。** 同一份权重，底层换成
 CTranslate2 后快约 4 倍、显存也更省。而且它**自带 VAD**
@@ -940,11 +940,17 @@ pip install "av==16.1.0"     # 关键：这个版本有 cp314 轮子
 
 | 模型 | 参数量 | 体积 | 说明 |
 |---|---|---|---|
-| **`large-v3`** | 1.55 B | ~3.1 GB | **默认**，最准 |
-| `large-v3-turbo` | 809 M | ~1.6 GB | 快约 8 倍，质量接近，追求速度选它 |
+| **`large-v3-turbo`** | 809 M | ~1.6 GB | **默认**（2026-10-10 起）。快 2.7–3.5×、显存 2260 MiB，召回与 large-v3 持平或更好 |
+| `large-v3` | 1.55 B | ~3.1 GB | ~~默认~~ 已退役。曾是最准，但实测没有质量优势，已从本机删除 |
 | `medium` | 769 M | ~1.5 GB | 显存/时间都很紧时的退路 |
 
-8 GB 显存跑 `large-v3`（float16，约 3.1 GB）**够**。
+> 📌 **为什么换 turbo**：`data/4` + `data/test` 两组实测，turbo 真值召回
+> **持平**（78.69% vs 78.69%）、术语召回**略好**（85.7% → 86.4%），
+> 难词上还常常更强（`转置` 0/8 → 4/8）。完整数据见 `steps/02_asr/README.md`。
+> ⚠️ turbo **没有 Systran 官方版**，短名映射到 `deepdml/faster-whisper-large-v3-turbo-ct2`。
+
+8 GB 显存跑 `large-v3-turbo`（float16）**绰绰有余**（实测峰值 2260 MiB，
+而 large-v3 要 5236 MiB —— 这对 8 GB 卡上的**串行编排**是实打实的余量）。
 注意 `compute_type` 别写错：**CUDA 用 `float16`，CPU 才用 `int8`**。
 
 #### ⚠️ 坑 2：`vad_filter` 和 `condition_on_previous_text`
@@ -1059,7 +1065,7 @@ VAD 能挡住静音里的幻觉，但**挡不住音频末尾的那种**。实测
 import sys; sys.path.insert(0, "src")
 from asr_whisper import WhisperASR
 
-with WhisperASR(model_size="large-v3") as asr:
+with WhisperASR(model_size="large-v3-turbo") as asr:
     t = asr.transcribe("lecture.mp4", language="zh")   # 视频可直接传，自动取音轨
     print(t.text)
     for s in t.segments:
@@ -1889,7 +1895,7 @@ tail -f $V/logs/batch.log        # 每块一行：[17/42] 800~ 850s → 6 行 (5
 
 ```bash
 $PY -u steps/02_asr/asr_whisper.py $VID \
-  --language zh --model large-v3 --beam-size 5 \
+  --language zh --model large-v3-turbo --beam-size 5 \
   --hotwords '映射,映射,映射,定义域,定义域,定义域,值域,值域,值域,交集,根号,对应法则,原像,陪域,函数,负无穷,正无穷' \
   --json $V/asr.json --srt $V/5.srt \
   > $V/logs/asr.log 2>&1 &
@@ -2082,7 +2088,7 @@ tail -30 $V/logs/build2.log      # 每段的覆盖率
 | 步骤 | 断网 | 实跑证据 |
 |---|---|---|
 | 抽板书行（YOLOE + DBNet） | ✅ | netns 跑 60s 短片，正常出 6 行 |
-| ASR（whisper large-v3） | ✅ | netns 跑 60s 短片，正常转写并输出 |
+| ASR（whisper large-v3-turbo） | ✅ | netns 跑 60s 短片，正常转写并输出 |
 | OCR（PaddleOCR-VL） | ✅ | netns 跑 3 张，`《高等数学》` 等结果正确 |
 | 精筛 refine_lines | ✅ | netns 跑全量，`62 -> 62 行` |
 | 档1 build_tex | ✅ | netns 跑全量，1032 行 |
@@ -2101,7 +2107,7 @@ def _local_snapshot(model_id, required):
 
 **为什么必须自己算出这个路径：**
 
-1. 传**仓库名**（如 `"large-v3"`）给 faster-whisper，它会走
+1. 传**仓库名**（如 `"large-v3-turbo"`）给 faster-whisper，它会走
    `huggingface_hub.snapshot_download` —— **即使模型早就在本地，也要联网查一次
    最新版本号**。传**本地目录**则完全不碰网络。
 2. 对 transformers 5.5.0 更要命：tokenizer 初始化里
@@ -2172,7 +2178,7 @@ $ unshare -rn ~/bin/tectonic -X compile data/5/notes.tex --outdir /tmp/t4
 ```
 ════ ① 静态检查：本地资源是否齐全 ════
   ✅ unshare -rn 可用（能做断网实测）
-  ✅ HF 缓存 Systran/faster-whisper-large-v3（2952 MB）
+  ✅ HF 缓存 deepdml/faster-whisper-large-v3-turbo-ct2（1621 MB）
   ✅ HF 缓存 PaddlePaddle/PaddleOCR-VL-1.6（1842 MB）
   ✅ YOLOE 权重 ./yoloe-26s-seg.pt
   ✅ DBNet 环境 ~/venvs/paddle_det
@@ -2209,7 +2215,7 @@ $ unshare -rn ~/bin/tectonic -X compile data/5/notes.tex --outdir /tmp/t4
 | 要下的东西 | 大小 | 源 |
 |---|---|---|
 | Python 依赖（torch / faster-whisper / ultralytics / paddle…） | ~6 GB | PyPI / pytorch.org / 百度 paddle 源 |
-| `Systran/faster-whisper-large-v3` | 2.9 GB | HF（可换 ModelScope） |
+| `deepdml/faster-whisper-large-v3-turbo-ct2` | 1.6 GB | HF（可换 ModelScope） |
 | `PaddlePaddle/PaddleOCR-VL-1.6` | 1.8 GB | HF（可换 ModelScope） |
 | `yoloe-26s-seg.pt` | 30 MB | 仓库里已带 |
 | llama.cpp CUDA 13.4 构建 | 152 MB | GitHub Releases |
@@ -2740,7 +2746,7 @@ $PY -u steps/01_wholeboard_capture/board_lines_batch.py $VID --outdir $V --chunk
     > $V/logs/batch.log 2>&1
 
 echo "═══ 2/6 ASR ═══"
-$PY -u steps/02_asr/asr_whisper.py $VID --language zh --model large-v3 --beam-size 5 \
+$PY -u steps/02_asr/asr_whisper.py $VID --language zh --model large-v3-turbo --beam-size 5 \
     --hotwords "$HOT" --json $V/asr.json --srt $V/$NAME.srt \
     > $V/logs/asr.log 2>&1
 

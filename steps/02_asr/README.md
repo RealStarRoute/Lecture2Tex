@@ -47,12 +47,12 @@
 ## 怎么跑
 
 ```bash
-# 正常跑（理论热词默认从 hotwords-default.txt 读）
-python steps/02_asr/asr_whisper.py <视频> --language zh --model large-v3 --beam-size 5 \
+# 默认就是 turbo，直接跑（热词默认从 hotwords-default.txt 读）
+python steps/02_asr/asr_whisper.py <视频> --language zh --beam-size 5 \
     --hotwords "$(paste -sd, steps/02_asr/hotwords-default.txt)" \
     --json <工作目录>/asr.json --srt <工作目录>/x.srt
 
-# 想跑快 3.5 倍（显存也省一半）——质量实测基本持平，见下面那节
+# 想显式写出来（等价）
 python steps/02_asr/asr_whisper.py <视频> --language zh --model large-v3-turbo \
     --beam-size 5 --hotwords "$(paste -sd, steps/02_asr/hotwords-default.txt)" \
     --json <工作目录>/asr.json --srt <工作目录>/x.srt
@@ -61,7 +61,10 @@ python steps/02_asr/asr_whisper.py <视频> --language zh --model large-v3-turbo
 python steps/02_asr/asr_whisper.py <视频> --language zh --quiet 2>&1 | head -40
 ```
 
-> `--model` 认短名（`large-v3`、`large-v3-turbo`）也认完整仓库名/本地路径。
+> **默认模型已从 `large-v3` 换成 `large-v3-turbo`**（2026-10-10 全量切换）：
+> 快 2.7–3.5×、显存 **5236 → 2260 MiB**，而准确率持平或更好。**large-v3 已退役并删除。**
+>
+> `--model` 认短名（`large-v3-turbo`、`turbo`、`medium`、`small`）也认完整仓库名/本地路径。
 > ⚠️ **turbo 的短名走一张别名表**（Systran 不发布 turbo），别再拼
 > `Systran/faster-whisper-large-v3-turbo` —— 那是 404。
 

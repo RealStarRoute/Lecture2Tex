@@ -101,7 +101,7 @@ EDGES: list[Edge] = [
           f"{R}/yolo26/reference/dbnet_detect.py"], "resource",
          "weights.py:21-24 / pyenv.py:25 / board_timeline.py:430-436", "MODELS.md #3#4#5"),
     Edge("00_env", "02_asr",
-         ["~/.cache/huggingface/hub/models--Systran--faster-whisper-large-v3"],
+         ["~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2"],
          "resource", "asr_whisper.py:204-216", "MODELS.md #1"),
     Edge("00_env", "03_ocr",
          ["~/.cache/huggingface/hub/models--PaddlePaddle--PaddleOCR-VL-1.6"],

@@ -18,7 +18,7 @@ digraph steps_deps {
   "__video__" -> "05_refine" [label="<V>/<name>.mp4（用户提供）", color="#2e7d32", fontcolor="#2e7d32"];
   "__video__" -> "07_tier1_tex" [label="<V>/<name>.mp4（用户提供）", color="#2e7d32", fontcolor="#2e7d32"];
   "00_env" -> "01_wholeboard_capture" [label="<REPO>/yoloe-26s-seg.pt（或 <REPO>/yolo26/yoloe-26s-seg.pt）\n<REPO>/mobileclip2_b.ts\n~/venvs/paddle_det/bin/python（DBNet 解释器）\n<REPO>/yolo26/reference/dbnet_detect.py", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
-  "00_env" -> "02_asr" [label="~/.cache/huggingface/hub/models--Systran--faster-whisper-large-v3", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
+  "00_env" -> "02_asr" [label="~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
   "00_env" -> "03_ocr" [label="~/.cache/huggingface/hub/models--PaddlePaddle--PaddleOCR-VL-1.6", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
   "00_env" -> "07_tier1_tex" [label="~/bin/tectonic（或 /tmp/tectonic）", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
   "00_env" -> "08_tier2_llm" [label="~/llm/models/Qwen3-8B-Q4_K_M.gguf\n~/llm/bin13/llama-b11382/llama-server\n~/bin/tectonic", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];

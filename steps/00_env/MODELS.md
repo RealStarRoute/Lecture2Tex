@@ -10,7 +10,7 @@
 
 | # | 资源 | 体积 | 哪一步用 | 必须落在 | 来源 |
 |---|---|---|---|---|---|
-| 1 | `Systran/faster-whisper-large-v3` | 2.9 G | ② ASR | `~/.cache/huggingface/hub/` | HuggingFace |
+| 1 | `deepdml/faster-whisper-large-v3-turbo-ct2` | 1.6 G | ② ASR | `~/.cache/huggingface/hub/` | HuggingFace ⚠️ Systran 无 turbo 版 |
 | 2 | `PaddlePaddle/PaddleOCR-VL-1.6` | 1.8 G | ③ 板书行 OCR | `~/.cache/huggingface/hub/` | HuggingFace |
 | 3 | `yoloe-26s-seg.pt` | 30 M | ① 黑板检测 | 仓库根 **或** `yolo26/` | ultralytics 自动 / 仓库自带 |
 | 4 | `mobileclip2_b.ts` | 253 M | ① YOLOE `set_classes()` 的文本编码器 | **仓库根** | ultralytics 自动 |
@@ -30,7 +30,7 @@
 | 阶段 | 显存峰值 | 怎么测的 |
 |---|---|---|
 | ① 抽板书行（YOLOE + DBNet） | **7110 MiB** | 跑 `data/5` 全片时 `nvidia-smi` 采 8 次，稳定在 7110 |
-| ② ASR（faster-whisper large-v3 int8） | ~2 GB | 见 `experience.md` §7 |
+| ② ASR（faster-whisper large-v3-turbo） | **2260 MiB** | 2026-10-10 在 `data/4` 实测峰值（large-v3 是 5236） |
 | ③ 板书行 OCR（PaddleOCR-VL） | ~2 GB | 同上；权重 1.82 GB |
 | ⑥ 档2（llama-server + Qwen3-8B-Q4_K_M） | **5292 MiB** | 见 `experience.md` §8.2 |
 
@@ -107,15 +107,23 @@ Mathpix 是公式 OCR 的行业标杆，但官网语言支持页写明：
 
 > `./download_models.sh` 会把下面这些命令按需跑一遍；这里列出来是为了可追溯与排错。
 
-### 1. faster-whisper large-v3（② ASR）
+### 1. faster-whisper large-v3-turbo（② ASR）
 
 ```bash
 export HF_ENDPOINT=https://hf-mirror.com        # 国内必设
-python -c "from huggingface_hub import snapshot_download as d; print(d('Systran/faster-whisper-large-v3'))"
+python -c "from huggingface_hub import snapshot_download as d; print(d('deepdml/faster-whisper-large-v3-turbo-ct2'))"
 ```
 
-代码按 `~/.cache/huggingface/hub/models--Systran--faster-whisper-large-v3/snapshots/*/model.bin`
+> ⚠️ **`Systran` 不发布 turbo** —— `Systran/faster-whisper-large-v3-turbo` 是 **404**。
+> 用的是社区 CT2 转换版 `deepdml/faster-whisper-large-v3-turbo-ct2`。
+> 短名 `large-v3-turbo` / `turbo` 由 `asr_whisper.py::_HF_REPO_ALIASES` 映射过去。
+
+代码按 `~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2/snapshots/*/model.bin`
 找本地快照（`steps/02_asr/asr_whisper.py::_local_snapshot`），**找到就用本地目录、完全不联网**。
+
+> 📌 **2026-10-10 从 `large-v3` 全量切到 turbo**：实测快 2.7–3.5×、
+> 显存 **5236 → 2260 MiB**，而真值召回持平或更好。详见 `steps/02_asr/README.md`。
+> large-v3（2.9 G）已从本机删除，代码里不再有引用。
 
 ### 2. PaddleOCR-VL-1.6（③ OCR）
 
