@@ -558,6 +558,70 @@ class WhisperASR:
         self.unload()
 
     # ---------------------------------------------------------------- 推理
+    #: faster-whisper 静默截断热词的 token 上限（`max_length // 2`，max_length=448）。
+    #: 见 `faster_whisper/transcribe.py` 的 `_get_prompt`：
+    #:     if len(hotwords_tokens) >= self.max_length // 2:
+    #:         hotwords_tokens = hotwords_tokens[: self.max_length // 2 - 1]
+    #: **超出部分直接丢掉，不给任何警告。**
+    HOTWORDS_TOKEN_LIMIT = 223
+
+    def _check_hotwords_budget(self, hotwords: str | None) -> str | None:
+        """热词超长时**大声报警**，而不是让 faster-whisper 静默截断。
+
+        为什么必须有这个检查（2026-10-10 实测踩到）
+        -------------------------------------------
+        `steps/02_asr/hotwords-default.txt` 有 **636 行**，拼成热词串是
+        **3507 个 token**，而上限是 **223** —— **只有前 52 行（6.9%）生效，
+        其余 93.6% 全被丢掉**。
+
+        这个坑极难自己发现，因为**表现完全是"热词没用"而不是报错**：
+        - 表里第 57–60 行的「原像」重复了 4 次，两个模型仍然 0%；
+        - 往表尾追加 5 个词，输出**逐字节相同**（md5 一致）；
+        - 而第 30–41 行的「映射/定义域/值域」是生效的——
+          所以 `experience.md` 里"热词 25% → 91%"的结论**也是真的**，
+          两件事同时成立，正是这一点让人查不出原因。
+
+        反过来，用**短表**（只放 6 个失败词、重复 3 次，共 18 项）实测：
+        方阵 8→11、转置 0→8、点积 0→1、共轭 0→2、行向量 0→2，
+        召回率四组全部上升。**热词有效，前提是它真的被喂进去了。**
+
+        所以：超限就打印实际 token 数 + 生效边界，让人当场知道要砍表。
+        """
+        if not hotwords:
+            return hotwords
+        tok = getattr(self._model, "hf_tokenizer", None)
+        if tok is None:
+            return hotwords
+        try:
+            ids = tok.encode(" " + hotwords.strip(), add_special_tokens=False).ids
+        except Exception:
+            return hotwords
+
+        n = len(ids)
+        if n <= self.HOTWORDS_TOKEN_LIMIT:
+            return hotwords
+
+        # 算出截断点落在第几个词上，好告诉人要砍到哪里
+        cut = 0
+        cum = 0
+        for w in hotwords.split(","):
+            cum += len(tok.encode("," + w.strip(), add_special_tokens=False).ids)
+            if cum > self.HOTWORDS_TOKEN_LIMIT:
+                break
+            cut += 1
+        total = len([w for w in hotwords.split(",") if w.strip()])
+        pct = 100.0 * cut / total if total else 0.0
+
+        print(
+            f"🔴 热词超限：{n} token > 上限 {self.HOTWORDS_TOKEN_LIMIT}。\n"
+            f"   faster-whisper 会**静默丢弃**超出部分——"
+            f"实际只有前 {cut}/{total} 项（{pct:.1f}%）生效，"
+            f"第 {cut + 1} 项之后全是白写的。\n"
+            f"   👉 按重要性**从前往后排**，或按课程拆成多份小热词表"
+            f"（每份 ≤ {self.HOTWORDS_TOKEN_LIMIT} token ≈ 中文 50 项）。"
+        )
+        return hotwords
+
     def transcribe(
         self,
         audio: str | Path,
@@ -605,6 +669,13 @@ class WhisperASR:
                        --hotwords '映射'             → 映射×1   影射×15  ❌
                        --hotwords '映射,映射,映射'   → 映射×16  影射×0   ✅
                    只改重复次数，就从几乎全错变成全对。
+
+                   🔴 **但热词有硬上限：223 token（约中文 50 项），超出静默丢弃。**
+                   重复三遍很占额度，所以**一张表塞不下整门课**。
+                   `hotwords-default.txt` 曾长到 636 行 / 3507 token，
+                   **实际只有前 52 行生效**——详见 `_check_hotwords_budget`。
+                   超限时本函数会打印告警，但仍会继续跑（不中断）。
+                   多课程请**按课拆表**，每份 ≤ 223 token，按重要性从前往后排。
         normalize : 默认 **True**，转写前做响度归一。这是实测出来的必要步骤：
                    同一门课两段录音只差 4 dB，音量偏低的那个把
                    「集合/无理数/无理数集」全听错了。原理见 _normalize_loudness。
@@ -645,7 +716,7 @@ class WhisperASR:
             vad_parameters=vad_parameters,
             condition_on_previous_text=condition_on_previous_text,
             initial_prompt=initial_prompt,
-            hotwords=hotwords,
+            hotwords=self._check_hotwords_budget(hotwords),
             word_timestamps=word_timestamps,
         )
 

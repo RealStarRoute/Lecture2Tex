@@ -50,8 +50,13 @@ DEFAULT_TERMS: dict[str, list[str]] = {
     "线性代数": ["现代数", "线性带数"],
 }
 
-_TIMESTAMP = re.compile(r"^\[\s*[\d.]+\s*→\s*[\d.]+\]\s*", re.M)
-_STRIP = re.compile(r"[\s，。、；：？！“”‘’（）()\[\]0-9A-Za-z.]")
+#: 时间戳行首。⚠️ **分隔符要认多种写法**：本项目自己的 JSON/SRT 走的是
+#: `[12.3 → 18.7]`，而队友/外部转写常见 `[   2.32 -   23.88]`。
+#: 早期只认 `→`，于是外部转写的时间戳没被剥掉——`[` `]` 和数字虽然后面
+#: 会被 `_STRIP` 清掉，**但分隔符 `-` 会留下**（实测 `data/test` 的转写
+#: 残留 94 个 `-`，每行一个），污染所有字级指标。
+_TIMESTAMP = re.compile(r"^\[\s*[\d.]+\s*[-–—→]+\s*[\d.]+\]\s*", re.M)
+_STRIP = re.compile(r"[\s，。、；：？！“”‘’（）()\[\]0-9A-Za-z.\-–—]")
 
 
 def load_text(path: str | Path) -> str:
