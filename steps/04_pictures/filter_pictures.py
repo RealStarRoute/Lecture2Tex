@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+filter_pictures.py —— 筛选手绘图：从 `pictures/` 里去掉纯文字裁片。
+
+为什么必须有这一步
+------------------
+`extract_pictures.py` 用启发式（连通域/框线）切图，实测 `data/test` 的 22 张里
+**17 张是文字**（文字碎片 / LaTeX 公式块 / 满宽文字行），只有 5 张是真图。
+不筛的话，笔记里会插进一堆"认不出的文字行"，和第 3 步 OCR 的产出重复。
+
+判据（三个必要条件的否决结构，文字只要违反一条就被拒）
+----------------------------------------------------
+1. **宽高比 < 8**。满宽条带（AR 9.9–18.4）必然是文字行/表格行切片——
+   图形不会是 15:1。实测一票否掉 0017/0019/0020/0021/0022 五张。
+2. **跨度比 ≥ 0.45**。最大连通域对角线 / 图像对角线。
+   图必有"跨过半张图"的大骨架（坐标轴/曲线/框线）；
+   文字字形永远长不到那个尺度。实测图 0.84–0.97，文字碎片 0.18–0.66。
+   这条主要防"稀疏文字误判成图"：几个小字落在大幅面里，墨迹很低但没骨架。
+3. **墨迹密度 < 11.5%**。字形密、笔画粗；图形的笔画稀疏地铺在整张图上。
+   实测图 6.2–8.3%，文字 14.5–82.8%，**中间空 6.15pp**，阈值取中点两边各 ~3pp。
+
+⚠️ **样本量警告**：以上阈值是在 **22 张（其中图仅 4 张）** 上调出来的。
+边界曾因 1 张人工改标而整条移动：fig_3 最初被当成图（墨迹 14.74% 勉强过
+旧阈值 15%），人工确认是文字后，阈值从 15 收到 11.5——旧阈值在修正真值下
+**会把 fig_3 错留下来**。**换课/换老师后必须重标重验**，别直接沿用。
+
+实测结果（data/test/20261014_wsl_yoloe，22 张）：**22/22 与人工标注一致**
+（保留 fig_5/10/11/12 四张，剔除 18 张文字）。
+**真值由人工给出（4 图），不依赖 OCR。** 本脚本运行时只算几何特征
+（AR/跨度比/墨迹密度，纯 OpenCV），不调用任何 OCR/模型。
+
+用法
+----
+    python filter_pictures.py <工作目录>            # 读 <dir>/pictures.json，写 pictures_filtered.json
+    python filter_pictures.py <工作目录> --strict    # 提高判据（更保守，宁缺勿滥）
+
+输出
+----
+    <dir>/pictures_filtered.json   每张的判据数值 + keep/drop 结论
+"""
+from __future__ import annotations
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+# 判据阈值（见文件头说明；改这里 = 改判据，动过要在 README 里同步实测数）
+AR_MAX = 8.0        # 宽高比上限
+SPAN_MIN = 0.45     # 最大连通域跨度比下限
+INK_MAX = 11.5      # 墨迹密度上限（%）：图 6.2–8.3，文字 ≥14.5，取分离中点
+INK_BG_DELTA = 45   # 离背景众数多少灰度算笔画
+CLOSE_K = 5         # 闭运算核：合并断开的笔画（粉笔常断）
+
+
+def load_ink(path: Path) -> np.ndarray | None:
+    """读图 → 极性自适应的二值墨迹掩码（True=笔画）。"""
+    g = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if g is None:
+        return None
+    vals, cnts = np.unique(g, return_counts=True)
+    bg = int(vals[cnts.argmax()])
+    ink = (np.abs(g.astype(int) - bg) > INK_BG_DELTA)
+    if ink.mean() < 0.005:          # 几乎没有笔画：换个宽松阈值再试一次
+        ink = (np.abs(g.astype(int) - bg) > 25)
+    # 闭运算合并断裂笔画（跨度比依赖连通性，断了会低估）
+    k = np.ones((CLOSE_K, CLOSE_K), np.uint8)
+    return cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_CLOSE, k) > 0
+
+
+def features(ink: np.ndarray) -> dict:
+    h, w = ink.shape
+    ncc = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+    st = ncc[2][1:]
+    if not len(st):
+        return dict(ar=w / h, ink=ink.mean() * 100, span=0.0, ncc=0)
+    i = int(st[:, 4].argmax())                      # 最大连通域
+    span = float(np.hypot(st[i, 2], st[i, 3]) / np.hypot(w, h))
+    return dict(ar=round(w / h, 3), ink=round(ink.mean() * 100, 2),
+                span=round(span, 3), ncc=int(len(st)))
+
+
+def verdict(f: dict, strict: bool = False) -> tuple[bool, list[str]]:
+    """返回 (是否保留, 否决原因列表)。空列表 = 通过全部判据。"""
+    ar_max = AR_MAX * (0.75 if strict else 1.0)
+    span_min = SPAN_MIN * (1.2 if strict else 1.0)
+    ink_max = INK_MAX * (0.8 if strict else 1.0)
+    why = []
+    if f["ar"] >= ar_max:
+        why.append(f"AR {f['ar']} ≥ {ar_max}（满宽条带=文字行）")
+    if f["span"] < span_min:
+        why.append(f"跨度比 {f['span']} < {span_min}（没有跨图的大骨架）")
+    if f["ink"] > ink_max:
+        why.append(f"墨迹 {f['ink']}% > {ink_max}%（字形过密）")
+    return (not why), why
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="筛选手绘图（去掉纯文字裁片）")
+    ap.add_argument("workdir", help="含 pictures.json 和 pictures/ 的工作目录")
+    ap.add_argument("--manifest", default="pictures.json")
+    ap.add_argument("--out", default="pictures_filtered.json")
+    ap.add_argument("--strict", action="store_true", help="更保守（阈值收紧）")
+    a = ap.parse_args(argv)
+
+    d = Path(a.workdir)
+    mf = d / a.manifest
+    if not mf.exists():
+        print(f"✗ 找不到 {mf}", file=sys.stderr)
+        return 1
+    tbl = json.loads(mf.read_text(encoding="utf-8"))
+    items = tbl["pictures"] if isinstance(tbl, dict) and "pictures" in tbl else tbl
+    imgkey = "image" if items and "image" in items[0] else None
+
+    out, nkeep = [], 0
+    print(f"{'id':>10} {'AR':>6} {'墨%':>6} {'跨度':>6} {'结论':>4}  否决原因")
+    for it in items:
+        rel = it.get(imgkey) if imgkey else it.get("image")
+        p = d / rel if rel and not (d / rel).exists() else d / (rel or "")
+        if not p.exists():
+            p = d / "pictures" / Path(str(rel or "")).name
+        ink = load_ink(p) if p.exists() else None
+        if ink is None:
+            out.append({**it, "figure": False, "why": ["图片读不到/空白"]})
+            print(f"{it.get('id','?'):>10} {'-':>6} {'-':>6} {'-':>6} {'丢':>4}  读不到")
+            continue
+        f = features(ink)
+        keep, why = verdict(f, a.strict)
+        out.append({**it, "figure": keep, "why": why, **f})
+        nkeep += keep
+        print(f"{it.get('id','?'):>10} {f['ar']:>6} {f['ink']:>6} {f['span']:>6} "
+              f"{'留' if keep else '丢':>4}  {'; '.join(why)}")
+
+    res = {"source_manifest": a.manifest, "n_total": len(items), "n_figure": int(nkeep),
+           "criteria": {"AR_MAX": AR_MAX, "SPAN_MIN": SPAN_MIN, "INK_MAX": INK_MAX,
+                        "strict": a.strict},
+           "pictures": out}
+    (d / a.out).write_text(json.dumps(res, ensure_ascii=False, indent=1),
+                           encoding="utf-8")
+    print(f"\n  ✅ {a.out}: 保留 {nkeep}/{len(items)} 张手绘图")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
