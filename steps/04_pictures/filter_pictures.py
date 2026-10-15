@@ -51,8 +51,11 @@ import numpy as np
 # 判据阈值（见文件头说明；改这里 = 改判据，动过要在 README 里同步实测数）
 AR_MAX = 8.0        # 宽高比上限
 SPAN_MIN = 0.45     # 最大连通域跨度比下限
-INK_MAX = 11.5      # 墨迹密度上限（%）：图 6.2–8.3，文字 ≥14.5，取分离中点
-INK_BG_DELTA = 45   # 离背景众数多少灰度算笔画
+INK_MAX = 7.5       # 墨迹密度上限（%）：bg+110 后图 3.9–5.5，公式块 9.3，取中点
+# 墨迹阈值：45 太松——5.png/6.png 那种暗淡条带（压缩雾，中灰 142–150 = bg+61~70）
+# 在 45 下连成一片，span 0.99 冒充"跨图大骨架"；提到 110 雾断开（span 塌到 0.04），
+# 而亮粉笔（245，离背景 160–185）完全不受影响。代价：暗淡真图会被漏（见 README）。
+INK_BG_DELTA = 110
 CLOSE_K = 5         # 闭运算核：合并断开的笔画（粉笔常断）
 
 
@@ -64,8 +67,8 @@ def load_ink(path: Path) -> np.ndarray | None:
     vals, cnts = np.unique(g, return_counts=True)
     bg = int(vals[cnts.argmax()])
     ink = (np.abs(g.astype(int) - bg) > INK_BG_DELTA)
-    if ink.mean() < 0.005:          # 几乎没有笔画：换个宽松阈值再试一次
-        ink = (np.abs(g.astype(int) - bg) > 25)
+    if ink.mean() < 0.002:          # 几乎全空才降阈值兜底（60，不回雾区 25/45）
+        ink = (np.abs(g.astype(int) - bg) > 60)
     # 闭运算合并断裂笔画（跨度比依赖连通性，断了会低估）
     k = np.ones((CLOSE_K, CLOSE_K), np.uint8)
     return cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_CLOSE, k) > 0
