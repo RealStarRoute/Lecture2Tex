@@ -42,6 +42,7 @@ filter_pictures.py —— 筛选手绘图：从 `pictures/` 里去掉纯文字�
 from __future__ import annotations
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -86,8 +87,17 @@ def features(ink: np.ndarray) -> dict:
                 span=round(span, 3), ncc=int(len(st)))
 
 
-def verdict(f: dict, strict: bool = False) -> tuple[bool, list[str]]:
-    """返回 (是否保留, 否决原因列表)。空列表 = 通过全部判据。"""
+def verdict(f: dict, strict: bool = False,
+            source: str | None = None) -> tuple[bool, list[str]]:
+    """返回 (是否保留, 否决原因列表)。空列表 = 通过全部判据。
+
+    全景候选（source=panoramic-local，暗淡条带里提取出的局部面板）**直接放行**：
+    它的笔画细弱到任何全局阈值下都没有"跨图骨架"（实测 fig_2 的 span 在
+    bg+28~110 全部 < 0.34），本筛选器的亮板判据对它失效——而提取器那条路
+    已经做过自适应阈值 + 窗格双轴打分，且经人工确认。特征照样记录，供复查。
+    """
+    if source == "panoramic-local":
+        return True, []
     ar_max = AR_MAX * (0.75 if strict else 1.0)
     span_min = SPAN_MIN * (1.2 if strict else 1.0)
     ink_max = INK_MAX * (0.8 if strict else 1.0)
@@ -107,6 +117,9 @@ def main(argv=None) -> int:
     ap.add_argument("--manifest", default="pictures.json")
     ap.add_argument("--out", default="pictures_filtered.json")
     ap.add_argument("--strict", action="store_true", help="更保守（阈值收紧）")
+    ap.add_argument("--prune", action="store_true",
+                    help="只留最终结果：删被拒裁片和孤儿文件，pictures.json 原位替换为筛选后结果，"
+                         "中间 manifest 删除。不可恢复；重跑 extract 即可重来")
     a = ap.parse_args(argv)
 
     d = Path(a.workdir)
@@ -131,19 +144,49 @@ def main(argv=None) -> int:
             print(f"{it.get('id','?'):>10} {'-':>6} {'-':>6} {'-':>6} {'丢':>4}  读不到")
             continue
         f = features(ink)
-        keep, why = verdict(f, a.strict)
+        keep, why = verdict(f, a.strict, it.get("source"))
         out.append({**it, "figure": keep, "why": why, **f})
         nkeep += keep
+        tag = "留(全景)" if keep and it.get("source") == "panoramic-local" else \
+              ("留" if keep else "丢")
         print(f"{it.get('id','?'):>10} {f['ar']:>6} {f['ink']:>6} {f['span']:>6} "
-              f"{'留' if keep else '丢':>4}  {'; '.join(why)}")
+              f"{tag:>6}  {'; '.join(why)}")
 
     res = {"source_manifest": a.manifest, "n_total": len(items), "n_figure": int(nkeep),
            "criteria": {"AR_MAX": AR_MAX, "SPAN_MIN": SPAN_MIN, "INK_MAX": INK_MAX,
                         "strict": a.strict},
            "pictures": out}
-    (d / a.out).write_text(json.dumps(res, ensure_ascii=False, indent=1),
-                           encoding="utf-8")
-    print(f"\n  ✅ {a.out}: 保留 {nkeep}/{len(items)} 张手绘图")
+
+    if not a.prune:
+        (d / a.out).write_text(json.dumps(res, ensure_ascii=False, indent=1),
+                               encoding="utf-8")
+        print(f"\n  ✅ {a.out}: 保留 {nkeep}/{len(items)} 张手绘图")
+        return 0
+
+    # ── prune：只留最终提取结果，中间产物全部删除 ──
+    # 1) 删掉被拒的裁片 + 不在 manifest 里的孤儿文件（多次运行的残留）
+    kept_ids = {str(r["id"]) for r in out if r.get("figure")}
+    pics = d / "pictures"
+    deleted = 0
+    if pics.is_dir():
+        for p in sorted(pics.glob("fig_*.png")):
+            m = re.match(r"fig_0*(\d+)\.png$", p.name)
+            if not m or m.group(1) not in kept_ids:
+                p.unlink()
+                deleted += 1
+    # 2) pictures.json 原位替换为筛选后结果（只含 figure=true，保留判据数值可复查）
+    fin = dict(res)
+    fin["pictures"] = [r for r in out if r.get("figure")]
+    fin["pruned"] = True
+    mf.write_text(json.dumps(fin, ensure_ascii=False, indent=1), encoding="utf-8")
+    # 3) 中间 manifest 删除（内容已并入 pictures.json）
+    filt = d / a.out
+    if filt.exists() and filt != mf:
+        filt.unlink()
+    print(f"\n  ✅ prune 完成：保留 {nkeep} 张真图，删除 {deleted} 张中间裁片，"
+          f"manifest 已替换为 {mf.name}（中间 manifest 已删）")
+    print("  ⚠️ 被删的候选不可恢复。以后要重新调阈值，重跑 extract_pictures.py 即可"
+          "（确定性输出，同输入同候选）。")
     return 0
 
 

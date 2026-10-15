@@ -166,8 +166,10 @@ if ! skip 4; then
     # 不在 $V/pictures/ 里 —— 传 "$V" 不是 "$V/pictures"（传错过一次，
     # 筛选静默没跑、只打了个警告）。没跑出 pictures.json 就跳过。
     if [[ -f "$FILT" && -f "$V/pictures.json" ]]; then
-      "$PY" -u "$FILT" "$V" >> "$V/logs/pictures.log" 2>&1 \
-        && echo "  ✅ 筛选手绘图完成（详见 $V/pictures_filtered.json）" \
+      # --prune：工作目录只留最终真图（被拒裁片/孤儿文件/中间 manifest 全删）。
+      # 候选是确定性输出，以后要重新调阈值重跑 extract 即可回来。
+      "$PY" -u "$FILT" "$V" --prune >> "$V/logs/pictures.log" 2>&1 \
+        && echo "  ✅ 筛选手绘图完成（最终图集见 $V/pictures/，manifest=$V/pictures.json）" \
         || echo "  ⚠️ 筛选失败，看 $V/logs/pictures.log"
     fi
   else
@@ -242,7 +244,7 @@ if ! skip 7; then
   # 把筛过的手绘图插进 notes.tex。必须在 build_tex **之后**（build 会重建
   # notes.tex，先插会被抹掉）、tectonic **之前**（图要进编译出的 PDF）。
   # emit 幂等，build_tex 重跑后重发一次即恢复。没筛过的图不插。
-  if [[ -f "$V/pictures_filtered.json" ]]; then
+  if [[ -f "$V/pictures.json" ]]; then
     "$PY" -u "$S/04_pictures/emit_figures.py" "$V" >> "$V/logs/pictures.log" 2>&1 \
       && grep -E "定位|未定位" "$V/logs/pictures.log" | tail -2 \
       || echo "  ⚠️ 插图失败，看 $V/logs/pictures.log"

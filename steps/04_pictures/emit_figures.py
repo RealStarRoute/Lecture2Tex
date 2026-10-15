@@ -102,8 +102,13 @@ def main(argv=None) -> int:
 
     d = Path(a.workdir)
     mf, nt = d / a.manifest, d / a.notes
+    if not mf.exists() and a.manifest == "pictures_filtered.json" \
+            and (d / "pictures.json").exists():
+        # filter --prune 模式：筛选结果并回 pictures.json，中间 manifest 已删
+        mf = d / "pictures.json"
     if not mf.exists():
-        print(f"✗ 找不到 {mf}（先跑 filter_pictures.py）", file=sys.stderr)
+        print(f"✗ 找不到 {mf}（先跑 extract_pictures.py + filter_pictures.py）",
+              file=sys.stderr)
         return 1
     if not nt.exists():
         print(f"✗ 找不到 {nt}（先跑 build_tex.py）", file=sys.stderr)
