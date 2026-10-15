@@ -155,11 +155,19 @@ fi
 # ⚠️ 接线前先看 steps/04_pictures/README.md：第 1 步成功结束时会把 _chunks/ 删掉，
 #    board_state_XX.png 不在工作目录里 —— 入口程序需要先拿到板面图。
 PICS="$S/04_pictures/extract_pictures.py"
+FILT="$S/04_pictures/filter_pictures.py"
 if ! skip 4; then
   if [[ -f "$PICS" ]]; then
     say "4/8 板书手绘图"
     "$PY" -u "$PICS" "$V" --video "$VID" > "$V/logs/pictures.log" 2>&1
     tail -3 "$V/logs/pictures.log"
+    # 筛选手绘图（去纯文字）。实测 22 张里 18 张是文字——不筛会插进
+    # 一堆认不出的文字行。没跑出 pictures.json 就跳过，不让流水线失败。
+    if [[ -f "$FILT" && -f "$V/pictures/pictures.json" ]]; then
+      "$PY" -u "$FILT" "$V/pictures" >> "$V/logs/pictures.log" 2>&1 \
+        && echo "  ✅ 筛选手绘图完成（详见 $V/pictures/pictures_filtered.json）" \
+        || echo "  ⚠️ 筛选失败，看 $V/logs/pictures.log"
+    fi
   else
     say "4/8 板书手绘图（程序未就位，跳过）"
     echo "  入口约定：$PICS —— 见 steps/04_pictures/README.md"
@@ -229,6 +237,14 @@ if ! skip 7; then
   "$PY" -u "$S/07_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" --cuts "$CUTS" \
       > "$V/logs/build1.log" 2>&1
   tail -3 "$V/logs/build1.log"
+  # 把筛过的手绘图插进 notes.tex。必须在 build_tex **之后**（build 会重建
+  # notes.tex，先插会被抹掉）、tectonic **之前**（图要进编译出的 PDF）。
+  # emit 幂等，build_tex 重跑后重发一次即恢复。没筛过的图不插。
+  if [[ -f "$V/pictures/pictures_filtered.json" ]]; then
+    "$PY" -u "$S/04_pictures/emit_figures.py" "$V" >> "$V/logs/pictures.log" 2>&1 \
+      && grep -E "定位|未定位" "$V/logs/pictures.log" | tail -2 \
+      || echo "  ⚠️ 插图失败，看 $V/logs/pictures.log"
+  fi
   # tectonic **不会自己建输出目录**（报 error: output directory ... does not exist），
   # 而这一步的报错原来被 >/dev/null 2>&1 吞掉，于是全新目录上编译静默失败、只有
   # data/4、data/5 因为目录是以前留下的才碰巧能出 PDF。

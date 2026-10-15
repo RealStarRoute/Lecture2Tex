@@ -2,14 +2,18 @@
 
 > 📌 **路线图位置**：对应 `方案-挑战杯版.md` §5 **第 2 项**（提取板书中的手绘图，
 > 输出 `includegraphics`/`tikz`）。
-> **状态**：🟡 **部分就位** —— `png2tikz.py`（矢量器）+ `filter_pictures.py`（筛手绘图）已就位并实测；
-> `includegraphics` vs `tikz` 对比已在 `data/test/*.png`（4 张手绘图）上跑完，
-> **结论：插位图，别用 tikz**（见下方「⭐ 实测对比」）。
-> codex 的 `extract_pictures.py` 已产出 `pictures/`，筛选用 `filter_pictures.py`（见「⭐ 筛选手绘图」）。
+> **状态**：🟢 **链路闭环**（2026-10-14）—— 切图（codex `extract_pictures.py`，run.sh 第 4 步已接线）
+> → 筛文字（`filter_pictures.py`，22/22 对齐人工标注）
+> → **插进 notes.tex（`emit_figures.py`，run.sh 第 7 步接线：build_tex 之后、tectonic 之前）**。
+> `includegraphics` vs `tikz` 对比结论：**插位图，别用 tikz**（见下方「⭐ 实测对比」）。
+> 图的产出链到此全部打通：`pictures/` → `pictures_filtered.json` → `figs/` + `notes.tex` 内嵌 → `build/notes.pdf`。
 
-> ⚠️ **本步骤的入口程序尚未接进 `run.sh`**。
-> `run.sh` 的第 4 步在找不到入口程序时会**打印提示并跳过**，不会让整条流水线失败。
-> 实现之后把入口放到 `extract_pictures.py`（见下「入口约定」），`run.sh` 不需要再改。
+> ⚠️ **一个已知的未闭环点（如实写清）**：codex 的 `extract_pictures.py` 把
+> `t_picked` **硬编码为 None**，所以 emit 的对齐链第 1 级（按时间窗插进片段）
+> 现在跑不到，**图会全部附在文末「板书图（未定位到片段）」一节**——
+> 编译能过、图不丢，但要人工挪位置。内联插入需要提取器把 t_picked 填上
+> （需要 board_state→时间的映射，第 1 步的产物现在没保存这个映射）。
+> emit 是降级设计：t_picked 有值 → 按片段时间窗内联；没有 → 附文末并打印警告。
 
 ## ⭐ 筛选手绘图（`filter_pictures.py`，已就位）
 
