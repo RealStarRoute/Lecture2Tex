@@ -162,10 +162,12 @@ if ! skip 4; then
     "$PY" -u "$PICS" "$V" --video "$VID" > "$V/logs/pictures.log" 2>&1
     tail -3 "$V/logs/pictures.log"
     # 筛选手绘图（去纯文字）。实测 22 张里 18 张是文字——不筛会插进
-    # 一堆认不出的文字行。没跑出 pictures.json 就跳过，不让流水线失败。
-    if [[ -f "$FILT" && -f "$V/pictures/pictures.json" ]]; then
-      "$PY" -u "$FILT" "$V/pictures" >> "$V/logs/pictures.log" 2>&1 \
-        && echo "  ✅ 筛选手绘图完成（详见 $V/pictures/pictures_filtered.json）" \
+    # 一堆认不出的文字行。注意 codex 把 pictures.json 写在 **$V 根**，
+    # 不在 $V/pictures/ 里 —— 传 "$V" 不是 "$V/pictures"（传错过一次，
+    # 筛选静默没跑、只打了个警告）。没跑出 pictures.json 就跳过。
+    if [[ -f "$FILT" && -f "$V/pictures.json" ]]; then
+      "$PY" -u "$FILT" "$V" >> "$V/logs/pictures.log" 2>&1 \
+        && echo "  ✅ 筛选手绘图完成（详见 $V/pictures_filtered.json）" \
         || echo "  ⚠️ 筛选失败，看 $V/logs/pictures.log"
     fi
   else
@@ -240,7 +242,7 @@ if ! skip 7; then
   # 把筛过的手绘图插进 notes.tex。必须在 build_tex **之后**（build 会重建
   # notes.tex，先插会被抹掉）、tectonic **之前**（图要进编译出的 PDF）。
   # emit 幂等，build_tex 重跑后重发一次即恢复。没筛过的图不插。
-  if [[ -f "$V/pictures/pictures_filtered.json" ]]; then
+  if [[ -f "$V/pictures_filtered.json" ]]; then
     "$PY" -u "$S/04_pictures/emit_figures.py" "$V" >> "$V/logs/pictures.log" 2>&1 \
       && grep -E "定位|未定位" "$V/logs/pictures.log" | tail -2 \
       || echo "  ⚠️ 插图失败，看 $V/logs/pictures.log"
