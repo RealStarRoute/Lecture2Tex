@@ -3,7 +3,7 @@
 > 当前权威任务清单是 `方案-挑战杯版.md` §5（12 项路线图）。
 > 本文描述已归档的早期探索代码，不属于主链路，与 12 项路线图无直接对应。
 
-这里的三个文件**不属于主链路**，保留是为了留痕（实验记录、可复现的中间结论），
+这里的六个文件**不属于主链路**，保留是为了留痕（实验记录、可复现的中间结论），
 **不保证维护**。
 
 📄 同目录的 **`已清理的临时数据.md`** 记录了 2026-10 删除的 `data/frames/`、
@@ -15,13 +15,19 @@
 | `compose_board.py` | 多帧逐像素中位数 + inpaint，把同一块板拼成一张干净图（**抹掉老师**） | `steps/01_wholeboard_capture/board_timeline.py` 的 M2 中值底板 + 差分投票累积 |
 | `segment_board.py` | 按内容相似度找板书状态边界，段内融合（484s → 40 段） | `steps/01_wholeboard_capture/board_lines_batch.py`（按硬切 + 内容分块） |
 | `extract_frames.py` | 按 ASR 时间戳抽帧，每段出一张干净板书图（112 段 → 112 张） | 同上 |
+| `refine_lines.py` | 精筛：水印 / 播放器 UI / 包含式重复判据，就地改写 `lines.json` / `ocr.json`（run.sh 第 5 步） | 2026-10-16 步骤重排：⑤ 改为 OCR×ASR 互证互补（`steps/05_refine/` 占位） |
+| `refine_lines_README.md` | 上者的说明文档 | 同上 |
+| `tuneOcrAsr_README.md` | ⑥ 旧「OCR/ASR 调优」步骤说明（程序从未就位） | 2026-10-16 步骤重排：⑥ 改为按时间戳嵌入非文本图形（`steps/06_assemble/` 占位） |
 
 ## 为什么归档
 
 主链路是（见 `run.sh`）：
 
 ```
-board_lines_batch → asr_whisper → ocr_lines → refine_lines → build_tex → polish_tex
+board_lines_batch → asr_whisper → ocr_lines → extract_pictures+filter → build_tex → polish_tex
+
+> 2026-10-16 重排：原链上的 `refine_lines` 归档（第 5 步改为 ⑤ 互证占位），
+> 第 4 步新增筛图（`filter_pictures.py --prune`）。
 ```
 
 这三个模块**一个都不在这条链路上**。它们的思路在方案探索阶段是对的，

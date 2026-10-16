@@ -16,17 +16,16 @@
 | `01_wholeboard_capture/` | **第 1 项** 融帧截图算法重构（书写完成检测、自动追踪黑板） |
 | `02_asr/` | **第 4 项** ASR / turbo 性能比较 |
 | `03_ocr/` | **第 3 项** OCR 本地 / API 可自选（**默认本地，防隐私泄露**） |
-| `04_pictures/` | **第 2 项** 提取板书中的手绘图（⬜ 留位，程序未就位） |
-| `05_refine/` | 支撑**第 3 项**与**第 5 项** |
-| `06_tuneOcrAsr/` | **第 5 项** API 辅助的 OCR × ASR 互证互补（⬜ 留位，程序未就位） |
+| `04_pictures/` | **第 2 项** 提取板书中的手绘图（✅ 切图→筛选→--prune 已就位） |
+| `05_refine/` | **第 5 项** API 辅助的 OCR × ASR 互证互补（⬜ 占位；旧精筛归档 `archive/`） |
+| `06_assemble/` | **第 2 项（嵌入）** 根据时间戳嵌入非文本图形资源（⬜ 占位） |
 | `07_tier1_tex/` | **第 6 项** 时间戳笔记、**第 7 项** 生成 tex |
 | `08_tier2_llm/` | **第 7 项** 校验与编译、**第 6 项** 时间戳 |
 | `09_test/` | **第 8 项** 自检评测算法（针对 step1–8 逐步骤建评测） |
 
-> ⚠️ **第 5 项（OCR × ASR 互证互补）已留位 `06_tuneOcrAsr/`，但程序未就位。**
-> 设计意图见 `../结构化输入与笔记生成.md` §4.5。
-> 落地时是**在这一步写全**还是并进 `03_ocr`/`05_refine`，**开工前先定**——
-> 否则容易写成两份半成品。
+> ⚠️ **2026-10-16 步骤重排**：第 5 项（OCR × ASR 互证互补）留位 `05_refine/`；
+> 第 2 项的嵌入部分独立为 `06_assemble/`（按时间戳嵌入非文本图形）。两者均未就位。
+> 设计意图见 `../结构化输入与笔记生成.md` §4.5；旧精筛归档 `archive/refine_lines.py`。
 
 ```
 steps/
@@ -44,12 +43,12 @@ steps/
 ├── 03_ocr/                  ③ 板书行 OCR
 │   ├── ocr_lines.py    ← 批量跑行图，产出 ocr.json
 │   └── ocr_paddle.py   ← PaddleOCR-VL-1.6 封装
-├── 04_pictures/             ④ 板书手绘图（程序未就位，run.sh 缺则跳过）
-│   └── extract_pictures.py ← 入口约定；见本文件夹 README
-├── 05_refine/               ⑤ 精筛（水印 / 播放器 UI / 包含式重复）
-│   └── refine_lines.py
-├── 06_tuneOcrAsr/           ⑥ OCR/ASR 调优（程序未就位，run.sh 缺则跳过）
-│   └── tune_ocr_asr.py ← 入口约定；见本文件夹 README
+├── 04_pictures/             ④ 板书手绘图（切图→筛选→--prune）
+│   ├── extract_pictures.py ← 切图（codex 写）；filter_pictures.py 筛文字+只留真图
+├── 05_refine/               ⑤ OCR×ASR 互证互补（占位；旧精筛归档 archive/）
+│   └── tune_ocr_asr.py     ← 入口约定；见本文件夹 README
+├── 06_assemble/             ⑥ 按时间戳嵌入非文本图形（占位）
+│   └── assemble_figures.py ← 入口约定；见本文件夹 README
 ├── 07_tier1_tex/            ⑦ 档1：确定性素材稿（不用 LLM）
 │   └── build_tex.py    ← 硬切检测 + 片段划分 + 板书写 ASR 配对 → notes.tex
 ├── 08_tier2_llm/            ⑧ 档2：本地 LLM 写成真笔记
@@ -67,7 +66,7 @@ steps/
 | [`01_wholeboard_capture/README.md`](01_wholeboard_capture/README.md) | 等一块黑板写完，截一张干净的整板图（不再按行切） |
 | [`02_asr/README.md`](02_asr/README.md) | 语音转成**带时间戳**的文字，术语要准 |
 | [`03_ocr/README.md`](03_ocr/README.md) | 每行板书图识别成文字，按 `id` 与行表对齐 |
-| [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（函数图像/数轴/几何图），单独切出来当插图（程序待实现） |
+| [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（函数图像/数轴/几何图），：切图→筛文字→--prune 只留真图（已就位） |
 | [`05_refine/README.md`](05_refine/README.md) | ⑤ OCR×ASR 互证互补（未实现占位；旧精筛归档 `archive/refine_lines.py`） |
 | [`06_assemble/README.md`](06_assemble/README.md) | ⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754） |
 | [`07_tier1_tex/README.md`](07_tier1_tex/README.md) | 板书 + 讲解按时间拼成确定性素材稿，并缓存硬切点 |
@@ -88,11 +87,11 @@ video
   │
   └─(3) ocr_lines ─────────→ ocr.json（按 id join lines.json）
         │
-        (4) extract_pictures → pictures/fig_XXXX.png + pictures.json（手绘图）
+        (4) extract_pictures → filter --prune → pictures/（只留真图）+ pictures.json
         │
-        (5) refine_lines ──→ 删掉水印/UI/重复行（审计信息留在 lines.json）
+        (5) ⑤_互证互补 ────→ 校正 ocr.json / asr.json（占位未实现，表直通）
         │
-        (6) tune_ocr_asr ──→ 校正 ocr.json / asr.json（削幻觉、标冲突）
+        (6) ⑥_嵌图 ────────→ notes.tex 插入图形（占位未实现）
         │
         (7) build_tex ─────→ cuts.json（硬切点，缓存）+ notes.tex（档1）
         │

@@ -80,10 +80,11 @@ python steps/03_ocr/ocr_paddle.py 板书.jpg --task formula   # 单图自测
 
 实测：`5.mp4` 110 行 / 3807 字 / 500 秒。模型加载约 20 秒（第一张图 20.3s），之后约 1s/张。
 
-## ⚠️ 必须在第 5 步（精筛）之前跑
+## ⚠️ 曾经必须在第 5 步（精筛）之前跑
 
-`refine_lines.py` 的**包含关系去重**要用 **OCR 文本算相似度**（`text_sim`）。
-没有 `ocr.json`，那一步的判据就缺一半。
+旧精筛 `refine_lines.py`（**2026-10-16 归档 `archive/refine_lines.py`**）的
+**包含关系去重**要用 **OCR 文本算相似度**（`text_sim`）。精筛退役后此顺序
+约束消失；若重启精筛（判据在归档里），仍然先有 `ocr.json` 才能跑它。
 
 ## 关键设计：为什么是「transformers 原生实现」
 
@@ -107,4 +108,4 @@ python steps/03_ocr/ocr_paddle.py 板书.jpg --task formula   # 单图自测
 ## 相关
 
 - `../../experience.md` §7.2
-- 下一步：`../04_pictures/`（板书手绘图，**可选步骤**）→ `../05_refine/`（精筛）
+- 下一步：`../04_pictures/`（板书手绘图：切图→筛选→--prune）→ `../05_refine/`（⑤ 互证互补，占位）
