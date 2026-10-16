@@ -400,16 +400,27 @@ class PaddleOCRVL:
         self.unload()
 
     # ---------------------------------------------------------------- 推理
-    def recognize(self, image: Any, task: str = "ocr") -> str:
+    def recognize(
+        self,
+        image: Any,
+        task: str = "ocr",
+        max_new_tokens: int | None = None,
+    ) -> str:
         """识别单张图，返回模型输出的文本。
 
         image : 路径 / PIL.Image / numpy 数组（BGR 或灰度）
         task  : ocr | formula | table | chart | spotting | seal
         """
-        return self.recognize_batch([image], task=task)[0]
+        return self.recognize_batch(
+            [image], task=task, max_new_tokens=max_new_tokens
+        )[0]
 
     def recognize_batch(
-        self, images: Iterable[Any], task: str = "ocr", verbose: bool = False
+        self,
+        images: Iterable[Any],
+        task: str = "ocr",
+        verbose: bool = False,
+        max_new_tokens: int | None = None,
     ) -> list[str]:
         r"""逐张识别（串行）。
 
@@ -445,6 +456,9 @@ class PaddleOCRVL:
         import torch
 
         prompt = TASKS[task]
+        generation_limit = int(max_new_tokens or self.max_new_tokens)
+        if generation_limit <= 0:
+            raise ValueError("max_new_tokens must be positive")
         max_pixels = (
             _MAX_PIXELS_SPOTTING if task == "spotting" else _MAX_PIXELS_DEFAULT
         )
@@ -499,7 +513,7 @@ class PaddleOCRVL:
 
             with torch.inference_mode():
                 outputs = self._model.generate(
-                    **inputs, max_new_tokens=self.max_new_tokens
+                    **inputs, max_new_tokens=generation_limit
                 )
 
             # 切掉输入部分，得到新生成的那段。
@@ -513,7 +527,7 @@ class PaddleOCRVL:
                 self._processor.tokenizer, "eos_token_id", None
             )
             truncated = (
-                gen.numel() >= self.max_new_tokens
+                gen.numel() >= generation_limit
                 and (eos_id is None or gen[-1].item() != eos_id)
             )
             if eos_id is not None and gen.numel() and gen[-1].item() == eos_id:
@@ -528,7 +542,7 @@ class PaddleOCRVL:
             if truncated:
                 print(
                     f"  ⚠️ 第 {idx + 1} 张的识别结果**被截断**了（正好用满 "
-                    f"{self.max_new_tokens} 个 token 且没输出结束符）。\n"
+                    f"{generation_limit} 个 token 且没输出结束符）。\n"
                     f"     内容可能不完整，请调大 max_new_tokens 重跑，"
                     f"例如 PaddleOCRVL(max_new_tokens=4096)。"
                 )

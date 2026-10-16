@@ -15,7 +15,7 @@
 | `00_env/` | **第 9 项** 非 API 调用处的离线自检脚本 ✅ 已有 |
 | `01_wholeboard_capture/` | **第 1 项** 融帧截图算法重构（书写完成检测、自动追踪黑板） |
 | `02_asr/` | **第 4 项** ASR / turbo 性能比较 |
-| `03_ocr/` | **第 3 项** OCR 本地 / API 可自选（**默认本地，防隐私泄露**） |
+| `03_ocr/` | **第 3 项** 完整黑板 OCR 与大型数学对象识别（默认本地） |
 | `04_pictures/` | **第 2 项** 提取板书中的手绘图（✅ 切图→筛选→--prune 已就位） |
 | `05_refine/` | **第 5 项** API 辅助的 OCR × ASR 互证互补（⬜ 占位；旧精筛归档 `archive/`） |
 | `06_assemble/` | **第 2 项（嵌入）** 根据时间戳嵌入非文本图形资源（⬜ 占位） |
@@ -40,9 +40,13 @@ steps/
 ├── 02_asr/                  ② 语音转写
 │   ├── asr_whisper.py
 │   └── hotwords-default.txt   ← 默认热词，每行一个词（最要紧的重复三行）
-├── 03_ocr/                  ③ 板书行 OCR
-│   ├── ocr_lines.py    ← 批量跑行图，产出 ocr.json
-│   └── ocr_paddle.py   ← PaddleOCR-VL-1.6 封装
+├── 03_ocr/                  ③ 整张黑板 OCR（大型数学对象）
+│   ├── board_ocr.py     ← 整板区域→对象级 formula→board_ocr.json
+│   ├── BOARD_OCR.md     ← 整板入口说明（流程图/失败模式/评测）
+│   ├── board_coverage.py ← 评测①：spotting 框覆盖核对（有墨无框=漏检）
+│   ├── board_eval.py    ← 评测②：tectonic 编译 + 手写↔排版对照图
+│   ├── ocr_lines.py     ← 旧逐行流程（保留供历史数据读取）
+│   └── ocr_paddle.py    ← PaddleOCR-VL-1.6 封装
 ├── 04_pictures/             ④ 板书手绘图（切图→筛选→--prune）
 │   ├── extract_pictures.py ← 切图（codex 写）；filter_pictures.py 筛文字+只留真图
 ├── 05_refine/               ⑤ OCR×ASR 互证互补（占位；旧精筛归档 archive/）
@@ -65,7 +69,8 @@ steps/
 | [`00_env/README.md`](00_env/README.md) | 跑任何流程之前先确认环境没坏 |
 | [`01_wholeboard_capture/README.md`](01_wholeboard_capture/README.md) | 等一块黑板写完，截一张干净的整板图（不再按行切） |
 | [`02_asr/README.md`](02_asr/README.md) | 语音转成**带时间戳**的文字，术语要准 |
-| [`03_ocr/README.md`](03_ocr/README.md) | 每行板书图识别成文字，按 `id` 与行表对齐 |
+| [`03_ocr/README.md`](03_ocr/README.md) | 旧的逐行 OCR 说明 |
+| [`03_ocr/BOARD_OCR.md`](03_ocr/BOARD_OCR.md) | 完整黑板与大型数学对象 OCR |
 | [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（函数图像/数轴/几何图），：切图→筛文字→--prune 只留真图（已就位） |
 | [`05_refine/README.md`](05_refine/README.md) | ⑤ OCR×ASR 互证互补（未实现占位；旧精筛归档 `archive/refine_lines.py`） |
 | [`06_assemble/README.md`](06_assemble/README.md) | ⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754） |
