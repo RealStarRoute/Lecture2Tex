@@ -149,7 +149,10 @@ def first_appearance(video: Path, crops: list[np.ndarray],
     keys = [_norm_patch(c) for c in crops]
     cap = cv2.VideoCapture(str(video))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    vfps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    vfps = float(cap.get(cv2.CAP_PROP_FPS))
+    if not np.isfinite(vfps) or vfps <= 0:
+        cap.release()
+        raise ValueError(f"视频帧率无效，无法按真实时间扫描: {video} (fps={vfps})")
     dur = total / vfps if vfps > 0 else 0.0
     n = max(2, int(dur * fps))
     ts = np.linspace(0, max(0.0, dur - 1.0 / max(vfps, 1)), n)
@@ -186,10 +189,10 @@ def first_appearance(video: Path, crops: list[np.ndarray],
 # ═══════════════════════════════════════════════════════════════════════════
 def video_duration(video: Path) -> float:
     cap = cv2.VideoCapture(str(video))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    fps = float(cap.get(cv2.CAP_PROP_FPS))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
-    return total / fps if fps > 0 else 0.0
+    return total / fps if np.isfinite(fps) and fps > 0 else 0.0
 
 
 def _scan_warnings(text: str) -> list[str]:

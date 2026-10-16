@@ -808,7 +808,10 @@ def render_lines_native(video: Path, times: list[float], warps: list[np.ndarray]
     best_idx = [-1] * n_lines
 
     cap = cv2.VideoCapture(str(video))
-    native_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    native_fps = float(cap.get(cv2.CAP_PROP_FPS))
+    if not np.isfinite(native_fps) or native_fps <= 0:
+        cap.release()
+        raise ValueError(f"视频帧率无效，无法按真实时间取帧: {video} (fps={native_fps})")
     for ti, (t, ok, frame) in enumerate(sampled_frames(cap, times, native_fps)):
         if not ok or frame is None:
             continue
@@ -995,7 +998,11 @@ def run(args) -> int:
         print(f"[错误] 无法打开视频: {video}")
         return 2
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    fps = float(cap.get(cv2.CAP_PROP_FPS))
+    if not np.isfinite(fps) or fps <= 0:
+        cap.release()
+        print(f"[错误] 视频帧率无效，无法计算真实时长: {video} (fps={fps})")
+        return 2
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     w0 = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h0 = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))

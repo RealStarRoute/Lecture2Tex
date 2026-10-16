@@ -1,0 +1,123 @@
+"""Associate physical sliding boards with newly detected edge boxes."""
+from __future__ import annotations
+
+from collections import deque
+
+import cv2
+import numpy as np
+
+
+def board_crop(frame: np.ndarray, box: tuple[float, ...]) -> np.ndarray | None:
+    """Normalize the writable surface, excluding the bright metal frame."""
+    x0, y0, x1, y1 = map(int, map(round, box))
+    x0, y0 = max(0, x0 + 8), max(0, y0 + 8)
+    x1, y1 = min(frame.shape[1], x1 - 8), min(frame.shape[0], y1 - 8)
+    if x1 - x0 < 80 or y1 - y0 < 60:
+        return None
+    return cv2.resize(frame[y0:y1, x0:x1], (768, 192))
+
+
+def chalk_features(crop: np.ndarray | None):
+    if crop is None:
+        return [], None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = ((hsv[:, :, 1] < 80) & (hsv[:, :, 2] > 100)).astype(np.uint8) * 255
+    mask[:8] = mask[-8:] = 0
+    mask[:, :8] = mask[:, -8:] = 0
+    return cv2.SIFT_create().detectAndCompute(gray, mask)
+
+
+def chalk_inliers(a, b) -> int:
+    """Count geometrically consistent chalk features across two board views."""
+    ka, da = a
+    kb, db = b
+    if da is None or db is None:
+        return 0
+    pairs = cv2.BFMatcher().knnMatch(da, db, k=2)
+    good = [m for pair in pairs if len(pair) == 2
+            for m, n in [pair] if m.distance < 0.72 * n.distance]
+    if len(good) < 4:
+        return 0
+    pa = np.float32([ka[m.queryIdx].pt for m in good])
+    pb = np.float32([kb[m.trainIdx].pt for m in good])
+    _, inliers = cv2.estimateAffinePartial2D(
+        pa, pb, method=cv2.RANSAC, ransacReprojThreshold=5.0)
+    return int(inliers.sum()) if inliers is not None else 0
+
+
+def remember_board(unit: dict, frame: np.ndarray, box: tuple[float, ...],
+                   t: float, *, interval_s: float = 5.0) -> None:
+    """Keep several recent clean views; preserve them while the box is frozen."""
+    refs = unit.setdefault("identity_refs", deque(maxlen=3))
+    if refs and t - refs[-1][0] < interval_s:
+        return
+    crop = board_crop(frame, box)
+    if crop is not None:
+        refs.append((t, chalk_features(crop)))
+
+
+def match_scores(units: list[dict], boxes: list[dict], frame: np.ndarray) -> list[list[int]]:
+    current = [chalk_features(board_crop(frame, box["box"])) for box in boxes]
+    return [[max((chalk_inliers(ref, cur) for _, ref in unit.get("identity_refs", ())),
+                 default=0) for cur in current] for unit in units]
+
+
+def decide_assignment(scores: list[list[int]], old_ids: list[str | None],
+                      new_ids: list[str], *, min_inliers: int = 12,
+                      min_margin: int = 8) -> list[int | None]:
+    """Return each new box's physical-unit index; None means identity is uncertain.
+
+    A single strong chalk match determines the complement when two complete
+    boards are visible. Edge-pair continuity is only a fallback when the content
+    provides no contradictory evidence.
+    """
+    n_old, n_new = len(old_ids), len(new_ids)
+    assigned: list[int | None] = [None] * n_new
+    if n_old == 2 and n_new == 2:
+        direct = scores[0][0] + scores[1][1]
+        crossed = scores[0][1] + scores[1][0]
+        winner = max(direct, crossed)
+        if (max(max(row) for row in scores) >= min_inliers
+                and abs(direct - crossed) >= min_margin
+                and abs(direct - crossed) >= 0.2 * winner):
+            return [0, 1] if direct > crossed else [1, 0]
+    elif n_old and n_new == 1:
+        ranked = sorted(range(n_old), key=lambda i: scores[i][0], reverse=True)
+        best = scores[ranked[0]][0]
+        runner = scores[ranked[1]][0] if len(ranked) > 1 else 0
+        if best >= min_inliers and best - runner >= min_margin:
+            return [ranked[0]]
+    # Retain a known edge pair only if another physical board does not match it
+    # more strongly. Never assign two physical boards to the same box.
+    for j, box_id in enumerate(new_ids):
+        owners = [i for i, old_id in enumerate(old_ids) if old_id == box_id]
+        if len(owners) == 1:
+            i = owners[0]
+            if (scores[i][j] >= max((scores[k][j] for k in range(n_old) if k != i),
+                                    default=0) - min_margin
+                    and i not in assigned):
+                assigned[j] = i
+    return assigned
+
+
+def complete_unique_pair(assignment: list[int | None], scores: list[list[int]],
+                         *, min_inliers: int = 12,
+                         min_margin: int = 8) -> list[int | None]:
+    """Infer the second board only when the first has an unambiguous chalk match."""
+    if len(assignment) != 2 or len(scores) != 2 or any(len(row) != 2 for row in scores):
+        return assignment
+    known = [j for j, owner in enumerate(assignment) if owner is not None]
+    if len(known) != 1 or assignment[known[0]] not in (0, 1):
+        return assignment
+    j = known[0]
+    owner = assignment[j]
+    other = 1 - owner
+    remaining = 1 - j
+    # A shared edge or nearby position alone is insufficient: the already
+    # matched board must also have distinctive content in its assigned box.
+    if (scores[owner][j] >= min_inliers
+            and scores[owner][j] - scores[other][j] >= min_margin
+            and scores[other][remaining] + min_margin >= scores[owner][remaining]):
+        assignment[remaining] = other
+    return assignment
