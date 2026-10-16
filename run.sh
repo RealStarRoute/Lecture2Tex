@@ -10,8 +10,8 @@
 #   steps/02_asr                ② 语音转写      asr_whisper.py
 #   steps/03_ocr                ③ 板书行 OCR    ocr_lines.py -> ocr_paddle.py
 #   steps/04_pictures           ④ 板书手绘图    extract_pictures.py（程序未就位时本步自动跳过）
-#   steps/05_refine             ⑤ 精筛          refine_lines.py
-#   steps/06_tuneOcrAsr         ⑥ OCR/ASR 调优  tune_ocr_asr.py（程序未就位时本步自动跳过）
+#   steps/05_refine             ⑤ OCR×ASR 互证互补（未实现，占位）
+#   steps/06_assemble           ⑥ 按时间戳嵌入非文本图形（未实现，占位）
 #   steps/07_tier1_tex          ⑦ 档1 素材稿    build_tex.py
 #   steps/08_tier2_llm          ⑧ 档2 LLM 笔记  polish_tex.py + prompts/
 #
@@ -137,7 +137,6 @@ if ! skip 2; then
 fi
 
 # ─────────────────────────────────────────────────────────── 3 OCR
-# 必须在精筛之前：refine_lines 的包含关系去重要用 OCR 文本算相似度
 if ! skip 3; then
   say "3/8 OCR 板书行"
   "$PY" -u "$S/03_ocr/ocr_lines.py" "$V" > "$V/logs/ocr.log" 2>&1
@@ -161,8 +160,8 @@ if ! skip 4; then
     say "4/8 板书手绘图"
     "$PY" -u "$PICS" "$V" --video "$VID" > "$V/logs/pictures.log" 2>&1
     tail -3 "$V/logs/pictures.log"
-    # 筛选手绘图（去纯文字）。实测 22 张里 18 张是文字——不筛会插进
-    # 一堆认不出的文字行。注意 codex 把 pictures.json 写在 **$V 根**，
+    # 筛选手绘图（去纯文字）。实测 22 张里 18 张是文字——不筛的话
+    # pictures/ 和 manifest 全是文字裁片，⑥（嵌图）实现后会全数进笔记。注意 codex 把 pictures.json 写在 **$V 根**，
     # 不在 $V/pictures/ 里 —— 传 "$V" 不是 "$V/pictures"（传错过一次，
     # 筛选静默没跑、只打了个警告）。没跑出 pictures.json 就跳过。
     if [[ -f "$FILT" && -f "$V/pictures.json" ]]; then
@@ -178,36 +177,21 @@ if ! skip 4; then
   fi
 fi
 
-# ─────────────────────────────────────────────────────────── 5 精筛
+# ─────────────────────────────────────────────── 5 OCR×ASR 互证互补
+# 2026-10-16 重排：⑤ 改为「API 辅助下的 OCR × ASR 互证互补」，未实现（占位）。
+# 旧精筛 refine_lines.py 归档在 archive/，运行逻辑见 archive/refine_lines_README.md。
 if ! skip 5; then
-  say "5/8 精筛（水印 / 播放器 UI / 重复）"
-  "$PY" -u "$S/05_refine/refine_lines.py" "$V" --video "$VID" --dry-run \
-      > "$V/logs/refine_dry.log" 2>&1
-  grep -E "判据|合计剔除|丢掉|最终保留" "$V/logs/refine_dry.log" || true
-  echo "── 上面是要删的，确认后再删 ──"
-  "$PY" -u "$S/05_refine/refine_lines.py" "$V" --video "$VID" --prune \
-      > "$V/logs/refine.log" 2>&1
-  tail -2 "$V/logs/refine.log"
+  say "5/8 OCR×ASR 互证互补（未实现，占位）"
+  echo "  入口约定：$S/05_refine/tune_ocr_asr.py —— 见 steps/05_refine/README.md"
 fi
 
-# ─────────────────────────────────────────────────────────── 6 OCR/ASR 调优
-# 位置是卡死的，两侧都有硬依赖：
-#   必须在第 5 步**之后** —— 精筛的包含式去重要拿 OCR 文本算相似度，
-#     文本得先校正；在第 5 步前改文本，判据就作用在未校正的数据上。
-#   必须在第 7 步**之前** —— 档1 把 OCR 文本和 ASR 讲解拼进素材稿，
-#     拼进去之后再改就得连第 7、8 步一起重跑。
-# 这一步只校正/标注 ocr.json / asr.json，**不产出下游必需的文件**，
-# 所以程序没就位时跳过而不是报错 —— 整条流水线仍然能跑完。
-TUNE="$S/06_tuneOcrAsr/tune_ocr_asr.py"
+# ───────────────────────────────────────────── 6 嵌入非文本图形资源
+# 2026-10-16 重排：⑥ 改为「根据时间戳嵌入非文本图形资源」，未实现（占位）。
+# 上一版 emit_figures.py 在 04_pictures 里，已移除（git 208d754），教训见
+# steps/06_assemble/README.md。实现时挂在 build_tex 之后、tectonic 之前。
 if ! skip 6; then
-  if [[ -f "$TUNE" ]]; then
-    say "6/8 OCR/ASR 调优"
-    "$PY" -u "$TUNE" "$V" --video "$VID" > "$V/logs/tune.log" 2>&1
-    tail -3 "$V/logs/tune.log"
-  else
-    say "6/8 OCR/ASR 调优（程序未就位，跳过）"
-    echo "  入口约定：$TUNE —— 见 steps/06_tuneOcrAsr/README.md"
-  fi
+  say "6/8 按时间戳嵌入非文本图形（未实现，占位）"
+  echo "  入口约定：$S/06_assemble/assemble_figures.py —— 见 steps/06_assemble/README.md"
 fi
 
 # ─────────────────────────────────────────────────────────── 7 档1
@@ -241,14 +225,6 @@ if ! skip 7; then
   "$PY" -u "$S/07_tier1_tex/build_tex.py" "$V" --out "$V/notes.tex" --cuts "$CUTS" \
       > "$V/logs/build1.log" 2>&1
   tail -3 "$V/logs/build1.log"
-  # 把筛过的手绘图插进 notes.tex。必须在 build_tex **之后**（build 会重建
-  # notes.tex，先插会被抹掉）、tectonic **之前**（图要进编译出的 PDF）。
-  # emit 幂等，build_tex 重跑后重发一次即恢复。没筛过的图不插。
-  if [[ -f "$V/pictures.json" ]]; then
-    "$PY" -u "$S/04_pictures/emit_figures.py" "$V" >> "$V/logs/pictures.log" 2>&1 \
-      && grep -E "定位|未定位" "$V/logs/pictures.log" | tail -2 \
-      || echo "  ⚠️ 插图失败，看 $V/logs/pictures.log"
-  fi
   # tectonic **不会自己建输出目录**（报 error: output directory ... does not exist），
   # 而这一步的报错原来被 >/dev/null 2>&1 吞掉，于是全新目录上编译静默失败、只有
   # data/4、data/5 因为目录是以前留下的才碰巧能出 PDF。

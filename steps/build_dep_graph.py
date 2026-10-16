@@ -62,9 +62,9 @@ NODES: list[Node] = [
          "分块 → 单块全链路 → 跨块去重 → 编号"),
     Node("02_asr", "语音转写（带时间戳；热词唯一被量出收益的开关）"),
     Node("03_ocr", "板书行 OCR（本地 PaddleOCR-VL-1.6，默认不联网）"),
-    Node("04_pictures", "抽板书手绘图", "opt", impl=False),
-    Node("05_refine", "精筛：水印 / 播放器 UI / 包含式重复（就地改写）"),
-    Node("06_tuneOcrAsr", "OCR × ASR 互证互补（就地校正）", "opt", impl=False),
+    Node("04_pictures", "抽板书手绘图：切图 → 筛文字 → --prune 只留真图"),
+    Node("05_refine", "⑤ OCR×ASR 互证互补（未实现占位；旧精筛归档 archive/refine_lines.py）", "opt", impl=False),
+    Node("06_assemble", "⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754）", "opt", impl=False),
     Node("07_tier1_tex", "档1：确定性拼素材稿 + 算硬切点缓存"),
     Node("08_tier2_llm", "档2：本地 LLM 逐片段写成真笔记"),
     Node("09_test", "逐步骤评测（只读，不在 run.sh 里）", "opt", impl=False),
@@ -88,8 +88,6 @@ EDGES: list[Edge] = [
          "run.sh:124", "抽帧：分块按时间切"),
     Edge("__video__", "02_asr", [f"{V}/<name>.mp4（用户提供）"], "external",
          "run.sh:132", "只取音轨（PyAV）"),
-    Edge("__video__", "05_refine", [f"{V}/<name>.mp4（用户提供）"], "external",
-         "refine_lines.py --video", "1 fps 扫全片算 present_frac / 存在比例"),
     Edge("__video__", "07_tier1_tex", [f"{V}/<name>.mp4（用户提供）"], "external",
          "build_tex.py:598-602", "detect_cuts() 逐帧扫全片找硬切点"),
 
@@ -107,7 +105,7 @@ EDGES: list[Edge] = [
          ["~/.cache/huggingface/hub/models--PaddlePaddle--PaddleOCR-VL-1.6"],
          "resource", "ocr_paddle.py:250-264", "MODELS.md #2"),
     Edge("00_env", "07_tier1_tex", ["~/bin/tectonic（或 /tmp/tectonic）"], "resource",
-         "run.sh:74-80, 236", "MODELS.md #8"),
+         "run.sh:74-80, 227", "MODELS.md #8"),
     Edge("00_env", "08_tier2_llm",
          ["~/llm/models/Qwen3-8B-Q4_K_M.gguf",
           "~/llm/bin13/llama-b11382/llama-server",
@@ -124,11 +122,6 @@ EDGES: list[Edge] = [
           f"{V}/_chunks/board_state_XX.png",
           f"{V}/_chunks/board_ink_mask.png（⚠️ 01 成功结束即删 _chunks/）"], "data",
          "04 README「接线前必须先解决的一件事」/ board_lines_batch.py:654-656"),
-    Edge("01_wholeboard_capture", "05_refine",
-         [f"{V}/lines.json", f"{V}/lines/line_XXXX.png"],
-         "data", "refine_lines.py:274（lines.json）、289（cv2.imread 行图）、459（prune 真删）"),
-    Edge("01_wholeboard_capture", "06_tuneOcrAsr", [f"{V}/lines.json"], "data",
-         "06 README「输入 / 输出」"),
     Edge("01_wholeboard_capture", "07_tier1_tex",
          [f"{V}/lines.json（只取 bbox_native，几何）"], "data", "build_tex.py:577-581"),
     Edge("01_wholeboard_capture", "08_tier2_llm", [f"{V}/lines.json"], "data",
@@ -137,7 +130,6 @@ EDGES: list[Edge] = [
          "09 README「每一步该量什么」"),
 
     # ── 02 的出边 ────────────────────────────────────────────────
-    Edge("02_asr", "06_tuneOcrAsr", [f"{V}/asr.json"], "data", "06 README"),
     Edge("02_asr", "07_tier1_tex", [f"{V}/asr.json（讲解 + duration）"], "data",
          "build_tex.py:575（读）、589（duration）"),
     Edge("02_asr", "08_tier2_llm", [f"{V}/asr.json"], "data", "polish_tex.py:342"),
@@ -146,42 +138,18 @@ EDGES: list[Edge] = [
     # ── 03 的出边 ────────────────────────────────────────────────
     Edge("03_ocr", "04_pictures", [f"{V}/ocr.json（可选：确认真是文字）"], "data",
          "04 README「输入 / 输出」"),
-    Edge("03_ocr", "05_refine", [f"{V}/ocr.json（必需：text_sim ≥ 0.72）"], "data",
-         "refine_lines.py:275（读）、295（texts）、441-449（回写）"),
-    Edge("03_ocr", "06_tuneOcrAsr", [f"{V}/ocr.json"], "data", "06 README"),
     Edge("03_ocr", "07_tier1_tex", [f"{V}/ocr.json（文字 + t_first）"], "data",
          "build_tex.py:574（读）、583-588（按 id 与 lines.json 合并）"),
     Edge("03_ocr", "08_tier2_llm", [f"{V}/ocr.json"], "data", "polish_tex.py:343"),
     Edge("03_ocr", "09_test", [f"{V}/ocr.json（只读）"], "readonly", "09 README"),
 
     # ── 05 的出边：就地改写，没有新文件 ──────────────────────────
-    Edge("05_refine", "06_tuneOcrAsr",
-         [f"{V}/lines.json、{V}/ocr.json（就地改写：keep / drop_reason / "
-          "dropped / kept_ids / refine）",
-          f"{V}/lines/*.png（被剔除的行图真删）"], "data",
-         "refine_lines.py:428-474", "⑥ 在 ⑤ 之后跑，读的是校正后的两张表"),
-    Edge("05_refine", "07_tier1_tex",
-         [f"{V}/lines.json、{V}/ocr.json（就地改写后的同一批文件）"], "data",
-         "build_tex.py:584（keep 过滤）/ refine_lines.py:409-411（覆盖 t_first）",
-         "⑤ 会用自己 1 fps 扫出的 t_first 覆盖 ① 的值"),
-    Edge("05_refine", "08_tier2_llm",
-         [f"{V}/lines.json、{V}/ocr.json（就地改写后的同一批文件）"], "data",
-         "polish_tex.py:352（keep 过滤）"),
-    Edge("05_refine", "09_test", [f"{V}/lines.json、{V}/ocr.json（只读）"], "readonly",
-         "09 README"),
 
     # ── 06 的出边（程序未就位，按入口约定）───────────────────────
-    Edge("06_tuneOcrAsr", "07_tier1_tex",
-         [f"{V}/ocr.json、{V}/asr.json（就地校正：削幻觉 / 标冲突）",
-          f"{V}/tune_report.txt、{V}/tune.json（给人看的清单）"], "data",
-         "06 README「输入 / 输出」", "程序未就位 → run.sh 跳过"),
-    Edge("06_tuneOcrAsr", "08_tier2_llm",
-         [f"{V}/ocr.json、{V}/asr.json（就地校正后的同一批文件）"], "data",
-         "06 README", "程序未就位 → run.sh 跳过"),
 
     # ── 07 的出边 ────────────────────────────────────────────────
     Edge("07_tier1_tex", "08_tier2_llm", [f"{V}/cuts.json"], "data",
-         "run.sh:267（--cuts）/ polish_tex.py:363, 391-393"),
+         "run.sh:258（--cuts）/ polish_tex.py:363, 391-393"),
     Edge("07_tier1_tex", "08_tier2_llm",
          [f"steps/07_tier1_tex/build_tex.py（sys.path.insert + from build_tex import …）"],
          "code", "polish_tex.py:68-70", "代码复用，不是数据文件"),
@@ -191,14 +159,22 @@ EDGES: list[Edge] = [
     # ── 08 的出边 ────────────────────────────────────────────────
     Edge("08_tier2_llm", "09_test",
          [f"{V}/notes2.tex", f"{V}/build2/notes2.pdf", f"{V}/llm_raw/（只读）"],
-         "readonly", "09 README"),
+         "readonly", "09 README"),    # ── 04/07 → 06 的边（⑥ 未实现占位，按 06 README「职责」约定）─────────
+    Edge("04_pictures", "06_assemble",
+         [f"{V}/pictures.json（--prune 后 = 最终真图 manifest）",
+          f"{V}/pictures/fig_XXXX.png（最终真图）"], "data",
+         "06 README「职责」", "未实现占位；上一版 emit 存 git 208d754"),
+    Edge("07_tier1_tex", "06_assemble",
+         [f"{V}/notes.tex（读后按时间窗插 includegraphics，就地回写）"], "data",
+         "06 README「职责」", "未实现占位；实现时挂 build_tex 之后、tectonic 之前"),
+
 ]
 
 # 各文件夹内部/终止产物（不构成节点之间的边，列出来免得被当成漏边）
 TERMINAL = [
     ("02_asr", f"{V}/<name>.srt", "字幕副产物，全仓库没有消费者"),
-    ("04_pictures", f"{V}/pictures/fig_XXXX.png、{V}/pictures.json", "程序未就位；目前无下游"),
-    ("06_tuneOcrAsr", f"{V}/tune_report.txt、{V}/tune.json", "给人看的清单，无下游"),
+    ("04_pictures", f"{V}/pictures/fig_XXXX.png、{V}/pictures.json（--prune 后只剩真图）", "下游 06_assemble（未实现）"),
+    
     ("07_tier1_tex", f"{V}/notes.tex、{V}/build/notes.pdf", "交付物（另被 09 只读引用）"),
     ("08_tier2_llm", f"{V}/notes2.tex、{V}/build2/notes2.pdf、{V}/llm_raw/",
      "交付物（另被 09 只读引用）"),
@@ -313,7 +289,7 @@ def export_markdown(out: Path) -> None:
       "线上的文字就是边权（文件位置），支线末端箭头指向「直接引用该文件的节点」。")
     A("")
     A("版面：**5 列，每列垂直居中** —— 第1列 `00_env`/`01_wholeboard_capture`/`02_asr`/（外部视频），"
-      "第2列 `03_ocr`/`04_pictures`/`05_refine`，第3列 `06_tuneOcrAsr`，"
+      "第2列 `03_ocr`/`04_pictures`/`05_refine`，第3列 `06_assemble`，"
       "第4列 `07_tier1_tex`/`08_tier2_llm`，第5列 `09_test`。")
     A("")
     A("布线：竖线只走**列间空档**（所以永远不会压到节点盒子）；两端都在同一个空档的总线画成"
@@ -383,9 +359,9 @@ def export_markdown(out: Path) -> None:
     A(f"* **只有入边（纯消费者）**：{'、'.join('`%s`' % cn(x) for x in only_in) or '（无）'}")
     A(f"* **既无入边也无出边**：{'、'.join('`%s`' % cn(x) for x in src_sink) or '（无）'}")
     A("")
-    A("> `05_refine` 与 `06_tuneOcrAsr` 都**没有自己的新文件**——它们就地改写上游的 "
-      "`lines.json` / `ocr.json` / `asr.json`，所以出边权写的是**同一批文件位置**，"
-      "靠 `keep` / `drop_reason` / `refine` 等字段区分「谁改的」。")
+    A("> `05_refine` / `06_assemble` 为 **2026-10-16 重排后的占位**（未实现）："
+      "⑤=OCR×ASR 互证互补（旧精筛归档 `archive/refine_lines.py`），"
+      "⑥=按时间戳嵌入非文本图形（上一版 `emit_figures.py` 存 git 208d754）。")
     A("")
 
     A("## 终止产物（有出边但没有下游消费者）")

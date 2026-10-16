@@ -221,10 +221,7 @@ else
 fi
 
 echo
-echo "  ── 精筛与成稿（纯本地）──"
-
-[ -f "$V/lines.json" ] && run_t "refine_lines（cv2）" 600 "$TMP/rf.log" \
-  "$PY" $S/05_refine/refine_lines.py "$V" --video "$V"/*.mp4 --dry-run
+echo "  ── 成稿（纯本地）──"
 
 if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
   CUTS=$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$V/cuts.json")

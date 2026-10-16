@@ -41,19 +41,19 @@
     },
     {
       "id": "04_pictures",
-      "role": "抽板书手绘图",
-      "kind": "opt",
-      "implemented": false
-    },
-    {
-      "id": "05_refine",
-      "role": "精筛：水印 / 播放器 UI / 包含式重复（就地改写）",
+      "role": "抽板书手绘图：切图 → 筛文字 → --prune 只留真图",
       "kind": "step",
       "implemented": true
     },
     {
-      "id": "06_tuneOcrAsr",
-      "role": "OCR × ASR 互证互补（就地校正）",
+      "id": "05_refine",
+      "role": "⑤ OCR×ASR 互证互补（未实现占位；旧精筛归档 archive/refine_lines.py）",
+      "kind": "opt",
+      "implemented": false
+    },
+    {
+      "id": "06_assemble",
+      "role": "⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754）",
       "kind": "opt",
       "implemented": false
     },
@@ -105,16 +105,6 @@
     },
     {
       "src": "__video__",
-      "dst": "05_refine",
-      "files": [
-        "<V>/<name>.mp4（用户提供）"
-      ],
-      "kind": "external",
-      "proof": "refine_lines.py --video",
-      "note": "1 fps 扫全片算 present_frac / 存在比例"
-    },
-    {
-      "src": "__video__",
       "dst": "07_tier1_tex",
       "files": [
         "<V>/<name>.mp4（用户提供）"
@@ -163,7 +153,7 @@
         "~/bin/tectonic（或 /tmp/tectonic）"
       ],
       "kind": "resource",
-      "proof": "run.sh:74-80, 236",
+      "proof": "run.sh:74-80, 227",
       "note": "MODELS.md #8"
     },
     {
@@ -204,27 +194,6 @@
     },
     {
       "src": "01_wholeboard_capture",
-      "dst": "05_refine",
-      "files": [
-        "<V>/lines.json",
-        "<V>/lines/line_XXXX.png"
-      ],
-      "kind": "data",
-      "proof": "refine_lines.py:274（lines.json）、289（cv2.imread 行图）、459（prune 真删）",
-      "note": ""
-    },
-    {
-      "src": "01_wholeboard_capture",
-      "dst": "06_tuneOcrAsr",
-      "files": [
-        "<V>/lines.json"
-      ],
-      "kind": "data",
-      "proof": "06 README「输入 / 输出」",
-      "note": ""
-    },
-    {
-      "src": "01_wholeboard_capture",
       "dst": "07_tier1_tex",
       "files": [
         "<V>/lines.json（只取 bbox_native，几何）"
@@ -251,16 +220,6 @@
       ],
       "kind": "readonly",
       "proof": "09 README「每一步该量什么」",
-      "note": ""
-    },
-    {
-      "src": "02_asr",
-      "dst": "06_tuneOcrAsr",
-      "files": [
-        "<V>/asr.json"
-      ],
-      "kind": "data",
-      "proof": "06 README",
       "note": ""
     },
     {
@@ -305,26 +264,6 @@
     },
     {
       "src": "03_ocr",
-      "dst": "05_refine",
-      "files": [
-        "<V>/ocr.json（必需：text_sim ≥ 0.72）"
-      ],
-      "kind": "data",
-      "proof": "refine_lines.py:275（读）、295（texts）、441-449（回写）",
-      "note": ""
-    },
-    {
-      "src": "03_ocr",
-      "dst": "06_tuneOcrAsr",
-      "files": [
-        "<V>/ocr.json"
-      ],
-      "kind": "data",
-      "proof": "06 README",
-      "note": ""
-    },
-    {
-      "src": "03_ocr",
       "dst": "07_tier1_tex",
       "files": [
         "<V>/ocr.json（文字 + t_first）"
@@ -354,75 +293,13 @@
       "note": ""
     },
     {
-      "src": "05_refine",
-      "dst": "06_tuneOcrAsr",
-      "files": [
-        "<V>/lines.json、<V>/ocr.json（就地改写：keep / drop_reason / dropped / kept_ids / refine）",
-        "<V>/lines/*.png（被剔除的行图真删）"
-      ],
-      "kind": "data",
-      "proof": "refine_lines.py:428-474",
-      "note": "⑥ 在 ⑤ 之后跑，读的是校正后的两张表"
-    },
-    {
-      "src": "05_refine",
-      "dst": "07_tier1_tex",
-      "files": [
-        "<V>/lines.json、<V>/ocr.json（就地改写后的同一批文件）"
-      ],
-      "kind": "data",
-      "proof": "build_tex.py:584（keep 过滤）/ refine_lines.py:409-411（覆盖 t_first）",
-      "note": "⑤ 会用自己 1 fps 扫出的 t_first 覆盖 ① 的值"
-    },
-    {
-      "src": "05_refine",
-      "dst": "08_tier2_llm",
-      "files": [
-        "<V>/lines.json、<V>/ocr.json（就地改写后的同一批文件）"
-      ],
-      "kind": "data",
-      "proof": "polish_tex.py:352（keep 过滤）",
-      "note": ""
-    },
-    {
-      "src": "05_refine",
-      "dst": "09_test",
-      "files": [
-        "<V>/lines.json、<V>/ocr.json（只读）"
-      ],
-      "kind": "readonly",
-      "proof": "09 README",
-      "note": ""
-    },
-    {
-      "src": "06_tuneOcrAsr",
-      "dst": "07_tier1_tex",
-      "files": [
-        "<V>/ocr.json、<V>/asr.json（就地校正：削幻觉 / 标冲突）",
-        "<V>/tune_report.txt、<V>/tune.json（给人看的清单）"
-      ],
-      "kind": "data",
-      "proof": "06 README「输入 / 输出」",
-      "note": "程序未就位 → run.sh 跳过"
-    },
-    {
-      "src": "06_tuneOcrAsr",
-      "dst": "08_tier2_llm",
-      "files": [
-        "<V>/ocr.json、<V>/asr.json（就地校正后的同一批文件）"
-      ],
-      "kind": "data",
-      "proof": "06 README",
-      "note": "程序未就位 → run.sh 跳过"
-    },
-    {
       "src": "07_tier1_tex",
       "dst": "08_tier2_llm",
       "files": [
         "<V>/cuts.json"
       ],
       "kind": "data",
-      "proof": "run.sh:267（--cuts）/ polish_tex.py:363, 391-393",
+      "proof": "run.sh:258（--cuts）/ polish_tex.py:363, 391-393",
       "note": ""
     },
     {
@@ -457,6 +334,27 @@
       "kind": "readonly",
       "proof": "09 README",
       "note": ""
+    },
+    {
+      "src": "04_pictures",
+      "dst": "06_assemble",
+      "files": [
+        "<V>/pictures.json（--prune 后 = 最终真图 manifest）",
+        "<V>/pictures/fig_XXXX.png（最终真图）"
+      ],
+      "kind": "data",
+      "proof": "06 README「职责」",
+      "note": "未实现占位；上一版 emit 存 git 208d754"
+    },
+    {
+      "src": "07_tier1_tex",
+      "dst": "06_assemble",
+      "files": [
+        "<V>/notes.tex（读后按时间窗插 includegraphics，就地回写）"
+      ],
+      "kind": "data",
+      "proof": "06 README「职责」",
+      "note": "未实现占位；实现时挂 build_tex 之后、tectonic 之前"
     }
   ]
 }

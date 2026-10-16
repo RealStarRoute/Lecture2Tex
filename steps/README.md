@@ -68,8 +68,8 @@ steps/
 | [`02_asr/README.md`](02_asr/README.md) | 语音转成**带时间戳**的文字，术语要准 |
 | [`03_ocr/README.md`](03_ocr/README.md) | 每行板书图识别成文字，按 `id` 与行表对齐 |
 | [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（函数图像/数轴/几何图），单独切出来当插图（程序待实现） |
-| [`05_refine/README.md`](05_refine/README.md) | 删掉水印/播放器 UI/重复行，只留真板书 |
-| [`06_tuneOcrAsr/README.md`](06_tuneOcrAsr/README.md) | 校正 OCR/ASR 两路证据，削幻觉、标冲突（程序待实现） |
+| [`05_refine/README.md`](05_refine/README.md) | ⑤ OCR×ASR 互证互补（未实现占位；旧精筛归档 `archive/refine_lines.py`） |
+| [`06_assemble/README.md`](06_assemble/README.md) | ⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754） |
 | [`07_tier1_tex/README.md`](07_tier1_tex/README.md) | 板书 + 讲解按时间拼成确定性素材稿，并缓存硬切点 |
 | [`08_tier2_llm/README.md`](08_tier2_llm/README.md) | 逐片段交给本地 LLM，写成能读的真笔记 |
 | [`09_test/README.md`](09_test/README.md) | 给 step1–8 各建一份评测算法，量性能且不干扰主流程 |

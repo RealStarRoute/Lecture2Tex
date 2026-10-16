@@ -5,8 +5,8 @@
 
 版面：**5 列，每列垂直居中**
     第1列 00_env / 01_wholeboard_capture / 02_asr /（外部视频）
-    第2列 03_ocr / 04_pictures / 05_refine
-    第3列 06_tuneOcrAsr
+    第2列 03_ocr / 04_pictures
+    第3列 06_assemble
     第4列 07_tier1_tex / 08_tier2_llm
     第5列 09_test（不主动连边，只被只读总线指到）
 
@@ -54,8 +54,8 @@ BUS_COLORS = ["#2f66ad", "#c0392b", "#7d3c98", "#0e7c7b", "#b9770e",
 # ── 版面 ──
 COLUMNS = [
     (1, ["00_env", "01_wholeboard_capture", "02_asr", "__video__"]),
-    (2, ["03_ocr", "04_pictures", "05_refine"]),
-    (3, ["06_tuneOcrAsr"]),
+    (2, ["03_ocr", "04_pictures"]),
+    (3, ["06_assemble"]),
     (4, ["07_tier1_tex", "08_tier2_llm"]),
     (5, ["09_test"]),
 ]
@@ -72,8 +72,8 @@ SHORT = {
     "02_asr": "语音转写（带时间戳）",
     "03_ocr": "板书行 OCR",
     "04_pictures": "抽手绘图（未就位）",
-    "05_refine": "精筛（就地改写）",
-    "06_tuneOcrAsr": "OCR×ASR 互证（未就位）",
+    "05_refine": "OCR×ASR 互证（占位）",
+    "06_assemble": "按时间戳嵌图（占位）",
     "07_tier1_tex": "档1 素材稿 + 切点",
     "08_tier2_llm": "档2 本地 LLM 笔记",
     "09_test": "逐步骤评测（只读）",
@@ -81,24 +81,22 @@ SHORT = {
 }
 
 BUSES: list[tuple[str, list[str], str]] = [
-    ("01_wholeboard_capture", ["03_ocr", "04_pictures", "05_refine", "06_tuneOcrAsr",
-                        "07_tier1_tex", "08_tier2_llm"],
+    ("01_wholeboard_capture", ["03_ocr", "04_pictures", "07_tier1_tex", "08_tier2_llm"],
      "<V>/lines.json（行表：id / t_first / bbox_native）"),
-    ("03_ocr", ["04_pictures", "05_refine", "06_tuneOcrAsr", "07_tier1_tex",
-                "08_tier2_llm"],
-     "<V>/ocr.json（逐行文字，按 id 与 lines.json 1:1）"),
-    ("02_asr", ["06_tuneOcrAsr", "07_tier1_tex", "08_tier2_llm"],
-     "<V>/asr.json（segments[start,end) 讲解）"),
-    ("05_refine", ["06_tuneOcrAsr", "07_tier1_tex", "08_tier2_llm"],
-     "<V>/lines.json、<V>/ocr.json（⑤ 就地改写 keep/dropped）"),
-    ("01_wholeboard_capture", ["03_ocr", "05_refine"],
+    ("01_wholeboard_capture", ["03_ocr"],
      "<V>/lines/*.png（行图）+ _fused.png"),
-    ("06_tuneOcrAsr", ["07_tier1_tex", "08_tier2_llm"],
-     "<V>/ocr.json、<V>/asr.json（就地校正）"),
     ("01_wholeboard_capture", ["04_pictures"],
      "<V>/_chunks/board_state_*.png、board_ink_mask.png"),
+    ("03_ocr", ["04_pictures", "07_tier1_tex", "08_tier2_llm"],
+     "<V>/ocr.json（逐行文字，按 id 与 lines.json 1:1）"),
+    ("02_asr", ["07_tier1_tex", "08_tier2_llm"],
+     "<V>/asr.json（segments[start,end) 讲解）"),
+    ("04_pictures", ["06_assemble"],
+     "<V>/pictures.json（--prune 后 = 最终真图 manifest）+ pictures/fig_*.png"),
     ("07_tier1_tex", ["08_tier2_llm"],
      "<V>/cuts.json（硬切点缓存）"),
+    ("07_tier1_tex", ["06_assemble"],
+     "<V>/notes.tex（⑥ 读后按时间窗插 includegraphics 回写）"),
 ]
 
 COL_OF = {fid: c for c, fids in COLUMNS for fid in fids}

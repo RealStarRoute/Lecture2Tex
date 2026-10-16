@@ -94,8 +94,8 @@
 | `steps/02_asr/` | ② 语音转写 | `asr_whisper.py`（+ `hotwords-default.txt`） |
 | `steps/03_ocr/` | ③ 板书行 OCR | `ocr_lines.py` → `ocr_paddle.py` |
 | `steps/04_pictures/` | ④ 板书手绘图 | `extract_pictures.py`（**程序未就位**，`run.sh` 缺则跳过） |
-| `steps/05_refine/` | ⑤ 精筛 | `refine_lines.py` |
-| `steps/06_tuneOcrAsr/` | ⑥ OCR/ASR 调优 | `tune_ocr_asr.py`（**程序未就位**，`run.sh` 缺则跳过） |
+| `steps/05_refine/` | ⑤ OCR×ASR 互证互补 | **未实现**（旧精筛归档 `archive/refine_lines.py`） |
+| `steps/06_assemble/` | ⑥ 按时间戳嵌入非文本图形 | **未实现**（占位；上一版 emit 见 git 208d754） |
 | `steps/07_tier1_tex/` | ⑦ 档1 素材稿 | `build_tex.py` |
 | `steps/08_tier2_llm/` | ⑧ 档2 LLM 笔记 | `polish_tex.py` + `prompts/` |
 | `steps/09_test/` | 评测算法（**不在 `run.sh` 里**） | 针对 step1–8 各建一份，只测性能、不干扰主流程 |

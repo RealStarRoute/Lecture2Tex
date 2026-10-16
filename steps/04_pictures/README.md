@@ -2,16 +2,17 @@
 
 > 📌 **路线图位置**：对应 `方案-挑战杯版.md` §5 **第 2 项**（提取板书中的手绘图，
 > 输出 `includegraphics`/`tikz`）。
-> **状态**：🟢 **链路闭环**（2026-10-14）—— 切图（codex `extract_pictures.py`，run.sh 第 4 步已接线）
-> → 筛文字（`filter_pictures.py`，22/22 对齐人工标注）
-> → **插进 notes.tex（`emit_figures.py`，run.sh 第 7 步接线：build_tex 之后、tectonic 之前）**。
+> **状态**：🟡 **提取+筛选闭环**（2026-10-16 重排）—— 切图（codex `extract_pictures.py`，
+> run.sh 第 4 步已接线）→ 筛文字（`filter_pictures.py`，22/22 对齐人工标注）→
+> `--prune` 只留最终真图。
+> **插图已独立为 ⑥ `steps/06_assemble/`（按时间戳嵌入非文本图形，未实现，占位）**；
+> 本目录的 `emit_figures.py` 随重排移除（实现存 git 208d754，含幂等插入与
+> t_picked 对齐链，实现 ⑥ 时直接参考）。
 > `includegraphics` vs `tikz` 对比结论：**插位图，别用 tikz**（见下方「⭐ 实测对比」）。
-> 图的产出链到此全部打通：`pictures/` → `pictures_filtered.json` → `figs/` + `notes.tex` 内嵌 → `build/notes.pdf`。
 
-> ⚠️ **一个已知的未闭环点（如实写清）**：codex 的 `extract_pictures.py` 把
-> `t_picked` **硬编码为 None**，所以 emit 的对齐链第 1 级（按时间窗插进片段）
-> 现在跑不到，**图会全部附在文末「板书图（未定位到片段）」一节**——
-> 编译能过、图不丢，但要人工挪位置。内联插入需要提取器把 t_picked 填上
+> ⚠️ **一个已知的未闭环点（如实写清，留给 ⑥）**：codex 的 `extract_pictures.py` 把
+> `t_picked` **硬编码为 None**，所以按时间窗插进片段的对齐链第 1 级跑不到——
+> 内联插入需要提取器把 t_picked 填上（或第 1 步持久化 board_state→时间映射）
 > （需要 board_state→时间的映射，第 1 步的产物现在没保存这个映射）。
 > emit 是降级设计：t_picked 有值 → 按片段时间窗内联；没有 → 附文末并打印警告。
 
@@ -40,9 +41,9 @@ LaTeX 公式块、满宽文字行（1817×115 的整行切片，启发式还打�
 `--prune` 之后工作目录只剩最终真图：被拒裁片、孤儿文件（多次运行残留）、
 中间 manifest 全部删除，`pictures.json` 原位替换为筛选后结果（含判据数值可
 复查，`pruned: true`）。幂等（重跑零删除）。被删候选**不可恢复**，但提取是
-确定性的——要重新调阈值，重跑 extract 即可回来。`emit_figures.py` 兼容
-prune 后的 manifest（pictures_filtered.json 缺失时回落到 pictures.json）。
-流水线终态：`pictures/` 只有真图 + 一份 manifest。
+确定性的——要重新调阈值，重跑 extract 即可回来。
+流水线终态：`pictures/` 只有真图 + 一份 manifest（`pictures.json`），
+下游 ⑥_assemble（未实现）届时直接读它。
 
 ### 判据：三个必要条件的否决结构
 

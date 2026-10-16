@@ -26,7 +26,7 @@ r"""run_incremental.py —— 按内容指纹决定「哪几步必须重跑」�
    这条很要紧：第①步带块缓存重跑时，经常产出**完全相同**的 lines.json，
    若用时间戳就会白白级联重跑③④⑤⑥。
 
-② **就地改写的步骤不能拿自己的输入当指纹。** 第④步 `refine_lines --prune`
+② **就地改写的步骤不能拿自己的输入当指纹。** （历史案例：已归档的 `refine_lines --prune`，见 archive/）
    会就地把 lines.json 删行、把行图删掉，于是「运行前」和「运行后」的输入
    不是同一个东西 —— 拿它当指纹会永远判定为「变了」，每跑必重跑。
    这类步骤改用**上游的指纹**代表输入（见 `Step.from_steps`）。
@@ -75,7 +75,7 @@ def hash_path(p: Path) -> str:
     """文件 → 内容哈希；目录 → 目录内所有文件（按相对路径排序）的内容哈希。
 
     目录哈希包含**文件名**：改名也算变。行图是 `line_0004.png` 这种，
-    第④步 prune 删掉几张就会改变这个哈希，这正是我们要的。
+    旧④步（已归档）的 prune 删掉几张就会改变这个哈希，这正是我们要的。
     """
     p = Path(p)
     if not p.exists():
@@ -109,7 +109,7 @@ class Step:
     #: 本步**读取**的文件/目录（内容哈希）。就地改写的产物不要放这里！
     inputs: list[str] = field(default_factory=list)
     #: 本步**自己的代码**（仓库相对路径）。改了代码就必须重跑 —— 指纹只看输入
-    #: 的活，「我修了 refine_lines 的 bug、重跑一下」会被判「没变」而跳过。
+    #: 的活，「我修了 refine_lines（已归档）的 bug、重跑一下」会被判「没变」而跳过。
     code: list[str] = field(default_factory=list)
     #: 把这几步的指纹折进本步指纹（用于「上游产物被本步就地改写」的场合）
     from_steps: list[str] = field(default_factory=list)
@@ -196,24 +196,6 @@ class Ctx:
         return self._vhash
 
 
-def _has_refine_audit(ctx: "Ctx") -> tuple[bool, str]:
-    """第④步有没有跑过 —— 看它写进 lines.json 的 refine 审计字段。
-
-    就地改写的步骤没有独立产物文件，只能靠这个。字段内容是
-    `refine_lines --prune` 落下的参数与 n_before/n_kept（见 refine_lines.py）。
-    """
-    p = ctx.resolve("lines.json")
-    if not p.exists():
-        return False, "没有 lines.json"
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except Exception as e:
-        return False, f"lines.json 读不动: {type(e).__name__}"
-    if not isinstance(d, dict) or not d.get("refine"):
-        return False, "lines.json 里没有 refine 审计字段（第④步没跑过）"
-    return True, "lines.json 里有 refine 审计字段"
-
-
 def build_steps() -> list[Step]:
     """步骤表。**必须和 run.sh 里的命令保持一致。**"""
     W = "{V}"
@@ -264,19 +246,6 @@ def build_steps() -> list[Step]:
         cmds=lambda c: [([c.py, "-u", str(S / "03_ocr/ocr_lines.py"), str(c.workdir)], {})],
     ))
 
-    # ④ 就地删行、就地删图 —— 所以 inputs 为空，靠 from_steps 代表输入
-    steps.append(Step(
-        sid="4", name="精筛（水印 / UI / 重复）",
-        code=["steps/05_refine/refine_lines.py"],
-        inputs=[], from_steps=["1", "3"],
-        params={"prune": True},
-        outputs=[],                       # 就地改写，没有独立产物
-        # 就地改写的步骤没有独立产物，只能看它留在 lines.json 里的审计字段 ——
-        # refine_lines --prune 会把参数和 n_kept 写进 lines.json 的 "refine"。
-        evidence=lambda c: _has_refine_audit(c),
-        cmds=lambda c: [([c.py, "-u", str(S / "05_refine/refine_lines.py"),
-                          str(c.workdir), "--video", str(c.video), "--prune"], {})],
-    ))
 
     # ⑤a 算硬切点（要重扫全片帧，慢）。
     # ⚠️ 它**只依赖视频**，不依赖板书行 —— 切点由 build_tex 的 detect_cuts 从
@@ -299,7 +268,7 @@ def build_steps() -> list[Step]:
     steps.append(Step(
         sid="5b", name="档1 成稿 + 编译",
         code=["steps/07_tier1_tex/build_tex.py"],
-        inputs=["lines.json", "ocr.json", "asr.json", "cuts.json"], from_steps=["4", "5a"],
+        inputs=["lines.json", "ocr.json", "asr.json", "cuts.json"], from_steps=["5a"],
         params={"out": "notes.tex"},
         outputs=["notes.tex", "build/notes.pdf"],
         cmds=lambda c: [
@@ -316,7 +285,7 @@ def build_steps() -> list[Step]:
         code=["steps/08_tier2_llm/polish_tex.py"],
         inputs=["asr.json", "ocr.json", "lines.json", "cuts.json",
                 "@steps/08_tier2_llm/prompts/notes.zh.txt"],
-        from_steps=["4", "5b"],
+        from_steps=["5b"],
         params={"out": "notes2.tex", "compile": True},
         outputs=["notes2.tex", "build2/notes2.pdf"],
         slow=True,
@@ -336,7 +305,7 @@ name_srt_placeholder = "PLACEHOLDER"      # 占位，真值在 Step.key 之外�
 def _deps(steps: list[Step]) -> dict[str, set[str]]:
     r"""算出每一步依赖哪些步。两种依赖缺一不可：
 
-    ① **显式** `from_steps` —— 给「上游产物被本步就地改写」的步骤用（第④步
+    ① **显式** `from_steps` —— 给「上游产物被本步就地改写」的步骤用（历史案例：旧④步精筛
        `--prune` 会就地把 lines.json 删行，所以它不能拿 lines.json 当输入）。
 
     ② **输入文件正好是另一步的产物** —— 例如第③步读 lines.json，而它正是第①步
