@@ -37,7 +37,16 @@ UNIMPLEMENTED = ("05_refine/tune_ocr_asr.py", "06_assemble/assemble_figures.py")
 # 历史布局：正文里明确标注「原在 …」的旧目录，不算错（存档见括号里的现路径）
 HISTORICAL = {"yolo26/version1": "历史目录（队友初始脚本，现存档在 yolo26/reference/）",
               "steps/05_refine/refine_lines.py": "已归档（2026-10-16 步骤重排，现存 archive/refine_lines.py）",
-              "06_tuneOcrAsr": "旧目录（2026-10-16 改名 06_assemble，旧说明在 archive/tuneOcrAsr_README.md）"}
+              "06_tuneOcrAsr": "旧目录（2026-10-16 改名 06_assemble，旧说明在 archive/tuneOcrAsr_README.md）",
+              # 2026-10-17 板级换代：旧「按行切」实现整体退役（new/ 沙盒提升为
+              # 正式实现，见 01_wholeboard_capture/CAPTURE_GUIDE.md）。设计文档里
+              # 叙述这段历史的引用不算悬空。
+              "steps/01_wholeboard_capture/board_lines_batch.py":
+                  "旧按行切外层（板级换代退役；叙述见 yolo26/reference/README.md）",
+              "steps/01_wholeboard_capture/board_timeline.py":
+                  "旧按行切内层（板级换代退役；历史分析见 黑板与幻灯片识别方案.md §3.10）",
+              "steps/01_wholeboard_capture/pyenv.py":
+                  "旧按行切的 DBNet 解释器定位（板级换代退役；历史见 experience.md §3.7）"}
 
 
 def text_files() -> list[Path]:

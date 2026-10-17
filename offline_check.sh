@@ -17,6 +17,7 @@
 set -u
 
 V=${1:-data/5}
+BOARDS_DIR=${BOARDS_DIR:-data/1}     # 板级链路（capture/board_ocr/build_tex_boards）的测试数据
 PY=${PY:-$HOME/venvs/scinote/bin/python}
 TECTONIC=${TECTONIC:-}
 if [ -z "$TECTONIC" ]; then
@@ -179,17 +180,14 @@ else
 fi
 
 echo
-echo "  ── 视觉前处理（队友链路 + 已归档的早期探索模块）──"
+echo "  ── 视觉前处理（板级链路 + 已归档的早期探索模块）──"
 echo "     标"已归档"的三项在 archive/ 下，只做回归验证，不属于主链路"
 
-# board_timeline：YOLOE 掩码 + DBNet 行检测
-[ -n "$FRAMES" ] && run_t "board_timeline（YOLOE+DBNet）" 900 "$TMP/tl.log" \
-  "$PY" $S/01_wholeboard_capture/board_timeline.py "$CLIP" --outdir "$TMP/tl" --start 0 --end 10 \
-  --frames 8 --polarity light --panels 1 --person-filter 1.0 --pad-x 16
-
-# detect_board：最难的一项 —— 它的 set_classes() 会拉 MobileCLIP 的 .ts
-[ -n "$FRAMES" ] && run_t "detect_board（含 MobileCLIP）" 600 "$TMP/db.log" \
-  "$PY" $S/01_wholeboard_capture/detect_board.py "$FRAMES" --json "$TMP/boards.json"
+# capture.py：板级换代后的第①步。YOLOE 掩码、MobileCLIP（set_classes 拉的
+# .ts）、DBNet 边缘轨迹全在这一个入口里 —— 旧 board_timeline / detect_board
+# 两个独立检查合并成一个（那两个文件已随按行切管线退役）。
+[ -n "$FRAMES" ] && run_t "capture（YOLOE+MobileCLIP+DBNet 边缘）" 900 "$TMP/cap.log" \
+  "$PY" $S/01_wholeboard_capture/capture.py "$CLIP" --outdir "$TMP/cap" --max-boards 1
 
 [ -n "$FRAMES" ] && run_t "compose_board（已归档）" 600 "$TMP/cb.log" \
   "$PY" archive/compose_board.py "$FRAMES" --start 0 --end 6 --out "$TMP/clean.png"
@@ -212,38 +210,49 @@ else
   skip "extract_frames（没有 asr.json）"
 fi
 
-# OCR：PaddleOCR-VL，本地快照
-if [ -f "$V/lines.json" ]; then
-  run_t "ocr_lines / ocr_paddle（PaddleOCR-VL）" 900 "$TMP/oc.log" \
-    "$PY" $S/03_ocr/ocr_lines.py "$V" --limit 2 --out "$TMP/ocr.json"
+# OCR：板级 board_ocr（PaddleOCR-VL，本地快照）——拿一块真板，单图全流程
+# （区域分组 + 识别），验证的是**和链路第③步完全相同的代码路径**。
+# 旧 ocr_lines 行级流程保留给历史数据，不再进断网门禁。
+if [ -d "$BOARDS_DIR/boards" ] && ls "$BOARDS_DIR"/boards/*.png >/dev/null 2>&1; then
+  mkdir -p "$TMP/bocr_in"
+  # 挑字最多的一块板做单板测试（区域多才走得到分组/分组失败兜底）
+  FIRST=$(ls "$BOARDS_DIR"/boards/*.png | head -1)
+  cp "$FIRST" "$TMP/bocr_in/"
+  run_t "board_ocr（PaddleOCR-VL 整板）" 900 "$TMP/bocr.log" \
+    "$PY" $S/03_ocr/board_ocr.py "$TMP/bocr_in" --mode hybrid --task auto \
+    --outdir "$TMP/bocr_out"
 else
-  skip "ocr_lines（$V/lines.json 不存在）"
+  skip "board_ocr（$BOARDS_DIR/boards/ 不存在）"
 fi
 
 echo
 echo "  ── 成稿（纯本地）──"
 
-if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
-  CUTS=$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$V/cuts.json")
-  run_t "build_tex（档1，纯标准库）" 600 "$TMP/bt.log" \
-    "$PY" $S/07_tier1_tex/build_tex.py "$V" --out "$TMP/n1.tex" --cuts "$CUTS"
+# 档1 板级：boards.json + board_ocr/ + asr.json → notes.tex（含 tectonic 编译）
+if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
+   && [ -f "$BOARDS_DIR/asr.json" ]; then
+  run_t "build_tex_boards（档1 板级 + 编译）" 600 "$TMP/bt.log" \
+    "$PY" $S/07_tier1_tex/build_tex_boards.py "$BOARDS_DIR" \
+    --video "$BOARDS_DIR/$(basename "$BOARDS_DIR").mp4" --compile \
+    --out "$TMP/n1.tex"
 else
-  skip "build_tex（缺 lines.json / cuts.json）"
+  skip "build_tex_boards（$BOARDS_DIR 缺 boards.json / board_ocr / asr.json）"
 fi
 
 # ── 断网编译 ────────────────────────────────────────────────────────
-if [ -f "$V/notes.tex" ]; then
+if [ -f "$BOARDS_DIR/notes.tex" ]; then
   mkdir -p "$TMP/t"
-  run_t "tectonic 编译 $V/notes.tex" 600 "$TMP/tc.log" \
-    "$TECTONIC" -X compile "$V/notes.tex" --outdir "$TMP/t"
+  run_t "tectonic 编译 $BOARDS_DIR/notes.tex" 600 "$TMP/tc.log" \
+    "$TECTONIC" -X compile "$BOARDS_DIR/notes.tex" --outdir "$TMP/t"
 else
-  skip "tectonic（$V/notes.tex 不存在）"
+  skip "tectonic（$BOARDS_DIR/notes.tex 不存在）"
 fi
 
 echo
 echo "  ── 档2：netns 里起 LLM 再跑（最接近真实断网场景）──"
-if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
-  CUTS=${CUTS:-$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$V/cuts.json")}
+if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
+   && [ -f "$BOARDS_DIR/cuts.json" ]; then
+  CUTS=$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$BOARDS_DIR/cuts.json")
   # netns 有自己的 loopback，**连不到宿主机的服务**，所以必须在 netns 内另起一个
   unshare -rn bash -c "
     ip link set lo up 2>/dev/null
@@ -264,7 +273,8 @@ if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
     if [ \$READY -ne 1 ]; then
       echo 'LLM 起不来（等了 180s）'; tail -5 '$TMP/llm.log'; kill \$LLM 2>/dev/null; exit 3
     fi
-    $PY $S/08_tier2_llm/polish_tex.py '$V' --out '$TMP/n2.tex' --cuts '$CUTS' \
+    $PY $S/08_tier2_llm/polish_tex.py '$BOARDS_DIR' --boards \
+      --out '$TMP/n2.tex' --cuts '$CUTS' \
       --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
     RC=\$?
     # 关掉 LLM：SIGTERM → 等它真的走 → 兜底 SIGKILL。
@@ -282,7 +292,7 @@ if [ -f "$V/lines.json" ] && [ -f "$V/cuts.json" ]; then
       | head -3 | sed 's/^/       /'
   fi
 else
-  skip "polish_tex（缺 lines.json / cuts.json）"
+  skip "polish_tex（缺 boards.json / board_ocr / cuts.json）"
 fi
 
 echo

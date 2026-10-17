@@ -185,9 +185,8 @@ INTERNAL = [
     ("02_asr", "steps/02_asr/hotwords-default.txt", "热词表；HOTWORDS 环境变量是它的覆盖"),
     ("08_tier2_llm", "steps/08_tier2_llm/prompts/notes.zh.txt", "prompt 模板（改它不用碰代码）"),
     ("01_wholeboard_capture",
-     ["steps/01_wholeboard_capture/weights.py",
-      "steps/01_wholeboard_capture/pyenv.py"],
-     "权重/解释器定位，供本步骤内部共用"),
+     ["steps/01_wholeboard_capture/weights.py"],
+     "YOLOE 权重定位，供本步骤内部共用"),
     ("00_env", ["steps/00_env/MODELS.md", "steps/00_env/download_models.sh"],
      "外部资源清单与查缺/下载的唯一真源"),
 ]

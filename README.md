@@ -90,21 +90,21 @@
 | 文件夹 | 流程 | 什么时候看 |
 |---|---|---|
 | `steps/00_env/` | 环境自检 | 环境配好后先跑 `test_env.py` |
-| `steps/01_wholeboard_capture/` | ① 整板捕获（写完一块板截一张图） | `board_lines_batch.py` → `board_timeline.py` / `detect_board.py`（**现状仍按行切**） |
+| `steps/01_wholeboard_capture/` | ① 整板捕获（写完一块板截一张图） | `capture.py`（滑动板边缘轨迹 + 换位检测；**2026-10-17 板级换代**，指南 `CAPTURE_GUIDE.md`） |
 | `steps/02_asr/` | ② 语音转写 | `asr_whisper.py`（+ `hotwords-default.txt`） |
-| `steps/03_ocr/` | ③ 板书行 OCR | `ocr_lines.py` → `ocr_paddle.py` |
-| `steps/04_pictures/` | ④ 板书手绘图 | `extract_pictures.py`（**程序未就位**，`run.sh` 缺则跳过） |
+| `steps/03_ocr/` | ③ 板级 OCR（大型数学对象） | `board_ocr.py` → `board_regions.py` / `board_structure.py`（行级旧流程 `ocr_lines.py` 保留给历史数据） |
+| `steps/04_pictures/` | ④ 板书手绘图 | **不再接链**（整板图里本来就有手绘图）；工具保留 |
 | `steps/05_refine/` | ⑤ OCR×ASR 互证互补 | **未实现**（旧精筛归档 `archive/refine_lines.py`） |
-| `steps/06_assemble/` | ⑥ 按时间戳嵌入非文本图形 | **未实现**（占位；上一版 emit 见 git 208d754） |
-| `steps/07_tier1_tex/` | ⑦ 档1 素材稿 | `build_tex.py` |
-| `steps/08_tier2_llm/` | ⑧ 档2 LLM 笔记 | `polish_tex.py` + `prompts/` |
-| `steps/09_test/` | 评测算法（**不在 `run.sh` 里**） | 针对 step1–8 各建一份，只测性能、不干扰主流程 |
+| `steps/06_assemble/` | ⑥ 按时间戳嵌入非文本图形 | **未实现**（占位） |
+| `steps/07_tier1_tex/` | ⑦ 档1 素材稿 | `build_tex_boards.py`（**板级**，链路默认；行级 `build_tex.py` 给历史数据） |
+| `steps/08_tier2_llm/` | ⑧ 档2 LLM 笔记 | `polish_tex.py --boards` + `prompts/` |
+| `steps/09_test/` | 评测算法（**不在 `run.sh` 里**） | 针对各步骤建评测，只测性能、不干扰主流程 |
 
 **入口有三个**：
 
 | 入口 | 用途 |
 |---|---|
-| `./run.sh <工作目录> <视频>` | ⭐ **全链路一键跑**（八步串起来 + 起停本地 LLM） |
+| `./run.sh <工作目录> <视频>` | ⭐ **全链路一键跑**（板级五步串起来 + 起停本地 LLM） |
 | `python run_incremental.py <工作目录> --video <视频>` | ⭐ **增量重跑**：按内容指纹只跑变了的那几步。`--plan` 先看计划，`--adopt` 认账 |
 | `./offline_check.sh` | ⭐ **断网自检**：验证全本地链路不依赖网络（当前 **12/12 通过**） |
 

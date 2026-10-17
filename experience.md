@@ -517,7 +517,8 @@ $HOME/miniconda3/envs/20260930/bin/python -m venv ~/venvs/paddle_det
 
 `download_models.sh` 里的 `dl_dbnet` 就是上面这套，`--only dbnet` 可单独触发。
 
-`steps/01_wholeboard_capture/pyenv.py` 按「`~/venvs/paddle_det/bin/python` → 本机 conda
+`steps/01_wholeboard_capture/pyenv.py`（板级换代前旧按行切管线的 DBNet 解释器
+定位，已随旧管线退役）按「`~/venvs/paddle_det/bin/python` → 本机 conda
 `20260930`」解析解释器（`--paddle-python` 可覆盖）。**`enable_mkldnn=False` 是必须的**，
 代码里已经设好，不要改。
 
@@ -525,7 +526,8 @@ $HOME/miniconda3/envs/20260930/bin/python -m venv ~/venvs/paddle_det
 
 ### 3.8 解释器解析顺序（⚠️ **别写死哪一个是默认**）
 
-`run.sh` / `run_incremental.py` 与 `steps/01_wholeboard_capture/pyenv.py` 用同一套解析顺序：
+`run.sh` / `run_incremental.py`（板级换代前曾与 `pyenv.py` 共用；旧文件已随按行切
+管线退役，解析顺序现在写在各自头部注释里）用同一套解析顺序：
 
 ```
 显式 $PY  →  $CONDA_ROOT/envs/$CONDA_ENV/bin/python（默认 ~/miniconda3/envs/20260930）

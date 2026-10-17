@@ -197,27 +197,33 @@ class Ctx:
 
 
 def build_steps() -> list[Step]:
-    """步骤表。**必须和 run.sh 里的命令保持一致。**"""
+    """步骤表。**必须和 run.sh 里的命令保持一致**（2026-10-17 板级换代后）。"""
     W = "{V}"
     steps: list[Step] = []
 
     steps.append(Step(
-        sid="1", name="抽板书行（最慢）",
-        code=["steps/01_wholeboard_capture/board_lines_batch.py",
-              "steps/01_wholeboard_capture/board_timeline.py",
-              "steps/01_wholeboard_capture/detect_board.py",
-              "steps/01_wholeboard_capture/adaptive_frames.py",
-              "steps/01_wholeboard_capture/board_fusion.py",
-              "steps/01_wholeboard_capture/video_sampling.py",
+        sid="1", name="整板采集（最慢）",
+        code=["steps/01_wholeboard_capture/capture.py",
+              "steps/01_wholeboard_capture/boardloc.py",
+              "steps/01_wholeboard_capture/accum.py",
+              "steps/01_wholeboard_capture/events.py",
+              "steps/01_wholeboard_capture/edge_gate.py",
+              "steps/01_wholeboard_capture/edge_identity.py",
+              "steps/01_wholeboard_capture/diagnostics.py",
+              "steps/01_wholeboard_capture/report.py",
               "steps/01_wholeboard_capture/weights.py",
-              "steps/01_wholeboard_capture/pyenv.py"],
+              "steps/01_wholeboard_capture/board_cut/cut_surface.py",
+              "steps/01_wholeboard_capture/board_cut/board_edges.py",
+              "steps/01_wholeboard_capture/board_cut/bands.py"],
         inputs=[], from_steps=[],
-        params={"chunk": 50, "frames": 30, "outdir": W},
-        outputs=["lines.json", "lines"],
+        params={"fps": 1.5, "repair_sample_interval": 1.5,
+                "repair_sample_limit": 12},
+        outputs=["boards.json", "boards"],
         slow=True,
-        cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/board_lines_batch.py"),
+        cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/capture.py"),
                           str(c.video), "--outdir", str(c.workdir),
-                          "--chunk", "50", "--frames", "30"], {})],
+                          "--repair-sample-interval", "1.5",
+                          "--repair-sample-limit", "12"], {})],
     ))
 
     steps.append(Step(
@@ -238,59 +244,48 @@ def build_steps() -> list[Step]:
     ))
 
     steps.append(Step(
-        sid="3", name="OCR 板书行",
-        code=["steps/03_ocr/ocr_lines.py", "steps/03_ocr/ocr_paddle.py"],
-        inputs=["lines.json", "lines"], from_steps=["1"],
-        params={"image_source": "fused"},
-        outputs=["ocr.json"],
-        cmds=lambda c: [([c.py, "-u", str(S / "03_ocr/ocr_lines.py"), str(c.workdir)], {})],
-    ))
-
-
-    # ⑤a 算硬切点（要重扫全片帧，慢）。
-    # ⚠️ 它**只依赖视频**，不依赖板书行 —— 切点由 build_tex 的 detect_cuts 从
-    #    视频画面算出来（见 build_tex.py:detect_cuts）。所以 from_steps 必须是空的：
-    #    早先写成 ["4"] 会让「改了板书行」把这一步也拖着重跑，而它是全链最慢的
-    #    环节之一（data/5 要重扫 62195 帧）。这类「多跑」不报错、只是白等，
-    #    比漏跑更难察觉。
-    steps.append(Step(
-        sid="5a", name="算硬切点（重扫全片帧，慢）",
-        code=["steps/07_tier1_tex/build_tex.py"],
-        inputs=[], from_steps=[],
-        params={},
-        outputs=["cuts.json"],
+        sid="3", name="板级 OCR（大型数学对象）",
+        code=["steps/03_ocr/board_ocr.py",
+              "steps/03_ocr/board_regions.py",
+              "steps/03_ocr/board_structure.py",
+              "steps/03_ocr/ocr_paddle.py"],
+        inputs=["boards.json", "boards"], from_steps=["1"],
+        params={"mode": "hybrid", "task": "auto"},
+        outputs=["board_ocr"],
         slow=True,
-        cmds=lambda c: [([c.py, "-u", str(S / "07_tier1_tex/build_tex.py"),
-                          str(c.workdir), "--out", str(c.workdir / "notes.tex")], {})],
+        cmds=lambda c: [([c.py, "-u", str(S / "03_ocr/board_ocr.py"),
+                          str(c.workdir / "boards"),
+                          "--mode", "hybrid", "--task", "auto",
+                          "--outdir", str(c.workdir / "board_ocr")], {})],
     ))
 
-    # ⑤b 用切点生成 notes.tex 并编译（秒级）
+    # ④ 档1 板级素材稿 + 编译。硬切点检测在步骤内部做且有 cuts.json 缓存
+    # （沿用旧 5a/5b 拆分的约定：首跑慢、之后秒级），合成一步即可。
     steps.append(Step(
-        sid="5b", name="档1 成稿 + 编译",
-        code=["steps/07_tier1_tex/build_tex.py"],
-        inputs=["lines.json", "ocr.json", "asr.json", "cuts.json"], from_steps=["5a"],
-        params={"out": "notes.tex"},
-        outputs=["notes.tex", "build/notes.pdf"],
-        cmds=lambda c: [
-            ([c.py, "-u", str(S / "07_tier1_tex/build_tex.py"), str(c.workdir),
-              "--out", str(c.workdir / "notes.tex"), "--cuts", c.cuts_arg()], {}),
-            (["mkdir", "-p", str(c.workdir / "build")], {}),
-            ([c.tectonic, "-X", "compile", str(c.workdir / "notes.tex"),
-              "--outdir", str(c.workdir / "build")], {}),
-        ],
+        sid="4", name="档1 板级素材稿 + 编译",
+        code=["steps/07_tier1_tex/build_tex_boards.py",
+              "steps/07_tier1_tex/build_tex.py"],
+        inputs=["boards.json", "board_ocr", "asr.json"], from_steps=["3"],
+        params={"out": "notes.tex", "compile": True},
+        outputs=["notes.tex", "notes.pdf", "cuts.json"],
+        cmds=lambda c: [([c.py, "-u", str(S / "07_tier1_tex/build_tex_boards.py"),
+                          str(c.workdir), "--video", str(c.video),
+                          "--compile"], {})],
     ))
 
     steps.append(Step(
-        sid="6", name="档2：本地 LLM 生成笔记",
-        code=["steps/08_tier2_llm/polish_tex.py"],
-        inputs=["asr.json", "ocr.json", "lines.json", "cuts.json",
+        sid="5", name="档2：本地 LLM 生成笔记",
+        code=["steps/08_tier2_llm/polish_tex.py",
+              "steps/07_tier1_tex/build_tex_boards.py"],
+        inputs=["asr.json", "boards.json", "board_ocr", "cuts.json",
                 "@steps/08_tier2_llm/prompts/notes.zh.txt"],
-        from_steps=["5b"],
-        params={"out": "notes2.tex", "compile": True},
-        outputs=["notes2.tex", "build2/notes2.pdf"],
+        from_steps=["4"],
+        params={"out": "notes_polished.tex", "boards": True, "compile": True},
+        outputs=["notes_polished.tex", "notes_polished.pdf"],
         slow=True,
         cmds=lambda c: [([c.py, "-u", str(S / "08_tier2_llm/polish_tex.py"),
-                          str(c.workdir), "--out", str(c.workdir / "notes2.tex"),
+                          str(c.workdir), "--boards",
+                          "--out", str(c.workdir / "notes_polished.tex"),
                           "--cuts", c.cuts_arg(), "--compile"], {})],
     ))
     return steps

@@ -20,12 +20,13 @@
 
 | | |
 |---|---|
-| 输入 | `ocr.json` + `asr.json` + `lines.json`（走 `polish_tex.load_segments` 复用档 1 的切分） |
+| 输入 | **`--boards`（链路默认，2026-10-17 板级换代）**：`boards.json` + `board_ocr/` + `asr.json`，走 `load_segments_boards`（复用档 1 板级切分，配对键 t_done） |
+| 输入 | 行级旧契约（默认不带 `--boards` 时）：`ocr.json` + `asr.json` + `lines.json`，走 `polish_tex.load_segments`（历史数据用） |
 | 输入 | `steps/08_tier2_llm/prompts/notes.zh.txt` —— prompt 模板 |
 | 输入 | 本地 `llama-server` 服务（OpenAI 兼容接口） |
-| 输出 | `<工作目录>/notes2.tex` —— 成品笔记 ⭐ |
+| 输出 | `<工作目录>/notes_polished.tex` —— 成品笔记 ⭐（`run.sh` 第⑤步的名字；直跑 `--out` 自定） |
 | 输出 | `<工作目录>/llm_raw/` —— **每个片段的 prompt 与裸输出**（调 prompt 时看这里最有用） |
-| 输出 | `<工作目录>/build2/notes2.pdf`（`--compile` 时） |
+| 输出 | `<工作目录>/build2/notes_polished.pdf`（`--compile` 时） |
 
 ## 怎么跑
 

@@ -53,8 +53,8 @@ cd <仓库根>
 | **`MODELS.md`** | 需要联网下载的资源清单 —— 由 `steps/` 各模块实际用到的模型反推得出，**含档 2 的本地 LLM** |
 | `README.md` | 本文件 |
 
-**本机默认解释器是 conda 环境 `20260930`**（`run.sh` 自动解析；解析顺序与
-`steps/01_wholeboard_capture/pyenv.py` 一致）。详见 `../../experience.md` §3.8。
+**本机默认解释器是 conda 环境 `20260930`**（`run.sh` 自动解析，解析顺序见
+`run.sh` 头部注释）。详见 `../../experience.md` §3.8。
 
 ```bash
 ./download_models.sh --check      # 缺什么一目了然

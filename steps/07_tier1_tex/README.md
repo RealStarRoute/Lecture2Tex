@@ -9,6 +9,15 @@
 **把两条链路的结果（板书写了什么 / 老师讲了什么）按可复现的规则拼成一份能编译的
 TeX，并顺带算出硬切点缓存。**
 
+> **2026-10-17 板级换代**：01 换成整板捕获后，本步有两个入口——
+> - `build_tex_boards.py`（**链路默认**）：吃 `boards.json` + `board_ocr/`（板级
+>   区域 LaTeX）+ `asr.json`；板 × 片段配对键是 **t_done**，片段内板按 t_done、
+>   板内区域按 (y,x)。run.sh 第④步就是它。
+> - `build_tex.py`（行级旧契约）：吃 `lines.json` + `ocr.json`，配对键 t_first。
+>   保留给历史数据（data/4、data/5 的行级产物）。
+> 两者共用 `ocrmix_to_tex`（中英混排转换）、`detect_cuts`（硬切检测 + cuts.json
+> 缓存约定）和 `check_tex`（结构校验）。
+
 具体是两件事：
 
 1. **验证骨架链路**：`片段切分 + 几何排序 + 时间配对` 这条骨架对不对；
@@ -98,10 +107,33 @@ python steps/07_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes
 ## 怎么跑
 
 ```bash
+# 板级版（链路默认，2026-10-17 换代）——输入见上面的换代说明
+python steps/07_tier1_tex/build_tex_boards.py <工作目录> --compile
+python steps/07_tier1_tex/build_tex_boards.py <工作目录> --segmentation boards  # 强制按板分段
+python steps/07_tier1_tex/build_tex_boards.py <工作目录> --asr-mode comment     # 讲解以注释形式附上
+
+# 行级旧版（历史数据）
 python steps/07_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes.tex --cuts "$CUTS"
 python steps/07_tier1_tex/build_tex.py <工作目录> --asr-mode comment   # 讲解以注释形式附上
 python steps/07_tier1_tex/build_tex.py <工作目录> --asr-mode none      # 只要板书
 ```
+
+### 板级版实测踩过的三个坑（data/1，2026-10-17）
+
+1. **固定机位视频没有真硬切**。逐帧差中位 0.09、p99 才 1.26、最大 3.58——
+   σ=6 的默认阈值把 585 处手腕/光照噪声全当切点（平均 5s 一段，片段概念
+   退化）。`--segmentation auto` 的退化检测（中位段长 < 30s）会自动落回
+   **按板 t_done 网格分段**：每段 = 一簇板写完 → 下一簇写完，段的 ASR 窗口
+   恰好是「讲这块板」的讲解。
+2. **board_ocr 的区域 latex 不能过 `ocrmix_to_tex`**。那是行级裸混排的转换器；
+   板级输出自带 `\[...\]`，再包一层 `$…$` 直接 Bad math environment
+   delimiter。见 `row_tex()`。
+3. **模型伪影修不胜修，靠逐区域编译验证兜底**。实测的伪影：array 单元格里的
+   `$$…$$`、`\text{}` 里乱配对的 `$`、裸数学命令段、U+FFFD、unicode 数学符
+   （`+∞`）。`row_tex()` 三级退化：原文 → 清洗版（`sanitize_region_latex`，
+   逐条 tectonic 试编译 ~1.5s/条）→ 转义 quote 块。**转义不能用 `\fbox`**：
+   超长原码（实测 776 字符）是不可断行的整体，盒子宽度直接算爆
+   （Dimension too large）。
 
 编译（本文件不自带编译）：
 

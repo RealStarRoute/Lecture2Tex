@@ -27,23 +27,37 @@
 > 第 2 项的嵌入部分独立为 `06_assemble/`（按时间戳嵌入非文本图形）。两者均未就位。
 > 设计意图见 `../结构化输入与笔记生成.md` §4.5；旧精筛归档 `archive/refine_lines.py`。
 
+## 当前全链路（run.sh，2026-10-17 板级换代后）
+
+```
+① 整板采集          capture.py           视频 → boards/*.png + boards.json
+② ASR 转写          asr_whisper.py       → asr.json + .srt
+③ 板级 OCR          board_ocr.py         整板图 → 每板区域 LaTeX（board_ocr/）
+④ 档1 素材稿        build_tex_boards.py  板×片段配对（键 t_done）→ notes.tex
+⑤ 档2 LLM 笔记      polish_tex.py --boards → notes_polished.tex
+```
+
+`04_pictures/` 不再接链（整板图里本来就有手绘图，旧按行切才需要从掩码抠图）；
+`05_refine/`、`06_assemble/` 仍是占位。旧按行切产物（lines.json）的下游已从正式
+入口移除，`build_tex.py` / `polish_tex.py` 的行级模式保留给历史数据。
+
 ```
 steps/
 ├── 00_env/                  环境自检
 │   └── test_env.py
 ├── 01_wholeboard_capture/   ① 整板捕获（写完一块板截一张图）【最慢，约占全程 40%】
-│   ├── board_lines_batch.py   ← 外层：按 chunk 分块、跨块去重、编号、落盘
-│   ├── board_timeline.py      ← 内层：单块全链路（被上面用 subprocess 调用）
-│   ├── detect_board.py        ← YOLOE-26 开放词汇分割（黑板/白板/幕布/老师）
-│   ├── weights.py             ← YOLOE 权重定位（三个模块共用）
-│   └── pyenv.py               ← DBNet 解释器定位（paddle_det → conda 20260930）
+│   ├── capture.py              ← 全流程入口（采样/定位/累积/事件/落盘）
+│   ├── board_cut/              ← 滑动板边缘轨迹 + 换位检测（cut_surface 等）
+│   ├── boardloc.py / accum.py / events.py / edge_*.py ← 定位/累积/状态机/边缘身份
+│   ├── CAPTURE_GUIDE.md        ← 运行指南（参数/产物/调参顺序）
+│   └── weights.py              ← YOLOE 权重定位（全模块共用）
 ├── 02_asr/                  ② 语音转写
 │   ├── asr_whisper.py
 │   └── hotwords-default.txt   ← 默认热词，每行一个词（最要紧的重复三行）
 ├── 03_ocr/                  ③ 整张黑板 OCR（大型数学对象）
-│   ├── board_ocr.py     ← 整板区域→对象级 formula→board_ocr.json
+│   ├── board_ocr.py     ← 整板区域→对象级 formula→board_ocr.json（链路第③步）
 │   ├── BOARD_OCR.md     ← 整板入口说明（流程图/失败模式/评测）
-│   ├── ocr_api.py       ← API 分支入口：deepseek-v4.1（direct/batch）→ ocr.json
+│   ├── ocr_api.py       ← API 分支（deepseek-v4.1，行级旧契约；供实验对比）
 │   ├── api_base.py      ← API 基座：配置/重试/chat/batch 生命周期（05_refine 复用）
 │   ├── api_mock.py      ← 无 key 假服务器（测通 API 全链路）
 │   ├── API_OCR.md       ← API 分支说明（配置/选分支/坑）
@@ -58,9 +72,10 @@ steps/
 ├── 06_assemble/             ⑥ 按时间戳嵌入非文本图形（占位）
 │   └── assemble_figures.py ← 入口约定；见本文件夹 README
 ├── 07_tier1_tex/            ⑦ 档1：确定性素材稿（不用 LLM）
-│   └── build_tex.py    ← 硬切检测 + 片段划分 + 板书写 ASR 配对 → notes.tex
+│   ├── build_tex_boards.py ← 板级版（链路第④步）：板×片段配对（键 t_done）→ notes.tex
+│   └── build_tex.py    ← 行级版（旧契约，历史数据用）：硬切检测 + 行×ASR 配对
 ├── 08_tier2_llm/            ⑧ 档2：本地 LLM 写成真笔记
-│   ├── polish_tex.py   ← 逐片段调 llama-server，结构校验 + 覆盖率统计
+│   ├── polish_tex.py   ← 逐片段调 llama-server，结构校验 + 覆盖率统计（--boards 走板级）
 │   └── prompts/        ← system / user prompt 模板（改 prompt 不用碰代码）
 └── 09_test/                 评测算法（**不在 run.sh 里**）
     └── 针对 step1–8 各建一份，只测性能、不干扰主流程

@@ -1,0 +1,506 @@
+r"""build_tex_boards.py —— 档 1 板级版：boards.json + board_ocr + asr.json → TeX 素材稿。
+
+═══════════════════════════════════════════════════════════════════════
+为什么有这个文件
+═══════════════════════════════════════════════════════════════════════
+01 换代（整板捕获，`new/` 提升为正式实现）后，下游契约从「行表」换成
+「板表」（见 steps/01_wholeboard_capture/README.md 的迁移清单）：
+
+    旧（build_tex.py）                新（本文件）
+    ─────────────────────────────    ─────────────────────────────────
+    lines.json + lines/*.png 逐行图    boards.json + boards/*.png 整板图
+    ocr.json 逐行文字                  board_ocr/<板名>.board_ocr.json
+                                       （03_ocr 板级识别的区域 LaTeX）
+    行 × 片段配对键 t_first             板 × 片段配对键 **t_done**（写完时刻）
+    片段内按 (y1, x1) 几何排序          片段内**板按 t_done**、板内区域按 (y, x)
+    04_pictures 从掩码抠手绘图          不再需要（整板图里本来就有图）
+
+档 1 的定位不变：**确定性素材稿**，零 LLM 依赖，每次跑结果完全一样；
+验证「片段切分 + 板级配对 + 区域排序」这条骨架链路，顺便产出档 2 输入。
+
+混排转换（中文和 LaTeX 混在一条里 → TeX）复用 build_tex 的 `ocrmix_to_tex`，
+硬切检测复用 `detect_cuts`，cuts.json 缓存约定也一致（有缓存就不重扫全片帧）。
+
+用法：
+    python steps/07_tier1_tex/build_tex_boards.py data/1 --video data/1/1.mp4
+    python steps/07_tier1_tex/build_tex_boards.py data/1 --compile   # 出稿后调 tectonic
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+from build_tex import (  # noqa: E402
+    _esc_text, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
+)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 输入装载：boards.json + board_ocr/*.board_ocr.json → 行表
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _dedupe_tiles(regions: list[dict]) -> list[dict]:
+    r"""混合模式的 tile 兜底去重：被 spotting 区域盖住 ≥85% 的 tile 丢掉。
+
+    board_ocr 的 hybrid 模式产出两类区域（`source` 字段区分）：
+    - ``spotting`` / ``spotting+split``：按语义分组的主结果（矩阵/方程组
+      保持完整），**下游消费的主来源**；
+    - ``tile``：整板 + 宽条的兜底框，防止 spotting 漏检或把边界上的大对象
+      切开。实测 b.png：两个半板的 spotting 结果干净，整板 tile 却是
+      776 字符的退化长文（README「超大区域识别退化」的形态）。
+
+    不去重的话，同一内容会以两种质量进笔记两遍。规则：tile 被 spotting
+    的**联合 bbox**盖住 ≥85% 就丢（用 1/8 尺度掩码算，避免矩形两两相加
+    高估重叠）；spotted 一律保留。
+    """
+    spotted = [r for r in regions if "spotting" in str(r.get("source", ""))]
+    tiles = [r for r in regions if "spotting" not in str(r.get("source", ""))]
+    if not spotted or not tiles:
+        return regions
+    # 掩码尺度：够精确就行（面积比阈值 85%，8px 粒度误差 <2%）
+    scale = 8
+    xs = [c for r in regions for c in (r["bbox"][0], r["bbox"][2])]
+    ys = [c for r in regions for c in (r["bbox"][1], r["bbox"][3])]
+    W, H = max(xs) // scale + 1, max(ys) // scale + 1
+    mask = bytearray(W * H)
+    for s in spotted:
+        x1, y1, x2, y2 = s["bbox"]
+        for yy in range(y1 // scale, y2 // scale + 1):
+            row = yy * W
+            for xx in range(x1 // scale, x2 // scale + 1):
+                mask[row + xx] = 1
+    keep = list(spotted)
+    for t in tiles:
+        x1, y1, x2, y2 = t["bbox"]
+        cells = [(xx, yy) for yy in range(y1 // scale, y2 // scale + 1)
+                 for xx in range(x1 // scale, x2 // scale + 1)]
+        if not cells:
+            keep.append(t)
+            continue
+        cov = sum(mask[yy * W + xx] for xx, yy in cells) / len(cells)
+        if cov < 0.85:
+            keep.append(t)
+    return keep
+
+
+def load_board_rows(d: Path) -> tuple[list[dict], list[dict], list[str]]:
+    """读板表和每块板的区域识别结果，返回 (rows, boards_meta, skipped)。
+
+    rows：每区域一行，字段与旧档 1 的行契约对齐（id/text/t_first/bbox_native），
+    `t_first` 装的是**板的 t_done**——按 01 README 迁移清单，板级配对键是它。
+    板内区域按 bbox (y, x) 排（阅读顺序）；板之间按 t_done 排（写完先后）。
+    """
+    boards = json.loads((d / "boards.json").read_text(encoding="utf-8"))["boards"]
+    rows: list[dict] = []
+    meta: list[dict] = []
+    skipped: list[str] = []
+    rid = 0
+    for b in sorted(boards, key=lambda b: (b.get("t_done") is None,
+                                          b.get("t_done") or 0.0,
+                                          b.get("t_start") or 0.0)):
+        stem = Path(b["image"]).stem
+        oc = d / "board_ocr" / f"{stem}.board_ocr.json"
+        if not oc.exists():
+            skipped.append(b["image"])
+            continue
+        regions = json.loads(oc.read_text(encoding="utf-8")).get("regions", [])
+        regions = [r for r in regions if (r.get("latex") or r.get("text"))]
+        regions = _dedupe_tiles(regions)
+        # 板内阅读顺序：(y, x)。同 y 的横向排，跨 y 的纵向排。
+        regions.sort(key=lambda r: (r["bbox"][1], r["bbox"][0]))
+        t_done = b.get("t_done")
+        for r in regions:
+            rid += 1
+            # 板级区域拿到的已经是**完整 LaTeX**（`\[...\]` / `$...$` 自带），
+            # 不能再过 ocrmix_to_tex——那是行级时代的裸混排转换器，再包一层
+            # `$…\[…\]…$` 会 Bad math environment delimiter（实测踩过）。
+            # latex 字段 → is_latex=True 原样用；退化到 text 字段才走转换。
+            raw_latex = r.get("latex")
+            text = raw_latex if raw_latex else (r.get("text") or "")
+            rows.append({
+                "id": rid,
+                "text": text,
+                "is_latex": bool(raw_latex),
+                "t_first": t_done,          # 板级配对键（见模块 docstring）
+                "t_start": b.get("t_start"),
+                "bbox_native": r["bbox"],
+                "board": b["image"],        # 附加信息：来自哪块板
+                "region": r.get("id"),
+                "kind": r.get("kind"),
+                "needs_review": bool(r.get("needs_review")),
+            })
+        meta.append({
+            "image": b["image"], "stem": stem,
+            "t_start": b.get("t_start"), "t_done": t_done,
+            "state_id": b.get("state_id"),
+            "n_regions": len(regions),
+        })
+    return rows, meta, skipped
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 片段划分：板 × 屏幕片段（键 t_done）
+# ═══════════════════════════════════════════════════════════════════════════
+
+def assign_board_segments(meta: list[dict], cuts: list[float], duration: float,
+                          segmentation: str = "auto") -> list[dict]:
+    """把板按 t_done 分到片段里。
+
+    为什么是 t_done 不是 t_start：板从动笔到写完可能跨十几分钟、横跨多个
+    切点；老师**讲这块板**的完整讲解发生在它写完前后——01 README 迁移清单
+    指定 t_done 为配对键。行级的 t_first 语义（「被看见」= 讲解马上跟上来）
+    对整板不成立。
+
+    分段有两种来源（``--segmentation`` 控制，默认 auto）：
+    - ``cuts``：屏幕硬切（老语义，适合有镜头切换的录像）；
+    - ``boards``：按板 t_done 网格分段（每段 = 一块/一簇板写完 → 下一簇写完）。
+    auto = 先用 cuts，**退化检测**后必要时落回 boards。实测 data/1（固定机位
+    数学课）逐帧差中位 0.09、p99 才 1.26、最大 3.58——分布连续、没有真硬切，
+    σ=6 的默认阈值把 585 处手腕/光照噪声全当切点（平均 5s 一段，片段概念
+    退化）。判据：切点中位段长 < 30s 就算退化。
+    """
+    bounds = [0.0] + list(cuts) + [duration]
+    if segmentation == "auto":
+        lens = sorted(b - a for a, b in zip(bounds, bounds[1:]))
+        if len(bounds) > 2 and lens[len(lens) // 2] < 30.0:
+            print(f"  ⚠️ {len(cuts)} 个切点中位段长 {lens[len(lens)//2]:.0f}s"
+                  " < 30s —— 切点全是噪声（固定机位视频），改按板 t_done 分段")
+            segmentation = "boards"
+        else:
+            segmentation = "cuts"
+    if segmentation == "boards":
+        tds = sorted({float(bm["t_done"]) for bm in meta
+                      if bm["t_done"] is not None})
+        # 段边界 = 各板 t_done；t_done 恰为边界 → 落在以它开头的那段
+        # （该段 ASR = 写完这块板到写完下一块板之间 —— 讲解窗口）。
+        bounds = [0.0] + tds + [max(duration, tds[-1] if tds else 0.0) + 1.0] \
+            if tds else [0.0, max(duration, 1.0)]
+        bounds = sorted(set(b for b in bounds if 0.0 <= b))
+    segs: dict[int, list[dict]] = {}
+    unknown: list[dict] = []
+    for bm in sorted(meta, key=lambda m: (m["t_done"] is None,
+                                          m["t_done"] or 0.0)):
+        td = bm["t_done"]
+        if td is None:
+            unknown.append(bm)
+            continue
+        idx = len(bounds) - 2
+        for i in range(len(bounds) - 1):
+            if bounds[i] <= td < bounds[i + 1]:
+                idx = i
+                break
+        segs.setdefault(idx, []).append(bm)
+    ordered = []
+    for i in sorted(segs):
+        if not segs[i]:
+            continue
+        ordered.append({"index": i + 1, "t0": bounds[i], "t1": bounds[i + 1],
+                        "boards": segs[i]})
+    if unknown:
+        ordered.append({"index": len(ordered) + 1, "t0": duration, "t1": duration,
+                        "boards": unknown, "unknown": True})
+        print("  ⚠️ %d 块板 t_done=None，单独归入「时刻未知」一节，不配讲解"
+              % len(unknown))
+    for k, seg in enumerate(ordered, 1):
+        seg["label"] = k
+    return ordered
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TeX 组装
+# ═══════════════════════════════════════════════════════════════════════════
+
+# PaddleOCR-VL 偶发输出的 unicode 数学符（xelatex 数学模式下缺字形）→ TeX 命令
+_UNICODE_MATH = {"∞": r"\infty ", "×": r"\times ", "≤": r"\leq ", "≥": r"\geq ",
+                 "≠": r"\neq ", "∈": r"\in ", "→": r"\to ", "∑": r"\sum ",
+                 "⇒": r"\Rightarrow ", "∀": r"\forall ", "∃": r"\exists ",
+                 "ε": r"\varepsilon ", "δ": r"\delta ", "λ": r"\lambda "}
+
+# ⚠️ 允许一层嵌套花括号：\text{证：设 \lim\limits_{n\to\infty}a_n} 这种
+#    数学在文字里的段（`_{…}`）必须先能整个匹配到，才谈得上清洗。
+_TEXT_SPAN = re.compile(r"\\text\{((?:[^{}]|\{[^{}]*\})*)\}")
+# 「裸数学段」：以 \命令 开头，或带下标/上标的标识符；尾巴吃拉丁/数字/算符/
+# 命令续写。CJK 和换行都会截断它。
+_RUN_RE = re.compile(
+    r"(?:\\[a-zA-Z]+\*?"
+    r"|[A-Za-z][A-Za-z0-9]*(?:[_^][A-Za-z0-9]{1,3})+)"
+    r"[A-Za-z0-9=,\s+\-\.\\_^\{\}\[\]]*")
+
+
+def sanitize_region_latex(s: str) -> str:
+    r"""清洗 VL 模型输出的区域 LaTeX —— 只修「必炸」的伪影，不碰内容。
+
+    实测（data/1）四类伪影会让 xelatex 当场编译失败：
+    ① ``$$…$$`` 出现在 array 单元格里（display 嵌 display）→ 双刀改单刀，
+       单元格本来就是数学模式；
+    ② ``\text{…}`` 里模型随手打的 ``$``（配对是乱的：奇数个、断错位置）
+       → 全部去掉；顺带把「裸数学命令段」（`\lim…`、`\{a_n\}`）包回 ``$…$``；
+    ③ U+FFFD 替换字符（模型输出端编码损伤）→ 删；
+    ④ unicode 数学符（``+∞``）→ 数学模式缺字形 → 换成 TeX 命令。
+
+    ⚠️ 清洗**不保证**能编译（模型伪影无穷无尽），row_tex 里还有编译验证兜底。
+    """
+    s = s.replace("\ufffd", "")
+    while "$$" in s:
+        s = s.replace("$$", "$", 1)
+
+    def _fix_text(m: re.Match) -> str:
+        inner = m.group(1).replace("$", "")
+        # 裸数学命令段（\lim\limits_{…}、\{a_n\}、\mathbb{R} …）包回 $…$
+        inner = _RUN_RE.sub(
+            lambda mm: "$%s$" % mm.group(0).rstrip(), inner)
+        return r"\text{%s}" % inner
+
+    s = _TEXT_SPAN.sub(_fix_text, s)
+    for k, v in _UNICODE_MATH.items():
+        s = s.replace(k, v)
+    return s
+
+
+_MIN_DOC = r"""\documentclass[11pt]{ctexart}
+\usepackage{amsmath,amssymb}
+\begin{document}
+%s
+\end{document}
+"""
+
+
+def _compile_ok(tectonic: str, text: str) -> bool:
+    """单条区域用 tectonic 试编译（临时目录，~1.5s/条）。编译不了的宁可降级。"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        tex = Path(td) / "r.tex"
+        out = Path(td) / "out"
+        out.mkdir()
+        tex.write_text(_MIN_DOC % text, encoding="utf-8")
+        try:
+            p = subprocess.run([tectonic, "-X", "compile", str(tex),
+                                "--outdir", str(out)],
+                               capture_output=True, timeout=60)
+        except Exception:
+            return False
+        return p.returncode == 0 and (out / "r.pdf").exists()
+
+
+_TECTONIC: str | None = None
+
+
+def _find_tectonic_cached() -> str | None:
+    global _TECTONIC
+    if _TECTONIC is None:
+        for c in (os.environ.get("TECTONIC"),
+                  str(Path.home() / "bin/tectonic"), "/tmp/tectonic",
+                  shutil.which("tectonic") or ""):
+            if c and Path(c).is_file() and os.access(c, os.X_OK):
+                _TECTONIC = c
+                break
+    return _TECTONIC
+
+
+def row_tex(r: dict) -> str:
+    """一行的 TeX 呈现。板级区域走「原文 → 清洗 → 降级」三级，保编译通过。
+
+    为什么必须逐条编译验证而不是信清洗：模型伪影无穷无尽（$ 配对是乱的、
+    \text{} 里混裸数学、unicode 符号……），修不胜修。验证过不了就降级成
+    转义原码框——tier-1 是素材稿，**编译通过 + 内容不丢**比排版漂亮重要；
+    tier-2 的 LLM 拿到的是 prompt 文本（原始 latex），不受降级影响。
+    """
+    if not r.get("is_latex"):
+        return ocrmix_to_tex(r["text"])
+    raw = r["text"]
+    tex = _find_tectonic_cached()
+    if tex is None:                      # 没有编译器可验证，只能信清洗
+        return sanitize_region_latex(raw)
+    for cand in (raw, sanitize_region_latex(raw)):
+        if _compile_ok(tex, cand):
+            return cand
+    # ⚠️ 不能用 \fbox{\texttt{…}}：转义后的原码是一个**不可断行**的整体，
+    # 超长区域（实测 776 字符）直接把盒子宽度算爆（Dimension too large）。
+    # quote 里当普通段落折行（\texttt 在空格处可断）。
+    return (r"\begin{quote}\footnotesize\texttt{%s}\end{quote}" % _esc_text(raw)
+            + "\n% ⚠️ 该区域原码编译不过，已转义展示（tier-2 拿到的仍是原始 latex）")
+
+
+def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
+                          asr_mode: str = "quote",
+                          provenance: str | None = None,
+                          by_board: dict | None = None) -> str:
+    by_board = by_board or {}
+    L: list[str] = []
+    L.append(r"\documentclass[11pt]{ctexart}")
+    L.append(r"\usepackage{amsmath,amssymb,amsthm}")
+    L.append(r"\usepackage{geometry}")
+    L.append(r"\geometry{margin=2.5cm}")
+    L.append(r"\usepackage{xcolor}")
+    L.append(r"\usepackage{fancyhdr}")
+    L.append(r"\pagestyle{fancy}")
+    L.append(r"\fancyhf{}")
+    L.append(r"\renewcommand{\headrulewidth}{0pt}")
+    L.append(r"\fancyfoot[C]{\tiny\color{gray} %s}"
+             % _esc_text(provenance or provenance_line()))
+    L.append(r"\newtheorem{definition}{定义}[section]")
+    L.append(r"\newtheorem{theorem}{定理}[section]")
+    L.append(r"\title{%s}" % _esc_text(meta["title"]))
+    L.append(r"\author{档 1 素材稿（板级，未整理）}")
+    L.append(r"\date{}")
+    L.append(r"\begin{document}")
+    L.append(r"\maketitle")
+    L.append(r"\noindent\colorbox{yellow!25}{\parbox{\dimexpr\linewidth-2\fboxsep}{")
+    L.append(r"\small\textbf{这是档 1 素材稿，不是能通读的笔记。} 每块板按"
+             r"「屏幕片段 $\to$ 板（t\_done）$\to$ 区域 (y,x)」排序，讲解是该"
+             r"时段 ASR 原文。层级判断、公式整理、口语删减需要档 2 或人工。}}")
+    L.append("")
+    for seg in segments:
+        t0, t1 = seg["t0"], seg["t1"]
+        L.append(r"\section*{片段 %d\quad\small\normalfont t=%.0f--%.0fs}"
+                 % (seg["label"], t0, t1))
+        for bm in seg["boards"]:
+            rows = by_board.get(bm["image"], [])
+            dur = ((bm["t_done"] or 0) - (bm["t_start"] or 0))
+            L.append(r"\subsection*{%s\quad\small\normalfont 写完于 %.0fs\ "
+                     r"（历时 %.0fs，%d 个区域）}"
+                     % (_esc_text(bm["image"]), bm["t_done"] or 0, dur,
+                        bm.get("n_regions", len(rows))))
+            if not rows:
+                L.append(r"\textit{\small\color{gray}（本板无识别区域）}")
+                L.append("")
+                continue
+            L.append(r"\begin{itemize}")
+            for r in rows:
+                mark = (r"\,\textcolor{orange}{\scriptsize$\triangleleft$}"
+                        if r.get("needs_review") else "")
+                L.append(r"  \item \texttt{\scriptsize %s}\quad %s%s"
+                         % (r.get("region") or r["id"], row_tex(r), mark))
+            L.append(r"\end{itemize}")
+        segs_asr = [s for s in asr if t0 <= s["start"] < t1]
+        txt = "".join(s["text"] for s in segs_asr)
+        if asr_mode == "quote" and txt:
+            L.append(r"\begin{quote}\small")
+            for k, sg in enumerate(segs_asr):
+                head = r"\textbf{【讲解】}" if k == 0 else r"\hspace*{1.2em}"
+                L.append(r"%s\textcolor{gray}{\scriptsize %.0f--%.0fs}\quad %s"
+                         % (head, sg["start"], sg["end"], _esc_text(sg["text"])))
+                L.append("")
+            L.append(r"\end{quote}")
+        elif asr_mode == "comment" and txt:
+            for k in range(0, len(txt), 60):
+                L.append("% " + txt[k:k + 60])
+        L.append("")
+    L.append(r"\end{document}")
+    return "\n".join(L) + "\n"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# main
+# ═══════════════════════════════════════════════════════════════════════════
+
+def find_tectonic() -> str:
+    """定位 tectonic：显式 $TECTONIC → ~/bin → /tmp → PATH（与 polish_tex 一致）。"""
+    for c in (os.environ.get("TECTONIC"), str(Path.home() / "bin/tectonic"),
+              "/tmp/tectonic"):
+        if c and Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    return shutil.which("tectonic") or "/tmp/tectonic"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        description="档 1 板级版：boards.json + board_ocr + asr.json -> TeX 素材稿")
+    ap.add_argument("data_dir", help="含 boards.json / board_ocr/ / asr.json 的目录")
+    ap.add_argument("--out", default=None, help="输出 .tex（默认 <data_dir>/notes.tex）")
+    ap.add_argument("--video", default=None,
+                    help="视频路径（cuts.json 缺失时扫硬切用；默认取目录里第一个 *.mp4）")
+    ap.add_argument("--title", default=None)
+    ap.add_argument("--asr-mode", choices=("quote", "comment"), default="quote")
+    ap.add_argument("--segmentation", choices=("auto", "cuts", "boards"),
+                    default="auto",
+                    help="分段来源：cuts=屏幕硬切（有镜头切换的录像）；"
+                         "boards=按板 t_done 网格；auto=先 cuts，退化（中位段长<30s，"
+                         "固定机位视频的噪声切点）则落回 boards")
+    ap.add_argument("--compile", action="store_true", help="出稿后调 tectonic 编译 PDF")
+    args = ap.parse_args(argv)
+
+    d = Path(args.data_dir)
+    out = Path(args.out) if args.out else d / "notes.tex"
+
+    asr = json.loads((d / "asr.json").read_text(encoding="utf-8"))
+    duration = float(asr.get("duration") or 0.0)
+
+    # cuts 缓存约定与旧档 1 相同：有 cuts.json 就不重扫全片帧。
+    cuts_file = d / "cuts.json"
+    if cuts_file.exists():
+        cuts = json.loads(cuts_file.read_text(encoding="utf-8"))
+        print("  已有切点缓存 cuts.json（%d 个），跳过全片扫描" % len(cuts))
+    else:
+        vid = Path(args.video) if args.video else next(d.glob("*.mp4"), None)
+        if vid is None:
+            print("  ⚠️ 没找到视频，无法检测硬切点；用整片一个片段")
+            cuts = []
+        else:
+            t0 = time.time()
+            cuts = detect_cuts(vid)
+            print("  硬切检测：%d 个切点（%.0fs）" % (len(cuts), time.time() - t0))
+            cuts_file.write_text(json.dumps(cuts), encoding="utf-8")
+    cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
+
+    rows, meta, skipped = load_board_rows(d)
+    if skipped:
+        print("  ⚠️ %d 块板没有 board_ocr 结果（先跑 03 步）：%s"
+              % (len(skipped), "、".join(skipped)))
+    print("板书   : %d 块板 / %d 个区域   ASR: %d 段 / %.0fs"
+          % (len(meta), len(rows), len(asr["segments"]), duration))
+
+    segments = assign_board_segments(meta, cuts, duration,
+                                     segmentation=args.segmentation)
+    by_board: dict[str, list[dict]] = {}
+    for r in rows:
+        by_board.setdefault(r["board"], []).append(r)
+
+    title = args.title or "板书素材稿（档 1·板级）"
+    src = build_document_boards(segments, asr["segments"], {"title": title},
+                                asr_mode=args.asr_mode, by_board=by_board)
+
+    out.write_text(src, encoding="utf-8")
+    print()
+    for seg in segments:
+        print("    片段%d  t=%5.0f--%5.0fs  %d 块板"
+              % (seg["label"], seg["t0"], seg["t1"], len(seg["boards"])))
+        for bm in seg["boards"]:
+            print("        %-16s 写完于 %6.0fs  %d 区域"
+                  % (bm["image"], bm["t_done"] or -1,
+                     bm.get("n_regions", len(by_board.get(bm["image"], [])))))
+    print()
+    probs = check_tex(src)
+    if probs:
+        print("  ⚠️ 结构校验发现问题：")
+        for p in probs:
+            print("     - %s" % p)
+    else:
+        print("  ✅ 结构校验通过（$ 成对 / {} 配平 / 环境配对）")
+    print(f"\n  -> {out.resolve()}  ({len(src.splitlines())} 行)")
+
+    if args.compile:
+        tex = find_tectonic()
+        print("\n  编译：tectonic %s" % out.name)
+        r = subprocess.run([tex, str(out)], capture_output=True, text=True,
+                           timeout=300)
+        if r.returncode != 0:
+            print("  ❌ 编译失败：")
+            print(r.stdout[-1500:] or r.stderr[-1500:])
+            return 1
+        print("  ✅ %s" % (out.with_suffix(".pdf")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

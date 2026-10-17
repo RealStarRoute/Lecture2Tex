@@ -70,6 +70,9 @@ sys.path.insert(0, str(ROOT / "steps" / "07_tier1_tex"))
 from build_tex import (  # noqa: E402
     assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
 )
+from build_tex_boards import (  # noqa: E402
+    assign_board_segments, load_board_rows,
+)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Prompt —— 全部放在外部文件里，改 prompt 不用碰代码
@@ -155,11 +158,14 @@ def fill(template: str, **kw) -> str:
 
 
 def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
-    # ⚠️ 给模型的板书必须是 ocrmix_to_tex() 转过的版本。
-    # 直接给原始 OCR（`x_{1}为非空集合`）模型会**原样抄进 TeX**，
-    # 实测直接导致 `! Missing $ inserted.` 编译失败。
+    # ⚠️ 给模型的板书必须是 TeX 呈现，但来源分两种：
+    #   - 行级 OCR 的裸混排（`x_{1}为非空集合`）必须过 ocrmix_to_tex 转换，
+    #     否则模型原样抄进 TeX（实测 `! Missing $ inserted.`）；
+    #   - 板级 board_ocr 的 latex 字段**本来就是完整 LaTeX**（自带
+    #     `\[...\]`/`$...$`），再包一层会 Bad math delimiter —— 原样给。
     board = "\n".join(
-        "%d. %s" % (i, ocrmix_to_tex(r["text"]))
+        "%d. %s" % (i, r["text"] if r.get("is_latex")
+                    else ocrmix_to_tex(r["text"]))
         for i, r in enumerate(seg["lines"], 1))
     rows = [s for s in asr if seg["t0"] <= s["start"] < seg["t1"]]
     spoken = "\n".join("[%.0fs] %s" % (s["start"], s["text"]) for s in rows)
@@ -357,10 +363,55 @@ def load_segments(data_dir, cuts=None, merge_gap: float = 60.0):
     duration = float(asr.get("duration") or 0.0)
 
     if cuts is None:
-        vid = next(d.glob("*.mp4"), None)
-        cuts = (detect_cuts(vid) if vid else [])
+        # 先看 cuts.json 缓存（约定与 build_tex / build_tex_boards 一致），
+        # 没有才重扫全片（见 load_segments_boards 里的注释）
+        cf = d / "cuts.json"
+        if cf.exists():
+            cuts = json.loads(cf.read_text(encoding="utf-8"))
+        else:
+            vid = next(d.glob("*.mp4"), None)
+            cuts = (detect_cuts(vid) if vid else [])
     cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
     segs = assign_segments(rows, cuts, duration, gap=merge_gap)
+    return segs, asr
+
+
+def load_segments_boards(data_dir, cuts=None):
+    """档 1 **板级版**的输入装载：boards.json + board_ocr/ → (segs, asr)。
+
+    01 换代（整板捕获）后的新契约。板 × 片段配对键是 t_done；片段内板按
+    t_done、板内区域按 (y,x)（都由 build_tex_boards.load_board_rows 保证）。
+    这里只把「按板分组」摊平成 seg["lines"]——build_prompt / 覆盖率统计
+    都只消费行的 text 字段，形状对齐即可。
+
+    ⚠️ --merge-gap 在板级模式无效：相邻片段合并是行级时代「同一块板被切
+    点打散」的补丁；板本身就是语义单元，不再需要。
+    """
+    d = Path(data_dir)
+    asr = json.loads((d / "asr.json").read_text(encoding="utf-8"))
+    rows, meta, skipped = load_board_rows(d)
+    if skipped:
+        print("  ⚠️ %d 块板没有 board_ocr 结果，已跳过：%s"
+              % (len(skipped), "、".join(skipped)))
+    duration = float(asr.get("duration") or 0.0)
+    if cuts is None:
+        # ⚠️ 先看 cuts.json 缓存（与 build_tex / build_tex_boards 同一约定）。
+        #    不读缓存的话，没显式传 --cuts 就会现场重扫全片帧（data/1 要
+        #    好几分钟），run.sh 第⑤步不带 --cuts 直调时直接卡死。
+        cf = d / "cuts.json"
+        if cf.exists():
+            cuts = json.loads(cf.read_text(encoding="utf-8"))
+        else:
+            vid = next(d.glob("*.mp4"), None)
+            cuts = (detect_cuts(vid) if vid else [])
+    cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
+    segs = assign_board_segments(meta, cuts, duration)
+    by_board: dict[str, list[dict]] = {}
+    for r in rows:
+        by_board.setdefault(r["board"], []).append(r)
+    for seg in segs:
+        seg["lines"] = [r for bm in seg["boards"]
+                        for r in by_board.get(bm["image"], [])]
     return segs, asr
 
 
@@ -373,6 +424,9 @@ def main(argv=None) -> int:
     ap.add_argument("--model", default="qwen3-8b")
     ap.add_argument("--cuts", default=None, help="切点秒数，逗号分隔")
     ap.add_argument("--merge-gap", type=float, default=60.0)
+    ap.add_argument("--boards", action="store_true",
+                    help="板级输入（boards.json + board_ocr/；01 换代后的新契约。"
+                         "行级 ocr.json/lines.json 是默认，供历史数据用）")
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.2)
     ap.add_argument("--title", default=None)
@@ -390,7 +444,11 @@ def main(argv=None) -> int:
     cuts = None
     if args.cuts:
         cuts = [float(x) for x in args.cuts.split(",") if x.strip()]
-    segs, asr = load_segments(args.data_dir, cuts=cuts, merge_gap=args.merge_gap)
+    if args.boards:
+        segs, asr = load_segments_boards(args.data_dir, cuts=cuts)
+    else:
+        segs, asr = load_segments(args.data_dir, cuts=cuts,
+                                  merge_gap=args.merge_gap)
 
     system, user_template = load_prompt(args.prompt_file)
     print("=" * 70)
