@@ -30,8 +30,18 @@ matplotlib.use("Agg")
 import matplotlib.font_manager as fm
 # ⚠️ 单字体方案：Droid Sans Fallback 没有数字字形、DejaVu 没有中文字形，
 # matplotlib 的逐字形回退链在本版不生效——UMing 中文数字全覆盖，一次到位。
-fm.fontManager.addfont("/usr/share/fonts/truetype/arphic/uming.ttc")
-matplotlib.rcParams["font.sans-serif"] = ["AR PL UMing CN"]
+# ⚠️ 单字体方案：中文+数字要全覆盖。UMing 不一定装（如 WSL），
+# 按候选找：UMing → Windows 雅黑/黑体（覆盖等价）→ Droid（缺数字，兜底）。
+for _fp, _name in (
+    ("/usr/share/fonts/truetype/arphic/uming.ttc", "AR PL UMing CN"),
+    ("/mnt/c/Windows/Fonts/msyh.ttc", "Microsoft YaHei"),
+    ("/mnt/c/Windows/Fonts/simhei.ttf", "SimHei"),
+    ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", "Droid Sans Fallback"),
+):
+    if Path(_fp).exists():
+        fm.fontManager.addfont(_fp)
+        matplotlib.rcParams["font.sans-serif"] = [_name]
+        break
 matplotlib.rcParams["axes.unicode_minus"] = False
 import matplotlib.pyplot as plt
 

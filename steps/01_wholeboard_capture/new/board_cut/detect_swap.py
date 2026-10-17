@@ -260,10 +260,17 @@ for rpre, rpost, event_t, move_start, move_end in ops:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.font_manager as fm
-        font_path = "/usr/share/fonts/truetype/arphic/uming.ttc"
-        if Path(font_path).exists():
-            fm.fontManager.addfont(font_path)
-            matplotlib.rcParams["font.sans-serif"] = ["AR PL UMing CN"]
+        for _fp, _name in (
+            ("/usr/share/fonts/truetype/arphic/uming.ttc", "AR PL UMing CN"),
+            ("/mnt/c/Windows/Fonts/msyh.ttc", "Microsoft YaHei"),
+            ("/mnt/c/Windows/Fonts/simhei.ttf", "SimHei"),
+            ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+             "Droid Sans Fallback"),
+        ):
+            if Path(_fp).exists():
+                fm.fontManager.addfont(_fp)
+                matplotlib.rcParams["font.sans-serif"] = [_name]
+                break
         matplotlib.rcParams["axes.unicode_minus"] = False
         import matplotlib.pyplot as plt
         plot_path = (Path(args.plot) if args.plot else
