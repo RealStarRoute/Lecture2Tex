@@ -16,11 +16,20 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-_CJK = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
-if Path(_CJK).exists():
-    from matplotlib import font_manager
-    font_manager.fontManager.addfont(_CJK)
-plt.rcParams["font.family"] = ["DejaVu Sans", "Droid Sans Fallback"]
+_CJK_FONTS = (
+    ("/usr/share/fonts/truetype/arphic/uming.ttc", "AR PL UMing CN"),
+    ("/mnt/c/Windows/Fonts/msyh.ttc", "Microsoft YaHei"),
+    ("/mnt/c/Windows/Fonts/simhei.ttf", "SimHei"),
+    ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", "Droid Sans Fallback"),
+)
+_CJK_SET = "DejaVu Sans"
+for _fp, _name in _CJK_FONTS:
+    if Path(_fp).exists():
+        from matplotlib import font_manager
+        font_manager.fontManager.addfont(_fp)
+        _CJK_SET = _name
+        break
+plt.rcParams["font.family"] = [_CJK_SET, "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
 
 EV_COLOR = {"start": "#2e7d32", "settle": "#c0392b", "erase": "#8e44ad",

@@ -61,3 +61,6 @@ desktop.ini
 # 实测它们会被 `git add -A` 一起提交，且名字里带冒号，很容易漏看。
 *:Zone.Identifier
 *:Zone.Identifier:$DATA
+
+# 03_ocr 的 API 密钥配置（样例是 api_config.example.json，这份可提交）
+steps/03_ocr/api_config.json

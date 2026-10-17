@@ -68,13 +68,15 @@ from detect_board import BoardDetector                          # noqa: E402
 
 
 def find_weights() -> str:
-    here = Path(__file__).resolve()
-    for c in (here.parents[3] / "yolo26" / "yoloe-26s-seg.pt",
-              here.parents[3] / "yoloe-26s-seg.pt",
-              Path("yolo26/yoloe-26s-seg.pt")):
-        if c.exists():
-            return str(c)
-    raise SystemExit("找不到 yoloe-26s-seg.pt（yolo26/ 或仓库根）")
+    # 复用 01_wholeboard_capture/weights.py 的规范定位（仓库根 → yolo26/）。
+    # 原来的 here.parents[3] 差一层（那是 steps/，仓库根在 parents[4]），
+    # 且第 3 个候选依赖 CWD —— 本地权重在仓库根时就找不到。
+    from weights import find as _find
+
+    p = Path(_find())
+    if not p.exists():
+        raise SystemExit("找不到 yoloe-26s-seg.pt（yolo26/ 或仓库根）")
+    return str(p)
 
 
 cap = cv2.VideoCapture(str(video))
@@ -263,8 +265,18 @@ matplotlib.use("Agg")                     # 无显示器环境（默认 Tk 会�
 import matplotlib.font_manager as fm
 # ⚠️ 单字体方案：Droid Sans Fallback 没有数字字形、DejaVu 没有中文字形，
 # 逐字形回退链在本版 matplotlib 不生效——UMing 中文数字全覆盖。
-fm.fontManager.addfont("/usr/share/fonts/truetype/arphic/uming.ttc")
-matplotlib.rcParams["font.sans-serif"] = ["AR PL UMing CN"]
+# ⚠️ 单字体方案：中文+数字要全覆盖。UMing 不一定装（如 WSL），
+# 按候选找：UMing → Windows 雅黑/黑体（覆盖等价）→ Droid（缺数字，兜底）。
+for _fp, _name in (
+    ("/usr/share/fonts/truetype/arphic/uming.ttc", "AR PL UMing CN"),
+    ("/mnt/c/Windows/Fonts/msyh.ttc", "Microsoft YaHei"),
+    ("/mnt/c/Windows/Fonts/simhei.ttf", "SimHei"),
+    ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", "Droid Sans Fallback"),
+):
+    if Path(_fp).exists():
+        fm.fontManager.addfont(_fp)
+        matplotlib.rcParams["font.sans-serif"] = [_name]
+        break
 matplotlib.rcParams["axes.unicode_minus"] = False
 import matplotlib.pyplot as plt
 

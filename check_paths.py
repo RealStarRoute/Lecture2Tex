@@ -101,6 +101,10 @@ def expected_missing(tok: str, src: Path) -> str | None:
         return "工作目录产物（不入库）"
     if tok.startswith("data/") or tok.startswith("../data/"):
         return "本机数据目录（不入库）"
+    if tok.endswith((".pt", ".pth", ".onnx", ".bin", ".safetensors")):
+        return "模型权重（本机下载资源，不入库；代码里是候选搜索路径）"
+    if tok == "steps/03_ocr/api_config.json":
+        return "用户自建的 API 密钥配置（gitignore；样例是 api_config.example.json）"
     if "exp-a.txt" in tok:
         return "文档里的示例文件（让你 cp 出来改的）"
     for pref, why in HISTORICAL.items():
