@@ -1,15 +1,16 @@
-# new/ —— 01「整板捕获」的实践沙盒
+# 01「整板捕获」使用说明
 
-> 这是 01 新目标的**原型**：等一块黑板写完 → 截一张干净的整板图，**不再按行切**。
-> ⚠️ **只写在 `<outdir>/` 里，不碰主链路**：`board_lines_batch.py`、`run.sh`、
-> `run_incremental.py`、下游 03–08 一律没动（按需求「第 5 步先不做」）。
-> 换句话说：这里的产物**没有接进流水线**，是拿来验证算法的。
+> 正式入口 `run.sh` 和 `run_incremental.py` 使用本实现：定时采样板面，跨帧补齐人物/遮挡掩码区域，再从修复后的候选中选出一张单帧成品，不做跨时刻板面拼接。
+> 当前正式流程运行整板采集和 ASR。依赖 `lines.json` 的旧下游暂不运行；下游脚本尚未改动。
 
 ## 怎么跑
 
 ```bash
+# 正式入口（整板采集 + ASR）
+./run.sh data/1010 1.mp4
+
 # 基本用法（逐帧 YOLOE 定位，滑动板也跟得住）
-~/miniconda3/envs/20260930/bin/python steps/01_wholeboard_capture/new/capture.py \
+~/miniconda3/envs/20260930/bin/python steps/01_wholeboard_capture/capture.py \
     data/1010/1.mp4 --outdir data/new_1010 --start 600 --duration 480 --fps 1.5
 
 # 只跑一段 + 人物掩码交给 YOLOE（中值板更干净、更慢）
@@ -300,7 +301,7 @@ boards.json: 每条 entry 带 component / panel / image / ink_frac / ink_frac_st
 * 顺带一个清理工具（用于**已有**的输出目录）：
 
 ```bash
-~/miniconda3/envs/20260930/bin/python steps/01_wholeboard_capture/new/report.py \
+~/miniconda3/envs/20260930/bin/python steps/01_wholeboard_capture/report.py \
     <outdir> --prune-empty          # 删掉 keep=false 的图 + 没有条目对应的孤儿图
 ```
 
@@ -310,7 +311,7 @@ boards.json: 每条 entry 带 component / panel / image / ink_frac / ink_frac_st
 ## 一次跑完怎么看结果
 
 ```bash
-~/miniconda3/envs/20260930/bin/python steps/01_wholeboard_capture/new/report.py \
+~/miniconda3/envs/20260930/bin/python steps/01_wholeboard_capture/report.py \
     data/new_1010_20min --width 1000
 ```
 
@@ -418,16 +419,14 @@ ring 深度自动扩到 `pick_back + quiet + final_wait + 2` 秒（1.5fps ≈ 27
 2. 峰值取「近 5s」也不行：擦除要经 ~8s 的滑窗投票才从墨迹里淡出，5s 峰值跟着一起
    衰减，相对判据同样永不满足（实测改版首跑 0 触发）。
 
-现行判据（双通道 + 四条护栏，见 `events.py` 擦板段的长注释）：
+当前运行的擦板判据（见 `events.py`）：
 
-- **低谷通道**：`本页峰值`（自上次翻页起）与 `自峰值回落以来的最低墨迹` 单调跟踪；
-  低谷 ≤ 30%×峰值 且降幅 ≥ 绝对下限（0.02，稀疏板防噪声）→ 翻页；
-- **rm 通道**（覆盖**擦完立刻写**：低谷被新字填平的场景）：连续移除量
-  （rm 信号积分，一观测没擦就清零）≥ 70%×峰值 → 翻页。「擦」这个动作在擦的
-  当下就在 rm 信号里留痕，不必等墨迹淡出；
-- 护栏：翻页后 10s 冷却（滑窗墨迹从零重建时全是闪烁噪声——实测没有这条会
-  自激振荡翻 598 页）；本页发生过落笔（`t_start` 非空）才武装，空板/积灰板
-  不判擦板；翻页时三个跟踪器全部清零。
+- 最近 5 秒至少 3 次强移除（单次 >0.005），命中跨度 ≥0.75s，峰值 ≥0.008，
+  移除总量在 0.03–0.09 之间、移除/新增比 ≤5，并持续满足 0.75s；确认帧的
+  移除/新增比还须 ≥1.4，才触发翻页；
+- 只累计稳定、可见板框内逐帧消失的墨迹；移动、遮挡和重新配准保护期间清空移除投票；
+- 重新配准后的新增突刺保护默认 3s；翻页后 10s 内不允许开新页或再次判擦板；
+  本页发生过落笔（`t_start` 非空）才判擦板；翻页时清空当前页累积状态。
 
 **部分擦除续页**（用户决策）：低谷与移除量都不足 30% → 不翻页，滑窗墨迹掩码
 自动把被擦的笔画淡出，页面内容自然衔接；页内 keep-best 会保住内容最全的一张。

@@ -63,7 +63,7 @@ def box_iou(a, b):
 
 
 # ── 1. 柜体：开头几帧 YOLOE 投票 ────────────────────────────────
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # detect_board.py
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # detect_board.py
 from detect_board import BoardDetector                          # noqa: E402
 
 

@@ -17,9 +17,8 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-PARENT = HERE.parent                     # steps/01_wholeboard_capture
-if str(PARENT) not in sys.path:
-    sys.path.insert(0, str(PARENT))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
 
 # ────────────────────────────────────────────────────────────── 四边形工具

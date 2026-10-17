@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""整板捕获（原型）：等一块黑板写完，截一张干净的整板图。
+"""整板捕获：等一块黑板写完，截一张干净的整板图。
 
     ~/miniconda3/envs/20260930/bin/python capture.py <视频> [--outdir <目录>] [--fps 2]
 
-这是 01 新目标的**实践沙盒**，只写在 `<工作目录>/` 里，**不碰主链路**：
-`board_lines_batch.py` / run.sh / 下游 03-08 一律不动（按需求第 5 步先不做）。
+这是正式第 01 步的实现，由 `run.sh` 和 `run_incremental.py` 调用；下游 OCR/排版
+仍使用旧的 `lines.json` 接口，当前流程暂不运行这些下游步骤。
 
 流程（对应方案 §2 的 A–G）：
     A 采样      video_sampling 思路：grab 跳帧，按 --fps 取
@@ -12,7 +12,7 @@
     C 板本地    每帧 warp 到规范画布；可见掩码 = 板 − 其它板 − 人
     D 累积      底板中值 + 滑动窗口投票 → 新增率/墨迹量/可见率/被看到计数
     E 事件      IDLE/WRITING/SETTLE + 擦板 + 挂起/恢复（events.py）
-    F 结案      在 [t_done−2s, t_done+quiet] 里按 可见率×清晰度 选帧，再合成整板图
+    F 结案      活动期间定时取候选帧；逐张只补遮挡像素，按修复覆盖率和清晰度选单帧
     G 落盘      boards/board_XXXX*.png + boards.json + boards_diag/
 
 产物：
@@ -44,9 +44,9 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-PARENT = HERE.parent                      # steps/01_wholeboard_capture
-ROOT = PARENT.parents[1]                  # 仓库根
-for p in (str(HERE), str(PARENT)):
+PARENT = HERE.parent                      # steps
+ROOT = HERE.parents[1]                    # 仓库根
+for p in (str(HERE), str(ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -132,6 +132,164 @@ def median_plate(buf: deque, size: tuple[int, int]) -> np.ndarray | None:
         last = cv2.resize(buf[-1][1], (w, h), interpolation=cv2.INTER_AREA)
         plate = np.where(np.isnan(plate), last.astype(np.float32), plate)
     return np.clip(plate, 0, 255).astype(np.uint8)
+
+
+def page_frame_score(vis_frac: float, sharpness: float) -> float:
+    """Select for coverage and detail; person occlusion is repaired from history."""
+    return max(0.0, float(vis_frac)) * (1.0 + max(0.0, float(sharpness)) / 500.0)
+
+
+def select_repaired_view(samples: list[dict]) -> tuple | None:
+    """Repair each periodic view from nearby views, then select its best result.
+
+    All samples belong to one board page and share its rectified coordinates.
+    A sample supplies its own visible pixels; other samples may only fill pixels
+    hidden in it. Nearest-in-time donors reduce the chance of borrowing content
+    from a substantially different writing moment.
+    """
+    samples = [s for s in samples
+               if s.get("img") is not None and s.get("vis") is not None]
+    if not samples:
+        return None
+    h, w = samples[0]["img"].shape[:2]
+    normalized = []
+    for sample in samples:
+        img, vis = sample["img"], sample["vis"]
+        if img.shape[:2] != (h, w):
+            img = cv2.resize(img, (w, h), interpolation=cv2.INTER_CUBIC)
+        if vis.shape != (h, w):
+            vis = cv2.resize(vis.astype(np.uint8), (w, h),
+                             interpolation=cv2.INTER_NEAREST).astype(bool)
+        # Measure only visible board pixels. Otherwise the teacher's edges can
+        # make an occluded candidate look artificially sharper than a clean one.
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        lap = cv2.Laplacian(gray, cv2.CV_64F)
+        inner = cv2.erode(vis.astype(np.uint8),
+                           np.ones((3, 3), np.uint8)) > 0
+        sample_sharp = float(lap[inner].var()) if inner.any() else 0.0
+        normalized.append((sample, img, vis, max(0.0, float(sample_sharp))))
+
+    best = None
+    for i, (sample, img, vis, _) in enumerate(normalized):
+        repaired = img.copy()
+        filled = vis.copy()
+        owner = np.full((h, w), -1, np.int16)
+        owner[vis] = i
+        donors = sorted((j for j in range(len(normalized)) if j != i),
+                        key=lambda j: (abs(float(normalized[j][0]["t"])
+                                           - float(sample["t"])),
+                                       -float(normalized[j][0]["t"])))
+        for j in donors:
+            _, donor_img, donor_vis, _ = normalized[j]
+            missing = ~filled & donor_vis
+            if missing.any():
+                repaired[missing] = donor_img[missing]
+                owner[missing] = j
+                filled |= donor_vis
+
+        # Score the repaired image by the sharpness of the frames that supplied
+        # its pixels, rather than by composite-edge gradients (which can reward
+        # a hard seam as if it were useful detail).
+        counts = np.bincount(owner[owner >= 0], minlength=len(normalized))
+        sharp = (float(sum(counts[k] * normalized[k][3]
+                           for k in range(len(normalized)))
+                        / max(1, int(counts.sum()))))
+        coverage = float(filled.mean())
+        score = page_frame_score(coverage, sharp)
+        candidate = (score, repaired, img, float(sample["t"]),
+                     coverage, sharp, len(donors))
+        if (best is None or score > best[0] + 1e-9
+                or (abs(score - best[0]) <= 1e-9
+                    and float(sample["t"]) > best[3])):
+            best = candidate
+    return best
+
+
+def page_revision_score(ink_clean: float, vis_frac: float,
+                        coverage: float) -> float:
+    """Page score excludes person occlusion; hidden pixels are filled temporally."""
+    return (max(0.0, float(ink_clean)) * max(0.0, float(vis_frac))
+            * max(float(coverage), 0.05))
+
+
+def fill_hidden_from_history(image: np.ndarray, visible: np.ndarray,
+                             history: np.ndarray | None) -> np.ndarray:
+    """Fill pixels hidden in this frame from the temporally sampled board plate."""
+    if history is None:
+        return image
+    if history.shape[:2] != image.shape[:2]:
+        history = cv2.resize(history, (image.shape[1], image.shape[0]),
+                             interpolation=cv2.INTER_AREA)
+    if visible.shape != image.shape[:2]:
+        visible = cv2.resize(visible.astype(np.uint8),
+                             (image.shape[1], image.shape[0]),
+                             interpolation=cv2.INTER_NEAREST).astype(bool)
+    out = image.copy()
+    out[~visible] = history[~visible]
+    return out
+
+
+def remember_repair_sample(history: list[dict], sample: dict,
+                           max_samples: int = 8) -> None:
+    """Keep later page views that add visible pixels for end-of-run repair."""
+    t = float(sample["t"])
+    for i, old in enumerate(history):
+        if abs(float(old["t"]) - t) < 0.05:
+            old_vis = old.get("vis")
+            new_vis = sample.get("vis")
+            old_area = int(old_vis.sum()) if old_vis is not None else -1
+            new_area = int(new_vis.sum()) if new_vis is not None else -1
+            if (float(sample.get("q", 0.0)) > float(old.get("q", 0.0))
+                    or new_area > old_area):
+                history[i] = sample
+            return
+
+    if not history:
+        history.append(sample)
+        return
+
+    vis = sample.get("vis")
+    known = [p["vis"] for p in history if p.get("vis") is not None]
+    novel = False
+    if vis is not None:
+        covered = np.logical_or.reduce(known) if known else np.zeros_like(vis)
+        novel = bool(np.any(vis & ~covered))
+    best_q = max(float(p.get("q", 0.0)) for p in history)
+    if not novel and float(sample.get("q", 0.0)) <= best_q:
+        return
+
+    if len(history) >= max(1, int(max_samples)):
+        # Keep the sharpest/quality-leading reference and discard the most
+        # redundant view, so a long lecture does not retain every screenshot.
+        best_i = max(range(len(history)),
+                     key=lambda i: float(history[i].get("q", 0.0)))
+        removable = []
+        for i, old in enumerate(history):
+            if i == best_i:
+                continue
+            old_vis = old.get("vis")
+            if old_vis is None:
+                unique = 0
+            else:
+                others = [p["vis"] for j, p in enumerate(history)
+                          if j != i and p.get("vis") is not None]
+                # 新样本也能保住旧样本覆盖到的区域。遗漏它会导致缓存满时
+                # 永远拒绝无遮挡帧：每张被遮挡帧都有一点独有区域，恰好把
+                # 后续完整视图挡在缓存外。
+                if vis is not None:
+                    others.append(vis)
+                covered_by_others = (np.logical_or.reduce(others) if others
+                                     else np.zeros_like(old_vis))
+                unique = int((old_vis & ~covered_by_others).sum())
+            removable.append((unique, float(old.get("q", 0.0)), i))
+        if not removable:
+            return
+        unique, _, drop_i = min(removable)
+        if unique > 0 and novel:
+            return
+        history.pop(drop_i)
+    history.append(sample)
+    history.sort(key=lambda p: float(p["t"]))
 
 
 def tighten_box(img: np.ndarray, tol: float = 45.0,
@@ -399,9 +557,21 @@ def main(argv=None) -> int:
                          "低比例遮挡像素已由可见掩膜逐像素排除")
     ap.add_argument("--erase-occlusion-hold", type=float, default=3.0,
                     help="检测到局部遮挡后暂停累计擦除证据的秒数")
+    ap.add_argument("--erase-add-reset-cell-ratio", type=float, default=1.3,
+                    help="写作中的新增信号若在单个网格超过落笔阈值的此倍数，且此前已有擦除候选，则丢弃旧擦除投票")
+    ap.add_argument("--erase-add-reset-max-overlap", type=float, default=0.75,
+                    help="新增与已有移除证据在网格上的重叠比例低于此值时，才清除旧擦除投票")
+    ap.add_argument("--erase-add-reset-strong-ratio", type=float, default=3.0,
+                    help="强新增率达到落笔阈值此倍数时，可忽略空间重叠限制并清除旧擦除投票")
+    ap.add_argument("--erase-max-rm-add-ratio", type=float, default=5.0,
+                    help="5 秒窗口内移除/新增比高于此值时，视为混合书写变化而不判擦板")
+    ap.add_argument("--erase-min-rm-add-ratio", type=float, default=1.4,
+                    help="擦板确认帧的移除/新增比低于此值时不触发翻页；保留候选以容忍墨迹掩码延迟")
+    ap.add_argument("--erase-max-window-rm", type=float, default=0.09,
+                    help="5 秒窗口内移除总量超过此值时，视为突变/配准误差而不判擦板")
     ap.add_argument("--erase-rebind-add-spike", type=float, default=0.0225,
                     help="重配准后触发擦除保护的新增率突刺阈值")
-    ap.add_argument("--erase-rebind-settle-s", type=float, default=10.0,
+    ap.add_argument("--erase-rebind-settle-s", type=float, default=3.0,
                     help="重配准差分活动停止后，恢复擦除判定前需稳定的秒数")
     ap.add_argument("--page-reopen-s", type=float, default=300.0,
                     help="闭页多少秒内允许按内容匹配续回；默认 300 秒，<=0 表示不限时")
@@ -439,6 +609,10 @@ def main(argv=None) -> int:
     ap.add_argument("--plate-vis-min", type=float, default=0.45,
                     help="板面可见率达到多少才把帧放进中值板缓冲（低于 --vis-min；"
                          "遮挡像素入队时逐像素剔除，半挡的帧也能贡献看得到的部分）")
+    ap.add_argument("--repair-sample-interval", type=float, default=1.5,
+                    help="页面活动期间定时保存一张候选图，用于跨帧补人形/遮挡区域")
+    ap.add_argument("--repair-sample-limit", type=int, default=12,
+                    help="每页最多保留多少张定时修复候选图")
     ap.add_argument("--sharpen", type=float, default=0.0,
                     help="落盘前的 USM 锐化强度（0=关；建议 0.4~0.6）")
     ap.add_argument("--sharp-frames", type=int, default=12,
@@ -658,6 +832,12 @@ def main(argv=None) -> int:
                           illum_motion_threshold=args.illum_motion_threshold,
                           erase_occlusion_threshold=args.erase_occlusion_threshold,
                           erase_occlusion_hold=args.erase_occlusion_hold,
+                          erase_add_reset_cell_ratio=args.erase_add_reset_cell_ratio,
+                          erase_add_reset_max_overlap=args.erase_add_reset_max_overlap,
+                          erase_add_reset_strong_ratio=args.erase_add_reset_strong_ratio,
+                          erase_max_rm_add_ratio=args.erase_max_rm_add_ratio,
+                          erase_min_rm_add_ratio=args.erase_min_rm_add_ratio,
+                          erase_max_window_rm=args.erase_max_window_rm,
                           erase_rebind_add_spike=args.erase_rebind_add_spike,
                           erase_rebind_settle_s=args.erase_rebind_settle_s)
 
@@ -1259,11 +1439,16 @@ def main(argv=None) -> int:
                                 f"s{b['state'].state_id:02d}（遮挡期间冻结，恢复后开新页）",
                                 logpath)
                         else:
+                            wipe_timing = ""
+                            if ev.t < t - 0.1:
+                                wipe_timing = (
+                                    f"（起始估计 {ev.t:.1f}s，确认 {t:.1f}s，"
+                                    f"回溯 {t - ev.t:.1f}s）")
                             log(f"[板 {b['id']}] {t:7.1f}s 擦板(当前移除 "
                                 f"连续={ev.info.get('rm_run', 0):.3f}，"
                                 f"窗口={ev.info.get('rm_window', 0):.3f}，"
                                 f"命中={ev.info.get('rm_hits', 0)}) → 翻页 "
-                                f"s{b['state'].state_id:02d}", logpath)
+                                f"s{b['state'].state_id:02d}{wipe_timing}", logpath)
                     elif ev.name == "settle" and b.get("pre"):
                         # 结案时刻的板面最干净（人走开了、板写完了）→ 是切分的最佳时机
                         if (not args.no_panels
@@ -1491,6 +1676,46 @@ def main(argv=None) -> int:
                         # 页引用内容：每次停笔都刷新（擦板翻页/续页判定用它的快照）
                         b["page_ink_ref"] = b["accum"].ink_mask.copy()
 
+                # 页面处于活动状态时持续保留少量无遮挡视图。结案瞬间老师
+                # 可能仍挡在板前；只靠 settle 截图就无法在结尾修复这部分。
+                # state_id 分桶，且翻页/擦板后不会把新页面的帧借给旧页。
+                if (st.t_start is not None and not edge_motion
+                        and obs.vis_frac >= args.plate_vis_min):
+                    repair_views = b.setdefault("repair_views", {}).setdefault(
+                        st.state_id, [])
+                    last_repair_t = b.setdefault("repair_last_t", {}).get(
+                        st.state_id, -1e9)
+                    if t - last_repair_t >= max(0.1, args.repair_sample_interval):
+                        # 补图必须直接按成品分辨率采集。若保存 480px 跟踪画布，
+                        # 收尾时放大到约 1000px 会在人物区域留下明显糊块。
+                        bw_c, bh_c = b["canvas"]
+                        native_w = 0.5 * (
+                            float(np.linalg.norm(b["quad"][1] - b["quad"][0]))
+                            + float(np.linalg.norm(b["quad"][2] - b["quad"][3])))
+                        want_w = (native_w if args.out_width <= 0 else
+                                  min(args.out_width, native_w))
+                        out_w = max(320, int(round(want_w / 8.0)) * 8)
+                        out_scale = max(1, int(getattr(args, "out_scale", 1)))
+                        repair_canvas = (
+                            out_w * out_scale,
+                            max(60, int(round(out_w * bh_c / bw_c)) * out_scale))
+                        repair_H = board_homography(b["quad"], repair_canvas)
+                        repair_color = warp_to_local(frame, repair_H,
+                                                     repair_canvas)
+                        repair_vis = cv2.resize(
+                            vis.astype(np.uint8), repair_canvas,
+                            interpolation=cv2.INTER_NEAREST).astype(bool)
+                        repair_sample = {
+                            "img": repair_color, "vis": repair_vis,
+                            "t": float(t),
+                            "sharp": float(b.get("last_sharp", 0.0)),
+                            "q": page_frame_score(obs.vis_frac,
+                                                  b.get("last_sharp", 0.0)),
+                        }
+                        remember_repair_sample(repair_views, repair_sample,
+                                               max_samples=max(1, args.repair_sample_limit))
+                        b["repair_last_t"][st.state_id] = float(t)
+
             PROF["7_unit_loop"] = PROF.get("7_unit_loop", 0.0) + (
                 _time.perf_counter() - _tu)
             _tr = _time.perf_counter()
@@ -1690,35 +1915,51 @@ def main(argv=None) -> int:
             e["image_src"] = f"boards/{e['stem']}_src.png"
             e["image_revealed"] = f"boards/{e['stem']}_revealed.png"
 
-    # ── 滚动黑板板面拼接：同一页的多个时代帧 → 完整板面 ───────────
-    # 必须在所有折叠/否决决策**之后**跑（被 veto 救回的页也要拼）。交付的
-    # 页图不再只是某一帧的窗口，而是该页历史上见过的全部板面（纵向全景）；
-    # 单时代的页不受影响。
+    # ── 定时采样、跨帧补遮挡、选出最佳单帧 ────────────────────────
+    # 每个候选仍对应一个真实时刻；其他同页帧只填候选帧中不可见的像素，
+    # 不再把不同时间的板面拼成滚动全景。放在折叠/否决之后，避免处理
+    # 最终不交付的页。
     png_fast = [cv2.IMWRITE_PNG_COMPRESSION, 1]
     scale = max(1, int(getattr(args, "out_scale", 1)))
     for b in boards:
         hist = b.get("era_hist") or {}
         for e in b["entries"]:
-            picks = hist.get(e.get("state_id")) or []
-            if len(picks) < 2 or not e.get("keep") or not e.get("stem"):
+            state_id = e.get("state_id")
+            if not e.get("keep") or not e.get("stem"):
                 continue
-            st = stitch_surface(picks)
-            if st is None:
+            # 结页候选与活动期定时样本合并去重。每个样本都带自己的逐像素
+            # 可见掩码；人形/另一块板遮住的区域只允许由同 state_id 的可见帧填。
+            samples = list(hist.get(state_id) or [])
+            samples.extend((b.get("repair_views") or {}).get(state_id, []))
+            unique = {}
+            for sample in samples:
+                if sample.get("img") is None or sample.get("vis") is None:
+                    continue
+                key = round(float(sample.get("t", 0.0)), 2)
+                old = unique.get(key)
+                if old is None or float(sample.get("q", 0.0)) > float(old.get("q", 0.0)):
+                    unique[key] = sample
+            result = select_repaired_view(list(unique.values()))
+            if result is None:
                 continue
-            img, inku = st
+            score, img, src, picked_t, coverage, sharp, _ = result
             stem = e["stem"]
             cv2.imwrite(str(outdir / "boards" / f"{stem}.png"), img, png_fast)
-            cv2.imwrite(str(outdir / "boards" / f"{stem}_ink.png"),
-                        (inku.astype(np.uint8) * 255), png_fast)
+            cv2.imwrite(str(outdir / "boards" / f"{stem}_src.png"), src, png_fast)
             ocr_img = to_ocr_image(
                 img, args.polarity, scale=(2.0 / scale if scale > 1 else 2.0))
             cv2.imwrite(str(outdir / "boards" / f"{stem}_ocr.png"),
                         ocr_img, png_fast)
             e["out_size"] = [int(img.shape[1]), int(img.shape[0])]
-            e["stitched"] = True
-            e["stitch_eras"] = len(picks)
-            log(f"[板 {b['id']}] {stem} 板面拼接：{len(picks)} 个时代帧 → "
-                f"{img.shape[1]}x{img.shape[0]}（滚动黑板全板面）", logpath)
+            e["t_image_selected"] = picked_t
+            e["image_selection_score"] = round(float(score), 5)
+            e["image_repair_coverage"] = round(float(coverage), 4)
+            e["image_sharpness"] = round(float(sharp), 1)
+            e["image_repair_samples"] = len(unique)
+            e["stitched"] = False
+            log(f"[板 {b['id']}] {stem} 定时帧修复选优：{len(unique)} 张候选，"
+                f"选中 t={picked_t:.2f}s，修复覆盖 {coverage:.3f}，"
+                f"评分 {score:.3f} → {img.shape[1]}x{img.shape[0]}", logpath)
 
     kept_entries = [e for e in all_entries
                     if e.get("drop_reason") not in ("empty_board", "duplicate",
@@ -1855,7 +2096,7 @@ def main(argv=None) -> int:
 
 
 # ═══════════════════════════════════════════════════════════════ 结案
-def stitch_surface(picks):
+def stitch_surface(picks, supplements=None):
     """把同一页的多个时代帧拼成完整板面（纵向平移全景）。
 
     滚动黑板把整块板面**分批**送进 quad：单帧只见当时的窗口，其他窗口的
@@ -1885,7 +2126,8 @@ def stitch_surface(picks):
     """
     picks = [p for p in picks
              if p.get("img") is not None and p.get("ink") is not None]
-    if len(picks) < 2:
+    supplements = supplements or []
+    if not picks:
         return None
     H, W = picks[0]["ink"].shape[:2]
     pos, last_dy = [0], 0
@@ -1923,7 +2165,7 @@ def stitch_surface(picks):
     # 同窗回归时代：做可见度优先合成（见 docstring），不做行带
     rest = [i for i in range(len(picks))
             if i not in chosen and picks[i].get("vis") is not None]
-    if len(chosen) < 2 and not rest:
+    if len(chosen) < 2 and not rest and not supplements:
         return None
     top, bot = cov_top, cov_bot
     sh = bot - top
@@ -1959,6 +2201,39 @@ def stitch_surface(picks):
                     continue
                 out[yb:yb + H][m] = picks[i]["img"][m]
                 need &= ~vis                       # 已补的像素不再重复补
+    # 页面活动期间采集的后续视图不参与滑板位移估计：它们与结案帧处于
+    # 同一固定面板坐标系，只用于填补基底被遮挡的位置，避免老师残留。
+    if supplements:
+        yb = pos[base_i] - top
+        base_vis = picks[base_i].get("vis")
+        if base_vis is not None and 0 <= yb <= sh - H:
+            # 人物分割边界常比实际轮廓窄几像素；在隐藏区周围留一圈小
+            # 修补带，使用同页无遮挡帧补齐轮廓边缘的残留。
+            radius = max(2, int(round(0.024 * W)))
+            kernel = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+            hidden = ~base_vis
+            need = cv2.dilate(hidden.astype(np.uint8), kernel) > 0
+            # 只在遮挡区外沿渐隐，遮挡核心仍完全由无遮挡帧替换；这样
+            # 不会留下硬边补丁，也不会把人物混回核心区域。
+            outside_dist = cv2.distanceTransform(
+                (~hidden).astype(np.uint8), cv2.DIST_L2, 3)
+            blend_alpha = np.ones((H, W), np.float32)
+            blend_alpha[~hidden] = np.clip(
+                1.0 - outside_dist[~hidden] / float(radius), 0.0, 1.0)
+            for sample in sorted(supplements, key=lambda p: -p["t"]):
+                vis = sample.get("vis")
+                if vis is None or vis.shape != (H, W):
+                    continue
+                m = need & vis
+                if m.any():
+                    target = out[yb:yb + H]
+                    alpha = blend_alpha[m, None]
+                    target[m] = np.clip(
+                        target[m].astype(np.float32) * (1.0 - alpha)
+                        + sample["img"][m].astype(np.float32) * alpha,
+                        0, 255).astype(np.uint8)
+                    need &= ~vis
     return out.astype(np.uint8), inku
 
 
@@ -2051,8 +2326,7 @@ def capture(board: dict, ring: deque, outdir: Path, args, t: float,
         o = r["obs"].get(key)
         if o is None:
             return -1.0
-        return (o.vis_frac * (1.0 - min(o.occ_frac, 1.0))
-                * (1.0 + r["sharp"].get(key, 0.0) / 500.0))
+        return page_frame_score(o.vis_frac, r["sharp"].get(key, 0.0))
 
     best = max(cands, key=score)
     quad = best["quads"].get(key)
@@ -2090,9 +2364,8 @@ def capture(board: dict, ring: deque, outdir: Path, args, t: float,
     min_ink = (min(args.min_ink, args.edge_rebase_min_ink)
                if rebased_existing else args.min_ink)
     empty = ink_clean < min_ink
-    blocked = obs.occ_frac > args.max_occ
-    degraded = empty or blocked
-    why = "empty_board" if empty else ("mostly_occluded" if blocked else None)
+    degraded = empty
+    why = "empty_board" if empty else None
     # 完整性：墨迹像素中「至少被看清过一帧」的比例。整段被挡的板在这里显形；
     # provisional 阶段不拿它判死（还有宽限期可以等），只在定稿时把关。
     cov = float((seen & ink).sum()) / max(1, int(ink.sum()))
@@ -2122,8 +2395,7 @@ def capture(board: dict, ring: deque, outdir: Path, args, t: float,
     #   新的是好的、旧的不好 → 覆盖；否则比质量分；都不如旧的就不覆盖。
     # 质量分加入完整性项：coverage 低（半张板整段被挡）的候选会被压下去，
     # 宽限期里"露得更全"的那次结案才能赢。
-    q = (float(ink_clean) * (1.0 - min(obs.occ_frac, 1.0)) * obs.vis_frac
-         * max(cov, 0.05))
+    q = page_revision_score(ink_clean, obs.vis_frac, cov)
     if final:
         # 定稿窗口 ⊇ provisional 窗口 → 分数不会更低；允许并列（≥）以覆盖为终稿
         improves = ((not degraded and not entry.get("keep", False))
@@ -2189,11 +2461,10 @@ def capture(board: dict, ring: deque, outdir: Path, args, t: float,
         transient = cv2.dilate(transient, np.ones((5, 5), np.uint8)) > 0
         board_bgr = local_color.copy()
         board_bgr[transient] = plate[transient]
+    if plate is not None:
         vis_pick = best["vis"].get(key)
         if vis_pick is not None:
-            v = cv2.resize(vis_pick.astype(np.uint8), canvas_out,
-                           interpolation=cv2.INTER_NEAREST).astype(bool)
-            board_bgr[~v] = plate[~v]
+            board_bgr = fill_hidden_from_history(board_bgr, vis_pick, plate)
     heat = heat_image(board["accum"].seen_mask(), max(1, board["accum"].n_obs), canvas_out)
     # 裁掉"颜色明显不是板面"的边（天花板/时钟/粉笔槽）。
     # ⚠️ 裁剪框**只求一次**，成品 / _src / 热图一起裁 —— 否则会出现
@@ -2227,25 +2498,20 @@ def capture(board: dict, ring: deque, outdir: Path, args, t: float,
     cv2.imwrite(str(outdir / "boards" / f"{stem}_revealed.png"), heat, png_fast)
     cv2.imwrite(str(outdir / "boards" / f"{stem}_ink.png"), ink_out * 255, png_fast)
 
-    # 时代帧收集：同一页（合并续页/滚动黑板）的每个时代各留一张最佳帧。
-    # rev==1 = 擦板后本页的第一个截图 = 新时代的开始；同时代内质量更高的
-    # 帧替换。滚动黑板把整块板面分批送进 quad，单帧只见当时窗口——收尾
-    # stitch_surface 把各时代拼成完整板面，否则其他窗口的内容全部丢失。
-    # vis = 本帧可见区域掩码（含"被另一块板盖住"处理）：前板滚动时会停在
-    # 半途遮住本板，被遮区域要在别的时代帧里找回（可见度优先合成）。
-    vis_cur = board.get("last_vis")
+    # 同一页收集代表帧，以及之后补充了新可见像素的帧。收尾时用这些后续视图
+    # 修复早期被人/另一块板挡住的区域；历史按 state_id 分开，不能跨擦板借图。
+    # The visibility mask must describe the same ring frame as board_bgr; using
+    # the current frame here mislabels hidden pixels when best is picked earlier.
+    vis_cur = best["vis"].get(key)
     vis_out = (cv2.resize(vis_cur.astype(np.uint8),
                           (board_bgr.shape[1], board_bgr.shape[0]),
                           interpolation=cv2.INTER_NEAREST).astype(bool)
                if vis_cur is not None else None)
     eh = board.setdefault("era_hist", {}).setdefault(state_id, [])
-    cur = eh[-1] if eh else None
-    if cur is None or entry["revision"] == 1:
-        eh.append({"img": board_bgr, "ink": ink_out.astype(bool),
-                   "vis": vis_out, "q": q, "t": best["t"]})
-    elif q > cur.get("q", -1.0):
-        cur.update({"img": board_bgr, "ink": ink_out.astype(bool),
-                    "vis": vis_out, "q": q, "t": best["t"]})
+    remember_repair_sample(
+        eh, {"img": board_bgr.copy(), "ink": ink_out.astype(bool),
+             "vis": vis_out, "q": q, "t": best["t"],
+             "sharp": float(best["sharp"].get(key, 0.0))})
 
     entry.update({
         "t_start": board["state"].t_start,

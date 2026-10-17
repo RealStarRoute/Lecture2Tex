@@ -39,15 +39,21 @@ class BoardState:
         wipe_min_hits: int = 3,
         wipe_min_peak: float = 0.008,
         wipe_min_span_s: float = 0.75,
-        erase_refractory: float = 25.0,  # 翻页后不判擦板/落笔的冷却期：底板+滑窗重建（~10s）之外，滑板引起的擦板瞬态实测能拖到 +11s
+        erase_refractory: float = 10.0,  # 翻页后短暂等待重建，避免把残留差分当成落笔
         calib_obs: int = 20,           # 用开头多少个观测标定"活动量噪声地板"
         start_confirm_hits: int = 2,   # 短窗口内至少几次越过落笔线才开页
         start_confirm_window: float = 1.2,
         illum_motion_threshold: float = 4.0,
         erase_occlusion_threshold: float = 0.08,
         erase_occlusion_hold: float = 3.0,
+        erase_add_reset_cell_ratio: float = 1.3,
+        erase_add_reset_max_overlap: float = 0.75,
+        erase_add_reset_strong_ratio: float = 3.0,
+        erase_max_rm_add_ratio: float = 5.0,
+        erase_min_rm_add_ratio: float = 1.4,
+        erase_max_window_rm: float = 0.09,
         erase_rebind_add_spike: float = 0.0225,
-        erase_rebind_settle_s: float = 10.0,
+        erase_rebind_settle_s: float = 3.0,
     ) -> None:
         self.quiet = quiet
         self.add_hi = add_hi
@@ -63,11 +69,25 @@ class BoardState:
         self.wipe_min_span_s = max(0.0, wipe_min_span_s)
         self.erase_candidate_since: float | None = None
         self.erase_refractory = erase_refractory
+        # Preserve the timestamp of an almost-confirmed wipe if board motion or
+        # a short reacquisition guard interrupts its rm window. Detection still
+        # requires a fresh, fully-confirmed stable rm window; this only records
+        # when that confirmed removal sequence began.
+        self.last_motion_end_t: float | None = None
+        self.erase_time_anchor_t: float | None = None
+        self.erase_time_anchor_seen_t: float | None = None
+        self.erase_time_anchor_interrupted = False
         self.start_confirm_hits = max(1, start_confirm_hits)
         self.start_confirm_window = max(0.0, start_confirm_window)
         self.illum_motion_threshold = max(0.0, illum_motion_threshold)
         self.erase_occlusion_threshold = max(0.0, erase_occlusion_threshold)
         self.erase_occlusion_hold = max(0.0, erase_occlusion_hold)
+        self.erase_add_reset_cell_ratio = max(0.0, erase_add_reset_cell_ratio)
+        self.erase_add_reset_max_overlap = max(0.0, min(1.0, erase_add_reset_max_overlap))
+        self.erase_add_reset_strong_ratio = max(0.0, erase_add_reset_strong_ratio)
+        self.erase_max_rm_add_ratio = max(0.0, erase_max_rm_add_ratio)
+        self.erase_min_rm_add_ratio = max(0.0, erase_min_rm_add_ratio)
+        self.erase_max_window_rm = max(0.0, erase_max_window_rm)
         self.erase_occlusion_until = -1e9
         self.erase_rebind_add_spike = max(0.0, erase_rebind_add_spike)
         self.erase_rebind_settle_s = max(0.0, erase_rebind_settle_s)
@@ -99,11 +119,17 @@ class BoardState:
         self.motion_active = False
         self.erase_refractory_until = -1e9
         self.rm_history: deque[tuple[float, float]] = deque()
+        self.rm_cells_history: deque[tuple[float, tuple[float, ...]]] = deque()
+        self.add_window_history: deque[tuple[float, float]] = deque()
         # state 地板：合并回滚（capture.py 里的续页判定）会把 state_id 拨回旧号，
         # 新开的页必须越过「已用过的最大号」，否则会复用旧号、撞上旧 entry。
         self.state_floor = 0
         self.vis_hist: deque[tuple[float, float]] = deque(maxlen=4000)
         self.track: list[dict] = []        # 诊断用：逐观测记录
+
+    def _clear_rm_history(self) -> None:
+        self.rm_history.clear()
+        self.rm_cells_history.clear()
 
     # ---------------------------------------------------------------- 主入口
     def feed(self, obs: Obs) -> list[Event]:
@@ -132,8 +158,10 @@ class BoardState:
         # 下的峰值随后就会把正常的墨迹回落误判成擦板。
         if obs.transition_status in ("aligned_guard", "visibility_guard",
                                      "rebased_guard"):
-            self.rm_history.clear()
+            self._clear_rm_history()
             self.reacquire_guard_active = True
+            if self.erase_time_anchor_t is not None:
+                self.erase_time_anchor_interrupted = True
         # A fallback rebase establishes a fresh coordinate baseline; its first
         # differences can include real erasure. Only suppress large add spikes
         # after a verified alignment transform, where old/new coordinates can
@@ -161,7 +189,7 @@ class BoardState:
                 and (self.illum_motion_threshold <= 0
                      or abs(obs.illum_delta) < self.illum_motion_threshold)):
             self.rm_run = 0.0
-            self.rm_history.clear()
+            self._clear_rm_history()
             self.reacquire_guard_active = False
         geometry_reacquire_guard = (bool(obs.suppress_start)
                                     or self.reacquire_guard_active)
@@ -195,7 +223,7 @@ class BoardState:
             self.t_start = t
             self.t_last_change = t
             self.start_candidates.clear()
-            self.rm_history.clear()
+            self._clear_rm_history()
             evs.append(Event("start", t, {
                 "state_id": self.state_id, "confirmed_at": t,
                 "cause": "rebase_existing_ink",
@@ -207,10 +235,12 @@ class BoardState:
         #    行剖面位移由 accum 给出（obs.slide_shift）。滑动视为活动：
         #    静默时钟重置，静止后重新计 quiet。
         if obs.slide_shift != 0 or obs.edge_motion:
+            if self.erase_time_anchor_t is not None:
+                self.erase_time_anchor_interrupted = True
             self.motion_active = True
             self.t_last_change = t
             self.rm_run = 0.0
-            self.rm_history.clear()
+            self._clear_rm_history()
             self.erase_candidate_since = None
             return evs
 
@@ -218,8 +248,9 @@ class BoardState:
             # 运动结束后从稳定帧重新累计当前移除量；不把运动前后墨迹比例
             # 的差异当作擦除证据。
             self.motion_active = False
+            self.last_motion_end_t = t
             self.rm_run = 0.0
-            self.rm_history.clear()
+            self._clear_rm_history()
             self.erase_candidate_since = None
 
         # 全板亮度突变会留下局部差分残影，尽管 accum 已扣除全局中位偏移，
@@ -281,16 +312,46 @@ class BoardState:
                 self.erase_occlusion_until, t + self.erase_occlusion_hold)
         erase_occlusion_guard = t < self.erase_occlusion_until
 
+        # A page that is still being written can produce rm when the vote mask
+        # reshapes an existing stroke, then a strong add on the next frame as
+        # the new stroke settles. Do not combine the pre-add rm votes with a
+        # later erase candidate; require fresh removal evidence after writing
+        # activity. This uses the current add signal, not the page's ink history.
+        prior_rm_cells = [0.0] * 8
+        for _, cells in self.rm_cells_history:
+            for i, value in enumerate(cells[:8]):
+                prior_rm_cells[i] += value
+        add_cells = list(obs.add_cells[:8])
+        add_cells_total = sum(max(0.0, value) for value in add_cells)
+        add_cell_peak = max((max(0.0, value) for value in add_cells), default=0.0)
+        add_rm_overlap = (
+            sum(min(max(0.0, value), prior_rm_cells[i])
+                for i, value in enumerate(add_cells))
+            / add_cells_total if add_cells_total > 0 else 0.0
+        )
+        writing_add_reset = (
+            self.state == "WRITING"
+            and obs.add_rate >= self.add_hi
+            and add_cell_peak >= self.erase_add_reset_cell_ratio * self.add_hi
+            and (add_rm_overlap < self.erase_add_reset_max_overlap
+                 or obs.add_rate >= self.erase_add_reset_strong_ratio * self.add_hi)
+            and any(rate > 0.005 for _, rate in self.rm_history)
+        )
+        if writing_add_reset and not erase_rebind_guard:
+            self.rm_run = 0.0
+            self._clear_rm_history()
+            self.erase_candidate_since = None
+
         # ② 擦板：只看稳定板框内当前帧的像素移除量，不比较本页历史墨迹峰值、
         #    低谷或净下降。连续移除与 5 秒 rm 窗口双通道容忍投票间断；移动、
         #    遮挡和短暂擦除重配准保护会清空证据，确认时间过滤短瞬态。
         if erase_occlusion_guard or erase_rebind_guard:
             self.rm_run = 0.0
-            self.rm_history.clear()
+            self._clear_rm_history()
         elif erase_reacquire_guard:
             # 擦除保护独立于落笔保护；短保护结束后从已配准坐标累计 rm。
             self.rm_run = 0.0
-            self.rm_history.clear()
+            self._clear_rm_history()
         else:
             # rm 是当前观测相对上一观测消失的笔画面积；不因 ink_frac 的
             # 历史峰值或新增墨迹而重置。rm 中断才结束连续移除段。
@@ -301,9 +362,17 @@ class BoardState:
         if (not erase_occlusion_guard and not erase_rebind_guard
                 and not erase_reacquire_guard):
             self.rm_history.append((t, obs.rm_rate))
+            self.rm_cells_history.append((t, tuple(obs.rm_cells[:8])))
             while (self.rm_history
                    and t - self.rm_history[0][0] > self.wipe_window_s):
                 self.rm_history.popleft()
+            while (self.rm_cells_history
+                   and t - self.rm_cells_history[0][0] > self.wipe_window_s):
+                self.rm_cells_history.popleft()
+        self.add_window_history.append((t, obs.add_rate))
+        while (self.add_window_history
+               and t - self.add_window_history[0][0] > self.wipe_window_s):
+            self.add_window_history.popleft()
         armed = (self.t_start is not None
                  and t >= self.erase_refractory_until)
         window_rm = sum(item[1] for item in self.rm_history)
@@ -311,23 +380,67 @@ class BoardState:
         rm_span = (strong_rm[-1][0] - strong_rm[0][0]
                    if len(strong_rm) >= 2 else 0.0)
         rm_peak = max((item[1] for item in strong_rm), default=0.0)
+        window_add = sum(item[1] for item in self.add_window_history)
+        rm_add_window_ratio = window_rm / max(window_add, 1e-9)
         wiped_window = (
             len(strong_rm) >= self.wipe_min_hits
             and rm_peak >= self.wipe_min_peak
             and rm_span >= self.wipe_min_span_s
             and window_rm >= self.wipe_min_abs
+            and window_rm <= self.erase_max_window_rm
+            and rm_add_window_ratio <= self.erase_max_rm_add_ratio
         )
+        # A near-complete removal window can be interrupted by a brief geometry
+        # reacquisition. Keep its onset as a timestamp hint, while requiring the
+        # normal full wipe criteria again before emitting an erase event.
+        anchor_evidence = (
+            len(strong_rm) >= max(2, self.wipe_min_hits - 1)
+            and rm_peak >= self.wipe_min_peak
+            and window_rm >= self.wipe_min_abs
+            and window_rm <= self.erase_max_window_rm
+            and rm_add_window_ratio <= self.erase_max_rm_add_ratio
+        )
+        if self.erase_time_anchor_t is not None and (
+                self.erase_time_anchor_seen_t is not None
+                and t - self.erase_time_anchor_seen_t > 60.0):
+            self.erase_time_anchor_t = None
+            self.erase_time_anchor_seen_t = None
+            self.erase_time_anchor_interrupted = False
+        if anchor_evidence:
+            if self.erase_time_anchor_t is None:
+                # The first stable observation after movement is a useful
+                # onset estimate when the removal begins immediately after the
+                # board settles; otherwise use the first strong rm observation.
+                if (self.last_motion_end_t is not None
+                        and 0.0 <= t - self.last_motion_end_t <= 12.0):
+                    self.erase_time_anchor_t = self.last_motion_end_t
+                else:
+                    self.erase_time_anchor_t = t
+                self.erase_time_anchor_interrupted = False
+            self.erase_time_anchor_seen_t = t
+        elif self.erase_time_anchor_t is not None:
+            if wiped_window:
+                self.erase_time_anchor_seen_t = t
+            elif not self.erase_time_anchor_interrupted:
+                self.erase_time_anchor_t = None
+                self.erase_time_anchor_seen_t = None
         if self.track:
             self.track[-1].update({"rm_window": round(window_rm, 5),
                                    "rm_hits": len(strong_rm),
                                    "rm_span": round(rm_span, 3),
                                    "rm_peak": round(rm_peak, 5),
+                                   "rm_add_window_ratio": round(rm_add_window_ratio, 3),
+                                   "rm_window_below_max": (
+                                       window_rm <= self.erase_max_window_rm),
                                    "window_wipe": wiped_window,
                                    "reacquire_erase_guard": erase_reacquire_guard,
                                    "erase_rebind_watch_until": round(
                                        self.erase_rebind_watch_until, 3),
                                    "erase_rebind_until": round(
-                                       self.erase_rebind_until, 3)})
+                                       self.erase_rebind_until, 3),
+                                   "writing_add_reset": writing_add_reset,
+                                   "add_rm_overlap": round(add_rm_overlap, 4),
+                                   "add_cell_peak": round(add_cell_peak, 5)})
         # 单纯连续累加 rm 会把两帧配准残差（哪怕连续几帧都很大）误认成擦板；
         # 只接受跨越最短时间跨度的窗口证据。
         regular_wipe = wiped_window
@@ -342,6 +455,10 @@ class BoardState:
             regular_wipe
             and self.erase_candidate_since is not None
             and t - self.erase_candidate_since >= self.wipe_confirm_s
+            # Apply the lower ratio at confirmation, not while accumulating
+            # the candidate: delayed rm visibility can make a real wipe start
+            # with mixed add/rm and become erase-dominant a few seconds later.
+            and rm_add_window_ratio >= self.erase_min_rm_add_ratio
         )
         if self.track:
             self.track[-1].update({
@@ -352,13 +469,17 @@ class BoardState:
                 and obs.slide_shift == 0
                 and not obs.edge_motion
                 and not erase_reacquire_guard and wipe_confirmed):
-            evs.append(Event("erase", t, {"ink": obs.ink_frac,
+            erase_t = (self.erase_time_anchor_t
+                       if self.erase_time_anchor_t is not None else t)
+            evs.append(Event("erase", erase_t, {"ink": obs.ink_frac,
                                           "rm_run": round(self.rm_run, 4),
                                           "rm_window": round(window_rm, 4),
                                           "rm_hits": len(strong_rm),
                                           "rm_peak": round(rm_peak, 5),
                                           "window_wipe": wiped_window,
-                                          "closed_state_id": self.state_id}))
+                                          "closed_state_id": self.state_id,
+                                          "confirmed_at": t,
+                                          "detection_delay": round(t - erase_t, 3)}))
             self.state = "IDLE"
             # 翻页：新号越过地板（见 state_floor 注释）。closed_state_id 已在
             # 上面随事件带给主循环——它才是被闭掉的那页的号。
@@ -367,8 +488,11 @@ class BoardState:
             self.t_start = None
             self.t_last_change = None
             self.rm_run = 0.0
-            self.rm_history.clear()
+            self._clear_rm_history()
             self.erase_candidate_since = None
+            self.erase_time_anchor_t = None
+            self.erase_time_anchor_seen_t = None
+            self.erase_time_anchor_interrupted = False
             self.motion_active = False
             self.add_sum = 0.0
             self.rm_sum = 0.0
@@ -412,7 +536,7 @@ class BoardState:
                     evs.append(Event("start", first_hit, {
                         "state_id": self.state_id, "confirmed_at": t,
                     }))
-                    self.rm_history.clear()
+                    self._clear_rm_history()
                 elif self.state in ("COOLDOWN", "SETTLE"):
                     self.state = "WRITING"          # 同一块板续写：不新开 state
         elif (obs.add_rate <= self.add_lo and not geometry_reacquire_guard

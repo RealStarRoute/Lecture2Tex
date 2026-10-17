@@ -1,14 +1,13 @@
-"""YOLOE 权重定位 —— 01_wholeboard_capture 里三个模块共用。
+"""YOLOE 权重定位 —— 整板采集与黑板检测共用。
 
-`board_lines_batch.py` / `board_timeline.py` / `detect_board.py` 都必须给
+`capture.py`、`board_cut/cut_surface.py` 和 `detect_board.py` 都必须给
 ultralytics 一个**存在的绝对路径**：
 
 ⚠️ 传给 ultralytics 一个不存在的路径，它**会自己去 GitHub 下载**。断网直接失败，
 而失败在 `extract_board_person_masks()` 里被吞掉，表现成「板面/人掩码静默丢失」，
 很难查。
 
-历史原因，权重在本机实际放在 `yolo26/`（队友存档目录）而不是仓库根，而队友的
-脚本用裸文件名、依赖 CWD。所以这里**按顺序找两处**，不移动文件、不改队友代码：
+权重可能位于仓库根或 `yolo26/`，所以这里**按顺序找两处**：
 
     1. <仓库根>/yoloe-26s-seg.pt        ← 文档里写的规范位置
     2. <仓库根>/yolo26/yoloe-26s-seg.pt ← 本机实际位置
