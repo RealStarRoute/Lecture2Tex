@@ -10,6 +10,54 @@ from events import BoardState
 
 
 class MotionReacquireTests(unittest.TestCase):
+    def test_spatial_activity_vectors_are_preserved_in_each_track_sample(self):
+        state = BoardState(calib_obs=0)
+        rm_cells = tuple(i / 1000 for i in range(8))
+        add_cells = tuple((7 - i) / 1000 for i in range(8))
+        state.feed(Obs(t=0.5, add_rate=0.01, rm_rate=0.02,
+                       ink_frac=0.1, vis_frac=1.0, occ_frac=0.0,
+                       conf=1.0, rm_cells=rm_cells, add_cells=add_cells))
+        self.assertEqual(state.track[-1]["rm_cells"], list(rm_cells))
+        self.assertEqual(state.track[-1]["add_cells"], list(add_cells))
+
+    def test_rebind_add_spike_temporarily_blocks_false_erase_then_reopens(self):
+        state = BoardState(calib_obs=0, quiet=100.0, start_confirm_hits=2,
+                           wipe_min_abs=0.02, wipe_window_s=5.0,
+                           wipe_confirm_s=0.75, erase_refractory=0.0,
+                           erase_rebind_add_spike=0.0225,
+                           erase_rebind_settle_s=10.0)
+
+        def feed(t, add=0.0, rm=0.0, transition="stable"):
+            return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
+                                  ink_frac=0.1, vis_frac=1, occ_frac=0,
+                                  conf=1, transition_status=transition))
+
+        feed(0.0, add=0.01)
+        feed(0.5, add=0.01)
+        feed(1.0)
+        feed(1.5, transition="aligned_guard")
+        feed(2.0, add=0.05)
+        for t in (2.5, 3.0, 3.5, 4.0, 4.5, 5.0):
+            events = feed(t, rm=0.02)
+            self.assertFalse(any(e.name == "erase" for e in events))
+            self.assertTrue(state.track[-1]["erase_rebind_guard"])
+        for t in (15.5, 16.0, 16.5):
+            events = feed(t)
+            self.assertFalse(any(e.name == "erase" for e in events))
+            self.assertFalse(state.track[-1]["window_wipe"])
+        events = []
+        for t in (17.0, 17.5, 18.0, 18.5, 19.0):
+            events += feed(t, rm=0.02)
+        self.assertTrue(any(e.name == "erase" for e in events))
+
+    def test_rebased_add_spike_does_not_start_alignment_rebind_guard(self):
+        state = BoardState(calib_obs=0, erase_rebind_add_spike=0.0225,
+                           erase_rebind_settle_s=10.0)
+        state.feed(Obs(t=5.0, add_rate=0.06, rm_rate=0.0,
+                       ink_frac=0.1, vis_frac=1.0, occ_frac=0.0,
+                       conf=1.0, transition_status="rebased_guard"))
+        self.assertFalse(state.track[-1]["erase_rebind_guard"])
+
     def test_failed_alignment_rebases_only_after_stable_verified_view(self):
         accum = BoardAccum((480, 120), vote_window=3, occ_enable=False,
                            transition_timeout_s=1.0, transition_guard_s=0.5,
@@ -172,8 +220,7 @@ class MotionReacquireTests(unittest.TestCase):
     def test_small_persistent_occlusion_does_not_block_real_wipe(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
                            erase_occlusion_threshold=0.08,
-                           wipe_min_rm=0.10, wipe_min_abs=0.02,
-                           wipe_max_keep=0.90)
+                           wipe_min_abs=0.02)
 
         def feed(t, add, rm, ink):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -185,12 +232,18 @@ class MotionReacquireTests(unittest.TestCase):
                             feed(0.5, 0.01, 0, 0.06)))
         feed(1.0, 0, 0, 0.20)
         events = feed(1.5, 0, 0.03, 0.17)
+        events += feed(2.0, 0, 0.03, 0.16)
+        events += feed(2.5, 0, 0.03, 0.15)
+        events += feed(3.0, 0, 0, 0.14)
+        events += feed(3.5, 0, 0, 0.14)
+        events += feed(4.0, 0, 0, 0.14)
         self.assertTrue(any(e.name == "erase" for e in events))
 
     def test_rm_burst_survives_vote_window_gaps(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
-                           wipe_min_rm=0.15, wipe_min_abs=0.02,
-                           wipe_max_keep=0.85, wipe_window_s=5.0)
+                           wipe_min_abs=0.02, wipe_window_s=5.0,
+                           wipe_confirm_s=0.75, wipe_min_hits=3,
+                           wipe_min_peak=0.008, erase_refractory=0.0)
 
         def feed(t, add, rm, ink):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -203,12 +256,15 @@ class MotionReacquireTests(unittest.TestCase):
         feed(1.5, 0, 0.015, 0.18)
         feed(2.0, 0, 0, 0.17)
         events = feed(2.5, 0, 0.015, 0.15)
+        events += feed(3.0, 0, 0, 0.14)
+        events += feed(3.5, 0, 0.015, 0.13)
+        events += feed(4.0, 0, 0, 0.12)
+        events += feed(4.5, 0, 0, 0.12)
         self.assertTrue(any(e.name == "erase" for e in events))
 
     def test_reacquire_guard_rebases_before_counting_real_wipe(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
-                           wipe_min_rm=0.15, wipe_min_abs=0.02,
-                           wipe_max_keep=0.85, wipe_window_s=5.0)
+                           wipe_min_abs=0.02, wipe_window_s=5.0)
 
         def feed(t, add, rm, ink, suppress=False, status="stable"):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -228,12 +284,15 @@ class MotionReacquireTests(unittest.TestCase):
         events += feed(3.0, 0, 0.012, 0.12)
         events += feed(3.5, 0, 0.012, 0.10)
         events += feed(4.0, 0, 0.008, 0.08)
+        events += feed(4.5, 0, 0, 0.07)
+        events += feed(5.0, 0, 0, 0.06)
+        events += feed(5.5, 0, 0, 0.05)
         self.assertTrue(any(e.name == "erase" for e in events))
 
-    def test_wipe_is_not_allowed_while_start_guard_is_active(self):
+    def test_start_guard_does_not_hide_stable_wipe_evidence(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
-                           wipe_min_rm=0.15, wipe_min_abs=0.02,
-                           wipe_max_keep=0.85, wipe_window_s=5.0)
+                           wipe_min_abs=0.02, wipe_window_s=5.0,
+                           erase_refractory=0.0)
 
         def feed(t, add, rm, ink, suppress=False):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -243,10 +302,77 @@ class MotionReacquireTests(unittest.TestCase):
         feed(0.0, 0.01, 0, 0.05)
         feed(0.5, 0.01, 0, 0.06)
         feed(1.0, 0, 0, 0.20)
-        feed(1.5, 0, 0.012, 0.18, suppress=True)
-        feed(2.0, 0, 0.012, 0.16, suppress=True)
-        events = feed(2.5, 0, 0.025, 0.12, suppress=True)
+        feed(1.5, 0, 0.020, 0.18, suppress=True)
+        feed(2.0, 0, 0.020, 0.16, suppress=True)
+        feed(2.5, 0, 0.010, 0.14, suppress=True)
+        events = feed(3.5, 0, 0.0, 0.12, suppress=True)
+        events += feed(4.0, 0, 0.0, 0.12, suppress=True)
+        self.assertTrue(any(e.name == "erase" for e in events))
+
+    def test_rm_hits_need_temporal_spread_to_start_window_wipe(self):
+        state = BoardState(calib_obs=0, start_confirm_hits=2,
+                           wipe_min_abs=0.03, wipe_window_s=5.0,
+                           wipe_confirm_s=0.0, erase_refractory=0.0)
+
+        def feed(t, add=0.0, rm=0.0, ink=0.1):
+            return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
+                                  ink_frac=ink, vis_frac=1, occ_frac=0,
+                                  conf=1))
+
+        feed(0.0, add=0.01)
+        feed(0.5, add=0.01)
+        feed(1.0)
+        feed(1.5, rm=0.020)
+        feed(1.74, rm=0.0)
+        events = feed(1.98, rm=0.014)
         self.assertFalse(any(e.name == "erase" for e in events))
+        events = feed(2.26, rm=0.006)
+        self.assertTrue(any(e.name == "erase" for e in events))
+
+    def test_weak_or_sparse_rm_noise_is_rejected_but_target_pattern_passes(self):
+        def make_state():
+            return BoardState(calib_obs=0, start_confirm_hits=2,
+                              wipe_min_abs=0.03, wipe_window_s=5.0,
+                              wipe_confirm_s=0.75, wipe_min_hits=3,
+                              wipe_min_peak=0.008, wipe_min_span_s=0.75,
+                              erase_refractory=0.0)
+
+        def feed(state, t, add=0.0, rm=0.0):
+            return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
+                                  ink_frac=0.1, vis_frac=1, occ_frac=0,
+                                  conf=1))
+
+        weak = make_state()
+        feed(weak, 0.0, add=0.01)
+        feed(weak, 0.5, add=0.01)
+        feed(weak, 1.0)
+        for t, rm in ((1.5, 0.0054), (2.5, 0.0072), (3.0, 0.0050),
+                      (3.3, 0.0040), (3.6, 0.0040), (3.9, 0.0045)):
+            events = feed(weak, t, rm=rm)
+            self.assertFalse(any(e.name == "erase" for e in events))
+        self.assertFalse(weak.track[-1]["window_wipe"])
+
+        sparse = make_state()
+        feed(sparse, 0.0, add=0.01)
+        feed(sparse, 0.5, add=0.01)
+        feed(sparse, 1.0)
+        for t, rm in ((1.5, 0.0076), (2.5, 0.0252), (2.8, 0.004),
+                      (3.1, 0.004), (3.4, 0.004)):
+            events = feed(sparse, t, rm=rm)
+            self.assertFalse(any(e.name == "erase" for e in events))
+        self.assertFalse(sparse.track[-1]["window_wipe"])
+
+        target = make_state()
+        feed(target, 0.0, add=0.01)
+        feed(target, 0.5, add=0.01)
+        feed(target, 1.0)
+        feed(target, 1.5, rm=0.014)
+        feed(target, 2.0, rm=0.0085)
+        feed(target, 2.5, rm=0.003)
+        feed(target, 3.42, rm=0.0062)
+        feed(target, 3.9, rm=0.001)
+        events = feed(target, 4.2, rm=0.0)
+        self.assertTrue(any(e.name == "erase" for e in events))
 
     def test_illumination_spike_cannot_skip_reacquire_rebase(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2)
@@ -267,7 +393,8 @@ class MotionReacquireTests(unittest.TestCase):
         feed(4, 0, 0.09, suppress=True)
         events = feed(5, 0, 0.088)
         self.assertFalse(any(e.name == "erase" for e in events))
-        self.assertAlmostEqual(state.peak_page, 0.088)
+        self.assertFalse(state.reacquire_guard_active)
+        self.assertFalse(state.erase_candidate_since is not None)
         events = feed(5.5, 0, 0.077)
         self.assertFalse(any(e.name == "erase" for e in events))
         # 掩膜突然归零却没有对应的像素移除，不能凭低墨迹比例翻页。

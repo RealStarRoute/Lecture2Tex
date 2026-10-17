@@ -38,12 +38,15 @@ class Obs:
                           # 再操作）。原地增减（写字/擦板）不产生位移，不受影响。
     edge_motion: bool = False  # 边缘框的纵向几何移动（外部检测器提供）
     suppress_start: bool = False  # 重定位后的稳定保护期：不把残余配准差异当落笔
+    suppress_erase: bool = False  # 擦除检测的短保护；与较长的落笔保护分离
     transition_status: str = "stable"
     preexisting_ink: bool = False  # 配准失败后重建基准时，画面已有可信细笔画
     held_ink_frac: float = 0.0  # 含遮挡区旧字迹的板面占比；不作为擦板证据
     cx: float = 0.0      # 面板四角中心 x（帧坐标，主循环填）——轨迹诊断用
     cy: float = 0.0      # 面板四角中心 y（帧坐标，主循环填）
     illum_delta: float = 0.0  # 当前帧相对底板的全局亮度偏移（诊断）
+    rm_cells: tuple[float, ...] = ()  # 擦除量在 4×2 板面网格中的分布
+    add_cells: tuple[float, ...] = ()  # 新增量在同一网格中的分布
 
 
 class BoardAccum:
@@ -62,6 +65,7 @@ class BoardAccum:
         occ_enable: bool = True,
         bg_scale: float = 0.5,
         transition_guard_s: float = 2.0,
+        erase_reacquire_guard_s: float = 5.0,
         reveal_guard_s: float = 1.2,
         transition_timeout_s: float = 6.0,
         rebase_min_ink: float = 0.005,
@@ -77,6 +81,7 @@ class BoardAccum:
 
         self.bg_scale = bg_scale
         self.transition_guard_s = max(0.0, transition_guard_s)
+        self.erase_reacquire_guard_s = max(0.0, erase_reacquire_guard_s)
         self.reveal_guard_s = max(0.0, reveal_guard_s)
         self.transition_timeout_s = max(0.0, transition_timeout_s)
         self.rebase_min_ink = max(0.0, rebase_min_ink)
@@ -100,6 +105,7 @@ class BoardAccum:
         self._transition_pending = False
         self._transition_failure_since: float | None = None
         self._suppress_start_until = -1e9
+        self._suppress_erase_until = -1e9
 
     # ---------------------------------------------------------------- 观测
     def observe(self, gray: np.ndarray, vis: np.ndarray, t: float,
@@ -146,6 +152,7 @@ class BoardAccum:
                     transition_failed = False
                     transition_status = "rebased_guard"
                     self._suppress_start_until = t + self.transition_guard_s
+                    self._suppress_erase_until = t + max(2.0, self.erase_reacquire_guard_s)
                     preexisting_ink = (self.ink_frac_stroke(vis_eff)
                                        >= self.rebase_min_ink)
             else:
@@ -155,6 +162,7 @@ class BoardAccum:
                 self._transition_ref_vis = None
                 self._transition_failure_since = None
                 self._suppress_start_until = t + self.transition_guard_s
+                self._suppress_erase_until = t + self.erase_reacquire_guard_s
                 transition_status = "aligned_guard"
 
         # ② 缩小图与可见区域。背景更新延后到当前帧墨迹识别后，避免把刚
@@ -201,8 +209,25 @@ class BoardAccum:
         area_now = max(1, int(visible_now.sum()))
         area_both = max(1, int(both.sum()))
         ink_now = ink & visible_now
-        add = 0 if mask_frozen else int((ink & both & ~self.prev_ink).sum())
+        add_mask = (ink & both & ~self.prev_ink) if not mask_frozen else None
+        add = 0 if add_mask is None else int(add_mask.sum())
         rm = 0 if mask_frozen else int((~ink & both & self.prev_ink).sum())
+        rm_mask = (~ink & both & self.prev_ink) if not mask_frozen else None
+        rm_cells: tuple[float, ...] = ()
+        add_cells: tuple[float, ...] = ()
+        if rm_mask is not None and add_mask is not None:
+            rm_values, add_values = [], []
+            for ys in np.array_split(np.arange(self.h), 2):
+                for xs in np.array_split(np.arange(self.w), 4):
+                    if len(ys) and len(xs):
+                        ix = np.ix_(ys, xs)
+                        rm_values.append(float(rm_mask[ix].sum()) / area_both)
+                        add_values.append(float(add_mask[ix].sum()) / area_both)
+                    else:
+                        rm_values.append(0.0)
+                        add_values.append(0.0)
+            rm_cells = tuple(rm_values)
+            add_cells = tuple(add_values)
 
         # 人/邻板挡住的地方沿用最后一次可信观测。刚解除遮挡的前两帧
         # 投票窗可能只有极少量新样本，暂不让它覆盖旧字迹；随后接纳当前
@@ -227,6 +252,8 @@ class BoardAccum:
         if visibility_shift:
             self._suppress_start_until = max(
                 self._suppress_start_until, t + self.reveal_guard_s)
+            self._suppress_erase_until = max(
+                self._suppress_erase_until, t + self.reveal_guard_s)
             if transition_status == "stable":
                 transition_status = "visibility_guard"
 
@@ -296,8 +323,11 @@ class BoardAccum:
             conf=conf,
             slide_shift=slide_shift,
             illum_delta=illum_delta,
+            rm_cells=rm_cells,
+            add_cells=add_cells,
             edge_motion=bool(transition_failed or self._transition_pending),
             suppress_start=t < self._suppress_start_until,
+            suppress_erase=t < self._suppress_erase_until,
             transition_status=transition_status,
             preexisting_ink=preexisting_ink,
         )
@@ -527,6 +557,7 @@ class BoardAccum:
         self._transition_pending = False
         self._transition_failure_since = None
         self._suppress_start_until = -1e9
+        self._suppress_erase_until = -1e9
 
     # ---------------------------------------------------------- 颜色/渲染
     def colors(self, local_color: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

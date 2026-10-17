@@ -382,25 +382,27 @@ def main(argv=None) -> int:
     ap.add_argument("--illum-motion-threshold", type=float, default=4.0,
                     help="全板亮度偏移达到该灰度级时冻结落笔/擦板/结案判定")
     ap.add_argument("--vis-min", type=float, default=0.6)
-    ap.add_argument("--erase-keep-frac", type=float, default=0.30,
-                    help="擦净线：墨迹跌到峰值该比例以下算擦干净（trough 路径）")
-    ap.add_argument("--wipe-min-rm", type=float, default=0.15,
-                    help="板擦翻页线：连续移除 ≥ max(该比例×峰值, 0.02) 就翻页，"
-                         "小擦也算（用户规则：拿板擦擦=翻页）；写字修正的移除量"
-                         "实测峰值 ~0.10×峰值；滑板由位移检测排除")
-    ap.add_argument("--wipe-min-abs", type=float, default=0.02,
-                    help="板擦绝对下限：连续移除低于该墨迹占比不算擦（新开页峰值"
-                         "低，纯相对线会掉进 rm 噪声）")
+    ap.add_argument("--wipe-min-abs", type=float, default=0.03,
+                    help="当前帧移除墨迹的绝对下限，占整块板面积的比例")
     ap.add_argument("--wipe-window-s", type=float, default=5.0,
-                    help="短时擦除累计窗口；兼容投票窗造成的 rm 间断，仍要求净墨迹下降")
-    ap.add_argument("--wipe-max-keep", type=float, default=0.85,
-                    help="净下降护栏：触发时墨迹必须 ≤ 该比例×峰值——写字时板擦"
-                         "顺带碰板墨迹持平（写入补回），真擦除墨迹在掉")
+                    help="短时当前移除量累计窗口；兼容投票窗造成的 rm 间断")
+    ap.add_argument("--wipe-confirm-s", type=float, default=0.75,
+                    help="窗口内移除证据达到门槛后，持续确认时间（秒）")
+    ap.add_argument("--wipe-min-hits", type=int, default=3,
+                    help="擦板窗口内至少多少次强移除命中")
+    ap.add_argument("--wipe-min-peak", type=float, default=0.008,
+                    help="擦板窗口内强移除峰值下限")
+    ap.add_argument("--wipe-min-span-s", type=float, default=0.75,
+                    help="强移除命中至少跨越的时间（秒）")
     ap.add_argument("--erase-occlusion-threshold", type=float, default=0.08,
                     help="明显遮挡比例达到该值时启动擦板判定保护（0 关闭）；" 
                          "低比例遮挡像素已由可见掩膜逐像素排除")
     ap.add_argument("--erase-occlusion-hold", type=float, default=3.0,
                     help="检测到局部遮挡后暂停累计擦除证据的秒数")
+    ap.add_argument("--erase-rebind-add-spike", type=float, default=0.0225,
+                    help="重配准后触发擦除保护的新增率突刺阈值")
+    ap.add_argument("--erase-rebind-settle-s", type=float, default=10.0,
+                    help="重配准差分活动停止后，恢复擦除判定前需稳定的秒数")
     ap.add_argument("--page-reopen-s", type=float, default=300.0,
                     help="闭页多少秒内允许按内容匹配续回；默认 300 秒，<=0 表示不限时")
     ap.add_argument("--page-state-gap", type=int, default=2,
@@ -487,6 +489,8 @@ def main(argv=None) -> int:
                     help="板框移动超过半块板高度（换位）后的冻结秒数")
     ap.add_argument("--edge-reacquire-guard-s", type=float, default=10.0,
                     help="移动后内容重新匹配成功时，额外抑制落笔判定的稳定保护秒数")
+    ap.add_argument("--edge-erase-reacquire-guard-s", type=float, default=5.0,
+                    help="内容重新配准成功后，额外冻结擦除检测的秒数")
     ap.add_argument("--edge-rebase-timeout-s", type=float, default=6.0,
                     help="旧新画面连续配准失败多久后允许以稳定画面重建基准")
     ap.add_argument("--edge-rebase-stable-s", type=float, default=2.0,
@@ -642,21 +646,26 @@ def main(argv=None) -> int:
 
     def _mk_state():
         return BoardState(quiet=args.quiet, add_hi=args.add_hi, add_lo=args.add_lo,
-                          vis_min=args.vis_min, erase_keep_frac=args.erase_keep_frac,
-                          wipe_min_rm=args.wipe_min_rm, wipe_min_abs=args.wipe_min_abs,
+                          vis_min=args.vis_min, wipe_min_abs=args.wipe_min_abs,
                           wipe_window_s=args.wipe_window_s,
-                          wipe_max_keep=args.wipe_max_keep,
+                          wipe_confirm_s=args.wipe_confirm_s,
+                          wipe_min_hits=args.wipe_min_hits,
+                          wipe_min_peak=args.wipe_min_peak,
+                          wipe_min_span_s=args.wipe_min_span_s,
                           cooldown=args.cooldown, calib_obs=args.calib_obs,
                           start_confirm_hits=args.start_confirm_hits,
                           start_confirm_window=args.start_confirm_window,
                           illum_motion_threshold=args.illum_motion_threshold,
                           erase_occlusion_threshold=args.erase_occlusion_threshold,
-                          erase_occlusion_hold=args.erase_occlusion_hold)
+                          erase_occlusion_hold=args.erase_occlusion_hold,
+                          erase_rebind_add_spike=args.erase_rebind_add_spike,
+                          erase_rebind_settle_s=args.erase_rebind_settle_s)
 
     def _mk_accum(canvas):
         return BoardAccum(canvas, polarity=args.polarity, thr=args.thr,
                           vote_frac=args.vote_frac, vote_window=args.vote_window,
                           transition_guard_s=args.edge_reacquire_guard_s,
+                          erase_reacquire_guard_s=args.edge_erase_reacquire_guard_s,
                           transition_timeout_s=args.edge_rebase_timeout_s,
                           rebase_min_ink=args.edge_rebase_min_ink,
                           reveal_guard_s=args.vis_reveal_guard_s,
@@ -1250,9 +1259,10 @@ def main(argv=None) -> int:
                                 f"s{b['state'].state_id:02d}（遮挡期间冻结，恢复后开新页）",
                                 logpath)
                         else:
-                            log(f"[板 {b['id']}] {t:7.1f}s 擦板(峰值墨迹 "
-                                f"{ev.info.get('peak', 0):.3f}，剩余比 "
-                                f"{ev.info.get('keep_frac', 0):.2f}) → 翻页 "
+                            log(f"[板 {b['id']}] {t:7.1f}s 擦板(当前移除 "
+                                f"连续={ev.info.get('rm_run', 0):.3f}，"
+                                f"窗口={ev.info.get('rm_window', 0):.3f}，"
+                                f"命中={ev.info.get('rm_hits', 0)}) → 翻页 "
                                 f"s{b['state'].state_id:02d}", logpath)
                     elif ev.name == "settle" and b.get("pre"):
                         # 结案时刻的板面最干净（人走开了、板写完了）→ 是切分的最佳时机

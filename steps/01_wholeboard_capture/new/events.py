@@ -33,23 +33,21 @@ class BoardState:
         cooldown: float = 2.0,         # 截图后的冷却
         vis_min: float = 0.6,          # 允许判定的最小可见面积比
         suspend_hold: float = 1.0,     # 完全不可观测多久算挂起
-        erase_keep_frac: float = 0.30,  # 擦板判定：低谷 ≤ 该比例×本页峰值才算擦净
-        wipe_min_rm: float = 0.15,     # 板擦翻页线：连续移除 ≥ 该比例×峰值就翻页（小擦也算）
-        wipe_min_abs: float = 0.02,    # 板擦绝对下限：连续移除低于该墨迹占比不算擦——
-                                       # 新开页峰值可能只有 0.05~0.15，纯相对线会掉进 rm 噪声
-        wipe_window_s: float = 5.0,    # 投票窗造成 rm 间断时，短时累计并要求墨迹净下降
-        wipe_max_keep: float = 0.85,   # 触发时墨迹必须 ≤ 该比例×峰值（净下降护栏）：
-                                       # 写字时板擦顺带碰板的 rm 能凑够量，但那种
-                                       # 情况墨迹持平（add 补回）；真擦除墨迹在掉
-        erase_min_drop: float = 0.02,  # 低谷路径的绝对最小降幅：稀疏板（峰值本来就低）防噪声误翻页
+        wipe_min_abs: float = 0.03,    # 稳定板框内累计移除至少 3% 面积
+        wipe_window_s: float = 5.0,    # 当前移除量的短时累计窗口
+        wipe_confirm_s: float = 0.75,  # 擦除证据持续确认时间，过滤短时差分突变
+        wipe_min_hits: int = 3,
+        wipe_min_peak: float = 0.008,
+        wipe_min_span_s: float = 0.75,
         erase_refractory: float = 25.0,  # 翻页后不判擦板/落笔的冷却期：底板+滑窗重建（~10s）之外，滑板引起的擦板瞬态实测能拖到 +11s
-        erase_min_ink: float = 0.01,   # 小于这个墨迹量就不谈擦板（防止空板乱报）
         calib_obs: int = 20,           # 用开头多少个观测标定"活动量噪声地板"
         start_confirm_hits: int = 2,   # 短窗口内至少几次越过落笔线才开页
         start_confirm_window: float = 1.2,
         illum_motion_threshold: float = 4.0,
         erase_occlusion_threshold: float = 0.08,
         erase_occlusion_hold: float = 3.0,
+        erase_rebind_add_spike: float = 0.0225,
+        erase_rebind_settle_s: float = 10.0,
     ) -> None:
         self.quiet = quiet
         self.add_hi = add_hi
@@ -57,20 +55,24 @@ class BoardState:
         self.cooldown = cooldown
         self.vis_min = vis_min
         self.suspend_hold = suspend_hold
-        self.erase_keep_frac = erase_keep_frac
-        self.wipe_min_rm = wipe_min_rm
         self.wipe_min_abs = wipe_min_abs
         self.wipe_window_s = max(0.5, wipe_window_s)
-        self.wipe_max_keep = wipe_max_keep
-        self.erase_min_drop = erase_min_drop
+        self.wipe_confirm_s = max(0.0, wipe_confirm_s)
+        self.wipe_min_hits = max(1, int(wipe_min_hits))
+        self.wipe_min_peak = max(0.0, wipe_min_peak)
+        self.wipe_min_span_s = max(0.0, wipe_min_span_s)
+        self.erase_candidate_since: float | None = None
         self.erase_refractory = erase_refractory
-        self.erase_min_ink = erase_min_ink
         self.start_confirm_hits = max(1, start_confirm_hits)
         self.start_confirm_window = max(0.0, start_confirm_window)
         self.illum_motion_threshold = max(0.0, illum_motion_threshold)
         self.erase_occlusion_threshold = max(0.0, erase_occlusion_threshold)
         self.erase_occlusion_hold = max(0.0, erase_occlusion_hold)
         self.erase_occlusion_until = -1e9
+        self.erase_rebind_add_spike = max(0.0, erase_rebind_add_spike)
+        self.erase_rebind_settle_s = max(0.0, erase_rebind_settle_s)
+        self.erase_rebind_watch_until = -1e9
+        self.erase_rebind_until = -1e9
         self.reacquire_guard_active = False
         self.start_candidates: deque[float] = deque()
 
@@ -91,25 +93,12 @@ class BoardState:
         self.suspended = False
         self.low_vis_since: float | None = None
         self.cooldown_until = -1e9
-        # 擦板跟踪器（都自上次翻页起）：
-        #   peak_page   本页墨迹峰值（可见面积占比）
-        #   trough_page 自峰值回落以来的最低墨迹（创新高即重置）
-        #   rm_run      连续移除量（rm 信号积分；擦除动作一中断就清零——
-        #               「一次性连续擦掉」才算擦板，跨循环累计会把多次部分
-        #               擦除 + 回写误算成一次全擦）
-        self.peak_page = 0.0
-        self.trough_page = 0.0
+        # 擦板判定只累计稳定观测中的当前 rm（像素移除量）；不保存或比较
+        # 本页历史墨迹峰值、低谷或净下降。
         self.rm_run = 0.0
-        # 运动冻结期间不直接使用 rm_rate（几何重映射会制造假消失），但保留
-        # 墨迹比例的峰/谷；板停止并稳定后，若净下降达到板擦线则补判翻页。
-        self.motion_ink_peak = 0.0
-        self.motion_ink_min = 1.0
         self.motion_active = False
-        self.motion_had_edge = False
-        self.motion_pending_since: float | None = None
-        self.motion_stable_min = 1.0
         self.erase_refractory_until = -1e9
-        self.rm_history: deque[tuple[float, float, float]] = deque()
+        self.rm_history: deque[tuple[float, float]] = deque()
         # state 地板：合并回滚（capture.py 里的续页判定）会把 state_id 拨回旧号，
         # 新开的页必须越过「已用过的最大号」，否则会复用旧号、撞上旧 entry。
         self.state_floor = 0
@@ -127,10 +116,14 @@ class BoardState:
             "shift": obs.slide_shift,                # 内容滚动位移（行剖面相关）
             "edge_motion": obs.edge_motion,
             "suppress_start": obs.suppress_start,
+            "suppress_erase": obs.suppress_erase,
             "transition_status": obs.transition_status,
             "preexisting_ink": obs.preexisting_ink,
             "illum_delta": obs.illum_delta,
             "cx": obs.cx, "cy": obs.cy,              # 面板四角中心（轨迹诊断）
+            "rm_cells": [round(v, 5) for v in obs.rm_cells],
+            "add_cells": [round(v, 5) for v in obs.add_cells],
+            "erase_rebind_guard": False,
         })
         evs: list[Event] = []
 
@@ -141,18 +134,42 @@ class BoardState:
                                      "rebased_guard"):
             self.rm_history.clear()
             self.reacquire_guard_active = True
+        # A fallback rebase establishes a fresh coordinate baseline; its first
+        # differences can include real erasure. Only suppress large add spikes
+        # after a verified alignment transform, where old/new coordinates can
+        # temporarily disagree.
+        if obs.transition_status == "aligned_guard":
+            self.erase_rebind_watch_until = max(
+                self.erase_rebind_watch_until, t + self.erase_rebind_settle_s)
+        if (t <= self.erase_rebind_watch_until
+                and obs.add_rate >= self.erase_rebind_add_spike):
+            # 边缘重绑定后的大面积“新增”会先污染投票窗，随后同一批错位
+            # 像素又表现为 rm。等投票窗重新稳定后再采集擦除证据。
+            self.erase_rebind_until = max(
+                self.erase_rebind_until, t + self.erase_rebind_settle_s)
+        erase_rebind_guard = t < self.erase_rebind_until
+        if (erase_rebind_guard
+                and (obs.add_rate > self.add_lo or obs.rm_rate > 0.005)):
+            # 活动仍在继续时，保护期从最后一帧活动重新计时。否则本次差分
+            # 虽然被丢弃，保护结束后残余投票变化仍会以一组新 rm 重新触发。
+            self.erase_rebind_until = max(
+                self.erase_rebind_until, t + self.erase_rebind_settle_s)
+        self.track[-1]["erase_rebind_guard"] = erase_rebind_guard
         if (self.reacquire_guard_active and not obs.suppress_start
                 and not obs.edge_motion and obs.slide_shift == 0
                 and obs.vis_frac >= self.vis_min
                 and (self.illum_motion_threshold <= 0
                      or abs(obs.illum_delta) < self.illum_motion_threshold)):
-            self.peak_page = obs.ink_frac
-            self.trough_page = obs.ink_frac
             self.rm_run = 0.0
             self.rm_history.clear()
             self.reacquire_guard_active = False
         geometry_reacquire_guard = (bool(obs.suppress_start)
                                     or self.reacquire_guard_active)
+        # 落笔保护可持续更久；稳定配准后的擦除检测使用独立短保护。
+        erase_reacquire_guard = (bool(obs.suppress_erase)
+                                 or obs.transition_status in (
+                                     "aligned_guard", "visibility_guard",
+                                     "rebased_guard"))
 
         # ⓪ 标定期：先量出"什么都没写"时的活动量噪声地板。
         #    板在滑动时（即使没人写字）差分投票也会有残留 → 噪声能到 0.01~0.04，
@@ -190,54 +207,20 @@ class BoardState:
         #    行剖面位移由 accum 给出（obs.slide_shift）。滑动视为活动：
         #    静默时钟重置，静止后重新计 quiet。
         if obs.slide_shift != 0 or obs.edge_motion:
-            if not self.motion_active:
-                self.motion_active = True
-                self.motion_ink_peak = max(self.peak_page, obs.ink_frac)
-                self.motion_ink_min = obs.ink_frac
-                self.motion_had_edge = bool(obs.edge_motion)
-            else:
-                self.motion_ink_peak = max(self.motion_ink_peak, obs.ink_frac)
-                self.motion_ink_min = min(self.motion_ink_min, obs.ink_frac)
-                self.motion_had_edge = self.motion_had_edge or bool(obs.edge_motion)
-            self.motion_pending_since = None
+            self.motion_active = True
             self.t_last_change = t
-            # A moving board can make the ink mask look erased. Do not let that
-            # transient removal accumulate into a wipe decision after it stops.
             self.rm_run = 0.0
-            self.trough_page = self.peak_page
             self.rm_history.clear()
+            self.erase_candidate_since = None
             return evs
 
         if self.motion_active:
-            # 运动结束后先等待至少 1 秒；只接受稳定后仍存在的净下降，避免把
-            # 滑动瞬间的配准误差直接当成擦板。
+            # 运动结束后从稳定帧重新累计当前移除量；不把运动前后墨迹比例
+            # 的差异当作擦除证据。
             self.motion_active = False
-            self.motion_pending_since = t
-            self.motion_stable_min = obs.ink_frac
-        elif self.motion_pending_since is not None:
-            self.motion_stable_min = min(self.motion_stable_min, obs.ink_frac)
-
-        motion_peak = self.motion_ink_peak
-        motion_drop = motion_peak - self.motion_stable_min
-        deferred_motion_wipe = (
-            self.motion_pending_since is not None
-            and not self.motion_had_edge
-            and t - self.motion_pending_since >= 1.0
-            and self.t_start is not None
-            and t >= self.erase_refractory_until
-            and motion_peak >= self.erase_min_ink
-            and motion_drop >= max(self.wipe_min_abs,
-                                   (1.0 - self.wipe_max_keep) * motion_peak)
-        )
-        # 延迟确认窗口到期后丢弃候选，避免把后续正常变化并入这次运动。
-        if (self.motion_pending_since is not None
-                and t - self.motion_pending_since > 5.0):
-            self.motion_pending_since = None
-            self.motion_ink_peak = 0.0
-            self.motion_ink_min = 1.0
-            self.motion_stable_min = 1.0
-            self.motion_had_edge = False
-            deferred_motion_wipe = False
+            self.rm_run = 0.0
+            self.rm_history.clear()
+            self.erase_candidate_since = None
 
         # 全板亮度突变会留下局部差分残影，尽管 accum 已扣除全局中位偏移，
         # 这些残影仍可能短暂越过 add_hi。亮度偏移超阈值时不把它当落笔/擦板；
@@ -246,7 +229,6 @@ class BoardState:
                 and abs(obs.illum_delta) >= self.illum_motion_threshold):
             self.start_candidates.clear()
             self.rm_run = 0.0
-            self.trough_page = self.peak_page
             if self.state == "WRITING":
                 self.t_last_change = t
             return evs
@@ -268,15 +250,10 @@ class BoardState:
                 # 不截图、不比对）。翻页走 erase 通道（主循环照常定稿+登记
                 # 闭页环），带 cause=occluded 供主循环区分日志、并让这页在
                 # 闭页环里豁免"续页并回"（否则恢复后同内容又并回去，长页复现）。
-                if (cause == "board" and self.t_start is not None
-                        and self.peak_page >= self.erase_min_ink):
+                if cause == "board" and self.t_start is not None:
                     evs.append(Event("erase", t, {
-                        "peak": round(self.peak_page, 4),
                         "ink": obs.ink_frac,
-                        "trough": round(self.trough_page, 4),
                         "rm_run": round(self.rm_run, 4),
-                        "keep_frac": round(min(self.trough_page, 1.0)
-                                           / max(self.peak_page, 1e-6), 2),
                         "closed_state_id": self.state_id,
                         "cause": "occluded"}))
                     self.state = "IDLE"
@@ -284,8 +261,6 @@ class BoardState:
                     self.revision = 0
                     self.t_start = None
                     self.t_last_change = None
-                    self.peak_page = 0.0
-                    self.trough_page = 0.0
                     self.rm_run = 0.0
                     self.add_sum = 0.0
                     self.rm_sum = 0.0
@@ -306,113 +281,83 @@ class BoardState:
                 self.erase_occlusion_until, t + self.erase_occlusion_hold)
         erase_occlusion_guard = t < self.erase_occlusion_until
 
-        # ② 擦板：相对**本页峰值**几乎清空（低谷路径）或移除量积分达标（rm 路径）。
-        #    ⚠️ 踩过的坑，别改回去：
-        #    ① 绝对骤降 ≥0.30——面板墨迹占比通常只有 0.05~0.20，全擦也凑不出
-        #       → 擦板从未触发（40min 实测 154 个 revision 挤在同一个 entry）；
-        #    ② 峰值取近 5s——擦除要经 ~8s 的滑窗投票才淡出，峰值跟着衰减，
-        #       相对判据同样永不满足（实测 0 触发）；
-        #    ③ 「本页峰值 + 低谷回看」连跑——翻页后滑窗墨迹从零重建的几秒里
-        #       掩码闪烁（±0.02），反复满足判据 → 自激振荡翻了 598 页。
-        #    现行机制（三条护栏 + 双通道）：
-        #    · 单调跟踪：创新高 → 重置低谷基线、清零移除量（新内容成立，旧账作废）；
-        #    · 低谷路径：trough_page ≤ 30%×峰值 且降幅 ≥ 绝对下限（稀疏板防噪声）；
-        #    · rm 路径：**连续**移除量 ≥ (1−keep_frac)×峰值——**擦完立刻写**时
-        #      低谷会被新字填平，但"擦"这个动作在 rm 信号里留痕（每个像素只在
-        #      其消失的那次观测计一次；rm>0.005 才计入，滤掉笔画边缘的抖动
-        #      翻转；一观测没擦就清零 → 跨"擦-写"循环不累计）。擦除淡出期
-        #      rm≈0.02/观测，抖动期 ≈0，天然分开；
-        #    · 武装条件：本页发生过落笔（t_start 非空，纯空板/积灰板不判擦板）
-        #      且不在翻页后的 10s 冷却期内（滑窗重建稳定期）。
-        #    只擦掉一部分（低谷与移除量都不足 30%）→ 部分擦除续页：滑窗墨迹掩码
-        #    自动淡出被擦笔画，无需额外处理。
-        if erase_occlusion_guard:
+        # ② 擦板：只看稳定板框内当前帧的像素移除量，不比较本页历史墨迹峰值、
+        #    低谷或净下降。连续移除与 5 秒 rm 窗口双通道容忍投票间断；移动、
+        #    遮挡和短暂擦除重配准保护会清空证据，确认时间过滤短瞬态。
+        if erase_occlusion_guard or erase_rebind_guard:
             self.rm_run = 0.0
-            self.trough_page = self.peak_page
             self.rm_history.clear()
-        elif geometry_reacquire_guard:
-            # 重定位稳定期不使用任何擦除证据；保护结束后从新基线重新累计。
+        elif erase_reacquire_guard:
+            # 擦除保护独立于落笔保护；短保护结束后从已配准坐标累计 rm。
             self.rm_run = 0.0
-            self.trough_page = self.peak_page
             self.rm_history.clear()
-        elif obs.ink_frac >= self.peak_page:
-            self.peak_page = obs.ink_frac
-            self.trough_page = obs.ink_frac
-            self.rm_run = 0.0
         else:
-            self.trough_page = min(self.trough_page, obs.ink_frac)
-            # ⚠️ "连续擦除"做实（用户规则：只考虑连续的擦除）：擦除段一旦
-            #    插入真实落笔（add ≥ add_hi）就断——写中蹭板的 rm 会被落笔
-            #    打散成 1~2 拍小段，永远凑不够翻页线；专门擦除（停笔连擦）
-            #    自然累积。板擦举起（rm 掉回 0）同样断。擦除本身的 add 噪声
-            #    （粉笔灰/遮挡抖动）低于 add_hi，不会误断。
-            if obs.rm_rate > 0.005 and obs.add_rate < self.add_hi:
+            # rm 是当前观测相对上一观测消失的笔画面积；不因 ink_frac 的
+            # 历史峰值或新增墨迹而重置。rm 中断才结束连续移除段。
+            if obs.rm_rate > 0.005:
                 self.rm_run += obs.rm_rate
             else:
                 self.rm_run = 0.0                   # 擦除动作中断 → 连续性断掉
-        if not erase_occlusion_guard and not geometry_reacquire_guard:
-            self.rm_history.append((t, obs.rm_rate, obs.ink_frac))
+        if (not erase_occlusion_guard and not erase_rebind_guard
+                and not erase_reacquire_guard):
+            self.rm_history.append((t, obs.rm_rate))
             while (self.rm_history
                    and t - self.rm_history[0][0] > self.wipe_window_s):
                 self.rm_history.popleft()
         armed = (self.t_start is not None
                  and t >= self.erase_refractory_until)
         window_rm = sum(item[1] for item in self.rm_history)
-        # trough 路径（擦净）：净下降还须有对应的逐像素移除证据。重定位后
-        # 掩膜可能整帧归零，但 rm_rate=0；只看墨迹占比会把这种失效当擦板。
-        low_trough = (self.peak_page >= self.erase_min_ink
-                      and self.trough_page <= self.erase_keep_frac * self.peak_page
-                      and self.peak_page - self.trough_page >= self.erase_min_drop
-                      and window_rm >= max(
-                          self.wipe_min_abs,
-                          0.5 * (self.peak_page - self.trough_page)))
-        # wipe 路径（板擦）：连续移除 ≥ wipe_min_rm×峰值 → 翻页——半擦也算
-        # （用户规则：拿板擦擦=翻页）。⚠️ 不设"期间写入量"上限（用户指令：
-        # 删掉 ≤15%×峰值条件）——滑板与擦板的区分由**行剖面位移**
-        # （obs.slide_shift）直接承担：滑动中 erase 整体被冻结，位移信号在
-        # 就不会误翻；写入量门槛反而漏掉"擦完立刻接着写"的常见动作序列。
-        wiped_out = (self.peak_page >= self.erase_min_ink
-                     and self.rm_run >= max(self.wipe_min_rm * self.peak_page,
-                                            self.wipe_min_abs)
-                     and obs.ink_frac <= self.wipe_max_keep * self.peak_page)
-        window_start_ink = (self.rm_history[0][2]
-                            if self.rm_history else obs.ink_frac)
-        window_drop = max(0.0, window_start_ink - obs.ink_frac)
+        strong_rm = [item for item in self.rm_history if item[1] > 0.005]
+        rm_span = (strong_rm[-1][0] - strong_rm[0][0]
+                   if len(strong_rm) >= 2 else 0.0)
+        rm_peak = max((item[1] for item in strong_rm), default=0.0)
         wiped_window = (
-            self.peak_page >= self.erase_min_ink
-            and len(self.rm_history) >= 2
-            and t - self.rm_history[0][0] >= 0.75
-            and window_rm >= max(self.wipe_min_rm * self.peak_page,
-                                 self.wipe_min_abs)
-            and window_drop >= max(self.wipe_min_abs,
-                                   (1.0 - self.wipe_max_keep) * window_start_ink)
-            and obs.ink_frac <= self.wipe_max_keep * self.peak_page
+            len(strong_rm) >= self.wipe_min_hits
+            and rm_peak >= self.wipe_min_peak
+            and rm_span >= self.wipe_min_span_s
+            and window_rm >= self.wipe_min_abs
         )
         if self.track:
             self.track[-1].update({"rm_window": round(window_rm, 5),
-                                   "window_drop": round(window_drop, 5),
+                                   "rm_hits": len(strong_rm),
+                                   "rm_span": round(rm_span, 3),
+                                   "rm_peak": round(rm_peak, 5),
                                    "window_wipe": wiped_window,
-                                   "reacquire_erase_guard": geometry_reacquire_guard})
-        regular_wipe = (low_trough or wiped_out or wiped_window
-                        or deferred_motion_wipe)
-        if (armed and not erase_occlusion_guard and obs.slide_shift == 0
+                                   "reacquire_erase_guard": erase_reacquire_guard,
+                                   "erase_rebind_watch_until": round(
+                                       self.erase_rebind_watch_until, 3),
+                                   "erase_rebind_until": round(
+                                       self.erase_rebind_until, 3)})
+        # 单纯连续累加 rm 会把两帧配准残差（哪怕连续几帧都很大）误认成擦板；
+        # 只接受跨越最短时间跨度的窗口证据。
+        regular_wipe = wiped_window
+        # 擦板候选必须在稳定、可观测的连续采样中持续成立，避免一两帧
+        # 的配准/光照差分直接结页。候选中断即重新计时。
+        if regular_wipe:
+            if self.erase_candidate_since is None:
+                self.erase_candidate_since = t
+        else:
+            self.erase_candidate_since = None
+        wipe_confirmed = (
+            regular_wipe
+            and self.erase_candidate_since is not None
+            and t - self.erase_candidate_since >= self.wipe_confirm_s
+        )
+        if self.track:
+            self.track[-1].update({
+                "erase_candidate_since": self.erase_candidate_since,
+                "wipe_confirmed": wipe_confirmed,
+            })
+        if (armed and not erase_occlusion_guard and not erase_rebind_guard
+                and obs.slide_shift == 0
                 and not obs.edge_motion
-                and not geometry_reacquire_guard and regular_wipe):
-            event_peak = max(self.peak_page, motion_peak if deferred_motion_wipe else 0.0)
-            event_trough = (self.motion_stable_min if deferred_motion_wipe
-                            else self.trough_page)
-            evs.append(Event("erase", t, {"peak": round(event_peak, 4),
-                                          "ink": obs.ink_frac,
-                                          "trough": round(event_trough, 4),
+                and not erase_reacquire_guard and wipe_confirmed):
+            evs.append(Event("erase", t, {"ink": obs.ink_frac,
                                           "rm_run": round(self.rm_run, 4),
-                                          "deferred_motion": deferred_motion_wipe,
-                                          "motion_peak": round(motion_peak, 4),
-                                          "motion_min": round(self.motion_stable_min, 4),
                                           "rm_window": round(window_rm, 4),
-                                          "window_drop": round(window_drop, 4),
+                                          "rm_hits": len(strong_rm),
+                                          "rm_peak": round(rm_peak, 5),
                                           "window_wipe": wiped_window,
-                                          "keep_frac": round(min(event_trough, 1.0)
-                                                             / max(event_peak, 1e-6), 2),
                                           "closed_state_id": self.state_id}))
             self.state = "IDLE"
             # 翻页：新号越过地板（见 state_floor 注释）。closed_state_id 已在
@@ -421,16 +366,10 @@ class BoardState:
             self.revision = 0
             self.t_start = None
             self.t_last_change = None
-            self.peak_page = 0.0
-            self.trough_page = 0.0
             self.rm_run = 0.0
             self.rm_history.clear()
+            self.erase_candidate_since = None
             self.motion_active = False
-            self.motion_had_edge = False
-            self.motion_pending_since = None
-            self.motion_ink_peak = 0.0
-            self.motion_ink_min = 1.0
-            self.motion_stable_min = 1.0
             self.add_sum = 0.0
             self.rm_sum = 0.0
             self.erase_refractory_until = t + self.erase_refractory
@@ -517,8 +456,6 @@ class BoardState:
         self.state = "IDLE"
         self.t_start = None
         self.t_last_change = None
-        self.peak_page = 0.0
-        self.trough_page = 0.0
         self.rm_run = 0.0
         self.add_sum = 0.0
         self.rm_sum = 0.0
