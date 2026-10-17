@@ -27,6 +27,11 @@
 #   SKIP      逗号分隔要跳过的步骤，例如 SKIP=2,4
 #   START_LLM =1 时自动拉起 llama-server（跑档2 前）
 #   KEEP_LLM  =1 时跑完**不关** llama-server（连续做实验时留着，省十几秒加载）
+#   OCR_PROVIDER local|api —— 第③步板书 OCR 用本地 PaddleOCR-VL 还是远端 API
+#             （deepseek-v4.1）。默认 local。用 api 前先配 steps/03_ocr/
+#             api_config.json 并跑 `ocr_api.py test` 验通，详见 API_OCR.md。
+#   OCR_API_MODE direct|batch —— api 模式下：direct 逐行直调（即时、全价）；
+#             batch 整批提交（约半价、24h 完成窗口）。默认 direct。
 set -euo pipefail
 
 # ─────────────────────────────────────────────── llama-server 生命周期
@@ -137,9 +142,17 @@ if ! skip 2; then
 fi
 
 # ─────────────────────────────────────────────────────────── 3 OCR
+# 人工可选分支：本地 PaddleOCR-VL（默认）或远端 API（deepseek-v4.1）。
+# 两者输出同 schema（ocr.json），下游 07_tier1_tex 无感切换。
 if ! skip 3; then
-  say "3/8 OCR 板书行"
-  "$PY" -u "$S/03_ocr/ocr_lines.py" "$V" > "$V/logs/ocr.log" 2>&1
+  OCR_PROVIDER="${OCR_PROVIDER:-local}"
+  OCR_API_MODE="${OCR_API_MODE:-direct}"
+  say "3/8 OCR 板书行（引擎：$OCR_PROVIDER）"
+  if [ "$OCR_PROVIDER" = "api" ]; then
+    "$PY" -u "$S/03_ocr/ocr_api.py" "$OCR_API_MODE" "$V" > "$V/logs/ocr.log" 2>&1
+  else
+    "$PY" -u "$S/03_ocr/ocr_lines.py" "$V" > "$V/logs/ocr.log" 2>&1
+  fi
   tail -3 "$V/logs/ocr.log"
 fi
 

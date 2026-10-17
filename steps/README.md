@@ -43,6 +43,10 @@ steps/
 ├── 03_ocr/                  ③ 整张黑板 OCR（大型数学对象）
 │   ├── board_ocr.py     ← 整板区域→对象级 formula→board_ocr.json
 │   ├── BOARD_OCR.md     ← 整板入口说明（流程图/失败模式/评测）
+│   ├── ocr_api.py       ← API 分支入口：deepseek-v4.1（direct/batch）→ ocr.json
+│   ├── api_base.py      ← API 基座：配置/重试/chat/batch 生命周期（05_refine 复用）
+│   ├── api_mock.py      ← 无 key 假服务器（测通 API 全链路）
+│   ├── API_OCR.md       ← API 分支说明（配置/选分支/坑）
 │   ├── board_coverage.py ← 评测①：spotting 框覆盖核对（有墨无框=漏检）
 │   ├── board_eval.py    ← 评测②：tectonic 编译 + 手写↔排版对照图
 │   ├── ocr_lines.py     ← 旧逐行流程（保留供历史数据读取）
