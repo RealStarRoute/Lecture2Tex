@@ -111,11 +111,18 @@ def cmd_test(args: argparse.Namespace) -> int:
     client = APIClient(cfg)
     t0 = time.time()
     try:
+        # ⚠️ max_tokens 不能太小：DeepSeek-V4.1-Flash 是**推理模型**，
+        #    usage 里 reasoning_tokens 单独计——原来给 8 个，思考就把
+        #    预算全花了（回复 '' 却仍报 [OK]，自检失去意义）。
         text, usage = client.chat(
-            [{"role": "user", "content": "只回复两个字母：OK"}], max_tokens=8
+            [{"role": "user", "content": "只回复两个字母：OK"}], max_tokens=128
         )
     except APIError as exc:
         print(f"[连通失败] {exc}")
+        return 1
+    if not text.strip():
+        print(f"[异常] HTTP 通了但回复为空（usage={usage}）——"
+              "多半是 max_tokens 被思考耗尽或模型名没部署")
         return 1
     print(f"[OK] {time.time() - t0:.1f}s 回复={text!r} usage={usage}")
     return 0

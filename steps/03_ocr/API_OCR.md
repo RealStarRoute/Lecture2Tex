@@ -1,14 +1,19 @@
 # 03_ocr 的 API 分支（deepseek-v4.1）
 
-本地 PaddleOCR-VL（`ocr_lines.py`）之外，第③步板书 OCR 可以整步换成远端
-API。两条分支输出**同一个 ocr.json schema**，下游 07_tier1_tex 无感切换。
+行级 OCR 的远端 API 分支：读 `lines.json`、调 OpenAI 兼容接口（当前网关
+llmapi.paratera.com / `DeepSeek-V4.1-Flash`）、输出与 `ocr_lines.py`
+**同一个 ocr.json schema**，行级下游（`build_tex.py`）无感切换。
+
+> ⚠️ **2026-10-17 板级换代后**：主链第③步已换成整板的 `board_ocr.py`
+> （本地 PaddleOCR-VL），本分支暂不在 run.sh 里（见下节）。行级产物
+> 保留给历史数据；board 级接 API 是下一步。
 
 ```
-                 ┌─ OCR_PROVIDER=local（默认）── ocr_lines.py ── 本地 PaddleOCR-VL
-第③步 板书行 OCR ┤
-                 └─ OCR_PROVIDER=api ────────── ocr_api.py ─── deepseek-v4.1
-                                                   ├─ direct：逐行直调（即时、全价）
-                                                   └─ batch ：整批提交（约半价、24h 窗口）
+行级 OCR（历史链路）
+  ├─ 本地 ── ocr_lines.py ── PaddleOCR-VL → ocr.json
+  └─ 远端 ── ocr_api.py ── deepseek-v4.1 → ocr.json
+                ├─ direct：逐行直调（即时、全价）✅ 当前网关唯一可用
+                └─ batch ：整批提交（约半价、24h 窗口）❌ 网关 /files 坏
 ```
 
 ## 一次性配置
@@ -25,25 +30,39 @@ cp api_config.example.json api_config.json   # 已在 .gitignore
 
 ## 在全链路里选分支（run.sh）
 
-```bash
-./run.sh data/5 5.mp4                        # 默认：本地引擎
-OCR_PROVIDER=api ./run.sh data/5 5.mp4       # API + direct
-OCR_PROVIDER=api OCR_API_MODE=batch ./run.sh data/5 5.mp4   # API + batch
-```
+> ⚠️ **2026-10-17 板级换代后此节暂失效**：新 `run.sh` 是板级五步
+> （采集→ASR→`board_ocr.py`→档1→档2），没有 `OCR_PROVIDER` 开关了。
+> API 分支目前**只能单独跑**（见下节），行级产物（`ocr.json`）对应的
+> `build_tex.py` 行级下游也还在。等 board 级 API 化（识别引擎换 deepseek、
+> 区域仍来自本地 spotting/tiles）时再重新接回 run.sh。
 
 ## 单独跑（不经 run.sh）
 
 ```bash
 PY=~/venvs/scinote/bin/python                # 任何有 numpy+cv2 的解释器都行
 
-$PY steps/03_ocr/ocr_api.py direct data/5/lines     # 读 lines.json -> ocr.json
-$PY steps/03_ocr/ocr_api.py batch  data/5/lines     # 同上，整批半价
+$PY steps/03_ocr/ocr_api.py direct data/5            # 参数是含 lines.json 的工作目录
+$PY steps/03_ocr/ocr_api.py direct data/5 --limit 2  # 只跑前 2 行（冒烟）
+$PY steps/03_ocr/ocr_api.py batch  data/5            # 整批半价（当前网关不可用，见下）
 $PY steps/03_ocr/ocr_api.py status  <batch_id>      # 查批次状态
-$PY steps/03_ocr/ocr_api.py collect <batch_id> data/5/lines   # 断线取回
+$PY steps/03_ocr/ocr_api.py collect <batch_id> data/5 # 断线取回
 ```
 
-batch 模式会写 `<lines_dir>/api_batch_state.json`（batch_id、custom_ids），
+batch 模式会写 `<工作目录>/api_batch_state.json`（batch_id、custom_ids），
 进程被杀也能用 `collect` 找回结果，不重复计费。
+
+## 当前网关（llmapi.paratera.com）实测结论（2026-10-17）
+
+已配置 `DeepSeek-V4.1-Flash` 并全链路验证：连通自检 `[OK] 2.8s`；
+`direct` 模式对 data/5 真实行图 2 行/2s，`line_0010.png` 正确识别出
+「《高等数学》」，过小的坏图（106×22）诚实拒识。
+
+| 事项 | 结论 |
+|---|---|
+| **模型名大小写敏感** | `deepseek-v4.1-flash` 报 400「no healthy deployments」；必须写 `DeepSeek-V4.1-Flash`。网关还有 `DeepSeek-V4-Flash-Vision-Exp`、`GLM-5.3`、`PaddleOCR-VL-1.5` 等 86 个（`GET /v1/models` 可查） |
+| **推理模型** | usage 里 `reasoning_tokens` 单独计；`max_tokens` 给太小会被思考吃光、回复为空（test 探针因此从 8 提到 128） |
+| **视觉可用** | 板书行图（JPEG+base64）识别正常，`chat_image()` 走通 |
+| **batch 不可用** | `/v1/files` 端点是坏的：任何请求（带有效 Bearer）都回 500「Missing credentials」。`/v1/batches` 列表正常但上传不了文件，整条 batch 链路走不通 → **当前只能 direct** |
 
 ## 设计要点
 
@@ -64,8 +83,9 @@ batch 模式会写 `<lines_dir>/api_batch_state.json`（batch_id、custom_ids）
 
 ## 边界与坑
 
-* API 分支目前是**行级**（lines.json -> ocr.json），与 run.sh 第③步同位；
+* API 分支目前是**行级**（lines.json -> ocr.json），与旧 run.sh 第③步同位；
   整板大对象的 `board_ocr.py` 流程接 API 是下一步（区域仍来自本地
   spotting/tiles，只是识别引擎换 deepseek）。
 * batch 的完成窗口 24h，`collect` 前别删 `api_batch_state.json`。
+  （当前网关 `/files` 坏了，batch 实际走不通，只留协议实现。）
 * 代理：API 请求走系统代理（HTTPS_PROXY）；不需要时记得 unset。
