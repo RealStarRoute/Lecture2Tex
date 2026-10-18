@@ -115,6 +115,37 @@ SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
 say() { printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"; }
 
+# ── 板页主图清单（按 01 RUNBOOK：只有 {板名}.png 是给下游的主图）──────────
+# capture 会在 boards/ 里同时写 *_src / *_ocr / *_revealed / *_ink 等派生图；
+# 直接扫目录会把它们都当板页，OCR 与提图会被喂进好几倍的垃圾。优先按
+# boards.json 登记的 image 列表取（只列保留的板页）；没有 boards.json 时
+# 退回扫描并过滤掉派生后缀。
+board_images() {
+  "$PY" - "$V" <<'PY_SNIPPET'
+import json, sys
+from pathlib import Path
+
+v = Path(sys.argv[1])
+bj = v / "boards.json"
+if bj.is_file():
+    try:
+        doc = json.loads(bj.read_text(encoding="utf-8"))
+        found = 0
+        for b in doc.get("boards", []):
+            img = str(b.get("image") or "")
+            if img and (v / img).is_file():
+                print(img)
+                found += 1
+        if found:
+            sys.exit(0)
+    except Exception:
+        pass
+for p in sorted((v / "boards").glob("*.png")):
+    if not p.stem.endswith(("_src", "_ocr", "_revealed", "_ink")):
+        print(p.relative_to(v).as_posix())
+PY_SNIPPET
+}
+
 mkdir -p "$V/logs"
 echo "环境: PY=$PY"
 
@@ -143,9 +174,19 @@ fi
 # 末尾把每板结果汇成单文件 ocr.json（人工核对 + ④ 的文字擦除都吃它）。
 if ! skip 3; then
   say "3/6 板级 OCR（大型数学对象）"
-  "$PY" -u "$S/03_ocr/board_ocr.py" "$V/boards" \
+  # board_ocr 收目录时会把 *_src/_ocr/_revealed/_ink 一起识别（RUNBOOK 里这些
+  # 都是派生图），所以用一个只含主图的临时 staging 目录（符号链接，不复制）。
+  STAGE=$(mktemp -d)
+  while read -r rel; do
+    [ -n "$rel" ] && ln -sf "$V/$rel" "$STAGE/$(basename "$rel")"
+  done < <(board_images)
+  echo "  板页主图 $(ls -1 "$STAGE" | wc -l) 张（已排除 _src/_ocr/_revealed/_ink）"
+  "$PY" -u "$S/03_ocr/board_ocr.py" "$STAGE" \
       --mode hybrid --task auto --ocr-backend "$OCR_BACKEND" --outdir "$V/board_ocr" \
       > "$V/logs/board_ocr.log" 2>&1
+  _rc=$?
+  rm -rf "$STAGE"
+  [ $_rc -eq 0 ] || exit $_rc
   tail -5 "$V/logs/board_ocr.log"
   "$PY" -u "$S/03_ocr/collect_board_ocr.py" "$V" \
       > "$V/logs/collect_ocr.log" 2>&1
@@ -158,7 +199,10 @@ fi
 if ! skip 4; then
   say "4/6 板书手绘图提取"
   IMAGES=()
-  for f in "$V"/boards/*.png; do IMAGES+=(--image "$f"); done
+  while read -r rel; do
+    [ -n "$rel" ] && IMAGES+=(--image "$V/$rel")
+  done < <(board_images)
+  echo "  板页主图 $(( ${#IMAGES[@]} / 2 )) 张（不含派生图）"
   "$PY" -u "$S/04_pictures/extract_pictures.py" "$V" "${IMAGES[@]}" \
       --lines-json ocr.json > "$V/logs/pictures.log" 2>&1
   "$PY" -u "$S/04_pictures/filter_pictures.py" "$V" --prune \
