@@ -88,7 +88,8 @@ def features(ink: np.ndarray) -> dict:
 
 
 def verdict(f: dict, strict: bool = False,
-            source: str | None = None) -> tuple[bool, list[str]]:
+            source: str | None = None,
+            board_ctx: bool = False) -> tuple[bool, list[str]]:
     """返回 (是否保留, 否决原因列表)。空列表 = 通过全部判据。
 
     全景候选（source=panoramic-local，暗淡条带里提取出的局部面板）**直接放行**：
@@ -97,10 +98,17 @@ def verdict(f: dict, strict: bool = False,
     已经做过自适应阈值 + 窗格双轴打分，且经人工确认。特征照样记录，供复查。
     """
     if source == "panoramic-local":
-        # ⚠️ 原来这里是**无条件放行**（为"暗淡全景照片里抠出的局部面板"设的）。
-        # 但整板渲染图也会走 panoramic 兜底，于是纯公式板被"提取"出 10 张
-        # 42% 板面的面板图，全部放行（2026-10-18 实测）。改成放行也要过两道
-        # 硬约束：不能大到接近整块板、必须有跨图骨架或足够墨迹。
+        # ⚠️ 历史行为：**无条件放行**（为「暗淡全景照片里抠出的局部面板」设的，
+        # 它的笔画细弱到任何全局阈值下都没有跨图骨架，本筛选器的亮板判据对它
+        # 失效）。但整板渲染图也会走 panoramic 兜底，于是纯公式板被"提取"出
+        # 10 张 42% 板面的面板图、全被放行（2026-10-18 实测）。
+        #
+        # 折中：**只在板级上下文里收紧**（workdir 有 boards.json，说明输入是
+        # 01 的整板渲染图）。没有 boards.json 的旧数据集（data/test/picture
+        # 那 6 张远景照片）保持原样——拿板级规则去卡它们会误伤：实测把 5/6.png
+        # 压暗 1.5 档后，加严版比原版少留 1 张（真阳性丢失）。
+        if not board_ctx:
+            return True, []
         reasons = []
         frac = f.get("board_area_frac")
         if frac is not None and frac >= 0.30:
@@ -174,7 +182,7 @@ def main(argv=None) -> int:
             if bw and bh:
                 f["board_area_frac"] = round(
                     (float(it.get("w") or 0) * float(it.get("h") or 0)) / (bw * bh), 4)
-        keep, why = verdict(f, a.strict, it.get("source"))
+        keep, why = verdict(f, a.strict, it.get("source"), board_ctx=bool(board_dims))
         out.append({**it, "figure": keep, "why": why, **f})
         nkeep += keep
         tag = "留(全景)" if keep and it.get("source") == "panoramic-local" else \
