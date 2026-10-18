@@ -152,7 +152,7 @@
 |---|---|
 | **衡量** | 能不能出 PDF |
 | **算法** | 成功编译数 / 总数 |
-| **现状** | 🟡 单讲可编译（`data/5/build/notes.pdf`、`build2/notes2.pdf` 都有成品）；**未做过批量统计** |
+| **现状** | 🟡 单讲可编译（`data/5/notes.pdf`、`notes2.pdf`、板级 `data/1/notes.pdf`、`notes_polished.pdf` 都有成品）；**未做过批量统计** |
 
 > ⚠️ **已知缺陷**：tectonic **不会自动创建输出目录**，
 > `--outdir` 指向不存在的目录会直接失败（`error: output directory ... does not exist`）。

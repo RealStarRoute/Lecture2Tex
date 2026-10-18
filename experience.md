@@ -2274,6 +2274,12 @@ Lecture2Tex/
 
 ### 17.2 一个视频跑完后的 `data/N/`
 
+> **2026-10-17 更新**：板级换代后的现行布局以 `data/1/` 为准（`boards/` +
+> `boards.json` + `board_ocr/` + `notes.pdf` + `notes_polished.pdf`，成品
+> PDF 放顶层）；`build/`、`build2/`、`llm_raw/`、`logs/`、`*.crops`、
+> `*.regions.png` 是可再生的中间产物，清理时不保留。下面这棵树是**行级
+> 时代（已退役）**的布局，供历史数据（data/4~6）对照。
+
 跑完一个视频后，`data/N/` 应该是这个样子：
 
 ```

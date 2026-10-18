@@ -177,6 +177,7 @@ if [ -f "$CLIP" ]; then
 else
   FRAMES=""
   warn "没有测试短片 $CLIP，视觉类模块会被跳过（设 CLIP= 指定）"
+  warn "再生成：ffmpeg -ss 60 -t 10 -i data/1/1.mp4 -c copy $CLIP -y"
 fi
 
 echo
