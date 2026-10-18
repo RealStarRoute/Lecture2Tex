@@ -248,21 +248,47 @@ def build_steps() -> list[Step]:
         code=["steps/03_ocr/board_ocr.py",
               "steps/03_ocr/board_regions.py",
               "steps/03_ocr/board_structure.py",
-              "steps/03_ocr/ocr_paddle.py"],
+              "steps/03_ocr/ocr_paddle.py",
+              "steps/03_ocr/collect_board_ocr.py"],
         inputs=["boards.json", "boards"], from_steps=["1"],
         params={"mode": "hybrid", "task": "auto"},
-        outputs=["board_ocr"],
+        outputs=["board_ocr", "ocr.json"],
         slow=True,
-        cmds=lambda c: [([c.py, "-u", str(S / "03_ocr/board_ocr.py"),
-                          str(c.workdir / "boards"),
-                          "--mode", "hybrid", "--task", "auto",
-                          "--outdir", str(c.workdir / "board_ocr")], {})],
+        cmds=lambda c: [
+            ([c.py, "-u", str(S / "03_ocr/board_ocr.py"),
+              str(c.workdir / "boards"),
+              "--mode", "hybrid", "--task", "auto",
+              "--outdir", str(c.workdir / "board_ocr")], {}),
+            ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"),
+              str(c.workdir)], {}),
+        ],
     ))
 
-    # ④ 档1 板级素材稿 + 编译。硬切点检测在步骤内部做且有 cuts.json 缓存
+    # ④ 板书手绘图：整板图 → pictures/ + pictures.json（06 按时间戳嵌图的前提）。
+    # extract 的自动发现只认旧 board_state_N 命名，板图要显式传。
+    steps.append(Step(
+        sid="4", name="板书手绘图提取",
+        code=["steps/04_pictures/extract_pictures.py",
+              "steps/04_pictures/filter_pictures.py"],
+        inputs=["boards", "ocr.json"], from_steps=["3"],
+        params={"prune": True},
+        outputs=["pictures.json", "pictures"],
+        slow=True,
+        cmds=lambda c: [
+            ([c.py, "-u", str(S / "04_pictures/extract_pictures.py"),
+              str(c.workdir)]
+             + sum([["--image", str(p)]
+                    for p in sorted((c.workdir / "boards").glob("*.png"))], [])
+             + ["--lines-json", "ocr.json"], {}),
+            ([c.py, "-u", str(S / "04_pictures/filter_pictures.py"),
+              str(c.workdir), "--prune"], {}),
+        ],
+    ))
+
+    # ⑤ 档1 板级素材稿 + 编译。硬切点检测在步骤内部做且有 cuts.json 缓存
     # （沿用旧 5a/5b 拆分的约定：首跑慢、之后秒级），合成一步即可。
     steps.append(Step(
-        sid="4", name="档1 板级素材稿 + 编译",
+        sid="5", name="档1 板级素材稿 + 编译",
         code=["steps/07_tier1_tex/build_tex_boards.py",
               "steps/07_tier1_tex/build_tex.py"],
         inputs=["boards.json", "board_ocr", "asr.json"], from_steps=["3"],
@@ -274,12 +300,12 @@ def build_steps() -> list[Step]:
     ))
 
     steps.append(Step(
-        sid="5", name="档2：本地 LLM 生成笔记",
+        sid="6", name="档2：本地 LLM 生成笔记",
         code=["steps/08_tier2_llm/polish_tex.py",
               "steps/07_tier1_tex/build_tex_boards.py"],
         inputs=["asr.json", "boards.json", "board_ocr", "cuts.json",
                 "@steps/08_tier2_llm/prompts/notes.zh.txt"],
-        from_steps=["4"],
+        from_steps=["5"],
         params={"out": "notes_polished.tex", "boards": True, "compile": True},
         outputs=["notes_polished.tex", "notes_polished.pdf"],
         slow=True,

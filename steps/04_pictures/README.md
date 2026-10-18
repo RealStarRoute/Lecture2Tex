@@ -2,19 +2,22 @@
 
 > 📌 **路线图位置**：对应 `方案-挑战杯版.md` §5 **第 2 项**（提取板书中的手绘图，
 > 输出 `includegraphics`/`tikz`）。
-> **状态**：🟡 **提取+筛选闭环**（2026-10-16 重排）—— 切图（codex `extract_pictures.py`，
-> run.sh 第 4 步已接线）→ 筛文字（`filter_pictures.py`，22/22 对齐人工标注）→
-> `--prune` 只留最终真图。
+> **状态**：🟡 **提取+筛选闭环**（2026-10-16 重排；**2026-10-17 板级换代后回链**，
+> run.sh 第 ④ 步）—— 切图（codex `extract_pictures.py`）→ 筛文字
+> （`filter_pictures.py`，22/22 对齐人工标注）→ `--prune` 只留最终真图。
+> 板级适配：来源板记进 `source_image` 字段、boards.json 的 `t_start`/`t_done`
+> 联结进每条记录（extract 的自动发现只认旧 board_state_N 命名，板图由 run.sh
+> 显式传；文字擦除吃 ③ 的 ocr.json）。
 > **插图已独立为 ⑥ `steps/06_assemble/`（按时间戳嵌入非文本图形，未实现，占位）**；
 > 本目录的 `emit_figures.py` 随重排移除（实现存 git 208d754，含幂等插入与
 > t_picked 对齐链，实现 ⑥ 时直接参考）。
 > `includegraphics` vs `tikz` 对比结论：**插位图，别用 tikz**（见下方「⭐ 实测对比」）。
 
-> ⚠️ **一个已知的未闭环点（如实写清，留给 ⑥）**：codex 的 `extract_pictures.py` 把
-> `t_picked` **硬编码为 None**，所以按时间窗插进片段的对齐链第 1 级跑不到——
-> 内联插入需要提取器把 t_picked 填上（或第 1 步持久化 board_state→时间映射）
-> （需要 board_state→时间的映射，第 1 步的产物现在没保存这个映射）。
-> emit 是降级设计：t_picked 有值 → 按片段时间窗内联；没有 → 附文末并打印警告。
+> ⚠️ **一个已知的未闭环点（如实写清，留给 ⑥）**：`t_picked` 在 pictures.json 里
+> 仍是 None（行级时代字段）；**板级时代 ⑥ 应改用 `source_image` 联结
+> boards.json 的 t_start/t_done**（本步已把这对时刻写进每条记录，映射不再是
+> 问题）。
+> emit 是降级设计：有时刻 → 按片段时间窗内联；没有 → 附文末并打印警告。
 
 ## ⭐ 筛选手绘图（`filter_pictures.py`，已就位）
 

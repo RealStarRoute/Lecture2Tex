@@ -33,13 +33,15 @@
 ① 整板采集          capture.py           视频 → boards/*.png + boards.json
 ② ASR 转写          asr_whisper.py       → asr.json + .srt
 ③ 板级 OCR          board_ocr.py         整板图 → 每板区域 LaTeX（board_ocr/）
-④ 档1 素材稿        build_tex_boards.py  板×片段配对（键 t_done）→ notes.tex
-⑤ 档2 LLM 笔记      polish_tex.py --boards → notes_polished.tex
+                    collect_board_ocr.py 汇成单文件 ocr.json（人工核对 + ④ 文字擦除）
+④ 手绘图提取        extract_pictures.py  整板图 → pictures/ + pictures.json（--prune 筛真图）
+⑤ 档1 素材稿        build_tex_boards.py  板×片段配对（键 t_done）→ notes.tex
+⑥ 档2 LLM 笔记      polish_tex.py --boards → notes_polished.tex
 ```
 
-`04_pictures/` 不再接链（整板图里本来就有手绘图，旧按行切才需要从掩码抠图）；
-`05_refine/`、`06_assemble/` 仍是占位。旧按行切产物（lines.json）的下游已从正式
-入口移除，`build_tex.py` / `polish_tex.py` 的行级模式保留给历史数据。
+`05_refine/`、`06_assemble/` 仍是占位（⑥ 嵌图吃 ④ 的 pictures.json 时间戳）。
+旧按行切产物（lines.json）的下游已从正式入口移除，`build_tex.py` /
+`polish_tex.py` 的行级模式保留给历史数据。
 
 ```
 steps/

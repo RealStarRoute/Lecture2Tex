@@ -473,12 +473,20 @@ def main(argv: list[str] | None = None) -> int:
         figure_id += 1
         filename = f"fig_{figure_id:04d}.png"
         cv2.imwrite(str(outdir / filename), crop)
+        # ⚠️ 来源板必须记进结果：旧流程靠 board_state_N 命名隐含来源，
+        #    板级换代后板名是 b00e00_s02.png 这种（board_id 解析不出），
+        #    不记的话 crop 就断链了——06 的「按时间戳嵌图」无从谈起。
+        try:
+            source_image = str(image_path.relative_to(workdir))
+        except ValueError:
+            source_image = str(image_path)
         out_records.append({
             "id": figure_id,
             "t_first": None,
             "t_picked": None,
             "bbox_native": [x1, y1, x2, y2],
             "board_state": candidate.board_state,
+            "source_image": source_image,
             "w": x2 - x1,
             "h": y2 - y1,
             "type": candidate.label if candidate.source == "panoramic-local"
@@ -487,6 +495,21 @@ def main(argv: list[str] | None = None) -> int:
             "source": candidate.source,
             "image": f"pictures/{filename}",
         })
+
+    # 板级契约：来源板在 boards.json 里的时刻带进来（t_first/t_picked 是
+    # 行级时代字段，语义不同不复用；有 boards.json 才有这一步，纯行级数据不受影响）
+    boards_json = workdir / "boards.json"
+    if boards_json.is_file():
+        try:
+            by_image = {b["image"]: b for b in
+                       json.loads(boards_json.read_text(encoding="utf-8"))["boards"]}
+            for rec in out_records:
+                b = by_image.get(rec["source_image"])
+                if b:
+                    rec["t_start"] = b.get("t_start")
+                    rec["t_done"] = b.get("t_done")
+        except (OSError, json.JSONDecodeError, KeyError):
+            pass
 
     result = {
         "version": 1,

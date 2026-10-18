@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# 当前正式入口：整板采集 → ASR → 板级 OCR → 档1 素材稿 → 档2 LLM 笔记。
+# 当前正式入口：整板采集 → ASR → 板级 OCR → 手绘图提取 → 档1 素材稿 → 档2 LLM 笔记。
 # 用法：./run.sh <工作目录> <视频文件名>
 # 例子：./run.sh data/1 1.mp4
 #
-# SKIP 逗号分隔跳步，例如 SKIP=1,3；START_LLM=1 自动拉起 llama-server（第⑤步）；
+# SKIP 逗号分隔跳步（1-6），例如 SKIP=1,3；START_LLM=1 自动拉起 llama-server（第⑥步）；
 # KEEP_LLM=1 跑完不关（连续实验时留着，省十几秒加载）。
-# 旧的按行切下游（lines.json）已从正式入口移除；04_pictures 的功能被整板
-# 捕获吸收（整板图里本来就有手绘图），05_refine / 06_assemble 仍是占位。
+# 旧的按行切下游（lines.json）已从正式入口移除；05_refine / 06_assemble 仍是占位。
 set -euo pipefail
 
 # ─────────────────────────────────────────────── llama-server 生命周期
@@ -81,7 +80,7 @@ echo "环境: PY=$PY"
 
 # ── ① 整板采集：视频 → boards/ + boards.json ──────────────────────────
 if ! skip 1; then
-  say "1/5 整板采集"
+  say "1/6 整板采集"
   "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
       --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 \
       > "$V/logs/wholeboard_capture.log" 2>&1
@@ -90,7 +89,7 @@ fi
 
 # ── ② ASR 转写 ────────────────────────────────────────────────────────
 if ! skip 2; then
-  say "2/5 ASR 转写"
+  say "2/6 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
       --language zh --model large-v3-turbo --beam-size 5 \
       --hotwords "$HOTWORDS" \
@@ -101,26 +100,44 @@ fi
 
 # ── ③ 板级 OCR：整板图 → 每板的区域 LaTeX（board_ocr/*.board_ocr.json）─
 # 大型数学对象（矩阵/行列式/方程组）为识别单位；spotted 区域分组后整组识别。
+# 末尾把每板结果汇成单文件 ocr.json（人工核对 + ④ 的文字擦除都吃它）。
 if ! skip 3; then
-  say "3/5 板级 OCR（大型数学对象）"
+  say "3/6 板级 OCR（大型数学对象）"
   "$PY" -u "$S/03_ocr/board_ocr.py" "$V/boards" \
       --mode hybrid --task auto --outdir "$V/board_ocr" \
       > "$V/logs/board_ocr.log" 2>&1
   tail -5 "$V/logs/board_ocr.log"
+  "$PY" -u "$S/03_ocr/collect_board_ocr.py" "$V" \
+      > "$V/logs/collect_ocr.log" 2>&1
+  tail -2 "$V/logs/collect_ocr.log"
 fi
 
-# ── ④ 档1 素材稿（确定性，零 LLM）：板 × 片段配对（键 t_done）─────────
-# 首跑会扫全片帧检测硬切点并缓存 cuts.json，之后秒级出稿。
+# ── ④ 板书手绘图提取：整板图 → pictures/ + pictures.json ──────────────
+# 04 回链（2026-10-17）：整板图虽含手绘图，但独立裁片 + 时间戳是 06 按时间
+# 嵌图的前提。extract 自动发现只认旧 board_state_N 命名，板名要显式传。
 if ! skip 4; then
-  say "4/5 档1：素材稿（板级配对）"
+  say "4/6 板书手绘图提取"
+  IMAGES=()
+  for f in "$V"/boards/*.png; do IMAGES+=(--image "$f"); done
+  "$PY" -u "$S/04_pictures/extract_pictures.py" "$V" "${IMAGES[@]}" \
+      --lines-json ocr.json > "$V/logs/pictures.log" 2>&1
+  "$PY" -u "$S/04_pictures/filter_pictures.py" "$V" --prune \
+      >> "$V/logs/pictures.log" 2>&1
+  tail -3 "$V/logs/pictures.log"
+fi
+
+# ── ⑤ 档1 素材稿（确定性，零 LLM）：板 × 片段配对（键 t_done）─────────
+# 首跑会扫全片帧检测硬切点并缓存 cuts.json，之后秒级出稿。
+if ! skip 5; then
+  say "5/6 档1：素材稿（板级配对）"
   "$PY" -u "$S/07_tier1_tex/build_tex_boards.py" "$V" --video "$VID" \
       --compile > "$V/logs/tier1.log" 2>&1
   tail -6 "$V/logs/tier1.log"
 fi
 
-# ── ⑤ 档2：本地 LLM 写成真笔记 ────────────────────────────────────────
-if ! skip 5; then
-  say "5/5 档2：LLM 笔记"
+# ── ⑥ 档2：本地 LLM 写成真笔记 ────────────────────────────────────────
+if ! skip 6; then
+  say "6/6 档2：LLM 笔记"
   if [[ "${START_LLM:-0}" == "1" ]]; then
     curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok || {
       echo "拉起 llama-server…"
