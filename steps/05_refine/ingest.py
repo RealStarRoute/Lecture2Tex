@@ -243,14 +243,34 @@ def normalize_asr(doc: Any) -> tuple[list[AsrItem], list[AsrUnit], str, float,
     # 可疑段（② 标的 suspect：复读机 / 静音幻觉）不进证据单元——它们能把
     # 整篇笔记变成乱码（实测 data/1 的"双射,双射,双射…"与片头广告）。
     # asr.json 里内容仍然保留（不丢数据），这里只是不喂下游，并从审计可见。
-    suspicious = [(i, seg) for i, seg in enumerate(segs) if seg.get("suspect")]
+    def _looks_suspect(seg: dict) -> bool:
+        """可疑判据（与 02_asr 的 suspect_reason 同口径）。
+
+        有 `suspect` 字段就直接用；旧 asr.json 没这个字段时按置信度兜底判——
+        片头静音上编出来的「感谢观看/准备/谢谢大家」是 2~5 字、lp<-0.7、
+        compression_ratio 只有 0.43~0.57；真实讲课短句 cr 都 ≥0.78，
+        所以三个条件同时成立才判可疑，不会误伤「你就说/然后呢」这类。
+        """
+        if seg.get("suspect"):
+            return True
+        if "avg_logprob" not in seg or "compression_ratio" not in seg:
+            return False
+        text = "".join(ch for ch in str(seg.get("text") or "") if ch.strip())
+        try:
+            lp = float(seg["avg_logprob"])
+            cr = float(seg["compression_ratio"])
+        except (TypeError, ValueError):
+            return False
+        return len(text) <= 6 and lp < -0.7 and cr < 0.7
+
+    suspicious = [(i, seg) for i, seg in enumerate(segs) if _looks_suspect(seg)]
     if suspicious:
         _warn(warnings, "asr_suspect_dropped",
               f"剔除 {len(suspicious)} 个可疑转写段（复读/静音幻觉），例："
               + "；".join(f"[{sec.get('start', 0):.0f}s]{sec.get('suspect')} "
                           f"{str(sec.get('text', ''))[:18]!r}"
                           for _, sec in suspicious[:3]))
-    segs = [seg for i, seg in enumerate(segs) if not seg.get("suspect")]
+    segs = [seg for i, seg in enumerate(segs) if not _looks_suspect(seg)]
     rows: list[list[Any]] = []
     for i, seg in enumerate(segs):
         rows.append([i, _as_float(_first(seg, ASR_START_KEYS)),

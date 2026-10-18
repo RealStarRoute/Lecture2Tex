@@ -269,9 +269,18 @@ fi
 # ── ⑥ 档2：本地 LLM 写成真笔记 ────────────────────────────────────────
 if ! skip 6; then
   say "6/6 档2：LLM 笔记"
-  _ensure_llm
+  # 默认走本地 llama-server；设了 TIER2_API 就走云端（更强的中文写作模型，
+  # 实测 GLM-4.6 比本地 qwen3-8b 更听 prompt：口语几乎清零、会写 theorem/proof）。
+  TIER2_ARGS=()
+  if [[ -n "${TIER2_API:-}" ]]; then
+    TIER2_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
+                 --max-tokens "${TIER2_MAX_TOKENS:-8192}")
+    echo "  档2 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
+  else
+    _ensure_llm
+  fi
   "$PY" -u "$S/08_tier2_llm/polish_tex.py" "$V" --tier1 "$V/tier1.json" \
-      --out "$V/notes_polished.tex" --compile \
+      --out "$V/notes_polished.tex" --compile "${TIER2_ARGS[@]}" \
       > "$V/logs/tier2.log" 2>&1 || \
       echo "⚠️ 档2 编译失败/超时，notes_polished.tex 已生成；详见 $V/logs/tier2.log"
   tail -6 "$V/logs/tier2.log"

@@ -180,8 +180,8 @@ def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
 # ═══════════════════════════════════════════════════════════════════════════
 def chat(api: str, model: str, system: str, user: str, *,
          max_tokens: int = 2048, temperature: float = 0.2,
-         timeout: int = 900) -> tuple[str, dict]:
-    body = json.dumps({
+         timeout: int = 900, api_key: str | None = None) -> tuple[str, dict]:
+    _body = {
         "model": model,
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
@@ -189,10 +189,21 @@ def chat(api: str, model: str, system: str, user: str, *,
         "temperature": temperature,
         "top_p": 0.9,
         "chat_template_kwargs": {"enable_thinking": False},
-    }).encode("utf-8")
+    }
+    _headers = {"Content-Type": "application/json"}
+    if api_key:
+        # 云端 OpenAI 兼容端点要 Bearer；本地 llama-server 不校验，给了也无害
+        _headers["Authorization"] = "Bearer " + api_key
+        _body["thinking"] = {"type": "disabled"}
+    # ⚠️ 云端推理模型必须关思考，否则 completion 预算全烧在思维链上、正文为空：
+    #    实测 GLM-4.6（本文件 7293 字符的 prompt，max_tokens=8192）
+    #      带 thinking=disabled → 21s / reasoning 0 / 正文 1083 字 ✅
+    #      不带                 → 97s / reasoning 3164 / 正文被挤短甚至为空 ❌
+    #    DeepSeek-V4.1-Flash 的同类参数是 chat_template_kwargs.enable_thinking，
+    #    那个网关**不认**（reasoning 照样拉满），所以这里两个都给。
+    body = json.dumps(_body).encode("utf-8")
     req = urllib.request.Request(
-        api.rstrip("/") + "/chat/completions", data=body,
-        headers={"Content-Type": "application/json"})
+        api.rstrip("/") + "/chat/completions", data=body, headers=_headers)
 
     # ⚠️ 必须对 503 重试。llama-server **在加载模型期间 /health 就返回
     #    HTTP 503 + {"error":{"message":"Loading model"}}**，而加载要 20~60 秒。
@@ -332,6 +343,7 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
     if not missing:
         return txt, 0
     out = txt.rstrip() + "\n\n% [档2 公式补录：模型输出缺失以下板书公式]\n"
+    skipped = 0
     for raw in missing:
         # ⚠️ 补录要过 row_tex 三级兜底（raw→sanitize→转义引用，逐条 tectonic
         # 验证）：原始 OCR latex 常把数学命令包在 \text{} 里（实测 2026-10-18：
@@ -343,13 +355,22 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
             complete = any(x in raw for x in ("$", r"\(", r"\[")) or bool(
                 re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
             body = raw if complete else "\\[\n%s\n\\]" % raw
-            out += row_tex({"text": body, "is_latex": True}, verify=True) + "\n"
+            rendered = row_tex({"text": body, "is_latex": True}, verify=True)
         except Exception:                                    # noqa: BLE001
-            if any(x in raw for x in ("$", r"\[", r"\(")):
-                out += raw + "\n"
-            else:
-                out += "\\[\n%s\n\\]\n" % raw
-    return out, len(missing)
+            rendered = ""
+        # ⚠️ row_tex 验证不过时会**降级成转义引用块**（`\begin{quote}\texttt{…}}`
+        # 加 "原码编译不过"）。那在档1 素材稿里是对的（保内容、保编译），但档2 是
+        # 给人读的成品——塞一堆 latex 源码只会更难读（实测 8 个块全变成代码块）。
+        # 所以成品里编不过就**跳过**，只留一行不显示的注释，到素材稿里查原文。
+        if not rendered or "原码编译不过" in rendered or "\\begin{quote}" in rendered:
+            out += ("% [档2 公式补录跳过：该区域原文无法编译，"
+                    "请对照 notes.tex / board_ocr 查看]\n")
+            skipped += 1
+            continue
+        out += rendered + "\n"
+    if skipped:
+        print(f"  ℹ️ 补录时跳过 {skipped} 个无法编译的板书公式（成品不塞 latex 源码）")
+    return out, len(missing) - skipped
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -509,6 +530,9 @@ def main(argv=None) -> int:
     ap.add_argument("--api", default="http://127.0.0.1:8080/v1",
                     help="OpenAI 兼容接口的基地址")
     ap.add_argument("--model", default="qwen3-8b")
+    ap.add_argument("--api-key", default=None,
+                    help="云端 OpenAI 兼容端点的 Bearer key；默认读环境变量 "
+                         "TIER2_API_KEY / OPENAI_API_KEY（本地 llama-server 不用给）")
     ap.add_argument("--cuts", default=None, help="切点秒数，逗号分隔")
     ap.add_argument("--tier1", default=None,
                     help="档1 的结构化素材稿（默认 <data_dir>/tier1.json；存在就优先）")
@@ -529,6 +553,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-repair-formulas", action="store_true",
                     help="不补录 LLM 漏写的板书公式（默认会补）")
     args = ap.parse_args(argv)
+    _api_key = args.api_key or os.environ.get("TIER2_API_KEY") or os.environ.get("OPENAI_API_KEY")
 
     d = Path(args.data_dir)
     cuts = None
@@ -596,7 +621,8 @@ def main(argv=None) -> int:
               % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])), flush=True)
         txt, usage = chat(args.api, args.model, system, prompt,
                           max_tokens=args.max_tokens,
-                          temperature=args.temperature)
+                          temperature=args.temperature,
+                          api_key=_api_key)
         txt = strip_fences(txt)
         # ⚠️ 空输出原来会被当成成功：coverage 全 miss、日志显示"中文2-gram 0%"，
         #    但空串照样 append 进 bodies，最终文档**静默少一节**。

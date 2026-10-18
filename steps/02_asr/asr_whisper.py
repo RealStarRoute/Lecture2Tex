@@ -413,6 +413,13 @@ class Segment:
         # ② 静音幻觉：官方 whisper 的经典组合（两者同时成立才算）
         if self.no_speech_prob >= 0.6 and self.avg_logprob <= -1.0:
             return "silence"
+        # ③ 片头静音上的短句幻觉（"感谢观看/准备/谢谢大家"）：
+        #    实测 data/1 —— 幻觉段 2~5 字、avg_logprob -0.8~-1.3、
+        #    **compression_ratio 只有 0.43~0.57**；真实讲课短句（"你就说"/
+        #    "然后呢"）虽然 lp 也在 -0.9 附近，但 cr ≥ 0.78。所以三个条件
+        #    同时成立才算，单靠长度或单靠 lp 都会误伤真实短句。
+        if len(plain) <= 6 and self.avg_logprob < -0.7 and self.compression_ratio < 0.7:
+            return "short_weak"
         return ""
 
 
