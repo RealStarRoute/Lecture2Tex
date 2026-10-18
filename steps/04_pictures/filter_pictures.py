@@ -97,7 +97,19 @@ def verdict(f: dict, strict: bool = False,
     已经做过自适应阈值 + 窗格双轴打分，且经人工确认。特征照样记录，供复查。
     """
     if source == "panoramic-local":
-        return True, []
+        # ⚠️ 原来这里是**无条件放行**（为"暗淡全景照片里抠出的局部面板"设的）。
+        # 但整板渲染图也会走 panoramic 兜底，于是纯公式板被"提取"出 10 张
+        # 42% 板面的面板图，全部放行（2026-10-18 实测）。改成放行也要过两道
+        # 硬约束：不能大到接近整块板、必须有跨图骨架或足够墨迹。
+        reasons = []
+        frac = f.get("board_area_frac")
+        if frac is not None and frac >= 0.30:
+            reasons.append(f"占板面 {frac*100:.0f}% ≥30%（面板裁片，不是手绘图）")
+        span = float(f.get("span") or 0.0)
+        ink = float(f.get("ink") or 0.0)
+        if span < 0.20 and ink < 1.0:
+            reasons.append(f"跨度 {span:.2f} <0.20 且墨迹 {ink:.2f}% <1.0（无图形成分）")
+        return (not reasons), reasons
     ar_max = AR_MAX * (0.75 if strict else 1.0)
     span_min = SPAN_MIN * (1.2 if strict else 1.0)
     ink_max = INK_MAX * (0.8 if strict else 1.0)
@@ -123,6 +135,18 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     d = Path(a.workdir)
+    # 源板尺寸表：判断裁剪图占板面比例（面板裁片 vs 真手绘图）
+    board_dims: dict[str, tuple[int, int]] = {}
+    try:
+        import json as _json
+        _bj = _json.loads((d / "boards.json").read_text(encoding="utf-8"))
+        for _b in _bj.get("boards", []):
+            _img = str(_b.get("image") or "")
+            _g = cv2.imread(str(d / _img), cv2.IMREAD_GRAYSCALE) if _img else None
+            if _g is not None:
+                board_dims[_img] = (_g.shape[1], _g.shape[0])
+    except (OSError, ValueError):
+        board_dims = {}
     mf = d / a.manifest
     if not mf.exists():
         print(f"✗ 找不到 {mf}", file=sys.stderr)
@@ -144,6 +168,12 @@ def main(argv=None) -> int:
             print(f"{it.get('id','?'):>10} {'-':>6} {'-':>6} {'-':>6} {'丢':>4}  读不到")
             continue
         f = features(ink)
+        src = it.get("source_image")
+        if src and src in board_dims:
+            bw, bh = board_dims[src]
+            if bw and bh:
+                f["board_area_frac"] = round(
+                    (float(it.get("w") or 0) * float(it.get("h") or 0)) / (bw * bh), 4)
         keep, why = verdict(f, a.strict, it.get("source"))
         out.append({**it, "figure": keep, "why": why, **f})
         nkeep += keep
