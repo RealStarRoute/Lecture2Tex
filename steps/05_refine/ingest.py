@@ -240,6 +240,17 @@ def normalize_asr(doc: Any) -> tuple[list[AsrItem], list[AsrUnit], str, float,
                                      list[dict], str]:
     warnings: list[dict] = []
     segs, list_path = _find_asr_segments(doc)
+    # 可疑段（② 标的 suspect：复读机 / 静音幻觉）不进证据单元——它们能把
+    # 整篇笔记变成乱码（实测 data/1 的"双射,双射,双射…"与片头广告）。
+    # asr.json 里内容仍然保留（不丢数据），这里只是不喂下游，并从审计可见。
+    suspicious = [(i, seg) for i, seg in enumerate(segs) if seg.get("suspect")]
+    if suspicious:
+        _warn(warnings, "asr_suspect_dropped",
+              f"剔除 {len(suspicious)} 个可疑转写段（复读/静音幻觉），例："
+              + "；".join(f"[{sec.get('start', 0):.0f}s]{sec.get('suspect')} "
+                          f"{str(sec.get('text', ''))[:18]!r}"
+                          for _, sec in suspicious[:3]))
+    segs = [seg for i, seg in enumerate(segs) if not seg.get("suspect")]
     rows: list[list[Any]] = []
     for i, seg in enumerate(segs):
         rows.append([i, _as_float(_first(seg, ASR_START_KEYS)),

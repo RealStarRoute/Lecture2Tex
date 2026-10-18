@@ -30,6 +30,7 @@
 |---|---|
 | 输入 | 视频或音频文件（视频直接传，自动取音轨） |
 | 输出 | `asr.json` —— 结构化结果，含全文 + 分段（带时间戳 + 质量指标） |
+| 可疑标记 | 每段带 `avg_logprob` / `no_speech_prob` / `compression_ratio`；复读机或静音幻觉会打 `suspect`（**只标记不删**，内容仍在 json 里；⑤ 互证按需剔除并写 `asr_suspect_dropped` 警告） |
 | 输出 | `*.srt` —— 字幕（可选，给人看的副产品） |
 
 ```jsonc

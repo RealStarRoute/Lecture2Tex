@@ -41,6 +41,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import gc
 import os
 import sys
@@ -392,6 +393,28 @@ class Segment:
     def duration(self) -> float:
         return self.end - self.start
 
+    def suspect_reason(self) -> str:
+        """可疑判据（**只标记不删除**，与 _is_hallucination 的物理判据分开）。
+
+        2026-10-18 实测 data/1（50 分钟课）：静音段被转成"请不吝点赞 订阅 转发"
+        （large-v3 的经典训练集幻觉）、音乐段被转成"双射,双射,双射…"复读——
+        它们都能通过原来的"结束时间超长"判据，直接进 notes，整篇看起来像乱码。
+
+        这里只给出"可疑"标签，内容仍留在 asr.json（漏内容的代价远大于留幻觉，
+        见 transcribe() 里的原则）；下游（⑤ 互证）按需剔除并从审计里能看见。
+        """
+        # ① 复读机：同一 2~4 字片段连续重复 ≥3 次（"双射,双射,双射"）
+        plain = re.sub(r"[\s,，。.、;；:：!！?？·']+", "", self.text or "")
+        for n in (2, 3, 4):
+            for i in range(max(0, len(plain) - n * 3 + 1)):
+                unit = plain[i:i + n]
+                if plain[i:i + n * 3] == unit * 3:
+                    return f"repeat{n}"
+        # ② 静音幻觉：官方 whisper 的经典组合（两者同时成立才算）
+        if self.no_speech_prob >= 0.6 and self.avg_logprob <= -1.0:
+            return "silence"
+        return ""
+
 
 @dataclass
 class Transcript:
@@ -417,6 +440,11 @@ class Transcript:
                     "start": round(s.start, 3),
                     "end": round(s.end, 3),
                     "text": s.text.strip(),
+                    # 质量指标 + 可疑标记：下游据此剔除幻觉，asr.json 本身不丢内容
+                    "avg_logprob": round(s.avg_logprob, 3),
+                    "no_speech_prob": round(s.no_speech_prob, 3),
+                    "compression_ratio": round(s.compression_ratio, 3),
+                    **({"suspect": s.suspect_reason()} if s.suspect_reason() else {}),
                 }
                 for s in self.segments
             ],

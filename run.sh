@@ -79,6 +79,14 @@ NAME=${2:?用法: ./run.sh <工作目录> <视频文件名>}
 # ⚠️ V 必须绝对化：llama-server 那步的子 shell 会先 cd ~/llm 再用
 #    "$V/logs/llama-server.log" 重定向日志——相对路径会写到 ~/llm 下
 #    不存在的目录，重定向失败 → 服务起不来 → 档2 白等 5 分钟（实测踩过）。
+OCR_BACKEND=local
+for arg in "${@:3}"; do
+  case "$arg" in
+    --OCRapi) OCR_BACKEND=api ;;
+    --OCRlocal) OCR_BACKEND=local ;;
+    *) echo "usage: ./run.sh <workdir> <video> [--OCRapi|--OCRlocal]" >&2; exit 2 ;;
+  esac
+done
 V=$(cd "$V" && pwd)
 VID="$V/$NAME"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -98,7 +106,11 @@ if [[ -z "$PY" || ! -x "$PY" ]]; then
 fi
 PY=${PY:-$(command -v python3)}
 HOTWORDS=${HOTWORDS:-$(paste -sd, "$S/02_asr/hotwords-default.txt")}
-ASR_MODEL=${ASR_MODEL:-large-v3}   # 本机缓存是 large-v3；要 turbo 可 ASR_MODEL=large-v3-turbo
+# 默认 large-v3-turbo（2026-10-18 换）：本机缓存的是 deepdml 的 CT2 转换版；
+#   faster-whisper 的别名 large-v3-turbo 指向 mobiuslabsgmbh 那个（本机没缓存、
+#   会联网下），所以这里直接写 repo id。50 分钟全片实测 5~8 分钟（large-v3 要 33 分钟）。
+#   要回退：ASR_MODEL=large-v3 ./run.sh ...
+ASR_MODEL=${ASR_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
 SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
 say() { printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"; }
@@ -132,7 +144,7 @@ fi
 if ! skip 3; then
   say "3/6 板级 OCR（大型数学对象）"
   "$PY" -u "$S/03_ocr/board_ocr.py" "$V/boards" \
-      --mode hybrid --task auto --outdir "$V/board_ocr" \
+      --mode hybrid --task auto --ocr-backend "$OCR_BACKEND" --outdir "$V/board_ocr" \
       > "$V/logs/board_ocr.log" 2>&1
   tail -5 "$V/logs/board_ocr.log"
   "$PY" -u "$S/03_ocr/collect_board_ocr.py" "$V" \
@@ -158,7 +170,16 @@ fi
 # 默认跑；失败不阻断后续档1/档2，档1 会自动回退上游。
 if [[ "${REFINE:-1}" == "1" ]]; then
   say "4.5/6 OCR × ASR 互证"
-  REFINE_PROFILE=${REFINE_PROFILE:-stub}
+  # --OCRapi selects the same shared API configuration for cross-validation.
+  # Keep the historical offline stub as the default for --OCRlocal; users can
+  # explicitly request the local llama-server with REFINE_PROFILE=local.
+  if [[ -z "${REFINE_PROFILE:-}" ]]; then
+    if [[ "$OCR_BACKEND" == "api" ]]; then
+      REFINE_PROFILE=api
+    else
+      REFINE_PROFILE=stub
+    fi
+  fi
   # 把上一轮成品挪开：互证失败时档1 应回退上游，而不是悄悄读旧 fuse.json。
   if [ -f "$V/fuse.json" ]; then
     mv -f "$V/fuse.json" "$V/fuse.prev.json"

@@ -311,6 +311,18 @@ def _find_tectonic_cached() -> str | None:
     return _TECTONIC
 
 
+def _esc_flat(text: str) -> str:
+    r"""转义成正文文本，并把**空行压平**。
+
+    ⚠️ 实测 2026-10-18：API 出来的区域文本带换行，降级成
+    ``\begin{quote}\texttt{…}\end{quote}`` 后空行把 ``\texttt`` 的
+    参数截断，TeX 报 "Paragraph ended before \text@command was complete"，
+    整篇编译失败。TeX 里单个换行等于空格，所以把连续空行压成空格即可。
+    """
+    flat = re.sub(r"[ \t]*\n[ \t]*(?:\n[ \t]*)*", " ", text or "")
+    return _esc_text(flat)
+
+
 def row_tex(r: dict, verify: bool = False) -> str:
     """一行的 TeX 呈现。默认只清洗；逐条试编译很慢，整篇最后统一编译即可。
 
@@ -333,7 +345,7 @@ def row_tex(r: dict, verify: bool = False) -> str:
     # ⚠️ 不能用 \fbox{\texttt{…}}：转义后的原码是一个**不可断行**的整体，
     # 超长区域（实测 776 字符）直接把盒子宽度算爆（Dimension too large）。
     # quote 里当普通段落折行（\texttt 在空格处可断）。
-    return (r"\begin{quote}\footnotesize\texttt{%s}\end{quote}" % _esc_text(raw)
+    return (r"\begin{quote}\footnotesize\texttt{%s}\end{quote}" % _esc_flat(raw)
             + "\n% ⚠️ 该区域原码编译不过，已转义展示（tier-2 拿到的仍是原始 latex）")
 
 
@@ -363,7 +375,7 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     if kind == "speech":
         if asr_mode == "comment":
             return "\n".join("% " + line for line in text.splitlines())
-        return r"\begin{quote}\small %s\end{quote}" % _esc_text(text)
+        return r"\begin{quote}\small %s\end{quote}" % _esc_flat(text)
     if kind == "example":
         return r"\paragraph{例}\quad %s" % ocrmix_to_tex(text)
     if kind == "figure":

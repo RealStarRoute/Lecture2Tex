@@ -367,7 +367,11 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \fancyfoot[C]{\tiny\color{gray} %(provenance)s}
 \newtheorem{definition}{定义}[section]
 \newtheorem{theorem}{定理}[section]
+\newtheorem{lemma}{引理}[section]
+\newtheorem{corollary}{推论}[section]
+\newtheorem{proposition}{命题}[section]
 \newtheorem{example}{例}[section]
+\newtheorem{remark}{注}[section]
 \title{%(title)s}
 \author{%(author)s}
 \date{}
