@@ -1,4 +1,8 @@
-r"""build_tex_boards.py —— 档 1 板级版：boards.json + board_ocr + asr.json → TeX 素材稿。
+r"""build_tex_boards.py —— 档 1：优先读 ⑤ 的 fuse.json → TeX 素材稿。
+
+2026-10-17 起，互证成品是**默认输入**：fuse.json 里已经有纠正后的文本、
+代码装配的时间戳和分节，档1 再回读 boards.json / board_ocr / asr.json 只会
+把 ⑤ 的修正丢掉。``--source upstream`` 保留旧板级路径，供没有跑 ⑤ 的历史数据。
 
 ═══════════════════════════════════════════════════════════════════════
 为什么有这个文件
@@ -307,8 +311,8 @@ def _find_tectonic_cached() -> str | None:
     return _TECTONIC
 
 
-def row_tex(r: dict) -> str:
-    """一行的 TeX 呈现。板级区域走「原文 → 清洗 → 降级」三级，保编译通过。
+def row_tex(r: dict, verify: bool = False) -> str:
+    """一行的 TeX 呈现。默认只清洗；逐条试编译很慢，整篇最后统一编译即可。
 
     为什么必须逐条编译验证而不是信清洗：模型伪影无穷无尽（$ 配对是乱的、
     \text{} 里混裸数学、unicode 符号……），修不胜修。验证过不了就降级成
@@ -318,6 +322,8 @@ def row_tex(r: dict) -> str:
     if not r.get("is_latex"):
         return ocrmix_to_tex(r["text"])
     raw = r["text"]
+    if not verify:
+        return sanitize_region_latex(raw)
     tex = _find_tectonic_cached()
     if tex is None:                      # 没有编译器可验证，只能信清洗
         return sanitize_region_latex(raw)
@@ -331,10 +337,155 @@ def row_tex(r: dict) -> str:
             + "\n% ⚠️ 该区域原码编译不过，已转义展示（tier-2 拿到的仍是原始 latex）")
 
 
+def _fuse_block_tex(b: dict, asr_mode: str = "quote",
+                    verify_formulas: bool = False) -> str:
+    """Render one block from ⑤'s ``fuse.json``.
+
+    ``fuse.json`` already contains corrected text and code-assembled timestamps;
+    档1 must not go back to boards.json / board_ocr / asr.json for the same
+    content.  Formulas stay raw LaTeX; speech is escaped prose.
+    """
+    kind = str(b.get("kind") or "text")
+    text = str(b.get("text") or "").strip()
+    if not text:
+        return ""
+    if kind == "title":
+        return r"\subsection*{%s}" % ocrmix_to_tex(text)
+    if kind == "formula":
+        # fuse.json 的 formula 是 OCR 的裸 LaTeX（通常没有 $…$ / \[…\]）。
+        # row_tex 把它当完整片段；裸公式进正文会触发裸 _ / ^，所以这里补数学定界符。
+        complete = any(x in text for x in ("$", r"\(", r"\[")) or bool(re.search(
+            r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", text))
+        body = text if complete else "\\[\n%s\n\\]" % text
+        return row_tex({"text": body, "is_latex": True,
+                        "id": b.get("src") or "fuse"},
+                       verify=verify_formulas)
+    if kind == "speech":
+        if asr_mode == "comment":
+            return "\n".join("% " + line for line in text.splitlines())
+        return r"\begin{quote}\small %s\end{quote}" % _esc_text(text)
+    if kind == "example":
+        return r"\paragraph{例}\quad %s" % ocrmix_to_tex(text)
+    if kind == "figure":
+        return r"\textit{[图] %s}" % ocrmix_to_tex(text)
+    return ocrmix_to_tex(text)
+
+
+def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
+                        provenance: str | None = None,
+                        verify_formulas: bool = False) -> str:
+    """档1 的互证成品版：只吃 ``fuse.json``，按节/块顺序出素材稿。"""
+    meta = fuse.get("meta") or {}
+    sections = fuse.get("sections") or []
+    L: list[str] = []
+    L.append(r"\documentclass[11pt]{ctexart}")
+    L.append(r"\usepackage{amsmath,amssymb,amsthm}")
+    L.append(r"\usepackage{geometry}")
+    L.append(r"\geometry{margin=2.5cm}")
+    L.append(r"\usepackage{xcolor}")
+    L.append(r"\usepackage{fancyhdr}")
+    L.append(r"\pagestyle{fancy}")
+    L.append(r"\fancyhf{}")
+    L.append(r"\renewcommand{\headrulewidth}{0pt}")
+    prov = provenance or provenance_line()
+    L.append(r"\fancyfoot[C]{\tiny\color{gray} %s | source=fuse.json}"
+             % _esc_text(prov))
+    L.append(r"\newtheorem{definition}{定义}[section]")
+    L.append(r"\newtheorem{theorem}{定理}[section]")
+    L.append(r"\title{%s}" % _esc_text(title))
+    L.append(r"\author{档 1 素材稿（来自互证成品）}")
+    L.append(r"\date{}")
+    L.append(r"\begin{document}")
+    L.append(r"\maketitle")
+    L.append(r"\noindent\colorbox{yellow!25}{\parbox{\dimexpr\linewidth-2\fboxsep}{")
+    L.append(r"\small\textbf{这是档 1 素材稿，输入是互证的 \texttt{fuse.json}。} "
+             r"不再读 \texttt{boards.json} / \texttt{board\_ocr/} / \texttt{asr.json}；"
+             r"每节按互证时间轴排列，讲解已过词库，公式保持 OCR 原文。}}")
+    L.append("")
+    L.append(r"\noindent\small 视频：%s\quad 时长：%.0fs\quad 节数：%d"
+             % (_esc_text(str(meta.get("video") or "?")),
+                float(meta.get("duration") or 0.0), len(sections)))
+    L.append("")
+    for sec in sections:
+        sid = sec.get("id", "?")
+        st = sec.get("t_start")
+        en = sec.get("t_end")
+        t0 = float(st) if isinstance(st, (int, float)) else 0.0
+        t1 = float(en) if isinstance(en, (int, float)) else t0
+        L.append(r"\section*{%s.\quad %s\quad\small\normalfont t=%.0f--%.0fs}"
+                 % (_esc_text(str(sid)), ocrmix_to_tex(str(sec.get("title") or "")),
+                    t0, t1))
+        blocks = sec.get("blocks") or []
+        if not blocks:
+            L.append(r"\textit{\small\color{gray}（本节无互证块）}")
+            L.append("")
+            continue
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            body = _fuse_block_tex(b, asr_mode=asr_mode,
+                                   verify_formulas=verify_formulas)
+            if not body:
+                continue
+            src = b.get("src") or ",".join(b.get("sources") or [])
+            q = b.get("time_quality") or "unknown"
+            bt = b.get("t")
+            stamp = "?" if bt is None else "%.1f" % float(bt)
+            L.append("%% src=%s t=%s quality=%s" % (src, stamp, q))
+            L.append(body)
+            L.append("")
+    L.append(r"\end{document}")
+    return "\n".join(L) + "\n"
+
+
+def _tier1_block_from_row(r: dict) -> dict:
+    return {
+        "kind": "formula" if r.get("is_latex") else "text",
+        "text": r.get("text", ""),
+        "src": "ocr:%s:%s" % (r.get("board", ""), r.get("region") or r.get("id", "")),
+        "t": r.get("t_first"),
+        "time_quality": "board_level",
+    }
+
+
+def tier1_from_segments(segments: list[dict], by_board: dict[str, list[dict]],
+                        asr_segments: list[dict], meta: dict) -> dict:
+    """旧板级路径也产同一份 tier1.json，保证档2 永远只接档1。"""
+    sections: list[dict] = []
+    for seg in segments:
+        blocks: list[dict] = []
+        for bm in seg["boards"]:
+            for r in by_board.get(bm["image"], []):
+                blocks.append(_tier1_block_from_row(r))
+        for i, s in enumerate(asr_segments):
+            if seg["t0"] <= s["start"] < seg["t1"]:
+                blocks.append({
+                    "kind": "speech", "text": s.get("text", ""),
+                    "src": "asr:%d" % i, "t": s.get("start"),
+                    "t_span": [s.get("start"), s.get("end")],
+                    "time_quality": "unit",
+                })
+        blocks.sort(key=lambda b: (b.get("t") is None, b.get("t") or 0.0))
+        sections.append({
+            "id": seg["label"], "title": "片段 %d" % seg["label"],
+            "t_start": seg["t0"], "t_end": seg["t1"],
+            "boards": [bm["image"] for bm in seg["boards"]],
+            "blocks": blocks,
+        })
+    return {"schema_version": 1, "meta": meta, "sections": sections}
+
+
+def write_tier1(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+
+
 def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
                           asr_mode: str = "quote",
                           provenance: str | None = None,
-                          by_board: dict | None = None) -> str:
+                          by_board: dict | None = None,
+                          verify_formulas: bool = False) -> str:
     by_board = by_board or {}
     L: list[str] = []
     L.append(r"\documentclass[11pt]{ctexart}")
@@ -380,7 +531,8 @@ def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
                 mark = (r"\,\textcolor{orange}{\scriptsize$\triangleleft$}"
                         if r.get("needs_review") else "")
                 L.append(r"  \item \texttt{\scriptsize %s}\quad %s%s"
-                         % (r.get("region") or r["id"], row_tex(r), mark))
+                         % (r.get("region") or r["id"],
+                            row_tex(r, verify=verify_formulas), mark))
             L.append(r"\end{itemize}")
         segs_asr = [s for s in asr if t0 <= s["start"] < t1]
         txt = "".join(s["text"] for s in segs_asr)
@@ -415,8 +567,15 @@ def find_tectonic() -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        description="档 1 板级版：boards.json + board_ocr + asr.json -> TeX 素材稿")
-    ap.add_argument("data_dir", help="含 boards.json / board_ocr/ / asr.json 的目录")
+        description="档 1：优先读 ⑤ 的 fuse.json；没有时才回退板级上游")
+    ap.add_argument("data_dir", help="含 fuse.json（或 boards.json / board_ocr/ / asr.json）的目录")
+    ap.add_argument("--fuse", default=None,
+                    help="⑤ 的 fuse.json 路径（默认 <data_dir>/fuse.json）")
+    ap.add_argument("--tier1", default=None,
+                    help="结构化素材稿输出（默认 <data_dir>/tier1.json）")
+    ap.add_argument("--source", choices=("auto", "fuse", "upstream"), default="auto",
+                    help="auto=有 fuse.json 就用，否则回退上游；fuse=强制只用互证成品；"
+                         "upstream=强制旧板级路径")
     ap.add_argument("--out", default=None, help="输出 .tex（默认 <data_dir>/notes.tex）")
     ap.add_argument("--video", default=None,
                     help="视频路径（cuts.json 缺失时扫硬切用；默认取目录里第一个 *.mp4）")
@@ -428,12 +587,84 @@ def main(argv=None) -> int:
                          "boards=按板 t_done 网格；auto=先 cuts，退化（中位段长<30s，"
                          "固定机位视频的噪声切点）则落回 boards")
     ap.add_argument("--compile", action="store_true", help="出稿后调 tectonic 编译 PDF")
+    ap.add_argument("--verify-formulas", action="store_true",
+                    help="逐条公式试编译（很慢；默认只在最后整篇编译）")
     args = ap.parse_args(argv)
 
     d = Path(args.data_dir)
     out = Path(args.out) if args.out else d / "notes.tex"
+    tier1_path = Path(args.tier1) if args.tier1 else d / "tier1.json"
 
-    asr = json.loads((d / "asr.json").read_text(encoding="utf-8"))
+    # ── 互证成品优先：档1 不再重复读原始 boards/board_ocr/asr ───────────
+    # 这是 2026-10-17 的接线：只要 fuse.json 存在，纠正后的文本、时间戳和
+    # 分节都已经在里边；再回读上游会把 ⑤ 的修正全部丢掉。
+    fuse_path = Path(args.fuse) if args.fuse else (d / "fuse.json")
+    use_fuse = args.source == "fuse" or (args.source == "auto" and fuse_path.exists())
+    if use_fuse:
+        if not fuse_path.exists():
+            print("  ❌ 找不到互证成品：%s" % fuse_path)
+            return 2
+        try:
+            fuse = json.loads(fuse_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print("  ❌ 读不了 fuse.json：%s" % exc)
+            return 2
+        sections = fuse.get("sections") or []
+        if not sections:
+            print("  ❌ fuse.json 里没有 sections")
+            return 2
+        title = args.title or "板书素材稿（档 1·互证）"
+        src = build_document_fuse(fuse, title, asr_mode=args.asr_mode,
+                                  verify_formulas=args.verify_formulas)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(src, encoding="utf-8")
+        tier1 = {
+            "schema_version": 1,
+            "meta": {**(fuse.get("meta") or {}), "source": "fuse.json"},
+            "sections": sections,
+        }
+        write_tier1(tier1_path, tier1)
+        print("输入   : %s（互证成品；不再读 boards.json / board_ocr/ / asr.json）"
+              % fuse_path)
+        print("输出   : %d 节  →  %s" % (len(sections), tier1_path))
+        for sec in sections:
+            print("    节%-3s  t=%5.0f--%5.0fs  %d 块"
+                  % (sec.get("id", "?"), float(sec.get("t_start") or 0),
+                     float(sec.get("t_end") or 0), len(sec.get("blocks") or [])))
+        print()
+        probs = check_tex(src)
+        if probs:
+            print("  ⚠️ 结构校验发现问题：")
+            for p in probs:
+                print("     - %s" % p)
+        else:
+            print("  ✅ 结构校验通过（$ 成对 / {} 配平 / 环境配对）")
+        print(f"\n  -> {out.resolve()}  ({len(src.splitlines())} 行)")
+        if args.compile:
+            tex = find_tectonic()
+            print("\n  编译：tectonic %s" % out.name)
+            try:
+                r = subprocess.run([tex, str(out)], capture_output=True, text=True,
+                                   timeout=300)
+            except subprocess.TimeoutExpired:
+                print("  ⚠️ 编译超时（tectonic 首次拉取宏包可能很慢）；"
+                      "notes.tex 已生成，可稍后手动重跑 compile")
+                return 0
+            except OSError as exc:
+                print("  ⚠️ tectonic 启动失败：%s；notes.tex 已生成" % exc)
+                return 0
+            if r.returncode != 0:
+                print("  ❌ 编译失败：")
+                print(r.stdout[-1500:] or r.stderr[-1500:])
+                return 1
+            print("  ✅ %s" % (out.with_suffix(".pdf")))
+        return 0
+
+    try:
+        asr = json.loads((d / "asr.json").read_text(encoding="utf-8"))
+    except OSError as exc:
+        print("  ❌ 没有 fuse.json，且读不到上游 asr.json：%s" % exc)
+        return 2
     duration = float(asr.get("duration") or 0.0)
 
     # cuts 缓存约定与旧档 1 相同：有 cuts.json 就不重扫全片帧。
@@ -453,7 +684,11 @@ def main(argv=None) -> int:
             cuts_file.write_text(json.dumps(cuts), encoding="utf-8")
     cuts = sorted(c for c in cuts if 1.0 < c < duration - 1.0)
 
-    rows, meta, skipped = load_board_rows(d)
+    try:
+        rows, meta, skipped = load_board_rows(d)
+    except OSError as exc:
+        print("  ❌ 没有 fuse.json，且读不到上游板级产物：%s" % exc)
+        return 2
     if skipped:
         print("  ⚠️ %d 块板没有 board_ocr 结果（先跑 03 步）：%s"
               % (len(skipped), "、".join(skipped)))
@@ -468,9 +703,15 @@ def main(argv=None) -> int:
 
     title = args.title or "板书素材稿（档 1·板级）"
     src = build_document_boards(segments, asr["segments"], {"title": title},
-                                asr_mode=args.asr_mode, by_board=by_board)
+                                asr_mode=args.asr_mode, by_board=by_board,
+                                verify_formulas=args.verify_formulas)
 
     out.write_text(src, encoding="utf-8")
+    tier1 = tier1_from_segments(
+        segments, by_board, asr["segments"],
+        {"video": str(Path(args.video) if args.video else (next(d.glob("*.mp4"), "") or "")),
+         "duration": duration, "source": "upstream", "title": title})
+    write_tier1(tier1_path, tier1)
     print()
     for seg in segments:
         print("    片段%d  t=%5.0f--%5.0fs  %d 块板"
@@ -492,8 +733,16 @@ def main(argv=None) -> int:
     if args.compile:
         tex = find_tectonic()
         print("\n  编译：tectonic %s" % out.name)
-        r = subprocess.run([tex, str(out)], capture_output=True, text=True,
-                           timeout=300)
+        try:
+            r = subprocess.run([tex, str(out)], capture_output=True, text=True,
+                               timeout=300)
+        except subprocess.TimeoutExpired:
+            print("  ⚠️ 编译超时（tectonic 首次拉取宏包可能很慢）；"
+                  "notes.tex 已生成，可稍后手动重跑 compile")
+            return 0
+        except OSError as exc:
+            print("  ⚠️ tectonic 启动失败：%s；notes.tex 已生成" % exc)
+            return 0
         if r.returncode != 0:
             print("  ❌ 编译失败：")
             print(r.stdout[-1500:] or r.stderr[-1500:])

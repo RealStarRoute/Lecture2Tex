@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "updated": "2026-10-15",
+  "note": "候选池：由 guard.py --suggest 从真实数据里挖出来，只挖不并。人工确认后手工搬进 terms.zh.json（或 normalize.zh.json 的 soundalike_groups）。",
+  "how_to_promote": [
+    "1) 看 hits 与 paths，确认这是真错形而不是正常写法",
+    "2) 若确认：在 terms.zh.json 里找到对应 correct 条目，把该 pattern 加进 wrong 列表",
+    "3) 若发现是新的正确写法：新建条目，并把 evidence 抄进 note",
+    "4) 从本文件删掉已处理的候选（保留 confirmed=true 会一直占位，所以直接删）"
+  ],
+  "candidates": []
+}

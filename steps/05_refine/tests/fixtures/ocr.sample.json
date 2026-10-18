@@ -1,0 +1,13 @@
+{
+  "video": "sample.mp4",
+  "boards": [
+    { "board_id": 1, "t": 483.0, "image": "board_state_01.png" }
+  ],
+  "lines": [
+    { "id": 1, "board_id": 1, "text": "2.0 片反" },
+    { "id": 2, "board_id": 1, "text": "原象 $x_{1}$ 为非空集合" },
+    { "id": 3, "board_id": 1, "text": "\\frac{a}{b 缺右花括号" },
+    { "id": 4, "board_id": 1, "text": "\\lamda 是参数:" },
+    { "id": 5, "board_id": 1, "text": "映射三要素：$D_{f}=X$，$R_{f} \\subset Y$，f" }
+  ]
+}

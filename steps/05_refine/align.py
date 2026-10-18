@@ -1,0 +1,410 @@
+r"""align.py — L3: candidate recall, LLM unit selection, phrase clamping.
+
+The LLM never writes a timestamp.  It may only pick ``u0001``-style unit ids
+from the candidate list; seconds are computed here.
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+from ingest import AsrItem, AsrUnit, OcrLine, Section
+
+_CJK = r"\u3400-\u4dbf\u4e00-\u9fff"
+_TOKEN_RE = re.compile(rf"[a-z]+|\d+(?:\.\d+)?|[{_CJK}]+|[+\-*/=<>^_]+")
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+_GREEK = {
+    "alpha": ("alpha", "阿尔法"), "beta": ("beta", "贝塔"),
+    "gamma": ("gamma", "伽马"), "delta": ("delta", "德尔塔"),
+    "epsilon": ("epsilon", "艾普西龙"), "varepsilon": ("epsilon", "艾普西龙"),
+    "zeta": ("zeta", "泽塔"), "eta": ("eta", "伊塔"), "theta": ("theta", "西塔"),
+    "lambda": ("lambda", "兰姆达"), "mu": ("mu", "缪"), "nu": ("nu", "纽"),
+    "xi": ("xi", "克西"), "pi": ("pi", "派"), "rho": ("rho", "柔"),
+    "sigma": ("sigma", "西格玛"), "tau": ("tau", "陶"), "phi": ("phi", "斐"),
+    "varphi": ("phi", "斐"), "chi": ("chi", "卡"), "psi": ("psi", "普西"),
+    "omega": ("omega", "欧米伽"),
+    "Gamma": ("gamma", "伽马"), "Delta": ("delta", "德尔塔"),
+    "Theta": ("theta", "西塔"), "Lambda": ("lambda", "兰姆达"),
+    "Sigma": ("sigma", "西格玛"), "Phi": ("phi", "斐"), "Psi": ("psi", "普西"),
+    "Omega": ("omega", "欧米伽"),
+}
+_LATEX_WORDS = {
+    "frac": "分之", "sqrt": "根号", "sum": "求和", "prod": "连乘",
+    "int": "积分", "iint": "二重积分", "oint": "环路积分", "lim": "极限",
+    "infty": "无穷", "partial": "偏导", "nabla": "梯度", "cdots": "省略号",
+    "ldots": "省略号", "dots": "省略号", "to": "趋于", "rightarrow": "趋于",
+    "leftarrow": "左箭头", "Rightarrow": "推出", "Leftarrow": "推出",
+    "Leftrightarrow": "等价", "mapsto": "映射到", "in": "属于",
+    "notin": "不属于", "subset": "包含于", "subseteq": "包含于",
+    "supset": "包含", "supseteq": "包含", "cup": "并", "cap": "交",
+    "setminus": "差集", "emptyset": "空集", "varnothing": "空集",
+    "forall": "任意", "exists": "存在", "neg": "非", "land": "且",
+    "lor": "或", "implies": "推出", "iff": "等价", "cdot": "乘",
+    "times": "乘", "div": "除以", "pm": "正负", "mp": "负正",
+    "le": "小于等于", "leq": "小于等于", "ge": "大于等于", "geq": "大于等于",
+    "ne": "不等于", "neq": "不等于", "approx": "约等于", "equiv": "恒等于",
+    "sim": "相似", "simeq": "约等于", "propto": "正比于", "ll": "远小于",
+    "gg": "远大于", "log": "对数", "ln": "自然对数", "exp": "指数",
+    "sin": "正弦", "cos": "余弦", "tan": "正切", "cot": "余切",
+    "sec": "正割", "csc": "余割", "arcsin": "反正弦", "arccos": "反余弦",
+    "arctan": "反正切", "max": "最大", "min": "最小", "sup": "上确界",
+    "inf": "下确界", "det": "行列式", "dim": "维数", "ker": "核",
+    "gcd": "最大公约数", "quad": " ", "qquad": " ", "limits": " ",
+    "nolimits": " ",
+}
+_EXTRA_ALIASES = {
+    "to": ("到",), "rightarrow": ("到",),
+    "subset": ("子集",), "subseteq": ("子集",),
+    "supset": ("超集",), "supseteq": ("超集",),
+    "forall": ("对于任意",), "exists": ("存在唯一",),
+    "infty": ("无穷大",), "partial": ("偏导数",),
+    "lim": ("极限",), "sum": ("求和",),
+}
+_STOP = set("的了是我我们你们他们这个那个那么所以就是可以一个这里对吧啊呢吧好看这那和与及或在中上下来去把被给都很也还又就才而但如果因为所以然后现在知道")
+MAX_LLM_CANDIDATES = 48
+PER_LINE_CANDIDATES = 8
+
+
+def _cn_number(m: re.Match) -> str:
+    s = m.group()
+    if any(ch in _CN_UNITS for ch in s):
+        total, cur = 0, 0
+        for ch in s:
+            if ch in _CN_DIGITS:
+                cur = _CN_DIGITS[ch]
+            elif ch in _CN_UNITS:
+                total += (cur or 1) * _CN_UNITS[ch]
+                cur = 0
+        return str(total + cur)
+    return "".join(str(_CN_DIGITS[ch]) for ch in s)
+
+
+def normalize_text(s: str, is_latex: bool = False) -> str:
+    """Normalize spoken / written math into a comparable surface form."""
+    s = s or ""
+    s = s.translate(str.maketrans("０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+                                  "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"))
+    # \frac{a}{b} -> a 分之 b; run twice for simple nesting
+    for _ in range(2):
+        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r" \1 分之 \2 ", s)
+        s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r" 根号 \1 ", s)
+    s = re.sub(r"\\(?:text|textrm|mathrm|mathbb|mathcal|mathbf|mathit|mathsf|operatorname)\s*\{([^{}]*)\}", r" \1 ", s)
+    s = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg)\b", " ", s)
+    s = re.sub(r"\^\s*\{\s*-\s*1\s*\}", " 逆 ", s)
+    s = re.sub(r"\^\s*-\s*1\b", " 逆 ", s)
+    s = s.replace("^2", " 平方 ").replace("^3", " 立方 ")
+    s = re.sub(r"\^\s*\{?([0-9a-zA-Z]+)\}?", r" \1 次方 ", s)
+    s = s.replace("_", " 下标 ")
+    for cmd, word in _GREEK.items():
+        s = s.replace("\\" + cmd, f" {word[0]} {word[1]} ")
+    for cmd, word in _LATEX_WORDS.items():
+        aliases = (word,) + _EXTRA_ALIASES.get(cmd, ())
+        s = s.replace("\\" + cmd, " " + " ".join(aliases) + " ")
+    s = re.sub(r"\\[A-Za-z]+", " ", s)
+    s = re.sub(r"\\[()\[\]]", " ", s)
+    s = s.replace("$", " ").replace("{", " ").replace("}", " ")
+    s = s.replace("&", " ").replace("\\\\", " ")
+    s = re.sub(r"[“”‘’\"'`]", " ", s)
+    s = re.sub(r"([\u4e00-\u9fff])([0-9])", r"\1 \2", s)
+    s = re.sub(r"([0-9])([\u4e00-\u9fff])", r"\1 \2", s)
+    s = re.sub(r"[零〇一二两三四五六七八九十百千]+", _cn_number, s)
+    s = s.lower()
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def tokens(s: str, is_latex: bool = False) -> set[str]:
+    n = normalize_text(s, is_latex)
+    out: set[str] = set()
+    for m in _TOKEN_RE.finditer(n):
+        t = m.group()
+        if re.fullmatch(rf"[{_CJK}]+", t):
+            if len(t) == 1:
+                if t not in _STOP:
+                    out.add(t)
+            else:
+                out.add(t)
+                for i in range(len(t) - 1):
+                    bg = t[i:i + 2]
+                    if not (bg[0] in _STOP and bg[1] in _STOP):
+                        out.add(bg)
+        else:
+            out.add(t)
+    return out
+
+
+def _strong(t: str, formula: bool = False) -> bool:
+    if len(t) >= 2 or re.search(rf"[{_CJK}]", t):
+        return True
+    # 纯符号公式里 f / x / y / 5 都是有效证据；但单独一个符号不足以
+    # 证明对齐，score() 还要求至少两个符号 token 同时命中。
+    return formula and bool(re.fullmatch(r"[a-z]|\d+(?:\.\d+)?", t))
+
+
+def build_idf(units: Iterable[AsrUnit]) -> dict[str, float]:
+    docs = [tokens(u.text) for u in units]
+    n = max(1, len(docs))
+    df: dict[str, int] = {}
+    for d in docs:
+        for t in d:
+            df[t] = df.get(t, 0) + 1
+    return {t: math.log((n + 1) / (c + 1)) + 1.0 for t, c in df.items()}
+
+
+def score(line_tokens: set[str], unit_tokens: set[str],
+          idf: dict[str, float] | None = None, formula: bool = False) -> float:
+    if not line_tokens or not unit_tokens:
+        return 0.0
+    inter = line_tokens & unit_tokens
+    strong = [t for t in inter if _strong(t, formula)]
+    if not strong:
+        return 0.0
+    if formula and not any(len(t) >= 2 or re.search(rf"[{_CJK}]", t) for t in strong):
+        if len(strong) < 2:
+            return 0.0
+    w = idf or {}
+    num = sum(w.get(t, 1.0) for t in inter)
+    den = sum(w.get(t, 1.0) for t in line_tokens)
+    if den <= 0:
+        return 0.0
+    cov = num / den
+    # one long Chinese term is worth more than several single symbols
+    long_bonus = min(0.15, 0.03 * sum(1 for t in strong if len(t) >= 3))
+    return min(1.0, cov + long_bonus)
+
+
+@dataclass
+class AlignedLine:
+    line: OcrLine
+    t: float | None
+    t_span: list[float] | None
+    time_quality: str
+    raw_t_span: list[float] | None = None
+    unit_ids: list[str] = field(default_factory=list)
+    score: float = 0.0
+    evidence: list[str] = field(default_factory=list)
+    warnings: list[dict] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {"line": self.line.to_dict(),
+                "t": None if self.t is None else round(self.t, 3),
+                "t_span": None if self.t_span is None else [round(x, 3) for x in self.t_span],
+                "raw_t_span": None if self.raw_t_span is None
+                else [round(x, 3) for x in self.raw_t_span],
+                "time_quality": self.time_quality, "unit_ids": self.unit_ids,
+                "score": round(self.score, 4), "evidence": self.evidence,
+                "warnings": self.warnings}
+
+
+def candidates_for(section: Section, units: list[AsrUnit],
+                   margin: float | None = None) -> list[AsrUnit]:
+    if section.unknown_time:
+        return []
+    back = section.backtrack if margin is None else margin
+    lo, hi = section.t_start - back, section.t_end + 2.0
+    return [u for u in units if u.end >= lo and u.start <= hi]
+
+
+def _clamp_phrase(line_tokens: set[str], unit: AsrUnit, item_map: dict[int, AsrItem],
+                  idf: dict[str, float], formula: bool = False
+                  ) -> tuple[float, float, str, list[str]]:
+    its = [item_map[i] for i in unit.item_ids if i in item_map]
+    if len(its) <= 1:
+        return unit.start, unit.end, "unit", [unit.text]
+    best: tuple[float, int, int] | None = None
+    for a in range(len(its)):
+        for b in range(a, min(len(its), a + 8)):
+            text = " ".join(x.text for x in its[a:b + 1])
+            sc = score(line_tokens, tokens(text), idf, formula=formula)
+            if best is None or sc > best[0] + 1e-9:
+                best = (sc, a, b)
+    assert best is not None
+    sc, a, b = best
+    if sc >= 0.60:
+        return its[a].start, its[b].end, "phrase", [x.text for x in its[a:b + 1]]
+    return unit.start, unit.end, "unit", [unit.text]
+
+
+def _parse_llm_matches(raw: Any, line_keys: set[str],
+                       candidate_ids: set[str]) -> tuple[dict[str, list[str]], list[dict]]:
+    warnings: list[dict] = []
+    out: dict[str, list[str]] = {}
+    if not isinstance(raw, dict):
+        return {}, [{"level": "warn", "code": "llm_align_not_object",
+                     "detail": "LLM align response is not a JSON object"}]
+    matches = raw.get("matches", raw)
+    if not isinstance(matches, dict):
+        return {}, [{"level": "warn", "code": "llm_align_no_matches",
+                     "detail": "LLM align response has no matches object"}]
+    for k, v in matches.items():
+        if k not in line_keys:
+            warnings.append({"level": "warn", "code": "llm_align_unknown_line",
+                             "detail": f"LLM returned unknown line id {k}"})
+            continue
+        ids = v if isinstance(v, list) else [v]
+        good = [str(x) for x in ids if str(x) in candidate_ids]
+        bad = [str(x) for x in ids if str(x) not in candidate_ids]
+        if bad:
+            warnings.append({"level": "warn", "code": "llm_align_bad_unit",
+                             "detail": f"{k}: ignored out-of-range units {bad}"})
+        out[k] = good
+    return out, warnings
+
+
+def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
+                  llm: Any | None = None, idf: dict[str, float] | None = None,
+                  min_score: float = 0.30) -> tuple[list[AlignedLine], list[dict]]:
+    item_map = {x.idx: x for x in items}
+    idf = idf or build_idf(units)
+    cands = candidates_for(section, units)
+    line_tokens = {ln.key: tokens(ln.text, bool(ln.latex)) for ln in section.lines}
+    scores: dict[str, list[tuple[float, AsrUnit]]] = {}
+    for ln in section.lines:
+        scores[ln.key] = sorted(
+            ((score(line_tokens[ln.key], tokens(u.text), idf,
+                     formula=ln.is_formula), u) for u in cands),
+            key=lambda x: (-x[0], x[1].start))
+    warnings: list[dict] = []
+
+    # 8192 上下文不是给「整块板所有 ASR 单元」用的。先用确定性分数
+    # 给每行召回少量候选，再把候选集缩到 MAX_LLM_CANDIDATES。
+    llm_cands = cands
+    if llm is not None and len(cands) > MAX_LLM_CANDIDATES:
+        keep: set[str] = set()
+        for ranked in scores.values():
+            for sc, u in ranked[:PER_LINE_CANDIDATES]:
+                if sc > 0.10:
+                    keep.add(u.id)
+        if len(keep) > MAX_LLM_CANDIDATES:
+            best_of = {u.id: 0.0 for u in cands}
+            for ranked in scores.values():
+                for sc, u in ranked:
+                    best_of[u.id] = max(best_of[u.id], sc)
+            keep = set(sorted(keep, key=lambda x: -best_of.get(x, 0.0))
+                       [:MAX_LLM_CANDIDATES])
+        llm_cands = [u for u in cands if u.id in keep]
+        warnings.append({
+            "level": "warn", "code": "llm_candidates_truncated",
+            "detail": f"section {section.id}: {len(cands)} candidates -> "
+                      f"{len(llm_cands)} for LLM"})
+    unit_by_id = {u.id: u for u in llm_cands}
+
+    llm_matches: dict[str, list[str]] = {}
+    if llm is not None and llm_cands and hasattr(llm, "select_units"):
+        payload = {
+            "section": section.to_dict(),
+            "lines": [{"id": ln.key, "text": ln.text, "is_formula": ln.is_formula}
+                      for ln in section.lines],
+            "units": [{"id": u.id, "t": [round(u.start, 2), round(u.end, 2)],
+                       "text": u.text} for u in llm_cands],
+        }
+        raw = llm.select_units(payload)
+        if raw is not None:
+            llm_matches, w = _parse_llm_matches(raw, set(line_tokens), set(unit_by_id))
+            warnings.extend(w)
+
+    aligned: list[AlignedLine] = []
+    for ln in section.lines:
+        ranked = scores[ln.key]
+        chosen: list[AsrUnit] = []
+        if ln.key in llm_matches:
+            chosen = [unit_by_id[x] for x in llm_matches[ln.key]]
+        elif ranked:
+            best, best_unit = ranked[0]
+            # 公式的 token 分母里有大量运算符/结构符号，覆盖率天然偏低；
+            # 3 个符号命中已经很有说服力，阈值按 0.75 折算。
+            threshold = min_score * (0.75 if ln.is_formula else 1.0)
+            if best >= threshold:
+                chosen = [best_unit]
+                # include a second unit when it is comparably good (continuation)
+                for sc, u in ranked[1:3]:
+                    if sc >= max(threshold, best * 0.72) and u.start >= best_unit.end - 0.5:
+                        chosen.append(u)
+        if not chosen:
+            aligned.append(AlignedLine(ln, None, None, "board_only" if ln.t is not None
+                                       else "unknown", score=ranked[0][0] if ranked else 0.0))
+            continue
+        chosen.sort(key=lambda u: u.start)
+        spans: list[tuple[float, float, str, list[str]]] = []
+        for u in chosen:
+            s, e, q, ev = _clamp_phrase(line_tokens[ln.key], u, item_map, idf,
+                                        formula=ln.is_formula)
+            spans.append((s, e, q, ev))
+        t0 = min(x[0] for x in spans)
+        t1 = max(x[1] for x in spans)
+        quality = "phrase" if any(x[2] == "phrase" for x in spans) else "unit"
+        aligned.append(AlignedLine(
+            line=ln, t=t0, t_span=[t0, t1], time_quality=quality,
+            raw_t_span=[t0, t1],
+            unit_ids=[u.id for u in chosen],
+            score=max(scores[ln.key][0][0], min(1.0, max(
+                score(line_tokens[ln.key], tokens(u.text), idf,
+                      formula=ln.is_formula) for u in chosen))),
+            evidence=[x for s in spans for x in s[3]]))
+
+    # interpolate unmatched lines between known neighbors, then enforce monotonicity
+    for i, a in enumerate(aligned):
+        if a.t is not None:
+            continue
+        prev = next((x for x in reversed(aligned[:i]) if x.t is not None), None)
+        nxt = next((x for x in aligned[i + 1:] if x.t is not None), None)
+        if prev is not None and nxt is not None and nxt.t > prev.t:
+            a.t = round(prev.t + (nxt.t - prev.t) * 0.5, 3)
+            a.t_span = [a.t, a.t]
+            a.time_quality = "interpolated"
+        elif a.t is None and a.line.t is not None:
+            a.t = a.line.t
+            a.t_span = [a.line.t, a.line.t]
+
+    prev_t: float | None = None
+    for a in aligned:
+        if a.t is None:
+            continue
+        if prev_t is not None and a.t < prev_t:
+            raw = a.raw_t_span or a.t_span or [a.t]
+            a.warnings.append({"level": "warn", "code": "line_time_conflict",
+                               "detail": f"{a.line.key} matched {raw[0]:.2f}-{raw[-1]:.2f}s "
+                                         f"but previous line ends at {prev_t:.2f}s; clamped"})
+            a.t = prev_t
+            a.t_span = [prev_t, max(prev_t, (a.t_span or [prev_t])[-1])]
+            if a.time_quality == "phrase":
+                a.time_quality = "unit"
+        if not section.unknown_time and a.t > section.t_end:
+            a.warnings.append({"level": "warn", "code": "line_time_past_section",
+                               "detail": f"{a.line.key} t={a.t:.2f} > section end {section.t_end:.2f}; clamped"})
+            a.t = section.t_end
+            a.t_span = [min((a.t_span or [a.t])[0], a.t), a.t]
+        prev_t = a.t
+    return aligned, warnings
+
+
+def align_all(bundle: Any, llm: Any | None = None,
+              min_score: float = 0.30,
+              sections: list[Section] | None = None
+              ) -> tuple[list[tuple[Section, list[AlignedLine]]], list[dict]]:
+    idf = build_idf(bundle.asr_units)
+    out: list[tuple[Section, list[AlignedLine]]] = []
+    warnings: list[dict] = []
+    global_prev: float | None = None
+    for sec in (sections if sections is not None else bundle.sections):
+        rows, w = align_section(sec, bundle.asr_units, bundle.asr_items, llm, idf, min_score)
+        for row in rows:
+            if row.t is None:
+                continue
+            if global_prev is not None and row.t < global_prev:
+                row.warnings.append({
+                    "level": "warn", "code": "line_time_conflict_sections",
+                    "detail": f"{row.line.key} t={row.t:.2f} < previous section {global_prev:.2f}; clamped"})
+                row.t = global_prev
+                row.t_span = [global_prev, max(global_prev, (row.t_span or [global_prev])[-1])]
+                if row.time_quality == "phrase":
+                    row.time_quality = "unit"
+            global_prev = row.t
+        out.append((sec, rows))
+        warnings.extend(w)
+        warnings.extend(x for row in rows for x in row.warnings)
+    return out, warnings

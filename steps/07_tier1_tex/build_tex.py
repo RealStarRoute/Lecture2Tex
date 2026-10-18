@@ -43,10 +43,6 @@ import subprocess
 import time
 from pathlib import Path
 
-import cv2
-import numpy as np
-
-
 def provenance_line(explicit: str | None = None) -> str:
     r"""生成页脚那一行：这份讲义是谁、什么时候、从哪次提交生成的。
 
@@ -95,6 +91,10 @@ def detect_cuts(video: Path, sigma: float = 6.0, min_gap: float = 3.0,
     ASR 在 267~300s——黑板是先写好、后切镜头的。
     所以「哪几行属于同一块板书」必须按**屏幕片段**分，不能按 t_first 的秒数分。
     """
+    # 只在真正扫视频时导入 OpenCV；档1 的 fuse.json 路径不需要 cv2。
+    import cv2
+    import numpy as np
+
     cap = cv2.VideoCapture(str(video))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))

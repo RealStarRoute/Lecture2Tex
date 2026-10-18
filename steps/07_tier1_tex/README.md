@@ -9,10 +9,15 @@
 **把两条链路的结果（板书写了什么 / 老师讲了什么）按可复现的规则拼成一份能编译的
 TeX，并顺带算出硬切点缓存。**
 
+> **2026-10-17 互证接线（当前默认）**：`build_tex_boards.py` 优先吃 ⑤ 的
+> `fuse.json`。互证已经把 OCR/ASR 纠正、行级时间戳和分节做完；档1 再回读
+> `boards.json` / `board_ocr/` / `asr.json` 会把这些修正丢掉。
+> `--source auto`（默认）= 有 `fuse.json` 就只读它；`--source fuse` 强制要求；
+> `--source upstream` 才走旧板级路径。
+>
 > **2026-10-17 板级换代**：01 换成整板捕获后，本步有两个入口——
-> - `build_tex_boards.py`（**链路默认**）：吃 `boards.json` + `board_ocr/`（板级
->   区域 LaTeX）+ `asr.json`；板 × 片段配对键是 **t_done**，片段内板按 t_done、
->   板内区域按 (y,x)。run.sh 第④步就是它。
+> - `build_tex_boards.py`（**链路默认**）：互证版吃 `fuse.json`；旧版吃
+>   `boards.json` + `board_ocr/` + `asr.json`（键 `t_done`）。
 > - `build_tex.py`（行级旧契约）：吃 `lines.json` + `ocr.json`，配对键 t_first。
 >   保留给历史数据（data/4、data/5 的行级产物）。
 > 两者共用 `ocrmix_to_tex`（中英混排转换）、`detect_cuts`（硬切检测 + cuts.json
@@ -21,7 +26,8 @@ TeX，并顺带算出硬切点缓存。**
 具体是两件事：
 
 1. **验证骨架链路**：`片段切分 + 几何排序 + 时间配对` 这条骨架对不对；
-2. **产出档 2 的输入**：`notes.tex` 给人核对，`cuts.json` 给档 2 复用。
+2. **产出档 2 的输入**：`notes.tex` 给人核对；旧上游路径才额外产出
+   `cuts.json`，fuse 路径不需要切点。
 
 **档 1 是、也不是什么：**
 
@@ -37,9 +43,10 @@ TeX，并顺带算出硬切点缓存。**
 
 | | |
 |---|---|
-| 输入 | `ocr.json`（文字）、`asr.json`（讲解）、`lines.json`（几何 + 时间）、视频（算切点） |
+| 输入（默认） | `fuse.json` —— ⑤ 的互证成品（纠正后的文本 + 代码装配的时间戳 + 分节） |
+| 输入（回退） | `boards.json` + `board_ocr/` + `asr.json`（`--source upstream`） |
 | 输出 | `notes.tex` —— 素材稿 |
-| 输出 | **`cuts.json` —— 硬切点缓存**（唯一真源） |
+| 输出（旧路径） | `cuts.json` —— 硬切点缓存；`fuse` 路径不需要切点 |
 
 ## 关键设计
 
@@ -107,8 +114,13 @@ python steps/07_tier1_tex/build_tex.py <工作目录> --out <工作目录>/notes
 ## 怎么跑
 
 ```bash
-# 板级版（链路默认，2026-10-17 换代）——输入见上面的换代说明
+# 互证版（默认）：只读 <工作目录>/fuse.json，不再碰上游
 python steps/07_tier1_tex/build_tex_boards.py <工作目录> --compile
+python steps/07_tier1_tex/build_tex_boards.py <工作目录> --fuse /path/to/fuse.json
+python steps/07_tier1_tex/build_tex_boards.py <工作目录> --source fuse          # 缺 fuse 直接报错
+
+# 旧板级路径（只有没有 fuse 时才需要）
+python steps/07_tier1_tex/build_tex_boards.py <工作目录> --source upstream
 python steps/07_tier1_tex/build_tex_boards.py <工作目录> --segmentation boards  # 强制按板分段
 python steps/07_tier1_tex/build_tex_boards.py <工作目录> --asr-mode comment     # 讲解以注释形式附上
 

@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "profiles": {
+    "local": {
+      "base_url": "http://127.0.0.1:8080",
+      "model": "qwen3-8b",
+      "api_key_env": "",
+      "send_template_kwargs": true,
+      "note": "llama-server from ~/llm/bin13/llama-b11382"
+    },
+    "api": {
+      "base_url": "",
+      "base_url_env": "FUSE_LLM_BASE_URL",
+      "model": "",
+      "model_env": "FUSE_LLM_MODEL",
+      "api_key_env": "FUSE_LLM_API_KEY",
+      "send_template_kwargs": false,
+      "note": "any OpenAI-compatible endpoint; set FUSE_LLM_* in the environment"
+    },
+    "stub": {
+      "base_url": "",
+      "model": "stub",
+      "note": "offline deterministic profile; exercises L2-L4 without a model"
+    },
+    "none": {
+      "base_url": "",
+      "model": "none",
+      "note": "same as --no-llm"
+    }
+  }
+}

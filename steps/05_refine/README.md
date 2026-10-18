@@ -1,12 +1,116 @@
-# ⑤ refine — API 辅助下的 OCR × ASR 互证互补（未实现，占位）
+# ⑤ refine —— OCR × ASR 互证互补
 
-> 2026-10-16 步骤重排：本目录由「精筛」改为 **⑤ API 辅助下的 OCR × ASR 互证互补**。
-> 旧精筛（`refine_lines.py`：水印 / 播放器 UI / 包含式重复判据，就地改写
-> `lines.json` / `ocr.json`）整目录归档在 `archive/refine_lines.py`
-> （配套说明同目录 `archive/refine_lines_README.md`）。
+> 路线图第 5 项。施工图是仓库根目录的 `ASR与OCR互证方案.md`。
+> **状态：L1–L4 已实现**（2026-10-17），默认只产出派生文件，不改上游证据。
 
-状态：**未实现**。`run.sh` 第 5 步打印占位提示后跳过，流水线不受影响。
+## 运行目标
 
-入口约定（实现时沿用）：`steps/05_refine/tune_ocr_asr.py <workdir> [--video <vid>]`
-—— 就地校正/标注 `ocr.json` / `asr.json`，**不产出下游必需文件**（程序缺位时
-跳过而不是报错，整条流水线仍能跑完）。
+把「听到的话」和「看到的板书」对一遍：
+
+1. **时间对齐**：板级 `t_done` 是一块板写完的时刻，不是老师讲它的时刻；
+   用板时间窗内的 ASR 证据，把行级时间细化到 `phrase` / `unit`。
+2. **互相纠错**：用 OCR 的术语修 ASR 的同音错字，用 ASR 的讲解修 OCR 的固有误识。
+3. **整合成节**：产出 `fuse.json`，按节分块，每块带来源 id 和代码装配的时间戳。
+4. **可追溯**：原文、纠正前后、命中的证据句、夹紧过程全部进 `fuse.audit.json`。
+
+三条硬边界：
+
+- **默认不改上游**：`asr.json` / `ocr.json` / `board_ocr/` 一个字节都不动；
+  `--apply` 也只写 `asr.guard.json` / `ocr.guard.json` 派生文件。
+- **模型不写时间**：LLM 只选证据单元编号（`u0001`）或来源 id（`ocr:B001L001`），
+  秒数由代码换算；越界编号直接丢弃并告警。
+- **不做主识别**：本步只校正/标注，不重新识别、不做符号计算验证、不生成 LaTeX。
+
+## 四层结构
+
+| 层 | 文件 | 做什么 | 调模型 |
+|---|---|---|---|
+| L1 | `guard.py` | 词库纠错、LaTeX 结构体检、热词回归/污染检查 | 否 |
+| L2 | `ingest.py` | 字段别名归一、ASR 区间重建/粒度判定/证据单元、板级或行级 OCR 装载、分节 | 否 |
+| L3 | `align.py` | 公式口头读法归一、候选召回、LLM 选编号、短语夹紧、单调性校验 | 可选 |
+| L4 | `fuse.py` + `prompts/` | 逐节整合、来源 id → 时间戳装配、audit | 可选 |
+
+> 方案里写的 `io.py` 在 Python 里会与标准库 `io` 冲突（`sys.modules` 里已存在），
+> 所以实现文件叫 `ingest.py`；接口与职责不变。
+
+## 输入 / 输出
+
+| | |
+|---|---|
+| 输入 | `asr.json`（新链路 `start`/`end`，旧链路只有 `end` 也能吃） |
+| 输入 | 板级：`boards.json` + `board_ocr/<stem>.board_ocr.json` |
+| 输入 | 行级：`ocr.json` + `lines.json` |
+| 输入 | `lexicon/terms.zh.json`、`lexicon/normalize.zh.json`、`steps/02_asr/hotwords-default.txt` |
+| 输出 | `fuse.json` —— 成品，按节分块，可直喂下游 |
+| 输出 | `fuse.audit.json` —— 原文 / 纠正 / 证据 / 夹紧 / LLM 调用 |
+| 输出 | `tune.json`、`tune_report.txt`、`refine_report.txt` |
+| 可选 | `--apply` → `asr.guard.json`、`ocr.guard.json`、`board_ocr_guard/*.board_ocr.json`（原文件不动） |
+
+## 怎么跑
+
+```bash
+source ~/ChallengeCup/env.sh
+cd ~/ChallengeCup/Lecture2Tex
+
+# 先看输入识别到了什么（不调模型）
+$PY steps/05_refine/tune_ocr_asr.py data/1 --inspect
+
+# 离线确定性路径：L2+L3 对齐 + L4 代码装配（不调 LLM）
+$PY steps/05_refine/tune_ocr_asr.py data/1 --no-llm
+
+# 用本地 llama-server（先确保 8080 健康）
+$PY steps/05_refine/tune_ocr_asr.py data/1 --profile local --apply
+
+# 用任意 OpenAI 兼容云端
+FUSE_LLM_BASE_URL=... FUSE_LLM_MODEL=... FUSE_LLM_API_KEY=... \
+  $PY steps/05_refine/tune_ocr_asr.py data/1 --profile api
+
+# 分层调试
+$PY steps/05_refine/tune_ocr_asr.py data/1 --stop-after align
+$PY steps/05_refine/tune_ocr_asr.py data/1 --limit-sections 2 --profile stub
+
+# 词库自检 / 单测
+$PY steps/05_refine/tune_ocr_asr.py data/1 --check-lexicon
+$PY -m unittest discover -s steps/05_refine/tests -t steps/05_refine
+```
+
+`--profile stub` 会保留 L2–L4 全部代码路径，但模型返回空结果，于是走确定性回退；
+它适合在没有 llama-server 时验收 schema 和时间装配。
+
+接进整条链路时用 `REFINE=1`（默认关，失败也不会拖垮档1/档2）：
+
+```bash
+REFINE=1 REFINE_PROFILE=stub ./run.sh data/1 1.mp4
+REFINE=1 REFINE_PROFILE=local ./run.sh data/1 1.mp4
+```
+
+## 时间质量阶梯
+
+| 值 | 含义 |
+|---|---|
+| `phrase` | 夹紧到证据句内的短语窗口（最好） |
+| `unit` | 只到证据单元级（误差约一句） |
+| `interpolated` | 无直接证据，用相邻行锚点插值 |
+| `board_only` | 只有板时间窗，行级时刻未知 |
+| `unknown` | 连板时间戳都没有（`t_done=None`），绝不当 0 |
+
+同一块板内行时间必须非递减；违背会夹紧并写 `line_time_conflict` 警告。
+
+## 与旧精筛的关系
+
+旧精筛（水印 / 播放器 UI / 包含式重复判据，就地改写 `lines.json` / `ocr.json`）
+整目录归档在 `archive/refine_lines.py` 与 `archive/refine_lines_README.md`。
+本步不再做精筛；它在整板采集 / OCR 之后运行。
+
+## 多类型数学回归
+
+```bash
+python eval/make_math_fixtures.py data/math_cases_1018
+python steps/05_refine/tune_ocr_asr.py data/math_cases_1018 --no-llm
+python eval/fuse_eval.py data/math_cases_1018
+```
+
+当前样本覆盖：映射符号、量词、分数、上标、反函数、集合、希腊字母、极限、
+求和、矩阵、分段函数、中英混排、积分、根号。确定性路径实测 **14/14 对齐、
+13/13 公式保真**；本地 Qwen3-8B 同样 14/14。失败项会由
+`eval/fuse_eval.py` 逐条列出，不再靠肉眼看 `fuse.json`。

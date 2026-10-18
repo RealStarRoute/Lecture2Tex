@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "updated": "2026-10-15",
+  "note": "词级纠错表（本文件是唯一真源，人工维护）。correct=本课应出现的正确写法；wrong=已知错形。只有 apply=true 且误形长度 >= min_len 的条目才会被 --apply 自动替换；缺省只报告。",
+  "field_help": {
+    "correct": "正确写法",
+    "wrong": "已知错形列表（词级，不要放单字，除非把 apply 设为 false）",
+    "category": "term_mishear（同音/近音选错字）| ocr_misread（OCR 固有误识）| notation（记号不统一）",
+    "scope": "asr | ocr | both",
+    "apply": "是否允许 --apply 自动替换（默认缺省即 false）",
+    "min_len": "误形最小长度保护：len(wrong) < min_len 时一律不自动替换",
+    "severity": "high | medium | low",
+    "avoid_math": "默认 true：$...$ / \\(...\\) / \\[...\\] 区间内不动手",
+    "note": "为什么这么定（要能追溯到实测证据）",
+    "source": "证据出处"
+  },
+  "terms": [
+    {
+      "correct": "原像",
+      "wrong": ["原相", "原向", "原象"],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": true,
+      "min_len": 2,
+      "severity": "high",
+      "note": "experience.md §7.8：原像 被 100% 修对前是 0% 召回；热词表核对.md §3 指出「原象」是错写法，加进热词表反而会把 ASR 推向错处。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS + 热词表核对.md §3"
+    },
+    {
+      "correct": "映射",
+      "wrong": ["影射"],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": true,
+      "min_len": 2,
+      "severity": "high",
+      "note": "experience.md §7.8：不加热词时实测错成「影射」15 次；只差声调，是纯粹选字错。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS"
+    },
+    {
+      "correct": "定义域",
+      "wrong": ["定义语", "定意域"],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": true,
+      "min_len": 2,
+      "severity": "high",
+      "note": "同音字选错（dìngyìyù / dìngyìyǔ 只差声调）。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS"
+    },
+    {
+      "correct": "值域",
+      "wrong": ["直语", "直域", "值语"],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": true,
+      "min_len": 2,
+      "severity": "high",
+      "note": "同音字选错（zhíyù / zhíyǔ）。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS"
+    },
+    {
+      "correct": "对应法则",
+      "wrong": ["对应发则"],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": true,
+      "min_len": 2,
+      "severity": "medium",
+      "note": "「法则」被听成「发则」。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS"
+    },
+    {
+      "correct": "专升本",
+      "wrong": ["专业本", "专生本"],
+      "category": "term_mishear",
+      "scope": "asr",
+      "apply": true,
+      "min_len": 2,
+      "severity": "low",
+      "note": "近音；只出现在课程背景介绍里，改了不影响数学内容。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS"
+    },
+    {
+      "correct": "线性代数",
+      "wrong": ["现代数", "线性带数"],
+      "category": "term_mishear",
+      "scope": "asr",
+      "apply": true,
+      "min_len": 2,
+      "severity": "low",
+      "note": "课程名被听错。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS"
+    },
+    {
+      "correct": "像",
+      "wrong": ["相", "向"],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": false,
+      "min_len": 2,
+      "severity": "medium",
+      "note": "⚠️ 单字条目，故意只报告不替换：相似矩阵 / 相关变化率 / 相对误差 里的「相」都是对的。eval/asr_terms.py 里记着这条映射，但它在自由文本上直接替换会造成大面积误伤，所以这里用 min_len=2 把它挡在 --apply 之外。",
+      "source": "eval/asr_terms.py:DEFAULT_TERMS（人工加护栏）"
+    },
+    {
+      "correct": "2.0版",
+      "wrong": ["2.0 片反", "2.0片反", "片反"],
+      "category": "ocr_misread",
+      "scope": "ocr",
+      "apply": true,
+      "min_len": 2,
+      "severity": "high",
+      "note": "OCR 固有偏差：4.mp4 与 5.mp4 都把板书标题里的「2.0版」读成「2.0 片反」，两个视频一字不差。可复现 ⇒ 值得进词库。",
+      "source": "experience.md（步骤 3 实测记录）/ steps/03_ocr/README.md 常见坑"
+    }
+  ]
+}

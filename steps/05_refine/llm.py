@@ -1,0 +1,207 @@
+r"""llm.py — one OpenAI-compatible client for local llama-server and cloud APIs.
+
+Only ids and text cross the model boundary.  Timestamps are assembled in
+``fuse.py`` from ids; the model is never asked to write a number of seconds.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+PROFILES = HERE / "profiles.json"
+PROMPTS = HERE / "prompts"
+
+
+def load_profiles(path: str | Path | None = None) -> dict:
+    p = Path(path) if path else PROFILES
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def render_prompt(path: Path, values: dict[str, str]) -> tuple[str, str]:
+    text = path.read_text(encoding="utf-8")
+    if "===SYSTEM===" in text and "===USER===" in text:
+        system, user = text.split("===SYSTEM===", 1)[1].split("===USER===", 1)
+    else:
+        system, user = "", text
+    for k, v in values.items():
+        system = system.replace("{{" + k + "}}", v)
+        user = user.replace("{{" + k + "}}", v)
+    return system.strip(), user.strip()
+
+
+def _extract_json(text: str) -> Any:
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
+    a, b = s.find("{"), s.rfind("}")
+    if a >= 0 and b > a:
+        try:
+            return json.loads(s[a:b + 1])
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+@dataclass
+class LlmConfig:
+    profile: str = "stub"
+    base_url: str = ""
+    model: str = "stub"
+    api_key: str = ""
+    timeout: float = 120.0
+    temperature: float = 0.0
+    max_tokens: int = 4096
+    enable_thinking: bool = False
+    send_template_kwargs: bool = True
+    retries: int = 1
+
+
+class StubClient:
+    """Deterministic offline profile: keeps the algorithm path, skips the model."""
+
+    name = "stub"
+
+    def __init__(self, config: LlmConfig | None = None):
+        self.config = config or LlmConfig()
+        self.calls: list[dict] = []
+
+    def select_units(self, payload: dict) -> dict | None:
+        self.calls.append({"kind": "align", "payload": payload, "response": {}})
+        return {}
+
+    def integrate_section(self, payload: dict) -> dict | None:
+        self.calls.append({"kind": "fuse", "payload": payload, "response": {}})
+        return {}
+
+
+class LlmClient:
+    name = "llm"
+
+    def __init__(self, config: LlmConfig):
+        self.config = config
+        self.calls: list[dict] = []
+        self.usage = {"prompt_tokens": 0, "completion_tokens": 0,
+                      "total_tokens": 0, "calls": 0}
+
+    def _endpoint(self) -> str:
+        base = self.config.base_url.rstrip("/")
+        if base.endswith("/v1"):
+            return base + "/chat/completions"
+        return base + "/v1/chat/completions"
+
+    def health(self) -> bool:
+        base = self.config.base_url.rstrip("/")
+        url = (base if base.endswith("/v1") else base + "/v1")
+        url = url[:-3] + "/health" if url.endswith("/v1") else url + "/health"
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                return resp.status == 200
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+
+    def chat(self, system: str, user: str) -> str | None:
+        body = {
+            "model": self.config.model,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+        }
+        if self.config.enable_thinking is False and self.config.send_template_kwargs:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = "Bearer " + self.config.api_key
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        last = ""
+        for attempt in range(self.config.retries + 1):
+            req = urllib.request.Request(self._endpoint(), data=data, headers=headers,
+                                         method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+                    doc = json.loads(resp.read().decode("utf-8"))
+                msg = doc["choices"][0]["message"]
+                u = doc.get("usage") or {}
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    try:
+                        self.usage[key] += int(u.get(key, 0) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                self.usage["calls"] += 1
+                content = (msg.get("content") or "").strip()
+                if not content and msg.get("reasoning_content"):
+                    content = str(msg["reasoning_content"]).strip()
+                self.calls.append({"kind": "chat", "attempt": attempt,
+                                   "system": system, "user": user,
+                                   "response": content, "usage": u})
+                return content
+            except (urllib.error.URLError, urllib.error.HTTPError, KeyError,
+                    json.JSONDecodeError, TimeoutError, OSError) as exc:
+                last = f"{type(exc).__name__}: {exc}"
+                self.calls.append({"kind": "chat", "attempt": attempt,
+                                   "system": system, "user": user,
+                                   "error": last})
+        return None
+
+    def _ask_json(self, prompt_name: str, values: dict[str, str]) -> Any:
+        system, user = render_prompt(PROMPTS / prompt_name, values)
+        txt = self.chat(system, user)
+        if txt is None:
+            return None
+        return _extract_json(txt)
+
+    def select_units(self, payload: dict) -> dict | None:
+        raw = self._ask_json("align.md", {
+            "section_json": json.dumps(payload.get("section", {}), ensure_ascii=False, indent=2),
+            "lines_json": json.dumps(payload.get("lines", []), ensure_ascii=False, indent=2),
+            "units_json": json.dumps(payload.get("units", []), ensure_ascii=False, indent=2),
+        })
+        return raw if isinstance(raw, dict) else None
+
+    def integrate_section(self, payload: dict) -> dict | None:
+        raw = self._ask_json("fuse.md", {
+            "section_json": json.dumps(payload.get("section", {}), ensure_ascii=False, indent=2),
+            "evidence_json": json.dumps(payload.get("evidence", []), ensure_ascii=False, indent=2),
+        })
+        return raw if isinstance(raw, dict) else None
+
+
+def make_client(profile: str, base_url: str | None = None, model: str | None = None,
+                api_key: str | None = None, timeout: float | None = None,
+                max_tokens: int | None = None,
+                enable_thinking: bool | None = None) -> Any:
+    if profile in ("none", "off", "no-llm"):
+        return None
+    cfg = LlmConfig(profile=profile)
+    if profile in ("stub", "mock"):
+        return StubClient(cfg)
+    profiles = load_profiles().get("profiles", {})
+    p = profiles.get(profile, {})
+    cfg.base_url = base_url or os.environ.get(p.get("base_url_env", ""), "") or p.get("base_url", "")
+    cfg.model = model or os.environ.get(p.get("model_env", ""), "") or p.get("model", "")
+    key_env = p.get("api_key_env", "")
+    cfg.api_key = api_key or (os.environ.get(key_env, "") if key_env else "")
+    cfg.send_template_kwargs = bool(p.get("send_template_kwargs", profile == "local"))
+    if timeout is not None:
+        cfg.timeout = timeout
+    if max_tokens is not None:
+        cfg.max_tokens = max_tokens
+    if enable_thinking is not None:
+        cfg.enable_thinking = enable_thinking
+    if not cfg.base_url:
+        raise ValueError(f"profile {profile} has no base_url (set its env var or --base-url)")
+    if not cfg.model:
+        raise ValueError(f"profile {profile} has no model (set --model)")
+    return LlmClient(cfg)

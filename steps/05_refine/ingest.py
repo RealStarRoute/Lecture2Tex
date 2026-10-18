@@ -1,0 +1,607 @@
+r"""io.py — L2: normalize ASR / board-level / line-level OCR into a common model.
+
+The upstream schemas are still moving, so field names go through aliases.  The
+two supported OCR shapes are:
+
+* new: ``boards.json`` + ``board_ocr/<stem>.board_ocr.json``
+* old: ``ocr.json`` + ``lines.json``
+
+A missing timestamp stays ``None``; it is never turned into 0.0.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+ASR_LIST_KEYS = ("segments", "items", "sentences", "utterances", "results",
+                 "result", "words", "transcription", "data")
+ASR_TEXT_KEYS = ("text", "sentence", "transcript", "content", "utterance")
+ASR_START_KEYS = ("start", "start_time", "t_start", "begin", "from")
+ASR_END_KEYS = ("end", "end_time", "t_end", "stop", "to")
+OCR_TEXT_KEYS = ("latex", "ocr_text", "text", "content", "sentence")
+OCR_TIME_KEYS = ("t_picked", "t_first", "t_done", "t", "time", "timestamp",
+                 "t_last", "t_start")
+OCR_BBOX_KEYS = ("bbox_native", "bbox", "box", "rect")
+OCR_BOARD_KEYS = ("board", "board_id", "panel", "board_image", "image")
+_SENT_END = tuple("。！？!?；;…")
+
+
+class InputError(RuntimeError):
+    pass
+
+
+def _first(d: dict, keys: Iterable[str]) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+def _as_float(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _bbox(v: Any) -> list[float] | None:
+    if not isinstance(v, (list, tuple)) or len(v) < 4:
+        return None
+    try:
+        return [float(x) for x in v[:4]]
+    except (TypeError, ValueError):
+        return None
+
+
+def _iter_dict_lists(obj: Any, path: str = "") -> Iterator[tuple[str, list]]:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{path}.{k}" if path else str(k)
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                yield p, v
+            else:
+                yield from _iter_dict_lists(v, p)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _iter_dict_lists(v, f"{path}[{i}]")
+
+
+def _find_asr_segments(doc: Any) -> tuple[list[dict], str]:
+    if isinstance(doc, list):
+        return [x for x in doc if isinstance(x, dict)], ""
+    if not isinstance(doc, dict):
+        raise InputError("ASR JSON top level is neither object nor list")
+    for key in ASR_LIST_KEYS:
+        cur: Any = doc
+        for part in key.split("."):
+            cur = cur.get(part) if isinstance(cur, dict) else None
+            if cur is None:
+                break
+        if isinstance(cur, list) and any(isinstance(x, dict) for x in cur):
+            return [x for x in cur if isinstance(x, dict)], key
+    for path, arr in _iter_dict_lists(doc):
+        if not arr:
+            continue
+        sample = arr[0]
+        has_text = any(k in sample for k in ASR_TEXT_KEYS)
+        has_time = any(k in sample for k in ASR_START_KEYS + ASR_END_KEYS)
+        if has_text and has_time:
+            return [x for x in arr if isinstance(x, dict)], path
+    raise InputError("no ASR segment list with text + start/end found")
+
+
+def _join_texts(texts: list[str]) -> str:
+    out = ""
+    for raw in texts:
+        t = raw.strip()
+        if not t:
+            continue
+        if out and re.search(r"[A-Za-z0-9]$", out) and re.match(r"[A-Za-z0-9]", t):
+            out += " "
+        out += t
+    return out
+
+
+@dataclass
+class AsrItem:
+    idx: int
+    start: float
+    end: float
+    text: str
+    path: str = ""
+
+    def to_dict(self) -> dict:
+        return {"id": f"a{self.idx:05d}", "start": round(self.start, 3),
+                "end": round(self.end, 3), "text": self.text, "path": self.path}
+
+
+@dataclass
+class AsrUnit:
+    id: str
+    start: float
+    end: float
+    text: str
+    item_ids: list[int]
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "start": round(self.start, 3),
+                "end": round(self.end, 3), "text": self.text,
+                "item_ids": self.item_ids}
+
+
+@dataclass
+class OcrLine:
+    key: str
+    text: str
+    latex: str | None
+    t: float | None
+    t_source: str
+    board: str | None
+    board_key: str | None
+    bbox: list[float] | None
+    kind: str | None
+    needs_review: bool
+    raw_path: str
+
+    @property
+    def is_formula(self) -> bool:
+        # ``text`` 里可能只是混排（例如「例1 设 f(x)=x^2+1」），不能仅凭
+        # 出现 ``^`` / ``=`` 就判成纯公式——那会把中文整段塞进数学模式。
+        return bool(self.latex) or self.kind == "formula"
+
+    def to_dict(self) -> dict:
+        return {"key": self.key, "text": self.text, "latex": self.latex,
+                "t": None if self.t is None else round(self.t, 3),
+                "t_source": self.t_source, "board": self.board,
+                "board_key": self.board_key, "bbox": self.bbox,
+                "kind": self.kind, "needs_review": self.needs_review,
+                "is_formula": self.is_formula, "raw_path": self.raw_path}
+
+
+@dataclass
+class BoardInfo:
+    key: str
+    image: str
+    t_start: float | None
+    t_done: float | None
+    lines: list[OcrLine] = field(default_factory=list)
+    raw_path: str = ""
+
+    def to_dict(self) -> dict:
+        return {"key": self.key, "image": self.image,
+                "t_start": self.t_start, "t_done": self.t_done,
+                "n_lines": len(self.lines), "raw_path": self.raw_path}
+
+
+@dataclass
+class Section:
+    id: int
+    title: str
+    t_start: float
+    t_end: float
+    lines: list[OcrLine]
+    boards: list[str]
+    unknown_time: bool = False
+    backtrack: float = 2.0
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "title": self.title,
+                "t_start": round(self.t_start, 3),
+                "t_end": round(self.t_end, 3), "boards": self.boards,
+                "unknown_time": self.unknown_time,
+                "backtrack": self.backtrack, "n_lines": len(self.lines)}
+
+
+@dataclass
+class InputBundle:
+    workdir: Path
+    duration: float
+    asr_items: list[AsrItem]
+    asr_units: list[AsrUnit]
+    asr_granularity: str
+    boards: list[BoardInfo]
+    lines: list[OcrLine]
+    sections: list[Section]
+    source_paths: dict[str, str]
+    raw_asr: Any
+    raw_ocr: Any
+    warnings: list[dict] = field(default_factory=list)
+    asr_list_path: str = ""
+
+
+def _warn(warnings: list[dict], code: str, detail: str, **extra: Any) -> None:
+    w = {"level": "warn", "code": code, "detail": detail}
+    w.update(extra)
+    warnings.append(w)
+
+
+def _make_unit(items: list[AsrItem]) -> AsrUnit:
+    return AsrUnit(id="", start=items[0].start, end=items[-1].end,
+                   text=_join_texts([x.text for x in items]),
+                   item_ids=[x.idx for x in items])
+
+
+def normalize_asr(doc: Any) -> tuple[list[AsrItem], list[AsrUnit], str, float,
+                                     list[dict], str]:
+    warnings: list[dict] = []
+    segs, list_path = _find_asr_segments(doc)
+    rows: list[list[Any]] = []
+    for i, seg in enumerate(segs):
+        rows.append([i, _as_float(_first(seg, ASR_START_KEYS)),
+                     _as_float(_first(seg, ASR_END_KEYS)),
+                     str(_first(seg, ASR_TEXT_KEYS) or "").strip(),
+                     f"{list_path}[{i}]" if list_path else f"[{i}]"])
+    for j, row in enumerate(rows):
+        if row[2] is None:
+            nxt = next((r[1] for r in rows[j + 1:] if r[1] is not None), None)
+            s = row[1]
+            row[2] = nxt if nxt is not None and (s is None or nxt > s) else (
+                s + 2.0 if s is not None else None)
+            if row[2] is None:
+                _warn(warnings, "asr_missing_end", f"{row[4]} has no usable end")
+    rows = [r for r in rows if r[2] is not None]
+    rows.sort(key=lambda r: (r[2], r[0]))
+    items: list[AsrItem] = []
+    prev_end = 0.0
+    for _, s, e, text, path in rows:
+        if s is None:
+            s = prev_end
+        if s > e:
+            _warn(warnings, "asr_start_after_end", f"{path} start>end, swapped", path=path)
+            s, e = e, s
+        s = max(0.0, s)
+        if not text:
+            _warn(warnings, "asr_empty_text", f"{path} empty, skipped", path=path)
+            continue
+        if s + 1e-9 < prev_end:
+            _warn(warnings, "asr_overlap", f"{path} overlaps previous segment", path=path)
+        items.append(AsrItem(len(items) + 1, s, e, text, path))
+        prev_end = max(prev_end, e)
+    if not items:
+        raise InputError("ASR has no non-empty usable segments")
+    avg_dur = sum(x.end - x.start for x in items) / len(items)
+    avg_chars = sum(len(x.text) for x in items) / len(items)
+    punct = sum(x.text.rstrip().endswith(_SENT_END) for x in items) / len(items)
+    granularity = "fragment" if (avg_dur < 3.0 or avg_chars < 8 or punct < 0.25) else "sentence"
+    units: list[AsrUnit] = []
+    if granularity == "sentence":
+        for it in items:
+            units.append(AsrUnit(f"u{len(units)+1:04d}", it.start, it.end, it.text, [it.idx]))
+    else:
+        cur: list[AsrItem] = []
+        for it in items:
+            if cur:
+                gap = it.start - cur[-1].end
+                span = it.end - cur[0].start
+                chars = sum(len(x.text) for x in cur)
+                if gap > 1.5 or span >= 15.0 or chars >= 60 or len(cur) >= 12:
+                    units.append(_make_unit(cur))
+                    cur = []
+            cur.append(it)
+            if it.text.rstrip().endswith(_SENT_END) and len(it.text.strip()) >= 6:
+                units.append(_make_unit(cur))
+                cur = []
+        if cur:
+            units.append(_make_unit(cur))
+    for i, u in enumerate(units, 1):
+        u.id = f"u{i:04d}"
+    duration = _as_float(doc.get("duration") if isinstance(doc, dict) else None)
+    if duration is None or duration <= 0:
+        duration = max(x.end for x in items)
+    return items, units, granularity, float(duration), warnings, list_path
+
+
+def _ocr_time(d: dict) -> tuple[float | None, str]:
+    for k in OCR_TIME_KEYS:
+        if k in d and d[k] is not None:
+            v = _as_float(d[k])
+            if v is not None:
+                return v, k
+    return None, ""
+
+
+def _ocr_text(d: dict) -> tuple[str, str | None]:
+    latex = d.get("latex")
+    if isinstance(latex, str) and latex.strip():
+        return latex.strip(), latex.strip()
+    for k in OCR_TEXT_KEYS:
+        v = d.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip(), None
+    return "", None
+
+
+def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
+                  t_source: str, prefix: str) -> list[OcrLine]:
+    regions = (doc.get("regions") or doc.get("lines") or []) if isinstance(doc, dict) else (
+        doc if isinstance(doc, list) else [])
+    out: list[OcrLine] = []
+    for i, r in enumerate(regions):
+        if not isinstance(r, dict):
+            continue
+        text, latex = _ocr_text(r)
+        if not text:
+            continue
+        out.append(OcrLine(
+            key=f"{prefix}{i+1:03d}", text=text, latex=latex, t=board_t,
+            t_source=t_source, board=board.image, board_key=board.key,
+            bbox=_bbox(_first(r, OCR_BBOX_KEYS)), kind=r.get("kind"),
+            needs_review=bool(r.get("needs_review")),
+            raw_path=f"{board.raw_path}:regions[{i}]"))
+    if any(x.bbox for x in out):
+        out.sort(key=lambda x: ((x.bbox or [0, 1e12])[1], (x.bbox or [1e12, 0])[0]))
+    return out
+
+
+def _find_board_ocr_file(workdir: Path, image: str,
+                         board_ocr_dir: Path | None) -> Path | None:
+    stem = Path(image).stem
+    cands: list[Path] = []
+    if board_ocr_dir is not None:
+        cands += [board_ocr_dir / f"{stem}.board_ocr.json",
+                  board_ocr_dir / f"{image}.json", board_ocr_dir / f"{stem}.json"]
+    cands += [workdir / "board_ocr" / f"{stem}.board_ocr.json",
+              workdir / f"{stem}.board_ocr.json"]
+    return next((p for p in cands if p.exists()), None)
+
+
+def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
+                 warnings: list[dict]) -> tuple[list[BoardInfo], list[OcrLine]]:
+    raw = boards_doc.get("boards") if isinstance(boards_doc, dict) else boards_doc
+    if not isinstance(raw, list):
+        raise InputError("boards.json has no boards list")
+    boards: list[BoardInfo] = []
+    lines: list[OcrLine] = []
+    for bi, b in enumerate(raw):
+        if not isinstance(b, dict):
+            continue
+        image = str(b.get("image") or b.get("file") or b.get("name") or f"board_{bi+1}.png")
+        t_done = _as_float(b.get("t_done"))
+        t_start = _as_float(b.get("t_start"))
+        t_src = "board.t_done" if t_done is not None else ""
+        if t_done is None:
+            for key, src in (("t_picked", "board.t_picked"), ("t_last", "board.t_last"),
+                             ("t", "board.t"), ("time", "board.time")):
+                if b.get(key) is not None:
+                    t_done = _as_float(b.get(key))
+                    t_src = src if t_done is not None else ""
+                    if t_done is not None:
+                        break
+        board = BoardInfo(f"B{bi+1:03d}", image, t_start, t_done,
+                          raw_path=str(workdir / "boards.json"))
+        oc = _find_board_ocr_file(workdir, image, board_ocr_dir)
+        if oc is None:
+            _warn(warnings, "board_ocr_missing", f"board {image} has no OCR result", board=image)
+        else:
+            try:
+                doc = json.loads(oc.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                _warn(warnings, "board_ocr_unreadable", f"{oc}: {exc}", board=image)
+                doc = {}
+            board.raw_path = str(oc)
+            board.lines = _region_lines(doc, board, t_done, t_src, f"{board.key}L")
+            lines.extend(board.lines)
+        if t_done is None:
+            _warn(warnings, "board_time_unknown", f"board {image} has no t_done", board=image)
+        boards.append(board)
+    boards.sort(key=lambda x: (x.t_done is None, x.t_done or 0.0, x.key))
+    return boards, lines
+
+
+def _load_line_ocr(workdir: Path, ocr_doc: Any,
+                   lines_doc: Any | None) -> tuple[list[BoardInfo], list[OcrLine]]:
+    rows = ocr_doc.get("lines") if isinstance(ocr_doc, dict) else ocr_doc
+    if not isinstance(rows, list):
+        raise InputError("ocr.json has no lines list")
+    geom: dict[Any, dict] = {}
+    if isinstance(lines_doc, dict) and isinstance(lines_doc.get("lines"), list):
+        geom = {r.get("id"): r for r in lines_doc["lines"] if isinstance(r, dict)}
+    elif isinstance(lines_doc, list):
+        geom = {r.get("id"): r for r in lines_doc if isinstance(r, dict)}
+    board_times: dict[str, float] = {}
+    if isinstance(ocr_doc, dict) and isinstance(ocr_doc.get("boards"), list):
+        for b in ocr_doc["boards"]:
+            if isinstance(b, dict):
+                name = str(b.get("image") or b.get("name") or b.get("id") or "")
+                tv = _as_float(_first(b, ("t_done", "t", "time")))
+                if name and tv is not None:
+                    board_times[name] = tv
+    out: list[OcrLine] = []
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict) or r.get("keep") is False:
+            continue
+        text, latex = _ocr_text(r)
+        if not text:
+            continue
+        g = geom.get(r.get("id"), {})
+        t, src = _ocr_time(r)
+        if t is None:
+            t, src = _ocr_time(g)
+        board = _first(r, OCR_BOARD_KEYS) or _first(g, OCR_BOARD_KEYS)
+        board = str(board) if board is not None else None
+        if t is None and board in board_times:
+            t, src = board_times[board], "board.t"
+        out.append(OcrLine(
+            key=f"L{r.get('id', i+1)}", text=text, latex=latex, t=t,
+            t_source=src, board=board, board_key=board,
+            bbox=_bbox(_first(r, OCR_BBOX_KEYS)) or _bbox(_first(g, OCR_BBOX_KEYS)),
+            kind=r.get("kind"), needs_review=bool(r.get("needs_review")),
+            raw_path=f"ocr.json:lines[{i}]"))
+    if not out:
+        raise InputError("OCR has no non-empty lines")
+    out.sort(key=lambda x: (x.t is None, x.t or 0.0, x.key))
+    boards: list[BoardInfo] = []
+    seen: dict[str, BoardInfo] = {}
+    for ln in out:
+        bkey = ln.board or "ALL"
+        if bkey not in seen:
+            seen[bkey] = BoardInfo(bkey, bkey, None, None, raw_path=str(workdir / "ocr.json"))
+            boards.append(seen[bkey])
+        seen[bkey].lines.append(ln)
+        ln.board_key = bkey
+    return boards, out
+
+
+def _looks_like_title(text: str) -> bool:
+    s = text.strip()
+    if not s or len(s) > 40:
+        return False
+    # 「例1 设 f(x)=…」这类标题本身带公式，不能因为出现 = 就否掉。
+    if re.match(r"^(例\s*\d|例题|练习|证明|小结|第[一二三四五六七八九十\d]+[节章讲])", s):
+        return True
+    if re.search(r"[=<>]|\\[A-Za-z]+|\$", s):
+        return False
+    if s.endswith(("：", ":")):
+        return True
+    return bool(re.search(r"(定义|定理|性质|例题|小结|引理|推论|第[一二三四五六七八九十\d]+[节章讲])", s))
+
+
+def _section_title(lines: list[OcrLine], idx: int) -> str:
+    for ln in lines:
+        if _looks_like_title(ln.text):
+            return ln.text.strip().rstrip("：:")
+    return f"第{idx}节"
+
+
+def _section_from_lines(lines: list[OcrLine], idx: int, duration: float) -> Section:
+    ts = [x.t for x in lines if x.t is not None]
+    t0 = min(ts) if ts else duration
+    t1 = (max(ts) if ts else duration) + 5.0
+    return Section(idx, _section_title(lines, idx), t0, max(t0, min(t1, duration)),
+                   list(lines), sorted({x.board for x in lines if x.board}), not ts,
+                   backtrack=60.0)
+
+
+def group_sections(boards: list[BoardInfo], lines: list[OcrLine], duration: float,
+                   lookahead: float = 5.0) -> list[Section]:
+    sections: list[Section] = []
+    if (boards and any(b.lines for b in boards)
+            and any(b.t_done is not None or b.t_start is not None for b in boards)):
+        bs = sorted(boards, key=lambda b: (b.t_done is None, b.t_done or 0.0, b.key))
+        for i, b in enumerate(bs):
+            if not b.lines:
+                continue
+            prev = next((x.t_done for x in reversed(bs[:i]) if x.t_done is not None), None)
+            if b.t_done is None:
+                t0 = t1 = duration
+                unknown = True
+            else:
+                t0 = prev if prev is not None else (b.t_start or 0.0)
+                nxt = next((x.t_done for x in bs[i+1:] if x.t_done is not None), None)
+                t1 = b.t_done + lookahead
+                if nxt is not None:
+                    t1 = min(t1, nxt)
+                t1 = max(t0, min(t1, duration))
+                unknown = False
+            sections.append(Section(len(sections)+1, _section_title(b.lines, len(sections)+1),
+                                    float(t0), float(t1), list(b.lines), [b.image], unknown))
+        return sections
+    ordered = sorted(lines, key=lambda x: (x.t is None, x.t or 0.0, x.key))
+    cur: list[OcrLine] = []
+    for ln in ordered:
+        if cur:
+            prev_t = next((x.t for x in reversed(cur) if x.t is not None), None)
+            gap = (ln.t - prev_t) if (ln.t is not None and prev_t is not None) else 0.0
+            if gap > 90.0 or (_looks_like_title(ln.text) and len(cur) >= 2):
+                sections.append(_section_from_lines(cur, len(sections)+1, duration))
+                cur = []
+        cur.append(ln)
+    if cur:
+        sections.append(_section_from_lines(cur, len(sections)+1, duration))
+    return sections
+
+
+def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
+                ocr_path: str | Path | None = None,
+                board_ocr_dir: str | Path | None = None,
+                lines_path: str | Path | None = None,
+                lookahead: float = 5.0) -> InputBundle:
+    wd = Path(workdir)
+    if not wd.is_dir():
+        raise InputError(f"workdir not found: {wd}")
+    ap = Path(asr_path) if asr_path else wd / "asr.json"
+    if not ap.exists():
+        raise InputError(f"ASR not found: {ap}")
+    raw_asr = json.loads(ap.read_text(encoding="utf-8"))
+    items, units, gran, duration, warnings, list_path = normalize_asr(raw_asr)
+    boards: list[BoardInfo] = []
+    lines: list[OcrLine] = []
+    source_paths = {"asr": str(ap)}
+    op = Path(ocr_path) if ocr_path else wd / "ocr.json"
+    bp = wd / "boards.json"
+    bod = Path(board_ocr_dir) if board_ocr_dir else wd / "board_ocr"
+    if op.exists():
+        raw_ocr = json.loads(op.read_text(encoding="utf-8"))
+        source_paths["ocr"] = str(op)
+        lp = Path(lines_path) if lines_path else wd / "lines.json"
+        lines_doc = json.loads(lp.read_text(encoding="utf-8")) if lp.exists() else None
+        boards, lines = _load_line_ocr(wd, raw_ocr, lines_doc)
+    elif bp.exists():
+        raw_ocr = json.loads(bp.read_text(encoding="utf-8"))
+        source_paths["boards"] = str(bp)
+        board_docs = []
+        for b in raw_ocr.get("boards", []) if isinstance(raw_ocr, dict) else []:
+            f = _find_board_ocr_file(wd, str(b.get("image", "")), bod)
+            if f is not None:
+                try:
+                    board_docs.append(json.loads(f.read_text(encoding="utf-8")))
+                except (OSError, json.JSONDecodeError):
+                    pass
+        raw_ocr = {"boards": raw_ocr.get("boards", []) if isinstance(raw_ocr, dict) else [],
+                   "board_ocr": board_docs}
+        boards, lines = _load_boards(wd, raw_ocr, bod, warnings)
+    elif bod.is_dir():
+        for f in sorted(bod.glob("*.board_ocr.json")):
+            b = BoardInfo(f"B{len(boards)+1:03d}",
+                          f.name.replace(".board_ocr.json", ".png"), None, None, raw_path=str(f))
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                _warn(warnings, "board_ocr_unreadable", f"{f}: {exc}", board=b.image)
+                doc = {}
+            b.lines = _region_lines(doc, b, None, "", f"{b.key}L")
+            _warn(warnings, "board_time_unknown", f"board {b.image} has no boards.json", board=b.image)
+            boards.append(b)
+            lines.extend(b.lines)
+        source_paths["board_ocr"] = str(bod)
+        raw_ocr = {"boards": [], "board_ocr": []}
+    else:
+        raise InputError(f"OCR input not found: {op} / {bp} / {bod}")
+    if not lines:
+        raise InputError("no OCR lines loaded")
+    sections = group_sections(boards, lines, duration, lookahead=lookahead)
+    if not sections:
+        raise InputError("no sections produced")
+    bundle = InputBundle(wd, duration, items, units, gran, boards, lines, sections,
+                         source_paths, raw_asr, raw_ocr, warnings, list_path)
+    unknown = [x for x in lines if x.t is None]
+    if unknown:
+        _warn(bundle.warnings, "ocr_time_unknown",
+              f"{len(unknown)} OCR lines have no timestamp", count=len(unknown))
+    for b in boards:
+        if not b.lines:
+            _warn(bundle.warnings, "board_without_lines", f"board {b.image} has no OCR lines",
+                  board=b.image)
+    return bundle
+
+
+def inspect(bundle: InputBundle) -> dict:
+    return {
+        "workdir": str(bundle.workdir),
+        "source": bundle.source_paths,
+        "asr": {"list_path": bundle.asr_list_path, "granularity": bundle.asr_granularity,
+                "n_items": len(bundle.asr_items), "n_units": len(bundle.asr_units),
+                "first_items": [x.to_dict() for x in bundle.asr_items[:5]],
+                "first_units": [x.to_dict() for x in bundle.asr_units[:3]]},
+        "ocr": {"n_boards": len(bundle.boards), "n_lines": len(bundle.lines),
+                "boards": [b.to_dict() for b in bundle.boards[:10]]},
+        "sections": [s.to_dict() for s in bundle.sections[:10]],
+        "warnings": bundle.warnings,
+    }

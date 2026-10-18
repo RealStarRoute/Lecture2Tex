@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "updated": "2026-10-15",
+  "note": "确定性归一与结构体检规则。这里只放「机器能判死」的东西；判断不了的留给词库和模型。",
+  "invisible_chars": ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"],
+  "space_chars": ["\u00a0", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u202f", "\u205f", "\u3000"],
+  "punct_mix_re": "[\\u4e00-\\u9fff][,;:!?]|[,;:!?][\\u4e00-\\u9fff]",
+  "confusables": [
+    {"chars": "×x", "note": "乘号与字母 x 混用（同一段数学里两种都出现才报）"},
+    {"chars": "−-–—", "note": "减号 / 连字符 / 长短破折号混用"},
+    {"chars": "·.", "note": "点乘与句点混用"},
+    {"chars": "µμ", "note": "微符号有两种码位：U+00B5 与 U+03BC"},
+    {"chars": "αa", "note": "希腊字母与拉丁同形字母"},
+    {"chars": "βB", "note": "希腊字母与拉丁同形字母"},
+    {"chars": "0O", "note": "零与字母 O"},
+    {"chars": "1lI", "note": "一、小写 L、大写 I"}
+  ],
+  "latex_whitelist": [
+    "frac", "dfrac", "tfrac", "sqrt", "lim", "limsup", "liminf", "varlimsup", "varliminf",
+    "sum", "prod", "int", "iint", "iiint", "oint", "partial", "nabla", "infty", "dots", "cdots", "vdots", "ddots",
+    "to", "rightarrow", "leftarrow", "Rightarrow", "Leftarrow", "Leftrightarrow", "mapsto", "hookrightarrow",
+    "subset", "subseteq", "supset", "supseteq", "in", "notin", "ni", "cup", "cap", "setminus", "emptyset", "varnothing",
+    "forall", "exists", "neg", "land", "lor", "implies", "iff",
+    "cdot", "times", "div", "pm", "mp", "ast", "circ", "oplus", "otimes",
+    "le", "leq", "ge", "geq", "ne", "neq", "approx", "equiv", "sim", "simeq", "propto", "ll", "gg", "prec", "succ",
+    "log", "ln", "lg", "exp", "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+    "sinh", "cosh", "tanh", "max", "min", "sup", "inf", "det", "dim", "ker", "deg", "gcd",
+    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta", "vartheta",
+    "iota", "kappa", "lambda", "mu", "nu", "xi", "pi", "rho", "sigma", "tau", "upsilon", "phi", "varphi",
+    "chi", "psi", "omega", "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Phi", "Psi", "Omega",
+    "left", "right", "big", "Big", "bigg", "Bigg", "quad", "qquad", "hspace", "vspace", "limits", "nolimits",
+    "text", "textbf", "textit", "mathrm", "mathbb", "mathcal", "mathbf", "mathit", "mathsf", "operatorname",
+    "bar", "hat", "tilde", "vec", "dot", "ddot", "overline", "underline", "widehat", "widetilde", "boxed",
+    "binom", "pmatrix", "bmatrix", "vmatrix", "matrix", "cases", "array", "aligned", "gathered", "split", "substack",
+    "begin", "end", "hline", "tag", "label", "ref", "not", "stackrel", "underset", "overset", "phantom"
+  ],
+  "soundalike_groups": [
+    "映影迎",
+    "域语玉欲预遇育",
+    "像相向象",
+    "原元源缘",
+    "则责泽",
+    "专砖转",
+    "代带戴待",
+    "数树属",
+    "对队",
+    "升生声",
+    "本苯",
+    "定订盯"
+  ]
+}
