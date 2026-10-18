@@ -87,11 +87,11 @@ REFINE=1 REFINE_PROFILE=local ./run.sh data/1 1.mp4
 主链也支持统一的 OCR/API 开关：
 
 ```bash
-./run.sh data/1 1.mp4 --OCRlocal  # 本地 OCR；互证默认保持离线 stub
-./run.sh data/1 1.mp4 --OCRapi    # API OCR + API 互证，共用 03_ocr/api_config.json
+./run.sh data/1 1.mp4             # 默认：整图 API OCR + API 互证
+./run.sh data/1 1.mp4 --OCRlocal  # 本地整图 OCR；互证默认保持离线 stub
 ```
 
-`--OCRapi` 会让第 ⑤ 步使用 `api` profile；仍可用 `REFINE_PROFILE` 显式
+默认入口会让第 ⑤ 步使用 `api` profile；仍可用 `REFINE_PROFILE` 显式
 覆盖。API profile 优先读取 `FUSE_LLM_*`，缺失时回退到 03_ocr 的
 `api_config.json` 和 `DEEPSEEK_*` 环境变量。
 

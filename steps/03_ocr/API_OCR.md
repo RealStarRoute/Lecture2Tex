@@ -4,9 +4,8 @@
 llmapi.paratera.com / `DeepSeek-V4.1-Flash`）、输出与 `ocr_lines.py`
 **同一个 ocr.json schema**，行级下游（`build_tex.py`）无感切换。
 
-> ⚠️ **2026-10-17 板级换代后**：主链第③步已换成整板的 `board_ocr.py`
-> （本地 PaddleOCR-VL），本分支暂不在 run.sh 里（见下节）。行级产物
-> 保留给历史数据；board 级接 API 是下一步。
+> 主链第③步现在使用整板的 `board_ocr.py`。默认入口是整图 API OCR，
+> `--OCRlocal` 可切换为本地 PaddleOCR-VL；本文件保留行级 API 入口和配置说明。
 
 ```
 行级 OCR（历史链路）
@@ -28,13 +27,13 @@ cp api_config.example.json api_config.json   # 已在 .gitignore
 密钥也可以走环境变量 `DEEPSEEK_API_KEY`（优先级高于文件）；
 换服务商只改 `base_url` 和 `endpoints`，代码不动。
 
-## 在全链路里选分支（run.sh）
+## 在全链路里选择 OCR 后端（run.sh）
 
-> ⚠️ **2026-10-17 板级换代后此节暂失效**：新 `run.sh` 是板级五步
-> （采集→ASR→`board_ocr.py`→档1→档2），没有 `OCR_PROVIDER` 开关了。
-> API 分支目前**只能单独跑**（见下节），行级产物（`ocr.json`）对应的
-> `build_tex.py` 行级下游也还在。等 board 级 API 化（识别引擎换 deepseek、
-> 区域仍来自本地 spotting/tiles）时再重新接回 run.sh。
+> 当前 `run.sh` 默认使用整图 API；新 `run.sh` 是板级五步
+> （采集→ASR→`board_ocr.py`→档1→档2），通过 `--OCRapi` / `--OCRlocal`
+> 选择整图 OCR 后端。
+> API 主链直接写入板级 `board_ocr/*.board_ocr.json`，行级产物（`ocr.json`）对应的
+> `build_tex.py` 行级下游仍保留给历史数据。
 
 ## 通过 run.sh 选择整板 OCR 后端
 
@@ -95,9 +94,8 @@ batch 模式会写 `<工作目录>/api_batch_state.json`（batch_id、custom_ids
 
 ## 边界与坑
 
-* API 分支目前是**行级**（lines.json -> ocr.json），与旧 run.sh 第③步同位；
-  整板大对象的 `board_ocr.py` 流程接 API 是下一步（区域仍来自本地
-  spotting/tiles，只是识别引擎换 deepseek）。
+* `ocr_api.py` 仍提供历史行级入口（`lines.json -> ocr.json`）；主链的整板
+  API 入口是 `board_ocr.py --mode whole --ocr-backend api`。
 * batch 的完成窗口 24h，`collect` 前别删 `api_batch_state.json`。
   （当前网关 `/files` 坏了，batch 实际走不通，只留协议实现。）
 * 代理：API 请求走系统代理（HTTPS_PROXY）；不需要时记得 unset。

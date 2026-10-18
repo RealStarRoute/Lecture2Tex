@@ -6,6 +6,16 @@ large mathematical expression as the unit of recognition. The old
 
 ## Pipeline overview
 
+The production path is now one complete-board request per image:
+
+```text
+whole board image → OpenAI-compatible API (default)
+                  → --OCRlocal: local PaddleOCR-VL
+```
+
+`tiles`, `hybrid`, and `spotting` remain diagnostic or detail-first modes.
+They are not used by the default `run.sh` path.
+
 ```
 image ─ spotting（元素框 + 文字提示）
       ├ group_nearby_regions（按列重叠/同行近距做连通分组）

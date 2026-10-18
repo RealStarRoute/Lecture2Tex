@@ -2,7 +2,7 @@
 
 ## 路线图位置
 
-> 对应 `方案-挑战杯版.md` §5 第 3 项（OCR：本地 / API 可自选（默认本地，防止 API 泄露隐私））。**状态**：🟡 本地已有。本地为 PaddleOCR-VL-1.6（`ocr_lines.py` + `ocr_paddle.py`）；API 候选与实测单价见 `steps/00_env/MODELS.md`。⚠️ **API 不做主识别、默认关闭**，用户显式开启才走云端。
+> 对应 `方案-挑战杯版.md` §5 第 3 项。**当前主链**：整张黑板默认交给 OpenAI 兼容 API 识别，并由 API 完成第 ⑤ 步互证；`--OCRlocal` 可切换到本地 PaddleOCR-VL。旧的 `ocr_lines.py` / `ocr_api.py` 仅服务历史行级数据。
 
 ## 运行目标
 
