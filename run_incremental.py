@@ -287,11 +287,31 @@ def build_steps() -> list[Step]:
 
     # ⑤ 档1 板级素材稿 + 编译。硬切点检测在步骤内部做且有 cuts.json 缓存
     # （沿用旧 5a/5b 拆分的约定：首跑慢、之后秒级），合成一步即可。
+    # ④.5 互证：run.sh 里是独立一步（有 REFINE_PROFILE 开关），步骤表必须对齐
+    # —— 旧表缺这一步，指纹机制会认为「档1 的输入没变」而静默跳过互证
+    # （手册 §5 明确警告过这种分叉）。
+    steps.append(Step(
+        sid="4.5", name="OCR × ASR 互证",
+        code=["steps/05_refine/tune_ocr_asr.py",
+              "steps/05_refine/ingest.py",
+              "steps/05_refine/align.py",
+              "steps/05_refine/fuse.py",
+              "steps/05_refine/guard.py",
+              "steps/05_refine/llm.py"],
+        inputs=["asr.json", "boards.json", "board_ocr"], from_steps=["2", "3"],
+        params={"profile": "stub"},
+        outputs=["fuse.json", "fuse.audit.json", "tune.json"],
+        cmds=lambda c: [([c.py, "-u", str(S / "05_refine/tune_ocr_asr.py"),
+                          str(c.workdir), "--profile", "stub",
+                          "--video", str(c.video)], {})],
+    ))
+
     steps.append(Step(
         sid="5", name="档1 板级素材稿 + 编译",
         code=["steps/07_tier1_tex/build_tex_boards.py",
               "steps/07_tier1_tex/build_tex.py"],
-        inputs=["boards.json", "board_ocr", "asr.json"], from_steps=["3"],
+        inputs=["boards.json", "board_ocr", "asr.json", "fuse.json"],
+        from_steps=["3", "4.5"],
         params={"out": "notes.tex", "compile": True},
         outputs=["notes.tex", "notes.pdf", "cuts.json"],
         cmds=lambda c: [([c.py, "-u", str(S / "07_tier1_tex/build_tex_boards.py"),
