@@ -164,6 +164,7 @@ def main(argv=None) -> int:
     imgkey = "image" if items and "image" in items[0] else None
 
     out, nkeep = [], 0
+    pending: list[tuple[dict, dict]] = []      # 暗板通道候选，等标准候选判完再定
     print(f"{'id':>10} {'AR':>6} {'墨%':>6} {'跨度':>6} {'结论':>4}  否决原因")
     for it in items:
         rel = it.get(imgkey) if imgkey else it.get("image")
@@ -176,12 +177,17 @@ def main(argv=None) -> int:
             print(f"{it.get('id','?'):>10} {'-':>6} {'-':>6} {'-':>6} {'丢':>4}  读不到")
             continue
         f = features(ink)
+        it["_is_window"] = str(it.get("source") or "").startswith("window")
         src = it.get("source_image")
         if src and src in board_dims:
             bw, bh = board_dims[src]
             if bw and bh:
                 f["board_area_frac"] = round(
                     (float(it.get("w") or 0) * float(it.get("h") or 0)) / (bw * bh), 4)
+        if it["_is_window"]:
+            # 暗板通道的框先挂起，等这个图的标准候选判完再定（见下面 pass 2）
+            pending.append((it, f))
+            continue
         keep, why = verdict(f, a.strict, it.get("source"), board_ctx=bool(board_dims))
         out.append({**it, "figure": keep, "why": why, **f})
         nkeep += keep
@@ -189,6 +195,36 @@ def main(argv=None) -> int:
               ("留" if keep else "丢")
         print(f"{it.get('id','?'):>10} {f['ar']:>6} {f['ink']:>6} {f['span']:>6} "
               f"{tag:>6}  {'; '.join(why)}")
+
+    # ── pass 2：暗板通道候选 ───────────────────────────────────────
+    # 规则：**同一张图上标准候选（heuristic/yolo/panoramic）一个都没通过**时，
+    # 才启用暗板通道的合并框（人工真值 7/8/9.png：整块合起来、稍大一圈）。
+    # 1~6.png 的标准候选都能过 → 暗板框直接丢弃，框大小保持历史值不变。
+    by_img_ok: dict[str, int] = {}
+    for r in out:
+        if r.get("figure"):
+            key = str(r.get("source_image") or "")
+            by_img_ok[key] = by_img_ok.get(key, 0) + 1
+    for it, f in pending:
+        key = str(it.get("source_image") or "")
+        if by_img_ok.get(key, 0) > 0:
+            out.append({**it, "figure": False,
+                        "why": ["该图已有标准候选通过（暗板框仅作兜底）"], **f})
+            print(f"{it.get('id','?'):>10} {f['ar']:>6} {f['ink']:>6} {f['span']:>6} "
+                  f"{'丢':>6}  该图已有标准候选通过")
+            continue
+        frac = f.get("board_area_frac")
+        if board_dims and frac is not None and frac >= 0.30 and not it.get("source", "").startswith("window+merge"):
+            out.append({**it, "figure": False,
+                        "why": [f"占板面 {frac*100:.0f}% ≥30%（面板裁片）"], **f})
+            print(f"{it.get('id','?'):>10} {f['ar']:>6} {f['ink']:>6} {f['span']:>6} "
+                  f"{'丢':>6}  占板面过大")
+            continue
+        out.append({**it, "figure": True, "why": [], **f})
+        nkeep += 1
+        by_img_ok[key] = by_img_ok.get(key, 0) + 1
+        print(f"{it.get('id','?'):>10} {f['ar']:>6} {f['ink']:>6} {f['span']:>6} "
+              f"{'留(暗板)':>6}  标准候选全军覆没 → 启用暗板合并框")
 
     res = {"source_manifest": a.manifest, "n_total": len(items), "n_figure": int(nkeep),
            "criteria": {"AR_MAX": AR_MAX, "SPAN_MIN": SPAN_MIN, "INK_MAX": INK_MAX,

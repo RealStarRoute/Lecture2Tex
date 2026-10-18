@@ -361,6 +361,219 @@ def classify(mask: np.ndarray, box: tuple[int, int, int, int]) -> str:
     return "table" if float(np.count_nonzero(lines)) / crop.size > 0.08 else "other"
 
 
+# ── 暗板书专项通道（2026-10-18，依据 7/8/9.png 人工真值）──────────────
+# 亮板用全局阈值（filter 的 Δ110）标定得很好；暗板上笔画和背景的差值整体变小，
+# 连通域要么糊成整板、要么什么都看不见（实测 7/8/9：板面级墨迹 0.01~2.74%）。
+# 所以给暗板单独一条**窗内自适应 Otsu**的通道，并且只在
+#   「对比度 p99 < 100 且不是 ≥3:1 宽景条带」时启用 —— 1~4.png（p99≈170）、
+#   5/6.png（宽景，已有 panoramic 通道负责）都不走这里，互不干扰。
+DIM_P99 = 110.0
+WINDOW_INK_MIN = 0.5
+WINDOW_INK_MAX = 8.0
+WINDOW_SPAN_MIN = 0.55
+DIM_PAD_FRAC = 0.04          # 暗板图整体外扩（人工真值："稍大一圈"）
+
+
+def image_contrast(gray: np.ndarray) -> float:
+    vals, cnts = np.unique(gray, return_counts=True)
+    bg = int(vals[cnts.argmax()])
+    return float(np.percentile(np.abs(gray.astype(int) - bg), 99))
+
+
+def _local_mask(win: np.ndarray) -> np.ndarray:
+    vals, cnts = np.unique(win, return_counts=True)
+    bg = int(vals[cnts.argmax()])
+    dist = np.abs(win.astype(int) - bg).astype(np.uint8)
+    otsu, _ = cv2.threshold(dist, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    mask = dist > max(35, int(otsu))
+    return cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE,
+                            np.ones((5, 5), np.uint8)) > 0
+
+
+def window_figure_candidates(image: np.ndarray, state: int | None,
+                             image_path: Path | None = None) -> list[Candidate]:
+    """暗板兜底：滑窗 + 窗内 Otsu，找「墨迹不密 + 有长笔画」的区域。"""
+    h, w = image.shape[:2]
+    win_w, win_h = max(32, w // 4), max(32, h // 2)
+    sx, sy = max(1, win_w // 2), max(1, win_h // 2)
+    hits: list[tuple[int, int, float]] = []
+    for y in range(0, max(1, h - win_h + 1), sy):
+        for x in range(0, max(1, w - win_w + 1), sx):
+            win = cv2.cvtColor(image[y:y + win_h, x:x + win_w], cv2.COLOR_BGR2GRAY)
+            mask = _local_mask(win)
+            ink = float(mask.mean()) * 100
+            if not (WINDOW_INK_MIN <= ink <= WINDOW_INK_MAX):
+                continue
+            ncc = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+            st = ncc[2][1:]
+            if not len(st):
+                continue
+            i = int(st[:, 4].argmax())
+            if float(np.hypot(st[i, 2], st[i, 3]) / np.hypot(win_w, win_h)) < WINDOW_SPAN_MIN:
+                continue
+            hits.append((x, y, float(np.hypot(st[i, 2], st[i, 3]) / np.hypot(win_w, win_h))))
+    if not hits:
+        return []
+    # 重叠窗口按连通关系聚成一簇（一簇 = 一张图），取并集
+    boxes = [(x, y, x + win_w, y + win_h) for x, y, _ in hits]
+    parent = list(range(len(boxes)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            a, b = boxes[i], boxes[j]
+            dx = max(0, max(a[0], b[0]) - min(a[2], b[2]))
+            dy = max(0, max(a[1], b[1]) - min(a[3], b[3]))
+            if dx <= win_w * 0.5 and dy <= win_h * 0.5:
+                parent[find(i)] = find(j)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(boxes)):
+        groups.setdefault(find(i), []).append(i)
+    out: list[Candidate] = []
+    for members in groups.values():
+        x1 = min(boxes[i][0] for i in members)
+        y1 = min(boxes[i][1] for i in members)
+        x2 = max(boxes[i][2] for i in members)
+        y2 = max(boxes[i][3] for i in members)
+        if (x2 - x1) < 32 or (y2 - y1) < 32:
+            continue
+        out.append(Candidate((x1, y1, x2, y2),
+                             score=max(hits[i][2] for i in members),
+                             board_state=state, source="window",
+                             label="figure", image_path=image_path))
+    return out
+
+
+def _mask_span(mask: np.ndarray, box: tuple[int, int, int, int]) -> tuple[float, float]:
+    """框内 (最大连通域对角线/框对角线, 墨迹占比%)——与 filter 的 span/ink 同口径。"""
+    x1, y1, x2, y2 = box
+    h, w = mask.shape[:2]
+    sub = mask[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+    if sub.size == 0:
+        return 0.0, 0.0
+    ink = float(sub.mean()) * 100.0
+    ncc = cv2.connectedComponentsWithStats(sub.astype(np.uint8))
+    st = ncc[2][1:]
+    if not len(st):
+        return 0.0, ink
+    i = int(st[:, 4].argmax())
+    diag = float(np.hypot(max(1, x2 - x1), max(1, y2 - y1)))
+    return float(np.hypot(st[i, 2], st[i, 3]) / diag), ink
+
+
+def pad_candidates(candidates: list[Candidate], colors: dict[Path, np.ndarray],
+                   dim_paths: set[Path], frac: float = DIM_PAD_FRAC) -> list[Candidate]:
+    """往外扩一圈（人工真值："稍大一圈"）。
+
+    扩的条件：**候选来自暗板通道**（window*，它就是"合起来的整块图"），
+    或者**该图是暗板**（对比度 p99 < 110 且非宽景条带）。亮板的标准框
+    （1~4.png / 5/6.png）一律不动，保证已验证的框大小不变。
+    """
+    out: list[Candidate] = []
+    for c in candidates:
+        color = colors.get(c.image_path) if c.image_path is not None else None
+        is_win = str(c.source or "").startswith("window")
+        if color is None or not (is_win or c.image_path in dim_paths):
+            out.append(c)
+            continue
+        h, w = color.shape[:2]
+        x1, y1, x2, y2 = c.box
+        px, py = int((x2 - x1) * frac), int((y2 - y1) * frac)
+        out.append(Candidate((max(0, x1 - px), max(0, y1 - py),
+                              min(w, x2 + px), min(h, y2 + py)),
+                             score=c.score, board_state=c.board_state,
+                             source=c.source, label=c.label, image_path=c.image_path))
+    return out
+
+
+def merge_window_clusters(candidates: list[Candidate],
+                          colors: dict[Path, np.ndarray],
+                          max_union_frac: float = 0.98,
+                          emit_rest: bool = True) -> list[Candidate]:
+    """兜底窗口候选 → 每张图**一个整框**（人工真值：「一堆合起来、稍大一圈」）。
+
+    步骤：窗口簇并成一块 → 把与它相交/紧邻的其它候选（heuristic/yolo 碎片）
+    吸收进整框 → 剩下的无关碎片丢掉。只对走过窗口通道的图生效；亮板/宽景
+    图没有窗口候选，原样返回，行为与历史版本一致。
+    """
+    out: list[Candidate] = []
+    by_image: dict[Path | None, list[Candidate]] = {}
+    for c in candidates:
+        by_image.setdefault(c.image_path, []).append(c)
+    for img, items in by_image.items():
+        wins = [c for c in items if str(c.source).startswith("window")]
+        rest = [c for c in items if not str(c.source).startswith("window")]
+        color = colors.get(img) if img is not None else None
+        if not wins or color is None:
+            out.extend(rest)
+            out.extend(wins)
+            continue
+        h, w = color.shape[:2]
+        gap = max(8.0, 0.02 * max(w, h))
+
+        # ① 窗口之间按紧邻关系聚簇
+        boxes = [list(c.box) for c in wins]
+        parent = list(range(len(boxes)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                dx = max(0, max(a[0], b[0]) - min(a[2], b[2]))
+                dy = max(0, max(a[1], b[1]) - min(a[3], b[3]))
+                if dx <= gap and dy <= gap:
+                    parent[find(i)] = find(j)
+        groups: dict[int, list[int]] = {}
+        for i in range(len(boxes)):
+            groups.setdefault(find(i), []).append(i)
+
+        # ② 每簇吸收相交/紧邻的其它候选，形成整框
+        absorbed: set[int] = set()
+        merged: list[list[int]] = []
+        for members in groups.values():
+            box = [min(boxes[i][0] for i in members), min(boxes[i][1] for i in members),
+                   max(boxes[i][2] for i in members), max(boxes[i][3] for i in members)]
+            changed = True
+            while changed:
+                changed = False
+                for k, c in enumerate(rest):
+                    if k in absorbed:
+                        continue
+                    x1, y1, x2, y2 = c.box
+                    if (x2 >= box[0] - gap and x1 <= box[2] + gap
+                            and y2 >= box[1] - gap and y1 <= box[3] + gap):
+                        box = [min(box[0], x1), min(box[1], y1),
+                               max(box[2], x2), max(box[3], y2)]
+                        absorbed.add(k)
+                        changed = True
+            if (box[2] - box[0]) * (box[3] - box[1]) <= max_union_frac * w * h:
+                merged.append(box)
+            else:                      # 大得离谱就不合并，退回原始窗口框
+                merged.append([min(boxes[i][0] for i in members),
+                               min(boxes[i][1] for i in members),
+                               max(boxes[i][2] for i in members),
+                               max(boxes[i][3] for i in members)])
+
+        for box in merged:
+            out.append(Candidate((int(box[0]), int(box[1]), int(box[2]), int(box[3])),
+                                 score=0.5, board_state=None, source="window+merge",
+                                 label="figure", image_path=img))
+        # 原有候选由调用方决定是否保留（emit_rest=False 时不重复输出）
+        if emit_rest:
+            out.extend(rest)
+    return out
+
+
 def deduplicate(candidates: list[Candidate]) -> list[Candidate]:
     kept: list[Candidate] = []
     for candidate in sorted(candidates, key=lambda c: (-c.score, c.board_state or 10**9,
@@ -432,9 +645,11 @@ def main(argv: list[str] | None = None) -> int:
     all_candidates: list[Candidate] = []
     colors: dict[Path, np.ndarray] = {}
     masks: dict[Path, np.ndarray] = {}
+    dim_paths: set[Path] = set()
     for image_path, state in images:
         color = read_color(image_path)
         gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+        wide = gray.shape[1] >= 3 * gray.shape[0]
         ink = load_ink(workdir, image_path, gray.shape)
         text_boxes = load_text_boxes(lines_json if lines_json.is_file() else None,
                                      gray.shape, args.text_pad)
@@ -462,12 +677,29 @@ def main(argv: list[str] | None = None) -> int:
             if not _is_rectified_board(image_path):
                 all_candidates.extend(panoramic_figure_candidates(
                     color, cleaned, state, image_path))
+        # ── 暗板兜底通道：非宽景图**始终**生成窗口候选，用不用由 filter 决定。
+        # 2026-10-18 教训：在提取器里用「对比度 / 跨度 / 墨迹」做门控，试了三版
+        # 都和 1~4.png 的指标重叠（7.png 的碎片跨度能到 0.91，比真图还高）。
+        # 判定权交给 filter：标准候选能过就用标准的，全军覆没才用这条通道的合并框。
+        if not wide:
+            all_candidates.extend(window_figure_candidates(color, state, image_path))
         if not args.no_yolo:
             all_candidates.extend(yolo_candidates(color, state, model, prompts,
                                                   args.conf, args.imgsz, args.device,
                                                   image_path))
 
-    candidates = deduplicate(all_candidates)
+    # ⚠️ 两个家族**各自去重**：窗口合并框（score 0.5 的兜底选项）不能把
+    # 标准候选挤掉（3.png 的真图框就是被 IoU 去重挤掉的）。取舍交给 filter。
+    _std = [c for c in all_candidates if not str(c.source).startswith("window")]
+    _win = [c for c in all_candidates if str(c.source).startswith("window")]
+    candidates = deduplicate(_std)
+    candidates += merge_window_clusters(_win + _std, colors, emit_rest=False)
+    # 窗口通道产物统一外扩一圈（人工真值：暗板"稍大一圈"）；标准候选不动，
+    # 保证 1~6.png 这种已验证的板面框大小不变。
+    _dim_paths = {p for p, c in colors.items()
+                  if (lambda g: g.shape[1] < 3 * g.shape[0]
+                      and image_contrast(g) < DIM_P99)(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY))}
+    candidates = pad_candidates(candidates, colors, _dim_paths)
     out_records = []
     seen_hashes: set[str] = set()
     figure_id = 0
