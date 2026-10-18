@@ -15,13 +15,17 @@
     F 结案      活动期间定时取候选帧；逐张只补遮挡像素，按修复覆盖率和清晰度选单帧
     G 落盘      boards/board_XXXX*.png + boards.json + boards_diag/
 
-产物：
-    <outdir>/boards/board_0001.png          整板（干净底 + 真实笔画）
-    <outdir>/boards/board_0001_ocr.png      黑字白底 ×2（喂 ③ 用）
-    <outdir>/boards/board_0001_src.png      选中那一帧的整板裁剪（含人，溯证用）
-    <outdir>/boards/board_0001_revealed.png 每像素被看到过多少（完整性热图）
-    <outdir>/boards.json                    板表（含每次截图的 revision 与事件）
-    <outdir>/boards_diag/board_0001.png     曲线 + 事件打点
+产物（默认，成功后自动清中间文件；--keep-intermediates 保留全部）：
+    <outdir>/boards.json                板表（含每次截图的 revision 与事件）
+    <outdir>/boards/board_XXXX*.png     整板（干净底 + 真实笔画）
+中间产物（默认删除，排障/调参时加 --keep-intermediates 留下）：
+    <outdir>/boards/*_ocr.png           黑字白底 ×2（喂 ③ 用）
+    <outdir>/boards/*_src.png           选中那一帧的整板裁剪（含人，溯证用）
+    <outdir>/boards/*_revealed.png      每像素被看到过多少（完整性热图）
+    <outdir>/boards/*_ink.png           修复用墨迹掩码
+    <outdir>/boards_diag/               曲线 + 事件打点 + 轨迹
+    <outdir>/board_cut/                 滑动板边缘轨迹 + 换位检测诊断
+    <outdir>/boards_review/             被筛掉的页图（人工复核用）
     <outdir>/run.log
 """
 from __future__ import annotations
@@ -687,6 +691,10 @@ def main(argv=None) -> int:
                     help="完整框身份暂未确认时，隔多少秒重新尝试内容匹配")
     ap.add_argument("--profile", action="store_true",
                     help="统计各阶段耗时（YOLOE 定位 / 板本地+累积 / 中值缓冲 / 诊断）")
+    ap.add_argument("--keep-intermediates", action="store_true",
+                    help="保留中间产物（_ocr/_src/_revealed/_ink 变体、boards_diag/、"
+                         "board_cut/、boards_review/、run.log）。默认成功后只留 "
+                         "boards.json + boards/<编号>.png——调参/排障时才加这个开关")
     args = ap.parse_args(argv)
 
     video = args.video.resolve()
@@ -2092,6 +2100,35 @@ def main(argv=None) -> int:
         log(f"✅ 板边框已用于逐帧处理；轨迹与换位分析见 {cut_dir}", logpath)
     except OSError as e:
         log(f"⚠️ 轨迹图/换位报告生成失败（逐帧完整框门控已生效）：{e}", logpath)
+
+    # ── 成功后清中间产物：只留 boards.json + boards/<编号>.png ──────────
+    # 交付契约（用户 2026-10-17 定）：01 的最终产物 = 板表 + 编号图。放在所有
+    # 写入（诊断图/轨迹图）之后、return 之前——失败路径走不到这里，排障时中间
+    # 物还在。boards.json 的 review_images 指向 boards_review/，删目录前先摘指针。
+    if not args.keep_intermediates:
+        removed = []
+        for pat in ("*_ocr.png", "*_src.png", "*_revealed.png", "*_ink.png"):
+            removed += [f.name for f in (outdir / "boards").glob(pat)]
+            for f in (outdir / "boards").glob(pat):
+                f.unlink()
+        for sub in ("boards_diag", "board_cut", "boards_review"):
+            d = outdir / sub
+            if d.is_dir():
+                shutil.rmtree(d)
+                removed.append(f"{sub}/")
+        for extra in ("run.log",):
+            f = outdir / extra
+            if f.is_file():
+                f.unlink()
+                removed.append(extra)
+        if any("boards_review" in r for r in removed):
+            payload["dropped_pages"] = [
+                {k: v for k, v in e.items() if k != "review_images"}
+                for e in payload.get("dropped_pages", [])]
+            (outdir / "boards.json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if removed:
+            print(f"已清中间产物 {len(removed)} 项（--keep-intermediates 可保留）")
     return 0
 
 
