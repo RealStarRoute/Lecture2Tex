@@ -243,6 +243,10 @@ if [[ "${REFINE:-1}" == "1" ]]; then
   if "$PY" -u "$S/05_refine/tune_ocr_asr.py" "${REFINE_ARGS[@]}" \
       > "$V/logs/refine.log" 2>&1; then
     tail -12 "$V/logs/refine.log"
+    # 人能读的版本（节/时间轴/讲稿原话/公式，逐条带来源 id 与时间质量）
+    "$PY" -u "$S/05_refine/report.py" "$V" >> "$V/logs/refine.log" 2>&1 \
+      || echo "  ⚠️ 互证报告生成失败（不影响 fuse.json）"
+    tail -1 "$V/logs/refine.log"
   else
     echo "⚠️  互证失败，已跳过（不影响后续档1/档2）；详见 $V/logs/refine.log"
     tail -12 "$V/logs/refine.log" || true
