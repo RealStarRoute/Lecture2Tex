@@ -54,28 +54,16 @@
 
 ## 产物
 
-**最终产物（2026-10-17 起默认成功后自动清中间文件）**：
-
 ```
-<outdir>/boards.json                   板表 + 事件流水（时间戳 json，在外面）
 <outdir>/boards/b00p00_s00.png         面板图（板本地正视；中值板，人已被抹掉）
-```
-
-**中间产物（默认删除；调参/排障时加 `--keep-intermediates` 保留）**：
-
-```
 <outdir>/boards/b00p00_s00_ocr.png     黑字白底 ×2（喂 ③ 用）
 <outdir>/boards/b00p00_s00_src.png     选中那一帧的面板裁剪（含人，溯证用）
 <outdir>/boards/b00p00_s00_revealed.png 每像素被看到过多少（完整性热图）
-<outdir>/boards/b00p00_s00_ink.png     修复用墨迹掩码
+<outdir>/boards.json                   板表 + 事件流水
 <outdir>/boards_diag/board_0001.png    曲线：新增率 / 墨迹 / 可见率 / 遮挡 / 跟踪置信 + 事件打点
 <outdir>/boards_diag/_overview.png     全片总览（各板墨迹曲线）
-<outdir>/board_cut/                    滑动板边缘轨迹 + 换位检测诊断
-<outdir>/boards_review/                被筛掉的页图（人工复核用）
 <outdir>/run.log
 ```
-
-失败路径不清理（中间物留给排障）；`--profile` 的 `profile.json` 属显式请求，保留。
 
 文件名的 `b00p00_s00` = **组件 0 的面板(行0列0) 的第 0 次板面状态**（不切面板时是
 `b00_s00`）；`boards.json` 里的 `id` 是**全局

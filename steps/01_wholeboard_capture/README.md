@@ -21,3 +21,5 @@ python -m unittest test_capture_quality.py test_motion_reacquire.py test_edge_ga
 ```
 
 详细参数和输出说明见 [`CAPTURE_GUIDE.md`](CAPTURE_GUIDE.md)。
+
+当前运行入口、常用命令和各类输出图片说明见 [`RUNBOOK.md`](RUNBOOK.md)。
