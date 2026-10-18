@@ -124,7 +124,11 @@ TASKS: dict[str, str] = {
 
 # 官方给的像素预算：普通任务 1280*28*28，spotting 需要更高分辨率
 _MAX_PIXELS_DEFAULT = 1280 * 28 * 28
-_MAX_PIXELS_SPOTTING = 2048 * 28 * 28
+# Spotting only needs enough resolution to place region boxes.  The previous
+# 2048 budget made every wide board pay for a much larger vision token grid;
+# 1280 is the model's normal OCR budget and is materially faster while still
+# retaining the full-board geometry.
+_MAX_PIXELS_SPOTTING = 1280 * 28 * 28
 
 # 下界兜底值，等于 preprocessor_config.json 里的 min_pixels，也是 28*28*144
 _MIN_PIXELS_DEFAULT = 112896
@@ -471,7 +475,17 @@ class PaddleOCRVL:
             # spotting 需要更高分辨率，官方建议两边都不足阈值时先放大
             if task == "spotting":
                 w, h = pil.size
-                if w < _SPOTTING_UPSCALE_THRESHOLD and h < _SPOTTING_UPSCALE_THRESHOLD:
+                aspect = max(w, h) / max(1, min(w, h))
+                # Video boards are usually very wide and short. Doubling
+                # both axes turns a ~1 MP input into a multi-megapixel
+                # tensor without adding useful horizontal detail, making
+                # spotting several times slower. Keep the native resolution
+                # for wide boards; small near-square crops still get the
+                # documented upscale.
+                if (
+                    max(w, h) < _SPOTTING_UPSCALE_THRESHOLD
+                    and aspect < 2.5
+                ):
                     from PIL import Image
 
                     try:

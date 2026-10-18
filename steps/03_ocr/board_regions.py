@@ -178,8 +178,77 @@ def make_tiles(
     return regions
 
 
+def expand_region_margins(
+    regions: Iterable[BoardRegion],
+    image_shape: Sequence[int],
+    *,
+    pad_x: int = 10,
+    pad_top: int = 48,
+    pad_bottom: int = 128,
+) -> list[BoardRegion]:
+    """Add context around spotted boxes after grouping.
+
+    Spotting boxes usually hug the visible strokes.  The bottom row of a
+    determinant or a continuation line is often faint and falls just below
+    that box, so the lower margin is deliberately larger.  This runs after
+    grouping; expanding individual spotting elements before grouping would
+    incorrectly fuse neighboring formulas.
+    """
+
+    height, width = int(image_shape[0]), int(image_shape[1])
+    out: list[BoardRegion] = []
+    for region in regions:
+        x1 = max(0, region.x1 - max(0, int(pad_x)))
+        y1 = max(0, region.y1 - max(0, int(pad_top)))
+        x2 = min(width, region.x2 + max(0, int(pad_x)))
+        y2 = min(height, region.y2 + max(0, int(pad_bottom)))
+        # A box close to a board edge commonly means the spotting polygon
+        # ended early, rather than that the formula ended there. Preserve
+        # the remaining edge context without expanding interior boxes.
+        if region.x1 <= int(width * 0.10):
+            x1 = 0
+        if region.x2 >= int(width * 0.82):
+            x2 = width
+        out.append(
+            BoardRegion(
+                region_id=region.region_id,
+                bbox=(x1, y1, x2, y2),
+                source=region.source,
+                kind=region.kind,
+                score=region.score,
+                text_hint=region.text_hint,
+                meta={**region.meta, "margins": {
+                    "left": region.x1 - x1,
+                    "top": region.y1 - y1,
+                    "right": x2 - region.x2,
+                    "bottom": y2 - region.y2,
+                }},
+            )
+        )
+    return out
+
+
 def _decode_loc(value: int, limit: int) -> int:
     return int(round(max(0, min(1000, value)) * limit / 1000.0))
+
+
+def _spotting_group_size(values: Sequence[int]) -> int:
+    """Choose 8-corner or 4-corner parsing for one contiguous LOC run.
+
+    PaddleOCR-VL normally emits four polygon corners (8 numbers). Older
+    spotting adapters sometimes emit ``x1,y1,x2,y2`` per item. Eight-value
+    runs stay in polygon mode because perspective can make the corners
+    unequal; a four-value run is unambiguous.
+    """
+
+    # Eight values are the normal polygon form.  Do not infer a rectangle
+    # merely because a polygon is skewed by perspective; real board spotting
+    # output can have noticeably unequal top and bottom edges.
+    if len(values) >= 8 and len(values) % 8 == 0:
+        return 8
+    if len(values) >= 4 and len(values) % 4 == 0:
+        return 4
+    return 8 if len(values) >= 8 else 4
 
 
 def parse_spotting_regions(
@@ -213,8 +282,9 @@ def parse_spotting_regions(
     for run in runs:
         run_hint_start = previous_end
         previous_end = run[-1].end()
+        values = [int(m.group(1)) for m in run]
+        group_size = _spotting_group_size(values)
         groups: list[list[re.Match[str]]] = []
-        group_size = 8 if len(run) >= 8 else 4
         for start in range(0, len(run) - group_size + 1, group_size):
             groups.append(run[start : start + group_size])
         for group in groups:
@@ -430,6 +500,39 @@ def _split_records_recursive(
                 gap, cut = b - a, (a + b) / 2.0
         return gap, cut
 
+    def balanced_cut(axis: int, minimum_gap: int) -> tuple[int, float | None]:
+        """Choose a clean cut that also keeps both child boxes compact.
+
+        The largest center gap can be an internal column gutter inside one
+        derivation.  Among usable gaps, minimizing the larger child bbox
+        favors the true board-level column split.
+        """
+
+        ordered = sorted(
+            (((r["bbox"][axis] + r["bbox"][axis + 2]) / 2.0, r) for r in records),
+            # ⚠️ 必须只按中心坐标排序：两条记录中心相同（b00e01_s02 实测踩到）
+            #    时 sorted 会退回去比较元组第二项 —— dict 和 dict 没有定义 <，
+            #    直接 TypeError 崩掉整个板。
+            key=lambda t: t[0],
+        )
+        candidates: list[tuple[int, int, float]] = []
+        for i, ((a, _), (b, _)) in enumerate(zip(ordered, ordered[1:])):
+            gap = int(round(b - a))
+            if gap < minimum_gap:
+                continue
+            left, right = [item for _, item in ordered[: i + 1]], [item for _, item in ordered[i + 1 :]]
+            left_area = (max(x["bbox"][2] for x in left) - min(x["bbox"][0] for x in left)) * (
+                max(x["bbox"][3] for x in left) - min(x["bbox"][1] for x in left)
+            )
+            right_area = (max(x["bbox"][2] for x in right) - min(x["bbox"][0] for x in right)) * (
+                max(x["bbox"][3] for x in right) - min(x["bbox"][1] for x in right)
+            )
+            candidates.append((max(left_area, right_area), -gap, (a + b) / 2.0))
+        if not candidates:
+            return 0, None
+        area, neg_gap, cut = min(candidates)
+        return -neg_gap, cut
+
     y_gap, y_cut = best_gap([(r["bbox"][1] + r["bbox"][3]) / 2.0 for r in records])
     x_gap, x_cut = best_gap([(r["bbox"][0] + r["bbox"][2]) / 2.0 for r in records])
     pick_y = y_gap >= min_gap_y or x_gap < min_gap_x
@@ -437,7 +540,10 @@ def _split_records_recursive(
         pick_y = (y_gap / min_gap_y) >= (x_gap / min_gap_x)
     elif y_gap < min_gap_y and x_gap < min_gap_x:
         return [records]  # 没有干净切口，保留原组
-    cut, axis = (y_cut, 1) if pick_y else (x_cut, 0)
+    axis = 1 if pick_y else 0
+    _, cut = balanced_cut(axis, min_gap_y if pick_y else min_gap_x)
+    if cut is None:
+        cut = y_cut if pick_y else x_cut
     left = [r for r in records if (r["bbox"][axis] + r["bbox"][axis + 2]) / 2.0 <= cut]
     right = [r for r in records if (r["bbox"][axis] + r["bbox"][axis + 2]) / 2.0 > cut]
     if not left or not right:  # 切不动（理论上不会发生）
@@ -450,8 +556,8 @@ def split_oversized_groups(
     regions: list[BoardRegion],
     image: np.ndarray,
     *,
-    area_frac: float = 0.35,
-    band_area_frac: float = 0.22,
+    area_frac: float = 0.60,
+    band_area_frac: float = 0.50,
 ) -> list[BoardRegion]:
     """把"整板式"巨组按成员框递归切成可识别的块。
 
@@ -498,6 +604,11 @@ def split_oversized_groups(
                     },
                 )
             )
+    # Keep downstream JSON and review images deterministic even when a
+    # recursive split produces pieces in different axis orders.
+    out.sort(key=lambda r: (r.y1, r.x1, r.y2, r.x2))
+    for i, region in enumerate(out, 1):
+        region.region_id = f"r{i:03d}"
     return out
 
 

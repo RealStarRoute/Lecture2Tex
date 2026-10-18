@@ -79,7 +79,7 @@ NAME=${2:?用法: ./run.sh <工作目录> <视频文件名>}
 # ⚠️ V 必须绝对化：llama-server 那步的子 shell 会先 cd ~/llm 再用
 #    "$V/logs/llama-server.log" 重定向日志——相对路径会写到 ~/llm 下
 #    不存在的目录，重定向失败 → 服务起不来 → 档2 白等 5 分钟（实测踩过）。
-OCR_BACKEND=local
+OCR_BACKEND=api
 for arg in "${@:3}"; do
   case "$arg" in
     --OCRapi) OCR_BACKEND=api ;;
@@ -87,6 +87,8 @@ for arg in "${@:3}"; do
     *) echo "usage: ./run.sh <workdir> <video> [--OCRapi|--OCRlocal]" >&2; exit 2 ;;
   esac
 done
+# 全链路默认整图 API；--OCRlocal 只切换识别后端，不改变整图输入。
+OCR_MODE=whole
 V=$(cd "$V" && pwd)
 VID="$V/$NAME"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -182,7 +184,7 @@ if ! skip 3; then
   done < <(board_images)
   echo "  板页主图 $(ls -1 "$STAGE" | wc -l) 张（已排除 _src/_ocr/_revealed/_ink）"
   "$PY" -u "$S/03_ocr/board_ocr.py" "$STAGE" \
-      --mode hybrid --task auto --ocr-backend "$OCR_BACKEND" --outdir "$V/board_ocr" \
+      --mode "$OCR_MODE" --task auto --ocr-backend "$OCR_BACKEND" --outdir "$V/board_ocr" \
       > "$V/logs/board_ocr.log" 2>&1
   _rc=$?
   rm -rf "$STAGE"

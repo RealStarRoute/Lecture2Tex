@@ -36,6 +36,18 @@ cp api_config.example.json api_config.json   # 已在 .gitignore
 > `build_tex.py` 行级下游也还在。等 board 级 API 化（识别引擎换 deepseek、
 > 区域仍来自本地 spotting/tiles）时再重新接回 run.sh。
 
+## 通过 run.sh 选择整板 OCR 后端
+
+当前主链支持：
+
+```bash
+./run.sh data/1 1.mp4 --OCRapi    # 默认，整板 API OCR + API 互证
+./run.sh data/1 1.mp4 --OCRlocal  # 整板本地 PaddleOCR-VL
+```
+
+两种模式都直接识别完整黑板，不再运行 spotting；API 配置读取
+`api_config.json` 或 `DEEPSEEK_*` 环境变量。
+
 ## 单独跑（不经 run.sh）
 
 ```bash

@@ -35,6 +35,7 @@ if str(HERE) not in sys.path:
 from board_regions import (  # noqa: E402
     BoardRegion,
     draw_regions,
+    expand_region_margins,
     group_nearby_regions,
     make_tiles,
     merge_regions,
@@ -42,6 +43,58 @@ from board_regions import (  # noqa: E402
     split_oversized_groups,
 )
 from board_structure import recognize_region  # noqa: E402
+
+
+_API_PROMPTS = {
+    "ocr": (
+        "你是整块黑板 OCR 引擎。识别这张黑板区域中的全部文字和数学内容，"
+        "保持原有阅读顺序；数学表达式使用 LaTeX。只输出识别结果，不要解释。"
+    ),
+    "formula": (
+        "你是数学公式 OCR 引擎。把这张黑板区域中的数学对象完整转换为 LaTeX，"
+        "保留矩阵、行列式、方程组、分段函数及上下标结构。只输出 LaTeX，不要解释。"
+    ),
+}
+
+
+class APIBoardModel:
+    """Board recognizer that keeps local spotting and sends region OCR to API."""
+
+    def __init__(self, *, mode: str, max_new_tokens: int, device: str | None):
+        from api_base import APIClient, load_api_config
+
+        self._client = APIClient(load_api_config())
+        self._max_tokens = int(max_new_tokens)
+        self._spotter = None
+        if mode in {"spotting", "hybrid"}:
+            from ocr_paddle import PaddleOCRVL
+
+            self._spotter = PaddleOCRVL(device=device, max_new_tokens=max_new_tokens)
+
+    def recognize(
+        self,
+        image: np.ndarray,
+        *,
+        task: str = "ocr",
+        max_new_tokens: int | None = None,
+    ) -> str:
+        if task == "spotting":
+            if self._spotter is None:
+                raise RuntimeError("API 后端的 spotting 需要 --mode tiles，或启用本地 Paddle spotting")
+            return self._spotter.recognize(
+                image,
+                task="spotting",
+                max_new_tokens=max_new_tokens or self._max_tokens,
+            )
+        task_name = task if task in _API_PROMPTS else "ocr"
+        text, _ = self._client.chat_image(
+            _API_PROMPTS[task_name], image, max_tokens=self._max_tokens
+        )
+        return text
+
+    def unload(self) -> None:
+        if self._spotter is not None:
+            self._spotter.unload()
 
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
@@ -99,6 +152,16 @@ def _make_regions(
 ) -> tuple[list[BoardRegion], str | None]:
     """Return regions and raw spotting text, using tiles as safe fallback."""
 
+    if mode == "whole":
+        return (
+            make_tiles(
+                image.shape,
+                tile_width=max(int(image.shape[1]), 256),
+                overlap=0,
+                include_full=True,
+            )[:1],
+            None,
+        )
     if mode == "tiles" or dry_run:
         return (
             make_tiles(
@@ -129,13 +192,23 @@ def _make_regions(
         spotted = merge_regions(group_nearby_regions(spotted))
         if split_oversized:
             spotted = split_oversized_groups(spotted, image)
+        spotted = expand_region_margins(spotted, image.shape)
+        # Recursive splitting can leave pieces whose original boxes barely
+        # touch, but whose context margins clearly overlap. Rejoin those
+        # pieces after expansion so the same derivation is recognized once.
+        spotted = merge_regions(
+            spotted,
+            iou_threshold=0.25,
+            containment_threshold=0.55,
+        )
         if mode == "spotting":
             return spotted, spotting_raw
         # Hybrid keeps both object-level boxes and a context/fallback path.
         # Spotting often misses faint lower rows of a determinant, so add
         # overlapping board tiles when its boxes cover too little of the board.
         regions = list(spotted)
-        if include_full:
+        coverage = _region_coverage(spotted, image.shape)
+        if include_full and coverage < 0.65:
             regions.append(
                 make_tiles(
                     image.shape,
@@ -144,7 +217,7 @@ def _make_regions(
                     include_full=True,
                 )[0]
             )
-        if _region_coverage(spotted, image.shape) < 0.65:
+        if coverage < 0.65:
             regions.extend(
                 make_tiles(
                     image.shape,
@@ -172,7 +245,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--outdir", default=None, help="output directory")
     ap.add_argument(
         "--mode",
-        choices=["tiles", "spotting", "hybrid"],
+        choices=["whole", "tiles", "spotting", "hybrid"],
         default="tiles",
         help="region source; tiles is deterministic and needs no model",
     )
@@ -181,6 +254,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         choices=["auto", "formula", "ocr"],
         default="auto",
         help="recognition task for each large region",
+    )
+    ap.add_argument(
+        "--ocr-backend",
+        choices=["local", "api"],
+        default="local",
+        help="region recognizer: local PaddleOCR-VL or OpenAI-compatible API",
     )
     ap.add_argument("--tile-width", type=int, default=720)
     ap.add_argument("--overlap", type=int, default=160)
@@ -194,7 +273,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument(
         "--spotting-max-new-tokens",
         type=int,
-        default=1024,
+        default=768,
         help="generation cap for the spotting pass",
     )
     ap.add_argument(
@@ -254,15 +333,22 @@ def main(argv: list[str] | None = None) -> int:
 
     need_model = not args.dry_run and not (
         args.detect_only
-        and (spotting_raw_override is not None or args.mode == "tiles")
+        and (spotting_raw_override is not None or args.mode in {"whole", "tiles"})
     )
     if need_model:
-        from ocr_paddle import PaddleOCRVL
+        if args.ocr_backend == "api":
+            model = APIBoardModel(
+                mode=args.mode,
+                device=args.device,
+                max_new_tokens=args.max_new_tokens,
+            )
+        else:
+            from ocr_paddle import PaddleOCRVL
 
-        model = PaddleOCRVL(
-            device=args.device,
-            max_new_tokens=args.max_new_tokens,
-        )
+            model = PaddleOCRVL(
+                device=args.device,
+                max_new_tokens=args.max_new_tokens,
+            )
 
     started = time.time()
     all_ok = True
@@ -320,7 +406,12 @@ def main(argv: list[str] | None = None) -> int:
                 "schema_version": 1,
                 "image": str(path),
                 "image_size": [int(image.shape[1]), int(image.shape[0])],
-                "model": "PaddleOCR-VL-1.6" if model is not None else None,
+                "model": (
+                    "OpenAI-compatible API"
+                    if args.ocr_backend == "api" and model is not None
+                    else "PaddleOCR-VL-1.6" if model is not None else None
+                ),
+                "ocr_backend": args.ocr_backend,
                 "mode": args.mode,
                 "task": args.task if not args.dry_run and not args.detect_only else None,
                 "created_utc": datetime.now(timezone.utc).isoformat(),

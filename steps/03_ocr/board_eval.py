@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,8 @@ import tempfile
 import cv2
 import numpy as np
 
-TECTONIC = str(Path.home() / "bin" / "tectonic")
+_DEFAULT_TECTONIC = str(Path.home() / "bin" / "tectonic")
+TECTONIC = os.environ.get("TECTONIC") or shutil.which("tectonic") or _DEFAULT_TECTONIC
 
 _DOC = r"""\documentclass[11pt]{article}
 \usepackage{amsmath,amssymb}
@@ -50,7 +53,7 @@ def _text_to_doc(text: str) -> str:
     return _DOC % value
 
 
-def compile_render(text: str, png: Path) -> tuple[bool, str]:
+def compile_render(text: str, png: Path, *, tectonic: str = TECTONIC) -> tuple[bool, str]:
     """编译成 PDF 再渲染 PNG，返回 (成功, 说明)。"""
 
     with tempfile.TemporaryDirectory() as td:
@@ -62,14 +65,24 @@ def compile_render(text: str, png: Path) -> tuple[bool, str]:
             return False, str(exc)
         out = tdp / "out"
         out.mkdir()
-        proc = subprocess.run(
-            [TECTONIC, "-X", "compile", str(tex), "--outdir", str(out)],
-            capture_output=True, text=True, timeout=120,
-        )
+        try:
+            proc = subprocess.run(
+                [tectonic, "-X", "compile", str(tex), "--outdir", str(out)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except FileNotFoundError:
+            return False, f"tectonic executable not found: {tectonic}"
+        except subprocess.TimeoutExpired:
+            return False, "tectonic timed out after 120s"
         pdf = out / "r.pdf"
         if proc.returncode != 0 or not pdf.exists():
             return False, (proc.stderr or proc.stdout or "")[-400:].replace("\n", " ")
-        import pymupdf  # noqa: F401（fitz 的新名字）
+        try:
+            import pymupdf  # noqa: F401
+        except ImportError:
+            return False, "PyMuPDF is required to render tectonic output"
 
         doc = pymupdf.open(pdf)
         page = doc[0]
@@ -113,12 +126,24 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="board_ocr 识别质量评测（编译 + 对照图）")
     ap.add_argument("outdir", help="board_ocr.py 的输出目录")
     ap.add_argument("--review-dir", default=None, help="对照图输出目录，默认 <outdir>/../<name>_review")
-    ap.add_argument("--tectonic", default=TECTONIC)
+    ap.add_argument(
+        "--tectonic",
+        default=TECTONIC,
+        help="tectonic executable (or set TECTONIC); defaults to PATH or ~/bin/tectonic",
+    )
     a = ap.parse_args(argv)
 
     src = Path(a.outdir)
-    if not a.tectonic:
-        print("[error] 找不到 tectonic", file=sys.stderr)
+    if not src.is_dir():
+        print(f"[error] board_ocr output directory not found: {src}", file=sys.stderr)
+        return 2
+    tectonic = shutil.which(a.tectonic) or a.tectonic
+    if not tectonic or not Path(tectonic).exists():
+        print(
+            "[error] tectonic executable not found. Install tectonic or pass "
+            "--tectonic <path> (the TECTONIC environment variable is also supported).",
+            file=sys.stderr,
+        )
         return 2
     review = Path(a.review_dir) if a.review_dir else src.parent / (src.name + "_review")
     review.mkdir(parents=True, exist_ok=True)
@@ -139,7 +164,11 @@ def main(argv: list[str] | None = None) -> int:
             truncated = bool(diag.get("truncated"))
             rid = r.get("id", "?")
             render = review / f"{stem}_{rid}_render.png"
-            ok, note = (False, "empty text") if not text else compile_render(text, render)
+            ok, note = (
+                (False, "empty text")
+                if not text
+                else compile_render(text, render, tectonic=tectonic)
+            )
             crop = src / f"{stem}.crops" / f"{rid}.png"
             pair = review / f"{stem}_{rid}_pair.png"
             if ok and crop.exists():

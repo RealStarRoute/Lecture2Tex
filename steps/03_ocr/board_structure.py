@@ -103,14 +103,22 @@ def _split_array_rows(body: str) -> list[str]:
     i = 0
     while i < len(body):
         if body.startswith("\\begin{", i):
+            close = body.find("}", i + 7)
+            if close < 0:
+                buf.append(body[i:])
+                break
             depth += 1
-            j = body.index("}", i + 7) + 1
+            j = close + 1
             buf.append(body[i:j])
             i = j
             continue
         if body.startswith("\\end{", i):
-            depth -= 1
-            j = body.index("}", i + 5) + 1
+            close = body.find("}", i + 5)
+            if close < 0:
+                buf.append(body[i:])
+                break
+            depth = max(0, depth - 1)
+            j = close + 1
             buf.append(body[i:j])
             i = j
             continue
@@ -132,11 +140,17 @@ def _count_row_columns(row: str) -> int:
     while i < len(row):
         if row.startswith("\\begin{", i):
             depth += 1
-            i = row.index("}", i + 7) + 1
+            close = row.find("}", i + 7)
+            if close < 0:
+                break
+            i = close + 1
             continue
         if row.startswith("\\end{", i):
-            depth -= 1
-            i = row.index("}", i + 5) + 1
+            close = row.find("}", i + 5)
+            if close < 0:
+                break
+            depth = max(0, depth - 1)
+            i = close + 1
             continue
         if depth == 0 and row[i] == "&":
             n_amps += 1
@@ -156,9 +170,12 @@ def _widen_spec(spec: str, needed: int) -> str:
 def _strip_inline_math_delims(text: str) -> str:
     """display 数学（``\\[...\\]``）内部的 ``\\(``/``\\)`` 是非法嵌套，剥掉。"""
 
-    if "\\[" not in text:
-        return text
-    return text.replace("\\(", "").replace("\\)", "")
+    value = text.strip()
+    if value.startswith("\\(") and value.endswith("\\)"):
+        return value[2:-2].strip()
+    if "\\[" not in value:
+        return value
+    return value.replace("\\(", "").replace("\\)", "")
 
 
 def _wrap_cjk_in_text(text: str) -> str:
