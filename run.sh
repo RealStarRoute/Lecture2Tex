@@ -183,10 +183,14 @@ if [[ "${REFINE:-1}" == "1" ]]; then
 fi
 
 # ── ⑤ 档1 素材稿：只读 ④.5 的 fuse.json → notes.tex + tier1.json ────────
+# --verify-formulas：逐条公式试编译（~1.5s/条，32 条约 1 分钟）——OCR 的
+# latex 常有花括号/$ 不配平（2026-10-18 实测 fuse 审计 166 条），不逐条
+# 验证降级的话整篇编译必挂。这是 row_tex 的 raw→sanitize→转义引用三级
+# 兜底，验证不过的条目降级展示，tier-2 拿到的仍是原始 latex。
 if ! skip 5; then
   say "5/6 档1：素材稿（读 fuse.json）"
   "$PY" -u "$S/07_tier1_tex/build_tex_boards.py" "$V" --video "$VID" \
-      --compile > "$V/logs/tier1.log" 2>&1 || \
+      --compile --verify-formulas > "$V/logs/tier1.log" 2>&1 || \
       echo "⚠️ 档1 编译失败/超时，notes.tex 已生成；详见 $V/logs/tier1.log"
   tail -6 "$V/logs/tier1.log"
 fi

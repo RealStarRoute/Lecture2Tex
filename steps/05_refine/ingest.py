@@ -318,10 +318,73 @@ def _ocr_text(d: dict) -> tuple[str, str | None]:
     return "", None
 
 
+def _dedupe_tile_regions(regions: list[dict]) -> list[dict]:
+    r"""tile 兜底区域去重（与 07_tier1_tex._dedupe_tiles 同一条规则）。
+
+    board_ocr 的 hybrid 模式产出 spotting（语义分组主结果）和 tile（整板/宽条
+    兜底框）两类区域；不去重的话同一内容会以两种质量进 fuse 两遍（实测
+    b00e00_s00：2 个 spotting + 1 个 572 字符的整板 tile）。规则：tile 被
+    spotting 的联合 bbox 盖住 ≥85% 就丢（1/8 尺度掩码算，避免矩形两两相加
+    高估重叠）；spotted 一律保留。
+    """
+    if not regions:
+        return regions
+    def _bbox4(r: dict) -> list[float] | None:
+        v = _first(r, OCR_BBOX_KEYS)
+        if not isinstance(v, (list, tuple)) or len(v) < 4:
+            return None
+        try:
+            x1, y1, x2, y2 = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+        except (TypeError, ValueError):
+            return None
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return [x1, y1, x2, y2]
+
+    spotted, tiles, rest = [], [], []
+    for r in regions:
+        if not isinstance(r, dict):
+            continue
+        box = _bbox4(r)
+        if "spotting" in str(r.get("source", "")):
+            spotted.append((r, box))
+        elif box is not None and "spotting" not in str(r.get("source", "")):
+            tiles.append((r, box))
+        else:
+            rest.append(r)
+    if not spotted or not tiles:
+        return [r for r, _ in spotted] + [r for r, _ in tiles] + rest
+    boxes = [b for _, b in spotted if b] + [b for _, b in tiles]
+    if not boxes:
+        return [r for r, _ in spotted] + [r for r, _ in tiles] + rest
+    scale = 8
+    W = int(max(b[2] for b in boxes)) // scale + 1
+    H = int(max(b[3] for b in boxes)) // scale + 1
+    mask = bytearray(W * H)
+    for _, b in spotted:
+        if not b:
+            continue
+        for yy in range(int(b[1]) // scale, int(b[3]) // scale + 1):
+            row = yy * W
+            for xx in range(int(b[0]) // scale, int(b[2]) // scale + 1):
+                mask[row + xx] = 1
+    keep = [r for r, _ in spotted]
+    for r, b in tiles:
+        cells = [(xx, yy)
+                 for yy in range(int(b[1]) // scale, int(b[3]) // scale + 1)
+                 for xx in range(int(b[0]) // scale, int(b[2]) // scale + 1)]
+        cov = (sum(mask[yy * W + xx] for xx, yy in cells) / len(cells)) if cells else 0.0
+        if cov < 0.85:
+            keep.append(r)
+    return keep + rest
+
+
 def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
                   t_source: str, prefix: str) -> list[OcrLine]:
     regions = (doc.get("regions") or doc.get("lines") or []) if isinstance(doc, dict) else (
         doc if isinstance(doc, list) else [])
+    regions = [r for r in regions if isinstance(r, dict)]
+    regions = _dedupe_tile_regions(regions)
     out: list[OcrLine] = []
     for i, r in enumerate(regions):
         if not isinstance(r, dict):
@@ -537,13 +600,13 @@ def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
     op = Path(ocr_path) if ocr_path else wd / "ocr.json"
     bp = wd / "boards.json"
     bod = Path(board_ocr_dir) if board_ocr_dir else wd / "board_ocr"
-    if op.exists():
-        raw_ocr = json.loads(op.read_text(encoding="utf-8"))
-        source_paths["ocr"] = str(op)
-        lp = Path(lines_path) if lines_path else wd / "lines.json"
-        lines_doc = json.loads(lp.read_text(encoding="utf-8")) if lp.exists() else None
-        boards, lines = _load_line_ocr(wd, raw_ocr, lines_doc)
-    elif bp.exists():
+    # ⚠️ 时代判定必须 boards.json 优先（2026-10-17 集成实测）：03 的汇总器
+    # collect_board_ocr.py 也会在工作目录写 ocr.json（板级聚合，行里没有
+    # latex 字段）——若按「ocr.json 存在就走行级路径」分发，板级目录会被
+    # 劫持进 _load_line_ocr：全部区域被判成 prose、LaTeX 被转义打烂
+    # （实测 169 个 $ 不配对）。boards.json 是板级时代的标志文件，行级
+    # 目录（data/4~6）没有它，先查它语义正确。
+    if bp.exists():
         raw_ocr = json.loads(bp.read_text(encoding="utf-8"))
         source_paths["boards"] = str(bp)
         board_docs = []
@@ -557,6 +620,12 @@ def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
         raw_ocr = {"boards": raw_ocr.get("boards", []) if isinstance(raw_ocr, dict) else [],
                    "board_ocr": board_docs}
         boards, lines = _load_boards(wd, raw_ocr, bod, warnings)
+    elif op.exists():
+        raw_ocr = json.loads(op.read_text(encoding="utf-8"))
+        source_paths["ocr"] = str(op)
+        lp = Path(lines_path) if lines_path else wd / "lines.json"
+        lines_doc = json.loads(lp.read_text(encoding="utf-8")) if lp.exists() else None
+        boards, lines = _load_line_ocr(wd, raw_ocr, lines_doc)
     elif bod.is_dir():
         for f in sorted(bod.glob("*.board_ocr.json")):
             b = BoardInfo(f"B{len(boards)+1:03d}",

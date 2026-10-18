@@ -71,7 +71,7 @@ from build_tex import (  # noqa: E402
     assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
 )
 from build_tex_boards import (  # noqa: E402
-    assign_board_segments, load_board_rows,
+    assign_board_segments, load_board_rows, row_tex,
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -333,10 +333,22 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
         return txt, 0
     out = txt.rstrip() + "\n\n% [档2 公式补录：模型输出缺失以下板书公式]\n"
     for raw in missing:
-        if any(x in raw for x in ("$", r"\[", r"\(")):
-            out += raw + "\n"
-        else:
-            out += "\\[\n%s\n\\]\n" % raw
+        # ⚠️ 补录要过 row_tex 三级兜底（raw→sanitize→转义引用，逐条 tectonic
+        # 验证）：原始 OCR latex 常把数学命令包在 \text{} 里（实测 2026-10-18：
+        # 「\text{证：设 \lim\limits_{...}}」→ Missing $ inserted 整篇挂）。
+        # 裸公式（如 D_f=X）没有定界符时先包 \[ \]（同档1 _fuse_block_tex
+        # 的公式分支），包完能编译就原文进，编不过再降级转义引用——内容不丢
+        # 且成稿必能编译。
+        try:
+            complete = any(x in raw for x in ("$", r"\(", r"\[")) or bool(
+                re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
+            body = raw if complete else "\\[\n%s\n\\]" % raw
+            out += row_tex({"text": body, "is_latex": True}, verify=True) + "\n"
+        except Exception:                                    # noqa: BLE001
+            if any(x in raw for x in ("$", r"\[", r"\(")):
+                out += raw + "\n"
+            else:
+                out += "\\[\n%s\n\\]\n" % raw
     return out, len(missing)
 
 
@@ -355,6 +367,7 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \fancyfoot[C]{\tiny\color{gray} %(provenance)s}
 \newtheorem{definition}{定义}[section]
 \newtheorem{theorem}{定理}[section]
+\newtheorem{example}{例}[section]
 \title{%(title)s}
 \author{%(author)s}
 \date{}
