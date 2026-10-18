@@ -401,6 +401,22 @@ def main(argv: list[str] | None = None) -> int:
     if not images:
         print("未找到板面图，请先生成 board_state_*.png，或用 --image 指定输入。", file=sys.stderr)
         return 2
+    # ⚠️ 01 产出的整板渲染图（boards.json 登记过）**不是全景照片**：
+    # 它们本来就是「一块板的全部内容」，面板级裁片不是"手绘图"。原来只要
+    # 宽高比 ≥3 就走 panoramic 兜底，于是每块板都截一张 42% 板面的面板图，
+    # filter 又对它无条件放行 —— 实测 10 块纯公式板被"提取"出 10 张假图。
+    board_names = set()
+    try:
+        bj = json.loads((workdir / "boards.json").read_text(encoding="utf-8"))
+        board_names = {Path(str(b.get("image") or "")).name for b in bj.get("boards", [])}
+    except (OSError, json.JSONDecodeError):
+        pass
+    def _is_rectified_board(path: Path) -> bool:
+        try:
+            rel = path.relative_to(workdir)
+        except ValueError:
+            rel = path
+        return path.name in board_names or str(rel) in board_names
     lines_json = args.lines_json or (workdir / "lines.json")
     if not lines_json.is_absolute():
         lines_json = workdir / lines_json
@@ -442,8 +458,10 @@ def main(argv: list[str] | None = None) -> int:
                      and c.box[1] <= 2 and c.box[3] >= gray.shape[0] - 2)
                     or (c.box[2] - c.box[0] < 0.08 * gray.shape[1])
                 ))
-            all_candidates.extend(panoramic_figure_candidates(
-                color, cleaned, state, image_path))
+            # 整板渲染图跳过全景兜底：面板裁片不是手绘图，只会造出假图
+            if not _is_rectified_board(image_path):
+                all_candidates.extend(panoramic_figure_candidates(
+                    color, cleaned, state, image_path))
         if not args.no_yolo:
             all_candidates.extend(yolo_candidates(color, state, model, prompts,
                                                   args.conf, args.imgsz, args.device,

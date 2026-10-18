@@ -88,7 +88,8 @@ def features(ink: np.ndarray) -> dict:
 
 
 def verdict(f: dict, strict: bool = False,
-            source: str | None = None) -> tuple[bool, list[str]]:
+            source: str | None = None,
+            board_ctx: bool = False) -> tuple[bool, list[str]]:
     """返回 (是否保留, 否决原因列表)。空列表 = 通过全部判据。
 
     全景候选（source=panoramic-local，暗淡条带里提取出的局部面板）**直接放行**：
@@ -97,7 +98,26 @@ def verdict(f: dict, strict: bool = False,
     已经做过自适应阈值 + 窗格双轴打分，且经人工确认。特征照样记录，供复查。
     """
     if source == "panoramic-local":
-        return True, []
+        # ⚠️ 历史行为：**无条件放行**（为「暗淡全景照片里抠出的局部面板」设的，
+        # 它的笔画细弱到任何全局阈值下都没有跨图骨架，本筛选器的亮板判据对它
+        # 失效）。但整板渲染图也会走 panoramic 兜底，于是纯公式板被"提取"出
+        # 10 张 42% 板面的面板图、全被放行（2026-10-18 实测）。
+        #
+        # 折中：**只在板级上下文里收紧**（workdir 有 boards.json，说明输入是
+        # 01 的整板渲染图）。没有 boards.json 的旧数据集（data/test/picture
+        # 那 6 张远景照片）保持原样——拿板级规则去卡它们会误伤：实测把 5/6.png
+        # 压暗 1.5 档后，加严版比原版少留 1 张（真阳性丢失）。
+        if not board_ctx:
+            return True, []
+        reasons = []
+        frac = f.get("board_area_frac")
+        if frac is not None and frac >= 0.30:
+            reasons.append(f"占板面 {frac*100:.0f}% ≥30%（面板裁片，不是手绘图）")
+        span = float(f.get("span") or 0.0)
+        ink = float(f.get("ink") or 0.0)
+        if span < 0.20 and ink < 1.0:
+            reasons.append(f"跨度 {span:.2f} <0.20 且墨迹 {ink:.2f}% <1.0（无图形成分）")
+        return (not reasons), reasons
     ar_max = AR_MAX * (0.75 if strict else 1.0)
     span_min = SPAN_MIN * (1.2 if strict else 1.0)
     ink_max = INK_MAX * (0.8 if strict else 1.0)
@@ -123,6 +143,18 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     d = Path(a.workdir)
+    # 源板尺寸表：判断裁剪图占板面比例（面板裁片 vs 真手绘图）
+    board_dims: dict[str, tuple[int, int]] = {}
+    try:
+        import json as _json
+        _bj = _json.loads((d / "boards.json").read_text(encoding="utf-8"))
+        for _b in _bj.get("boards", []):
+            _img = str(_b.get("image") or "")
+            _g = cv2.imread(str(d / _img), cv2.IMREAD_GRAYSCALE) if _img else None
+            if _g is not None:
+                board_dims[_img] = (_g.shape[1], _g.shape[0])
+    except (OSError, ValueError):
+        board_dims = {}
     mf = d / a.manifest
     if not mf.exists():
         print(f"✗ 找不到 {mf}", file=sys.stderr)
@@ -144,7 +176,13 @@ def main(argv=None) -> int:
             print(f"{it.get('id','?'):>10} {'-':>6} {'-':>6} {'-':>6} {'丢':>4}  读不到")
             continue
         f = features(ink)
-        keep, why = verdict(f, a.strict, it.get("source"))
+        src = it.get("source_image")
+        if src and src in board_dims:
+            bw, bh = board_dims[src]
+            if bw and bh:
+                f["board_area_frac"] = round(
+                    (float(it.get("w") or 0) * float(it.get("h") or 0)) / (bw * bh), 4)
+        keep, why = verdict(f, a.strict, it.get("source"), board_ctx=bool(board_dims))
         out.append({**it, "figure": keep, "why": why, **f})
         nkeep += keep
         tag = "留(全景)" if keep and it.get("source") == "panoramic-local" else \
