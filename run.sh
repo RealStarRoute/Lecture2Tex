@@ -156,8 +156,8 @@ if ! skip 1; then
   say "1/6 整板采集"
   "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
       --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 \
-      > "$V/logs/wholeboard_capture.log" 2>&1
-  tail -8 "$V/logs/wholeboard_capture.log"
+      > "$V/logs/wholeboard_capture.log" 2>&1 &
+  CAPTURE_PID=$!
 fi
 
 # ── ② ASR 转写 ────────────────────────────────────────────────────────
@@ -167,8 +167,35 @@ if ! skip 2; then
       --language zh --model "$ASR_MODEL" --beam-size 5 \
       --hotwords "$HOTWORDS" \
       --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
-      > "$V/logs/asr.log" 2>&1
-  tail -3 "$V/logs/asr.log"
+      > "$V/logs/asr.log" 2>&1 &
+  ASR_PID=$!
+fi
+
+# 整板采集和 ASR 只依赖输入视频，因此并行运行；在进入 OCR 前统一等待。
+# 两个 wait 都放在条件分支中，避免 set -e 让第一个失败直接跳过另一个任务。
+_wait_parallel_step() {
+  local label="$1" pid="$2" log="$3" tail_lines="$4" rc=0
+  if [ -n "$pid" ]; then
+    if wait "$pid"; then
+      echo "  $label 完成"
+    else
+      rc=$?
+      echo "  $label 失败（退出码 $rc），日志：$log" >&2
+      tail -8 "$log" >&2 || true
+      return "$rc"
+    fi
+    tail -n "$tail_lines" "$log"
+  fi
+  return 0
+}
+
+_capture_rc=0
+_wait_parallel_step "整板采集" "${CAPTURE_PID:-}" "$V/logs/wholeboard_capture.log" 8 || _capture_rc=$?
+_asr_rc=0
+_wait_parallel_step "ASR" "${ASR_PID:-}" "$V/logs/asr.log" 3 || _asr_rc=$?
+if [ "$_capture_rc" -ne 0 ] || [ "$_asr_rc" -ne 0 ]; then
+  [ "$_capture_rc" -ne 0 ] && exit "$_capture_rc"
+  exit "$_asr_rc"
 fi
 
 # ── ③ 板级 OCR：整板图 → 每板的区域 LaTeX（board_ocr/*.board_ocr.json）─
