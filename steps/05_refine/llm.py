@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -75,14 +76,21 @@ class StubClient:
 
     def __init__(self, config: LlmConfig | None = None):
         self.config = config or LlmConfig()
+        # ⚠️ stub **不调模型**：不往 calls 里记"调用"（旧实现记 response={}
+        # 的空记录，审计里出现 20 条，看报告的人以为真跑了模型）。
         self.calls: list[dict] = []
+        self.skipped = {"align": 0, "fuse": 0}
 
     def select_units(self, payload: dict) -> dict | None:
-        self.calls.append({"kind": "align", "payload": payload, "response": {}})
+        # 保留 payload 供审计/单测检查「送进去的候选集有多大」，但明确标
+        # skipped —— meta.llm_calls 只统计真实调用。
+        self.calls.append({"kind": "align", "payload": payload, "skipped": True})
+        self.skipped["align"] += 1
         return {}
 
     def integrate_section(self, payload: dict) -> dict | None:
-        self.calls.append({"kind": "fuse", "payload": payload, "response": {}})
+        self.calls.append({"kind": "fuse", "payload": payload, "skipped": True})
+        self.skipped["fuse"] += 1
         return {}
 
 
@@ -193,6 +201,22 @@ def make_client(profile: str, base_url: str | None = None, model: str | None = N
     cfg.model = model or os.environ.get(p.get("model_env", ""), "") or p.get("model", "")
     key_env = p.get("api_key_env", "")
     cfg.api_key = api_key or (os.environ.get(key_env, "") if key_env else "")
+    # The board OCR API and refine API are intentionally one configuration.
+    # Keep the historical FUSE_LLM_* overrides, then fall back to the shared
+    # 03_ocr/api_config.json (or its DEEPSEEK_* environment variables).
+    if profile == "api" and (not cfg.base_url or not cfg.model or not cfg.api_key):
+        try:
+            ocr_dir = HERE.parent / "03_ocr"
+            if str(ocr_dir) not in sys.path:
+                sys.path.insert(0, str(ocr_dir))
+            from api_base import load_api_config
+
+            shared = load_api_config(require_key=False)
+            cfg.base_url = cfg.base_url or str(shared.get("base_url") or "")
+            cfg.model = cfg.model or str(shared.get("model") or "")
+            cfg.api_key = cfg.api_key or str(shared.get("api_key") or "")
+        except (ImportError, OSError, ValueError, KeyError, TypeError):
+            pass
     cfg.send_template_kwargs = bool(p.get("send_template_kwargs", profile == "local"))
     if timeout is not None:
         cfg.timeout = timeout

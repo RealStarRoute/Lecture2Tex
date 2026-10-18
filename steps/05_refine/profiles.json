@@ -14,8 +14,8 @@
       "model": "",
       "model_env": "FUSE_LLM_MODEL",
       "api_key_env": "FUSE_LLM_API_KEY",
-      "send_template_kwargs": false,
-      "note": "any OpenAI-compatible endpoint; set FUSE_LLM_* in the environment"
+      "send_template_kwargs": true,
+      "note": "any OpenAI-compatible endpoint; set FUSE_LLM_* in the environment. send_template_kwargs=true 会带上 chat_template_kwargs.enable_thinking=false —— 推理模型（如 DeepSeek-V4.1-Flash）不关思考会把 completion 预算全烧在推理上、永远吐不出 JSON（2026-10-18 实测：关思考 12s/1523tok 出 JSON，不关 24s/4096tok 空内容）；严格按 OpenAI 规范、不认 chat_template_kwargs 的端点请把这里改回 false"
     },
     "stub": {
       "base_url": "",

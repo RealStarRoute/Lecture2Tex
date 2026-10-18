@@ -146,7 +146,7 @@ def _strong(t: str, formula: bool = False) -> bool:
 
 
 def build_idf(units: Iterable[AsrUnit]) -> dict[str, float]:
-    docs = [tokens(u.text) for u in units]
+    docs = [tokens(u.match_text or u.text) for u in units]
     n = max(1, len(docs))
     df: dict[str, int] = {}
     for d in docs:
@@ -261,11 +261,12 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
     item_map = {x.idx: x for x in items}
     idf = idf or build_idf(units)
     cands = candidates_for(section, units)
-    line_tokens = {ln.key: tokens(ln.text, bool(ln.latex)) for ln in section.lines}
+    line_tokens = {ln.key: tokens(ln.match_text or ln.text, bool(ln.latex))
+                   for ln in section.lines}
     scores: dict[str, list[tuple[float, AsrUnit]]] = {}
     for ln in section.lines:
         scores[ln.key] = sorted(
-            ((score(line_tokens[ln.key], tokens(u.text), idf,
+            ((score(line_tokens[ln.key], tokens(u.match_text or u.text), idf,
                      formula=ln.is_formula), u) for u in cands),
             key=lambda x: (-x[0], x[1].start))
     warnings: list[dict] = []
@@ -342,7 +343,7 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             raw_t_span=[t0, t1],
             unit_ids=[u.id for u in chosen],
             score=max(scores[ln.key][0][0], min(1.0, max(
-                score(line_tokens[ln.key], tokens(u.text), idf,
+                score(line_tokens[ln.key], tokens(u.match_text or u.text), idf,
                       formula=ln.is_formula) for u in chosen))),
             evidence=[x for s in spans for x in s[3]]))
 
@@ -359,6 +360,33 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
         elif a.t is None and a.line.t is not None:
             a.t = a.line.t
             a.t_span = [a.line.t, a.line.t]
+
+    # ── 位置先验：词面没对上的行，按阅读顺序在节窗内定位 ──────────────
+    # 真实课上板书行与讲稿的**同音误拼**（OCR「Couchy」/ASR「客系列」vs 真值
+    # Cauchy）让词面匹配大面积失配，2026-10-18 实测只有 10/23 行拿到 unit 级，
+    # 其余停在 board_only（只知道「板写完的时刻」）。板内书写是自上而下的，
+    # 没匹配上的行按顺序在 [节起点, 板写完] 内插值定点，再取覆盖该时刻的
+    # 候选单元；标 interpolated + warning，t_span 给整段窗口——不假装精确，
+    # 但下游能按时间排进笔记，而不是把所有行堆在同一个 t_done 上。
+    if not section.unknown_time and cands:
+        lo = min(section.t_start, cands[0].start)
+        hi = max(cands[0].end, min(section.t_end, cands[-1].end))
+        if hi > lo:
+            n = len(aligned)
+            for i, a in enumerate(aligned):
+                if a.time_quality not in ("board_only", "unknown"):
+                    continue
+                est = lo + (hi - lo) * ((i + 0.5) / max(1, n))
+                near = min(cands, key=lambda u: abs(u.start - est))
+                a.t = round(near.start, 3)
+                a.t_span = [round(lo, 3), round(hi, 3)]
+                a.raw_t_span = [round(lo, 3), round(hi, 3)]
+                a.time_quality = "interpolated"
+                a.evidence = ["positional_prior"]
+                a.warnings.append({
+                    "level": "info", "code": "positional_prior",
+                    "detail": f"{a.line.key}: 词面未匹配，按板内阅读顺序在 "
+                              f"{lo:.1f}~{hi:.1f}s 内定位到 {near.id}"})
 
     prev_t: float | None = None
     for a in aligned:

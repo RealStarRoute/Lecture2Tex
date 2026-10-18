@@ -70,7 +70,8 @@ def _guard_report(bundle: InputBundle, lexicon_dir: Path,
 
 
 def _evidence(section: Any, rows: list[AlignedLine], unit_map: dict[str, Any],
-              terms: list[dict], corrections: list[dict]) -> list[dict]:
+              terms: list[dict], corrections: list[dict],
+              seen_units: set[str] | None = None) -> list[dict]:
     out: list[dict] = []
     for row in rows:
         src = f"ocr:{row.line.key}"
@@ -81,10 +82,14 @@ def _evidence(section: Any, rows: list[AlignedLine], unit_map: dict[str, Any],
             "id": src, "kind": "formula" if row.line.is_formula else "text",
             "text": text, "t": row.t, "t_span": row.t_span,
             "time_quality": row.time_quality, "src": src,
+            # 定位信息（板 + 板内 bbox）：档2 批注、⑥ 嵌图、人工核对都要用
+            "board": row.line.board, "bbox": row.line.bbox,
         })
     for uid in sorted({u for row in rows for u in row.unit_ids}):
         u = unit_map.get(uid)
         if u is None:
+            continue
+        if seen_units is not None and uid in seen_units:      # 已由别节发出
             continue
         src = f"asr:{uid}"
         text = _correct(u.text, "asr", terms, corrections, src)
@@ -92,6 +97,8 @@ def _evidence(section: Any, rows: list[AlignedLine], unit_map: dict[str, Any],
             "id": src, "kind": "speech", "text": text, "t": u.start,
             "t_span": [u.start, u.end], "time_quality": "unit", "src": src,
         })
+        if seen_units is not None:                       # 登记，别让别的节再补一次
+            seen_units.add(uid)
     out.sort(key=lambda x: (x["t"] is None, x["t"] or 0.0,
                             0 if x["kind"] != "speech" else 1))
     return out
@@ -105,8 +112,72 @@ def _fallback_blocks(section: Any, evidence: list[dict]) -> list[dict]:
             "src": e["src"], "sources": [e["src"]],
             "t": e["t"], "t_span": e["t_span"],
             "time_quality": e["time_quality"],
+            **({"board": e["board"], "bbox": e["bbox"]}
+               if e.get("board") or e.get("bbox") else {}),
         })
     return blocks
+
+
+def _assign_units(sections: list[Any], units: list[Any]) -> dict[str, int]:
+    """把每个 ASR 单元恰好归给一节：先在窗口内按时间首次命中，落单的给最近节。
+
+    窗口按 [t_start, t_end) 半开——相邻节因为 lookahead 会重叠几秒，不半开
+    的话同一单元会进两节（实测讲稿覆盖率算出 102%，重复了 1.4k 字）。
+    """
+    order = [s.id for s in sections]
+    assign: dict[str, int] = {}
+    for sec in sections:
+        for u in units:
+            if u.start is None or u.id in assign:
+                continue
+            if sec.t_start <= u.start < sec.t_end:
+                assign[u.id] = sec.id
+    for u in units:                                  # 落单（理论上没有）：给最近节
+        if u.start is None or u.id in assign:
+            continue
+        if not sections:
+            continue
+        nearest = min(sections, key=lambda s: min(abs(u.start - s.t_start),
+                                                  abs(u.start - s.t_end)))
+        assign[u.id] = nearest.id
+    return assign
+
+
+def _append_unaligned_speech(blocks: list[dict], section: Any,
+                             rows: list[AlignedLine], units: list[Any],
+                             terms: list[dict], corrections: list[dict],
+                             seen_units: set[str] | None = None) -> list[dict]:
+    """把窗内**未被任何块覆盖**的 ASR 单元补成 speech 块（确定性，不过 LLM）。
+
+    只补缺的：LLM 整合或模板回退已经用掉的来源不再重复；补进来的块标
+    ``aligned=False``，审计里一眼能看出「这句没有被板书证据支撑」。
+    """
+    have: set[str] = set()
+    for b in blocks:
+        if b.get("src"):
+            have.add(str(b["src"]))
+        for s in b.get("sources") or []:
+            have.add(str(s))
+    matched = {f"asr:{u}" for row in rows for u in row.unit_ids}
+    extra: list[dict] = []
+    for u in units:
+        src = f"asr:{u.id}"
+        if src in have or (seen_units is not None and u.id in seen_units):
+            continue
+        if seen_units is not None:
+            seen_units.add(u.id)
+        extra.append({
+            "kind": "speech", "text": _correct(u.text, "asr", terms, corrections, src),
+            "src": src, "sources": [src], "t": u.start, "t_span": [u.start, u.end],
+            "time_quality": "unit", "aligned": src in matched,
+            "token_estimate": _token_estimate(u.text),
+        })
+    if not extra:
+        return blocks
+    out = list(blocks) + extra
+    out.sort(key=lambda b: (b.get("t") is None, b.get("t") or 0.0,
+                            0 if b.get("kind") != "speech" else 1))
+    return out
 
 
 def _chunk_evidence(evidence: list[dict],
@@ -172,8 +243,9 @@ def _validate_blocks(raw: Any, evidence: list[dict],
 
 def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str, Any],
                       terms: list[dict], corrections: list[dict], llm: Any | None,
-                      warnings: list[dict]) -> dict:
-    evidence = _evidence(section, rows, unit_map, terms, corrections)
+                      warnings: list[dict], units: list[Any] | None = None,
+                      seen_units: set[str] | None = None) -> dict:
+    evidence = _evidence(section, rows, unit_map, terms, corrections, seen_units)
     title = _correct(section.title, "ocr", terms, corrections,
                      f"section:{section.id}:title")
     blocks: list[dict] = []
@@ -216,9 +288,35 @@ def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str,
             src_kind = "asr" if b.get("kind") == "speech" else "ocr"
             b["text"] = _correct(b.get("text", ""), src_kind, terms, corrections,
                                  "llm:" + b.get("src", ""))
+        # LLM 块只带 sources id；把 OCR 来源的板/bbox 回填，保证定位信息不断链
+        line_meta = {f"ocr:{r.line.key}": {"board": r.line.board, "bbox": r.line.bbox}
+                     for r in rows}
+        for b in blocks:
+            if b.get("board") or b.get("bbox") or b.get("kind") == "speech":
+                continue
+            for s in [b.get("src")] + list(b.get("sources") or []):
+                meta = line_meta.get(str(s))
+                if meta:
+                    if meta.get("board"):
+                        b["board"] = meta["board"]
+                    if meta.get("bbox"):
+                        b["bbox"] = meta["bbox"]
+                    break
+    # 并集：窗内所有讲稿都要进 blocks（对齐只做标注，不做过滤）
+    if units:
+        blocks = _append_unaligned_speech(blocks, section, rows, units, terms,
+                                          corrections, seen_units)
     ts = [b["t"] for b in blocks if b.get("t") is not None]
-    t_start = min(ts) if ts else section.t_start
-    t_end = max(ts) if ts else section.t_end
+    # 节跨度取**节窗口**（板级回溯窗口 / 相邻节边界），不是块的 min/max：
+    # 块少时 min/max 会把跨度塌成一个点（实测 4/10 节 t_start==t_end），
+    # 档1 的 t=a--as 标题因此误导。窗口未知时才退回块范围。
+    if section.unknown_time or section.t_end is None:
+        t_start = min(ts) if ts else section.t_start
+        t_end = max(ts) if ts else section.t_end
+    else:
+        t_start, t_end = float(section.t_start), float(section.t_end)
+        if t_end <= t_start and ts:              # 窗口退化时用块范围兜底
+            t_start, t_end = min(ts), max(ts)
     for b in blocks:
         b["token_estimate"] = _token_estimate(b.get("text", ""))
     used = sorted({x for b in blocks for x in b.get("sources", [])})
@@ -234,6 +332,14 @@ def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str,
         "token_estimate": sum(b["token_estimate"] for b in blocks),
         "blocks": blocks,
         "unknown_time": section.unknown_time,
+        # 覆盖统计：窗内单元数 / 已进 blocks 的单元数——下游能看见缺没缺，
+        # 而不是静默丢内容（旧的「取交集」正是这样丢掉 93% 讲稿的）
+        "coverage": {
+            "window_units": len(units) if units else 0,
+            "matched_units": len({u for r in rows for u in r.unit_ids}),
+            "block_units": len({s for b in blocks for s in (b.get("sources") or [])
+                                if str(s).startswith("asr:")}),
+        },
     }
 
 
@@ -254,6 +360,18 @@ def run(workdir: str | Path, video: str | None = None,
     warnings.extend({"level": f.get("severity", "low"), "code": f.get("code", ""),
                      "detail": f.get("reason", ""), "source": f.get("source", "")}
                     for f in g_findings if f.get("severity") in ("high", "medium"))
+    # 匹配视图：把词库纠正结果写进 match_text（只影响对齐，不改产物文本）。
+    # 「Couchy / 客系列 → Cauchy」这类纠错必须在**匹配之前**生效，否则真实课
+    # 上技术词全部对不上，行只能停在 board_only。
+    _scratch: list[dict] = []
+    for ln in bundle.lines:
+        corrected = _correct(ln.text, "ocr", lex["terms"], _scratch, f"match:{ln.key}")
+        if corrected and corrected != ln.text:
+            ln.match_text = corrected
+    for u in bundle.asr_units:
+        corrected = _correct(u.text, "asr", lex["terms"], _scratch, f"match:{u.id}")
+        if corrected and corrected != u.text:
+            u.match_text = corrected
     if stop_after in ("io", "ingest"):
         return {"stage": "io", "inspect": inspect(bundle)}
 
@@ -265,6 +383,17 @@ def run(workdir: str | Path, video: str | None = None,
                                    "falling back to deterministic alignment"})
         llm = None
     chosen_sections = bundle.sections[:limit_sections] if limit_sections > 0 else bundle.sections
+    # 节窗口外沿补齐：首块板之前的开场讲解、末块板之后的收尾都不属于任何
+    # 节窗（板级窗口从首板 t_start 起、到末板 t_done+lookahead 止），不补的
+    # 话这些讲稿仍然进不了产物（2026-10-18 实测补并集后仍有 27% 丢在这里）。
+    if chosen_sections and bundle.asr_units:
+        _us = [u for u in bundle.asr_units if u.start is not None]
+        if _us:
+            chosen_sections[0].t_start = min(chosen_sections[0].t_start, _us[0].start)
+            chosen_sections[-1].t_end = max(chosen_sections[-1].t_end, _us[-1].end)
+        for _i in range(1, len(chosen_sections)):   # 相邻节若有缝，归后一节
+            chosen_sections[_i].t_start = min(chosen_sections[_i].t_start,
+                                              chosen_sections[_i - 1].t_end)
     aligned, a_warnings = align_all(bundle, llm, min_score, chosen_sections)
     warnings.extend(a_warnings)
 
@@ -276,10 +405,20 @@ def run(workdir: str | Path, video: str | None = None,
     unit_map = {u.id: u for u in bundle.asr_units}
     corrections: list[dict] = []
     llm_usage = getattr(llm, "usage", {}) if llm is not None else {}
+    # 单元→节 归属（恰好一次），再把每节的单元列表传进组装
+    assign = _assign_units([sec for sec, _ in aligned], bundle.asr_units)
+    sec_units: dict[int, list[Any]] = {sec.id: [] for sec, _ in aligned}
+    for u in bundle.asr_units:
+        sid = assign.get(u.id)
+        if sid in sec_units:
+            sec_units[sid].append(u)
     sections = []
+    emitted: set[str] = set()          # 全局：同一 ASR 单元只进一个节
     for sec, rows in aligned:
         sections.append(_assemble_section(sec, rows, unit_map, lex["terms"],
-                                          corrections, llm, warnings))
+                                          corrections, llm, warnings,
+                                          units=sec_units.get(sec.id, []),
+                                          seen_units=emitted))
     quality = {k: 0 for k in ("phrase", "unit", "interpolated", "board_only", "unknown")}
     for _, rows in aligned:
         for r in rows:
@@ -297,7 +436,8 @@ def run(workdir: str | Path, video: str | None = None,
                   "name": getattr(getattr(llm, "config", None), "model", profile),
                   "temperature": 0.0, "prompt": "v1"},
         "llm_usage": llm_usage,
-        "llm_calls": len(getattr(llm, "calls", [])) if llm is not None else 0,
+        "llm_calls": sum(1 for c in getattr(llm, "calls", []) if not c.get("skipped"))
+        if llm is not None else 0,
         "counts": counts,
         "quality": {**quality, "time_conflicts":
                     sum(1 for w in warnings

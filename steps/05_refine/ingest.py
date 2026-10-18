@@ -129,11 +129,13 @@ class AsrUnit:
     end: float
     text: str
     item_ids: list[int]
+    # 词库纠正后的文本，只用于匹配（同 OcrLine.match_text）
+    match_text: str | None = None
 
     def to_dict(self) -> dict:
         return {"id": self.id, "start": round(self.start, 3),
                 "end": round(self.end, 3), "text": self.text,
-                "item_ids": self.item_ids}
+                "item_ids": self.item_ids, "match_text": self.match_text}
 
 
 @dataclass
@@ -149,6 +151,11 @@ class OcrLine:
     kind: str | None
     needs_review: bool
     raw_path: str
+    # 词库纠正后的文本，**只用于对齐匹配**、不改产物：公式块输出仍取 OCR
+    # 原文（「公式保持原文」是互证的原则），但匹配必须用纠正形——否则 OCR
+    # 的 `Couchy` / ASR 的「客系列」永远对不上真值 `Cauchy`，真实课上多数行
+    # 只能停在 board_only（2026-10-18 实测 13/23）。
+    match_text: str | None = None
 
     @property
     def is_formula(self) -> bool:
@@ -162,7 +169,8 @@ class OcrLine:
                 "t_source": self.t_source, "board": self.board,
                 "board_key": self.board_key, "bbox": self.bbox,
                 "kind": self.kind, "needs_review": self.needs_review,
-                "is_formula": self.is_formula, "raw_path": self.raw_path}
+                "is_formula": self.is_formula, "raw_path": self.raw_path,
+                "match_text": self.match_text}
 
 
 @dataclass
@@ -526,10 +534,35 @@ def _looks_like_title(text: str) -> bool:
     return bool(re.search(r"(定义|定理|性质|例题|小结|引理|推论|第[一二三四五六七八九十\d]+[节章讲])", s))
 
 
+def _plain_title(text: str, limit: int = 22) -> str:
+    r"""从一行 OCR 内容里挤出一个能读的标题（去 LaTeX、去序号、截断）。
+
+    真实课没有「Lecture 8 / Cauchy 准则」这种板首标题时，节标题退化成首行
+    内容也比「第N节」有用得多（2026-10-18：data/1 十节全是占位标题，笔记
+    读起来像没有小节名）。
+    """
+    s = text or ""
+    s = re.sub(r"\\text\{([^{}]*)\}", r"\1", s)
+    # 环境整段去掉（`\begin{array}{l}` 这种留着会冒出 "array l" 噪声）
+    s = re.sub(r"\\(?:begin|end)\{[A-Za-z*]+\}(?:\{[^{}]*\})*", " ", s)
+    s = re.sub(r"\\[A-Za-z]+\*?", " ", s)
+    s = re.sub(r"[\[\]\(\)\{\}$\\^_&~|]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ，,。.;；:：、")
+    s = re.sub(r"^[①②③④⑤⑥⑦⑧⑨⑩0-9.、\s]+", "", s)
+    if len(s) > limit:
+        s = s[:limit].rstrip() + "…"
+    return s
+
+
 def _section_title(lines: list[OcrLine], idx: int) -> str:
     for ln in lines:
         if _looks_like_title(ln.text):
             return ln.text.strip().rstrip("：:")
+    # 没有标题行：退化成首行内容（板内按 (y,x) 排序，首行就是最上面那条）
+    for ln in lines:
+        plain = _plain_title(ln.text)
+        if len(plain) >= 4:
+            return plain
     return f"第{idx}节"
 
 

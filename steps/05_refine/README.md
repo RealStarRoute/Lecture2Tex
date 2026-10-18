@@ -84,17 +84,59 @@ REFINE=1 REFINE_PROFILE=stub ./run.sh data/1 1.mp4
 REFINE=1 REFINE_PROFILE=local ./run.sh data/1 1.mp4
 ```
 
+主链也支持统一的 OCR/API 开关：
+
+```bash
+./run.sh data/1 1.mp4 --OCRlocal  # 本地 OCR；互证默认保持离线 stub
+./run.sh data/1 1.mp4 --OCRapi    # API OCR + API 互证，共用 03_ocr/api_config.json
+```
+
+`--OCRapi` 会让第 ⑤ 步使用 `api` profile；仍可用 `REFINE_PROFILE` 显式
+覆盖。API profile 优先读取 `FUSE_LLM_*`，缺失时回退到 03_ocr 的
+`api_config.json` 和 `DEEPSEEK_*` 环境变量。
+
 ## 时间质量阶梯
 
 | 值 | 含义 |
 |---|---|
 | `phrase` | 夹紧到证据句内的短语窗口（最好） |
 | `unit` | 只到证据单元级（误差约一句） |
-| `interpolated` | 无直接证据，用相邻行锚点插值 |
+| `interpolated` | 无直接证据：相邻行锚点插值，或按板内阅读顺序定位（见下） |
 | `board_only` | 只有板时间窗，行级时刻未知 |
 | `unknown` | 连板时间戳都没有（`t_done=None`），绝不当 0 |
 
 同一块板内行时间必须非递减；违背会夹紧并写 `line_time_conflict` 警告。
+
+**位置先验（2026-10-18 增补）**：词面匹配失败的行（真实课上 OCR「Couchy」/ASR
+「客系列」这类同音误拼很常见），按 **(y,x) 阅读顺序在 `[节起点, 板写完]` 内插值
+定位**到最近的候选单元，标 `interpolated` + `positional_prior` 警告，`t_span`
+给整段窗口。板内书写自上而下是常态，这比把所有行堆在同一个 `t_done` 上更可排。
+
+**匹配用纠正形（`match_text`）**：词库纠错在**匹配之前**生效（OCR 与 ASR 两侧
+都算一份 `match_text`，只用于 token 匹配，不改产物文本），否则技术词对不上，
+大量行只能停在 `board_only`（实测 13/23 → 修正后 0）。
+
+## 内容是并集，不是交集（2026-10-18 修正）
+
+`fuse.json` 的 `blocks` 必须是**本节时间窗内的全部内容**：OCR 行 + 全部 ASR
+单元。对齐结果只用来给 OCR 行标注证据（`sources` / `aligned`），**不能当过滤
+条件**——第一版只输出被行命中的单元，真实课上 378 段讲稿只有 10 段进产物
+（7.3%），档1/档2 只见零碎片段，而 14 例合成数据全绿没暴露。
+
+- 单元→节**归属制**（`_assign_units`）：每个单元恰好进一节，窗口重叠不重复
+- 未被任何行命中的讲稿以 `aligned=False` 追加，**不过 LLM**（确定性，不丢内容）
+- 每节报 `coverage`：`window_units` / `matched_units` / `block_units`
+- 首块板之前的开场、末块板之后的收尾也归入首/末节（窗口外沿补齐）
+- 回归测试：`tests/test_coverage.py`（7 段讲稿必须全部出现在产物里）
+
+## API profile 的思考开关
+
+`profiles.json` 的 `api` 默认 `send_template_kwargs: true`，会带
+`chat_template_kwargs.enable_thinking=false`：**推理模型（如 DeepSeek-V4.1-Flash）
+不关思考会把 completion 预算全烧在推理上、永远吐不出 JSON**（实测：关思考
+12s/1523tok 出 JSON；不关 24s/4096tok 空内容）。严格按 OpenAI 规范、不认这个
+参数的端点请改回 `false`。`stub` 的调用记录标 `skipped`，`meta.llm_calls` 只
+统计真实调用。
 
 ## 与旧精筛的关系
 
