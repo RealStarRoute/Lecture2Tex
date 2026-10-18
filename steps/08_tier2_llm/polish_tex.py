@@ -167,7 +167,9 @@ def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
         "%d. %s" % (i, r["text"] if r.get("is_latex")
                     else ocrmix_to_tex(r["text"]))
         for i, r in enumerate(seg["lines"], 1))
-    rows = [s for s in asr if seg["t0"] <= s["start"] < seg["t1"]]
+    # tier1.json 已经把本节 speech 块切好了；旧行级/板级路径才按时间过滤 asr。
+    rows = seg["speech"] if "speech" in seg else [
+        s for s in asr if seg["t0"] <= s["start"] < seg["t1"]]
     spoken = "\n".join("[%.0fs] %s" % (s["start"], s["text"]) for s in rows)
     return fill(template, n_lines=len(seg["lines"]), board=board,
                 n_asr=len(rows), asr=spoken or "（这段时间没有语音）")
@@ -311,6 +313,33 @@ def strip_fences(t: str) -> str:
     return t
 
 
+def _canon_tex(s: str) -> str:
+    return re.sub(r"\s+", "", s).replace("$", "").replace(r"\[", "").replace(
+        r"\]", "").replace(r"\(", "").replace(r"\)", "")
+
+
+def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
+    """LLM 漏写的板书公式做确定性补录，避免最终笔记静默丢公式。"""
+    missing: list[str] = []
+    body = _canon_tex(txt)
+    for r in seg.get("lines", []):
+        if not r.get("is_latex"):
+            continue
+        raw = str(r.get("text") or "").strip()
+        core = _canon_tex(raw)
+        if core and core not in body:
+            missing.append(raw)
+    if not missing:
+        return txt, 0
+    out = txt.rstrip() + "\n\n% [档2 公式补录：模型输出缺失以下板书公式]\n"
+    for raw in missing:
+        if any(x in raw for x in ("$", r"\[", r"\(")):
+            out += raw + "\n"
+        else:
+            out += "\\[\n%s\n\\]\n" % raw
+    return out, len(missing)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # 组装
 # ═══════════════════════════════════════════════════════════════════════════
@@ -415,6 +444,47 @@ def load_segments_boards(data_dir, cuts=None):
     return segs, asr
 
 
+def load_segments_tier1(path):
+    """档2 的唯一正式入口：只读档1 的 tier1.json，不再回读上游。"""
+    p = Path(path)
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    sections = doc.get("sections") or []
+    if not sections:
+        raise SystemExit("❌ %s 里没有 sections" % p)
+    segs: list[dict] = []
+    asr: list[dict] = []
+    for sec in sections:
+        lines: list[dict] = []
+        speech: list[dict] = []
+        for b in sec.get("blocks") or []:
+            if not isinstance(b, dict):
+                continue
+            kind = b.get("kind")
+            text = str(b.get("text") or "")
+            if kind == "speech":
+                t = b.get("t")
+                span = b.get("t_span") or [t, t]
+                rec = {"start": float(span[0] if span[0] is not None else 0.0),
+                       "end": float(span[1] if span[1] is not None else 0.0),
+                       "text": text, "src": b.get("src", "")}
+                speech.append(rec)
+                asr.append(rec)
+            elif text:
+                lines.append({"text": text, "is_latex": kind == "formula",
+                              "id": b.get("src", ""), "t": b.get("t"),
+                              "src": b.get("src", "")})
+        segs.append({
+            "label": sec.get("id", len(segs) + 1),
+            "t0": float(sec.get("t_start") or 0.0),
+            "t1": float(sec.get("t_end") or 0.0),
+            "boards": sec.get("boards") or [],
+            "lines": lines,
+            "speech": speech,
+        })
+    return segs, {"segments": asr,
+                  "duration": float((doc.get("meta") or {}).get("duration") or 0.0)}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="档 2：LLM 把素材稿写成真笔记")
     ap.add_argument("data_dir")
@@ -423,10 +493,11 @@ def main(argv=None) -> int:
                     help="OpenAI 兼容接口的基地址")
     ap.add_argument("--model", default="qwen3-8b")
     ap.add_argument("--cuts", default=None, help="切点秒数，逗号分隔")
+    ap.add_argument("--tier1", default=None,
+                    help="档1 的结构化素材稿（默认 <data_dir>/tier1.json；存在就优先）")
     ap.add_argument("--merge-gap", type=float, default=60.0)
     ap.add_argument("--boards", action="store_true",
-                    help="板级输入（boards.json + board_ocr/；01 换代后的新契约。"
-                         "行级 ocr.json/lines.json 是默认，供历史数据用）")
+                    help="旧板级输入（boards.json + board_ocr/）；正常链路请用 tier1.json")
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.2)
     ap.add_argument("--title", default=None)
@@ -438,13 +509,23 @@ def main(argv=None) -> int:
                     help="只渲染并打印第一个片段的 prompt 就退出（调 prompt 用，不调模型）")
     ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")
     ap.add_argument("--compile", action="store_true", help="跑完调 tectonic 编译")
+    ap.add_argument("--no-repair-formulas", action="store_true",
+                    help="不补录 LLM 漏写的板书公式（默认会补）")
     args = ap.parse_args(argv)
 
     d = Path(args.data_dir)
     cuts = None
     if args.cuts:
         cuts = [float(x) for x in args.cuts.split(",") if x.strip()]
-    if args.boards:
+    tier1_path = Path(args.tier1) if args.tier1 else (d / "tier1.json")
+    if args.tier1 or (not args.boards and tier1_path.exists()):
+        if not tier1_path.exists():
+            print("  ❌ 找不到档1 的 tier1.json：%s" % tier1_path,
+                  file=sys.stderr)
+            return 2
+        segs, asr = load_segments_tier1(tier1_path)
+        print("输入   : %s（档1 结构化素材稿）" % tier1_path)
+    elif args.boards:
         segs, asr = load_segments_boards(args.data_dir, cuts=cuts)
     else:
         segs, asr = load_segments(args.data_dir, cuts=cuts,
@@ -519,6 +600,10 @@ def main(argv=None) -> int:
               % (cov["math_hit"], cov["math_tot"], gp,
                  ("   公式漏: " + ", ".join(cov["math_miss"][:6]))
                  if cov["math_miss"] else ""))
+        if not args.no_repair_formulas:
+            txt, n_rep = repair_missing_formulas(seg, txt)
+            if n_rep:
+                print("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
         bodies.append((seg, txt))
 
     if empty_segs:
@@ -529,6 +614,9 @@ def main(argv=None) -> int:
         return 0
 
     title = args.title or "高等数学 2.0 · 第一讲（%s）" % d.name
+    # 工作目录名常带下划线（math_cases_1018）；直接进 \title{} 会触发
+    # “Missing $ inserted”。统一走混排转换。
+    title = ocrmix_to_tex(title)
     out = Path(args.out) if args.out else (d / "notes2.tex")
     L = [PREAMBLE % {"title": title,
                      "author": "档 2：%s 生成" % args.model,
@@ -559,9 +647,16 @@ def main(argv=None) -> int:
         print("\n  编译…")
         tex_engine = find_tectonic()
         print("  引擎: %s" % tex_engine)
-        r = subprocess.run([tex_engine, "-X", "compile", str(out),
-                            "--outdir", str(bd), "--keep-logs"],
-                           capture_output=True, text=True, timeout=2400)
+        try:
+            r = subprocess.run([tex_engine, "-X", "compile", str(out),
+                                "--outdir", str(bd), "--keep-logs"],
+                               capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            print("  ⚠️ 编译超时；notes_polished.tex 已生成，可稍后手动重跑")
+            return 0
+        except OSError as exc:
+            print("  ⚠️ tectonic 启动失败：%s；notes_polished.tex 已生成" % exc)
+            return 0
         log = bd / (out.stem + ".log")
         print("  tectonic 退出码 %d" % r.returncode)
         if log.exists():

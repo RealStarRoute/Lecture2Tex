@@ -8,7 +8,7 @@ digraph steps_deps {
   "02_asr" [label="02_asr", style="rounded,filled", color="#2f66ad"];
   "03_ocr" [label="03_ocr", style="rounded,filled", color="#2f66ad"];
   "04_pictures" [label="04_pictures", style="rounded,filled", color="#2f66ad"];
-  "05_refine" [label="05_refine", style="rounded,filled,dashed", color="#8a8a8a"];
+  "05_refine" [label="05_refine", style="rounded,filled", color="#2f66ad"];
   "06_assemble" [label="06_assemble", style="rounded,filled,dashed", color="#8a8a8a"];
   "07_tier1_tex" [label="07_tier1_tex", style="rounded,filled", color="#2f66ad"];
   "08_tier2_llm" [label="08_tier2_llm", style="rounded,filled", color="#2f66ad"];

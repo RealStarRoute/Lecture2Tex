@@ -13,7 +13,7 @@
   3. （可选）**覆盖率**：`steps/` 下有没有目录/文件从没被任何文档提到
 
 预期不存在 = 不算错，但要看得到：工作目录产物（`<V>/…`）、`data/`、`~/`、
-约定但**尚未实现**的入口程序（`05_refine/tune_ocr_asr.py`、`06_assemble/assemble_figures.py`）、
+约定但**尚未实现**的入口程序（`06_assemble/assemble_figures.py`）、
 `archive/` 里的历史引用。
 
 退出码：0 = 没真错；1 = 有指向不存在路径的死引用。
@@ -33,7 +33,7 @@ REPO_TOP = ("steps/", "eval/", "archive/", "yolo26/")
 # 工作目录里由流程产出的东西（不在仓库里，属预期不存在）
 WORKDIR_ARTIFACTS = ("lines/", "boards/", "pictures/", "build/", "build2/",
                      "llm_raw/", "_chunks/", "logs/", "figs/")
-UNIMPLEMENTED = ("05_refine/tune_ocr_asr.py", "06_assemble/assemble_figures.py")
+UNIMPLEMENTED = ("06_assemble/assemble_figures.py",)
 # 历史布局：正文里明确标注「原在 …」的旧目录，不算错（存档见括号里的现路径）
 HISTORICAL = {"yolo26/version1": "历史目录（队友初始脚本，现存档在 yolo26/reference/）",
               "steps/05_refine/refine_lines.py": "已归档（2026-10-16 步骤重排，现存 archive/refine_lines.py）",

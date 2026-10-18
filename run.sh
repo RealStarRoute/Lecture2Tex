@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# 当前正式入口：整板采集 → ASR → 板级 OCR → 手绘图提取 → 档1 素材稿 → 档2 LLM 笔记。
+# 当前正式入口：整板采集 → ASR → 板级 OCR → 手绘图提取 → ⑤ 互证 → 档1 → 档2。
 # 用法：./run.sh <工作目录> <视频文件名>
 # 例子：./run.sh data/1 1.mp4
 #
-# SKIP 逗号分隔跳步（1-6），例如 SKIP=1,3；START_LLM=1 自动拉起 llama-server（第⑥步）；
+# SKIP 逗号分隔跳步（1-6），例如 SKIP=1,3；START_LLM=1 自动拉起 llama-server（⑤/⑥需要时）；
 # KEEP_LLM=1 跑完不关（连续实验时留着，省十几秒加载）。
-# 旧的按行切下游（lines.json）已从正式入口移除；05_refine / 06_assemble 仍是占位。
+# REFINE 默认 1：在 ③ 后跑 ⑤ OCR×ASR 互证，档1 随后直接读 fuse.json；
+# REFINE=0 关闭互证，档1 才回退到 boards.json / board_ocr / asr.json。
+#   REFINE_PROFILE=stub（默认，离线）| local | api
+#   REFINE_APPLY=1 另写 asr.guard.json / ocr.guard.json（原文件仍不改）
+# 旧的按行切下游（lines.json）已从正式入口移除；06_assemble 仍是占位。
 set -euo pipefail
 
 # ─────────────────────────────────────────────── llama-server 生命周期
@@ -43,6 +47,29 @@ _cleanup_llm() {
   fi
 fi
 }
+
+_ensure_llm() {
+  [[ "${START_LLM:-0}" == "1" ]] || return 0
+  if curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok; then
+    return 0
+  fi
+  echo "拉起 llama-server…"
+  # `exec` 让子 shell **被 llama-server 取代**，这样 $! 就是服务自己的 PID。
+  # 有了 PID 才能只关自己拉起的那个（用 pkill 会误杀别人的服务，见上面）。
+  ( cd "$HOME/llm" && exec nohup ./bin13/llama-b11382/llama-server \
+      -m models/Qwen3-8B-Q4_K_M.gguf --host 127.0.0.1 --port 8080 \
+      -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja -a qwen3-8b \
+      > "$V/logs/llama-server.log" 2>&1 ) &
+  LLM_PID=$!
+  LLM_STARTED=1
+  echo "  等 llama-server 就绪（PID $LLM_PID）…"
+  for _ in $(seq 1 60); do
+    curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok && return 0
+    sleep 2
+  done
+  echo "  ⚠️ llama-server 未在 120s 内就绪"
+  return 1
+}
 # EXIT 覆盖正常结束与 `exit 1`；INT/TERM 覆盖 Ctrl-C。trap 里再判一次标志，
 # 所以重复触发也无害。
 trap _cleanup_llm EXIT INT TERM
@@ -71,6 +98,7 @@ if [[ -z "$PY" || ! -x "$PY" ]]; then
 fi
 PY=${PY:-$(command -v python3)}
 HOTWORDS=${HOTWORDS:-$(paste -sd, "$S/02_asr/hotwords-default.txt")}
+ASR_MODEL=${ASR_MODEL:-large-v3}   # 本机缓存是 large-v3；要 turbo 可 ASR_MODEL=large-v3-turbo
 SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
 say() { printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"; }
@@ -91,7 +119,7 @@ fi
 if ! skip 2; then
   say "2/6 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
-      --language zh --model large-v3-turbo --beam-size 5 \
+      --language zh --model "$ASR_MODEL" --beam-size 5 \
       --hotwords "$HOTWORDS" \
       --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
       > "$V/logs/asr.log" 2>&1
@@ -126,39 +154,51 @@ if ! skip 4; then
   tail -3 "$V/logs/pictures.log"
 fi
 
-# ── ⑤ 档1 素材稿（确定性，零 LLM）：板 × 片段配对（键 t_done）─────────
-# 首跑会扫全片帧检测硬切点并缓存 cuts.json，之后秒级出稿。
+# ── ④.5 ⑤ 互证：OCR × ASR 对齐 + 纠错 → fuse.json ─────────────────────
+# 默认跑；失败不阻断后续档1/档2，档1 会自动回退上游。
+if [[ "${REFINE:-1}" == "1" ]]; then
+  say "4.5/6 OCR × ASR 互证"
+  REFINE_PROFILE=${REFINE_PROFILE:-stub}
+  # 把上一轮成品挪开：互证失败时档1 应回退上游，而不是悄悄读旧 fuse.json。
+  if [ -f "$V/fuse.json" ]; then
+    mv -f "$V/fuse.json" "$V/fuse.prev.json"
+  fi
+  if [ -f "$V/fuse.audit.json" ]; then
+    mv -f "$V/fuse.audit.json" "$V/fuse.prev.audit.json"
+  fi
+  REFINE_ARGS=("$V" --profile "$REFINE_PROFILE" --video "$VID")
+  if [[ "${REFINE_APPLY:-0}" == "1" ]]; then
+    REFINE_ARGS+=(--apply)
+  fi
+  if [[ "$REFINE_PROFILE" == "local" ]]; then
+    _ensure_llm || echo "  ⚠️ 本地模型没起来，互证将继续尝试（失败则跳过）"
+  fi
+  if "$PY" -u "$S/05_refine/tune_ocr_asr.py" "${REFINE_ARGS[@]}" \
+      > "$V/logs/refine.log" 2>&1; then
+    tail -12 "$V/logs/refine.log"
+  else
+    echo "⚠️  互证失败，已跳过（不影响后续档1/档2）；详见 $V/logs/refine.log"
+    tail -12 "$V/logs/refine.log" || true
+  fi
+fi
+
+# ── ⑤ 档1 素材稿：只读 ④.5 的 fuse.json → notes.tex + tier1.json ────────
 if ! skip 5; then
-  say "5/6 档1：素材稿（板级配对）"
+  say "5/6 档1：素材稿（读 fuse.json）"
   "$PY" -u "$S/07_tier1_tex/build_tex_boards.py" "$V" --video "$VID" \
-      --compile > "$V/logs/tier1.log" 2>&1
+      --compile > "$V/logs/tier1.log" 2>&1 || \
+      echo "⚠️ 档1 编译失败/超时，notes.tex 已生成；详见 $V/logs/tier1.log"
   tail -6 "$V/logs/tier1.log"
 fi
 
 # ── ⑥ 档2：本地 LLM 写成真笔记 ────────────────────────────────────────
 if ! skip 6; then
   say "6/6 档2：LLM 笔记"
-  if [[ "${START_LLM:-0}" == "1" ]]; then
-    curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok || {
-      echo "拉起 llama-server…"
-      # `exec` 让子 shell **被 llama-server 取代**，这样 $! 就是服务自己的 PID。
-      # 有了 PID 才能只关自己拉起的那个（用 pkill 会误杀别人的服务，见上面）。
-      ( cd "$HOME/llm" && exec nohup ./bin13/llama-b11382/llama-server \
-          -m models/Qwen3-8B-Q4_K_M.gguf --host 127.0.0.1 --port 8080 \
-          -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja -a qwen3-8b \
-          > "$V/logs/llama-server.log" 2>&1 ) &
-      LLM_PID=$!
-      LLM_STARTED=1
-      echo "  等 llama-server 就绪（PID $LLM_PID）…"
-      for _ in $(seq 1 60); do
-        curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok && break
-        sleep 2
-      done
-    }
-  fi
-  "$PY" -u "$S/08_tier2_llm/polish_tex.py" "$V" --boards \
+  _ensure_llm
+  "$PY" -u "$S/08_tier2_llm/polish_tex.py" "$V" --tier1 "$V/tier1.json" \
       --out "$V/notes_polished.tex" --compile \
-      > "$V/logs/tier2.log" 2>&1
+      > "$V/logs/tier2.log" 2>&1 || \
+      echo "⚠️ 档2 编译失败/超时，notes_polished.tex 已生成；详见 $V/logs/tier2.log"
   tail -6 "$V/logs/tier2.log"
 fi
 
@@ -168,4 +208,9 @@ echo "板表：  $V/boards.json"
 echo "板书 LaTeX：$V/board_ocr/"
 echo "语音：  $V/asr.json"
 echo "素材稿：$V/notes.tex（档1，确定性）"
-echo "成稿：  $V/notes_polished.tex（档2，需第⑤步）"
+echo "结构化：$V/tier1.json（档1 → 档2 契约）"
+if [ -f "$V/notes_polished.tex" ]; then
+  echo "成稿：  $V/notes_polished.tex（档2）"
+else
+  echo "成稿：  未生成（第⑥步被跳过或未跑）"
+fi

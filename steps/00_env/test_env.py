@@ -57,18 +57,18 @@ try:
             RESULTS["gpu"] = False
             print("     → 多半是 PyTorch 版本不含 sm_120 kernel。")
             print("     → 重装: pip install torch torchvision "
-                  "--index-url https://download.pytorch.org/whl/cu130")
+                  "--index-url https://download.pytorch.org/whl/cu128")
     else:
         # 沙箱/容器里看不到 GPU 属隔离假象，所以记 None 而不是 False
         RESULTS["gpu"] = None
         print("  ⚠️  未启用 GPU（本机 WSL 的 GPU 是【可用】的，见 experience.md §1）")
         if "+cpu" in torch.__version__:
-            print("     → 装的是 CPU 版。要走 GPU 请重装 cu130 版。")
+            print("     → 装的是 CPU 版。要走 GPU 请重装 cu128 版（本机基准）。")
 except ImportError:
     RESULTS["gpu"] = False
     print("  ❌ 未安装 PyTorch")
     print("     → pip install torch torchvision "
-          "--index-url https://download.pytorch.org/whl/cu130")
+          "--index-url https://download.pytorch.org/whl/cu128")
 
 # ---------- 2) 其他依赖 ----------
 print("\n[2] 依赖包")
@@ -199,5 +199,5 @@ print()
 print("⚠️  注意：本机 WSL 的 GPU 是【可用】的（已实测 nvidia-smi + /dev/dxg 都正常）。")
 print("    所以如果这里看不到 GPU，先怀疑两件事，而不是急着改用 CPU：")
 print("      1) 你是不是在沙箱/容器里跑的？（隔离会隐藏 /dev/dxg，属假象）")
-print("      2) torch 装成 CPU 版了吗？（应为 2.14.1+cu130）")
+print("      2) torch 装成 CPU 版了吗？（本机基准是 cu128）")
 line()

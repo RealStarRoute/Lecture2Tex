@@ -17,14 +17,15 @@
 | `02_asr/` | **第 4 项** ASR / turbo 性能比较 |
 | `03_ocr/` | **第 3 项** 完整黑板 OCR 与大型数学对象识别（默认本地） |
 | `04_pictures/` | **第 2 项** 提取板书中的手绘图（✅ 切图→筛选→--prune 已就位） |
-| `05_refine/` | **第 5 项** API 辅助的 OCR × ASR 互证互补（⬜ 占位；旧精筛归档 `archive/`） |
+| `05_refine/` | **第 5 项** API 辅助的 OCR × ASR 互证互补（✅ L1–L4 已实现；旧精筛归档 `archive/`） |
 | `06_assemble/` | **第 2 项（嵌入）** 根据时间戳嵌入非文本图形资源（⬜ 占位） |
 | `07_tier1_tex/` | **第 6 项** 时间戳笔记、**第 7 项** 生成 tex |
 | `08_tier2_llm/` | **第 7 项** 校验与编译、**第 6 项** 时间戳 |
 | `09_test/` | **第 8 项** 自检评测算法（针对 step1–8 逐步骤建评测） |
 
-> ⚠️ **2026-10-16 步骤重排**：第 5 项（OCR × ASR 互证互补）留位 `05_refine/`；
-> 第 2 项的嵌入部分独立为 `06_assemble/`（按时间戳嵌入非文本图形）。两者均未就位。
+> **2026-10-16 步骤重排**：第 5 项（OCR × ASR 互证互补）落在 `05_refine/`；
+> 第 2 项的嵌入部分独立为 `06_assemble/`（按时间戳嵌入非文本图形）。
+> ⑤ 已实现；⑥ 仍未就位。
 > 设计意图见 `../结构化输入与笔记生成.md` §4.5；旧精筛归档 `archive/refine_lines.py`。
 
 ## 当前全链路（run.sh，2026-10-17 板级换代后）
@@ -34,12 +35,14 @@
 ② ASR 转写          asr_whisper.py       → asr.json + .srt
 ③ 板级 OCR          board_ocr.py         整板图 → 每板区域 LaTeX（board_ocr/）
                     collect_board_ocr.py 汇成单文件 ocr.json（人工核对 + ④ 文字擦除）
+③.5 ⑤ 互证          tune_ocr_asr.py      → fuse.json + fuse.audit.json（REFINE=1）
 ④ 手绘图提取        extract_pictures.py  整板图 → pictures/ + pictures.json（--prune 筛真图）
-⑤ 档1 素材稿        build_tex_boards.py  板×片段配对（键 t_done）→ notes.tex
-⑥ 档2 LLM 笔记      polish_tex.py --boards → notes_polished.tex
+⑤ 档1 素材稿        build_tex_boards.py  只读 fuse.json → notes.tex + tier1.json
+⑥ 档2 LLM 笔记      polish_tex.py --tier1 → notes_polished.tex
 ```
 
-`05_refine/`、`06_assemble/` 仍是占位（⑥ 嵌图吃 ④ 的 pictures.json 时间戳）。
+`05_refine/` 默认接入；档1 优先只读 `fuse.json`（`REFINE=0` 时才回退上游）；
+`06_assemble/` 仍是占位（⑥ 嵌图吃 ④ 的 pictures.json 时间戳）。
 旧按行切产物（lines.json）的下游已从正式入口移除，`build_tex.py` /
 `polish_tex.py` 的行级模式保留给历史数据。
 
@@ -69,14 +72,14 @@ steps/
 │   └── ocr_paddle.py    ← PaddleOCR-VL-1.6 封装
 ├── 04_pictures/             ④ 板书手绘图（切图→筛选→--prune）
 │   ├── extract_pictures.py ← 切图（codex 写）；filter_pictures.py 筛文字+只留真图
-├── 05_refine/               ⑤ OCR×ASR 互证互补（占位；旧精筛归档 archive/）
+├── 05_refine/               ⑤ OCR×ASR 互证互补（L1–L4）
 │   └── tune_ocr_asr.py     ← 入口约定；见本文件夹 README
 ├── 06_assemble/             ⑥ 按时间戳嵌入非文本图形（占位）
 │   └── assemble_figures.py ← 入口约定；见本文件夹 README
 ├── 07_tier1_tex/            ⑦ 档1：确定性素材稿（不用 LLM）
 │   ├── build_tex_boards.py ← 板级版（链路第④步）：板×片段配对（键 t_done）→ notes.tex
 │   └── build_tex.py    ← 行级版（旧契约，历史数据用）：硬切检测 + 行×ASR 配对
-├── 08_tier2_llm/            ⑧ 档2：本地 LLM 写成真笔记
+├── 08_tier2_llm/            ⑧ 档2：只读档1 的 tier1.json，本地 LLM 写成真笔记
 │   ├── polish_tex.py   ← 逐片段调 llama-server，结构校验 + 覆盖率统计（--boards 走板级）
 │   └── prompts/        ← system / user prompt 模板（改 prompt 不用碰代码）
 └── 09_test/                 评测算法（**不在 run.sh 里**）
@@ -93,10 +96,10 @@ steps/
 | [`03_ocr/README.md`](03_ocr/README.md) | 旧的逐行 OCR 说明 |
 | [`03_ocr/BOARD_OCR.md`](03_ocr/BOARD_OCR.md) | 完整黑板与大型数学对象 OCR |
 | [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（函数图像/数轴/几何图），：切图→筛文字→--prune 只留真图（已就位） |
-| [`05_refine/README.md`](05_refine/README.md) | ⑤ OCR×ASR 互证互补（未实现占位；旧精筛归档 `archive/refine_lines.py`） |
+| [`05_refine/README.md`](05_refine/README.md) | ⑤ OCR×ASR 互证互补：时间细化 + 纠错 + `fuse.json`（L1–L4 已实现） |
 | [`06_assemble/README.md`](06_assemble/README.md) | ⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754） |
 | [`07_tier1_tex/README.md`](07_tier1_tex/README.md) | 板书 + 讲解按时间拼成确定性素材稿，并缓存硬切点 |
-| [`08_tier2_llm/README.md`](08_tier2_llm/README.md) | 逐片段交给本地 LLM，写成能读的真笔记 |
+| [`08_tier2_llm/README.md`](08_tier2_llm/README.md) | 只读档1 的 `tier1.json`，逐片段交给本地 LLM，写成能读的真笔记 |
 | [`09_test/README.md`](09_test/README.md) | 给 step1–8 各建一份评测算法，量性能且不干扰主流程 |
 
 ## 数据流

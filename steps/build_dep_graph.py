@@ -63,7 +63,7 @@ NODES: list[Node] = [
     Node("02_asr", "语音转写（带时间戳；热词唯一被量出收益的开关）"),
     Node("03_ocr", "板书行 OCR（本地 PaddleOCR-VL-1.6，默认不联网）"),
     Node("04_pictures", "抽板书手绘图：切图 → 筛文字 → --prune 只留真图"),
-    Node("05_refine", "⑤ OCR×ASR 互证互补（未实现占位；旧精筛归档 archive/refine_lines.py）", "opt", impl=False),
+    Node("05_refine", "⑤ OCR×ASR 互证互补（L1–L4 已实现；产 fuse.json，不改上游）", "opt", impl=True),
     Node("06_assemble", "⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754）", "opt", impl=False),
     Node("07_tier1_tex", "档1：确定性拼素材稿 + 算硬切点缓存"),
     Node("08_tier2_llm", "档2：本地 LLM 逐片段写成真笔记"),
@@ -358,7 +358,7 @@ def export_markdown(out: Path) -> None:
     A(f"* **只有入边（纯消费者）**：{'、'.join('`%s`' % cn(x) for x in only_in) or '（无）'}")
     A(f"* **既无入边也无出边**：{'、'.join('`%s`' % cn(x) for x in src_sink) or '（无）'}")
     A("")
-    A("> `05_refine` / `06_assemble` 为 **2026-10-16 重排后的占位**（未实现）："
+    A("> `05_refine` 已实现（L1–L4，`tune_ocr_asr.py`）；`06_assemble` 仍为占位："
       "⑤=OCR×ASR 互证互补（旧精筛归档 `archive/refine_lines.py`），"
       "⑥=按时间戳嵌入非文本图形（上一版 `emit_figures.py` 存 git 208d754）。")
     A("")

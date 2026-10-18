@@ -72,7 +72,7 @@ SHORT = {
     "02_asr": "语音转写（带时间戳）",
     "03_ocr": "板书行 OCR",
     "04_pictures": "抽手绘图（未就位）",
-    "05_refine": "OCR×ASR 互证（占位）",
+    "05_refine": "OCR×ASR 互证",
     "06_assemble": "按时间戳嵌图（占位）",
     "07_tier1_tex": "档1 素材稿 + 切点",
     "08_tier2_llm": "档2 本地 LLM 笔记",

@@ -205,7 +205,7 @@ def fig2(out: Path) -> None:
     box(ax, X["s1"], S, 26, 10, "① 整板捕获", "board_lines_batch（现状按行切）",
         tfs=12.0)
     box(ax, X["s3"], S, 26, 10, "③ OCR 板书行", "ocr_lines.py", tfs=12.5)
-    box(ax, X["s5"], S, 26, 10, "⑤ 精筛", "refine_lines.py", tfs=12.5)
+    box(ax, X["s5"], S, 26, 10, "⑤ 互证", "tune_ocr_asr.py", tfs=12.5)
     box(ax, X["s7"], S, 26, 10, "⑦ 档1", "build_tex.py", tfs=12.5)
     box(ax, X["s8"], S, 26, 10, "⑧ 档2", "polish_tex.py", tfs=12.5)
 

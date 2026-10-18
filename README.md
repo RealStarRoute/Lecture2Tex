@@ -94,10 +94,10 @@
 | `steps/02_asr/` | ② 语音转写 | `asr_whisper.py`（+ `hotwords-default.txt`） |
 | `steps/03_ocr/` | ③ 板级 OCR（大型数学对象） | `board_ocr.py` → `board_regions.py` / `board_structure.py`（行级旧流程 `ocr_lines.py` 保留给历史数据） |
 | `steps/04_pictures/` | ④ 板书手绘图 | `extract_pictures.py` → `filter_pictures.py --prune`（链路第④步；板名显式传，时刻从 boards.json 带上） |
-| `steps/05_refine/` | ⑤ OCR×ASR 互证互补 | **未实现**（旧精筛归档 `archive/refine_lines.py`） |
+| `steps/05_refine/` | ⑤ OCR×ASR 互证互补 | **L1–L4 已实现**：`fuse.json` + audit；旧精筛归档 `archive/refine_lines.py` |
 | `steps/06_assemble/` | ⑥ 按时间戳嵌入非文本图形 | **未实现**（占位） |
 | `steps/07_tier1_tex/` | ⑦ 档1 素材稿 | `build_tex_boards.py`（**板级**，链路默认；行级 `build_tex.py` 给历史数据） |
-| `steps/08_tier2_llm/` | ⑧ 档2 LLM 笔记 | `polish_tex.py --boards` + `prompts/` |
+| `steps/08_tier2_llm/` | ⑧ 档2 LLM 笔记 | `polish_tex.py --tier1`（只读档1 的 `tier1.json`）+ `prompts/` |
 | `steps/09_test/` | 评测算法（**不在 `run.sh` 里**） | 针对各步骤建评测，只测性能、不干扰主流程 |
 
 **入口有三个**：

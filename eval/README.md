@@ -34,6 +34,19 @@
 
 > 💡 **3 个可脚本自动算，只有 2 个需要人工**——这样 20 讲的评测成本才可控。
 
+## 互证评测（路线图第 5 项）
+
+```bash
+python eval/make_math_fixtures.py data/math_cases_1018
+python steps/05_refine/tune_ocr_asr.py data/math_cases_1018 --no-llm
+python eval/fuse_eval.py data/math_cases_1018
+```
+
+输出三项：行级时间命中率、非 `board_only/unknown` 占比、公式保真率。
+当前 14 类数学样本（映射符号/量词/分数/上标/反函数/集合/希腊字母/极限/
+求和/矩阵/分段函数/中英混排/积分/根号）在确定性路径和本地 Qwen3-8B 上
+均为 **14/14 对齐、13/13 公式保真**。
+
 ---
 
 ## 1. 公式识别准确率

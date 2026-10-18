@@ -108,4 +108,4 @@ python steps/03_ocr/ocr_paddle.py 板书.jpg --task formula   # 单图自测
 ## 相关
 
 - `../../experience.md` §7.2
-- 下一步：`../04_pictures/`（板书手绘图：切图→筛选→--prune）→ `../05_refine/`（⑤ 互证互补，占位）
+- 下一步：`../04_pictures/`（板书手绘图：切图→筛选→--prune）→ `../05_refine/`（⑤ 互证互补，L1–L4 已实现）

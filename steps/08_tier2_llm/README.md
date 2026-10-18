@@ -20,8 +20,9 @@
 
 | | |
 |---|---|
-| 输入 | **`--boards`（链路默认，2026-10-17 板级换代）**：`boards.json` + `board_ocr/` + `asr.json`，走 `load_segments_boards`（复用档 1 板级切分，配对键 t_done） |
-| 输入 | 行级旧契约（默认不带 `--boards` 时）：`ocr.json` + `asr.json` + `lines.json`，走 `polish_tex.load_segments`（历史数据用） |
+| 输入 | **`tier1.json`（链路默认）**：档1 的结构化素材稿，走 `load_segments_tier1`；档2 不再回读 `boards/board_ocr/asr`，也不直接读 `fuse.json` |
+| 输入 | 旧板级 `--boards`：`boards.json` + `board_ocr/` + `asr.json`（仅历史数据/对照） |
+| 输入 | 行级旧契约：`ocr.json` + `asr.json` + `lines.json`（历史数据用） |
 | 输入 | `steps/08_tier2_llm/prompts/notes.zh.txt` —— prompt 模板 |
 | 输入 | 本地 `llama-server` 服务（OpenAI 兼容接口） |
 | 输出 | `<工作目录>/notes_polished.tex` —— 成品笔记 ⭐（`run.sh` 第⑤步的名字；直跑 `--out` 自定） |
@@ -46,8 +47,13 @@ curl -s http://127.0.0.1:8080/health     # {"status":"ok"}
 然后（`run.sh` 里 `START_LLM=1` 可以自动拉起模型）：
 
 ```bash
+# 正常链路：只读档1 的 tier1.json
+python steps/08_tier2_llm/polish_tex.py <工作目录> --tier1 <工作目录>/tier1.json \
+    --out <工作目录>/notes_polished.tex --compile
+
+# 旧板级路径（不接档1，仅对照）
 python steps/08_tier2_llm/polish_tex.py <工作目录> --out <工作目录>/notes2.tex \
-    --cuts "$CUTS" --compile
+    --boards --compile
 ```
 
 实测：18 个片段约 90 秒，产出 6063 字，编译 0 错误。
@@ -58,6 +64,10 @@ python steps/08_tier2_llm/polish_tex.py <工作目录> --out <工作目录>/note
 python steps/08_tier2_llm/polish_tex.py <工作目录> --show-prompt   # 只渲染第一段的 prompt
 python steps/08_tier2_llm/polish_tex.py <工作目录> --dry-run       # 打印 prompt，不调模型
 ```
+
+档2 默认会在每段生成后做一次**公式补录**：如果模型漏写了板书里的某条公式，
+会用 `tier1.json` 的原文补回，避免最终笔记静默丢公式。要保留模型原样输出可用
+`--no-repair-formulas`。
 
 ## prompt 全在外部文件里
 
