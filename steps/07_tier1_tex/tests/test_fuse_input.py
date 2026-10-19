@@ -51,7 +51,10 @@ class FuseInputTest(unittest.TestCase):
             self.assertIn("这里讲函数的定义", tex)
             self.assertIn("\\[\n\\begin{cases}", tex)
             tier1 = json.loads((root / "tier1.json").read_text(encoding="utf-8"))
-            self.assertEqual(tier1["schema_version"], 1)
+            # schema 2：给档2 补了全局视野（outline / notation / 上下节 / 结构环境）
+            self.assertEqual(tier1["schema_version"], 2)
+            self.assertIn("outline", tier1["meta"])
+            self.assertIn("notation", tier1["meta"])
             self.assertEqual(tier1["meta"]["source"], "fuse.json")
             self.assertEqual(tier1["sections"][0]["title"], "函数的定义")
             self.assertFalse((root / "boards.json").exists())

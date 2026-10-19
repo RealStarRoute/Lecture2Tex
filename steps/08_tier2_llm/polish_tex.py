@@ -171,13 +171,49 @@ def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
     rows = seg["speech"] if "speech" in seg else [
         s for s in asr if seg["t0"] <= s["start"] < seg["t1"]]
     spoken = "\n".join("[%.0fs] %s" % (s["start"], s["text"]) for s in rows)
-    return fill(template, n_lines=len(seg["lines"]), board=board,
+    base = fill(template, n_lines=len(seg["lines"]), board=board,
                 n_asr=len(rows), asr=spoken or "（这段时间没有语音）")
+    return base + _context_block(seg)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # LLM 调用（只用标准库，服务是 OpenAI 兼容接口）
 # ═══════════════════════════════════════════════════════════════════════════
+def _context_block(seg: dict) -> str:
+    """给模型补「它在整门课里的位置」——每节独立生成时最缺的东西。
+
+    实测症状：相邻两节各写一次「Cauchy 列的定义」、记号前后不一致
+    （lim vs limsup）、节与节之间没有过渡。
+    """
+    parts: list[str] = []
+    outline = seg.get("_outline") or []
+    if outline:
+        rows = []
+        for o in outline:
+            mark = "  ← 你现在写这一节" if o.get("id") == seg.get("label") else ""
+            rows.append("%s. %s（%d 个公式 / %d 段讲解）%s"
+                        % (o.get("id"), o.get("title") or "（无标题）",
+                           o.get("n_formula") or 0, o.get("n_speech") or 0, mark))
+        parts.append("【全课大纲】本讲共 %d 节，你只写标注的那一节，"
+                     "不要重复别节已经写过的定义：\n%s" % (len(outline), "\n".join(rows)))
+    ctx = []
+    if seg.get("prev_title"):
+        ctx.append("上一节：%s" % seg["prev_title"])
+    if seg.get("next_title"):
+        ctx.append("下一节：%s" % seg["next_title"])
+    gap = seg.get("gap_before")
+    if isinstance(gap, (int, float)) and gap > 120:
+        ctx.append("与上一节间隔 %.0f 秒，中间可能换过板书" % gap)
+    if ctx:
+        parts.append("【上下文】" + "；".join(ctx))
+    notation = seg.get("_notation") or []
+    if notation:
+        top = "、".join("%s×%d" % (r["cmd"], r["count"]) for r in notation[:15])
+        parts.append("【本讲已用记号】%s —— 沿用同一记号，不要自造同义写法。" % top)
+    parts.append("【本节收尾】正文最后另起一段写 `\\paragraph{本节小结}` 加 2~3 句概括，"
+                 "讲清本节讲了什么、结论是什么，不要写废话。")
+    return ("\n\n" + "\n".join(parts)) if parts else ""
+
 def chat(api: str, model: str, system: str, user: str, *,
          max_tokens: int = 2048, temperature: float = 0.2,
          timeout: int = 900, api_key: str | None = None) -> tuple[str, dict]:
@@ -301,6 +337,29 @@ def coverage(seg: dict, out: str) -> dict:
             "math_miss": [m for m in math if _canon(m) not in canon_out],
             "gram_hit": len(gram_hit), "gram_tot": len(grams),
             "gram_miss": [g for g in grams if g not in flat]}
+
+
+_SEC_RE = re.compile(r"\\(section|subsection|paragraph)(\*?)\{([^{}]*)\}")
+
+
+def sanitize_section_titles(t: str) -> str:
+    r"""转义 ``\section{...}`` 里会炸编译的字符。
+
+    实测（data/1，GLM-4.6）：模型把板书 OCR 的乱码抄进标题——
+    ``\section{Cauchy准则21,#3B2!>E#<D(2.5?<+下极限)}``，
+    ``#`` 在正文里报 "You can't use `macro parameter character #'"。
+    这里只动标题参数：``#``/``%``/``&`` 直接转义，下划线在没有数学环境时转义。
+    """
+    def _fix(m: re.Match) -> str:
+        cmd, star, body = m.group(1), m.group(2), m.group(3)
+        has_math = "$" in body
+        body = (body.replace("\\#", "#").replace("\\%", "%")
+                    .replace("\\&", "&"))
+        body = body.replace("#", "\\#").replace("%", "\\%").replace("&", "\\&")
+        if not has_math:
+            body = re.sub(r"(?<!\\)_", r"\\_", body)
+        return "\\%s%s{%s}" % (cmd, star, body)
+    return _SEC_RE.sub(_fix, t)
 
 
 def strip_fences(t: str) -> str:
@@ -572,6 +631,9 @@ def load_segments_tier1(path):
                               "src": b.get("src", "")})
         segs.append({
             "label": sec.get("id", len(segs) + 1),
+            "prev_title": sec.get("prev_title"),
+            "next_title": sec.get("next_title"),
+            "gap_before": sec.get("gap_before"),
             "t0": float(sec.get("t_start") or 0.0),
             "t1": float(sec.get("t_end") or 0.0),
             "boards": sec.get("boards") or [],
@@ -579,6 +641,9 @@ def load_segments_tier1(path):
             "speech": speech,
             "figures": figures,
         })
+    for seg in segs:
+        seg["_outline"] = doc.get("meta", {}).get("outline") or []
+        seg["_notation"] = doc.get("meta", {}).get("notation") or []
     return segs, {"segments": asr,
                   "duration": float((doc.get("meta") or {}).get("duration") or 0.0)}
 
@@ -685,6 +750,7 @@ def main(argv=None) -> int:
                           api_key=_api_key)
         txt = strip_fences(txt)
         txt = sanitize_llm_commands(txt)
+        txt = sanitize_section_titles(txt)
         # ⑥ 插进来的裁片：确定性排版（居中+限宽高+图注），不经模型，
         # 保证图和路径不会被改写掉。
         if seg.get("figures"):

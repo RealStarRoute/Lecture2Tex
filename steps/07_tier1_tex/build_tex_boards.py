@@ -349,6 +349,91 @@ def row_tex(r: dict, verify: bool = False) -> str:
             + "\n% ⚠️ 该区域原码编译不过，已转义展示（tier-2 拿到的仍是原始 latex）")
 
 
+# 板书里的结构前缀 → LaTeX 环境。素材稿先按它分好骨架，档2 再往里写内容。
+_ENV_PATTERNS = (
+    ("definition", ("定义", "Definition", "Def")),
+    ("theorem", ("定理", "Theorem", "Thm")),
+    ("lemma", ("引理", "Lemma", "Lem")),
+    ("corollary", ("推论", "Corollary", "Cor")),
+    ("proposition", ("命题", "性质", "Proposition", "Prop")),
+    ("example", ("例题", "例", "Example", "eg", "e.g", "Ex")),
+    ("remark", ("注记", "Remark", "注")),
+)
+
+# 抽取记号时忽略的结构性命令（它们说明排版，不说明数学对象）
+_NOTATION_SKIP = frozenset("""
+text textbf textit textrm mathbb mathbf mathrm mathsf mathit textstyle displaystyle
+begin end left right big Big bigg Bigg quad qquad hspace vspace limits nolimits
+frac dfrac tfrac cfrac sqrt array l c r hline cline label ref eqref item tag
+""".split())
+
+
+def _plain_text(block: dict) -> str:
+    raw = str(block.get("text") or "")
+    plain = re.sub(r"\\text\{([^{}]*)\}", r"\1", raw)
+    plain = re.sub(r"\\[A-Za-z]+\*?", " ", plain)
+    plain = re.sub(r"[{}\[\]$\\]", " ", plain)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    # 板书常用「Lecture 8 / 第 8 讲 / ①②」打头，去掉再判结构
+    plain = re.sub(r"^(?:Lecture|Lec|Lesson|第)\s*\d+\s*[讲章]?\s*", "", plain, flags=re.I)
+    plain = re.sub(r"^[①②③④⑤⑥⑦⑧⑨⑩．.、\s]+", "", plain)
+    return plain
+
+
+def _detect_env(block: dict) -> tuple[str, str]:
+    """从块文本开头认出「定义/定理/例…」以及括号里的名字。
+
+    实测板书格式（data/1 的 20 个区域）：
+        「Lecture 8 Prop Cauchy 列必为有界数列 证：…」→ proposition
+        「Thm (Cauchy 准则) 数列…」                → theorem
+        「eg ⑤ 设 a_n 为数列…」                    → example
+        「对于级数…定义部分和 S_n…」                → 不是结构（"定义"是动词）
+    所以只看**开头**（去掉 Lecture/编号之后），不做全文搜索——全文搜会把
+    「定义部分和」这种动词用法误判成定义环境。
+    """
+    plain = _plain_text(block)
+    for env, keys in _ENV_PATTERNS:
+        for k in keys:
+            m = re.match(r"^\s*" + re.escape(k) + r"\s*[（(：:]?\s*([^）)：:，,。.]{0,24})",
+                         plain)
+            if not m:
+                continue
+            name = m.group(1).strip(" （）()：:，,。.")
+            name = re.sub(r"^[①②③④⑤⑥⑦⑧⑨⑩．.、\s]+", "", name)
+            name = re.split(r"证[：:\s]|证明", name)[0].strip(" （）()：:，,。.")
+            if re.fullmatch(r"[0-9.\s]*", name or ""):
+                name = ""
+            if k == "注" and name and name[0] not in "（(：: ":
+                continue                      # 「注意」不是注记
+            return env, name
+    return "", ""
+
+
+def collect_notation(sections: list[dict], top: int = 40) -> list[dict]:
+    r"""从公式块里抽记号（``\lim``/``\sum``/``\varlimsup``…）并计数。
+
+    给档2 当「全文记号一致」的参考，也给素材稿出一页记号表——
+    实测同一份笔记里 ``\lim`` 和 ``\limsup`` 混用、``Cauchy`` 忽大忽小，
+    根因是每节独立生成、模型看不到全局用过的记号。
+    """
+    seen: dict[str, dict] = {}
+    for sec in sections:
+        for b in sec.get("blocks") or []:
+            if str(b.get("kind")) != "formula":
+                continue
+            for cmd in re.findall(r"\\([A-Za-z]{2,})", str(b.get("text") or "")):
+                if cmd in _NOTATION_SKIP:
+                    continue
+                rec = seen.setdefault(cmd, {"cmd": cmd, "count": 0,
+                                            "first_t": b.get("t"),
+                                            "section": sec.get("id")})
+                rec["count"] += 1
+                if rec["first_t"] is None and b.get("t") is not None:
+                    rec["first_t"] = b.get("t")
+    out = sorted(seen.values(), key=lambda r: (-r["count"], r["cmd"]))
+    return out[:top]
+
+
 def _fuse_block_tex(b: dict, asr_mode: str = "quote",
                     verify_formulas: bool = False) -> str:
     """Render one block from ⑤'s ``fuse.json``.
@@ -369,9 +454,18 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         complete = any(x in text for x in ("$", r"\(", r"\[")) or bool(re.search(
             r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", text))
         body = text if complete else "\\[\n%s\n\\]" % text
-        return row_tex({"text": body, "is_latex": True,
-                        "id": b.get("src") or "fuse"},
-                       verify=verify_formulas)
+        rendered = row_tex({"text": body, "is_latex": True,
+                            "id": b.get("src") or "fuse"},
+                           verify=verify_formulas)
+        # 素材稿先摆好骨架：板书自己写了「定义/定理/例…」的，用对应环境包起来，
+        # 档2 一眼能看出这块是什么，不必靠它从公式里猜。
+        env, name = _detect_env(b)
+        if env and rendered and "\\begin{quote}" not in rendered:
+            # ⚠️ 环境名进的是【正文】的可选参数，`a_n` 这种下划线会触发
+            #    "Missing $ inserted"（实测 notes.tex:250）。必须转义。
+            head = "\\begin{%s}" % env + ("[%s]" % _esc_text(name) if name else "")
+            return "%s\n%s\n\\end{%s}" % (head, rendered, env)
+        return rendered
     if kind == "speech":
         if asr_mode == "comment":
             return "\n".join("% " + line for line in text.splitlines())
@@ -418,6 +512,11 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
              % _esc_text(prov))
     L.append(r"\newtheorem{definition}{定义}[section]")
     L.append(r"\newtheorem{theorem}{定理}[section]")
+    L.append(r"\newtheorem{lemma}{引理}[section]")
+    L.append(r"\newtheorem{corollary}{推论}[section]")
+    L.append(r"\newtheorem{proposition}{命题}[section]")
+    L.append(r"\newtheorem{example}{例}[section]")
+    L.append(r"\newtheorem{remark}{注}[section]")
     L.append(r"\title{%s}" % _esc_text(title))
     L.append(r"\author{档 1 素材稿（来自互证成品）}")
     L.append(r"\date{}")
@@ -460,6 +559,20 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
             L.append("%% src=%s t=%s quality=%s" % (src, stamp, q))
             L.append(body)
             L.append("")
+    # 记号速查：同一份笔记里记号混用（lim / limsup、Cauchy 大小写）是
+    # 「每节独立生成、看不到全局」造成的，素材稿先把它列出来供核对。
+    _notation = collect_notation(sections)
+    if _notation:
+        L.append(r"\section*{记号速查（自动统计）}")
+        L.append(r"\begin{quote}\small 本讲板书里出现过的 LaTeX 记号及次数，用于核对全文是否一致。\end{quote}")
+        L.append(r"\begin{center}\small\begin{tabular}{llr}")
+        for _r in _notation:
+            # ⚠️ 不能写 \texttt{\infty}：反斜杠会在正文里执行命令，
+            #    XeTeX 报 "Missing $ inserted"。转义成字面量。
+            L.append(r"\texttt{\textbackslash{}%s} & 第 %s 节首次出现 & %d \\"
+                     % (_r["cmd"], _r.get("section"), _r["count"]))
+        L.append(r"\end{tabular}\end{center}")
+        L.append("")
     L.append(r"\end{document}")
     return "\n".join(L) + "\n"
 
@@ -498,7 +611,88 @@ def tier1_from_segments(segments: list[dict], by_board: dict[str, list[dict]],
             "boards": [bm["image"] for bm in seg["boards"]],
             "blocks": blocks,
         })
-    return {"schema_version": 1, "meta": meta, "sections": sections}
+    return enrich_tier1(sections, meta)
+
+
+_TITLE_OK = re.compile(r"[\w\u4e00-\u9fff\s（）()、，,．.：:·\-—!？?！]")
+
+
+_TITLE_BAD = re.compile(r"[#!><=|^~\\\[\]{}]")
+
+
+def _fallback_title(sec: dict, idx: int) -> str:
+    """标题不可信时，退化成该节第一条板书/讲稿的前 18 字。"""
+    for b in sec.get("blocks") or []:
+        if str(b.get("kind")) not in ("formula", "text"):
+            continue
+        plain = _plain_text(b)
+        plain = "".join(ch for ch in plain if _TITLE_OK.match(ch)).strip()
+        plain = re.sub(r"\s+", " ", plain)
+        if len(plain) >= 4:
+            return plain[:18]
+    return "第 %s 节" % idx
+
+
+def clean_title(raw: str, idx: int, sec: dict | None = None) -> str:
+    """清洗节标题——OCR 出来的标题常混进乱码（实测 ``Cauchy准则21,#3B2!>E#<D``）。"""
+    s = str(raw or "")
+    # 带 LaTeX 特殊符号（#!><=|^~{}）或乱码过重的标题直接判不可信：
+    # 实测「Cauchy准则21,#3B2!>E#<D(2.5?<+下极限)」清洗后仍是垃圾。
+    if _TITLE_BAD.search(s):
+        return _fallback_title(sec or {}, idx)
+    s = "".join(ch for ch in s if _TITLE_OK.match(ch))
+    s = re.sub(r"\s+", " ", s).strip(" ,，.。:：·-—")
+    if len(s) < 3:
+        return _fallback_title(sec or {}, idx)
+    return s
+
+
+def enrich_tier1(sections: list[dict], meta: dict) -> dict:
+    """给 tier1.json 补上「全局视野」——档2 每节独立生成，最缺的就是这个。
+
+    补四样：
+    - 每节的 ``prev_title`` / ``next_title`` / ``gap_before``（相邻节与时间缝）
+    - 公式块的 ``env`` / ``env_name``（定义/定理/例…，从板书前缀认出）
+    - ``meta.outline``：全课节表（档2 写每节时注入 prompt）
+    - ``meta.notation``：全文记号表（防 ``lim``/``limsup`` 混用）
+    """
+    out: list[dict] = []
+    for i, sec in enumerate(sections):
+        sec = dict(sec)
+        sec["title"] = clean_title(sec.get("title"), sec.get("id") or i + 1, sec)
+        prev_s = sections[i - 1] if i > 0 else None
+        next_s = sections[i + 1] if i + 1 < len(sections) else None
+        sec["prev_title"] = (prev_s or {}).get("title")
+        sec["next_title"] = (next_s or {}).get("title")
+        gap = None
+        if prev_s and isinstance(sec.get("t_start"), (int, float)) \
+                and isinstance(prev_s.get("t_end"), (int, float)):
+            gap = round(float(sec["t_start"]) - float(prev_s["t_end"]), 1)
+        sec["gap_before"] = gap
+        blocks = []
+        for b in sec.get("blocks") or []:
+            if not isinstance(b, dict):
+                continue
+            b = dict(b)
+            if str(b.get("kind")) == "formula":
+                env, name = _detect_env(b)
+                if env:
+                    b["env"] = env
+                    b["env_name"] = name
+            blocks.append(b)
+        sec["blocks"] = blocks
+        out.append(sec)
+
+    outline = [{"id": s.get("id"), "title": s.get("title"),
+                "t_start": s.get("t_start"), "t_end": s.get("t_end"),
+                "n_formula": sum(1 for b in s.get("blocks") or []
+                                 if str(b.get("kind")) in ("formula", "example")),
+                "n_speech": sum(1 for b in s.get("blocks") or []
+                                if str(b.get("kind")) == "speech")} for s in out]
+    meta = dict(meta)
+    meta["outline"] = outline
+    meta["notation"] = collect_notation(out)
+    return {"schema_version": 2, "meta": meta, "sections": out}
 
 
 def write_tier1(path: Path, doc: dict) -> None:
@@ -517,6 +711,7 @@ def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
     L.append(r"\usepackage{graphicx}")
+    L.append(r"\usepackage{graphicx}")
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")
@@ -528,6 +723,11 @@ def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
              % _esc_text(provenance or provenance_line()))
     L.append(r"\newtheorem{definition}{定义}[section]")
     L.append(r"\newtheorem{theorem}{定理}[section]")
+    L.append(r"\newtheorem{lemma}{引理}[section]")
+    L.append(r"\newtheorem{corollary}{推论}[section]")
+    L.append(r"\newtheorem{proposition}{命题}[section]")
+    L.append(r"\newtheorem{example}{例}[section]")
+    L.append(r"\newtheorem{remark}{注}[section]")
     L.append(r"\title{%s}" % _esc_text(meta["title"]))
     L.append(r"\author{档 1 素材稿（板级，未整理）}")
     L.append(r"\date{}")
@@ -645,11 +845,8 @@ def main(argv=None) -> int:
                                   verify_formulas=args.verify_formulas)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(src, encoding="utf-8")
-        tier1 = {
-            "schema_version": 1,
-            "meta": {**(fuse.get("meta") or {}), "source": "fuse.json"},
-            "sections": sections,
-        }
+        tier1 = enrich_tier1(
+            sections, {**(fuse.get("meta") or {}), "source": "fuse.json"})
         write_tier1(tier1_path, tier1)
         print("输入   : %s（互证成品；不再读 boards.json / board_ocr/ / asr.json）"
               % fuse_path)
