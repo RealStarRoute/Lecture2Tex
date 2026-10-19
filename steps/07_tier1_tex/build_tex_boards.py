@@ -594,13 +594,15 @@ def fit_width(tex: str) -> str:
 
     def _bracket(m):
         body = m.group(1)
-        if "$$" in body or "\\[" in body:
-            return m.group(0)                     # 嵌套的先不动，避免拆坏
+        if "$$" in body or "\\[" in body or "$" in body:
+            # 嵌套定界符、或体内本来就有行内数学（散文夹公式）——再包一层
+            # $\displaystyle…$ 会变成嵌套 $，实测报 "Missing $ inserted"。
+            return m.group(0)
         return _box(body)
 
     def _dollar(m):
         body = m.group(1)
-        if "\\[" in body or "$$" in body:
+        if "\\[" in body or "$$" in body or "$" in body:
             return m.group(0)
         return _box(body)
 

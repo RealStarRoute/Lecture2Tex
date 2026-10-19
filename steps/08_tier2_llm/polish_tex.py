@@ -343,6 +343,60 @@ def coverage(seg: dict, out: str) -> dict:
 _SEC_RE = re.compile(r"\\(section|subsection|paragraph)(\*?)\{([^{}]*)\}")
 
 
+_ALIGN_ENVS = {
+    "align", "align*", "aligned", "alignedat", "array", "tabular", "tabular*",
+    "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "smallmatrix",
+    "cases", "split", "gathered", "eqnarray", "eqnarray*", "subequations",
+}
+
+
+def sanitize_stray_ampersands(t: str) -> str:
+    r"""把**非对齐环境**里的 ``&`` 转义成 ``\&``。
+
+    实测（GLM-4.6，data/1）：模型有时把板书里的 ``&``（本来是 ``align`` 的
+    列分隔符）抄进普通段落，TeX 报 "Misplaced alignment tab character &"。
+    对齐环境内部不动（那里 ``&`` 是分隔符）。
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    i, n = 0, len(t or "")
+    while i < n:
+        if t.startswith("\\begin{", i):
+            j = t.find("}", i)
+            if j < 0:
+                out.append(t[i:])
+                break
+            stack.append(t[i + 7:j])
+            out.append(t[i:j + 1])
+            i = j + 1
+            continue
+        if t.startswith("\\end{", i):
+            j = t.find("}", i)
+            if j < 0:
+                out.append(t[i:])
+                break
+            env = t[i + 5:j]
+            if env in stack:
+                while stack and stack[-1] != env:
+                    stack.pop()
+                if stack:
+                    stack.pop()
+            out.append(t[i:j + 1])
+            i = j + 1
+            continue
+        ch = t[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(t[i:i + 2])          # \& / \% 这类转义原样保留
+            i += 2
+            continue
+        if ch == "&" and not any(e in _ALIGN_ENVS for e in stack):
+            out.append("\\&")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def sanitize_section_titles(t: str) -> str:
     r"""转义 ``\section{...}`` 里会炸编译的字符。
 
@@ -465,6 +519,11 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
         try:
             # 只认**行间**定界符：只有行内 `$…$` 的块原样输出会在正文里执行
             # \text{}（实测 notes_polished.tex:223 "Missing $ inserted"）。
+            # 只有行内 `$…$`、没有行间定界符的，是「散文夹公式」，按散文输出：
+            # 包成 \[…\] 会嵌套 $（实测 notes_polished.tex:201 Missing $ inserted）。
+            if "$" in raw and not any(x in raw for x in (r"\[", "$$")):
+                out += fix_glyphs(raw) + "\n\n"
+                continue
             complete = any(x in raw for x in (r"\[", "$$")) or bool(
                 re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
             body = raw if complete else "\\[\n%s\n\\]" % raw
@@ -759,7 +818,10 @@ def main(argv=None) -> int:
         txt = sanitize_llm_commands(txt)
         txt = sanitize_section_titles(txt)
         # 和档1 同一套排版保障：圈号换成可显示写法、过宽的行间公式缩进版心
-        txt = fit_width(fix_glyphs(txt))
+        # ⚠️ 整节不做 fit_width：模型的 \$\$…\$\$ 配对不稳，正则可能跨段匹配，
+        #    把散文裹进 $\displaystyle…$ 里（实测 notes_polished.tex:289 Missing $）。
+        #    整节只做字形替换；超宽公式由补录路径单独收宽。
+        txt = sanitize_stray_ampersands(fix_glyphs(txt))
         # ⑥ 插进来的裁片：确定性排版（居中+限宽高+图注），不经模型，
         # 保证图和路径不会被改写掉。
         if seg.get("figures"):

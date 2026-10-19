@@ -80,11 +80,17 @@ NAME=${2:?用法: ./run.sh <工作目录> <视频文件名>}
 #    "$V/logs/llama-server.log" 重定向日志——相对路径会写到 ~/llm 下
 #    不存在的目录，重定向失败 → 服务起不来 → 档2 白等 5 分钟（实测踩过）。
 OCR_BACKEND=api
+# 档2 默认用**本地** llama-server（离线可跑）；--TEXapi 才走云端。
+TEX_BACKEND=${TEX_BACKEND:-local}
 for arg in "${@:3}"; do
   case "$arg" in
     --OCRapi) OCR_BACKEND=api ;;
     --OCRlocal) OCR_BACKEND=local ;;
-    *) echo "usage: ./run.sh <workdir> <video> [--OCRapi|--OCRlocal]" >&2; exit 2 ;;
+    --TEXapi) TEX_BACKEND=api ;;
+    --TEXlocal) TEX_BACKEND=local ;;
+    *)
+      echo "usage: ./run.sh <workdir> <video> [--OCRapi|--OCRlocal] [--TEXapi|--TEXlocal]" >&2
+      exit 2 ;;
   esac
 done
 # 全链路默认整图 API；--OCRlocal 只切换识别后端，不改变整图输入。
@@ -307,15 +313,25 @@ fi
 # ── ⑥ 档2：本地 LLM 写成真笔记 ────────────────────────────────────────
 if ! skip 6; then
   say "6/6 档2：LLM 笔记"
-  # 默认走本地 llama-server；设了 TIER2_API 就走云端（更强的中文写作模型，
-  # 实测 GLM-4.6 比本地 qwen3-8b 更听 prompt：口语几乎清零、会写 theorem/proof）。
+  # 档2 后端：默认**本地** qwen3-8b（离线、2 分钟出 10 节、排版零瑕疵）；
+  # --TEXapi 才走云端 GLM-4.6（结构更完整：定理/定义环境多、公式更全，
+  # 实测同输入 8966 字 vs 本地 7290 字）。
   TIER2_ARGS=()
-  if [[ -n "${TIER2_API:-}" ]]; then
-    TIER2_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
-                 --max-tokens "${TIER2_MAX_TOKENS:-8192}")
-    echo "  档2 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
+  if [[ "$TEX_BACKEND" == "api" ]]; then
+    if [[ -z "${TIER2_API:-}" ]]; then
+      echo "⚠️  --TEXapi 需要先设 TIER2_API（OpenAI 兼容基地址），已回退本地" >&2
+      START_LLM=${START_LLM:-1}
+      _ensure_llm
+    else
+      TIER2_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
+                   --max-tokens "${TIER2_MAX_TOKENS:-8192}")
+      echo "  档2 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
+    fi
   else
-    _ensure_llm
+    # 档2 默认本地 → 默认**自动拉起** llama-server（原来是 START_LLM=1 才拉，
+    # 换默认后会 5 分钟超时 Connection refused）。要用自己管理的服务就 START_LLM=0。
+    START_LLM=${START_LLM:-1}
+    _ensure_llm || echo "  ⚠️ 本地 llama-server 没起来：检查 ~/llm 与 START_LLM=0 时 8080 是否有服务" >&2
   fi
   "$PY" -u "$S/08_tier2_llm/polish_tex.py" "$V" --tier1 "$V/tier1.json" \
       --out "$V/notes_polished.tex" --compile "${TIER2_ARGS[@]}" \
