@@ -72,6 +72,7 @@ from build_tex import (  # noqa: E402
 )
 from build_tex_boards import (  # noqa: E402
     assign_board_segments, fit_width, fix_glyphs, load_board_rows, row_tex,
+    split_long_rows,
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -467,8 +468,8 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
             complete = any(x in raw for x in (r"\[", "$$")) or bool(
                 re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
             body = raw if complete else "\\[\n%s\n\\]" % raw
-            rendered = fit_width(fix_glyphs(
-                row_tex({"text": body, "is_latex": True}, verify=True)))
+            rendered = fit_width(split_long_rows(fix_glyphs(
+                row_tex({"text": body, "is_latex": True}, verify=True))))
         except Exception:                                    # noqa: BLE001
             rendered = ""
         # ⚠️ row_tex 验证不过时会**降级成转义引用块**（`\begin{quote}\texttt{…}}`

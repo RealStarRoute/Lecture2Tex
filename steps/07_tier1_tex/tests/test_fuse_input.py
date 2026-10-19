@@ -79,3 +79,29 @@ class FuseInputTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class SplitLongTest(unittest.TestCase):
+    """档1 的长句断行（超宽公式收窄的第一道闸）。"""
+
+    def test_long_row_is_split(self):
+        from build_tex_boards import split_long_rows
+        row = ("\\text{设} \\{a_n\\} \\text{为数列，若} \\exists C > 0, "
+               "\\text{则} \\{a_n\\} \\text{为} Cauchy \\text{列，}"
+               "\\text{并且当} n \\to \\infty \\text{时} q^n \\to 0")
+        out = split_long_rows(row, limit=20)
+        self.assertGreater(out.count("\\\\\n"), 0, "超长行必须被断开")
+
+    def test_short_row_untouched(self):
+        from build_tex_boards import split_long_rows
+        row = "\\text{短公式} a_n \\to A"
+        self.assertEqual(split_long_rows(row), row)
+
+    def test_does_not_break_inside_math(self):
+        """断点后不能紧跟运算符，否则会把一个式子拆到两行。"""
+        from build_tex_boards import split_long_rows
+        row = "\\text{一} |a_m - a_{m-1}| + \\text{二} |a_{m-1} - a_{m-2}| + \\text{三}"
+        out = split_long_rows(row, limit=12)
+        for line in out.split("\\\\\n"):
+            self.assertFalse(line.lstrip().startswith(("-", "+", "=")),
+                             "断行不能以运算符开头：%r" % line[:20])

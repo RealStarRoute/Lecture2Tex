@@ -474,6 +474,102 @@ def looks_like_latex(text: str) -> bool:
     return len(_LATEX_HINT.findall(str(text or ""))) >= 2
 
 
+_PUNCT = "，。；：、！？,;:!?）)】」"
+
+# 一条 \text{…} 里塞多少字就该折行（中文 40 字 ≈ 版心半行）
+TEXT_RUN_LIMIT = 40
+
+
+def _split_at_punct(body: str, limit: int = TEXT_RUN_LIMIT) -> list[str]:
+    """按标点把一段中文切成若干块，每块尽量 ≤ limit 字（标点留在块尾）。"""
+    chunks: list[str] = []
+    cur = ""
+    for ch in body:
+        cur += ch
+        if len(cur) >= limit and ch in _PUNCT:
+            chunks.append(cur)
+            cur = ""
+    if cur.strip():
+        chunks.append(cur)
+    return chunks or [body]
+
+
+_TEXT_RUN_RE = re.compile(r"\\text\{([^{}]*)\}")
+
+
+# 单行超过这么多「可见字符」就断。11pt ctexart + 2.5cm 边距 ≈ 40 个汉字一行，
+# 取 38 留点余量：断了之后基本就是正常字号，不必再靠 adjustbox 缩。
+ROW_LIMIT = 38
+
+
+def split_long_rows(tex: str, limit: int = ROW_LIMIT) -> str:
+    r"""把超长的**整行**在安全边界断开（插入 ``\\``）。
+
+    为什么不能只拆 ``\text{长段}``：实测 ``eg ⑤ 设{a_n}为数列，若∃C>0…``
+    这一行是由**几十个短组**拼起来的（``\text{…}`` 夹 ``$…$``），每个组都
+    很短、凑一起才超宽。安全边界 = 花括号深度 0、不在行内数学里、且刚闭合
+    一个组/遇到空白或标点——在这些位置断行不会切坏任何命令或数学式。
+    """
+    out: list[str] = []
+    depth = 0
+    in_math = False
+    row_len = 0
+    i, n = 0, len(tex or "")
+    while i < n:
+        ch = tex[i]
+        if ch == "\\":
+            m = re.match(r"\\[A-Za-z]+\*?|\\.", tex[i:])
+            tok = m.group(0) if m else ch
+            out.append(tok)
+            if tok == "\\\\":
+                row_len = 0
+            i += len(tok)
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == "$" and depth == 0:
+            # ⚠️ 只在花括号外层数 $：`\text{…$…}` 里的 $ 是文本，算进去会让
+            #    in_math 错位，把断行插进行内公式（实测出现过 |a_m \ - a|）。
+            in_math = not in_math
+        out.append(ch)
+        i += 1
+        if not ch.isspace():
+            row_len += 1
+        # 只在**安全断点**断：刚闭合一个 \text{} 组，或标点处。
+        # 单纯的空格也会切进数学式（实测把 |a_m - a_{m-1}| 拆成两行），所以不算；
+        # 另外断点后面不能紧跟运算符/右括号。
+        if depth == 0 and not in_math and (ch == "}" or ch in _PUNCT):
+            _nxt = tex[i:].lstrip()[:1]
+            if _nxt and _nxt in "+-=<>|)}":
+                continue
+            if row_len >= limit:
+                out.append(" \\\\\n")
+                row_len = 0
+    return "".join(out)
+
+
+def split_long_text_runs(tex: str, limit: int = TEXT_RUN_LIMIT) -> str:
+    r"""把 ``\text{很长一段}`` 拆成多个 ``\text{…}`` 并用 ``\\`` 断行。
+
+    为什么要在**源码层**拆，而不是靠 adjustbox 缩：缩只能把整块等比缩小，
+    实测 ``eg ⑤ 设{a_n}为数列，若∃C>0…`` 那条要缩到 ~60% 才进版心，字小得
+    看不清。按标点断成几行后，每行都接近正常字号，只有实在断不开的
+    （数学符号串、转义源码）才交给 adjustbox 兜底。
+    """
+    def _fix(m: re.Match) -> str:
+        body = m.group(1)
+        if len(body) <= limit:
+            return m.group(0)
+        chunks = _split_at_punct(body, limit)
+        if len(chunks) <= 1:
+            return m.group(0)
+        return "\\\\".join("\\text{%s}" % c for c in chunks)
+
+    return _TEXT_RUN_RE.sub(_fix, tex or "")
+
+
 def fit_width(tex: str) -> str:
     r"""把过宽的行间公式收进版心。
 
@@ -545,7 +641,8 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         # 素材稿先摆好骨架：板书自己写了「定义/定理/例…」的，用对应环境包起来，
         # 档2 一眼能看出这块是什么，不必靠它从公式里猜。
         env, name = _detect_env(b)
-        rendered = fit_width(fix_glyphs(rendered))
+        rendered = fit_width(
+            split_long_rows(split_long_text_runs(fix_glyphs(rendered))))
         if env and rendered and "\\begin{quote}" not in rendered:
             # ⚠️ 环境名进的是【正文】的可选参数，`a_n` 这种下划线会触发
             #    "Missing $ inserted"（实测 notes.tex:250）。必须转义。
