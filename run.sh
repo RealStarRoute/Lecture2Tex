@@ -277,6 +277,14 @@ if [[ "${REFINE:-1}" == "1" ]]; then
     "$PY" -u "$S/05_refine/report.py" "$V" >> "$V/logs/refine.log" 2>&1 \
       || echo "  ⚠️ 互证报告生成失败（不影响 fuse.json）"
     tail -1 "$V/logs/refine.log"
+    # ⑥ assemble：把 04 提图的结果按时间戳并进 fuse.json（有 pictures.json 才做；
+    # 纯公式板没有图，这一句就是 no-op，不会污染 fuse.json）
+    if [ -f "$V/pictures.json" ]; then
+      "$PY" -u "$S/06_assemble/assemble_figures.py" "$V" \
+          >> "$V/logs/refine.log" 2>&1 \
+        && tail -1 "$V/logs/refine.log" \
+        || echo "  ⚠️ 图片合并失败（不影响纯文字笔记）"
+    fi
   else
     echo "⚠️  互证失败，已跳过（不影响后续档1/档2）；详见 $V/logs/refine.log"
     tail -12 "$V/logs/refine.log" || true

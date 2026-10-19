@@ -293,17 +293,24 @@ def build_steps() -> list[Step]:
     steps.append(Step(
         sid="4.5", name="OCR × ASR 互证",
         code=["steps/05_refine/tune_ocr_asr.py",
+              "steps/06_assemble/assemble_figures.py",
               "steps/05_refine/ingest.py",
               "steps/05_refine/align.py",
               "steps/05_refine/fuse.py",
               "steps/05_refine/guard.py",
               "steps/05_refine/llm.py"],
-        inputs=["asr.json", "boards.json", "board_ocr"], from_steps=["2", "3"],
+        inputs=["asr.json", "boards.json", "board_ocr", "pictures.json"],
+        from_steps=["2", "3"],
         params={"profile": "stub"},
         outputs=["fuse.json", "fuse.audit.json", "tune.json"],
-        cmds=lambda c: [([c.py, "-u", str(S / "05_refine/tune_ocr_asr.py"),
-                          str(c.workdir), "--profile", "stub",
-                          "--video", str(c.video)], {})],
+        cmds=lambda c: [
+            ([c.py, "-u", str(S / "05_refine/tune_ocr_asr.py"),
+              str(c.workdir), "--profile", "stub",
+              "--video", str(c.video)], {}),
+            # ⑥ assemble：把提图结果按时间戳并进 fuse.json（无 pictures.json 时 no-op）
+            ([c.py, "-u", str(S / "06_assemble/assemble_figures.py"),
+              str(c.workdir)], {}),
+        ],
     ))
 
     steps.append(Step(

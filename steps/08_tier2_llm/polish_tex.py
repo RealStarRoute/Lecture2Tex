@@ -430,6 +430,7 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
 PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{geometry}
+\usepackage{graphicx}
 \geometry{margin=2.5cm}
 \usepackage{xcolor}
 \usepackage{fancyhdr}
@@ -545,11 +546,18 @@ def load_segments_tier1(path):
     for sec in sections:
         lines: list[dict] = []
         speech: list[dict] = []
+        figures: list[dict] = []
         for b in sec.get("blocks") or []:
             if not isinstance(b, dict):
                 continue
             kind = b.get("kind")
             text = str(b.get("text") or "")
+            if kind == "figure" and b.get("image"):
+                # ⑥ 插进来的图：档2 不交给模型改写（改写只会丢图/改错路径），
+                # 由代码在节末原样排出来。
+                figures.append({"image": str(b["image"]), "text": text,
+                                "t": b.get("t"), "src": b.get("src", "")})
+                continue
             if kind == "speech":
                 t = b.get("t")
                 span = b.get("t_span") or [t, t]
@@ -569,6 +577,7 @@ def load_segments_tier1(path):
             "boards": sec.get("boards") or [],
             "lines": lines,
             "speech": speech,
+            "figures": figures,
         })
     return segs, {"segments": asr,
                   "duration": float((doc.get("meta") or {}).get("duration") or 0.0)}
@@ -676,6 +685,20 @@ def main(argv=None) -> int:
                           api_key=_api_key)
         txt = strip_fences(txt)
         txt = sanitize_llm_commands(txt)
+        # ⑥ 插进来的裁片：确定性排版（居中+限宽高+图注），不经模型，
+        # 保证图和路径不会被改写掉。
+        if seg.get("figures"):
+            _parts = []
+            for _g in seg["figures"]:
+                _cap = ocrmix_to_tex(_g.get("text") or "")
+                _parts.append("\\begin{center}")
+                _parts.append(
+                    "\\includegraphics[width=.78\\linewidth,"
+                    "height=.42\\textheight,keepaspectratio]{%s}" % _g["image"])
+                if _cap:
+                    _parts.append("\\\\[2pt]{\\small %s}" % _cap)
+                _parts.append("\\end{center}")
+            txt = (txt.rstrip() + "\n\n" + "\n".join(_parts)).strip()
         # ⚠️ 空输出原来会被当成成功：coverage 全 miss、日志显示"中文2-gram 0%"，
         #    但空串照样 append 进 bodies，最终文档**静默少一节**。
         #    这是实测"同一输入 71% -> 0%"最可能的真相。直接当失败处理。

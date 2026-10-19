@@ -379,7 +379,20 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     if kind == "example":
         return r"\paragraph{例}\quad %s" % ocrmix_to_tex(text)
     if kind == "figure":
-        return r"\textit{[图] %s}" % ocrmix_to_tex(text)
+        # ⑥ assemble 把 04 的裁片按时间戳插进 fuse.json，块上带 image（相对
+        # 工作目录）。档1 只负责排版：居中 + 限宽高 + 图注；路径相对 .tex，
+        # tectonic 在**工作目录**里编译，所以 pictures/xxx.png 能直接找到。
+        img = str(b.get("image") or "").strip()
+        if not img:
+            return r"\textit{[图] %s}" % ocrmix_to_tex(text)
+        cap = ocrmix_to_tex(text) if text else ""
+        out = [r"\begin{center}",
+               r"\includegraphics[width=.78\linewidth,height=.42\textheight,"
+               r"keepaspectratio]{%s}" % img]
+        if cap:
+            out += [r"\\[2pt]{\small %s}" % cap]
+        out.append(r"\end{center}")
+        return "\n".join(out)
     return ocrmix_to_tex(text)
 
 
@@ -392,6 +405,7 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
     L: list[str] = []
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
+    L.append(r"\usepackage{graphicx}")
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")
@@ -502,6 +516,7 @@ def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
     L: list[str] = []
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
+    L.append(r"\usepackage{graphicx}")
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")
