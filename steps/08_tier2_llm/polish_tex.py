@@ -71,7 +71,7 @@ from build_tex import (  # noqa: E402
     assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
 )
 from build_tex_boards import (  # noqa: E402
-    assign_board_segments, load_board_rows, row_tex,
+    assign_board_segments, fit_width, fix_glyphs, load_board_rows, row_tex,
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -462,10 +462,13 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
         # 的公式分支），包完能编译就原文进，编不过再降级转义引用——内容不丢
         # 且成稿必能编译。
         try:
-            complete = any(x in raw for x in ("$", r"\(", r"\[")) or bool(
+            # 只认**行间**定界符：只有行内 `$…$` 的块原样输出会在正文里执行
+            # \text{}（实测 notes_polished.tex:223 "Missing $ inserted"）。
+            complete = any(x in raw for x in (r"\[", "$$")) or bool(
                 re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
             body = raw if complete else "\\[\n%s\n\\]" % raw
-            rendered = row_tex({"text": body, "is_latex": True}, verify=True)
+            rendered = fit_width(fix_glyphs(
+                row_tex({"text": body, "is_latex": True}, verify=True)))
         except Exception:                                    # noqa: BLE001
             rendered = ""
         # ⚠️ row_tex 验证不过时会**降级成转义引用块**（`\begin{quote}\texttt{…}}`
@@ -490,6 +493,9 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{geometry}
 \usepackage{graphicx}
+\usepackage{adjustbox}
+\setlength{\emergencystretch}{3em}
+\sloppy
 \geometry{margin=2.5cm}
 \usepackage{xcolor}
 \usepackage{fancyhdr}
@@ -751,6 +757,8 @@ def main(argv=None) -> int:
         txt = strip_fences(txt)
         txt = sanitize_llm_commands(txt)
         txt = sanitize_section_titles(txt)
+        # 和档1 同一套排版保障：圈号换成可显示写法、过宽的行间公式缩进版心
+        txt = fit_width(fix_glyphs(txt))
         # ⑥ 插进来的裁片：确定性排版（居中+限宽高+图注），不经模型，
         # 保证图和路径不会被改写掉。
         if seg.get("figures"):

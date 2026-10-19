@@ -345,7 +345,14 @@ def row_tex(r: dict, verify: bool = False) -> str:
     # ⚠️ 不能用 \fbox{\texttt{…}}：转义后的原码是一个**不可断行**的整体，
     # 超长区域（实测 776 字符）直接把盒子宽度算爆（Dimension too large）。
     # quote 里当普通段落折行（\texttt 在空格处可断）。
-    return (r"\begin{quote}\footnotesize\texttt{%s}\end{quote}" % _esc_flat(raw)
+    # ⚠️ 转义后的 latex 源码是一长串没有空格的 \textbackslash{}…，TeX 断不开，
+    #    会溢出页面；套 adjustbox 整体缩到版心内（内容照旧完整保留）。
+    # ⚠️ 不能用 adjustbox 环境包 quote：TeX 在竖排模式下会报
+    #    "Something's wrong--perhaps a missing \item"。改用内联式
+    #    \adjustbox{max width=\linewidth}{...} 包一段 \ttfamily 文本。
+    return ("\n\\begin{center}\n"
+            "\\adjustbox{max width=\\linewidth}{\\footnotesize\\ttfamily %s}\n"
+            "\\end{center}\n" % _esc_flat(raw)
             + "\n% ⚠️ 该区域原码编译不过，已转义展示（tier-2 拿到的仍是原始 latex）")
 
 
@@ -434,6 +441,78 @@ def collect_notation(sections: list[dict], top: int = 40) -> list[dict]:
     return out[:top]
 
 
+# ⚠️ 用 ASCII 括号：全角括号（U+FF08/FF09）在数学/等宽字体里也没有字形。
+_CIRCLED = str.maketrans({c: "(%d)" % i
+                          for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩", 1)})
+
+# ASR/OCR 偶尔混进韩文、日文假名等——这套字体渲染不了，PDF 里是空白方块。
+_UNSUPPORTED = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f"
+                          r"\u3040-\u30ff\uff08\uff09]")
+
+
+def fix_glyphs(tex: str) -> str:
+    """把字体里没有字形的圈号换成 ``（1）`` 这类可显示写法。
+
+    实测：``lmroman10`` 不含 U+2460（①②③…），PDF 里会渲染成方框（用户截图里
+    的 ``￿``）——板书 OCR 极常用圈号编号，不换就是一片方框。
+    """
+    t = (tex or "").translate(_CIRCLED)
+    return _UNSUPPORTED.sub("", t)
+
+
+_LATEX_HINT = re.compile(r"\\(text|begin|frac|dfrac|sum|prod|int|lim|infty|"
+                         r"varepsilon|mathbb|left|right|le|ge|to|cdot|quad)\b|\\[\[\]]")
+
+
+def looks_like_latex(text: str) -> bool:
+    """混排块里其实是一整段 LaTeX（互证有时把公式行判成 text）。
+
+    实测（data/1 的 B001L001）：块被标成 text，但内容全是
+    ``\\text{…}``/``$…$``。走 text 分支会被当普通文本转义，既超宽又难看；
+    认出来就按公式处理（走 row_tex + 收宽 + 结构环境）。
+    """
+    return len(_LATEX_HINT.findall(str(text or ""))) >= 2
+
+
+def fit_width(tex: str) -> str:
+    r"""把过宽的行间公式收进版心。
+
+    实测（data/1）：板书的 ``array`` 常有**一整行几百字符**的排法，TeX 无处
+    断行 → 直接溢出右侧页面（用户报了两处：``eg ⑤ 设{a_n}为数列…`` 与
+    ``实数系的完备性刻画：①上确界原理…``）。
+
+    做法：把每个行间公式（``\[...\]`` / ``$$...$$``）换成
+    ``\adjustbox{max width=\linewidth}`` 包起来——**只缩不放**，窄公式完全
+    不动，宽公式等比缩到版心。带编号的 ``equation``/``align`` 环境不动
+    （编号与盒子会打架）；``align*`` 先转 ``aligned`` 再进盒子。
+    """
+    def _box(body: str) -> str:
+        body = body.strip()
+        # ⚠️ 裸 `\\`（换行）在 $...$ 顶层会报 "There's no line here to end"，
+        #    必须待在 array/matrix 之类的环境里。OCR 有些区域的多行体在清洗时
+        #    丢了 array 外壳，这里补一层。
+        if "\\\\" in body and not body.lstrip().startswith("\\begin{"):
+            body = "\\begin{array}{l}\n%s\n\\end{array}" % body
+        return ("\n\\begin{center}\n\\adjustbox{max width=\\linewidth}"
+                "{$\\displaystyle\n%s\n$}\n\\end{center}\n" % body)
+
+    def _bracket(m):
+        body = m.group(1)
+        if "$$" in body or "\\[" in body:
+            return m.group(0)                     # 嵌套的先不动，避免拆坏
+        return _box(body)
+
+    def _dollar(m):
+        body = m.group(1)
+        if "\\[" in body or "$$" in body:
+            return m.group(0)
+        return _box(body)
+
+    out = re.sub(r"\\\[(.*?)\\\]", _bracket, tex, flags=re.S)
+    out = re.sub(r"\$\$(.*?)\$\$", _dollar, out, flags=re.S)
+    return out
+
+
 def _fuse_block_tex(b: dict, asr_mode: str = "quote",
                     verify_formulas: bool = False) -> str:
     """Render one block from ⑤'s ``fuse.json``.
@@ -446,12 +525,18 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     text = str(b.get("text") or "").strip()
     if not text:
         return ""
+    # 互证偶尔把整段 LaTeX 判成 text —— 按内容纠正，否则会走转义分支又超宽
+    if kind == "text" and looks_like_latex(text):
+        kind = "formula"
     if kind == "title":
         return r"\subsection*{%s}" % ocrmix_to_tex(text)
     if kind == "formula":
         # fuse.json 的 formula 是 OCR 的裸 LaTeX（通常没有 $…$ / \[…\]）。
         # row_tex 把它当完整片段；裸公式进正文会触发裸 _ / ^，所以这里补数学定界符。
-        complete = any(x in text for x in ("$", r"\(", r"\[")) or bool(re.search(
+        # ⚠️ 只有**行内** `$…$` 不算「完整」：那种块原样输出后既不是行间公式
+        #    （进不了 fit_width 的收宽），又会因为一整行太长溢出页面
+        #    （实测 data/1 的 B001L001：内容全是 `$\lim…$` + `\text{…}`）。
+        complete = any(x in text for x in (r"\[", "$$")) or bool(re.search(
             r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", text))
         body = text if complete else "\\[\n%s\n\\]" % text
         rendered = row_tex({"text": body, "is_latex": True,
@@ -460,6 +545,7 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         # 素材稿先摆好骨架：板书自己写了「定义/定理/例…」的，用对应环境包起来，
         # 档2 一眼能看出这块是什么，不必靠它从公式里猜。
         env, name = _detect_env(b)
+        rendered = fit_width(fix_glyphs(rendered))
         if env and rendered and "\\begin{quote}" not in rendered:
             # ⚠️ 环境名进的是【正文】的可选参数，`a_n` 这种下划线会触发
             #    "Missing $ inserted"（实测 notes.tex:250）。必须转义。
@@ -469,7 +555,7 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     if kind == "speech":
         if asr_mode == "comment":
             return "\n".join("% " + line for line in text.splitlines())
-        return r"\begin{quote}\small %s\end{quote}" % _esc_flat(text)
+        return r"\begin{quote}\small %s\end{quote}" % _esc_flat(fix_glyphs(text))
     if kind == "example":
         return r"\paragraph{例}\quad %s" % ocrmix_to_tex(text)
     if kind == "figure":
@@ -500,6 +586,9 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
     L.append(r"\usepackage{graphicx}")
+    L.append(r"\usepackage{adjustbox}")
+    L.append(r"\setlength{\emergencystretch}{3em}")
+    L.append(r"\sloppy")
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")
@@ -538,7 +627,7 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
         t0 = float(st) if isinstance(st, (int, float)) else 0.0
         t1 = float(en) if isinstance(en, (int, float)) else t0
         L.append(r"\section*{%s.\quad %s\quad\small\normalfont t=%.0f--%.0fs}"
-                 % (_esc_text(str(sid)), ocrmix_to_tex(str(sec.get("title") or "")),
+                 % (_esc_text(str(sid)), ocrmix_to_tex(fix_glyphs(str(sec.get("title") or ""))),
                     t0, t1))
         blocks = sec.get("blocks") or []
         if not blocks:
@@ -711,7 +800,13 @@ def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
     L.append(r"\usepackage{graphicx}")
+    L.append(r"\usepackage{adjustbox}")
+    L.append(r"\setlength{\emergencystretch}{3em}")
+    L.append(r"\sloppy")
     L.append(r"\usepackage{graphicx}")
+    L.append(r"\usepackage{adjustbox}")
+    L.append(r"\setlength{\emergencystretch}{3em}")
+    L.append(r"\sloppy")
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")

@@ -28,7 +28,7 @@ def _fuse() -> dict:
                  "src": "asr:u0001", "t": 10.0, "time_quality": "unit"},
                 {"kind": "text", "text": "定义域：X，值域：Y",
                  "src": "ocr:B001L002", "t": 20.0, "time_quality": "unit"},
-                {"kind": "formula", "text": "\\begin{cases}x>0\\\\x<1\\end{cases}",
+                {"kind": "formula", "text": "\\\\begin{cases}x>0\\\\\\\\x<1\\end{cases}",
                  "src": "ocr:B001L003", "t": 30.0, "time_quality": "unit"},
             ],
         }],
@@ -47,9 +47,11 @@ class FuseInputTest(unittest.TestCase):
             tex = out.read_text(encoding="utf-8")
             self.assertIn("source=fuse.json", tex)
             self.assertIn("函数的定义", tex)
-            self.assertIn("\\[\nf(x)=x^2+1\n\\]", tex)
+            # 2026-10-19：行间公式统一过 adjustbox 收宽（超宽自动缩到版心）
+            self.assertIn("f(x)=x^2+1", tex)
+            self.assertIn("adjustbox", tex)
             self.assertIn("这里讲函数的定义", tex)
-            self.assertIn("\\[\n\\begin{cases}", tex)
+            self.assertIn("\\\\begin{cases}", tex)
             tier1 = json.loads((root / "tier1.json").read_text(encoding="utf-8"))
             # schema 2：给档2 补了全局视野（outline / notation / 上下节 / 结构环境）
             self.assertEqual(tier1["schema_version"], 2)

@@ -42,7 +42,8 @@ class Tier1InputTest(unittest.TestCase):
         txt, n = polish_tex.repair_missing_formulas(seg, "这里没有公式")
         self.assertEqual(n, 1)
         self.assertIn("D_f=X", txt)
-        self.assertIn("\\[", txt)
+        # 补录走 fit_width：公式被包进 adjustbox 收宽盒（不再是裸 \[）
+        self.assertIn("adjustbox", txt)
 
     def test_load_and_prompt(self):
         with tempfile.TemporaryDirectory() as td:
