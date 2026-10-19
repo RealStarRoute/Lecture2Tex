@@ -304,3 +304,67 @@ class LlmProtocolTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class UnionEvidenceTest(unittest.TestCase):
+    def test_evidence_keeps_unmatched_asr_and_unmatched_ocr(self):
+        with tempfile.TemporaryDirectory() as td:
+            b = ingest.load_inputs(_board_workdir(Path(td)))
+            sec = b.sections[1]
+            idf = align.build_idf(b.asr_units)
+            rows, _ = align.align_section(sec, b.asr_units, b.asr_items, None, idf)
+            section_units = [u for u in b.asr_units if u.end >= sec.t_start - sec.backtrack
+                             and u.start <= sec.t_end + 2.0]
+            ev = fuse._evidence(sec, rows, {u.id: u for u in b.asr_units}, [], [],
+                                section_units)
+            self.assertTrue(any(e["kind"] != "speech" for e in ev))
+            self.assertTrue(any(e["kind"] == "speech" and not e["matched"] for e in ev))
+
+    def test_union_guard_appends_sources_the_llm_dropped(self):
+        class DropLLM:
+            def integrate_section(self, payload):
+                return {"title": "tt", "blocks": [
+                    {"kind": "text", "text": "kept", "src": ["ocr:B001L001"]}
+                ]}
+        with tempfile.TemporaryDirectory() as td:
+            b = ingest.load_inputs(_board_workdir(Path(td)))
+            sec = b.sections[0]
+            idf = align.build_idf(b.asr_units)
+            rows, _ = align.align_section(sec, b.asr_units, b.asr_items, None, idf)
+            section_units = [u for u in b.asr_units if u.end >= sec.t_start - sec.backtrack
+                             and u.start <= sec.t_end + 2.0]
+            warnings = []
+            out = fuse._assemble_section(sec, rows, {u.id: u for u in b.asr_units},
+                                         [], [], DropLLM(), warnings, section_units)
+            srcs = {x for blk in out["blocks"] for x in blk.get("sources", [])}
+            self.assertIn("ocr:B001L001", srcs)
+            self.assertIn("ocr:B001L002", srcs)
+            self.assertTrue(any(x.startswith("asr:") for x in srcs))
+            self.assertTrue(any(blk.get("added_by") == "union_guard"
+                                for blk in out["blocks"]))
+
+    def test_fuse_keeps_every_asr_unit_and_reports_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = _board_workdir(Path(td))
+            b = ingest.load_inputs(root)
+            fuse.run(root, profile="stub", quiet=True)
+            doc = json.loads((root / "fuse.json").read_text(encoding="utf-8"))
+            srcs = {x for sec in doc["sections"] for blk in sec["blocks"]
+                    for x in blk.get("sources", [])}
+            for u in b.asr_units:
+                self.assertIn("asr:" + u.id, srcs)
+            a = doc["meta"]["alignment"]
+            self.assertEqual(a["asr_units"], len(b.asr_units))
+            self.assertEqual(a["retained_asr"], len(b.asr_units))
+            self.assertEqual(a["ocr_lines"], len(b.lines))
+            self.assertEqual(a["retained_ocr"], len(b.lines))
+            self.assertLessEqual(a["retained_union_rate"], 1.0)
+
+    def test_speech_outside_board_windows_becomes_its_own_section(self):
+        with tempfile.TemporaryDirectory() as td:
+            b = ingest.load_inputs(_board_workdir(Path(td)))
+            units = [ingest.AsrUnit("u9999", 80.0, 90.0, "结尾总结", [99])]
+            mapping, extra = fuse._assign_section_units(b.sections, units, 100.0)
+            self.assertEqual(len(extra), 1)
+            self.assertEqual(extra[0].lines, [])
+            self.assertEqual(mapping[extra[0].id][0].id, "u9999")

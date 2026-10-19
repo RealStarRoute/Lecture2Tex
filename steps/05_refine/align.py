@@ -65,8 +65,20 @@ _EXTRA_ALIASES = {
     "lim": ("极限",), "sum": ("求和",),
 }
 _STOP = set("的了是我我们你们他们这个那个那么所以就是可以一个这里对吧啊呢吧好看这那和与及或在中上下来去把被给都很也还又就才而但如果因为所以然后现在知道")
+_TERM_ALIASES = {
+    # The board is written in Latin ("Cauchy 列"); the lecture is spoken in
+    # Chinese ("柯西列").  Without this bridge the single most important term
+    # of the lecture never matches, and only generic words like 准则 can hit.
+    "cauchy": "柯西", "riemann": "黎曼", "weierstrass": "魏尔斯特拉斯",
+    "cantor": "康托尔", "bolzano": "波尔查诺", "dedekind": "戴德金",
+    "abel": "阿贝尔", "dirichlet": "狄利克雷", "heine": "海涅",
+    "borel": "波莱尔", "lebesgue": "勒贝格",
+    # OCR confusions seen in board captures of this lecture.
+    "coudy": "柯西", "coudny": "柯西", "cachy": "柯西", "cauch": "柯西",
+}
 MAX_LLM_CANDIDATES = 48
 PER_LINE_CANDIDATES = 8
+MAX_UNITS_PER_LINE = 3
 
 
 def _cn_number(m: re.Match) -> str:
@@ -113,6 +125,17 @@ def normalize_text(s: str, is_latex: bool = False) -> str:
     s = re.sub(r"([0-9])([\u4e00-\u9fff])", r"\1 \2", s)
     s = re.sub(r"[零〇一二两三四五六七八九十百千]+", _cn_number, s)
     s = s.lower()
+    # OCR sometimes spaces a word out ("C a c h y"): collapse runs of
+    # single letters before term aliasing.
+    # Python treats CJK as \w, so "Cauchy列" has no  after "cauchy".
+    # Use ASCII-only lookarounds or the alias silently misses the most
+    # common spelling on the board.
+    s = re.sub(r"(?<![a-z])(?:[a-z] ){2,}[a-z](?![a-z])",
+               lambda m: m.group(0).replace(" ", ""), s)
+    for latin, cjk in _TERM_ALIASES.items():
+        # No padding spaces: "Cauchy列" must become "柯西列" as one CJK run so
+        # its bigrams ("柯西", "西列") line up with the spoken form.
+        s = re.sub(rf"(?<![a-z]){latin}(?![a-z])", cjk, s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -175,6 +198,21 @@ def score(line_tokens: set[str], unit_tokens: set[str],
     # one long Chinese term is worth more than several single symbols
     long_bonus = min(0.15, 0.03 * sum(1 for t in strong if len(t) >= 3))
     return min(1.0, cov + long_bonus)
+
+
+def _real_line_time(line: OcrLine) -> float | None:
+    """Per-line timestamp, or None for board-level fallbacks.
+
+    Board OCR is captured once per panel, so every line carries the same
+    board capture time.  Treating that as the line own time makes the first
+    unmatched line on a panel look like it was written at the very end of
+    the window and turns every later match into a fake conflict.
+    """
+    if line.t is None:
+        return None
+    if str(line.t_source or "").startswith("board."):
+        return None
+    return line.t
 
 
 @dataclass
@@ -313,21 +351,57 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
         ranked = scores[ln.key]
         chosen: list[AsrUnit] = []
         if ln.key in llm_matches:
-            chosen = [unit_by_id[x] for x in llm_matches[ln.key]]
-        elif ranked:
+            # The model may only pick from candidates, but it is still happy to
+            # attach a whole passage to one line.  Require a little lexical
+            # support for every pick and cap the fan-out per line.
+            picked: list[tuple[float, AsrUnit]] = []
+            dropped = 0
+            for uid in llm_matches[ln.key]:
+                u = unit_by_id[uid]
+                sc = score(line_tokens[ln.key], tokens(u.text), idf,
+                           formula=ln.is_formula)
+                if sc >= 0.10:
+                    picked.append((sc, u))
+                else:
+                    dropped += 1
+            picked.sort(key=lambda x: (-x[0], x[1].start))
+            chosen = [u for _, u in picked[:MAX_UNITS_PER_LINE]]
+            if dropped:
+                warnings.append({
+                    "level": "info", "code": "llm_align_weak_picks",
+                    "detail": f"{ln.key}: dropped {dropped} LLM pick(s) without "
+                              f"lexical support"})
+        if not chosen and ranked:
             best, best_unit = ranked[0]
             # 公式的 token 分母里有大量运算符/结构符号，覆盖率天然偏低；
             # 3 个符号命中已经很有说服力，阈值按 0.75 折算。
             threshold = min_score * (0.75 if ln.is_formula else 1.0)
-            if best >= threshold:
+            shared = line_tokens[ln.key] & tokens(best_unit.text)
+            # Count single letters/digits as evidence here even for OCR text
+            # lines: "x^2+1" only arrives as LaTeX when the board pipeline
+            # tagged it, and x / 1 / 平方 together are a strong match.
+            strong = [t for t in shared if _strong(t, True)]
+            # One generic word (准则 / 定义 / 收敛) must not prove a match for a
+            # multi-word line: that is how a single long ASR segment becomes a
+            # hub for every line on the board.
+            enough = (len(strong) >= 2 or len(line_tokens[ln.key]) <= 1
+                      or (len(strong) == 1 and len(strong[0]) >= 3))
+            if best >= threshold and enough:
                 chosen = [best_unit]
                 # include a second unit when it is comparably good (continuation)
                 for sc, u in ranked[1:3]:
-                    if sc >= max(threshold, best * 0.72) and u.start >= best_unit.end - 0.5:
+                    # Keep continuation units close to the first one: without
+                    # an upper bound a line can pick units 400 s apart and its
+                    # span swallows the whole panel.
+                    if (sc >= max(threshold, best * 0.72)
+                            and best_unit.end - 0.5 <= u.start <= best_unit.end + 15.0):
                         chosen.append(u)
         if not chosen:
-            aligned.append(AlignedLine(ln, None, None, "board_only" if ln.t is not None
-                                       else "unknown", score=ranked[0][0] if ranked else 0.0))
+            real = _real_line_time(ln)
+            aligned.append(AlignedLine(
+                ln, real, [real, real] if real is not None else None,
+                "board_only" if real is not None else "unknown",
+                score=ranked[0][0] if ranked else 0.0))
             continue
         chosen.sort(key=lambda u: u.start)
         spans: list[tuple[float, float, str, list[str]]] = []
@@ -357,9 +431,29 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             a.t = round(prev.t + (nxt.t - prev.t) * 0.5, 3)
             a.t_span = [a.t, a.t]
             a.time_quality = "interpolated"
-        elif a.t is None and a.line.t is not None:
-            a.t = a.line.t
-            a.t_span = [a.line.t, a.line.t]
+        elif a.t is None and _real_line_time(a.line) is not None:
+            real = _real_line_time(a.line)
+            a.t = real
+            a.t_span = [real, real]
+
+    # Lines before the first match / after the last one still belong to the
+    # board.  Anchor them to the section window (board time is not a line
+    # time) so the assembled note keeps the writing order.
+    first_t = next((x.t for x in aligned if x.t is not None), None)
+    for i, a in enumerate(aligned):
+        if a.t is not None:
+            continue
+        prev = next((x for x in reversed(aligned[:i]) if x.t is not None), None)
+        if prev is not None:
+            a.t = round(prev.t + 0.5, 3)
+        elif not section.unknown_time:
+            # A leading board-only line may precede every match; keep it
+            # before the first match even when the match used the backtrack.
+            a.t = min(section.t_start, first_t) if first_t is not None else section.t_start
+        if a.t is not None:
+            a.t_span = [a.t, a.t]
+            if a.time_quality == "unknown":
+                a.time_quality = "board_only"
 
     # ── 位置先验：词面没对上的行，按阅读顺序在节窗内定位 ──────────────
     # 真实课上板书行与讲稿的**同音误拼**（OCR「Couchy」/ASR「客系列」vs 真值
@@ -394,13 +488,27 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             continue
         if prev_t is not None and a.t < prev_t:
             raw = a.raw_t_span or a.t_span or [a.t]
-            a.warnings.append({"level": "warn", "code": "line_time_conflict",
-                               "detail": f"{a.line.key} matched {raw[0]:.2f}-{raw[-1]:.2f}s "
-                                         f"but previous line ends at {prev_t:.2f}s; clamped"})
-            a.t = prev_t
-            a.t_span = [prev_t, max(prev_t, (a.t_span or [prev_t])[-1])]
-            if a.time_quality == "phrase":
-                a.time_quality = "unit"
+            gap = prev_t - a.t
+            if gap <= 90.0:
+                # Small backtrack: jitter between a line and its neighbour.
+                a.warnings.append({"level": "warn", "code": "line_time_conflict",
+                                   "detail": f"{a.line.key} matched {raw[0]:.2f}-{raw[-1]:.2f}s "
+                                             f"but previous line ends at {prev_t:.2f}s; clamped"})
+                a.t = prev_t
+                a.t_span = [prev_t, max(prev_t, (a.t_span or [prev_t])[-1])]
+                if a.time_quality == "phrase":
+                    a.time_quality = "unit"
+            else:
+                # A minutes-long jump backwards is the teacher returning to an
+                # earlier point (or a cross-panel match).  Clamping it would
+                # invent a timestamp; keep the evidence time and report it.
+                a.warnings.append({"level": "info", "code": "line_time_out_of_order",
+                                   "detail": f"{a.line.key} matched {raw[0]:.2f}-{raw[-1]:.2f}s, "
+                                             f"{gap:.0f}s before previous line; kept evidence time"})
+                if a.time_quality == "phrase":
+                    a.time_quality = "unit"
+                prev_t = a.t
+                continue
         if not section.unknown_time and a.t > section.t_end:
             a.warnings.append({"level": "warn", "code": "line_time_past_section",
                                "detail": f"{a.line.key} t={a.t:.2f} > section end {section.t_end:.2f}; clamped"})
@@ -417,21 +525,13 @@ def align_all(bundle: Any, llm: Any | None = None,
     idf = build_idf(bundle.asr_units)
     out: list[tuple[Section, list[AlignedLine]]] = []
     warnings: list[dict] = []
-    global_prev: float | None = None
-    for sec in (sections if sections is not None else bundle.sections):
+    ordered = sorted((sections if sections is not None else bundle.sections),
+                     key=lambda s: (s.t_start, s.t_end, s.id))
+    for sec in ordered:
         rows, w = align_section(sec, bundle.asr_units, bundle.asr_items, llm, idf, min_score)
-        for row in rows:
-            if row.t is None:
-                continue
-            if global_prev is not None and row.t < global_prev:
-                row.warnings.append({
-                    "level": "warn", "code": "line_time_conflict_sections",
-                    "detail": f"{row.line.key} t={row.t:.2f} < previous section {global_prev:.2f}; clamped"})
-                row.t = global_prev
-                row.t_span = [global_prev, max(global_prev, (row.t_span or [global_prev])[-1])]
-                if row.time_quality == "phrase":
-                    row.time_quality = "unit"
-            global_prev = row.t
+        # Sections may overlap when several panels are written at the same
+        # time.  Per-section monotonicity is enforced in align_section; a
+        # global clamp across overlapping boards would invent false conflicts.
         out.append((sec, rows))
         warnings.extend(w)
         warnings.extend(x for row in rows for x in row.warnings)

@@ -113,6 +113,9 @@ HOTWORDS=${HOTWORDS:-$(paste -sd, "$S/02_asr/hotwords-default.txt")}
 #   会联网下），所以这里直接写 repo id。50 分钟全片实测 5~8 分钟（large-v3 要 33 分钟）。
 #   要回退：ASR_MODEL=large-v3 ./run.sh ...
 ASR_MODEL=${ASR_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
+ASR_VAD=${ASR_VAD:-0}   # 1=开 VAD；实测能显著减少长段幻觉
+VAD_ARG=()
+[[ "$ASR_VAD" == "1" ]] && VAD_ARG=(--vad)
 SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
 say() { printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"; }
@@ -164,7 +167,7 @@ fi
 if ! skip 2; then
   say "2/6 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
-      --language zh --model "$ASR_MODEL" --beam-size 5 \
+      --language zh --model "$ASR_MODEL" --beam-size 5 "${VAD_ARG[@]}" \
       --hotwords "$HOTWORDS" \
       --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
       > "$V/logs/asr.log" 2>&1 &

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import Any
 
 import guard as guard_mod
 from align import AlignedLine, align_all
-from ingest import InputBundle, InputError, inspect, load_inputs
+from ingest import InputBundle, InputError, Section, inspect, load_inputs
 from llm import make_client
 
 HERE = Path(__file__).resolve().parent
@@ -71,8 +72,20 @@ def _guard_report(bundle: InputBundle, lexicon_dir: Path,
 
 def _evidence(section: Any, rows: list[AlignedLine], unit_map: dict[str, Any],
               terms: list[dict], corrections: list[dict],
-              seen_units: set[str] | None = None) -> list[dict]:
+              section_units: list[Any] | None = None) -> list[dict]:
+    """Build the evidence pool as a union, not an intersection.
+
+    OCR lines are always included.  ASR units are always included when the
+    caller passes section_units (the units assigned to this section);
+    matched records whether a unit was linked to a board line, but unmatched
+    speech is not discarded.  OCR lines without an ASR match stay in the pool.
+    """
     out: list[dict] = []
+    matched_asr: dict[str, list[str]] = {}
+    for row in rows:
+        for uid in row.unit_ids:
+            matched_asr.setdefault(uid, []).append(row.line.key)
+
     for row in rows:
         src = f"ocr:{row.line.key}"
         # Formulas stay byte-for-byte; only prose is passed through the lexicon.
@@ -84,21 +97,23 @@ def _evidence(section: Any, rows: list[AlignedLine], unit_map: dict[str, Any],
             "time_quality": row.time_quality, "src": src,
             # 定位信息（板 + 板内 bbox）：档2 批注、⑥ 嵌图、人工核对都要用
             "board": row.line.board, "bbox": row.line.bbox,
+            "matched": bool(row.unit_ids), "matched_units": list(row.unit_ids),
         })
-    for uid in sorted({u for row in rows for u in row.unit_ids}):
-        u = unit_map.get(uid)
-        if u is None:
-            continue
-        if seen_units is not None and uid in seen_units:      # 已由别节发出
-            continue
-        src = f"asr:{uid}"
+
+    if section_units is None:
+        chosen = [unit_map[u] for u in sorted(matched_asr) if u in unit_map]
+    else:
+        chosen = list(section_units)
+    for u in chosen:
+        src = f"asr:{u.id}"
+        linked = matched_asr.get(u.id, [])
         text = _correct(u.text, "asr", terms, corrections, src)
         out.append({
             "id": src, "kind": "speech", "text": text, "t": u.start,
             "t_span": [u.start, u.end], "time_quality": "unit", "src": src,
+            "matched": bool(linked), "matched_lines": linked,
+            "role": "corroborated" if linked else "speech_only",
         })
-        if seen_units is not None:                       # 登记，别让别的节再补一次
-            seen_units.add(uid)
     out.sort(key=lambda x: (x["t"] is None, x["t"] or 0.0,
                             0 if x["kind"] != "speech" else 1))
     return out
@@ -116,68 +131,6 @@ def _fallback_blocks(section: Any, evidence: list[dict]) -> list[dict]:
                if e.get("board") or e.get("bbox") else {}),
         })
     return blocks
-
-
-def _assign_units(sections: list[Any], units: list[Any]) -> dict[str, int]:
-    """把每个 ASR 单元恰好归给一节：先在窗口内按时间首次命中，落单的给最近节。
-
-    窗口按 [t_start, t_end) 半开——相邻节因为 lookahead 会重叠几秒，不半开
-    的话同一单元会进两节（实测讲稿覆盖率算出 102%，重复了 1.4k 字）。
-    """
-    order = [s.id for s in sections]
-    assign: dict[str, int] = {}
-    for sec in sections:
-        for u in units:
-            if u.start is None or u.id in assign:
-                continue
-            if sec.t_start <= u.start < sec.t_end:
-                assign[u.id] = sec.id
-    for u in units:                                  # 落单（理论上没有）：给最近节
-        if u.start is None or u.id in assign:
-            continue
-        if not sections:
-            continue
-        nearest = min(sections, key=lambda s: min(abs(u.start - s.t_start),
-                                                  abs(u.start - s.t_end)))
-        assign[u.id] = nearest.id
-    return assign
-
-
-def _append_unaligned_speech(blocks: list[dict], section: Any,
-                             rows: list[AlignedLine], units: list[Any],
-                             terms: list[dict], corrections: list[dict],
-                             seen_units: set[str] | None = None) -> list[dict]:
-    """把窗内**未被任何块覆盖**的 ASR 单元补成 speech 块（确定性，不过 LLM）。
-
-    只补缺的：LLM 整合或模板回退已经用掉的来源不再重复；补进来的块标
-    ``aligned=False``，审计里一眼能看出「这句没有被板书证据支撑」。
-    """
-    have: set[str] = set()
-    for b in blocks:
-        if b.get("src"):
-            have.add(str(b["src"]))
-        for s in b.get("sources") or []:
-            have.add(str(s))
-    matched = {f"asr:{u}" for row in rows for u in row.unit_ids}
-    extra: list[dict] = []
-    for u in units:
-        src = f"asr:{u.id}"
-        if src in have or (seen_units is not None and u.id in seen_units):
-            continue
-        if seen_units is not None:
-            seen_units.add(u.id)
-        extra.append({
-            "kind": "speech", "text": _correct(u.text, "asr", terms, corrections, src),
-            "src": src, "sources": [src], "t": u.start, "t_span": [u.start, u.end],
-            "time_quality": "unit", "aligned": src in matched,
-            "token_estimate": _token_estimate(u.text),
-        })
-    if not extra:
-        return blocks
-    out = list(blocks) + extra
-    out.sort(key=lambda b: (b.get("t") is None, b.get("t") or 0.0,
-                            0 if b.get("kind") != "speech" else 1))
-    return out
 
 
 def _chunk_evidence(evidence: list[dict],
@@ -243,9 +196,9 @@ def _validate_blocks(raw: Any, evidence: list[dict],
 
 def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str, Any],
                       terms: list[dict], corrections: list[dict], llm: Any | None,
-                      warnings: list[dict], units: list[Any] | None = None,
-                      seen_units: set[str] | None = None) -> dict:
-    evidence = _evidence(section, rows, unit_map, terms, corrections, seen_units)
+                      warnings: list[dict],
+                      section_units: list[Any] | None = None) -> dict:
+    evidence = _evidence(section, rows, unit_map, terms, corrections, section_units)
     title = _correct(section.title, "ocr", terms, corrections,
                      f"section:{section.id}:title")
     blocks: list[dict] = []
@@ -302,10 +255,28 @@ def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str,
                     if meta.get("bbox"):
                         b["bbox"] = meta["bbox"]
                     break
-    # 并集：窗内所有讲稿都要进 blocks（对齐只做标注，不做过滤）
-    if units:
-        blocks = _append_unaligned_speech(blocks, section, rows, units, terms,
-                                          corrections, seen_units)
+    # Union guard: the model may merge/rewrite evidence, but it may not make
+    # the union smaller by silently dropping a source.  Anything it left out
+    # is appended deterministically.  This is what turns intersection-only
+    # behaviour into a real union without trusting the LLM.
+    used_sources = {x for b in blocks for x in (b.get("sources") or [b.get("src")]) if x}
+    missing = [e for e in evidence if e["src"] not in used_sources]
+    for e in missing:
+        blocks.append({
+            "kind": e["kind"], "text": e["text"],
+            "src": e["src"], "sources": [e["src"]],
+            "t": e["t"], "t_span": e["t_span"],
+            "time_quality": e["time_quality"],
+            "added_by": "union_guard",
+        })
+    if missing:
+        warnings.append({
+            "level": "info", "code": "union_guard_added",
+            "detail": f"section {section.id}: kept {len(missing)} evidence item(s) "
+                      f"the model omitted"})
+        blocks.sort(key=lambda b: (b.get("t") is None, b.get("t") or 0.0,
+                                   0 if b.get("kind") != "speech" else 1))
+
     ts = [b["t"] for b in blocks if b.get("t") is not None]
     # 节跨度取**节窗口**（板级回溯窗口 / 相邻节边界），不是块的 min/max：
     # 块少时 min/max 会把跨度塌成一个点（实测 4/10 节 t_start==t_end），
@@ -332,15 +303,80 @@ def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str,
         "token_estimate": sum(b["token_estimate"] for b in blocks),
         "blocks": blocks,
         "unknown_time": section.unknown_time,
-        # 覆盖统计：窗内单元数 / 已进 blocks 的单元数——下游能看见缺没缺，
-        # 而不是静默丢内容（旧的「取交集」正是这样丢掉 93% 讲稿的）
+        # 覆盖统计：本节单元数 / 已进 blocks 的单元数——下游能看见缺没缺，
+        # 而不是静默丢内容（旧的「取交集」正是这样丢掉大量讲稿的）
         "coverage": {
-            "window_units": len(units) if units else 0,
+            "window_units": len(section_units or []),
             "matched_units": len({u for r in rows for u in r.unit_ids}),
             "block_units": len({s for b in blocks for s in (b.get("sources") or [])
                                 if str(s).startswith("asr:")}),
         },
     }
+
+
+def _make_speech_section(sid: int, units: list[Any]) -> Section:
+    return Section(
+        id=sid, title="讲解（无板书）",
+        t_start=round(float(units[0].start), 3),
+        t_end=round(float(units[-1].end), 3),
+        lines=[], boards=[], unknown_time=False, backtrack=0.0,
+    )
+
+
+def _assign_section_units(sections: list[Any], units: list[Any],
+                          duration: float,
+                          orphans: bool = True,
+                          linked: dict[int, set[str]] | None = None
+                          ) -> tuple[dict[int, list[Any]], list[Section]]:
+    # Assign every ASR unit to at most one section.  Units outside every
+    # board window become speech-only sections instead of being dropped.
+    mapping: dict[int, list[Any]] = {sec.id: [] for sec in sections}
+    used: set[str] = set()
+    # Overlapping panels mean a unit can fall in several windows.  A unit that
+    # is already linked to board rows in a section is evidence for that section
+    # and must stay there even when another window happens to overlap more:
+    # otherwise the section keeps its lines but loses the speech that proves
+    # them (window_units=0 with matched_units>0).  Within each class, the
+    # largest temporal overlap wins.
+    link_map = linked or {}
+    candidates: list[tuple[int, float, float, int, float, Any]] = []
+    for sec in sections:
+        if sec.unknown_time:
+            continue
+        lo, hi = sec.t_start - sec.backtrack, sec.t_end + 2.0
+        wanted = link_map.get(sec.id, set())
+        for u in units:
+            overlap = min(hi, u.end) - max(lo, u.start)
+            if overlap > 0:
+                rank = 0 if u.id in wanted else 1
+                candidates.append((rank, -overlap, sec.t_start, sec.id,
+                                   u.start, u))
+    candidates.sort(key=lambda x: x[:5])
+    for _, _, _, sid, _, u in candidates:
+        if u.id in used:
+            continue
+        mapping[sid].append(u)
+        used.add(u.id)
+    for vals in mapping.values():
+        vals.sort(key=lambda u: (u.start, u.end, u.id))
+    # With --limit-sections the untouched sections are intentionally out of
+    # scope; do not turn their speech into one giant "no board" section.
+    orphans = (sorted((u for u in units if u.id not in used),
+                      key=lambda u: (u.start, u.end, u.id)) if orphans else [])
+    extra: list[Section] = []
+    group: list[Any] = []
+    for u in orphans:
+        if group and u.start - group[-1].end > 60.0:
+            sec = _make_speech_section(len(sections) + len(extra) + 1, group)
+            extra.append(sec)
+            mapping[sec.id] = group
+            group = []
+        group.append(u)
+    if group:
+        sec = _make_speech_section(len(sections) + len(extra) + 1, group)
+        extra.append(sec)
+        mapping[sec.id] = group
+    return mapping, extra
 
 
 def run(workdir: str | Path, video: str | None = None,
@@ -397,6 +433,20 @@ def run(workdir: str | Path, video: str | None = None,
     aligned, a_warnings = align_all(bundle, llm, min_score, chosen_sections)
     warnings.extend(a_warnings)
 
+    linked = {s.id: {uid for r in rows for uid in r.unit_ids}
+              for s, rows in aligned}
+    section_units, extra_sections = _assign_section_units(
+        [s for s, _ in aligned], bundle.asr_units, bundle.duration,
+        orphans=(limit_sections <= 0), linked=linked)
+    if extra_sections:
+        warnings.append({
+            "level": "info", "code": "speech_only_sections",
+            "detail": f"{len(extra_sections)} section(s) contain speech outside "
+                      f"board time windows"})
+        aligned = aligned + [(s, []) for s in extra_sections]
+    # Speech-only sections are created last but belong in the timeline;
+    # downstream (tier1/tier2) consumes sections in file order.
+    aligned.sort(key=lambda x: (x[0].t_start, x[0].t_end, x[0].id))
     if stop_after == "align":
         return {"stage": "align", "sections": [
             {"section": s.to_dict(), "lines": [r.to_dict() for r in rows]}
@@ -405,26 +455,56 @@ def run(workdir: str | Path, video: str | None = None,
     unit_map = {u.id: u for u in bundle.asr_units}
     corrections: list[dict] = []
     llm_usage = getattr(llm, "usage", {}) if llm is not None else {}
-    # 单元→节 归属（恰好一次），再把每节的单元列表传进组装
-    assign = _assign_units([sec for sec, _ in aligned], bundle.asr_units)
-    sec_units: dict[int, list[Any]] = {sec.id: [] for sec, _ in aligned}
-    for u in bundle.asr_units:
-        sid = assign.get(u.id)
-        if sid in sec_units:
-            sec_units[sid].append(u)
     sections = []
-    emitted: set[str] = set()          # 全局：同一 ASR 单元只进一个节
     for sec, rows in aligned:
-        sections.append(_assemble_section(sec, rows, unit_map, lex["terms"],
-                                          corrections, llm, warnings,
-                                          units=sec_units.get(sec.id, []),
-                                          seen_units=emitted))
+        sections.append(_assemble_section(
+            sec, rows, unit_map, lex["terms"], corrections, llm, warnings,
+            section_units.get(sec.id, [])))
+    # Reading order is fixed; renumber the emitted ids/titles together so that
+    # downstream fragment labels do not jump (2, 1, 3...).
+    for idx, sec_out in enumerate(sections, 1):
+        sec_out["id"] = idx
+        if re.fullmatch(r"第\d+节", sec_out["title"]):
+            sec_out["title"] = f"第{idx}节"
     quality = {k: 0 for k in ("phrase", "unit", "interpolated", "board_only", "unknown")}
     for _, rows in aligned:
         for r in rows:
             quality[r.time_quality] = quality.get(r.time_quality, 0) + 1
     counts = {"boards": len(bundle.boards), "lines": len(bundle.lines),
               "sections": len(sections)}
+
+    assigned_ids = {u.id for vals in section_units.values() for u in vals}
+    matched_ids = {uid for _, rows in aligned for r in rows for uid in r.unit_ids
+                   if uid in assigned_ids}
+    ocr_total = sum(len(rows) for _, rows in aligned)
+    ocr_matched = sum(1 for _, rows in aligned for r in rows if r.unit_ids)
+    asr_total = len(assigned_ids)
+    asr_matched = len(matched_ids)
+    union_total = ocr_total + asr_total
+    used_src = {x for sec in sections for b in sec["blocks"]
+                for x in (b.get("sources") or [b.get("src")]) if x}
+    retained_ocr = sum(1 for x in used_src if x.startswith("ocr:"))
+    retained_asr = sum(1 for x in used_src if x.startswith("asr:"))
+    alignment_metrics = {
+        "ocr_lines": ocr_total,
+        "ocr_matched": ocr_matched,
+        "ocr_only": ocr_total - ocr_matched,
+        "asr_units": asr_total,
+        "asr_matched": asr_matched,
+        "asr_only": asr_total - asr_matched,
+        "union_items": union_total,
+        "matched_items": ocr_matched + asr_matched,
+        "ocr_line_match_rate": round(ocr_matched / ocr_total, 4) if ocr_total else 0.0,
+        "asr_unit_match_rate": round(asr_matched / asr_total, 4) if asr_total else 0.0,
+        "union_match_rate": (round((ocr_matched + asr_matched) / union_total, 4)
+                             if union_total else 0.0),
+        "corroborated_pairs": sum(len(r.unit_ids) for _, rows in aligned for r in rows),
+        "retained_ocr": retained_ocr,
+        "retained_asr": retained_asr,
+        "retained_union_rate": (round((retained_ocr + retained_asr) / union_total, 4)
+                                if union_total else 0.0),
+        "speech_only_sections": len(extra_sections),
+    }
     meta = {
         "video": video or bundle.workdir.name,
         "duration": round(bundle.duration, 3),
@@ -439,6 +519,7 @@ def run(workdir: str | Path, video: str | None = None,
         "llm_calls": sum(1 for c in getattr(llm, "calls", []) if not c.get("skipped"))
         if llm is not None else 0,
         "counts": counts,
+        "alignment": alignment_metrics,
         "quality": {**quality, "time_conflicts":
                     sum(1 for w in warnings
                         if str(w.get("code", "")).startswith("line_time_conflict")),
@@ -474,7 +555,8 @@ def run(workdir: str | Path, video: str | None = None,
     out.mkdir(parents=True, exist_ok=True)
     _write_json(out / "fuse.json", fuse)
     _write_json(out / "fuse.audit.json", audit)
-    tune = {"counts": counts, "quality": meta["quality"],
+    tune = {"counts": counts, "alignment": alignment_metrics,
+            "quality": meta["quality"],
             "warnings": len(warnings), "corrections": len(corrections),
             "llm_usage": llm_usage, "llm_calls": meta["llm_calls"],
             "outputs": ["fuse.json", "fuse.audit.json"]}
@@ -517,6 +599,11 @@ def run(workdir: str | Path, video: str | None = None,
 def _text_report(fuse: dict, tune: dict, warnings: list[dict]) -> str:
     m = fuse["meta"]
     q = m["quality"]
+    a = m.get("alignment") or {k: 0 for k in (
+        "ocr_lines", "ocr_matched", "ocr_only", "asr_units", "asr_matched",
+        "asr_only", "union_items", "matched_items", "ocr_line_match_rate",
+        "asr_unit_match_rate", "union_match_rate", "retained_ocr",
+        "retained_asr", "retained_union_rate")}
     lines = [
         "=" * 68,
         f"ASR × OCR 互证    {m['generated_at']}",
@@ -528,7 +615,19 @@ def _text_report(fuse: dict, tune: dict, warnings: list[dict]) -> str:
         f"（{m['asr_style']['granularity']}）",
         f"输出      {m['counts']['sections']} 节",
         "",
+        "互证覆盖（并集口径）",
+        f"  板书行      {a['ocr_lines']:4d}  有 ASR 证据 {a['ocr_matched']:4d}"
+        f"  = {a['ocr_line_match_rate']:.1%}  仅板书 {a['ocr_only']:4d}",
+        f"  ASR 单元    {a['asr_units']:4d}  被板书引用 {a['asr_matched']:4d}"
+        f"  = {a['asr_unit_match_rate']:.1%}  仅语音 {a['asr_only']:4d}",
+        f"  并集        {a['union_items']:4d}  双边命中 {a['matched_items']:4d}"
+        f"  = {a['union_match_rate']:.1%}",
+        f"  成品保留    OCR {a['retained_ocr']}/{a['ocr_lines']}  "
+        f"ASR {a['retained_asr']}/{a['asr_units']}  "
+        f"并集 {a['retained_union_rate']:.1%}",
+        "",
         "时间对齐质量",
+
         f"  phrase       {q.get('phrase', 0):4d}",
         f"  unit         {q.get('unit', 0):4d}",
         f"  interpolated {q.get('interpolated', 0):4d}",

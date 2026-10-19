@@ -105,7 +105,51 @@ REFINE=1 REFINE_PROFILE=local ./run.sh data/1 1.mp4
 | `board_only` | 只有板时间窗，行级时刻未知 |
 | `unknown` | 连板时间戳都没有（`t_done=None`），绝不当 0 |
 
-同一块板内行时间必须非递减；违背会夹紧并写 `line_time_conflict` 警告。
+同一块板内行时间默认非递减。小幅回退（≤ 90 s）夹紧并记
+`line_time_conflict`；跨度更大的回退视为老师回讲（或跨板误配），保留证据时间
+并记 `line_time_out_of_order`，不伪造时间。
+
+⚠️ 板级 OCR 的每一行都带同一个 `board.t_done`。它是「这块板被拍下来的时刻」，
+不是这一行的书写时刻：未匹配行**不得**回落到它，否则窗口首行会被当成写在
+窗口末尾，后续所有命中都会变成假冲突（test1 实测因此产生 36 条）。
+
+`align._TERM_ALIASES` 负责板书 Latin 术语 → 中文读音的桥接
+（Cauchy→柯西、Riemann→黎曼 …）。没有这层桥，「Cauchy 列」和「柯西列」
+只能靠「列」字相认。注意用 ASCII lookaround 而不是 `\b`：Python 把汉字算
+`\w`，「Cauchy列」后面没有词边界。
+
+## 并集语义（2026-10-19 修订，test1.mp4 实测）
+
+早期实现把互证当成「交集」：只有 OCR 行和 ASR 单元**都**命中的内容才进
+`fuse.json`。实测这会把一节课剪成碎片。现在改为**证据并集**：
+
+- 每条 OCR 行都进成品，命中的带 `matched=true` / `matched_units`；
+- 本节分配到的每个 ASR 单元都进成品，`role` 为 `corroborated`（有板书）
+  或 `speech_only`（纯语音）；
+- LLM 可以合并、改写，但不允许让并集变小：`_assemble_section` 会把模型漏掉的
+  来源逐条补回，标 `added_by="union_guard"` 并记 `union_guard_added` 警告；
+- 板书时间窗外的语音不再丢弃，而是形成「讲解（无板书）」小节；
+- 多块板时间窗重叠时，ASR 单元按**最大重叠**归属，而不是先到先得；
+- 小节按 `t_start` 排序后再落盘（纯语音小节也是）。
+
+因此 `meta.alignment` 同时给三种口径，**别混用**：
+
+| 指标 | 分母 | test1 实测（LLM 路径） |
+|---|---|---|
+| `ocr_line_match_rate` | 板书行 | 77.5%（62/80） |
+| `asr_unit_match_rate` | ASR 证据单元 | 36.0%（45/125） |
+| `union_match_rate` | 板书行 + ASR 单元 | 52.2%（107/205） |
+| `retained_union_rate` | 同上 | 100%（205/205） |
+
+「对齐率 7%」这类数字必须先问清分母：ASR 切得更碎（长音频不加 VAD、幻觉段
+变多）会让分母暴涨，看起来像对齐崩了；交集口径又会把 100% 的成品压成几十条。
+
+配套命令：
+
+```bash
+python eval/refine_coverage.py data/test1          # 优先读 fuse.meta.alignment
+python eval/refine_coverage.py data/test1 --json
+```
 
 **位置先验（2026-10-18 增补）**：词面匹配失败的行（真实课上 OCR「Couchy」/ASR
 「客系列」这类同音误拼很常见），按 **(y,x) 阅读顺序在 `[节起点, 板写完]` 内插值

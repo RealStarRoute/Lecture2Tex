@@ -73,5 +73,15 @@ class Tier1InputTest(unittest.TestCase):
             self.assertFalse((root / "boards.json").exists())
 
 
+class SanitizeCommandsTest(unittest.TestCase):
+    def test_pseudo_command_inside_latin_word_is_dropped(self):
+        self.assertEqual(
+            polish_tex.sanitize_llm_commands(r"Cau\ch{y}列"),
+            "Cauch{y}列")
+
+    def test_real_greek_command_after_letter_is_kept(self):
+        s = polish_tex.sanitize_llm_commands(r"C\theta^{n}+k\varepsilon")
+        self.assertEqual(s, r"C\theta^{n}+k\varepsilon")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

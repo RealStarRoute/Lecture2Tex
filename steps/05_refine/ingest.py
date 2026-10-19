@@ -416,6 +416,44 @@ def _dedupe_tile_regions(regions: list[dict]) -> list[dict]:
         if cov < 0.85:
             keep.append(r)
     return keep + rest
+_TEXT_CMD_RE = re.compile(r"\\text\{([^{}]*)\}")
+_MATH_HINT_RE = re.compile(r"\\(?:frac|sum|prod|int|lim|sqrt|left|right|leq|geq|"
+                           r"forall|exists|to|rightarrow|infty|cdots|ldots|"
+                           r"alpha|beta|gamma|delta|epsilon|lambda|mu|sigma|"
+                           r"partial|nabla|in|subset|cup|cap)|[\^_=<>]")
+
+
+def _plainify_ocr(s: str) -> str:
+    # PaddleOCR-VL sometimes wraps text in \(...\) / \text{...}.  Keep the
+    # words and symbols, drop the wrappers, so tokenization sees Chinese.
+    s = _TEXT_CMD_RE.sub(r"\1", s)
+    s = s.replace("\\(", "").replace("\\)", "")
+    s = s.replace("\\[", "").replace("\\]", "")
+    s = s.replace("\\left", "").replace("\\right", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _looks_like_formula(line: str) -> bool:
+    if not line or re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", line):
+        return False
+    return bool(_MATH_HINT_RE.search(line))
+
+
+def _split_ocr_region(text: str, latex: str | None,
+                      kind: str | None) -> list[tuple[str, str | None, str | None]]:
+    # A LaTeX block may contain matrices/environments: never split it.
+    if latex or "\n" not in text:
+        return [(text, latex, kind)]
+    rows = [x.strip() for x in text.splitlines() if x.strip()]
+    if len(rows) <= 1:
+        return [(text.strip(), None, kind)]
+    out: list[tuple[str, str | None, str | None]] = []
+    for row in rows:
+        if _looks_like_formula(row):
+            out.append((row, row, "formula"))
+        else:
+            out.append((_plainify_ocr(row), None, kind if kind != "formula" else "text"))
+    return out
 
 
 def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
@@ -425,18 +463,24 @@ def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
     regions = [r for r in regions if isinstance(r, dict)]
     regions = _dedupe_tile_regions(regions)
     out: list[OcrLine] = []
+    n = 0
     for i, r in enumerate(regions):
         if not isinstance(r, dict):
             continue
         text, latex = _ocr_text(r)
         if not text:
             continue
-        out.append(OcrLine(
-            key=f"{prefix}{i+1:03d}", text=text, latex=latex, t=board_t,
-            t_source=t_source, board=board.image, board_key=board.key,
-            bbox=_bbox(_first(r, OCR_BBOX_KEYS)), kind=r.get("kind"),
-            needs_review=bool(r.get("needs_review")),
-            raw_path=f"{board.raw_path}:regions[{i}]"))
+        for line_text, line_latex, line_kind in _split_ocr_region(
+                text, latex, r.get("kind")):
+            if not line_text.strip():
+                continue
+            n += 1
+            out.append(OcrLine(
+                key=f"{prefix}{n:03d}", text=line_text.strip(), latex=line_latex,
+                t=board_t, t_source=t_source, board=board.image,
+                board_key=board.key, bbox=_bbox(_first(r, OCR_BBOX_KEYS)),
+                kind=line_kind, needs_review=bool(r.get("needs_review")),
+                raw_path=f"{board.raw_path}:regions[{i}]"))
     if any(x.bbox for x in out):
         out.sort(key=lambda x: ((x.bbox or [0, 1e12])[1], (x.bbox or [1e12, 0])[0]))
     return out
@@ -620,12 +664,11 @@ def group_sections(boards: list[BoardInfo], lines: list[OcrLine], duration: floa
                 t0 = t1 = duration
                 unknown = True
             else:
-                t0 = prev if prev is not None else (b.t_start or 0.0)
-                nxt = next((x.t_done for x in bs[i+1:] if x.t_done is not None), None)
-                t1 = b.t_done + lookahead
-                if nxt is not None:
-                    t1 = min(t1, nxt)
-                t1 = max(t0, min(t1, duration))
+                # t_start is when writing began on this panel; using the
+                # previous board's t_done truncates long-lived panels badly.
+                t0 = b.t_start if b.t_start is not None else (
+                    prev if prev is not None else 0.0)
+                t1 = max(t0, min(b.t_done + lookahead, duration))
                 unknown = False
             sections.append(Section(len(sections)+1, _section_title(b.lines, len(sections)+1),
                                     float(t0), float(t1), list(b.lines), [b.image], unknown))

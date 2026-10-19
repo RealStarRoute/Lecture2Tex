@@ -324,6 +324,57 @@ def strip_fences(t: str) -> str:
     return t
 
 
+_TEX_COMMANDS = frozenset("""
+alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa
+lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi
+varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega
+frac dfrac tfrac cfrac sqrt sum prod coprod int iint iiint oint lim limsup
+liminf sup inf max min det dim ker deg gcd exp log ln sin cos tan cot sec csc
+arcsin arccos arctan sinh cosh tanh
+to rightarrow leftarrow Rightarrow Leftarrow leftrightarrow Leftrightarrow
+longrightarrow longleftarrow Longrightarrow Longleftarrow xrightarrow
+xleftarrow mapsto implies iff
+leq geq le ge neq ne approx sim simeq equiv cong propto
+subset subseteq supset supseteq cup cap setminus emptyset varnothing
+in notin ni forall exists nexists neg land lor lnot
+pm mp times div cdot cdots ldots dots vdots ddots
+infty partial nabla prime backslash
+mathbb mathbf mathrm mathsf mathit mathcal mathfrak mathscr mathop mathrel
+mathbin mathord text textbf textit textrm operatorname
+hat widehat bar overline underline vec dot ddot tilde widetilde
+langle rangle lfloor rfloor lceil rceil vert Vert lvert rvert lVert rVert
+left right big Big bigg Bigg quad qquad hspace vspace
+limits nolimits displaystyle textstyle scriptstyle
+begin end item label ref eqref cite section subsection subsubsection
+paragraph chapter title author date maketitle tableofcontents newpage
+clearpage includegraphics caption center itemize enumerate description
+equation align aligned cases pmatrix bmatrix vmatrix Vmatrix matrix array
+documentclass usepackage geometry fancyhf fancyfoot newtheorem renewcommand
+color textcolor fcolorbox hline cline multicolumn
+because therefore triangle square angle
+varlimsup varliminf
+""".split())
+
+
+def sanitize_llm_commands(t: str) -> str:
+    r"""Repair pseudo-commands the model splices into a word.
+
+    Local models occasionally turn "Cauchy" into ``Cau\ch{y}``; ``ch`` is
+    (unloaded) mhchem and kills the compile.  Only a backslash *inside a Latin
+    word* is a candidate, and a real command name is kept even there: math
+    frequently writes ``C\theta`` / ``k\varepsilon``, which the old generic
+    rule silently flattened to "Ctheta"/"kvarepsilon" in the PDF.  The name set
+    below is a validity check, not a formatting whitelist: unknown names are
+    dropped, known ones keep their backslash.
+    """
+
+    def _fix(m: re.Match) -> str:
+        cmd = m.group(1)
+        return ("\\" + cmd) if cmd in _TEX_COMMANDS else cmd
+
+    return re.sub(r"(?<=[A-Za-z])\\([A-Za-z]+)", _fix, t)
+
+
 def _canon_tex(s: str) -> str:
     return re.sub(r"\s+", "", s).replace("$", "").replace(r"\[", "").replace(
         r"\]", "").replace(r"\(", "").replace(r"\)", "")
@@ -624,6 +675,7 @@ def main(argv=None) -> int:
                           temperature=args.temperature,
                           api_key=_api_key)
         txt = strip_fences(txt)
+        txt = sanitize_llm_commands(txt)
         # ⚠️ 空输出原来会被当成成功：coverage 全 miss、日志显示"中文2-gram 0%"，
         #    但空串照样 append 进 bodies，最终文档**静默少一节**。
         #    这是实测"同一输入 71% -> 0%"最可能的真相。直接当失败处理。

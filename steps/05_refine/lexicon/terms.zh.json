@@ -17,7 +17,11 @@
   "terms": [
     {
       "correct": "原像",
-      "wrong": ["原相", "原向", "原象"],
+      "wrong": [
+        "原相",
+        "原向",
+        "原象"
+      ],
       "category": "term_mishear",
       "scope": "both",
       "apply": true,
@@ -28,7 +32,9 @@
     },
     {
       "correct": "映射",
-      "wrong": ["影射"],
+      "wrong": [
+        "影射"
+      ],
       "category": "term_mishear",
       "scope": "both",
       "apply": true,
@@ -39,7 +45,10 @@
     },
     {
       "correct": "定义域",
-      "wrong": ["定义语", "定意域"],
+      "wrong": [
+        "定义语",
+        "定意域"
+      ],
       "category": "term_mishear",
       "scope": "both",
       "apply": true,
@@ -50,7 +59,11 @@
     },
     {
       "correct": "值域",
-      "wrong": ["直语", "直域", "值语"],
+      "wrong": [
+        "直语",
+        "直域",
+        "值语"
+      ],
       "category": "term_mishear",
       "scope": "both",
       "apply": true,
@@ -61,7 +74,9 @@
     },
     {
       "correct": "对应法则",
-      "wrong": ["对应发则"],
+      "wrong": [
+        "对应发则"
+      ],
       "category": "term_mishear",
       "scope": "both",
       "apply": true,
@@ -72,7 +87,10 @@
     },
     {
       "correct": "专升本",
-      "wrong": ["专业本", "专生本"],
+      "wrong": [
+        "专业本",
+        "专生本"
+      ],
       "category": "term_mishear",
       "scope": "asr",
       "apply": true,
@@ -83,7 +101,10 @@
     },
     {
       "correct": "线性代数",
-      "wrong": ["现代数", "线性带数"],
+      "wrong": [
+        "现代数",
+        "线性带数"
+      ],
       "category": "term_mishear",
       "scope": "asr",
       "apply": true,
@@ -94,7 +115,10 @@
     },
     {
       "correct": "像",
-      "wrong": ["相", "向"],
+      "wrong": [
+        "相",
+        "向"
+      ],
       "category": "term_mishear",
       "scope": "both",
       "apply": false,
@@ -105,7 +129,11 @@
     },
     {
       "correct": "2.0版",
-      "wrong": ["2.0 片反", "2.0片反", "片反"],
+      "wrong": [
+        "2.0 片反",
+        "2.0片反",
+        "片反"
+      ],
       "category": "ocr_misread",
       "scope": "ocr",
       "apply": true,
@@ -113,6 +141,34 @@
       "severity": "high",
       "note": "OCR 固有偏差：4.mp4 与 5.mp4 都把板书标题里的「2.0版」读成「2.0 片反」，两个视频一字不差。可复现 ⇒ 值得进词库。",
       "source": "experience.md（步骤 3 实测记录）/ steps/03_ocr/README.md 常见坑"
+    },
+    {
+      "correct": "柯西列",
+      "wrong": [
+        "科系列",
+        "科西列"
+      ],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": true,
+      "min_len": 3,
+      "severity": "high",
+      "note": "实测 large-v3 无 VAD 时把「柯西列」听成「科系列」；开 VAD 后恢复，仍保留词级兜底。",
+      "source": "data/test1 smoke: asr.json vs asr_vad.json"
+    },
+    {
+      "correct": "柯西准则",
+      "wrong": [
+        "科系准则",
+        "科西准则"
+      ],
+      "category": "term_mishear",
+      "scope": "both",
+      "apply": true,
+      "min_len": 4,
+      "severity": "high",
+      "note": "同上，科系/科西 是柯西的同音错形。",
+      "source": "data/test1 smoke: asr.json"
     }
   ]
 }
