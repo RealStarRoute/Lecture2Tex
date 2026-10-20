@@ -852,7 +852,7 @@ def main(argv=None) -> int:
                     help="只渲染并打印第一个片段的 prompt 就退出（不调模型）")
     ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")
     ap.add_argument("--compile", action="store_true",
-                    help="已废弃：编译归 ⑧ text_to_pdf（这里只提示）")
+                    help="已废弃：编译归 ⑧ tex_to_pdf（这里只提示）")
     ap.add_argument("--no-repair-formulas", action="store_true",
                     help="不补录 LLM 漏写的板书公式（默认会补）")
     args = ap.parse_args(argv)
@@ -903,7 +903,7 @@ def main(argv=None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(src, encoding="utf-8")
         print("  ✅ 确定性出稿（未调 API）：%s (%d 行)" % (out, len(src.splitlines())))
-        print("  下一步：python steps/08_text_to_pdf/text_to_pdf.py %s" % out)
+        print("  下一步：python steps/08_tex_to_pdf/tex_to_pdf.py %s" % out)
         return 0
 
     system, user_template = load_prompt(args.prompt_file)
@@ -1044,8 +1044,8 @@ def main(argv=None) -> int:
         print("  ✅ 结构校验通过（$ 成对 / {} 配平 / 环境配对）")
     print("  -> %s  (%d 行)" % (out.resolve(), len(src.splitlines())))
     if args.compile:
-        print("  ⚠️ --compile 已废弃：编译请走 ⑧ text_to_pdf")
-    print("  下一步：python steps/08_text_to_pdf/text_to_pdf.py %s" % out)
+        print("  ⚠️ --compile 已废弃：编译请走 ⑧ tex_to_pdf")
+    print("  下一步：python steps/08_tex_to_pdf/tex_to_pdf.py %s" % out)
     return 0
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""⑧ Text to PDF —— 只做本地编译：.tex 进，.pdf 出，内容与格式零改动。
+r"""⑧ TeX to PDF —— 只做本地编译：.tex 进，.pdf 出，内容与格式零改动。
 
 这一步**不调 API、不重写、不修复**。07 交出来的 notes.tex 是什么，PDF 里就是
 什么；这里只负责找一个本地 TeX 引擎（默认 tectonic）把它编译出来。
@@ -11,9 +11,9 @@ r"""⑧ Text to PDF —— 只做本地编译：.tex 进，.pdf 出，内容与�
 - 也让「排版出问题」与「内容被模型改坏」两件事可以分开定位。
 
 用法：
-    python steps/08_text_to_pdf/text_to_pdf.py data/1              # 编译 data/1/notes.tex
-    python steps/08_text_to_pdf/text_to_pdf.py data/1/notes.tex    # 指定文件
-    python steps/08_text_to_pdf/text_to_pdf.py data/1 --outdir data/1/build
+    python steps/08_tex_to_pdf/tex_to_pdf.py data/1              # 编译 data/1/notes.tex
+    python steps/08_tex_to_pdf/tex_to_pdf.py data/1/notes.tex    # 指定文件
+    python steps/08_tex_to_pdf/tex_to_pdf.py data/1 --outdir data/1/build
 
 退出码：0=成功；1=编译失败；2=输入/引擎问题。
 """
@@ -88,7 +88,7 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="⑧ Text to PDF：本地编译，不改内容")
+    ap = argparse.ArgumentParser(description="⑧ TeX to PDF：本地编译，不改内容")
     ap.add_argument("target", help="notes.tex 或它所在的工作目录")
     ap.add_argument("--outdir", default=None,
                     help="PDF 输出目录（默认 <tex 所在目录>/build）")
@@ -99,7 +99,7 @@ def main(argv=None) -> int:
 
     tex = pick_tex(Path(args.target))
     outdir = Path(args.outdir) if args.outdir else (tex.parent / "build")
-    print("⑧ Text to PDF")
+    print("⑧ TeX to PDF")
     print("  输入：%s" % tex)
     print("  输出：%s" % outdir)
     rc, pdf, info = compile_tex(tex, outdir, args.engine,

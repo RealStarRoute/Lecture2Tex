@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 当前正式入口：整板采集 → ASR → 板级 OCR → 手绘图提取 → ⑤ 互证(含嵌图)
-#                 → ⑦ JSON to TeX（API）→ ⑧ Text to PDF（本地编译）。
+#                 → ⑦ JSON to TeX（API）→ ⑧ TeX to PDF（本地编译）。
 # 用法：./run.sh <工作目录> <视频文件名>
 # 例子：./run.sh data/1 1.mp4
 #
@@ -321,13 +321,13 @@ if ! skip 7; then
   tail -6 "$V/logs/json_to_tex.log"
 fi
 
-# ── ⑧ Text to PDF：本地编译，内容/格式零改动 ──────────────────────────
+# ── ⑧ TeX to PDF：本地编译，内容/格式零改动 ──────────────────────────
 if ! skip 8; then
-  say "8/8 Text to PDF（本地编译）"
-  "$PY" -u "$S/08_text_to_pdf/text_to_pdf.py" "$V/notes.tex" \
-      --outdir "$V/build" > "$V/logs/text_to_pdf.log" 2>&1 || \
-      echo "⚠️ PDF 编译失败；notes.tex 已生成，详见 $V/logs/text_to_pdf.log"
-  tail -5 "$V/logs/text_to_pdf.log"
+  say "8/8 TeX to PDF（本地编译）"
+  "$PY" -u "$S/08_tex_to_pdf/tex_to_pdf.py" "$V/notes.tex" \
+      --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || \
+      echo "⚠️ PDF 编译失败；notes.tex 已生成，详见 $V/logs/tex_to_pdf.log"
+  tail -5 "$V/logs/tex_to_pdf.log"
 fi
 
 say "全链路完成"
@@ -338,7 +338,7 @@ echo "语音：  $V/asr.json"
 echo "TeX：   $V/notes.tex（⑦ JSON to TeX，含可点击时间戳）"
 echo "结构化：$V/tier1.json（调试/评测快照）"
 if [ -f "$V/build/notes.pdf" ]; then
-  echo "成稿：  $V/build/notes.pdf（⑧ Text to PDF）"
+  echo "成稿：  $V/build/notes.pdf（⑧ TeX to PDF）"
 else
   echo "成稿：  未生成（第⑧步被跳过或编译失败）"
 fi

@@ -1,4 +1,4 @@
-# ⑧ Text to PDF —— 本地编译，内容/格式零改动
+# ⑧ TeX to PDF —— 本地编译，内容/格式零改动
 
 > 路线图第 7 项（校验与编译）。**状态：已接入默认链路（2026-10-20）。**
 
@@ -27,13 +27,13 @@ source ~/ChallengeCup/env.sh
 cd ~/ChallengeCup/Lecture2Tex
 
 # 传工作目录：默认找 <V>/notes.tex
-$PY steps/08_text_to_pdf/text_to_pdf.py data/1
+$PY steps/08_tex_to_pdf/tex_to_pdf.py data/1
 
 # 传具体文件
-$PY steps/08_text_to_pdf/text_to_pdf.py data/1/notes.tex
+$PY steps/08_tex_to_pdf/tex_to_pdf.py data/1/notes.tex
 
 # 自定义输出目录 / 引擎
-$PY steps/08_text_to_pdf/text_to_pdf.py data/1 --outdir data/1/build --engine ~/bin/tectonic
+$PY steps/08_tex_to_pdf/tex_to_pdf.py data/1 --outdir data/1/build --engine ~/bin/tectonic
 ```
 
 ## 引擎

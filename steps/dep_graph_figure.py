@@ -8,7 +8,7 @@
     第2列 03_ocr / 04_pictures
     第3列 05_refine（互证 + 嵌图）
     第4列 07_json_to_tex
-    第5列 08_text_to_pdf / 09_test（09 只被只读总线指到）
+    第5列 08_tex_to_pdf / 09_test（09 只被只读总线指到）
 
 布线（保证不重叠、不穿盒子）
 --------------------------
@@ -34,10 +34,25 @@ import matplotlib.pyplot as plt
 from matplotlib import font_manager
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
-CJK_FONT = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
-if Path(CJK_FONT).exists():
-    font_manager.fontManager.addfont(CJK_FONT)
-plt.rcParams["font.family"] = ["DejaVu Sans", "Droid Sans Fallback"]
+# 中文字体：本机装哪种就用哪种（WSL 常没有 droid，退到 Windows 字体也能读 /mnt/c）。
+CJK_CANDIDATES = [
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/mnt/c/Windows/Fonts/msyh.ttc",
+    "/mnt/c/Windows/Fonts/simhei.ttf",
+]
+CJK_FAMILY = "Droid Sans Fallback"
+for _cand in CJK_CANDIDATES:
+    if not Path(_cand).exists():
+        continue
+    try:
+        font_manager.fontManager.addfont(_cand)
+        CJK_FAMILY = font_manager.FontProperties(fname=_cand).get_name()
+        break
+    except Exception:
+        continue
+plt.rcParams["font.family"] = ["DejaVu Sans", CJK_FAMILY]
 plt.rcParams["axes.unicode_minus"] = False
 
 C_STEP, E_STEP = "#e3edfb", "#2f66ad"
@@ -57,7 +72,7 @@ COLUMNS = [
     (2, ["03_ocr", "04_pictures"]),
     (3, ["05_refine"]),
     (4, ["07_json_to_tex"]),
-    (5, ["08_text_to_pdf", "09_test"]),
+    (5, ["08_tex_to_pdf", "09_test"]),
 ]
 COL_X = {1: 18.0, 2: 66.0, 3: 114.0, 4: 162.0, 5: 210.0}
 W, H = 24.0, 12.0          # 盒子宽高
@@ -74,7 +89,7 @@ SHORT = {
     "04_pictures": "抽手绘图",
     "05_refine": "互证 + 按 ASR 嵌图",
     "07_json_to_tex": "JSON to TeX（API）",
-    "08_text_to_pdf": "Text to PDF（本地编译）",
+    "08_tex_to_pdf": "TeX to PDF（本地编译）",
     "09_test": "逐步骤评测（只读）",
     "__video__": "原始视频（外部）",
 }
@@ -88,7 +103,7 @@ BUSES: list[tuple[str, list[str], str]] = [
     ("04_pictures", ["05_refine"],
      "<V>/pictures.json + pictures/fig_*.png"),
     ("05_refine", ["07_json_to_tex"], "<V>/fuse.json"),
-    ("07_json_to_tex", ["08_text_to_pdf"], "<V>/notes.tex"),
+    ("07_json_to_tex", ["08_tex_to_pdf"], "<V>/notes.tex"),
 ]
 
 COL_OF = {fid: c for c, fids in COLUMNS for fid in fids}

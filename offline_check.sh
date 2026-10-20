@@ -278,7 +278,7 @@ if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
       --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
     RC=\$?
     if [ \$RC -eq 0 ]; then
-      $PY $S/08_text_to_pdf/text_to_pdf.py '$TMP/n2.tex' --outdir '$TMP/t2' >> '$TMP/pt.log' 2>&1
+      $PY $S/08_tex_to_pdf/tex_to_pdf.py '$TMP/n2.tex' --outdir '$TMP/t2' >> '$TMP/pt.log' 2>&1
       RC=\$?
     fi
     RC=\$?

@@ -10,7 +10,7 @@ digraph steps_deps {
   "04_pictures" [label="04_pictures", style="rounded,filled", color="#2f66ad"];
   "05_refine" [label="05_refine", style="rounded,filled", color="#2f66ad"];
   "07_json_to_tex" [label="07_json_to_tex", style="rounded,filled", color="#2f66ad"];
-  "08_text_to_pdf" [label="08_text_to_pdf", style="rounded,filled", color="#2f66ad"];
+  "08_tex_to_pdf" [label="08_tex_to_pdf", style="rounded,filled", color="#2f66ad"];
   "09_test" [label="09_test", style="rounded,filled,dashed", color="#8a8a8a"];
   "__video__" -> "01_wholeboard_capture" [label="<V>/<name>.mp4（用户提供）", color="#2e7d32", fontcolor="#2e7d32"];
   "__video__" -> "02_asr" [label="<V>/<name>.mp4（用户提供）", color="#2e7d32", fontcolor="#2e7d32"];
@@ -19,7 +19,7 @@ digraph steps_deps {
   "00_env" -> "03_ocr" [label="HF_HOME 里的 PaddleOCR-VL-1.6", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
   "00_env" -> "05_refine" [label="~/llm/models/Qwen3-8B-Q4_K_M.gguf（可选：--profile local）", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
   "00_env" -> "07_json_to_tex" [label="~/llm/bin13/llama-b11382/llama-server（默认）\nTIER2_API（可选：--TEXapi）", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
-  "00_env" -> "08_text_to_pdf" [label="~/bin/tectonic", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
+  "00_env" -> "08_tex_to_pdf" [label="~/bin/tectonic", style=dashed, color="#7a7a7a", fontcolor="#7a7a7a"];
   "01_wholeboard_capture" -> "03_ocr" [label="<V>/boards/**/*.png\n<V>/boards.json"];
   "01_wholeboard_capture" -> "04_pictures" [label="<V>/boards/**/*.png\n<V>/boards.json"];
   "01_wholeboard_capture" -> "05_refine" [label="<V>/boards.json"];
@@ -31,7 +31,7 @@ digraph steps_deps {
   "03_ocr" -> "09_test" [label="<V>/board_ocr/（只读）", style=dotted, color="#8e6bbf", fontcolor="#8e6bbf"];
   "05_refine" -> "07_json_to_tex" [label="<V>/fuse.json\n<V>/fuse.audit.json"];
   "05_refine" -> "09_test" [label="<V>/fuse.json（只读）", style=dotted, color="#8e6bbf", fontcolor="#8e6bbf"];
-  "07_json_to_tex" -> "08_text_to_pdf" [label="<V>/notes.tex"];
+  "07_json_to_tex" -> "08_tex_to_pdf" [label="<V>/notes.tex"];
   "07_json_to_tex" -> "09_test" [label="<V>/notes.tex、<V>/tier1.json（只读）", style=dotted, color="#8e6bbf", fontcolor="#8e6bbf"];
-  "08_text_to_pdf" -> "09_test" [label="<V>/build/notes.pdf（只读）", style=dotted, color="#8e6bbf", fontcolor="#8e6bbf"];
+  "08_tex_to_pdf" -> "09_test" [label="<V>/build/notes.pdf（只读）", style=dotted, color="#8e6bbf", fontcolor="#8e6bbf"];
 }

@@ -17,13 +17,13 @@
 | `04_pictures/` | **第 2 项** 提取板书中的手绘图 |
 | `05_refine/` | **第 5 项** API 辅助的 OCR × ASR 互证互补 **+ 第 2 项嵌入**（按 ASR 时间嵌图） |
 | `07_json_to_tex/` | **第 6 项** 时间戳笔记、**第 7 项** 调用 API 生成 tex |
-| `08_text_to_pdf/` | **第 7 项** 本地编译出 PDF（内容/格式零改动） |
+| `08_tex_to_pdf/` | **第 7 项** 本地编译出 PDF（内容/格式零改动） |
 | `09_test/` | **第 8 项** 自检评测算法（针对 step 1–8 逐步骤建评测） |
 
 > **2026-10-20 步骤调整**：
 > - 原 ⑤（互证）与原 ⑥（嵌图）合并为 **⑤ `05_refine/`**，图片作为第三路输入；
 > - 原 ⑦（档1）+ ⑧（档2）合并/重命名为 **⑦ `07_json_to_tex/`**（JSON to TeX，调 API）；
-> - 新增 **⑧ `08_text_to_pdf/`**（Text to PDF，只本地编译）。
+> - 新增 **⑧ `08_tex_to_pdf/`**（TeX to PDF，只本地编译）。
 > - 编号 6 已空出，旧文档里的 `06_assemble`、`07_tier1_tex`、`08_tier2_llm` 都已作废。
 
 ## 当前全链路（run.sh）
@@ -36,7 +36,7 @@
 ④ 手绘图提取        extract_pictures.py  整板图 → pictures/ + pictures.json
 ⑤ 互证 + 嵌图       tune_ocr_asr.py      → fuse.json（含 figure 块）+ fuse.audit.json
 ⑦ JSON to TeX       json_to_tex.py       fuse.json → notes.tex（调 API；可点击时间戳）
-⑧ Text to PDF       text_to_pdf.py       notes.tex → build/notes.pdf（只编译）
+⑧ TeX to PDF       tex_to_pdf.py       notes.tex → build/notes.pdf（只编译）
 ```
 
 `05_refine/` 默认接入；⑦ 只读 `fuse.json`，不再回读 `boards.json` /
@@ -59,8 +59,8 @@ steps/
 │   ├── build_tex_boards.py    确定性 TeX 构建 + 时间戳宏
 │   ├── build_tex.py           混排转换/校验等底层
 │   └── prompts/notes.zh.txt
-├── 08_text_to_pdf/          ⑧ Text to PDF（本地编译）
-│   └── text_to_pdf.py
+├── 08_tex_to_pdf/          ⑧ TeX to PDF（本地编译）
+│   └── tex_to_pdf.py
 └── 09_test/                 评测算法（不在 run.sh 里）
 ```
 
@@ -75,7 +75,7 @@ steps/
 | [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（切图→筛文字→--prune） |
 | [`05_refine/README.md`](05_refine/README.md) | OCR×ASR 互证互补，并按 **ASR 时间**把图放进正确的节 |
 | [`07_json_to_tex/README.md`](07_json_to_tex/README.md) | fuse.json → 带可点击时间戳的 notes.tex（调 API） |
-| [`08_text_to_pdf/README.md`](08_text_to_pdf/README.md) | notes.tex → notes.pdf（本地编译，零改动） |
+| [`08_tex_to_pdf/README.md`](08_tex_to_pdf/README.md) | notes.tex → notes.pdf（本地编译，零改动） |
 | [`09_test/README.md`](09_test/README.md) | 给 step 1–8 各建一份评测，量性能且不干扰主流程 |
 
 ## 数据流
@@ -92,7 +92,7 @@ video
         │
         (7) 07_json_to_tex ───→ notes.tex（LLM 润色 + 可点击时间戳）
         │
-        (8) 08_text_to_pdf ───→ build/notes.pdf
+        (8) 08_tex_to_pdf ───→ build/notes.pdf
 ```
 
 > (4) 是可选步骤：没有手绘图时 ⑤ 自动跳过嵌图。

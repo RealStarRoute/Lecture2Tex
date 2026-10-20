@@ -81,7 +81,7 @@ $PY steps/07_json_to_tex/json_to_tex.py data/1 --show-prompt
 然后编译：
 
 ```bash
-$PY steps/08_text_to_pdf/text_to_pdf.py data/1
+$PY steps/08_tex_to_pdf/tex_to_pdf.py data/1
 ```
 
 ## API 失败/空输出怎么办

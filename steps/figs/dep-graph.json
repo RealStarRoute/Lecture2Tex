@@ -58,8 +58,8 @@
       "implemented": true
     },
     {
-      "id": "08_text_to_pdf",
-      "role": "⑧ Text to PDF：本地编译 notes.tex → build/notes.pdf（零改动）",
+      "id": "08_tex_to_pdf",
+      "role": "⑧ TeX to PDF：本地编译 notes.tex → build/notes.pdf（零改动）",
       "kind": "step",
       "implemented": true
     },
@@ -152,12 +152,12 @@
     },
     {
       "src": "00_env",
-      "dst": "08_text_to_pdf",
+      "dst": "08_tex_to_pdf",
       "files": [
         "~/bin/tectonic"
       ],
       "kind": "resource",
-      "proof": "text_to_pdf.py:find_tectonic",
+      "proof": "tex_to_pdf.py:find_tectonic",
       "note": "MODELS.md #8"
     },
     {
@@ -277,12 +277,12 @@
     },
     {
       "src": "07_json_to_tex",
-      "dst": "08_text_to_pdf",
+      "dst": "08_tex_to_pdf",
       "files": [
         "<V>/notes.tex"
       ],
       "kind": "data",
-      "proof": "run.sh 8/8 / text_to_pdf.py",
+      "proof": "run.sh 8/8 / tex_to_pdf.py",
       "note": ""
     },
     {
@@ -296,7 +296,7 @@
       "note": ""
     },
     {
-      "src": "08_text_to_pdf",
+      "src": "08_tex_to_pdf",
       "dst": "09_test",
       "files": [
         "<V>/build/notes.pdf（只读）"

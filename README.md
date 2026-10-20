@@ -54,7 +54,7 @@
 | **4** | **ASR / turbo 性能比较** | ✅ **完成**：快 **2.7–3.5×**、显存省 2.3×、召回持平或更好 → **换 turbo**。🔴 另发现热词表 93.6% 被静默截断 |
 | **5** | **API 辅助的 OCR × ASR 互证互补算法** | ⬜ 待做（算法为主，LLM 只裁决歧义） |
 | **6** | **时间戳笔记** | 🟢 ⑦ 由代码注入（节时间条 + 时间锚点 + 图注），**点一下展开精确秒数/来源**；不依赖模型保留 |
-| **7** | **调用 LLM 生成 tex、校验与编译** | 🟢 ⑦ `json_to_tex.py` 调 API 出 tex；⑧ `text_to_pdf.py` 本地编译、零改动。公式仍靠确定性补录，未做符号校验 |
+| **7** | **调用 LLM 生成 tex、校验与编译** | 🟢 ⑦ `json_to_tex.py` 调 API 出 tex；⑧ `tex_to_pdf.py` 本地编译、零改动。公式仍靠确定性补录，未做符号校验 |
 | **8** | **建立自检评测算法**（5 项指标） | 🟡 **1/5**（只有公式保真率在算），见 `eval/README.md`；逐步骤评测留位 `steps/09_test/` |
 | **9** | **非 API 调用处的离线自检脚本** | ✅ **已有：12/12 通过** |
 | **10** | **前端网页版实现** | ⬜ 待做（⚠️ 合规边界待定） |
@@ -96,7 +96,7 @@
 | `steps/05_refine/` | ⑤ OCR×ASR 互证互补 **+ 按 ASR 嵌图** | **L1–L5 已实现**：`fuse.json`（含 figure 块）+ audit；旧精筛归档 `archive/refine_lines.py` |
 
 | `steps/07_json_to_tex/` | ⑦ JSON to TeX | `json_to_tex.py`：读 `fuse.json`，逐节调 API，输出带可点击时间戳的 `notes.tex` |
-| `steps/08_text_to_pdf/` | ⑧ Text to PDF | `text_to_pdf.py`：本地编译 `notes.tex` → `build/notes.pdf`，内容/格式零改动 |
+| `steps/08_tex_to_pdf/` | ⑧ TeX to PDF | `tex_to_pdf.py`：本地编译 `notes.tex` → `build/notes.pdf`，内容/格式零改动 |
 | `steps/09_test/` | 评测算法（**不在 `run.sh` 里**） | 针对各步骤建评测，只测性能、不干扰主流程 |
 
 **入口有三个**：

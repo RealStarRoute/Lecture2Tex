@@ -327,13 +327,13 @@ def build_steps() -> list[Step]:
     ))
 
     steps.append(Step(
-        sid="8", name="Text to PDF（本地编译）",
-        code=["steps/08_text_to_pdf/text_to_pdf.py"],
+        sid="8", name="TeX to PDF（本地编译）",
+        code=["steps/08_tex_to_pdf/tex_to_pdf.py"],
         inputs=["notes.tex"],
         from_steps=["7"],
         params={"outdir": "build"},
         outputs=["build/notes.pdf"],
-        cmds=lambda c: [([c.py, "-u", str(S / "08_text_to_pdf/text_to_pdf.py"),
+        cmds=lambda c: [([c.py, "-u", str(S / "08_tex_to_pdf/tex_to_pdf.py"),
                           str(c.workdir / "notes.tex"),
                           "--outdir", str(c.workdir / "build")], {})],
     ))

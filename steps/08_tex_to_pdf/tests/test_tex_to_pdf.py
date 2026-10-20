@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import text_to_pdf as T  # noqa: E402
+import tex_to_pdf as T  # noqa: E402
 
 
 class PickTexTest(unittest.TestCase):
