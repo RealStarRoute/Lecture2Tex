@@ -18,7 +18,7 @@
 | 5b | `PP-OCRv5_mobile_det` 模型本身 | ~100 M | ① 行检测 | paddle 缓存目录 | paddleocr 首次运行时自动下 |
 | 6 | **`Qwen3-8B-Q4_K_M.gguf`** | **4.7 G** | ⑦ 本地 LLM | `~/llm/models/` | **ModelScope**（HF 通道实测不可用） |
 | 7 | llama.cpp（**CUDA 12.8 构建**；目录名仍叫 `bin13`） | 152 M | ⑦ 起服务 | `~/llm/bin13/` | GitHub Releases |
-| 8 | tectonic + 宏包/字体缓存 | ~20 M + 缓存 | ⑧ 编译 TeX（⑦ 的 `--compile` 也会用） | `~/bin/tectonic`（也认 `/tmp/tectonic`） | GitHub Releases |
+| 8 | tectonic + 宏包/字体缓存 | ~20 M + 缓存 | ⑧ 编译 TeX（⑦ 不再编译，`--compile` 已废弃） | `~/bin/tectonic`（也认 `/tmp/tectonic`） | GitHub Releases |
 
 **全下完约 10 GB。** 只有第 6 项（LLM）是大头，且**只有 ⑦ 用得到** ——
 只跑 ①–⑤ 出素材稿的话可以先不下。
@@ -201,7 +201,7 @@ curl -L -o /tmp/tectonic.tar.gz \
 tar -xzf /tmp/tectonic.tar.gz -C ~/bin tectonic
 ```
 
-装完 `~/bin/tectonic --version` 能出版本号即可。`run.sh` / `polish_tex.py` /
+装完 `~/bin/tectonic --version` 能出版本号即可。`run.sh` / `json_to_tex.py` /
 `offline_check.sh` 都按「`$TECTONIC` → `~/bin/tectonic` → `/tmp/tectonic` → PATH」
 解析，所以放哪儿都能认到。
 

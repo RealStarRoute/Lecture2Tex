@@ -6,7 +6,7 @@
 #   ./download_models.sh --only llm     # 只处理某一项
 #   ./download_models.sh --dry-run      # 只打印将要执行的命令
 #
-# 资源代号：asr ②  ocr ③  yoloe ①  mobileclip ①  dbnet ①  llm ⑥  llama ⑥  tectonic ⑤⑥
+# 资源代号：asr ②  ocr ③  yoloe ①  mobileclip ①  dbnet ①  llm ⑥  llama ⑥  tectonic ⑧
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
