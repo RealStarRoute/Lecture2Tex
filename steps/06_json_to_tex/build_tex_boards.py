@@ -729,7 +729,9 @@ TS_MACROS = r"""\usepackage{hyperref}
   \switchocg{ts-\thetsstamp}{%
     \colorbox{blue!10}{\footnotesize\,\,\textcolor{blue!55!black}{#1}}\,\,\,}%
 }
-\newcommand{\tsmark}[1]{%
+\newcommand{\tsmark}[2]{%
+  \hyperlink{#1}{\textcolor{blue!55!black}{\scriptsize[#2]}}\,\,}
+\newcommand{\tsmarkcopy}[1]{%
   \href{javascript:app.clipboard.setString('#1')}{%
     \textcolor{blue!55!black}{\scriptsize[#1]}}\,\,}
 """
@@ -770,7 +772,9 @@ def section_time_line(sec: dict) -> str:
     n_fig = sum(1 for b in blocks if str(b.get("kind")) == "figure")
     detail = ("本节 %s · %d 个互证块 · %d 张图 · 时间来自 ASR/板级证据"
               % (fmt_span(t0, t1), len(blocks), n_fig))
-    return r"\noindent\small 时间 %s\par" % tstamp(fmt_span(t0, t1), detail)
+    # hypertarget：句级时间戳（\tsmark）跳到这一行，任何阅读器都支持
+    return (r"\hypertarget{tsline-%s}{}\noindent\small 时间 %s\par"
+            % (sec.get("id"), tstamp(fmt_span(t0, t1), detail)))
 
 
 def block_anchor_line(sec: dict, limit: int = 24) -> str:

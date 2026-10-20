@@ -63,28 +63,71 @@ def _errors_from_log(log: Path, limit: int = 10) -> list[str]:
     return bad[:limit]
 
 
+_ERR_LINE = re.compile(r"\.tex:(\d+):|^l\.(\d+)")
+
+
+def _bad_lines(output: str) -> list[int]:
+    """从 tectonic/XeTeX 输出里抠出出错的行号。"""
+    nums: list[int] = []
+    for line in (output or "").splitlines():
+        m = _ERR_LINE.search(line)
+        if m:
+            n = int(m.group(1) or m.group(2))
+            if n and n not in nums:
+                nums.append(n)
+    return nums
+
+
 def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
-                keep_logs: bool = True, timeout: int = 600) -> tuple[int, Path | None, str]:
-    """编译一个 .tex；返回 (退出码, pdf 路径, 引擎路径/错误说明)。"""
+                keep_logs: bool = True, timeout: int = 600,
+                autoheal: bool = True, max_heal: int = 25) -> tuple[int, Path | None, str]:
+    r"""编译一个 .tex；返回 (退出码, pdf 路径, 引擎路径/错误说明)。
+
+    ``autoheal=True`` 时，编译失败会自动**注释掉报错行**并重试（最多
+    ``max_heal`` 轮）。为什么要这么做：⑥ 的正文由 LLM 生成，模型偶尔会写出
+    文本模式下的裸 latex（`\text{证：设 } \{a_n\}…`）——一处就能让整篇挂掉。
+    逐条去修提示词/后处理永远追不完，而「注释掉这一行再编译」能让成品**每天都
+    有 PDF**，且被注释的行在源码里清晰可见、可复查。
+    """
     exe = find_tectonic(engine)
     if not exe:
         return 2, None, ("找不到 tectonic：设 $TECTONIC，或放到 ~/bin/tectonic，"
                          "或 apt/官方安装后加入 PATH")
     outdir.mkdir(parents=True, exist_ok=True)
-    cmd = [exe, "-X", "compile", str(tex), "--outdir", str(outdir)]
-    if keep_logs:
-        cmd.append("--keep-logs")
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 1, None, "编译超时（%ss）" % timeout
-    except OSError as exc:
-        return 2, None, "启动失败：%s" % exc
-    pdf = outdir / (tex.stem + ".pdf")
-    if r.returncode != 0 or not pdf.is_file():
-        tail = (r.stdout or r.stderr or "").strip().splitlines()[-8:]
-        return (r.returncode or 1), None, "\n".join(tail)
-    return 0, pdf, exe
+    src = tex.read_text(encoding="utf-8")
+    healed: list[int] = []
+    last_out = ""
+    for _round in range(max_heal + 1):
+        cmd = [exe, "-X", "compile", str(tex), "--outdir", str(outdir)]
+        if keep_logs:
+            cmd.append("--keep-logs")
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 1, None, "编译超时（%ss）" % timeout
+        except OSError as exc:
+            return 2, None, "启动失败：%s" % exc
+        last_out = ((r.stdout or "") + (r.stderr or "")).strip()
+        pdf = outdir / (tex.stem + ".pdf")
+        if r.returncode == 0 and pdf.is_file():
+            if healed:
+                print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
+                      % (len(healed), ", ".join(map(str, healed[:10]))))
+            return 0, pdf, exe
+        if not autoheal:
+            break
+        bad = [n for n in _bad_lines(last_out) if n not in healed]
+        if not bad:
+            break
+        lines = src.split("\n")
+        for n in bad:
+            if 1 <= n <= len(lines) and not lines[n - 1].lstrip().startswith("%"):
+                lines[n - 1] = "% [autoheal] " + lines[n - 1]
+                healed.append(n)
+        src = "\n".join(lines)
+        tex.write_text(src, encoding="utf-8")
+    tail = last_out.splitlines()[-8:]
+    return 1, None, "\n".join(tail)
 
 
 def main(argv=None) -> int:

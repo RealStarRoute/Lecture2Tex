@@ -145,7 +145,12 @@ def _preload_cuda12_libs() -> list[str]:
     import sysconfig
     from pathlib import Path
 
-    site = Path(sysconfig.get_paths()["purelib"])
+    sites = [Path(sysconfig.get_paths()["purelib"])]
+    try:
+        import site as _site
+        sites.append(Path(_site.getusersitepackages()))
+    except Exception:
+        pass
     # 顺序有讲究：cublasLt 先于 cublas；cuDNN 的子库先于 libcudnn 本体
     plan = [
         ("cublas", ["libcublasLt.so.12", "libcublas.so.12"]),
@@ -169,8 +174,9 @@ def _preload_cuda12_libs() -> list[str]:
     loaded: list[str] = []
     for sub, names in plan:
         for name in names:
-            path = site / "nvidia" / sub / "lib" / name
-            if not path.exists():
+            paths = [base / "nvidia" / sub / "lib" / name for base in sites]
+            path = next((candidate for candidate in paths if candidate.exists()), None)
+            if path is None:
                 continue
             try:
                 ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
@@ -511,6 +517,12 @@ class WhisperASR:
         self.download_root = download_root
         self._model = None
 
+        if device is None:
+            # Allow production runners to select CUDA without importing the
+            # optional torch package just for device detection.
+            forced_device = os.environ.get("ASR_DEVICE")
+            if forced_device in {"cuda", "cpu"}:
+                device = forced_device
         if device is None:
             try:
                 import torch

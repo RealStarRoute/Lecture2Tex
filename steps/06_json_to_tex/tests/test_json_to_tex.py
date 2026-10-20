@@ -129,8 +129,8 @@ class SentenceMarksTest(unittest.TestCase):
         out = add_sentence_marks(txt, self._seg(), lambda t: "%02d:%02d" % divmod(int(t), 60))
         # 三个句子（最后一行没句号也算一句），按顺序对到两段讲稿的时刻
         self.assertEqual(out.count("\\tsmark{"), 3, out)
-        self.assertIn("\\tsmark{00:10}", out)
-        self.assertIn("\\tsmark{01:40}", out)
+        self.assertIn("\\tsmark{tsline-1}{00:10}", out)
+        self.assertIn("\\tsmark{tsline-1}{01:40}", out)
 
     def test_skips_math_and_structure(self):
         from json_to_tex import add_sentence_marks
@@ -145,10 +145,23 @@ class SentenceMarksTest(unittest.TestCase):
         txt = "第一句。"
         self.assertEqual(add_sentence_marks(txt, {"speech": []}, lambda t: "0"), txt)
 
-    def test_tsmark_macro_has_clipboard_js(self):
+    def test_default_mode_is_hyperlink(self):
+        """默认走内部超链接：任何阅读器都支持（Chrome 不支持 PDF JavaScript）。"""
+        from json_to_tex import add_sentence_marks
+        out = add_sentence_marks("一句话。", self._seg(), lambda t: "00:10")
+        self.assertIn("\\tsmark{tsline-1}{00:10}", out)
+        self.assertNotIn("tsmarkcopy", out)
+
+    def test_copy_mode_available(self):
+        from json_to_tex import add_sentence_marks
+        out = add_sentence_marks("一句话。", self._seg(), lambda t: "00:10", mode="copy")
+        self.assertIn("\\tsmarkcopy{00:10}", out)
+
+    def test_macros_defined(self):
         from build_tex_boards import TS_MACROS
-        self.assertIn("\\tsmark", TS_MACROS)
-        self.assertIn("app.clipboard.setString", TS_MACROS)
+        self.assertIn("\\newcommand{\\tsmark}[2]", TS_MACROS)
+        self.assertIn("\\hyperlink{#1}", TS_MACROS)
+        self.assertIn("app.clipboard.setString", TS_MACROS)   # copy 模式仍在
 
 
 class BareLatexTest(unittest.TestCase):

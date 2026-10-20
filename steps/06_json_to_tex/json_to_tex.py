@@ -379,6 +379,12 @@ _LINE_SKIP = ("\\section", "\\subsection", "\\paragraph", "\\begin{", "\\end{",
 
 _MATHY = re.compile(r"[|_^=<>]")
 
+# 只对「数学环境」内部豁免守卫：这些环境里的行是已经排好的公式
+_MATH_ENVS = ("align", "align*", "aligned", "alignedat", "array", "cases", "matrix",
+              "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "smallmatrix",
+              "equation", "equation*", "gather", "gather*", "multline", "multline*",
+              "split", "tabular", "tabular*")
+
 
 def _looks_bare_latex(line: str) -> bool:
     r"""这一行是不是「板书 latex 混进正文」（模型偶尔原样抄板书）。
@@ -455,102 +461,119 @@ def _latex_to_plain(line: str) -> str:
 
 
 def fix_bare_latex(t: str) -> str:
-    r"""把混进正文的板书 latex 行收拢成一段**可读纯文本引用**。
+    r"""丢弃混进正文的「板书 latex 碎片行」，只留一行不可见注释。
 
-    ⑥ 的最后一道保险：模型没按规则改写、直接抄了板书时，与其让整篇编译挂掉
-    （文本模式下 `\{` → "Missing $ inserted"），不如丢掉排版、保留文字。
+    ⑥ 的最后一道保险。模型偶尔把板书原文整段抄进正文（`\text{证：设 } \{a_n\}…`）
+    或把裸式子直接写出来（`|a_n| \le …`），这两种在文本模式下都会让整篇编译挂掉
+    （"Missing $ inserted"）。先后试过「包成公式」和「降级成 quote 引用」，都会和
+    补录/收宽产生的 adjustbox 盒子互相嵌套（math 模式里塞文本环境 → “Command
+    \item invalid in math mode”）。所以最终策略是**丢弃**：
+    这些碎片本来就在 tier1.json / board_ocr 里，素材稿（`--no-llm`）也保留全量，
+    成品笔记里不需要它们。
+
+    ⚠️ 只丢「独立的板书碎片行」：数学环境/括号盒子内部、行间公式内部一律不动。
     """
     if not t:
         return t
     lines = drop_stray_delims(t).split("\n")
     out: list[str] = []
-    buf: list[str] = []
+    dropped = 0
+    math_depth = 0
+    box_depth = 0
 
-    def flush() -> None:
-        if not buf:
-            return
-        plain = " ".join(p for p in (_latex_to_plain(x) for x in buf) if p)
-        buf.clear()
-        if plain:
-            out.append("\\begin{quote}\\small %s\\end{quote}" % (
-                row_tex({"text": plain, "is_latex": False}, verify=False)))
+    def _flush() -> None:
+        nonlocal dropped
+        if dropped:
+            out.append("%% [已省略 %d 行无法排版的板书 latex 碎片]" % dropped)
+            dropped = 0
 
     for ln in lines:
-        if _looks_bare_latex(ln):
-            buf.append(ln)
+        st = ln.strip()
+        opening = any(st.startswith("\\begin{%s}" % e) for e in _MATH_ENVS)
+        closing = any(st.startswith("\\end{%s}" % e) for e in _MATH_ENVS)
+        in_box = box_depth > 0 or "\\adjustbox{" in ln
+        if (math_depth == 0 and box_depth == 0 and not opening and not closing
+                and not in_box and _looks_bare_latex(ln)):
+            dropped += 1
             continue
-        flush()
+        _flush()
         out.append(ln)
-    flush()
+        if opening:
+            math_depth += 1
+        elif closing:
+            math_depth = max(0, math_depth - 1)
+        if "\\adjustbox{" in ln and "}}" not in ln:
+            box_depth += 1
+        elif box_depth and st.endswith("$}"):
+            box_depth -= 1
+    _flush()
     return "\n".join(out)
 
-
+# 句子切分：只在中文句末标点后断（保留标点）
 _SENT_SPLIT = re.compile(r"(?<=[。！？])")
-_SKIP_PREFIX = ("%", "\\section", "\\subsection", "\\paragraph", "\\begin{", "\\end{",
-                "\\includegraphics", "\\tstamp", "\\adjustbox", "\\[", "\\]", "$$",
-                "\\caption", "\\label")
 
 
-def add_sentence_marks(txt: str, seg: dict, clock=None) -> str:
-    r"""给每个句子前面加一个可点击的时间戳 `\tsmark{mm:ss}`。
+def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "link") -> str:
+    r"""给每个句子前面加一个时间戳标记 `\tsmark`（默认内部超链接）。
 
-    时间怎么定：本节有 N 段讲稿（带真实时刻），正文有 M 句；按顺序把第 k 句
-    对到第 ``floor(k*N/M)`` 段讲稿的时刻——单调、稳定，且用的是真实 ASR 时间，
-    不是纯插值。
+    时间：本节有 N 段讲稿（带真实时刻）、正文有 M 句，第 k 句对到第
+    ``floor(k*N/M)`` 段讲稿的时刻——单调、稳定，用的是真实 ASR 时间。
 
-    只处理**散文行**：跳过行间公式、环境起止、注释、图、以及已有的时间戳，免得
-    在数学里插标记把排版搞坏。
+    ⚠️ 只给**纯散文行**加：行间公式、任何环境内部（center/quote/theorem/
+    adjustbox…）、注释、图、裸 latex 行一律跳过。实测在 adjustbox 数学盒子里
+    插标记会报 "Command \item invalid in math mode"。
     """
     rows = [r for r in (seg.get("speech") or []) if isinstance(r.get("start"), (int, float))]
     if not rows or not txt:
         return txt
-
+    mode = "copy" if str(mode).lower() == "copy" else "link"
+    anchor = "tsline-%s" % seg.get("label")
     lines = txt.split("\n")
-    # 先数句（只在散文行里数），才能按比例分配时间
-    in_math = False
-    counts: list[int] = []
-    for ln in lines:
-        st = ln.strip()
-        if st.startswith("\\["):
-            in_math = True
-        if st.endswith("\\]"):
-            in_math = False
-            counts.append(0)
-            continue
-        if in_math or not st or st.startswith(_SKIP_PREFIX):
-            counts.append(0)
-            continue
-        counts.append(len([x for x in _SENT_SPLIT.split(st) if x.strip()]))
 
-    total = sum(counts)
+    def _scan(mark_sentences: bool):
+        out: list[str] = []
+        in_math = False
+        depth = 0
+        for ln in lines:
+            st = ln.strip()
+            opening = st.startswith("\\begin{")
+            closing = st.startswith("\\end{")
+            if not opening and not closing and st.endswith("\\]"):
+                in_math = False
+            countable = not (in_math or depth > 0 or not st
+                             or st.startswith(_LINE_SKIP) or _looks_bare_latex(st))
+            if countable and mark_sentences:
+                parts = [x for x in _SENT_SPLIT.split(ln) if x.strip()]
+                out.append(" ".join(_mark() + p.strip() for p in parts))
+            else:
+                out.append(ln)
+            if st.startswith("\\[") or st == "$$":
+                in_math = True
+            if opening:
+                depth += 1
+            elif closing:
+                depth = max(0, depth - 1)
+        return out
+
+    def _count() -> int:
+        return sum(len([x for x in _SENT_SPLIT.split(ln) if x.strip()])
+                   for ln in _scan(False))
+
+    total = _count()
     if not total:
         return txt
     state = {"k": 0}
 
-    def mark() -> str:
+    def _mark() -> str:
         idx = min(len(rows) - 1, int(state["k"] * len(rows) / total))
         state["k"] += 1
         t = rows[idx]["start"]
         label = clock(t) if clock else ("%.0f" % t)
-        return "\\tsmark{%s}" % label
+        if mode == "copy":
+            return "\\tsmarkcopy{%s}" % label
+        return "\\tsmark{%s}{%s}" % (anchor, label)
 
-    out: list[str] = []
-    in_math = False
-    for ln, n in zip(lines, counts):
-        st = ln.strip()
-        if st.startswith("\\["):
-            in_math = True
-        if in_math or not n:
-            if st.endswith("\\]"):
-                in_math = False
-            out.append(ln)
-            continue
-        if st.endswith("\\]"):
-            in_math = False
-        parts = [x for x in _SENT_SPLIT.split(ln) if x.strip()]
-        out.append(" ".join(mark() + p.strip() for p in parts))
-    return "\n".join(out)
-
+    return "\n".join(_scan(True))
 
 def strip_fillers(t: str) -> str:
     """删掉纯口头禅（「…由定义，对吧，可得」→「…由定义，可得」）。
@@ -758,7 +781,10 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
                     raw = "\\[\n\\begin{array}{l}\n%s\n\\end{array}\n\\]" % (
                         " \\\\\n".join(rows))
                 else:
-                    out += fix_glyphs(raw) + "\n\n"
+                    # 裸 latex 碎片直接丢（包装成公式/引用都会和收宽盒子冲突）
+                    if not _looks_bare_latex(raw):
+                        out += fix_glyphs(raw) + "\n\n"
+                    continue
                     continue
             complete = any(x in raw for x in (r"\[", "$$")) or bool(
                 re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
@@ -1038,6 +1064,9 @@ def main(argv=None) -> int:
                     help="已废弃：编译归 ⑧ tex_to_pdf（这里只提示）")
     ap.add_argument("--no-repair-formulas", action="store_true",
                     help="不补录 LLM 漏写的板书公式（默认会补）")
+    ap.add_argument("--mark-mode", choices=("link", "copy"), default="link",
+                    help="句级时间戳形态：link=内部超链接跳到本节时间行（默认，任何阅读器可用）；"
+                         "copy=PDF JavaScript 复制到剪贴板（Acrobat/PDF-XChange 才有效）")
     args = ap.parse_args(argv)
     _api_key = (args.api_key or os.environ.get("TIER2_API_KEY")
                 or os.environ.get("OPENAI_API_KEY"))
@@ -1184,10 +1213,12 @@ def main(argv=None) -> int:
                  if cov["math_miss"] else ""))
         if not args.no_repair_formulas:
             txt, n_rep = repair_missing_formulas(seg, txt)
-            # 一句一个可点击时间戳（点一下把 mm:ss 复制到剪贴板）
-            txt = add_sentence_marks(txt, seg, fmt_clock)
             if n_rep:
                 print("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
+            # 补录附在节末的板书原文也可能是裸 latex → 再过一遍守卫
+            txt = fix_bare_latex(txt)
+        # 一句一个时间戳（默认内部超链接；MARK_MODE=copy 则复制到剪贴板）
+        txt = add_sentence_marks(txt, seg, fmt_clock, args.mark_mode)
         bodies.append((seg, txt))
 
     if empty_segs:
@@ -1210,6 +1241,8 @@ def main(argv=None) -> int:
         _chip = section_time_line(sec) if sec else ""
         if _chip:
             L.append(_chip)
+
+
         L.append(body)
         L.append("")
         _anchors = block_anchor_line(sec) if sec else ""
