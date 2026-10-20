@@ -458,7 +458,7 @@ _CIRCLED = str.maketrans({c: "(%d)" % i
 
 # ASR/OCR 偶尔混进韩文、日文假名等——这套字体渲染不了，PDF 里是空白方块。
 _UNSUPPORTED = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f"
-                          r"\u3040-\u30ff\uff08\uff09]")
+                          r"\u3040-\u30ff\u0400-\u04ff\uff08\uff09]")
 
 
 def fix_glyphs(tex: str) -> str:
@@ -747,8 +747,13 @@ def fmt_span(t0: float | int | None, t1: float | int | None) -> str:
 
 
 def tstamp(label: str, detail: str) -> str:
-    r"""一个可点击的时间标签；点开后展开 detail（已转义）。"""
-    return r"\tstamp{%s}{%s}" % (label, _esc_text(detail))
+    r"""一个可点击的时间标签；点开后展开 detail（已转义）。
+
+    ⚠️ 结尾补 ``\allowbreak``：一长串时间标签连着排时 TeX 找不到断点，
+    会整行溢出（实测 data/1 的 20 处 Overfull 全出在「时间锚点：」这一行）。
+    detail 里可能带板书原文（①②③），必须先过 fix_glyphs 换掉缺字形。
+    """
+    return r"\tstamp{%s}{%s}\allowbreak" % (label, _esc_text(fix_glyphs(detail)))
 
 
 def section_time_line(sec: dict) -> str:

@@ -956,7 +956,7 @@ def main(argv=None) -> int:
         return 0
 
     L = [PREAMBLE % {"title": title,
-                     "author": "⑦ JSON to TeX：%s 生成" % args.model,
+                     "author": "(7) JSON to TeX：%s 生成" % args.model,   # 圈号字体里无字形
                      "provenance": provenance_line(args.provenance),
                      "ts_macros": TS_MACROS}]
     L.append(r"\noindent\colorbox{yellow!20}{\parbox{\dimexpr\linewidth-2\fboxsep}{"
