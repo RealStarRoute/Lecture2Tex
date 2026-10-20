@@ -74,11 +74,11 @@ python eval/fuse_eval.py data/math_cases_1018
 |---|---|
 | **衡量** | OCR 出来的公式有没有被下游 LLM 改写 |
 | **算法** | 与 OCR 原文字符串比对（容忍 LaTeX 空格差异） |
-| **代码** | `steps/07_json_to_tex/json_to_tex.py:coverage()` |
-| **现状** | 🟡 历史值 **31/77 = 40.3%**（档2 时代）；合并进 ⑦ 后尚未重跑 |
+| **代码** | `steps/06_json_to_tex/json_to_tex.py:coverage()` |
+| **现状** | 🟡 历史值 **31/77 = 40.3%**（档2 时代）；合并进 ⑥ 后尚未重跑 |
 
 > ⚠️ **这个历史值来自旧档2 的逐段日志**（文件里没有 `sum`/`mean`/`total`）。
-> 2026-10-20 起 ⑦ 合并了档1/档2，请用新产出重跑再更新本表。
+> 2026-10-20 起 ⑥ 合并了档1/档2，请用新产出重跑再更新本表。
 
 **逐段覆盖（`data/5/logs/build2.log`）**：`0 42 23 100 100 100 67 60 100 100 100 100 44 100 100 100 100`
 
@@ -138,8 +138,8 @@ python eval/fuse_eval.py data/math_cases_1018
 - **LLM 版（合并前的 `notes2.tex`）**：**0 处**——模型把时间戳删光了
 
 > ⚠️ **旧 LLM 版算出 0，不是"没做"，是交给模型后被删掉了。**
-> 2026-10-20 起 ⑦ 改为**代码注入时间戳**（可点击 OCG 层），模型只写正文；
-> 旧数字只作对照，请用新产出重跑。见 `steps/07_json_to_tex/prompts/README.md` §4.5。
+> 2026-10-20 起 ⑥ 改为**代码注入时间戳**（可点击 OCG 层），模型只写正文；
+> 旧数字只作对照，请用新产出重跑。见 `steps/06_json_to_tex/prompts/README.md` §4.5。
 
 ---
 
@@ -271,9 +271,9 @@ python eval/fuse_eval.py data/math_cases_1018
 |---|---|
 | `eval/asr_terms.py` | **ASR 术语召回评测**。改 ASR 前先跑它（`--hotwords` 25% → 98% 就是它量出来的） |
 | `eval/asr_cer.py` | **ASR 字级指标**：CER + LCS 真值召回/输出接地。换 ASR 模型时用它 |
-| `eval/repeat_tier2.py` | **同一 prompt 的重复实验**（原档1→档2，现 ⑤→⑦），量出**抖动幅度（噪声地板）**。改 prompt 后先跑它 |
+| `eval/repeat_tier2.py` | **同一 prompt 的重复实验**（原档1→档2，现 ⑤→⑥），量出**抖动幅度（噪声地板）**。改 prompt 后先跑它 |
 | `eval/board_fusion/` | 板面融合的定性对照图与 OCR 对比文本 |
-| `steps/07_json_to_tex/json_to_tex.py` | `coverage()` —— 公式保真率 + 中文 2-gram 的计算处 |
+| `steps/06_json_to_tex/json_to_tex.py` | `coverage()` —— 公式保真率 + 中文 2-gram 的计算处 |
 | `data/5/logs/build2.log` | 17 段逐段的 `公式 k/n` 原始记录（40.3% 的来源） |
 
 ---

@@ -21,7 +21,7 @@
   * `data`     工作目录 `<V>/` 里的中间产物（本流程产出，主图实线）
   * `resource` 模型/权重/二进制：由 `00_env/download_models.sh` 负责就位，**不是本流程产出**（虚线）
   * `external` 用户给的原始视频（在 `<V>/`，但不由任何步骤产出）
-  * `readonly` 只读的评测/核对引用（`09_test` 专用，只读不写）
+  * `readonly` 只读的评测/核对引用（`08_test` 专用，只读不写）
   * `code`     跨文件夹的**代码**依赖（`08` import `07` 的 build_tex.py），不是数据文件
 
 路径缩写的含义：`<V>` = 工作目录（如 `data/5/`）；`<REPO>` = 仓库根；`~` = home。
@@ -62,9 +62,9 @@ NODES: list[Node] = [
     Node("03_ocr", "整板 OCR：每板区域 LaTeX（board_ocr/）"),
     Node("04_pictures", "抽板书手绘图：切图 → 筛文字 → --prune 只留真图"),
     Node("05_refine", "⑤ OCR×ASR 互证 + 按 ASR 嵌图（L1–L4；产 fuse.json，不改上游）", "opt"),
-    Node("07_json_to_tex", "⑦ JSON to TeX：fuse.json → notes.tex（调 API；可点击时间戳）"),
-    Node("08_tex_to_pdf", "⑧ TeX to PDF：本地编译 notes.tex → build/notes.pdf（零改动）"),
-    Node("09_test", "逐步骤评测（只读，不在 run.sh 里）", "opt", impl=False),
+    Node("06_json_to_tex", "⑦ JSON to TeX：fuse.json → notes.tex（调 API；可点击时间戳）"),
+    Node("07_tex_to_pdf", "⑧ Text to PDF：本地编译 notes.tex → build/notes.pdf（零改动）"),
+    Node("08_test", "逐步骤评测（只读，不在 run.sh 里）", "opt", impl=False),
     Node("__video__", "用户提供的原始视频（唯一的外部数据输入）", "ext"),
 ]
 
@@ -99,10 +99,10 @@ EDGES: list[Edge] = [
     Edge("00_env", "05_refine",
          ["~/llm/models/Qwen3-8B-Q4_K_M.gguf（可选：--profile local）"],
          "resource", "05 README", "api profile 不需要本地模型"),
-    Edge("00_env", "07_json_to_tex",
+    Edge("00_env", "06_json_to_tex",
          ["~/llm/bin13/llama-b11382/llama-server（默认）",
           "TIER2_API（可选：--TEXapi）"], "resource", "07 README", "MODELS.md"),
-    Edge("00_env", "08_tex_to_pdf", ["~/bin/tectonic"], "resource",
+    Edge("00_env", "07_tex_to_pdf", ["~/bin/tectonic"], "resource",
          "tex_to_pdf.py:find_tectonic", "MODELS.md #8"),
 
     # ── 01 / 03 / 04 的出边 ────────────────────────────────────
@@ -124,24 +124,24 @@ EDGES: list[Edge] = [
          "05_refine/figures.py（按 ASR 时间插块）"),
     Edge("02_asr", "05_refine",
          [f"{V}/asr.json"], "data", "ingest.py"),
-    Edge("02_asr", "09_test", [f"{V}/asr.json（只读）"], "readonly", "09 README"),
-    Edge("03_ocr", "09_test", [f"{V}/board_ocr/（只读）"], "readonly", "09 README"),
+    Edge("02_asr", "08_test", [f"{V}/asr.json（只读）"], "readonly", "09 README"),
+    Edge("03_ocr", "08_test", [f"{V}/board_ocr/（只读）"], "readonly", "09 README"),
 
     # ── 05 的出边 ──────────────────────────────────────────────
-    Edge("05_refine", "07_json_to_tex",
+    Edge("05_refine", "06_json_to_tex",
          [f"{V}/fuse.json", f"{V}/fuse.audit.json"], "data",
          "07 README / json_to_tex.py"),
-    Edge("05_refine", "09_test",
+    Edge("05_refine", "08_test",
          [f"{V}/fuse.json（只读）"], "readonly", "09 README"),
 
     # ── 07 的出边 ──────────────────────────────────────────────
-    Edge("07_json_to_tex", "08_tex_to_pdf", [f"{V}/notes.tex"], "data",
+    Edge("06_json_to_tex", "07_tex_to_pdf", [f"{V}/notes.tex"], "data",
          "run.sh 8/8 / tex_to_pdf.py"),
-    Edge("07_json_to_tex", "09_test",
+    Edge("06_json_to_tex", "08_test",
          [f"{V}/notes.tex、{V}/tier1.json（只读）"], "readonly", "09 README"),
 
     # ── 08 的出边 ──────────────────────────────────────────────
-    Edge("08_tex_to_pdf", "09_test",
+    Edge("07_tex_to_pdf", "08_test",
          [f"{V}/build/notes.pdf（只读）"], "readonly", "09 README"),
 ]
 
@@ -149,15 +149,15 @@ EDGES: list[Edge] = [
 TERMINAL = [
     ("02_asr", f"{V}/<name>.srt", "字幕副产物，全仓库没有消费者"),
     ("04_pictures", f"{V}/pictures/fig_XXXX.png、{V}/pictures.json", "被 05 消费"),
-    ("07_json_to_tex", f"{V}/tier1.json、{V}/llm_raw/", "调试/评测快照"),
-    ("08_tex_to_pdf", f"{V}/build/notes.pdf", "交付物（另被 09 只读引用）"),
+    ("06_json_to_tex", f"{V}/tier1.json、{V}/llm_raw/", "调试/评测快照"),
+    ("07_tex_to_pdf", f"{V}/build/notes.pdf", "交付物（另被 09 只读引用）"),
     ("01_wholeboard_capture", f"{V}/_chunks/**", "单块中间产物，成功结束即整目录删除（--keep-tmp 可留）"),
 ]
 
 INTERNAL = [
     ("02_asr", "steps/02_asr/hotwords-default.txt", "热词表；HOTWORDS 环境变量是它的覆盖"),
-    ("07_json_to_tex", "steps/07_json_to_tex/prompts/notes.zh.txt", "prompt 模板（改它不用碰代码）"),
-    ("07_json_to_tex", ["steps/07_json_to_tex/build_tex.py", "steps/07_json_to_tex/build_tex_boards.py"],
+    ("06_json_to_tex", "steps/06_json_to_tex/prompts/notes.zh.txt", "prompt 模板（改它不用碰代码）"),
+    ("06_json_to_tex", ["steps/06_json_to_tex/build_tex.py", "steps/06_json_to_tex/build_tex_boards.py"],
      "确定性 TeX 构建与时间戳宏，同目录 import"),
     ("01_wholeboard_capture",
      ["steps/01_wholeboard_capture/weights.py"],
@@ -264,7 +264,7 @@ def export_markdown(out: Path) -> None:
     A("")
     A("版面：**5 列，每列垂直居中** —— 第1列 `00_env`/`01_wholeboard_capture`/`02_asr`/（外部视频），"
       "第2列 `03_ocr`/`04_pictures`，第3列 `05_refine`，"
-      "第4列 `07_json_to_tex`，第5列 `08_tex_to_pdf`/`09_test`。")
+      "第4列 `06_json_to_tex`，第5列 `07_tex_to_pdf`/`08_test`。")
     A("")
     A("布线：竖线只走**列间空档**（所以永远不会压到节点盒子）；两端都在同一个空档的总线画成"
       "一根**竖干线**（标签折行放在空档里），跨空档的走**顶部/底部横向轨道**（标签放在轨道上），"
@@ -272,7 +272,7 @@ def export_markdown(out: Path) -> None:
       "所有交点都是正交十字。**")
     A("")
     A("> 图里画的是 data（实线彩色）、外部输入（绿）、外部资源（灰虚线）、代码依赖（红）四类；"
-      "`09_test` 的只读引用按需求**不连边**，明细仍在下面的入边表里。"
+      "`08_test` 的只读引用按需求**不连边**，明细仍在下面的入边表里。"
       "**逐条明细（含代码出处）看下面的表。**")
     A("")
 
@@ -285,7 +285,7 @@ def export_markdown(out: Path) -> None:
             continue
         if n.impl:
             status = "已就位"
-        elif n.fid == "09_test":
+        elif n.fid == "08_test":
             status = "⚠️ 程序未就位（**不在 run.sh 里**）"
         else:
             status = "⚠️ 程序未就位（run.sh 打印提示并跳过）"
@@ -334,8 +334,8 @@ def export_markdown(out: Path) -> None:
     A(f"* **既无入边也无出边**：{'、'.join('`%s`' % cn(x) for x in src_sink) or '（无）'}")
     A("")
     A("> `05_refine` = OCR×ASR 互证互补 **+ 按 ASR 时间嵌图**（`figures.py`）；"
-      "独立 ⑥ 已并入 ⑤。`07_json_to_tex` 调 API 出带可点击时间戳的 TeX，"
-      "`08_tex_to_pdf` 只做本地编译、零改动。")
+      "独立 ⑥ 已并入 ⑤。`06_json_to_tex` 调 API 出带可点击时间戳的 TeX，"
+      "`07_tex_to_pdf` 只做本地编译、零改动。")
     A("")
 
     A("## 终止产物（有出边但没有下游消费者）")

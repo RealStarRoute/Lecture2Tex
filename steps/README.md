@@ -16,14 +16,14 @@
 | `03_ocr/` | **第 3 项** 完整黑板 OCR 与大型数学对象识别 |
 | `04_pictures/` | **第 2 项** 提取板书中的手绘图 |
 | `05_refine/` | **第 5 项** API 辅助的 OCR × ASR 互证互补 **+ 第 2 项嵌入**（按 ASR 时间嵌图） |
-| `07_json_to_tex/` | **第 6 项** 时间戳笔记、**第 7 项** 调用 API 生成 tex |
-| `08_tex_to_pdf/` | **第 7 项** 本地编译出 PDF（内容/格式零改动） |
-| `09_test/` | **第 8 项** 自检评测算法（针对 step 1–8 逐步骤建评测） |
+| `06_json_to_tex/` | **第 6 项** 时间戳笔记、**第 7 项** 调用 API 生成 tex |
+| `07_tex_to_pdf/` | **第 7 项** 本地编译出 PDF（内容/格式零改动） |
+| `08_test/` | **第 8 项** 自检评测算法（针对 step 1–8 逐步骤建评测） |
 
 > **2026-10-20 步骤调整**：
 > - 原 ⑤（互证）与原 ⑥（嵌图）合并为 **⑤ `05_refine/`**，图片作为第三路输入；
-> - 原 ⑦（档1）+ ⑧（档2）合并/重命名为 **⑦ `07_json_to_tex/`**（JSON to TeX，调 API）；
-> - 新增 **⑧ `08_tex_to_pdf/`**（TeX to PDF，只本地编译）。
+> - 原 ⑥（档1）+ ⑦（档2）合并/重命名为 **⑥ `06_json_to_tex/`**（JSON to TeX，调 API）；
+> - 新增 **⑦ `07_tex_to_pdf/`**（Text to PDF，只本地编译）。
 > - 编号 6 已空出，旧文档里的 `06_assemble`、`07_tier1_tex`、`08_tier2_llm` 都已作废。
 
 ## 当前全链路（run.sh）
@@ -35,12 +35,12 @@
                     collect_board_ocr.py 汇成单文件 ocr.json
 ④ 手绘图提取        extract_pictures.py  整板图 → pictures/ + pictures.json
 ⑤ 互证 + 嵌图       tune_ocr_asr.py      → fuse.json（含 figure 块）+ fuse.audit.json
-⑦ JSON to TeX       json_to_tex.py       fuse.json → notes.tex（调 API；可点击时间戳）
-⑧ TeX to PDF       tex_to_pdf.py       notes.tex → build/notes.pdf（只编译）
+⑥ JSON to TeX       json_to_tex.py       fuse.json → notes.tex（调 API；可点击时间戳）
+⑦ Text to PDF       tex_to_pdf.py       notes.tex → build/notes.pdf（只编译）
 ```
 
-`05_refine/` 默认接入；⑦ 只读 `fuse.json`，不再回读 `boards.json` /
-`board_ocr/` / `asr.json` / `pictures.json`。⑧ 不改任何内容。
+`05_refine/` 默认接入；⑥ 只读 `fuse.json`，不再回读 `boards.json` /
+`board_ocr/` / `asr.json` / `pictures.json`。⑦ 不改任何内容。
 
 ```
 steps/
@@ -54,14 +54,14 @@ steps/
 │   ├── fuse.py / align.py / ingest.py / guard.py / llm.py
 │   ├── figures.py             ← 原 06_assemble 的嵌图逻辑
 │   └── report.py              人能读的互证报告
-├── 07_json_to_tex/          ⑦ JSON to TeX（调 API）
+├── 06_json_to_tex/          ⑥ JSON to TeX（调 API）
 │   ├── json_to_tex.py         入口（原 polish_tex.py）
 │   ├── build_tex_boards.py    确定性 TeX 构建 + 时间戳宏
 │   ├── build_tex.py           混排转换/校验等底层
 │   └── prompts/notes.zh.txt
-├── 08_tex_to_pdf/          ⑧ TeX to PDF（本地编译）
+├── 07_tex_to_pdf/          ⑦ Text to PDF（本地编译）
 │   └── tex_to_pdf.py
-└── 09_test/                 评测算法（不在 run.sh 里）
+└── 08_test/                 评测算法（不在 run.sh 里）
 ```
 
 各步一句话目标：
@@ -74,9 +74,9 @@ steps/
 | [`03_ocr/README.md`](03_ocr/README.md) | 完整黑板与大型数学对象 OCR |
 | [`04_pictures/README.md`](04_pictures/README.md) | 抽板书里手绘的图（切图→筛文字→--prune） |
 | [`05_refine/README.md`](05_refine/README.md) | OCR×ASR 互证互补，并按 **ASR 时间**把图放进正确的节 |
-| [`07_json_to_tex/README.md`](07_json_to_tex/README.md) | fuse.json → 带可点击时间戳的 notes.tex（调 API） |
-| [`08_tex_to_pdf/README.md`](08_tex_to_pdf/README.md) | notes.tex → notes.pdf（本地编译，零改动） |
-| [`09_test/README.md`](09_test/README.md) | 给 step 1–8 各建一份评测，量性能且不干扰主流程 |
+| [`06_json_to_tex/README.md`](06_json_to_tex/README.md) | fuse.json → 带可点击时间戳的 notes.tex（调 API） |
+| [`07_tex_to_pdf/README.md`](07_tex_to_pdf/README.md) | notes.tex → notes.pdf（本地编译，零改动） |
+| [`08_test/README.md`](08_test/README.md) | 给 step 1–8 各建一份评测，量性能且不干扰主流程 |
 
 ## 数据流
 
@@ -90,9 +90,9 @@ video
         │
         (5) 05_refine ────────→ fuse.json（节 + 块 + 图，时间以 ASR 为主）
         │
-        (7) 07_json_to_tex ───→ notes.tex（LLM 润色 + 可点击时间戳）
+        (7) 06_json_to_tex ───→ notes.tex（LLM 润色 + 可点击时间戳）
         │
-        (8) 08_tex_to_pdf ───→ build/notes.pdf
+        (8) 07_tex_to_pdf ───→ build/notes.pdf
 ```
 
 > (4) 是可选步骤：没有手绘图时 ⑤ 自动跳过嵌图。
@@ -104,7 +104,7 @@ video
 - **YOLOE 权重自动定位** 见 `01_wholeboard_capture/weights.py`；
   本机实测在仓库根 `yoloe-26s-seg.pt`。
 - **中间产物一律落在工作目录 `data/N/`**，不落在 `steps/` 里。
-- ⑦ 的 API 走 OpenAI 兼容接口；本地默认 `http://127.0.0.1:8080/v1`、模型
-  `qwen3-8b`。⑧ 的引擎默认 `~/bin/tectonic`。
+- ⑥ 的 API 走 OpenAI 兼容接口；本地默认 `http://127.0.0.1:8080/v1`、模型
+  `qwen3-8b`。⑦ 的引擎默认 `~/bin/tectonic`。
 
 怎么跑见 `../运行手册.md`；环境、参数依据、坑与评测见 `../experience.md`。

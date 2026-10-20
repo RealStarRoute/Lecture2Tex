@@ -172,7 +172,7 @@ class Ctx:
         """解析输入路径。
 
         ⚠️ 这里踩过一个**会静默漏跑的**坑：`inputs` 里写相对路径时，一律按
-        「相对工作目录」拼，于是 `"steps/07_json_to_tex/prompts/notes.zh.txt"`
+        「相对工作目录」拼，于是 `"steps/06_json_to_tex/prompts/notes.zh.txt"`
         被拼成 `data/5/steps/...` —— 不存在 → 哈希恒为 MISSING →
         **改 prompt 完全不会让第⑥步失效**，而界面上显示「指纹未变，跳过」。
         产出是旧的、提示是绿的，最难查的一类 bug。
@@ -312,28 +312,28 @@ def build_steps() -> list[Step]:
 
     steps.append(Step(
         sid="7", name="JSON to TeX（带可点击时间戳）",
-        code=["steps/07_json_to_tex/json_to_tex.py",
-              "steps/07_json_to_tex/build_tex_boards.py",
-              "steps/07_json_to_tex/build_tex.py"],
-        inputs=["fuse.json", "@steps/07_json_to_tex/prompts/notes.zh.txt"],
+        code=["steps/06_json_to_tex/json_to_tex.py",
+              "steps/06_json_to_tex/build_tex_boards.py",
+              "steps/06_json_to_tex/build_tex.py"],
+        inputs=["fuse.json", "@steps/06_json_to_tex/prompts/notes.zh.txt"],
         from_steps=["5"],
         # 增量跑默认 --no-llm：不依赖 8080，结果可复现，便于判断「哪一步变了」。
         # 真正调 API 的完整链路走 run.sh（7/8 JSON to TeX）。
         params={"out": "notes.tex", "no_llm": True},
         outputs=["notes.tex", "tier1.json"],
-        cmds=lambda c: [([c.py, "-u", str(S / "07_json_to_tex/json_to_tex.py"),
+        cmds=lambda c: [([c.py, "-u", str(S / "06_json_to_tex/json_to_tex.py"),
                           str(c.workdir), "--out", str(c.workdir / "notes.tex"),
                           "--no-llm"], {})],
     ))
 
     steps.append(Step(
-        sid="8", name="TeX to PDF（本地编译）",
-        code=["steps/08_tex_to_pdf/tex_to_pdf.py"],
+        sid="8", name="Text to PDF（本地编译）",
+        code=["steps/07_tex_to_pdf/tex_to_pdf.py"],
         inputs=["notes.tex"],
         from_steps=["7"],
         params={"outdir": "build"},
         outputs=["build/notes.pdf"],
-        cmds=lambda c: [([c.py, "-u", str(S / "08_tex_to_pdf/tex_to_pdf.py"),
+        cmds=lambda c: [([c.py, "-u", str(S / "07_tex_to_pdf/tex_to_pdf.py"),
                           str(c.workdir / "notes.tex"),
                           "--outdir", str(c.workdir / "build")], {})],
     ))
@@ -471,8 +471,8 @@ def provenance(ctx: Ctx) -> dict:
         "py_executable": ctx.py,
         "platform": f"{platform.system()} {platform.release()}",
         "models": models,
-        "prompt_sha256": (sha256_file(S / "07_json_to_tex/prompts/notes.zh.txt")
-                          if (S / "07_json_to_tex/prompts/notes.zh.txt").exists() else None),
+        "prompt_sha256": (sha256_file(S / "06_json_to_tex/prompts/notes.zh.txt")
+                          if (S / "06_json_to_tex/prompts/notes.zh.txt").exists() else None),
     }
 
 

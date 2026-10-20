@@ -7,8 +7,8 @@
     第1列 00_env / 01_wholeboard_capture / 02_asr /（外部视频）
     第2列 03_ocr / 04_pictures
     第3列 05_refine（互证 + 嵌图）
-    第4列 07_json_to_tex
-    第5列 08_tex_to_pdf / 09_test（09 只被只读总线指到）
+    第4列 06_json_to_tex
+    第5列 07_tex_to_pdf / 08_test（09 只被只读总线指到）
 
 布线（保证不重叠、不穿盒子）
 --------------------------
@@ -34,25 +34,10 @@ import matplotlib.pyplot as plt
 from matplotlib import font_manager
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
-# 中文字体：本机装哪种就用哪种（WSL 常没有 droid，退到 Windows 字体也能读 /mnt/c）。
-CJK_CANDIDATES = [
-    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    "/mnt/c/Windows/Fonts/msyh.ttc",
-    "/mnt/c/Windows/Fonts/simhei.ttf",
-]
-CJK_FAMILY = "Droid Sans Fallback"
-for _cand in CJK_CANDIDATES:
-    if not Path(_cand).exists():
-        continue
-    try:
-        font_manager.fontManager.addfont(_cand)
-        CJK_FAMILY = font_manager.FontProperties(fname=_cand).get_name()
-        break
-    except Exception:
-        continue
-plt.rcParams["font.family"] = ["DejaVu Sans", CJK_FAMILY]
+CJK_FONT = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+if Path(CJK_FONT).exists():
+    font_manager.fontManager.addfont(CJK_FONT)
+plt.rcParams["font.family"] = ["DejaVu Sans", "Droid Sans Fallback"]
 plt.rcParams["axes.unicode_minus"] = False
 
 C_STEP, E_STEP = "#e3edfb", "#2f66ad"
@@ -71,8 +56,8 @@ COLUMNS = [
     (1, ["00_env", "01_wholeboard_capture", "02_asr", "__video__"]),
     (2, ["03_ocr", "04_pictures"]),
     (3, ["05_refine"]),
-    (4, ["07_json_to_tex"]),
-    (5, ["08_tex_to_pdf", "09_test"]),
+    (4, ["06_json_to_tex"]),
+    (5, ["07_tex_to_pdf", "08_test"]),
 ]
 COL_X = {1: 18.0, 2: 66.0, 3: 114.0, 4: 162.0, 5: 210.0}
 W, H = 24.0, 12.0          # 盒子宽高
@@ -88,9 +73,9 @@ SHORT = {
     "03_ocr": "整板 OCR",
     "04_pictures": "抽手绘图",
     "05_refine": "互证 + 按 ASR 嵌图",
-    "07_json_to_tex": "JSON to TeX（API）",
-    "08_tex_to_pdf": "TeX to PDF（本地编译）",
-    "09_test": "逐步骤评测（只读）",
+    "06_json_to_tex": "JSON to TeX（API）",
+    "07_tex_to_pdf": "Text to PDF（本地编译）",
+    "08_test": "逐步骤评测（只读）",
     "__video__": "原始视频（外部）",
 }
 
@@ -102,8 +87,8 @@ BUSES: list[tuple[str, list[str], str]] = [
     ("02_asr", ["05_refine"], "<V>/asr.json（讲解 + 时间戳）"),
     ("04_pictures", ["05_refine"],
      "<V>/pictures.json + pictures/fig_*.png"),
-    ("05_refine", ["07_json_to_tex"], "<V>/fuse.json"),
-    ("07_json_to_tex", ["08_tex_to_pdf"], "<V>/notes.tex"),
+    ("05_refine", ["06_json_to_tex"], "<V>/fuse.json"),
+    ("06_json_to_tex", ["07_tex_to_pdf"], "<V>/notes.tex"),
 ]
 
 COL_OF = {fid: c for c, fids in COLUMNS for fid in fids}
@@ -471,7 +456,7 @@ def draw(nodes, edges, out: Path) -> None:
         ("绿色：外部输入（用户给的视频）", E_EXT, "-"),
         ("灰色虚线：外部资源（00_env 负责就位）", GRAY, (0, (5, 4))),
         ("红色箭头：代码依赖（跨文件夹 import）", RED, "-"),
-        ("09_test 的只读引用按需求不连边，明细见下表", PURPLE, (0, (2, 3))),
+        ("08_test 的只读引用按需求不连边，明细见下表", PURPLE, (0, (2, 3))),
     ]
     for k, (text, color, ls) in enumerate(legend):
         y = 149.5 - (k // 3) * 4.6

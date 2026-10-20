@@ -32,11 +32,11 @@ API
 
 用法：
     # 看 prompt（不调模型）
-    python steps/07_json_to_tex/json_to_tex.py data/4 --dry-run
+    python steps/06_json_to_tex/json_to_tex.py data/4 --dry-run
     # 真跑（默认读 <V>/fuse.json，写 <V>/notes.tex）
-    python steps/07_json_to_tex/json_to_tex.py data/4
+    python steps/06_json_to_tex/json_to_tex.py data/4
     # 不调 API：确定性出稿（同样带可点击时间戳）
-    python steps/07_json_to_tex/json_to_tex.py data/4 --no-llm
+    python steps/06_json_to_tex/json_to_tex.py data/4 --no-llm
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent            # steps/07_json_to_tex
+HERE = Path(__file__).resolve().parent            # steps/06_json_to_tex
 ROOT = HERE.parents[1]                            # 仓库根目录
 
 
@@ -367,6 +367,189 @@ _ALIGN_ENVS = {
 # 实测把 `$a_n$` 整个吃掉过，所以下面每条都要求两侧是中文/标点。
 _FILLER_WORDS = ("这个这个", "就是说", "我们来看", "我们先看", "大家注意", "对不对",
                  "对吧", "是吧")
+
+
+_BARE_LATEX_HINT = re.compile(
+    r"\\(text|textbf|quad|cdots|varepsilon|forall|exists|leq|geq|frac|dfrac|"
+    r"lim|sup|inf|sum|prod|int|infty|mathbb|left|right|to)\b")
+_LINE_SKIP = ("\\section", "\\subsection", "\\paragraph", "\\begin{", "\\end{",
+              "%", "\\tstamp", "\\includegraphics", "\\item", "\\adjustbox",
+              "\\includegraphics", "\\[", "\\]")
+
+
+_MATHY = re.compile(r"[|_^=<>]")
+
+
+def _looks_bare_latex(line: str) -> bool:
+    r"""这一行是不是「板书 latex 混进正文」（模型偶尔原样抄板书）。
+
+    判据：先去掉行内数学 `$…$`，剩下部分若**还有反斜杠命令**且带数学符号
+    （`|_^=<>`）或数学命令，就认定是板书碎片。
+    这样「由 $\{a_n\}$ 收敛可得」这种正常句子不会被误判（数学都在 $ 里），
+    而 `|a_n| \le |a_n - a_{N+1}| + …` 这种裸式子一定被抓到
+    （实测它漏过一版只认 `\leq` 的判据，于是 `\le` 裸进正文报 Missing $）。
+    """
+    st = line.strip()
+    if not st or st.startswith(_LINE_SKIP):
+        return False
+    if st.count("$") % 2 == 1:
+        return False                     # 行内数学没闭合，先不动
+    if "\\[" in st or "$$" in st or "\\]" in st:
+        return False
+    outside = re.sub(r"\$[^$]*\$", "", st)
+    if "\\" not in outside:
+        return False
+    return bool(_MATHY.search(outside) or _BARE_LATEX_HINT.search(outside))
+
+
+_STRAY_DELIM_LINE = re.compile(r"^\s*(?:\$\$|\\\[|\\\])\s*$")
+
+
+def drop_stray_delims(t: str) -> str:
+    r"""删掉**单独占一行**的 `$$` / `\[` / `\]`。
+
+    实测模型会写：`$$` 换行 内容 换行 `$$`；一旦内容被守卫收进 adjustbox，
+    那个孤立的 `$$` 就悬空了 → "Missing $ inserted"。
+    """
+    if not t:
+        return t
+    return "\n".join(ln for ln in t.split("\n") if not _STRAY_DELIM_LINE.match(ln))
+
+
+_MATH_SYMS = ("varepsilon", "epsilon", "leq", "geq", "neq", "notin", "forall",
+              "exists", "infty", "rightarrow", "Rightarrow", "iff", "cdots",
+              "ldots", "pm", "mp", "times", "cdot", "subseteq", "subset",
+              "sum", "prod", "int", "sup", "inf", "to", "in", "lim")
+
+
+def _strip_scripts(t: str) -> str:
+    """去掉 `_{…}` / `^{…}`：降级成纯文本后这些上下标只会留下 `$_{m}$` 碎片。"""
+    for _ in range(3):                       # 处理嵌套
+        new = re.sub(r"[_^]\{[^{}]*\}", "", t)
+        if new == t:
+            break
+        t = new
+    return re.sub(r"[_^](?=[A-Za-z0-9])", " ", t)
+
+
+def _latex_to_plain(line: str) -> str:
+    r"""把一行板书 latex 还原成可读中文（丢掉排版命令，保留文字与符号）。
+
+    为什么不包成公式：板书行里常有裸中文（「即」「于是」），进了数学环境会被排成
+    数学字体 → 大量缺字形（实测 576 个）。剩下的只是模型没消化掉的板书碎片，
+    按纯文本引用最稳。
+
+    顺序：先去掉上下标 → 拆 `\text{}` → 清 `$` → 护住符号占位符 → 清其余命令
+    → 还原符号。数学符号提前用占位符保护，否则会在「清命令」那步被抹掉
+    （实测 ε、∃ 凭空消失）。
+    """
+    t = _strip_scripts(line)
+    t = re.sub(r"\\(?:text|textbf|textit|textrm|mathbf|mathrm)\{([^{}]*)\}", r"\1", t)
+    t = t.replace("$", "")
+    for cmd in _MATH_SYMS:
+        t = re.sub(r"\\" + cmd + r"(?![A-Za-z])", "\x00" + cmd + "\x00", t)
+    t = re.sub(r"\\[A-Za-z]+\*?", " ", t)
+    t = t.replace("\\{", "{").replace("\\}", "}")
+    t = re.sub(r"\x00([A-Za-z]+)\x00", lambda m: "$\\" + m.group(1) + "$", t)
+    return re.sub(r"\s+", " ", t).strip(" {})(")
+
+
+def fix_bare_latex(t: str) -> str:
+    r"""把混进正文的板书 latex 行收拢成一段**可读纯文本引用**。
+
+    ⑥ 的最后一道保险：模型没按规则改写、直接抄了板书时，与其让整篇编译挂掉
+    （文本模式下 `\{` → "Missing $ inserted"），不如丢掉排版、保留文字。
+    """
+    if not t:
+        return t
+    lines = drop_stray_delims(t).split("\n")
+    out: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if not buf:
+            return
+        plain = " ".join(p for p in (_latex_to_plain(x) for x in buf) if p)
+        buf.clear()
+        if plain:
+            out.append("\\begin{quote}\\small %s\\end{quote}" % (
+                row_tex({"text": plain, "is_latex": False}, verify=False)))
+
+    for ln in lines:
+        if _looks_bare_latex(ln):
+            buf.append(ln)
+            continue
+        flush()
+        out.append(ln)
+    flush()
+    return "\n".join(out)
+
+
+_SENT_SPLIT = re.compile(r"(?<=[。！？])")
+_SKIP_PREFIX = ("%", "\\section", "\\subsection", "\\paragraph", "\\begin{", "\\end{",
+                "\\includegraphics", "\\tstamp", "\\adjustbox", "\\[", "\\]", "$$",
+                "\\caption", "\\label")
+
+
+def add_sentence_marks(txt: str, seg: dict, clock=None) -> str:
+    r"""给每个句子前面加一个可点击的时间戳 `\tsmark{mm:ss}`。
+
+    时间怎么定：本节有 N 段讲稿（带真实时刻），正文有 M 句；按顺序把第 k 句
+    对到第 ``floor(k*N/M)`` 段讲稿的时刻——单调、稳定，且用的是真实 ASR 时间，
+    不是纯插值。
+
+    只处理**散文行**：跳过行间公式、环境起止、注释、图、以及已有的时间戳，免得
+    在数学里插标记把排版搞坏。
+    """
+    rows = [r for r in (seg.get("speech") or []) if isinstance(r.get("start"), (int, float))]
+    if not rows or not txt:
+        return txt
+
+    lines = txt.split("\n")
+    # 先数句（只在散文行里数），才能按比例分配时间
+    in_math = False
+    counts: list[int] = []
+    for ln in lines:
+        st = ln.strip()
+        if st.startswith("\\["):
+            in_math = True
+        if st.endswith("\\]"):
+            in_math = False
+            counts.append(0)
+            continue
+        if in_math or not st or st.startswith(_SKIP_PREFIX):
+            counts.append(0)
+            continue
+        counts.append(len([x for x in _SENT_SPLIT.split(st) if x.strip()]))
+
+    total = sum(counts)
+    if not total:
+        return txt
+    state = {"k": 0}
+
+    def mark() -> str:
+        idx = min(len(rows) - 1, int(state["k"] * len(rows) / total))
+        state["k"] += 1
+        t = rows[idx]["start"]
+        label = clock(t) if clock else ("%.0f" % t)
+        return "\\tsmark{%s}" % label
+
+    out: list[str] = []
+    in_math = False
+    for ln, n in zip(lines, counts):
+        st = ln.strip()
+        if st.startswith("\\["):
+            in_math = True
+        if in_math or not n:
+            if st.endswith("\\]"):
+                in_math = False
+            out.append(ln)
+            continue
+        if st.endswith("\\]"):
+            in_math = False
+        parts = [x for x in _SENT_SPLIT.split(ln) if x.strip()]
+        out.append(" ".join(mark() + p.strip() for p in parts))
+    return "\n".join(out)
 
 
 def strip_fillers(t: str) -> str:
@@ -847,7 +1030,7 @@ def main(argv=None) -> int:
     ap.add_argument("--provenance", default=None,
                     help="覆盖 PDF 页脚的出处文字（默认自动取 git commit + 时间）")
     ap.add_argument("--prompt-file", default=str(DEFAULT_PROMPT_FILE),
-                    help="prompt 文件（默认 steps/07_json_to_tex/prompts/notes.zh.txt）")
+                    help="prompt 文件（默认 steps/06_json_to_tex/prompts/notes.zh.txt）")
     ap.add_argument("--show-prompt", action="store_true",
                     help="只渲染并打印第一个片段的 prompt 就退出（不调模型）")
     ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")
@@ -903,7 +1086,7 @@ def main(argv=None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(src, encoding="utf-8")
         print("  ✅ 确定性出稿（未调 API）：%s (%d 行)" % (out, len(src.splitlines())))
-        print("  下一步：python steps/08_tex_to_pdf/tex_to_pdf.py %s" % out)
+        print("  下一步：python steps/07_tex_to_pdf/tex_to_pdf.py %s" % out)
         return 0
 
     system, user_template = load_prompt(args.prompt_file)
@@ -962,7 +1145,9 @@ def main(argv=None) -> int:
         txt = strip_fences(txt)
         txt = sanitize_llm_commands(txt)
         txt = sanitize_section_titles(txt)
-        txt = sanitize_stray_ampersands(fix_glyphs(txt))
+        # 字形替换 → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
+        txt = fix_bare_latex(strip_fillers(
+            sanitize_stray_ampersands(fix_glyphs(txt))))
         if seg.get("figures"):
             _parts = []
             for _g in seg["figures"]:
@@ -999,6 +1184,8 @@ def main(argv=None) -> int:
                  if cov["math_miss"] else ""))
         if not args.no_repair_formulas:
             txt, n_rep = repair_missing_formulas(seg, txt)
+            # 一句一个可点击时间戳（点一下把 mm:ss 复制到剪贴板）
+            txt = add_sentence_marks(txt, seg, fmt_clock)
             if n_rep:
                 print("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
         bodies.append((seg, txt))
@@ -1045,7 +1232,7 @@ def main(argv=None) -> int:
     print("  -> %s  (%d 行)" % (out.resolve(), len(src.splitlines())))
     if args.compile:
         print("  ⚠️ --compile 已废弃：编译请走 ⑧ tex_to_pdf")
-    print("  下一步：python steps/08_tex_to_pdf/tex_to_pdf.py %s" % out)
+    print("  下一步：python steps/07_tex_to_pdf/tex_to_pdf.py %s" % out)
     return 0
 
 

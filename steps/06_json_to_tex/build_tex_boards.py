@@ -30,8 +30,8 @@ r"""build_tex_boards.py —— ⑦ 的确定性构建：fuse.json → 带可点�
 硬切检测复用 `detect_cuts`，cuts.json 缓存约定也一致（有缓存就不重扫全片帧）。
 
 用法：
-    python steps/07_json_to_tex/build_tex_boards.py data/1 --video data/1/1.mp4
-    python steps/07_json_to_tex/build_tex_boards.py data/1 --compile   # 出稿后调 tectonic
+    python steps/06_json_to_tex/build_tex_boards.py data/1 --video data/1/1.mp4
+    python steps/06_json_to_tex/build_tex_boards.py data/1 --compile   # 出稿后调 tectonic
 """
 from __future__ import annotations
 
@@ -727,8 +727,11 @@ TS_MACROS = r"""\usepackage{hyperref}
     \colorbox{black!5}{\parbox[t]{.78\linewidth}{\footnotesize #2}}%
   \end{ocg}%
   \switchocg{ts-\thetsstamp}{%
-    \colorbox{blue!10}{\footnotesize\,\textcolor{blue!55!black}{#1}}\,}%
+    \colorbox{blue!10}{\footnotesize\,\,\textcolor{blue!55!black}{#1}}\,\,\,}%
 }
+\newcommand{\tsmark}[1]{%
+  \href{javascript:app.clipboard.setString('#1')}{%
+    \textcolor{blue!55!black}{\scriptsize[#1]}}\,\,}
 """
 
 

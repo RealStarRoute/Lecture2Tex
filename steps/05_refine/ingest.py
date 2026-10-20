@@ -358,7 +358,7 @@ def _ocr_text(d: dict) -> tuple[str, str | None]:
 
 
 def _dedupe_tile_regions(regions: list[dict]) -> list[dict]:
-    r"""tile 兜底区域去重（与 07_json_to_tex._dedupe_tiles 同一条规则）。
+    r"""tile 兜底区域去重（与 06_json_to_tex._dedupe_tiles 同一条规则）。
 
     board_ocr 的 hybrid 模式产出 spotting（语义分组主结果）和 tile（整板/宽条
     兜底框）两类区域；不去重的话同一内容会以两种质量进 fuse 两遍（实测

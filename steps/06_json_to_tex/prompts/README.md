@@ -4,7 +4,7 @@
 > **状态**：🟡 主链路已接入（2026-10-20）。公式保留率的历史值 40.3%（31/77）
 > 仍需复核；时间戳已改为**代码注入 + 可点击 OCG 层**，不再依赖模型。
 
-⑦ `steps/07_json_to_tex/json_to_tex.py` 的 system prompt 和 user prompt 模板**全部**在这个目录里。
+⑦ `steps/06_json_to_tex/json_to_tex.py` 的 system prompt 和 user prompt 模板**全部**在这个目录里。
 
 以前它们硬编码在 Python 源码里，现在抽出来了，你可以直接改。
 
@@ -205,10 +205,10 @@ request (16708 tokens) exceeds the available context size (8192 tokens), try inc
 
 ```bash
 # 只看第一节的 prompt（秒出，不调模型）
-python steps/07_json_to_tex/json_to_tex.py data/5 --show-prompt
+python steps/06_json_to_tex/json_to_tex.py data/5 --show-prompt
 
 # 看全部节（每节只在本地渲染，不调模型）
-python steps/07_json_to_tex/json_to_tex.py data/5 --dry-run
+python steps/06_json_to_tex/json_to_tex.py data/5 --dry-run
 ```
 
 `--dry-run` 会把每节的完整 prompt 写到 `data/N/llm_raw/seg_NN.prompt.txt`。
@@ -217,7 +217,7 @@ python steps/07_json_to_tex/json_to_tex.py data/5 --dry-run
 
 ```bash
 # 先起模型服务（见 experience.md §8）
-python steps/07_json_to_tex/json_to_tex.py data/5
+python steps/06_json_to_tex/json_to_tex.py data/5
 ```
 
 每次运行的**原始输出**都留在 `data/N/llm_raw/seg_NN.tex`，出问题可以逐节对比。
@@ -225,9 +225,9 @@ python steps/07_json_to_tex/json_to_tex.py data/5
 指定别的 prompt 文件（做 A/B 对比时用）：
 
 ```bash
-cp steps/07_json_to_tex/prompts/notes.zh.txt steps/07_json_to_tex/prompts/exp-a.txt
-$EDITOR steps/07_json_to_tex/prompts/exp-a.txt
-python steps/07_json_to_tex/json_to_tex.py data/5 --prompt-file steps/07_json_to_tex/prompts/exp-a.txt --out /tmp/a.tex
+cp steps/06_json_to_tex/prompts/notes.zh.txt steps/06_json_to_tex/prompts/exp-a.txt
+$EDITOR steps/06_json_to_tex/prompts/exp-a.txt
+python steps/06_json_to_tex/json_to_tex.py data/5 --prompt-file steps/06_json_to_tex/prompts/exp-a.txt --out /tmp/a.tex
 ```
 
 ---

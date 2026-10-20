@@ -84,9 +84,9 @@ else
 fi
 
 # prompt 文件（⑦ 从外部读，缺了直接跑不了）
-[ -f steps/07_json_to_tex/prompts/notes.zh.txt ] \
-  && ok "prompt 文件 steps/07_json_to_tex/prompts/notes.zh.txt" \
-  || bad "缺 steps/07_json_to_tex/prompts/notes.zh.txt —— ⑦ 会直接退出"
+[ -f steps/06_json_to_tex/prompts/notes.zh.txt ] \
+  && ok "prompt 文件 steps/06_json_to_tex/prompts/notes.zh.txt" \
+  || bad "缺 steps/06_json_to_tex/prompts/notes.zh.txt —— ⑦ 会直接退出"
 
 command -v ffmpeg >/dev/null || [ -x ~/.local/bin/ffmpeg ] \
   && ok "ffmpeg" || bad "缺 ffmpeg"
@@ -233,7 +233,7 @@ echo "  ── 成稿（纯本地）──"
 if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
    && [ -f "$BOARDS_DIR/asr.json" ]; then
   run_t "json_to_tex --no-llm（确定性出稿）" 600 "$TMP/bt.log" \
-    "$PY" $S/07_json_to_tex/json_to_tex.py "$BOARDS_DIR" \
+    "$PY" $S/06_json_to_tex/json_to_tex.py "$BOARDS_DIR" \
     --out "$TMP/n1.tex" --no-llm
 else
   skip "json_to_tex --no-llm（$BOARDS_DIR 缺 fuse.json / boards.json 等）"
@@ -273,12 +273,12 @@ if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
     if [ \$READY -ne 1 ]; then
       echo 'LLM 起不来（等了 180s）'; tail -5 '$TMP/llm.log'; kill \$LLM 2>/dev/null; exit 3
     fi
-    $PY $S/07_json_to_tex/json_to_tex.py '$BOARDS_DIR' --boards \
+    $PY $S/06_json_to_tex/json_to_tex.py '$BOARDS_DIR' --boards \
       --out '$TMP/n2.tex' --cuts '$CUTS' \
       --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
     RC=\$?
     if [ \$RC -eq 0 ]; then
-      $PY $S/08_tex_to_pdf/tex_to_pdf.py '$TMP/n2.tex' --outdir '$TMP/t2' >> '$TMP/pt.log' 2>&1
+      $PY $S/07_tex_to_pdf/tex_to_pdf.py '$TMP/n2.tex' --outdir '$TMP/t2' >> '$TMP/pt.log' 2>&1
       RC=\$?
     fi
     RC=\$?

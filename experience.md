@@ -1986,7 +1986,7 @@ $PY -u steps/05_refine/refine_lines.py $V --video $VID --prune 2>&1 | tee $V/log
 约 15 分钟。所以**算一次存下来，之后用 `--cuts` 复用**：
 
 ```bash
-$PY -u steps/07_json_to_tex/build_tex.py $V --out $V/notes.tex 2>&1 | tee $V/logs/build1.log
+$PY -u steps/06_json_to_tex/build_tex.py $V --out $V/notes.tex 2>&1 | tee $V/logs/build1.log
 ```
 
 `build_tex.py` **自己会把切点写进 `$V/cuts.json`**（它是算出切点的地方，是唯一真源），
@@ -2023,7 +2023,7 @@ CUTS=$($PY -c "import json;print(','.join(map(str,json.load(open('$V/cuts.json')
 ### 步骤 6 — 档 1：素材稿（确定性，不用 LLM）　⏱ 3 秒
 
 ```bash
-$PY -u steps/07_json_to_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" \
+$PY -u steps/06_json_to_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" \
   2>&1 | tail -30
 ```
 
@@ -2039,7 +2039,7 @@ $PY -u steps/07_json_to_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" \
 ### 步骤 7 — 档 2：本地 LLM 生成真笔记　⏱ 90 秒
 
 ```bash
-$PY -u steps/07_json_to_tex/json_to_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
+$PY -u steps/06_json_to_tex/json_to_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
   > $V/logs/build2.log 2>&1
 ```
 
@@ -2611,10 +2611,10 @@ python eval/repeat_tier2.py data/5 --runs 3 --context-noise 3
 ### 20.3 A/B 对比
 
 ```bash
-cp steps/07_json_to_tex/prompts/notes.zh.txt steps/07_json_to_tex/prompts/exp-a.txt
-$EDITOR steps/07_json_to_tex/prompts/exp-a.txt
+cp steps/06_json_to_tex/prompts/notes.zh.txt steps/06_json_to_tex/prompts/exp-a.txt
+$EDITOR steps/06_json_to_tex/prompts/exp-a.txt
 python eval/repeat_tier2.py data/5 --runs 3 --context-noise 3 \
-    --ab steps/07_json_to_tex/prompts/notes.zh.txt steps/07_json_to_tex/prompts/exp-a.txt
+    --ab steps/06_json_to_tex/prompts/notes.zh.txt steps/06_json_to_tex/prompts/exp-a.txt
 ```
 
 报告里给的是：
@@ -2714,7 +2714,7 @@ GID→Unicode 反查）。两条都是独立工程量，**不在当前迭代范�
 
 **已做的缓解**：PDF 页脚的出处行**刻意用纯 ASCII**（`commit xxx | offline build | 时间`），
 所以至少「这份 PDF 是哪版代码产的」还能被 grep 到 —— 见
-`steps/07_json_to_tex/build_tex.py::provenance_line()`。
+`steps/06_json_to_tex/build_tex.py::provenance_line()`。
 
 ---
 
@@ -2770,11 +2770,11 @@ echo "═══ 5/6 档1 ═══"
 # 有切点缓存就别重扫全片帧（这是本步唯一的慢环节）；
 # 没有的话 build_tex.py 会自己算，并把结果写进 $V/cuts.json
 if [ ! -f $V/cuts.json ]; then
-  $PY -u steps/07_json_to_tex/build_tex.py $V --out $V/notes.tex > $V/logs/build1.log 2>&1
+  $PY -u steps/06_json_to_tex/build_tex.py $V --out $V/notes.tex > $V/logs/build1.log 2>&1
   tail -4 $V/logs/build1.log
 fi
 CUTS=$($PY -c "import json;print(','.join(map(str,json.load(open('$V/cuts.json')))))")
-$PY -u steps/07_json_to_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" > $V/logs/build1.log 2>&1
+$PY -u steps/06_json_to_tex/build_tex.py $V --out $V/notes.tex --cuts "$CUTS" > $V/logs/build1.log 2>&1
 tail -3 $V/logs/build1.log
 # ⚠️ tectonic **不会自己建输出目录**，少了 mkdir 就会
 #    「error: output directory ... does not exist」而静默不出 PDF
@@ -2785,7 +2785,7 @@ $TECTONIC -X compile $V/notes.tex --outdir $V/build > $V/logs/tex1.log 2>&1 \
 
 echo "═══ 6/6 档2 ═══"
 mkdir -p $V/build2
-$PY -u steps/07_json_to_tex/json_to_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
+$PY -u steps/06_json_to_tex/json_to_tex.py $V --out $V/notes2.tex --cuts "$CUTS" --compile \
     > $V/logs/build2.log 2>&1
 tail -6 $V/logs/build2.log
 echo "✅ 成品: $V/build2/notes2.pdf"

@@ -52,19 +52,19 @@
       "implemented": true
     },
     {
-      "id": "07_json_to_tex",
+      "id": "06_json_to_tex",
       "role": "⑦ JSON to TeX：fuse.json → notes.tex（调 API；可点击时间戳）",
       "kind": "step",
       "implemented": true
     },
     {
-      "id": "08_tex_to_pdf",
-      "role": "⑧ TeX to PDF：本地编译 notes.tex → build/notes.pdf（零改动）",
+      "id": "07_tex_to_pdf",
+      "role": "⑧ Text to PDF：本地编译 notes.tex → build/notes.pdf（零改动）",
       "kind": "step",
       "implemented": true
     },
     {
-      "id": "09_test",
+      "id": "08_test",
       "role": "逐步骤评测（只读，不在 run.sh 里）",
       "kind": "opt",
       "implemented": false
@@ -141,7 +141,7 @@
     },
     {
       "src": "00_env",
-      "dst": "07_json_to_tex",
+      "dst": "06_json_to_tex",
       "files": [
         "~/llm/bin13/llama-b11382/llama-server（默认）",
         "TIER2_API（可选：--TEXapi）"
@@ -152,7 +152,7 @@
     },
     {
       "src": "00_env",
-      "dst": "08_tex_to_pdf",
+      "dst": "07_tex_to_pdf",
       "files": [
         "~/bin/tectonic"
       ],
@@ -236,7 +236,7 @@
     },
     {
       "src": "02_asr",
-      "dst": "09_test",
+      "dst": "08_test",
       "files": [
         "<V>/asr.json（只读）"
       ],
@@ -246,7 +246,7 @@
     },
     {
       "src": "03_ocr",
-      "dst": "09_test",
+      "dst": "08_test",
       "files": [
         "<V>/board_ocr/（只读）"
       ],
@@ -256,7 +256,7 @@
     },
     {
       "src": "05_refine",
-      "dst": "07_json_to_tex",
+      "dst": "06_json_to_tex",
       "files": [
         "<V>/fuse.json",
         "<V>/fuse.audit.json"
@@ -267,7 +267,7 @@
     },
     {
       "src": "05_refine",
-      "dst": "09_test",
+      "dst": "08_test",
       "files": [
         "<V>/fuse.json（只读）"
       ],
@@ -276,8 +276,8 @@
       "note": ""
     },
     {
-      "src": "07_json_to_tex",
-      "dst": "08_tex_to_pdf",
+      "src": "06_json_to_tex",
+      "dst": "07_tex_to_pdf",
       "files": [
         "<V>/notes.tex"
       ],
@@ -286,8 +286,8 @@
       "note": ""
     },
     {
-      "src": "07_json_to_tex",
-      "dst": "09_test",
+      "src": "06_json_to_tex",
+      "dst": "08_test",
       "files": [
         "<V>/notes.tex、<V>/tier1.json（只读）"
       ],
@@ -296,8 +296,8 @@
       "note": ""
     },
     {
-      "src": "08_tex_to_pdf",
-      "dst": "09_test",
+      "src": "07_tex_to_pdf",
+      "dst": "08_test",
       "files": [
         "<V>/build/notes.pdf（只读）"
       ],

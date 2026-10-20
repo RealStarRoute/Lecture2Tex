@@ -1,4 +1,4 @@
-# ⑦ JSON to TeX —— fuse.json → 带可点击时间戳的成品 TeX
+# ⑥ JSON to TeX —— fuse.json → 带可点击时间戳的成品 TeX
 
 > 路线图第 6 项（时间戳笔记）+ 第 7 项（调用 LLM 生成 tex）。
 > **状态：已接入默认链路（2026-10-20）。**
@@ -14,17 +14,17 @@
 3. 时间标签是**可点击的**：点一下在原处展开精确秒数、来源 id、时间质量；
    再点一下收起。
 
-这一步**只产出 .tex**。编译成 PDF 是 ⑧ 的事。
+这一步**只产出 .tex**。编译成 PDF 是 ⑦ 的事。
 
 ## 输入 / 输出
 
 | | |
 |---|---|
 | 输入 | `<V>/fuse.json` —— ⑤ 的互证成品（文本已纠正、已分节、图已按 ASR 时间插入） |
-| 输入 | `steps/07_json_to_tex/prompts/notes.zh.txt` —— prompt 模板 |
+| 输入 | `steps/06_json_to_tex/prompts/notes.zh.txt` —— prompt 模板 |
 | 输入 | 本地 `http://127.0.0.1:8080/v1`（默认 `qwen3-8b`）或 `TIER2_API` 云端 |
 | 输出 | `<V>/notes.tex` —— **成品 TeX**（带可点击时间戳） |
-| 输出 | `<V>/tier1.json` —— 调试/评测快照（不是 ⑧ 的必需输入） |
+| 输出 | `<V>/tier1.json` —— 调试/评测快照（不是 ⑦ 的必需输入） |
 | 输出 | `<V>/llm_raw/` —— 每节 prompt 与模型裸输出（调 prompt 第一现场） |
 
 ## 时间戳怎么做成「点一下弹出来」
@@ -63,25 +63,25 @@ source ~/ChallengeCup/env.sh
 cd ~/ChallengeCup/Lecture2Tex
 
 # 默认：本地 API（需要 8080 健康）
-$PY steps/07_json_to_tex/json_to_tex.py data/1
+$PY steps/06_json_to_tex/json_to_tex.py data/1
 
 # 云端 OpenAI 兼容端点
 TIER2_API=https://... TIER2_API_KEY=... TIER2_MODEL=GLM-4.6 \\
-  $PY steps/07_json_to_tex/json_to_tex.py data/1 --api "$TIER2_API" --model "$TIER2_MODEL"
+  $PY steps/06_json_to_tex/json_to_tex.py data/1 --api "$TIER2_API" --model "$TIER2_MODEL"
 
 # 不调 API：确定性出稿（同样带可点击时间戳，适合离线验收/对照）
 # 会对每个公式块试编译（约 30–60 s）；过不了的块降级成转义源码，
-# 保证 ⑧ 一定能出 PDF。
-$PY steps/07_json_to_tex/json_to_tex.py data/1 --no-llm
+# 保证 ⑦ 一定能出 PDF。
+$PY steps/06_json_to_tex/json_to_tex.py data/1 --no-llm
 
 # 调 prompt：只看第一节
-$PY steps/07_json_to_tex/json_to_tex.py data/1 --show-prompt
+$PY steps/06_json_to_tex/json_to_tex.py data/1 --show-prompt
 ```
 
 然后编译：
 
 ```bash
-$PY steps/08_tex_to_pdf/tex_to_pdf.py data/1
+$PY steps/07_tex_to_pdf/tex_to_pdf.py data/1
 ```
 
 ## API 失败/空输出怎么办
@@ -95,7 +95,7 @@ $PY steps/08_tex_to_pdf/tex_to_pdf.py data/1
 
 - **上游**：⑤ 已把 OCR/ASR 纠错、分节、图块时间都做好；本步不回读
   `boards.json` / `board_ocr/` / `asr.json` / `pictures.json`。
-- **下游**：⑧ 只做本地编译，**不改内容、不改格式**。所以本步是最后一次
+- **下游**：⑦ 只做本地编译，**不改内容、不改格式**。所以本步是最后一次
   动内容的地方，排版问题也应在这里修。
 - 旧的「档1 素材稿 / 档2 LLM」已合并：原 `build_tex_boards.py` 保留为
   确定性构建（`--no-llm`），原 `polish_tex.py` 的 LLM 逻辑就在

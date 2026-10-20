@@ -109,3 +109,64 @@ class SanitizeCommandsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class SentenceMarksTest(unittest.TestCase):
+    """一句一个时间戳：位置、可点击、不破坏排版。"""
+
+    def _seg(self):
+        return {
+            "label": 1,
+            "speech": [
+                {"start": 10.0, "end": 12.0, "text": "a"},
+                {"start": 100.0, "end": 105.0, "text": "b"},
+            ],
+        }
+
+    def test_marks_each_sentence(self):
+        from json_to_tex import add_sentence_marks
+        txt = "第一句。第二句！\n第三行没有句号\n"
+        out = add_sentence_marks(txt, self._seg(), lambda t: "%02d:%02d" % divmod(int(t), 60))
+        # 三个句子（最后一行没句号也算一句），按顺序对到两段讲稿的时刻
+        self.assertEqual(out.count("\\tsmark{"), 3, out)
+        self.assertIn("\\tsmark{00:10}", out)
+        self.assertIn("\\tsmark{01:40}", out)
+
+    def test_skips_math_and_structure(self):
+        from json_to_tex import add_sentence_marks
+        txt = "\\section{标题}\n\\[\nx = 1.\n\\]\n正文一句。\n"
+        out = add_sentence_marks(txt, self._seg(), lambda t: "%.0f" % t)
+        self.assertNotIn("\\tsmark", out.split("\\[")[0])       # 标题不加
+        self.assertEqual(out.count("\\tsmark{"), 1)             # 只正文那一句
+        self.assertIn("x = 1.", out)                            # 公式原样
+
+    def test_no_speech_is_noop(self):
+        from json_to_tex import add_sentence_marks
+        txt = "第一句。"
+        self.assertEqual(add_sentence_marks(txt, {"speech": []}, lambda t: "0"), txt)
+
+    def test_tsmark_macro_has_clipboard_js(self):
+        from build_tex_boards import TS_MACROS
+        self.assertIn("\\tsmark", TS_MACROS)
+        self.assertIn("app.clipboard.setString", TS_MACROS)
+
+
+class BareLatexTest(unittest.TestCase):
+    """板书写法抄进正文时的兜底。"""
+
+    def test_detects_bare_math_line(self):
+        from json_to_tex import _looks_bare_latex
+        self.assertTrue(_looks_bare_latex(r"|a_n| \le |a_n - a_{N+1}| + 1"))
+        self.assertTrue(_looks_bare_latex(r"\text{证：设 } \{a_n\} \text{ 为 Cauchy 列}"))
+
+    def test_keeps_normal_prose(self):
+        from json_to_tex import _looks_bare_latex
+        self.assertFalse(_looks_bare_latex(r"由 $\{a_n\}$ 收敛可得结论。"))
+        self.assertFalse(_looks_bare_latex("这里没有数学。"))
+
+    def test_plain_conversion_keeps_symbols(self):
+        from json_to_tex import _latex_to_plain
+        plain = _latex_to_plain(r"\lim_{n\to\infty} a_n \leq \varepsilon")
+        self.assertIn("lim", plain)
+        self.assertIn("varepsilon", plain)
+        self.assertNotIn("_{n", plain)
