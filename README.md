@@ -53,8 +53,8 @@
 | **3** | **OCR：整图 API / 本地可切换**（默认 API） | 🟡 `board_ocr.py` 已支持整图 API 与本地 PaddleOCR-VL，入口见 `run.sh` |
 | **4** | **ASR / turbo 性能比较** | ✅ **完成**：快 **2.7–3.5×**、显存省 2.3×、召回持平或更好 → **换 turbo**。🔴 另发现热词表 93.6% 被静默截断 |
 | **5** | **API 辅助的 OCR × ASR 互证互补算法** | ⬜ 待做（算法为主，LLM 只裁决歧义） |
-| **6** | **时间戳笔记** | 🟡 档1 有（时间桶覆盖 **90%**）；**档2 为 0——LLM 删光了** |
-| **7** | **调用 LLM 生成 tex、校验与编译** | 🟡 已跑通，**缺校验**；⚠️ 档2 公式保留率仅 **40.3%** |
+| **6** | **时间戳笔记** | 🟢 ⑦ 由代码注入（节时间条 + 时间锚点 + 图注），**点一下展开精确秒数/来源**；不依赖模型保留 |
+| **7** | **调用 LLM 生成 tex、校验与编译** | 🟢 ⑦ `json_to_tex.py` 调 API 出 tex；⑧ `text_to_pdf.py` 本地编译、零改动。公式仍靠确定性补录，未做符号校验 |
 | **8** | **建立自检评测算法**（5 项指标） | 🟡 **1/5**（只有公式保真率在算），见 `eval/README.md`；逐步骤评测留位 `steps/09_test/` |
 | **9** | **非 API 调用处的离线自检脚本** | ✅ **已有：12/12 通过** |
 | **10** | **前端网页版实现** | ⬜ 待做（⚠️ 合规边界待定） |
@@ -93,10 +93,10 @@
 | `steps/02_asr/` | ② 语音转写 | `asr_whisper.py`（+ `hotwords-default.txt`） |
 | `steps/03_ocr/` | ③ 板级 OCR（大型数学对象） | `board_ocr.py` → `board_regions.py` / `board_structure.py`（行级旧流程 `ocr_lines.py` 保留给历史数据） |
 | `steps/04_pictures/` | ④ 板书手绘图 | `extract_pictures.py` → `filter_pictures.py --prune`（链路第④步；板名显式传，时刻从 boards.json 带上） |
-| `steps/05_refine/` | ⑤ OCR×ASR 互证互补 | **L1–L4 已实现**：`fuse.json` + audit；旧精筛归档 `archive/refine_lines.py` |
-| `steps/06_assemble/` | ⑥ 按时间戳嵌入非文本图形 | **未实现**（占位） |
-| `steps/07_tier1_tex/` | ⑦ 档1 素材稿 | `build_tex_boards.py`（**板级**，链路默认；行级 `build_tex.py` 给历史数据） |
-| `steps/08_tier2_llm/` | ⑧ 档2 LLM 笔记 | `polish_tex.py --tier1`（只读档1 的 `tier1.json`）+ `prompts/` |
+| `steps/05_refine/` | ⑤ OCR×ASR 互证互补 **+ 按 ASR 嵌图** | **L1–L5 已实现**：`fuse.json`（含 figure 块）+ audit；旧精筛归档 `archive/refine_lines.py` |
+
+| `steps/07_json_to_tex/` | ⑦ JSON to TeX | `json_to_tex.py`：读 `fuse.json`，逐节调 API，输出带可点击时间戳的 `notes.tex` |
+| `steps/08_text_to_pdf/` | ⑧ Text to PDF | `text_to_pdf.py`：本地编译 `notes.tex` → `build/notes.pdf`，内容/格式零改动 |
 | `steps/09_test/` | 评测算法（**不在 `run.sh` 里**） | 针对各步骤建评测，只测性能、不干扰主流程 |
 
 **入口有三个**：
@@ -127,7 +127,7 @@
 | **`steps/01_wholeboard_capture/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
 | **`archive/`** | 🗄 已归档的早期探索代码 + `已清理的临时数据.md`（删掉了哪些 `data/` 子目录、为什么、能否重建） |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
-| **`eval/repeat_tier2.py`** | ⭐ **档1→档2 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `experience.md` §20 |
+| **`eval/repeat_tier2.py`** | ⭐ **prompt 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `experience.md` §20 |
 | **`eval/asr_terms.py`** | **ASR 术语召回评测**。⭐ 改 ASR 之前先跑它——`--hotwords` 把术语召回从 **25% 提到 98%** 就是靠它量出来的，见 `experience.md` §7.8 |
 | **`eval/README.md`** | ⭐ **5 个自检指标的现状、算法与口径**（公式保真率 / 证据溯源覆盖率 / 编译成功率 / 公式识别准确率 / 教学原子覆盖率）。**做第 8 项时先读它** |
 | `steps/00_env/test_env.py` | 环境配好后跑这个自检 |

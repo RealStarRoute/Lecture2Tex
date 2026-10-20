@@ -1,40 +1,42 @@
-r"""polish_tex.py —— 档 2：用本地 LLM 把「板书骨架 + 讲解原文」写成真笔记。
+r"""json_to_tex.py —— ⑦ JSON to TeX：fuse.json → 带可点击时间戳的成品 TeX。
 
-═══════════════════════════════════════════════════════════════════════
-档 2 补的是档 1 补不了的那一环
-═══════════════════════════════════════════════════════════════════════
-档 1（`build_tex.py`）产出的是**素材稿**：板书行原样列出，讲解原文贴在下面。
-它把「片段切分 + 几何排序 + 时间配对」这条骨架链路验证对了，但：
+这一步是本流程唯一「写内容」的环节，**调用 API**（默认本地 llama-server，
+也支持任意 OpenAI 兼容云端）。它逐节把 ⑤ 已经互证好的「板书 + 讲解 + 图」
+写成可读的讲义，然后由代码注入时间戳（不交给模型）。
 
-- 板书是碎片（`映射：` / `range` / `(2) x 的像 y`），不成句
-- 讲解是口语稿（"对不对""是吧"），不能直接读
-- **这两者都不含「这句话在笔记里该是哪一级标题」的信息**
+        fuse.json ──▶ 逐节 LLM（API）──▶ notes.tex（带可点击时间戳）
+                                    └── tier1.json（调试/评测快照）
 
-所以档 2 干的事只有一件：**逐片段把「板书 + 讲解」交给 LLM，让它写出一节
-真正的 LaTeX 笔记**（定义/定理环境、公式整理、口语删减、层级判断）。
+为什么还要 LLM
+==============
+fuse.json 里的板书是碎片（「映射：」/「range」/「(2) x 的像 y」），讲解是
+口语稿（「对不对」「是吧」），两者都不含「这句话该是哪一级标题」的信息。
+LLM 只负责写正文（定义/定理环境、公式整理、口语删减、层级判断）；
+秒数、来源 id、时间质量全部由代码从 fuse.json 读取后注入，模型不碰。
 
-═══════════════════════════════════════════════════════════════════════
-本机部署（实测）
-═══════════════════════════════════════════════════════════════════════
-llama.cpp b11382（**CUDA 13.4 版**，直接吃系统的 `/usr/local/cuda/lib64`，
-不需要那 594MB 的 cudart 包）+ Qwen3-8B-Q4_K_M（ModelScope 下载，6.15 MB/s）：
+确定性与兜底
+============
+- ``--no-llm``：完全跳过 API，用 build_tex_boards.build_document_fuse()
+  做确定性构建（同样带时间戳宏），适合离线验收 / 对照。
+- 单节 API 异常、超时或返回空：该节自动退回确定性构建，不静默缺节；
+  日志里会标出来，最终 notes.tex 始终完整。
+- 公式漏写：默认从板书补录（``--no-repair-formulas`` 可关）。
 
-    ~/llm/bin13/llama-b11382/llama-server \
-      -m ~/llm/models/Qwen3-8B-Q4_K_M.gguf \
-      --host 127.0.0.1 --port 8080 \
-      -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja
-
-实测：显存 5292/8151 MiB，**生成 ~58 t/s**（CPU 只有 6.9 t/s）。
-服务暴露 OpenAI 兼容接口 `/v1/chat/completions`，所以本脚本只用标准库调它，
-不依赖任何 SDK。
+API
+===
+默认 ``http://127.0.0.1:8080/v1``、模型 ``qwen3-8b``；``--api/--model/--api-key``
+或环境变量 ``TIER2_API / TIER2_MODEL / TIER2_API_KEY`` 可切到云端。
+本机 llama-server 是 **CUDA 12.8 构建**（驱动 573.24 只到 12.8），加载约 35 s，
+生成约 35.7 tok/s，常驻显存约 6.9 GB / 8 GB。服务暴露 OpenAI 兼容接口
+``/v1/chat/completions``，所以本脚本只用标准库 urllib，不依赖任何 SDK。
 
 用法：
     # 看 prompt（不调模型）
-    python steps/08_tier2_llm/polish_tex.py data/4 --dry-run
-    # 真跑
-    python steps/08_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex
-    # 跑完自动编译验证
-    python steps/08_tier2_llm/polish_tex.py data/4 --out data/4/notes2.tex --compile
+    python steps/07_json_to_tex/json_to_tex.py data/4 --dry-run
+    # 真跑（默认读 <V>/fuse.json，写 <V>/notes.tex）
+    python steps/07_json_to_tex/json_to_tex.py data/4
+    # 不调 API：确定性出稿（同样带可点击时间戳）
+    python steps/07_json_to_tex/json_to_tex.py data/4 --no-llm
 """
 from __future__ import annotations
 
@@ -48,7 +50,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent            # steps/08_tier2_llm
+HERE = Path(__file__).resolve().parent            # steps/07_json_to_tex
 ROOT = HERE.parents[1]                            # 仓库根目录
 
 
@@ -66,13 +68,14 @@ def find_tectonic() -> str:
 
 # 档1 的 build_tex.py 是上一个流程（07_tier1_tex），跨文件夹 import。
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(ROOT / "steps" / "07_tier1_tex"))
 from build_tex import (  # noqa: E402
     assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
 )
 from build_tex_boards import (  # noqa: E402
-    assign_board_segments, fit_width, fix_glyphs, load_board_rows, row_tex,
-    split_long_rows,
+    TS_MACROS, _fuse_block_tex, assign_board_segments, block_anchor_line,
+    build_document_fuse, enrich_tier1, fit_width, fix_glyphs, fmt_clock,
+    fmt_span, load_board_rows, row_tex, section_time_line, split_long_rows,
+    tstamp,
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -558,6 +561,7 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \sloppy
 \geometry{margin=2.5cm}
 \usepackage{xcolor}
+%(ts_macros)s
 \usepackage{fancyhdr}
 \pagestyle{fancy}
 \fancyhf{}
@@ -659,13 +663,22 @@ def load_segments_boards(data_dir, cuts=None):
     return segs, asr
 
 
-def load_segments_tier1(path):
-    """档2 的唯一正式入口：只读档1 的 tier1.json，不再回读上游。"""
-    p = Path(path)
-    doc = json.loads(p.read_text(encoding="utf-8"))
+def load_segments_tier1(path_or_doc):
+    """把 fuse/tier1 的 sections 转成逐节生成用的 segs。
+
+    path_or_doc 可以是 tier1.json 的路径，也可以已经是内存里的 dict
+    （⑦ 直接从 fuse.json 调 enrich_tier1 得到，不再落中间文件）。
+    """
+    if isinstance(path_or_doc, dict):
+        doc = path_or_doc
+        label = "fuse.json"
+    else:
+        p = Path(path_or_doc)
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        label = str(p)
     sections = doc.get("sections") or []
     if not sections:
-        raise SystemExit("❌ %s 里没有 sections" % p)
+        raise SystemExit("❌ %s 里没有 sections" % label)
     segs: list[dict] = []
     asr: list[dict] = []
     for sec in sections:
@@ -697,6 +710,7 @@ def load_segments_tier1(path):
                               "src": b.get("src", "")})
         segs.append({
             "label": sec.get("id", len(segs) + 1),
+            "blocks": sec.get("blocks") or [],
             "prev_title": sec.get("prev_title"),
             "next_title": sec.get("next_title"),
             "gap_before": sec.get("gap_before"),
@@ -714,59 +728,132 @@ def load_segments_tier1(path):
                   "duration": float((doc.get("meta") or {}).get("duration") or 0.0)}
 
 
+def load_segments_fuse(fuse_path):
+    """⑦ 的正式入口：直接吃 ⑤ 的 fuse.json（不要求先落 tier1.json）。"""
+    p = Path(fuse_path)
+    fuse = json.loads(p.read_text(encoding="utf-8"))
+    sections = fuse.get("sections") or []
+    if not sections:
+        raise SystemExit("❌ %s 里没有 sections" % p)
+    meta = dict(fuse.get("meta") or {})
+    meta["source"] = "fuse.json"
+    tier1 = enrich_tier1(sections, meta)
+    segs, asr = load_segments_tier1(tier1)
+    for seg, sec in zip(segs, tier1.get("sections") or []):
+        seg["_section"] = sec
+    return segs, asr, tier1, fuse
+
+
+def _fallback_section_tex(seg: dict, verify: bool = True) -> str:
+    """API 失败时的确定性兜底：本节按 fuse 的块原样排出，不丢内容。
+
+    ``verify=True`` 会让每个公式块先用 tectonic 试编译；过不了的降级成
+    转义源码。兜底路径本来就不追求排版，**整篇能编译**更重要。
+    """
+    sec = seg.get("_section") or {}
+    title = str(sec.get("title") or ("第 %s 节" % seg.get("label")))
+    parts = [r"\section{%s}" % ocrmix_to_tex(fix_glyphs(title))]
+    for b in sec.get("blocks") or []:
+        if not isinstance(b, dict):
+            continue
+        body = _fuse_block_tex(b, verify_formulas=verify)
+        if body:
+            parts.append(body)
+    if len(parts) == 1:
+        parts.append(r"\textit{\small\color{gray}（本节没有可排的内容）}")
+    return "\n\n".join(parts)
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="档 2：LLM 把素材稿写成真笔记")
+    ap = argparse.ArgumentParser(
+        description="⑦ JSON to TeX：fuse.json → 带可点击时间戳的 notes.tex（调用 API）")
     ap.add_argument("data_dir")
-    ap.add_argument("--out", default=None)
+    ap.add_argument("--out", default=None,
+                    help="输出 .tex（默认 <data_dir>/notes.tex）")
+    ap.add_argument("--fuse", default=None,
+                    help="⑤ 的 fuse.json（默认 <data_dir>/fuse.json）")
+    ap.add_argument("--tier1", default=None,
+                    help="旧入口：直接读 tier1.json（默认不用）")
+    ap.add_argument("--no-llm", action="store_true",
+                    help="不调 API，直接用确定性构建出 notes.tex（离线/调试）")
     ap.add_argument("--api", default="http://127.0.0.1:8080/v1",
                     help="OpenAI 兼容接口的基地址")
     ap.add_argument("--model", default="qwen3-8b")
     ap.add_argument("--api-key", default=None,
-                    help="云端 OpenAI 兼容端点的 Bearer key；默认读环境变量 "
-                         "TIER2_API_KEY / OPENAI_API_KEY（本地 llama-server 不用给）")
-    ap.add_argument("--cuts", default=None, help="切点秒数，逗号分隔")
-    ap.add_argument("--tier1", default=None,
-                    help="档1 的结构化素材稿（默认 <data_dir>/tier1.json；存在就优先）")
+                    help="云端 Bearer key；默认读 TIER2_API_KEY / OPENAI_API_KEY"
+                         "（本地 llama-server 不用给）")
+    ap.add_argument("--cuts", default=None, help="旧链路：切点秒数，逗号分隔")
     ap.add_argument("--merge-gap", type=float, default=60.0)
     ap.add_argument("--boards", action="store_true",
-                    help="旧板级输入（boards.json + board_ocr/）；正常链路请用 tier1.json")
+                    help="旧链路：boards.json + board_ocr/（正常请用 fuse.json）")
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.2)
     ap.add_argument("--title", default=None)
     ap.add_argument("--provenance", default=None,
                     help="覆盖 PDF 页脚的出处文字（默认自动取 git commit + 时间）")
     ap.add_argument("--prompt-file", default=str(DEFAULT_PROMPT_FILE),
-                    help="prompt 文件（默认 steps/08_tier2_llm/prompts/notes.zh.txt）")
+                    help="prompt 文件（默认 steps/07_json_to_tex/prompts/notes.zh.txt）")
     ap.add_argument("--show-prompt", action="store_true",
-                    help="只渲染并打印第一个片段的 prompt 就退出（调 prompt 用，不调模型）")
+                    help="只渲染并打印第一个片段的 prompt 就退出（不调模型）")
     ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")
-    ap.add_argument("--compile", action="store_true", help="跑完调 tectonic 编译")
+    ap.add_argument("--compile", action="store_true",
+                    help="已废弃：编译归 ⑧ text_to_pdf（这里只提示）")
     ap.add_argument("--no-repair-formulas", action="store_true",
                     help="不补录 LLM 漏写的板书公式（默认会补）")
     args = ap.parse_args(argv)
-    _api_key = args.api_key or os.environ.get("TIER2_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    _api_key = (args.api_key or os.environ.get("TIER2_API_KEY")
+                or os.environ.get("OPENAI_API_KEY"))
 
     d = Path(args.data_dir)
     cuts = None
     if args.cuts:
         cuts = [float(x) for x in args.cuts.split(",") if x.strip()]
-    tier1_path = Path(args.tier1) if args.tier1 else (d / "tier1.json")
-    if args.tier1 or (not args.boards and tier1_path.exists()):
-        if not tier1_path.exists():
-            print("  ❌ 找不到档1 的 tier1.json：%s" % tier1_path,
+
+    fuse_doc = None
+    tier1_doc = None
+    if args.tier1:
+        tier1_path = Path(args.tier1)
+        segs, asr = load_segments_tier1(tier1_path)
+        tier1_doc = json.loads(tier1_path.read_text(encoding="utf-8"))
+        print("输入   : %s（tier1.json，旧入口）" % tier1_path)
+    else:
+        fuse_path = Path(args.fuse) if args.fuse else (d / "fuse.json")
+        if fuse_path.exists() and not args.boards:
+            segs, asr, tier1_doc, fuse_doc = load_segments_fuse(fuse_path)
+            # 中间快照：07 的调试/评测仍可以看 tier1.json，但**不再是必需输入**
+            (d / "tier1.json").write_text(
+                json.dumps(tier1_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            print("输入   : %s（⑤ 互证成品）" % fuse_path)
+        elif args.boards:
+            segs, asr = load_segments_boards(args.data_dir, cuts=cuts)
+            print("输入   : 旧板级路径（boards.json + board_ocr/）")
+        else:
+            print("  ❌ 找不到 fuse.json：%s（先跑 05_refine）" % fuse_path,
                   file=sys.stderr)
             return 2
-        segs, asr = load_segments_tier1(tier1_path)
-        print("输入   : %s（档1 结构化素材稿）" % tier1_path)
-    elif args.boards:
-        segs, asr = load_segments_boards(args.data_dir, cuts=cuts)
-    else:
-        segs, asr = load_segments(args.data_dir, cuts=cuts,
-                                  merge_gap=args.merge_gap)
+
+    title = args.title or "高等数学讲义（%s）" % d.name
+    title = ocrmix_to_tex(title)
+    out = Path(args.out) if args.out else (d / "notes.tex")
+
+    # --no-llm：完全确定性出稿（不需要 8080）。时间戳同样可点。
+    if args.no_llm:
+        if fuse_doc is None:
+            print("  ❌ --no-llm 需要 fuse.json（旧 tier1/board 路径不含原文块）",
+                  file=sys.stderr)
+            return 2
+        src = build_document_fuse(fuse_doc, title,
+                                  provenance=provenance_line(args.provenance),
+                                  verify_formulas=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(src, encoding="utf-8")
+        print("  ✅ 确定性出稿（未调 API）：%s (%d 行)" % (out, len(src.splitlines())))
+        print("  下一步：python steps/08_text_to_pdf/text_to_pdf.py %s" % out)
+        return 0
 
     system, user_template = load_prompt(args.prompt_file)
     print("=" * 70)
-    print("档 2：%d 个片段 -> %s" % (len(segs), args.api))
+    print("⑦ JSON to TeX：%d 节 -> %s" % (len(segs), args.api))
     print("prompt : %s" % args.prompt_file)
     print("         system %d 字 / user 模板 %d 字"
           % (len(system), len(user_template)))
@@ -774,8 +861,6 @@ def main(argv=None) -> int:
     raw_dir = d / "llm_raw"
     raw_dir.mkdir(exist_ok=True)
 
-    # --show-prompt：只渲染第一个片段的 prompt 就退出。
-    # 调 prompt 时用这个，秒出，不用等模型、也不用跑完整片。
     if args.show_prompt:
         seg = segs[0]
         print("─" * 70)
@@ -810,24 +895,28 @@ def main(argv=None) -> int:
         t0 = time.time()
         print("\n片段 %d  t=%.0f--%.0fs  (%d 行板书) 生成中…"
               % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])), flush=True)
-        txt, usage = chat(args.api, args.model, system, prompt,
-                          max_tokens=args.max_tokens,
-                          temperature=args.temperature,
-                          api_key=_api_key)
+        try:
+            txt, usage = chat(args.api, args.model, system, prompt,
+                              max_tokens=args.max_tokens,
+                              temperature=args.temperature,
+                              api_key=_api_key)
+        except Exception as exc:                       # noqa: BLE001
+            print("      ❌ API 失败：%s；本节改用确定性兜底" % exc)
+            bodies.append((seg, _fallback_section_tex(seg)))
+            continue
         txt = strip_fences(txt)
         txt = sanitize_llm_commands(txt)
         txt = sanitize_section_titles(txt)
-        # 和档1 同一套排版保障：圈号换成可显示写法、过宽的行间公式缩进版心
-        # ⚠️ 整节不做 fit_width：模型的 \$\$…\$\$ 配对不稳，正则可能跨段匹配，
-        #    把散文裹进 $\displaystyle…$ 里（实测 notes_polished.tex:289 Missing $）。
-        #    整节只做字形替换；超宽公式由补录路径单独收宽。
         txt = sanitize_stray_ampersands(fix_glyphs(txt))
-        # ⑥ 插进来的裁片：确定性排版（居中+限宽高+图注），不经模型，
-        # 保证图和路径不会被改写掉。
         if seg.get("figures"):
             _parts = []
             for _g in seg["figures"]:
                 _cap = ocrmix_to_tex(_g.get("text") or "")
+                _t = _g.get("t")
+                if isinstance(_t, (int, float)):
+                    _cap = (_cap + " " + tstamp(
+                        fmt_clock(_t),
+                        "图 · %s · %s" % (fmt_span(_t, _t), _g.get("src") or "figure")))
                 _parts.append("\\begin{center}")
                 _parts.append(
                     "\\includegraphics[width=.78\\linewidth,"
@@ -836,12 +925,10 @@ def main(argv=None) -> int:
                     _parts.append("\\\\[2pt]{\\small %s}" % _cap)
                 _parts.append("\\end{center}")
             txt = (txt.rstrip() + "\n\n" + "\n".join(_parts)).strip()
-        # ⚠️ 空输出原来会被当成成功：coverage 全 miss、日志显示"中文2-gram 0%"，
-        #    但空串照样 append 进 bodies，最终文档**静默少一节**。
-        #    这是实测"同一输入 71% -> 0%"最可能的真相。直接当失败处理。
         if not txt.strip():
             print("      ❌ 片段 %d 返回空内容（模型拒答或接口异常），"
-                  "本节会缺失" % seg["label"])
+                  "本节改用确定性兜底" % seg["label"])
+            bodies.append((seg, _fallback_section_tex(seg)))
             empty_segs.append(seg["label"])
             continue
         (raw_dir / ("seg_%02d.tex" % seg["label"])).write_text(txt, encoding="utf-8")
@@ -862,27 +949,34 @@ def main(argv=None) -> int:
         bodies.append((seg, txt))
 
     if empty_segs:
-        print("\n  ⚠️ 有 %d 个片段输出为空：%s（这些节会缺失）"
+        print("\n  ⚠️ 有 %d 个片段输出为空：%s（已用确定性兜底）"
               % (len(empty_segs), empty_segs))
 
     if args.dry_run:
         return 0
 
-    title = args.title or "高等数学 2.0 · 第一讲（%s）" % d.name
-    # 工作目录名常带下划线（math_cases_1018）；直接进 \title{} 会触发
-    # “Missing $ inserted”。统一走混排转换。
-    title = ocrmix_to_tex(title)
-    out = Path(args.out) if args.out else (d / "notes2.tex")
     L = [PREAMBLE % {"title": title,
-                     "author": "档 2：%s 生成" % args.model,
-                     "provenance": provenance_line(args.provenance)}]
+                     "author": "⑦ JSON to TeX：%s 生成" % args.model,
+                     "provenance": provenance_line(args.provenance),
+                     "ts_macros": TS_MACROS}]
+    L.append(r"\noindent\colorbox{yellow!20}{\parbox{\dimexpr\linewidth-2\fboxsep}{"
+             r"\small\textbf{时间戳用法：}蓝色时间标签点一下，会在原处展开"
+             r"精确秒数、来源 id 与时间质量；再点一下收起。}}")
+    L.append("")
     for seg, body in bodies:
-        # section 标题由模型在第一行给出（脚本加时间戳当标题很难看，
-        # 而且"这一节讲什么"只有模型知道）
+        sec = seg.get("_section") or {}
+        _chip = section_time_line(sec) if sec else ""
+        if _chip:
+            L.append(_chip)
         L.append(body)
         L.append("")
+        _anchors = block_anchor_line(sec) if sec else ""
+        if _anchors:
+            L.append(_anchors)
+            L.append("")
     L.append(r"\end{document}")
     src = "\n".join(L) + "\n"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(src, encoding="utf-8")
 
     print()
@@ -894,36 +988,9 @@ def main(argv=None) -> int:
     else:
         print("  ✅ 结构校验通过（$ 成对 / {} 配平 / 环境配对）")
     print("  -> %s  (%d 行)" % (out.resolve(), len(src.splitlines())))
-
     if args.compile:
-        import subprocess
-        bd = d / "build2"
-        bd.mkdir(exist_ok=True)
-        print("\n  编译…")
-        tex_engine = find_tectonic()
-        print("  引擎: %s" % tex_engine)
-        try:
-            r = subprocess.run([tex_engine, "-X", "compile", str(out),
-                                "--outdir", str(bd), "--keep-logs"],
-                               capture_output=True, text=True, timeout=600)
-        except subprocess.TimeoutExpired:
-            print("  ⚠️ 编译超时；notes_polished.tex 已生成，可稍后手动重跑")
-            return 0
-        except OSError as exc:
-            print("  ⚠️ tectonic 启动失败：%s；notes_polished.tex 已生成" % exc)
-            return 0
-        log = bd / (out.stem + ".log")
-        print("  tectonic 退出码 %d" % r.returncode)
-        if log.exists():
-            import re as _re
-            bad = [ln for ln in log.read_text(errors="ignore").splitlines()
-                   if _re.match(r"^!", ln)]
-            print("  错误 %d 条" % len(bad))
-            for ln in bad[:8]:
-                print("    %s" % ln)
-        pdf = bd / (out.stem + ".pdf")
-        if pdf.exists():
-            print("  ✅ -> %s (%.1f KB)" % (pdf, pdf.stat().st_size / 1024))
+        print("  ⚠️ --compile 已废弃：编译请走 ⑧ text_to_pdf")
+    print("  下一步：python steps/08_text_to_pdf/text_to_pdf.py %s" % out)
     return 0
 
 

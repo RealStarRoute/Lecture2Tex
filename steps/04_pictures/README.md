@@ -8,16 +8,16 @@
 > 板级适配：来源板记进 `source_image` 字段、boards.json 的 `t_start`/`t_done`
 > 联结进每条记录（extract 的自动发现只认旧 board_state_N 命名，板图由 run.sh
 > 显式传；文字擦除吃 ③ 的 ocr.json）。
-> **插图已独立为 ⑥ `steps/06_assemble/`（按时间戳嵌入非文本图形，未实现，占位）**；
-> 本目录的 `emit_figures.py` 随重排移除（实现存 git 208d754，含幂等插入与
-> t_picked 对齐链，实现 ⑥ 时直接参考）。
+> **插图嵌进笔记已并入 ⑤ `steps/05_refine/figures.py`**（2026-10-20）：
+> ④ 只负责产出 `pictures.json` + `pictures/fig_*.png`；⑤ 在互证时把图按
+> 「所在板 → 板窗口内重叠最多的 ASR 单元」落到节，再写进 `fuse.json` 的
+> figure 块。**时间以 ASR 为主**；没有语音时才退到板的 `t_done`，再退到
+> 图片自身时间，最后进附录。
 > `includegraphics` vs `tikz` 对比结论：**插位图，别用 tikz**（见下方「⭐ 实测对比」）。
 
-> ⚠️ **一个已知的未闭环点（如实写清，留给 ⑥）**：`t_picked` 在 pictures.json 里
-> 仍是 None（行级时代字段）；**板级时代 ⑥ 应改用 `source_image` 联结
-> boards.json 的 t_start/t_done**（本步已把这对时刻写进每条记录，映射不再是
-> 问题）。
-> emit 是降级设计：有时刻 → 按片段时间窗内联；没有 → 附文末并打印警告。
+> ⚠️ **时间口径**：`t_picked` 仍是行级时代字段、通常为 None；⑤ 不依赖它，
+> 而是用 `source_image` 联结 boards.json 的 `t_start/t_done`，再在该窗口里
+> 找重叠最多的 ASR 单元。图的时间不准时，以 ASR 单元起点为准。
 
 ## ⭐ 筛选手绘图（`filter_pictures.py`，已就位）
 

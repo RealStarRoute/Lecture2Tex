@@ -16,11 +16,11 @@
 | 4 | `mobileclip2_b.ts` | 253 M | ① YOLOE `set_classes()` 的文本编码器 | **仓库根** | ultralytics 自动 |
 | 5 | `paddlepaddle-gpu` + `paddleocr`（DBNet 行检测） | **1.4 G + 0.2 G** | ① 行检测 | `~/venvs/paddle_det/`（独立 venv） | **paddle 官方 cu130 源（必须绕过代理）** |
 | 5b | `PP-OCRv5_mobile_det` 模型本身 | ~100 M | ① 行检测 | paddle 缓存目录 | paddleocr 首次运行时自动下 |
-| 6 | **`Qwen3-8B-Q4_K_M.gguf`** | **4.7 G** | ⑥ 档2 本地 LLM | `~/llm/models/` | **ModelScope**（HF 通道实测不可用） |
-| 7 | llama.cpp（CUDA 13.4 构建） | 152 M | ⑥ 档2 起服务 | `~/llm/bin13/` | GitHub Releases |
-| 8 | tectonic + 宏包/字体缓存 | ~20 M + 缓存 | ⑤⑥ 编译 TeX | `~/bin/tectonic`（也认 `/tmp/tectonic`） | GitHub Releases |
+| 6 | **`Qwen3-8B-Q4_K_M.gguf`** | **4.7 G** | ⑦ 本地 LLM | `~/llm/models/` | **ModelScope**（HF 通道实测不可用） |
+| 7 | llama.cpp（**CUDA 12.8 构建**；目录名仍叫 `bin13`） | 152 M | ⑦ 起服务 | `~/llm/bin13/` | GitHub Releases |
+| 8 | tectonic + 宏包/字体缓存 | ~20 M + 缓存 | ⑧ 编译 TeX（⑦ 的 `--compile` 也会用） | `~/bin/tectonic`（也认 `/tmp/tectonic`） | GitHub Releases |
 
-**全下完约 10 GB。** 只有第 6 项（LLM）是大头，且**只有档 2 用得到** ——
+**全下完约 10 GB。** 只有第 6 项（LLM）是大头，且**只有 ⑦ 用得到** ——
 只跑 ①–⑤ 出素材稿的话可以先不下。
 
 ## 显存预算（实测，本机 8151 MiB）
@@ -32,18 +32,18 @@
 | ① 抽板书行（YOLOE + DBNet） | **7110 MiB** | 跑 `data/5` 全片时 `nvidia-smi` 采 8 次，稳定在 7110 |
 | ② ASR（faster-whisper large-v3-turbo） | **2260 MiB** | 2026-10-10 在 `data/4` 实测峰值（large-v3 是 5236） |
 | ③ 板书行 OCR（PaddleOCR-VL） | ~2 GB | 同上；权重 1.82 GB |
-| ⑥ 档2（llama-server + Qwen3-8B-Q4_K_M） | **5292 MiB** | 见 `experience.md` §8.2 |
+| ⑦（llama-server + Qwen3-8B-Q4_K_M） | **~6928 MiB** | 见 `experience.md` §8.2 |
 
-**为什么这不是「建议」而是硬约束**：第①步要 7110 MiB，档2 的服务要 5292 MiB，
+**为什么这不是「建议」而是硬约束**：第①步要 7110 MiB，⑦ 的服务要约 6928 MiB，
 加起来 12402 MiB —— **比 8151 MiB 多出 4251 MiB，物理上不可能共存**。
 所以：
 
-* 跑完档2 **一定要把 llama-server 停掉**，否则下一次跑第①步必 OOM。
+* 跑完 ⑦ **一定要把 llama-server 停掉**，否则下一次跑第①步必 OOM。
   `run.sh` 现在会在自己拉起的场合自动关（见文件顶部 trap），
   但**手动起的服务它不管** —— 手动起就手动 `pkill -x llama-server`。
 * `pkill` **必须带 `-x`**（精确匹配进程名）。不带 `-x` 的写法会误伤命令行里
   含这个字符串的其它进程，本项目已经踩过。
-* 直接跑档2 的脚本（`polish_tex.py`）**不负责起停服务**，它假定服务已经在跑。
+* 直接跑 ⑦ 的脚本（`json_to_tex.py`）**不负责起停服务**，它假定服务已经在跑。
 
 ## 可选：云端 API（默认不用，用户显式开启）
 
@@ -173,15 +173,17 @@ $HOME/miniconda3/envs/20260930/bin/python -m venv ~/venvs/paddle_det
 > ⚠️ 直接 `curl` 这个源会拿到 `HTTP 200` + **0 字节**（BAIDU_WAF 挡成空 HTML 页），
 > 看着像"文件不存在"。别被骗 —— 用 pip 并加 `--proxy ""`。
 
-### 6–7. 本地 LLM（⑥ 档2）—— 唯一需要显式下载的「LLM」
+### 6–7. 本地 LLM（⑦）—— 唯一需要显式下载的「LLM」
 
 ```bash
 mkdir -p ~/llm/models && cd ~/llm
 
-# llama.cpp：选 cuda-13.4 版（12.8 版要 libcudart.so.12，系统里没有）
-curl -L -o llama13.tar.gz \
-  https://github.com/ggml-org/llama.cpp/releases/download/b11382/llama-b11382-bin-ubuntu-cuda-13.4-x64.tar.gz
-mkdir -p bin13 && tar -xzf llama13.tar.gz -C bin13
+# llama.cpp：**必须选 cuda-12.8 版**。本机驱动 573.24 只到 CUDA 12.8，
+# 13.4 构建会报 libcudart.so.13 找不到。另需配套的 cudart-...-cuda-12.8 包
+# （提供 libcudart.so.12 / libcublas.so.12 / libcublasLt.so.12）。
+curl -L -o llama12.tar.gz \
+  https://github.com/ggml-org/llama.cpp/releases/download/b11382/llama-b11382-bin-ubuntu-cuda-12.8-x64.tar.gz
+mkdir -p bin13 && tar -xzf llama12.tar.gz -C bin13
 
 # 模型：走 ModelScope（hf-mirror 实测 308 跳回 hf.co 且断流；ModelScope 6.15 MB/s）
 curl -L -o models/Qwen3-8B-Q4_K_M.gguf \
@@ -190,7 +192,7 @@ curl -L -o models/Qwen3-8B-Q4_K_M.gguf \
 
 起服务、显存占用、停服务的坑见 `experience.md` §8。
 
-### 8. tectonic（⑤⑥ 编译）
+### 8. tectonic（⑧ 编译）
 
 ```bash
 mkdir -p ~/bin      # ⚠️ 本机 /tmp 每次调用都重建，别装那儿

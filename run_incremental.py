@@ -172,7 +172,7 @@ class Ctx:
         """解析输入路径。
 
         ⚠️ 这里踩过一个**会静默漏跑的**坑：`inputs` 里写相对路径时，一律按
-        「相对工作目录」拼，于是 `"steps/08_tier2_llm/prompts/notes.zh.txt"`
+        「相对工作目录」拼，于是 `"steps/07_json_to_tex/prompts/notes.zh.txt"`
         被拼成 `data/5/steps/...` —— 不存在 → 哈希恒为 MISSING →
         **改 prompt 完全不会让第⑥步失效**，而界面上显示「指纹未变，跳过」。
         产出是旧的、提示是绿的，最难查的一类 bug。
@@ -291,9 +291,9 @@ def build_steps() -> list[Step]:
     # —— 旧表缺这一步，指纹机制会认为「档1 的输入没变」而静默跳过互证
     # （手册 §5 明确警告过这种分叉）。
     steps.append(Step(
-        sid="4.5", name="OCR × ASR 互证",
+        sid="5", name="OCR × ASR 互证 + 嵌图",
         code=["steps/05_refine/tune_ocr_asr.py",
-              "steps/06_assemble/assemble_figures.py",
+              "steps/05_refine/figures.py",
               "steps/05_refine/ingest.py",
               "steps/05_refine/align.py",
               "steps/05_refine/fuse.py",
@@ -307,39 +307,35 @@ def build_steps() -> list[Step]:
             ([c.py, "-u", str(S / "05_refine/tune_ocr_asr.py"),
               str(c.workdir), "--profile", "stub",
               "--video", str(c.video)], {}),
-            # ⑥ assemble：把提图结果按时间戳并进 fuse.json（无 pictures.json 时 no-op）
-            ([c.py, "-u", str(S / "06_assemble/assemble_figures.py"),
-              str(c.workdir)], {}),
         ],
     ))
 
     steps.append(Step(
-        sid="5", name="档1 板级素材稿 + 编译",
-        code=["steps/07_tier1_tex/build_tex_boards.py",
-              "steps/07_tier1_tex/build_tex.py"],
-        inputs=["boards.json", "board_ocr", "asr.json", "fuse.json"],
-        from_steps=["3", "4.5"],
-        params={"out": "notes.tex", "compile": True},
-        outputs=["notes.tex", "notes.pdf", "cuts.json"],
-        cmds=lambda c: [([c.py, "-u", str(S / "07_tier1_tex/build_tex_boards.py"),
-                          str(c.workdir), "--video", str(c.video),
-                          "--compile"], {})],
+        sid="7", name="JSON to TeX（带可点击时间戳）",
+        code=["steps/07_json_to_tex/json_to_tex.py",
+              "steps/07_json_to_tex/build_tex_boards.py",
+              "steps/07_json_to_tex/build_tex.py"],
+        inputs=["fuse.json", "@steps/07_json_to_tex/prompts/notes.zh.txt"],
+        from_steps=["5"],
+        # 增量跑默认 --no-llm：不依赖 8080，结果可复现，便于判断「哪一步变了」。
+        # 真正调 API 的完整链路走 run.sh（7/8 JSON to TeX）。
+        params={"out": "notes.tex", "no_llm": True},
+        outputs=["notes.tex", "tier1.json"],
+        cmds=lambda c: [([c.py, "-u", str(S / "07_json_to_tex/json_to_tex.py"),
+                          str(c.workdir), "--out", str(c.workdir / "notes.tex"),
+                          "--no-llm"], {})],
     ))
 
     steps.append(Step(
-        sid="6", name="档2：本地 LLM 生成笔记",
-        code=["steps/08_tier2_llm/polish_tex.py",
-              "steps/07_tier1_tex/build_tex_boards.py"],
-        inputs=["asr.json", "boards.json", "board_ocr", "cuts.json",
-                "@steps/08_tier2_llm/prompts/notes.zh.txt"],
-        from_steps=["5"],
-        params={"out": "notes_polished.tex", "boards": True, "compile": True},
-        outputs=["notes_polished.tex", "notes_polished.pdf"],
-        slow=True,
-        cmds=lambda c: [([c.py, "-u", str(S / "08_tier2_llm/polish_tex.py"),
-                          str(c.workdir), "--boards",
-                          "--out", str(c.workdir / "notes_polished.tex"),
-                          "--cuts", c.cuts_arg(), "--compile"], {})],
+        sid="8", name="Text to PDF（本地编译）",
+        code=["steps/08_text_to_pdf/text_to_pdf.py"],
+        inputs=["notes.tex"],
+        from_steps=["7"],
+        params={"outdir": "build"},
+        outputs=["build/notes.pdf"],
+        cmds=lambda c: [([c.py, "-u", str(S / "08_text_to_pdf/text_to_pdf.py"),
+                          str(c.workdir / "notes.tex"),
+                          "--outdir", str(c.workdir / "build")], {})],
     ))
     return steps
 
@@ -475,8 +471,8 @@ def provenance(ctx: Ctx) -> dict:
         "py_executable": ctx.py,
         "platform": f"{platform.system()} {platform.release()}",
         "models": models,
-        "prompt_sha256": (sha256_file(S / "08_tier2_llm/prompts/notes.zh.txt")
-                          if (S / "08_tier2_llm/prompts/notes.zh.txt").exists() else None),
+        "prompt_sha256": (sha256_file(S / "07_json_to_tex/prompts/notes.zh.txt")
+                          if (S / "07_json_to_tex/prompts/notes.zh.txt").exists() else None),
     }
 
 

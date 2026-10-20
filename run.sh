@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# 当前正式入口：整板采集 → ASR → 板级 OCR → 手绘图提取 → ⑤ 互证 → 档1 → 档2。
+# 当前正式入口：整板采集 → ASR → 板级 OCR → 手绘图提取 → ⑤ 互证(含嵌图)
+#                 → ⑦ JSON to TeX（API）→ ⑧ Text to PDF（本地编译）。
 # 用法：./run.sh <工作目录> <视频文件名>
 # 例子：./run.sh data/1 1.mp4
 #
-# SKIP 逗号分隔跳步（1-6），例如 SKIP=1,3；START_LLM=1 自动拉起 llama-server（⑤/⑥需要时）；
+# SKIP 逗号分隔跳步（1-8，其中 6 已并入 5），例如 SKIP=1,3；
+# START_LLM=1 自动拉起 llama-server（⑤/⑦需要时）；
 # KEEP_LLM=1 跑完不关（连续实验时留着，省十几秒加载）。
-# REFINE 默认 1：在 ③ 后跑 ⑤ OCR×ASR 互证，档1 随后直接读 fuse.json；
-# REFINE=0 关闭互证，档1 才回退到 boards.json / board_ocr / asr.json。
+# REFINE 默认 1：在 ④ 后跑 ⑤ OCR×ASR 互证（同时把 ④ 的图按 ASR 时间并进 fuse.json），
+# ⑦ 随后直接读 fuse.json；
+# REFINE=0 关闭互证，⑦ 会报找不到 fuse.json。
 #   REFINE_PROFILE=stub（默认，离线）| local | api
 #   REFINE_APPLY=1 另写 asr.guard.json / ocr.guard.json（原文件仍不改）
-# 旧的按行切下游（lines.json）已从正式入口移除；06_assemble 仍是占位。
+# 旧的按行切下游（lines.json）已从正式入口移除；独立 06 已并入 ⑤。
 set -euo pipefail
 
 # ─────────────────────────────────────────────── llama-server 生命周期
@@ -162,7 +165,7 @@ echo "环境: PY=$PY"
 
 # ── ① 整板采集：视频 → boards/ + boards.json ──────────────────────────
 if ! skip 1; then
-  say "1/6 整板采集"
+  say "1/8 整板采集"
   "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
       --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 \
       > "$V/logs/wholeboard_capture.log" 2>&1 &
@@ -171,7 +174,7 @@ fi
 
 # ── ② ASR 转写 ────────────────────────────────────────────────────────
 if ! skip 2; then
-  say "2/6 ASR 转写"
+  say "2/8 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
       --language zh --model "$ASR_MODEL" --beam-size 5 "${VAD_ARG[@]}" \
       --hotwords "$HOTWORDS" \
@@ -211,7 +214,7 @@ fi
 # 大型数学对象（矩阵/行列式/方程组）为识别单位；spotted 区域分组后整组识别。
 # 末尾把每板结果汇成单文件 ocr.json（人工核对 + ④ 的文字擦除都吃它）。
 if ! skip 3; then
-  say "3/6 板级 OCR（大型数学对象）"
+  say "3/8 板级 OCR（大型数学对象）"
   # board_ocr 收目录时会把 *_src/_ocr/_revealed/_ink 一起识别（RUNBOOK 里这些
   # 都是派生图），所以用一个只含主图的临时 staging 目录（符号链接，不复制）。
   STAGE=$(mktemp -d)
@@ -235,7 +238,7 @@ fi
 # 04 回链（2026-10-17）：整板图虽含手绘图，但独立裁片 + 时间戳是 06 按时间
 # 嵌图的前提。extract 自动发现只认旧 board_state_N 命名，板名要显式传。
 if ! skip 4; then
-  say "4/6 板书手绘图提取"
+  say "4/8 板书手绘图提取"
   IMAGES=()
   while read -r rel; do
     [ -n "$rel" ] && IMAGES+=(--image "$V/$rel")
@@ -248,10 +251,12 @@ if ! skip 4; then
   tail -3 "$V/logs/pictures.log"
 fi
 
-# ── ④.5 ⑤ 互证：OCR × ASR 对齐 + 纠错 → fuse.json ─────────────────────
-# 默认跑；失败不阻断后续档1/档2，档1 会自动回退上游。
-if [[ "${REFINE:-1}" == "1" ]]; then
-  say "4.5/6 OCR × ASR 互证"
+# ── ⑤ 互证：OCR × ASR 对齐 + 纠错 + 按 ASR 嵌图 → fuse.json ─────────────
+# 默认跑；失败不阻断后续 ⑦/⑧（⑦ 会明确报找不到 fuse.json）。
+# 图片不再是独立一步：pictures.json 在这里作为第三路输入，按「板窗口内的 ASR
+# 证据」定位，图片自带时间只作兜底。
+if [[ "${REFINE:-1}" == "1" ]] && ! skip 5; then
+  say "5/8 OCR × ASR 互证 + 嵌图"
   # --OCRapi selects the same shared API configuration for cross-validation.
   # Keep the historical offline stub as the default for --OCRlocal; users can
   # explicitly request the local llama-server with REFINE_PROFILE=local.
@@ -262,7 +267,7 @@ if [[ "${REFINE:-1}" == "1" ]]; then
       REFINE_PROFILE=stub
     fi
   fi
-  # 把上一轮成品挪开：互证失败时档1 应回退上游，而不是悄悄读旧 fuse.json。
+  # 把上一轮成品挪开：互证失败时 ⑦ 应明确失败，而不是悄悄读旧 fuse.json。
   if [ -f "$V/fuse.json" ]; then
     mv -f "$V/fuse.json" "$V/fuse.prev.json"
   fi
@@ -283,61 +288,46 @@ if [[ "${REFINE:-1}" == "1" ]]; then
     "$PY" -u "$S/05_refine/report.py" "$V" >> "$V/logs/refine.log" 2>&1 \
       || echo "  ⚠️ 互证报告生成失败（不影响 fuse.json）"
     tail -1 "$V/logs/refine.log"
-    # ⑥ assemble：把 04 提图的结果按时间戳并进 fuse.json（有 pictures.json 才做；
-    # 纯公式板没有图，这一句就是 no-op，不会污染 fuse.json）
-    if [ -f "$V/pictures.json" ]; then
-      "$PY" -u "$S/06_assemble/assemble_figures.py" "$V" \
-          >> "$V/logs/refine.log" 2>&1 \
-        && tail -1 "$V/logs/refine.log" \
-        || echo "  ⚠️ 图片合并失败（不影响纯文字笔记）"
-    fi
+    # 图已在 ⑤ 内部按 ASR 证据并入 fuse.json（不再有独立 ⑥）
   else
-    echo "⚠️  互证失败，已跳过（不影响后续档1/档2）；详见 $V/logs/refine.log"
+    echo "⚠️  互证失败，已跳过（⑦ 会因此找不到 fuse.json）；详见 $V/logs/refine.log"
     tail -12 "$V/logs/refine.log" || true
   fi
 fi
 
-# ── ⑤ 档1 素材稿：只读 ④.5 的 fuse.json → notes.tex + tier1.json ────────
-# --verify-formulas：逐条公式试编译（~1.5s/条，32 条约 1 分钟）——OCR 的
-# latex 常有花括号/$ 不配平（2026-10-18 实测 fuse 审计 166 条），不逐条
-# 验证降级的话整篇编译必挂。这是 row_tex 的 raw→sanitize→转义引用三级
-# 兜底，验证不过的条目降级展示，tier-2 拿到的仍是原始 latex。
-if ! skip 5; then
-  say "5/6 档1：素材稿（读 fuse.json）"
-  "$PY" -u "$S/07_tier1_tex/build_tex_boards.py" "$V" --video "$VID" \
-      --compile --verify-formulas > "$V/logs/tier1.log" 2>&1 || \
-      echo "⚠️ 档1 编译失败/超时，notes.tex 已生成；详见 $V/logs/tier1.log"
-  tail -6 "$V/logs/tier1.log"
-fi
-
-# ── ⑥ 档2：本地 LLM 写成真笔记 ────────────────────────────────────────
-if ! skip 6; then
-  say "6/6 档2：LLM 笔记"
-  # 档2 后端：默认**本地** qwen3-8b（离线、2 分钟出 10 节、排版零瑕疵）；
-  # --TEXapi 才走云端 GLM-4.6（结构更完整：定理/定义环境多、公式更全，
-  # 实测同输入 8966 字 vs 本地 7290 字）。
-  TIER2_ARGS=()
+# ── ⑦ JSON to TeX：fuse.json → notes.tex（调用 API；带可点击时间戳）────
+if ! skip 7; then
+  say "7/8 JSON to TeX（API）"
+  TEX_ARGS=()
   if [[ "$TEX_BACKEND" == "api" ]]; then
     if [[ -z "${TIER2_API:-}" ]]; then
       echo "⚠️  --TEXapi 需要先设 TIER2_API（OpenAI 兼容基地址），已回退本地" >&2
       START_LLM=${START_LLM:-1}
       _ensure_llm
     else
-      TIER2_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
-                   --max-tokens "${TIER2_MAX_TOKENS:-8192}")
-      echo "  档2 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
+      TEX_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
+                 --max-tokens "${TIER2_MAX_TOKENS:-8192}")
+      [[ -n "${TIER2_API_KEY:-}" ]] && TEX_ARGS+=(--api-key "$TIER2_API_KEY")
+      echo "  ⑦ 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
     fi
   else
-    # 档2 默认本地 → 默认**自动拉起** llama-server（原来是 START_LLM=1 才拉，
-    # 换默认后会 5 分钟超时 Connection refused）。要用自己管理的服务就 START_LLM=0。
     START_LLM=${START_LLM:-1}
     _ensure_llm || echo "  ⚠️ 本地 llama-server 没起来：检查 ~/llm 与 START_LLM=0 时 8080 是否有服务" >&2
   fi
-  "$PY" -u "$S/08_tier2_llm/polish_tex.py" "$V" --tier1 "$V/tier1.json" \
-      --out "$V/notes_polished.tex" --compile "${TIER2_ARGS[@]}" \
-      > "$V/logs/tier2.log" 2>&1 || \
-      echo "⚠️ 档2 编译失败/超时，notes_polished.tex 已生成；详见 $V/logs/tier2.log"
-  tail -6 "$V/logs/tier2.log"
+  "$PY" -u "$S/07_json_to_tex/json_to_tex.py" "$V" \
+      --out "$V/notes.tex" "${TEX_ARGS[@]}" \
+      > "$V/logs/json_to_tex.log" 2>&1 || \
+      echo "⚠️ JSON to TeX 失败，notes.tex 可能不完整；详见 $V/logs/json_to_tex.log"
+  tail -6 "$V/logs/json_to_tex.log"
+fi
+
+# ── ⑧ Text to PDF：本地编译，内容/格式零改动 ──────────────────────────
+if ! skip 8; then
+  say "8/8 Text to PDF（本地编译）"
+  "$PY" -u "$S/08_text_to_pdf/text_to_pdf.py" "$V/notes.tex" \
+      --outdir "$V/build" > "$V/logs/text_to_pdf.log" 2>&1 || \
+      echo "⚠️ PDF 编译失败；notes.tex 已生成，详见 $V/logs/text_to_pdf.log"
+  tail -5 "$V/logs/text_to_pdf.log"
 fi
 
 say "全链路完成"
@@ -345,10 +335,10 @@ echo "整板图：$V/boards/"
 echo "板表：  $V/boards.json"
 echo "板书 LaTeX：$V/board_ocr/"
 echo "语音：  $V/asr.json"
-echo "素材稿：$V/notes.tex（档1，确定性）"
-echo "结构化：$V/tier1.json（档1 → 档2 契约）"
-if [ -f "$V/notes_polished.tex" ]; then
-  echo "成稿：  $V/notes_polished.tex（档2）"
+echo "TeX：   $V/notes.tex（⑦ JSON to TeX，含可点击时间戳）"
+echo "结构化：$V/tier1.json（调试/评测快照）"
+if [ -f "$V/build/notes.pdf" ]; then
+  echo "成稿：  $V/build/notes.pdf（⑧ Text to PDF）"
 else
-  echo "成稿：  未生成（第⑥步被跳过或未跑）"
+  echo "成稿：  未生成（第⑧步被跳过或编译失败）"
 fi

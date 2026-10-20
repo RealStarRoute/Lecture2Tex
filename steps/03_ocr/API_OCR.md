@@ -30,7 +30,7 @@ cp api_config.example.json api_config.json   # 已在 .gitignore
 ## 在全链路里选择 OCR 后端（run.sh）
 
 > 当前 `run.sh` 默认使用整图 API；新 `run.sh` 是板级五步
-> （采集→ASR→`board_ocr.py`→档1→档2），通过 `--OCRapi` / `--OCRlocal`
+> （采集→ASR→`board_ocr.py`→⑤→⑦→⑧），通过 `--OCRapi` / `--OCRlocal`
 > 选择整图 OCR 后端。
 > API 主链直接写入板级 `board_ocr/*.board_ocr.json`，行级产物（`ocr.json`）对应的
 > `build_tex.py` 行级下游仍保留给历史数据。

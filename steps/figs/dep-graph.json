@@ -23,7 +23,7 @@
     },
     {
       "id": "01_wholeboard_capture",
-      "role": "整板捕获【目标】写完一块板截一张图；现状仍按行切：分块 → 单块全链路 → 跨块去重 → 编号",
+      "role": "整板捕获：写完一块板截一张图（boards.json）",
       "kind": "step",
       "implemented": true
     },
@@ -35,7 +35,7 @@
     },
     {
       "id": "03_ocr",
-      "role": "板书行 OCR（本地 PaddleOCR-VL-1.6，默认不联网）",
+      "role": "整板 OCR：每板区域 LaTeX（board_ocr/）",
       "kind": "step",
       "implemented": true
     },
@@ -47,25 +47,19 @@
     },
     {
       "id": "05_refine",
-      "role": "⑤ OCR×ASR 互证互补（L1–L4 已实现；产 fuse.json，不改上游）",
+      "role": "⑤ OCR×ASR 互证 + 按 ASR 嵌图（L1–L4；产 fuse.json，不改上游）",
       "kind": "opt",
       "implemented": true
     },
     {
-      "id": "06_assemble",
-      "role": "⑥ 根据时间戳嵌入非文本图形资源（未实现占位；上一版 emit 见 git 208d754）",
-      "kind": "opt",
-      "implemented": false
-    },
-    {
-      "id": "07_tier1_tex",
-      "role": "档1：确定性拼素材稿 + 算硬切点缓存",
+      "id": "07_json_to_tex",
+      "role": "⑦ JSON to TeX：fuse.json → notes.tex（调 API；可点击时间戳）",
       "kind": "step",
       "implemented": true
     },
     {
-      "id": "08_tier2_llm",
-      "role": "档2：本地 LLM 逐片段写成真笔记",
+      "id": "08_text_to_pdf",
+      "role": "⑧ Text to PDF：本地编译 notes.tex → build/notes.pdf（零改动）",
       "kind": "step",
       "implemented": true
     },
@@ -90,8 +84,8 @@
         "<V>/<name>.mp4（用户提供）"
       ],
       "kind": "external",
-      "proof": "run.sh:124",
-      "note": "抽帧：分块按时间切"
+      "proof": "run.sh 1/8",
+      "note": "整板采集直接读视频"
     },
     {
       "src": "__video__",
@@ -100,146 +94,144 @@
         "<V>/<name>.mp4（用户提供）"
       ],
       "kind": "external",
-      "proof": "run.sh:132",
-      "note": "只取音轨（PyAV）"
-    },
-    {
-      "src": "__video__",
-      "dst": "07_tier1_tex",
-      "files": [
-        "<V>/<name>.mp4（用户提供）"
-      ],
-      "kind": "external",
-      "proof": "build_tex.py:598-602",
-      "note": "detect_cuts() 逐帧扫全片找硬切点"
+      "proof": "run.sh 2/8",
+      "note": "只取音轨"
     },
     {
       "src": "00_env",
       "dst": "01_wholeboard_capture",
       "files": [
-        "<REPO>/yoloe-26s-seg.pt（或 <REPO>/yolo26/yoloe-26s-seg.pt）",
+        "<REPO>/yoloe-26s-seg.pt",
         "<REPO>/mobileclip2_b.ts",
-        "~/venvs/paddle_det/bin/python（DBNet 解释器）",
-        "<REPO>/yolo26/reference/dbnet_detect.py"
+        "~/venvs/paddle_det/bin/python"
       ],
       "kind": "resource",
-      "proof": "weights.py:21-24 / pyenv.py:25 / board_timeline.py:430-436",
-      "note": "MODELS.md #3#4#5"
+      "proof": "weights.py / 01 README",
+      "note": "MODELS.md"
     },
     {
       "src": "00_env",
       "dst": "02_asr",
       "files": [
-        "~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2"
+        "HF_HOME 里的 faster-whisper-large-v3-turbo-ct2"
       ],
       "kind": "resource",
-      "proof": "asr_whisper.py:204-216",
-      "note": "MODELS.md #1"
+      "proof": "asr_whisper.py",
+      "note": "MODELS.md"
     },
     {
       "src": "00_env",
       "dst": "03_ocr",
       "files": [
-        "~/.cache/huggingface/hub/models--PaddlePaddle--PaddleOCR-VL-1.6"
+        "HF_HOME 里的 PaddleOCR-VL-1.6"
       ],
       "kind": "resource",
-      "proof": "ocr_paddle.py:250-264",
-      "note": "MODELS.md #2"
+      "proof": "ocr_paddle.py",
+      "note": "MODELS.md"
     },
     {
       "src": "00_env",
-      "dst": "07_tier1_tex",
+      "dst": "05_refine",
       "files": [
-        "~/bin/tectonic（或 /tmp/tectonic）"
+        "~/llm/models/Qwen3-8B-Q4_K_M.gguf（可选：--profile local）"
       ],
       "kind": "resource",
-      "proof": "run.sh:74-80, 227",
-      "note": "MODELS.md #8"
+      "proof": "05 README",
+      "note": "api profile 不需要本地模型"
     },
     {
       "src": "00_env",
-      "dst": "08_tier2_llm",
+      "dst": "07_json_to_tex",
       "files": [
-        "~/llm/models/Qwen3-8B-Q4_K_M.gguf",
-        "~/llm/bin13/llama-b11382/llama-server",
+        "~/llm/bin13/llama-b11382/llama-server（默认）",
+        "TIER2_API（可选：--TEXapi）"
+      ],
+      "kind": "resource",
+      "proof": "07 README",
+      "note": "MODELS.md"
+    },
+    {
+      "src": "00_env",
+      "dst": "08_text_to_pdf",
+      "files": [
         "~/bin/tectonic"
       ],
       "kind": "resource",
-      "proof": "run.sh:250-253 / polish_tex.py:61-65",
-      "note": "MODELS.md #6#7#8"
+      "proof": "text_to_pdf.py:find_tectonic",
+      "note": "MODELS.md #8"
     },
     {
       "src": "01_wholeboard_capture",
       "dst": "03_ocr",
       "files": [
-        "<V>/lines.json",
-        "<V>/lines/line_XXXX.png",
-        "<V>/lines/line_XXXX_fused.png（有则优先）"
+        "<V>/boards/**/*.png",
+        "<V>/boards.json"
       ],
       "kind": "data",
-      "proof": "ocr_lines.py:57（lines_dir/lines.json）、80-82（image_fused → image）",
+      "proof": "board_ocr.py / run.sh 3-8",
       "note": ""
     },
     {
       "src": "01_wholeboard_capture",
       "dst": "04_pictures",
       "files": [
-        "<V>/lines.json（文字框，用来从板面掩码里减掉）",
-        "<V>/_chunks/board_state_XX.png",
-        "<V>/_chunks/board_ink_mask.png（⚠️ 01 成功结束即删 _chunks/）"
+        "<V>/boards/**/*.png",
+        "<V>/boards.json"
       ],
       "kind": "data",
-      "proof": "04 README「接线前必须先解决的一件事」/ board_lines_batch.py:654-656",
+      "proof": "extract_pictures.py",
       "note": ""
     },
     {
       "src": "01_wholeboard_capture",
-      "dst": "07_tier1_tex",
+      "dst": "05_refine",
       "files": [
-        "<V>/lines.json（只取 bbox_native，几何）"
+        "<V>/boards.json"
       ],
       "kind": "data",
-      "proof": "build_tex.py:577-581",
+      "proof": "ingest.py（板窗口 t_start/t_done）",
       "note": ""
     },
     {
-      "src": "01_wholeboard_capture",
-      "dst": "08_tier2_llm",
+      "src": "03_ocr",
+      "dst": "05_refine",
       "files": [
-        "<V>/lines.json"
+        "<V>/board_ocr/*.board_ocr.json",
+        "<V>/ocr.json"
       ],
       "kind": "data",
-      "proof": "polish_tex.py:345-347",
+      "proof": "ingest.py",
       "note": ""
     },
     {
-      "src": "01_wholeboard_capture",
-      "dst": "09_test",
+      "src": "03_ocr",
+      "dst": "04_pictures",
       "files": [
-        "<V>/lines.json（只读）"
+        "<V>/ocr.json（可选：确认哪些框是文字）"
       ],
-      "kind": "readonly",
-      "proof": "09 README「每一步该量什么」",
+      "kind": "data",
+      "proof": "04 README",
+      "note": ""
+    },
+    {
+      "src": "04_pictures",
+      "dst": "05_refine",
+      "files": [
+        "<V>/pictures.json",
+        "<V>/pictures/fig_*.png"
+      ],
+      "kind": "data",
+      "proof": "05_refine/figures.py（按 ASR 时间插块）",
       "note": ""
     },
     {
       "src": "02_asr",
-      "dst": "07_tier1_tex",
-      "files": [
-        "<V>/asr.json（讲解 + duration）"
-      ],
-      "kind": "data",
-      "proof": "build_tex.py:575（读）、589（duration）",
-      "note": ""
-    },
-    {
-      "src": "02_asr",
-      "dst": "08_tier2_llm",
+      "dst": "05_refine",
       "files": [
         "<V>/asr.json"
       ],
       "kind": "data",
-      "proof": "polish_tex.py:342",
+      "proof": "ingest.py",
       "note": ""
     },
     {
@@ -254,107 +246,64 @@
     },
     {
       "src": "03_ocr",
-      "dst": "04_pictures",
-      "files": [
-        "<V>/ocr.json（可选：确认真是文字）"
-      ],
-      "kind": "data",
-      "proof": "04 README「输入 / 输出」",
-      "note": ""
-    },
-    {
-      "src": "03_ocr",
-      "dst": "07_tier1_tex",
-      "files": [
-        "<V>/ocr.json（文字 + t_first）"
-      ],
-      "kind": "data",
-      "proof": "build_tex.py:574（读）、583-588（按 id 与 lines.json 合并）",
-      "note": ""
-    },
-    {
-      "src": "03_ocr",
-      "dst": "08_tier2_llm",
-      "files": [
-        "<V>/ocr.json"
-      ],
-      "kind": "data",
-      "proof": "polish_tex.py:343",
-      "note": ""
-    },
-    {
-      "src": "03_ocr",
       "dst": "09_test",
       "files": [
-        "<V>/ocr.json（只读）"
+        "<V>/board_ocr/（只读）"
       ],
       "kind": "readonly",
       "proof": "09 README",
       "note": ""
     },
     {
-      "src": "07_tier1_tex",
-      "dst": "08_tier2_llm",
+      "src": "05_refine",
+      "dst": "07_json_to_tex",
       "files": [
-        "<V>/cuts.json"
+        "<V>/fuse.json",
+        "<V>/fuse.audit.json"
       ],
       "kind": "data",
-      "proof": "run.sh:258（--cuts）/ polish_tex.py:363, 391-393",
+      "proof": "07 README / json_to_tex.py",
       "note": ""
     },
     {
-      "src": "07_tier1_tex",
-      "dst": "08_tier2_llm",
-      "files": [
-        "steps/07_tier1_tex/build_tex.py（sys.path.insert + from build_tex import …）"
-      ],
-      "kind": "code",
-      "proof": "polish_tex.py:68-70",
-      "note": "代码复用，不是数据文件"
-    },
-    {
-      "src": "07_tier1_tex",
+      "src": "05_refine",
       "dst": "09_test",
       "files": [
-        "<V>/notes.tex",
+        "<V>/fuse.json（只读）"
+      ],
+      "kind": "readonly",
+      "proof": "09 README",
+      "note": ""
+    },
+    {
+      "src": "07_json_to_tex",
+      "dst": "08_text_to_pdf",
+      "files": [
+        "<V>/notes.tex"
+      ],
+      "kind": "data",
+      "proof": "run.sh 8/8 / text_to_pdf.py",
+      "note": ""
+    },
+    {
+      "src": "07_json_to_tex",
+      "dst": "09_test",
+      "files": [
+        "<V>/notes.tex、<V>/tier1.json（只读）"
+      ],
+      "kind": "readonly",
+      "proof": "09 README",
+      "note": ""
+    },
+    {
+      "src": "08_text_to_pdf",
+      "dst": "09_test",
+      "files": [
         "<V>/build/notes.pdf（只读）"
       ],
       "kind": "readonly",
       "proof": "09 README",
       "note": ""
-    },
-    {
-      "src": "08_tier2_llm",
-      "dst": "09_test",
-      "files": [
-        "<V>/notes2.tex",
-        "<V>/build2/notes2.pdf",
-        "<V>/llm_raw/（只读）"
-      ],
-      "kind": "readonly",
-      "proof": "09 README",
-      "note": ""
-    },
-    {
-      "src": "04_pictures",
-      "dst": "06_assemble",
-      "files": [
-        "<V>/pictures.json（--prune 后 = 最终真图 manifest）",
-        "<V>/pictures/fig_XXXX.png（最终真图）"
-      ],
-      "kind": "data",
-      "proof": "06 README「职责」",
-      "note": "未实现占位；上一版 emit 存 git 208d754"
-    },
-    {
-      "src": "07_tier1_tex",
-      "dst": "06_assemble",
-      "files": [
-        "<V>/notes.tex（读后按时间窗插 includegraphics，就地回写）"
-      ],
-      "kind": "data",
-      "proof": "06 README「职责」",
-      "note": "未实现占位；实现时挂 build_tex 之后、tectonic 之前"
     }
   ]
 }

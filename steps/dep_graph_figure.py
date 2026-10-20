@@ -6,9 +6,9 @@
 版面：**5 列，每列垂直居中**
     第1列 00_env / 01_wholeboard_capture / 02_asr /（外部视频）
     第2列 03_ocr / 04_pictures
-    第3列 06_assemble
-    第4列 07_tier1_tex / 08_tier2_llm
-    第5列 09_test（不主动连边，只被只读总线指到）
+    第3列 05_refine（互证 + 嵌图）
+    第4列 07_json_to_tex
+    第5列 08_text_to_pdf / 09_test（09 只被只读总线指到）
 
 布线（保证不重叠、不穿盒子）
 --------------------------
@@ -55,9 +55,9 @@ BUS_COLORS = ["#2f66ad", "#c0392b", "#7d3c98", "#0e7c7b", "#b9770e",
 COLUMNS = [
     (1, ["00_env", "01_wholeboard_capture", "02_asr", "__video__"]),
     (2, ["03_ocr", "04_pictures"]),
-    (3, ["06_assemble"]),
-    (4, ["07_tier1_tex", "08_tier2_llm"]),
-    (5, ["09_test"]),
+    (3, ["05_refine"]),
+    (4, ["07_json_to_tex"]),
+    (5, ["08_text_to_pdf", "09_test"]),
 ]
 COL_X = {1: 18.0, 2: 66.0, 3: 114.0, 4: 162.0, 5: 210.0}
 W, H = 24.0, 12.0          # 盒子宽高
@@ -68,35 +68,27 @@ BOT_TRACKS = [38.0, 34.0, 30.0, 26.0, 22.0]
 
 SHORT = {
     "00_env": "环境自检 / 资源就位",
-    "01_wholeboard_capture": "整板捕获（现状按行切）",
+    "01_wholeboard_capture": "整板捕获",
     "02_asr": "语音转写（带时间戳）",
-    "03_ocr": "板书行 OCR",
-    "04_pictures": "抽手绘图（未就位）",
-    "05_refine": "OCR×ASR 互证",
-    "06_assemble": "按时间戳嵌图（占位）",
-    "07_tier1_tex": "档1 素材稿 + 切点",
-    "08_tier2_llm": "档2 本地 LLM 笔记",
+    "03_ocr": "整板 OCR",
+    "04_pictures": "抽手绘图",
+    "05_refine": "互证 + 按 ASR 嵌图",
+    "07_json_to_tex": "JSON to TeX（API）",
+    "08_text_to_pdf": "Text to PDF（本地编译）",
     "09_test": "逐步骤评测（只读）",
     "__video__": "原始视频（外部）",
 }
 
 BUSES: list[tuple[str, list[str], str]] = [
-    ("01_wholeboard_capture", ["03_ocr", "04_pictures", "07_tier1_tex", "08_tier2_llm"],
-     "<V>/lines.json（行表：id / t_first / bbox_native）"),
-    ("01_wholeboard_capture", ["03_ocr"],
-     "<V>/lines/*.png（行图）+ _fused.png"),
-    ("01_wholeboard_capture", ["04_pictures"],
-     "<V>/_chunks/board_state_*.png、board_ink_mask.png"),
-    ("03_ocr", ["04_pictures", "07_tier1_tex", "08_tier2_llm"],
-     "<V>/ocr.json（逐行文字，按 id 与 lines.json 1:1）"),
-    ("02_asr", ["07_tier1_tex", "08_tier2_llm"],
-     "<V>/asr.json（segments[start,end) 讲解）"),
-    ("04_pictures", ["06_assemble"],
-     "<V>/pictures.json（--prune 后 = 最终真图 manifest）+ pictures/fig_*.png"),
-    ("07_tier1_tex", ["08_tier2_llm"],
-     "<V>/cuts.json（硬切点缓存）"),
-    ("07_tier1_tex", ["06_assemble"],
-     "<V>/notes.tex（⑥ 读后按时间窗插 includegraphics 回写）"),
+    ("01_wholeboard_capture", ["03_ocr", "04_pictures", "05_refine"],
+     "<V>/boards/**/*.png + boards.json"),
+    ("03_ocr", ["04_pictures", "05_refine"],
+     "<V>/board_ocr/*.board_ocr.json、ocr.json"),
+    ("02_asr", ["05_refine"], "<V>/asr.json（讲解 + 时间戳）"),
+    ("04_pictures", ["05_refine"],
+     "<V>/pictures.json + pictures/fig_*.png"),
+    ("05_refine", ["07_json_to_tex"], "<V>/fuse.json"),
+    ("07_json_to_tex", ["08_text_to_pdf"], "<V>/notes.tex"),
 ]
 
 COL_OF = {fid: c for c, fids in COLUMNS for fid in fids}
@@ -454,20 +446,6 @@ def draw(nodes, edges, out: Path) -> None:
 
     missing = {(e.src, e.dst) for e in edges if e.kind == "data"} - covered
     assert not missing, f"这些 data 边没画进任何总线：{sorted(missing)}"
-
-    # ── 代码依赖：08 import 07 的 build_tex.py ──
-    x1 = POS["07_tier1_tex"][0] + W / 2
-    x2 = POS["08_tier2_llm"][0] - W / 2
-    y07 = POS["07_tier1_tex"][1]
-    y08 = POS["08_tier2_llm"][1]
-    ax.add_patch(FancyArrowPatch(
-        (x1, y07), (x2, y08), arrowstyle="-|>", mutation_scale=15, lw=2.0,
-        color=RED, shrinkA=1, shrinkB=2, zorder=3,
-        connectionstyle="arc3,rad=-0.4"))
-    ax.text(POS["08_tier2_llm"][0], POS["08_tier2_llm"][1] - 15.5,
-            "代码依赖：from build_tex import …", ha="center", va="center",
-            fontsize=8.6, color=RED, zorder=6,
-            bbox=dict(fc="white", ec="none", alpha=0.95, pad=0.8))
 
     # ── 标题 / 图例 / 读图说明（顶部空白带）──
     ax.text(1, 156.5, "steps/ 依赖图 —— 节点 = 文件夹（按 5 列分组、每列垂直居中），"

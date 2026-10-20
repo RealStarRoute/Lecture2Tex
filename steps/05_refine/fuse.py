@@ -388,7 +388,8 @@ def run(workdir: str | Path, video: str | None = None,
         lexicon_dir: str | None = None, hotwords: str | None = None,
         outdir: str | None = None, apply: bool = False,
         stop_after: str = "fuse", limit_sections: int = 0,
-        min_score: float = 0.30, quiet: bool = False) -> dict:
+        min_score: float = 0.30, quiet: bool = False,
+        pictures: str | None = None, no_figures: bool = False) -> dict:
     bundle = load_inputs(workdir, asr_path, ocr_path, board_ocr_dir, lines_path)
     lex_dir = Path(lexicon_dir) if lexicon_dir else HERE / "lexicon"
     lex, g_report, g_findings = _guard_report(bundle, lex_dir, hotwords)
@@ -466,6 +467,23 @@ def run(workdir: str | Path, video: str | None = None,
         sec_out["id"] = idx
         if re.fullmatch(r"第\d+节", sec_out["title"]):
             sec_out["title"] = f"第{idx}节"
+
+    # ⑤ 的第三路输入：按 ASR 证据把 04 的图并进节（时间以 ASR 为主）。
+    fig_stats: dict = {"figures": 0, "placed": 0, "appendix": 0,
+                       "skipped_no_image": 0, "pictures": None}
+    if no_figures:
+        fig_stats["disabled"] = True
+    else:
+        pic_path = Path(pictures) if pictures else bundle.workdir / "pictures.json"
+        fig_stats["pictures"] = str(pic_path)
+        if pic_path.is_file():
+            try:
+                from figures import attach_figures as _attach_figures
+            except ImportError:                     # 以包方式导入时
+                from .figures import attach_figures as _attach_figures
+            fig_stats.update(_attach_figures(sections, bundle, pic_path, warnings))
+        else:
+            fig_stats["present"] = False
     quality = {k: 0 for k in ("phrase", "unit", "interpolated", "board_only", "unknown")}
     for _, rows in aligned:
         for r in rows:
@@ -528,6 +546,7 @@ def run(workdir: str | Path, video: str | None = None,
                         if str(c.get("where", "")).startswith("llm:")),
                     "lexicon_corrections": len(corrections)},
         "formula_format": "latex",
+        "figures": fig_stats,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     fuse = {"meta": meta, "sections": sections, "warnings": warnings}
@@ -721,6 +740,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--inspect", action="store_true")
     ap.add_argument("--check-lexicon", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--pictures", default=None,
+                    help="04 的 pictures.json（默认 <workdir>/pictures.json）")
+    ap.add_argument("--no-figures", action="store_true",
+                    help="不把图片并进 fuse.json（纯文字链路）")
     return ap
 
 
@@ -752,7 +775,8 @@ def main(argv: list[str] | None = None) -> int:
                      args.lines, profile, args.base_url, args.model, args.api_key,
                      args.timeout, args.max_tokens, args.enable_thinking or None,
                      args.lexicon_dir, args.hotwords, args.outdir, args.apply,
-                     args.stop_after, args.limit_sections, args.min_score, args.quiet)
+                     args.stop_after, args.limit_sections, args.min_score, args.quiet,
+                     pictures=args.pictures, no_figures=args.no_figures)
         if args.stop_after != "fuse" and not args.quiet:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

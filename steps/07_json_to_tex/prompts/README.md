@@ -1,17 +1,16 @@
 # prompt 放在这里 —— 改 prompt 不用碰代码
 
-> 对应 `方案-挑战杯版.md` §5 第 7 项（调用 LLM 生成 tex、校验与编译）、
-> 第 8 项（自检评测算法）和第 6 项（时间戳笔记）。
-> **状态**：🟡 已跑通但缺校验。⚠️ 已知重伤 —— 档2 **公式保留率仅 40.3%（31/77）**，
-> 且**时间戳引用为 0**（档1 本来有，被 LLM 删光了）。见下方 §4.5。
+> 对应 `方案-挑战杯版.md` §5 第 7 项（调用 LLM 生成 tex）。
+> **状态**：🟡 主链路已接入（2026-10-20）。公式保留率的历史值 40.3%（31/77）
+> 仍需复核；时间戳已改为**代码注入 + 可点击 OCG 层**，不再依赖模型。
 
-档 2（`steps/08_tier2_llm/polish_tex.py`）的 system prompt 和 user prompt 模板**全部**在这个目录里。
+⑦ `steps/07_json_to_tex/json_to_tex.py` 的 system prompt 和 user prompt 模板**全部**在这个目录里。
 
 以前它们硬编码在 Python 源码里，现在抽出来了，你可以直接改。
 
 | 文件 | 用途 |
 |---|---|
-| `notes.zh.txt` | 默认 prompt（中文笔记）。`polish_tex.py --prompt-file` 可以指向别的文件 |
+| `notes.zh.txt` | 默认 prompt（中文笔记）。`json_to_tex.py --prompt-file` 可指向别的文件 |
 
 ---
 
@@ -179,37 +178,24 @@ request (16708 tokens) exceeds the available context size (8192 tokens), try inc
 
 ---
 
-## 4.5 ⭐ 时间戳要求（路线图第 6 项）
+## 4.5 ⭐ 时间戳（路线图第 6 项）—— 2026-10-20 起由代码注入
 
-**问题**：档1（`build_tex.py`）产出的 `notes.tex` **每条板书行都带 `t=NNNs`**
-（92 处单点引用 + 17 个片段区间，按 30 秒时间桶算覆盖约 **90%**）；
-但档2 的 `notes2.tex` **时间戳引用为 0** —— **LLM 把它们全删了**。
+**现状**：⑦ 不再要求模型写时间戳。模型只写正文；`json_to_tex.py` /
+`build_tex_boards.py` 从 `fuse.json` 读出块的 `t_start/t_end`、来源 id、
+时间质量，按节渲染：
 
-**后果**：`方案-挑战杯版.md` §6.3 的「接地覆盖率 / 证据溯源覆盖率」算出来是 **0**，
-连带**幻觉检测**和**漏讲检测**两个能力一起失效 —— 而这正是本项目的方法学贡献。
+- 每节开头一条时间条，例：`12:34--15:20`（蓝色，可点击）；
+- 每节末尾一个「时间锚点」，列出本节覆盖的秒数与证据数；
+- 图注也带时间；
+- 点一下时间标签，用 `ocgx2` 的 OCG 隐藏层在原处展开精确秒数、来源 id、
+  时间质量；再点收起。不依赖 JavaScript。
 
-**要做的事**：给 `notes.zh.txt` 加一条硬性要求 ——
-**每条结论、每个公式必须标注来源时间戳 `t=NNNs`，且只能引用输入里出现过的时间戳。**
+**为什么不让模型写**：实测模型会漏、会编、会改格式（旧版 `notes2.tex` 的
+时间戳引用是 0）。秒数由代码装配后，校验就是确定性的：引用了不存在的
+时间戳 = 可能幻觉；有证据从未被引用 = 可能漏讲。
 
-**为什么"只能引用出现过的"这句是关键**：这样校验就是**确定性的**（纯脚本，不需要模型）：
-
-| 校验 | 抓到什么 |
-|---|---|
-| 引用了**不存在**的时间戳 | **幻觉**（编造的内容往往配一个假时间戳） |
-| 有证据**从未被引用** | **漏讲**（未被覆盖的证据 = 可能遗漏的内容） |
-
-一次拿到两个能力 —— 这就是"替代 SymPy"的那个机制。
-
-**四个注意点**：
-
-1. **素材是现成的**：`{{asr}}` 每句已形如 `[363s] …`，时间戳本来就有；
-   板书行若要带时间戳，需要在渲染模板时一并给出（见 `polish_tex.py` 的渲染处）
-2. ⚠️ **会加体积**：每行多约 6–8 token。**模板体积本来就是硬约束**（见下节，
-   `-c 8192`，超了直接 HTTP 400）——**先在 `--dry-run` 里看 token 账**再改
-3. ⚠️ **加完要求必须配校验脚本**（路线图第 8 项）：检查每个 `t=` 是否落在
-   真实证据集合里、哪些证据从未被引用。**没有校验脚本，这条要求就只是个愿望。**
-   详细口径见 `eval/README.md`
-4. **别拿单次结果下结论**：改完先跑 `eval/repeat_tier2.py` 量噪声地板（见 §4 末）
+相关实现：`build_tex_boards.py` 的 `TS_MACROS` / `tstamp()` /
+`section_time_line()` / `block_anchor_line()`。
 
 ---
 
@@ -218,30 +204,30 @@ request (16708 tokens) exceeds the available context size (8192 tokens), try inc
 **不用跑模型、不用等整片**，先看渲染结果：
 
 ```bash
-# 只看第一个片段的 prompt（秒出，不调模型）
-python steps/08_tier2_llm/polish_tex.py data/5 --cuts "$(cat data/5/cuts.json | tr -d '[] ')" --show-prompt
+# 只看第一节的 prompt（秒出，不调模型）
+python steps/07_json_to_tex/json_to_tex.py data/5 --show-prompt
 
-# 看全部片段（每个片段只在本地渲染，不调模型）
-python steps/08_tier2_llm/polish_tex.py data/5 --cuts "..." --dry-run
+# 看全部节（每节只在本地渲染，不调模型）
+python steps/07_json_to_tex/json_to_tex.py data/5 --dry-run
 ```
 
-`--dry-run` 会把每个片段的完整 prompt 写到 `data/N/llm_raw/seg_NN.prompt.txt`。
+`--dry-run` 会把每节的完整 prompt 写到 `data/N/llm_raw/seg_NN.prompt.txt`。
 
-改完真跑：
+改完真跑（默认读 `<V>/fuse.json`，写 `<V>/notes.tex`）：
 
 ```bash
 # 先起模型服务（见 experience.md §8）
-python steps/08_tier2_llm/polish_tex.py data/5 --cuts "..." --out data/5/notes2.tex --compile
+python steps/07_json_to_tex/json_to_tex.py data/5
 ```
 
-每次运行的**原始输出**都留在 `data/N/llm_raw/seg_NN.tex`，出问题可以逐片段对比。
+每次运行的**原始输出**都留在 `data/N/llm_raw/seg_NN.tex`，出问题可以逐节对比。
 
 指定别的 prompt 文件（做 A/B 对比时用）：
 
 ```bash
-cp steps/08_tier2_llm/prompts/notes.zh.txt steps/08_tier2_llm/prompts/exp-a.txt
-$EDITOR steps/08_tier2_llm/prompts/exp-a.txt
-python steps/08_tier2_llm/polish_tex.py data/5 --prompt-file steps/08_tier2_llm/prompts/exp-a.txt --out /tmp/a.tex
+cp steps/07_json_to_tex/prompts/notes.zh.txt steps/07_json_to_tex/prompts/exp-a.txt
+$EDITOR steps/07_json_to_tex/prompts/exp-a.txt
+python steps/07_json_to_tex/json_to_tex.py data/5 --prompt-file steps/07_json_to_tex/prompts/exp-a.txt --out /tmp/a.tex
 ```
 
 ---

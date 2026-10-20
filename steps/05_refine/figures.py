@@ -1,0 +1,269 @@
+r"""⑤ 互证内的「按时间戳嵌图」：把 04 提图的结果并进 fuse.json。
+
+为什么并入 ⑤
+=============
+图片本身没有可靠时钟：`pictures.json` 里的 `t_picked`/`t_first` 只说明
+「这一帧出现在视频里」，不说明老师正在讲它。原先 ⑥ 独立成一步时，只能拿
+图片时间去猜节，图片时间一偏就插错节。
+
+现在图片作为 ⑤ 的第三路输入（ASR + OCR + 图），跟 OCR 行用同一套时间证据：
+
+    图 → 所在的板（source_image）→ 板窗口内的 ASR 证据单元 → 用该单元的时间
+    → 找到已归入同一 ASR 单元的那一节 → 插一个 kind="figure" 块
+
+**时间以 ASR 为主**：只要板窗口里有语音，就用语音单元的时间，图片自带的
+时间只作记录/兜底，绝不优先。没有语音时才退到板的 `t_done`；板对得上但没有
+时间窗时才用图片时间（并记 warning）；**`source_image` 对不上任何板时直接进
+附录**——图片时间不可信，不拿它猜节。
+
+幂等：每次先删掉已有的 `kind == "figure"` 块再重插，重复跑不会叠加。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+FIGURE_KIND = "figure"
+APPENDIX_TITLE = "板书图（未定位到片段）"
+
+
+def _norm_image(value: Any) -> str:
+    """`boards/b2.png` 与 `b2.png` 视为同一块板。"""
+    s = str(value or "").replace("\\", "/").strip()
+    return s.rsplit("/", 1)[-1].lower()
+
+
+def _numbers(*vals: Any) -> list[float]:
+    return [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+
+
+def _pick_picture_time(pic: dict) -> float | None:
+    for k in ("t_picked", "t_first"):
+        v = pic.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+    return None
+
+
+def _board_of(pic: dict, boards: list[Any]) -> Any | None:
+    key = _norm_image(pic.get("source_image"))
+    if not key:
+        return None
+    for b in boards:
+        if _norm_image(getattr(b, "image", "")) == key:
+            return b
+    return None
+
+
+def _overlap(a0: float, a1: float, b0: float, b1: float) -> float:
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def _units_in_board(units: list[Any], t0: float | None, t1: float | None) -> list[Any]:
+    if t0 is None or t1 is None:
+        return []
+    scored = []
+    for u in units:
+        ov = _overlap(float(u.start), float(u.end), t0, t1)
+        if ov > 0:
+            scored.append((ov, float(u.start), u))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [x[2] for x in scored]
+
+
+def _nearest_unit(units: list[Any], t: float | None, limit: float = 30.0) -> Any | None:
+    if t is None:
+        return None
+    best = None
+    best_d = None
+    for u in units:
+        d = 0.0 if u.start <= t <= u.end else min(abs(float(u.start) - t),
+                                                 abs(float(u.end) - t))
+        if best_d is None or d < best_d:
+            best, best_d = u, d
+    if best is not None and best_d is not None and best_d <= limit:
+        return best
+    return None
+
+
+def _caption(pic: dict) -> str:
+    kind = str(pic.get("type") or "diagram")
+    label = {"diagram": "示意图", "plot": "函数图像", "chart": "图表"}.get(kind, kind)
+    return "板书手绘图（%s）" % label
+
+
+def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
+    """一张图 → 一个 fuse 块。时间优先级：ASR > 板 > 图片。"""
+    board = _board_of(pic, list(getattr(bundle, "boards", []) or []))
+    units = list(getattr(bundle, "asr_units", []) or [])
+    t0 = getattr(board, "t_start", None) if board is not None else None
+    t1 = getattr(board, "t_done", None) if board is not None else None
+
+    cand = _units_in_board(units, t0, t1)
+    unit = cand[0] if cand else _nearest_unit(units, t1)
+    pic_t = _pick_picture_time(pic)
+    t = None
+    span = None
+    quality = "unknown"
+    t_source = "none"
+    evidence = None
+    if unit is not None:
+        t = float(unit.start)
+        span = [float(unit.start), float(unit.end)]
+        quality = "unit"
+        t_source = "asr"
+        evidence = unit.id
+        if pic_t is not None and abs(pic_t - t) > 60.0:
+            warnings.append({
+                "level": "info", "code": "figure_time_from_asr",
+                "detail": ("图 %s 自带时间 %.1fs 与 ASR 证据 %s（%.1fs）相差 %.0fs，"
+                           "按 ASR 定位" % (pic.get("image"), pic_t, unit.id, t,
+                                           abs(pic_t - t))),
+            })
+    elif t1 is not None:
+        t = float(t1)
+        quality = "board_only"
+        t_source = "board"
+    elif board is not None and pic_t is not None:
+        # 板对得上、但板本身没有时间窗：这是唯一允许用图片时间的场景。
+        t = float(pic_t)
+        quality = "picture_only"
+        t_source = "picture"
+        warnings.append({
+            "level": "warn", "code": "figure_time_from_picture",
+            "detail": ("图 %s 对应的板没有时间窗，只能用图片时间 %.1fs（可能不准）"
+                       % (pic.get("image"), pic_t)),
+        })
+    elif board is None:
+        # source_image 对不上任何板：既没有 ASR 证据，也没有板的上下文。
+        # 图片时间不可信，宁可进附录，也不要按它猜一个节。
+        warnings.append({
+            "level": "warn", "code": "figure_without_board",
+            "detail": ("图 %s 的 source_image=%r 对不上任何板；"
+                       "不按图片时间 %s 猜节，放入附录"
+                       % (pic.get("image"), pic.get("source_image"),
+                          ("%.1fs" % pic_t) if pic_t is not None else "（无）")),
+        })
+
+    fid = "fig_%04d" % int(pic.get("id") or 0)
+    block = {
+        "kind": FIGURE_KIND,
+        "text": _caption(pic),
+        "src": "figure:" + fid,
+        "sources": ["figure:" + fid],
+        "t": t,
+        "t_span": span,
+        "time_quality": quality,
+        # 07 靠这个字段出 \includegraphics；相对工作目录
+        "image": str(pic.get("image") or ""),
+        "board": pic.get("source_image"),
+        "bbox": pic.get("bbox_native"),
+        "t_source": t_source,
+        "picture_t": pic_t,
+        "time_evidence": evidence,
+    }
+    return block
+
+
+def _pick_section_by_time(sections: list[dict], t: float) -> dict | None:
+    best, best_d = None, None
+    for s in sections:
+        a, b = s.get("t_start"), s.get("t_end")
+        if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+            continue
+        if a <= t <= b:
+            return s
+        d = min(abs(t - a), abs(t - b))
+        if best_d is None or d < best_d:
+            best, best_d = s, d
+    return best
+
+
+def _pick_section_by_unit(sections: list[dict], unit_id: str | None) -> dict | None:
+    """优先用「这个 ASR 单元已经归到哪一节」决定图的位置。"""
+    if not unit_id:
+        return None
+    needle = "asr:" + unit_id
+    for s in sections:
+        for b in s.get("blocks") or []:
+            srcs = [b.get("src")] + list(b.get("sources") or [])
+            if needle in [str(x) for x in srcs if x]:
+                return s
+    return None
+
+
+def _sort_blocks(blocks: list[dict]) -> list[dict]:
+    # 同一时刻：讲稿 → 公式 → 图（图放在被讲到的内容之后更自然）
+    order = {"speech": 0, "text": 1, "formula": 2, "example": 3, "figure": 4}
+    return sorted(blocks, key=lambda b: (b.get("t") is None, b.get("t") or 0.0,
+                                         order.get(str(b.get("kind")), 5)))
+
+
+def attach_figures(sections: list[dict], bundle: Any, pictures_path: Path,
+                   warnings: list[dict] | None = None,
+                   dry_run: bool = False) -> dict:
+    """把 pictures.json 里的真图按 ASR 证据插进 sections（就地修改）。"""
+    warnings = warnings if warnings is not None else []
+    removed = 0
+    for s in sections:
+        keep = []
+        for b in s.get("blocks") or []:
+            if str(b.get("kind")) == FIGURE_KIND:
+                removed += 1
+            else:
+                keep.append(b)
+        s["blocks"] = keep
+    sections[:] = [s for s in sections if s.get("id") != 9999 or s.get("blocks")]
+
+    stats = {"figures": 0, "placed": 0, "appendix": 0, "skipped_no_image": 0,
+             "removed_previous": removed, "asr_timed": 0, "board_timed": 0,
+             "picture_timed": 0, "no_time": 0}
+    p = Path(pictures_path)
+    if not p.is_file():
+        return stats
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        warnings.append({"level": "warn", "code": "pictures_unreadable",
+                         "detail": "读不了 %s：%s" % (p, exc)})
+        return stats
+    pics = [x for x in (doc.get("pictures") or [])
+            if isinstance(x, dict) and x.get("figure", True)]
+
+    misplaced: list[dict] = []
+    for pic in pics:
+        if not pic.get("image"):
+            stats["skipped_no_image"] += 1
+            continue
+        blk = _figure_block(pic, bundle, warnings)
+        stats["figures"] += 1
+        stats[blk["t_source"] + "_timed" if blk["t_source"] in
+              ("asr", "board", "picture") else "no_time"] += 1
+        t = blk.get("t")
+        if t is None:
+            misplaced.append(blk)
+            continue
+        sec = (_pick_section_by_unit(sections, blk.get("time_evidence"))
+               or _pick_section_by_time(sections, float(t)))
+        if sec is None:
+            misplaced.append(blk)
+            continue
+        sec.setdefault("blocks", []).append(blk)
+        stats["placed"] += 1
+
+    for s in sections:
+        s["blocks"] = _sort_blocks(s.get("blocks") or [])
+    if misplaced:
+        sections.append({
+            "id": 9999, "title": APPENDIX_TITLE,
+            "title_evidence": {"sources": [], "t": None},
+            "t_start": None, "t_end": None, "boards": [], "token_estimate": 0,
+            "blocks": _sort_blocks(misplaced), "unknown_time": True,
+            "coverage": {"window_units": 0, "matched_units": 0, "block_units": 0},
+        })
+        stats["appendix"] = len(misplaced)
+        warnings.append({"level": "warn", "code": "figures_unplaced",
+                         "detail": "%d 张图没有可用的时间证据，放入附录节"
+                                   % len(misplaced)})
+    return stats

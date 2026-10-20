@@ -83,10 +83,10 @@ else
   bad "没有 ~/.cache/Tectonic —— 断网编译必失败（联网预热一次即可）"
 fi
 
-# prompt 文件（档2 现在从外部读，缺了直接跑不了）
-[ -f steps/08_tier2_llm/prompts/notes.zh.txt ] \
-  && ok "prompt 文件 steps/08_tier2_llm/prompts/notes.zh.txt" \
-  || bad "缺 steps/08_tier2_llm/prompts/notes.zh.txt —— 档2 会直接退出"
+# prompt 文件（⑦ 从外部读，缺了直接跑不了）
+[ -f steps/07_json_to_tex/prompts/notes.zh.txt ] \
+  && ok "prompt 文件 steps/07_json_to_tex/prompts/notes.zh.txt" \
+  || bad "缺 steps/07_json_to_tex/prompts/notes.zh.txt —— ⑦ 会直接退出"
 
 command -v ffmpeg >/dev/null || [ -x ~/.local/bin/ffmpeg ] \
   && ok "ffmpeg" || bad "缺 ffmpeg"
@@ -229,15 +229,14 @@ fi
 echo
 echo "  ── 成稿（纯本地）──"
 
-# 档1 板级：boards.json + board_ocr/ + asr.json → notes.tex（含 tectonic 编译）
+# ⑦ 确定性出稿：fuse.json 或板级上游 → notes.tex（不调 API）
 if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
    && [ -f "$BOARDS_DIR/asr.json" ]; then
-  run_t "build_tex_boards（档1 板级 + 编译）" 600 "$TMP/bt.log" \
-    "$PY" $S/07_tier1_tex/build_tex_boards.py "$BOARDS_DIR" \
-    --video "$BOARDS_DIR/$(basename "$BOARDS_DIR").mp4" --compile \
-    --out "$TMP/n1.tex"
+  run_t "json_to_tex --no-llm（确定性出稿）" 600 "$TMP/bt.log" \
+    "$PY" $S/07_json_to_tex/json_to_tex.py "$BOARDS_DIR" \
+    --out "$TMP/n1.tex" --no-llm
 else
-  skip "build_tex_boards（$BOARDS_DIR 缺 boards.json / board_ocr / asr.json）"
+  skip "json_to_tex --no-llm（$BOARDS_DIR 缺 fuse.json / boards.json 等）"
 fi
 
 # ── 断网编译 ────────────────────────────────────────────────────────
@@ -250,7 +249,7 @@ else
 fi
 
 echo
-echo "  ── 档2：netns 里起 LLM 再跑（最接近真实断网场景）──"
+echo "  ── ⑦：netns 里起 LLM 再跑（最接近真实断网场景）──"
 if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
    && [ -f "$BOARDS_DIR/cuts.json" ]; then
   CUTS=$("$PY" -c "import json,sys;print(','.join(map(str,json.load(open(sys.argv[1])))))" "$BOARDS_DIR/cuts.json")
@@ -274,9 +273,14 @@ if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
     if [ \$READY -ne 1 ]; then
       echo 'LLM 起不来（等了 180s）'; tail -5 '$TMP/llm.log'; kill \$LLM 2>/dev/null; exit 3
     fi
-    $PY $S/08_tier2_llm/polish_tex.py '$BOARDS_DIR' --boards \
+    $PY $S/07_json_to_tex/json_to_tex.py '$BOARDS_DIR' --boards \
       --out '$TMP/n2.tex' --cuts '$CUTS' \
       --api http://127.0.0.1:8099/v1 --model qwen3-8b > '$TMP/pt.log' 2>&1
+    RC=\$?
+    if [ \$RC -eq 0 ]; then
+      $PY $S/08_text_to_pdf/text_to_pdf.py '$TMP/n2.tex' --outdir '$TMP/t2' >> '$TMP/pt.log' 2>&1
+      RC=\$?
+    fi
     RC=\$?
     # 关掉 LLM：SIGTERM → 等它真的走 → 兜底 SIGKILL。
     # 只发 SIGTERM 不等是不够的，见文件里 _stop_netns_llm 上面的注释。
@@ -286,7 +290,7 @@ if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
     exit \$RC
   " >"$TMP/pt_outer.log" 2>&1
   if [ $? -eq 0 ]; then
-    ok "polish_tex（档2，netns 内自起 LLM）"
+    ok "json_to_tex（⑦，netns 内自起 LLM）+ ⑧ 编译"
   else
     bad "polish_tex 断网失败（$TMP/pt.log / $TMP/pt_outer.log）"
     grep -iE "error|Traceback|健康|起不来|connection" "$TMP/pt.log" "$TMP/pt_outer.log" 2>/dev/null \

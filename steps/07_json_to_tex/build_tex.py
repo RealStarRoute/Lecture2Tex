@@ -1,7 +1,11 @@
-r"""build_tex.py —— 档 1：把 ocr.json + asr.json 组装成 TeX「素材稿」。
+r"""build_tex.py —— 07 共用的底层工具：混排转 TeX、切点检测、校验。
+
+> 2026-10-20 步骤重排：原「档 1 素材稿」入口已并入 ⑦ `json_to_tex.py`；
+> 本文件的 CLI 仍保留，用于旧数据/对照，但默认链路不再单独调它。
+> 下面的说明是这段历史设计，数值与坑仍然有效。
 
 ═══════════════════════════════════════════════════════════════════════
-档 1 是什么，不是什么
+档 1 是什么，不是什么（历史说明）
 ═══════════════════════════════════════════════════════════════════════
 **是**：把两条链路的结果按**可复现的规则**拼成一份能编译的 TeX——
 板书行按「屏幕片段 → 几何(y,x)」排好序当骨架，每段的 ASR 原文当讲解。
@@ -30,9 +34,9 @@ ASR 是口语稿（"对不对""是吧"）。**判断"这是定义还是定理""�
   3. 剩下的当文本，转义 TeX 特殊字符
 
 用法：
-    python steps/07_tier1_tex/build_tex.py data/4 --out data/4/notes.tex
-    python steps/07_tier1_tex/build_tex.py data/4 --out data/4/notes.tex --asr-mode comment
-    python steps/07_tier1_tex/build_tex.py data/4 --out data/4/notes.tex --cuts 2,8,40,213,308,313,322
+    python steps/07_json_to_tex/build_tex.py data/4 --out data/4/notes.tex
+    python steps/07_json_to_tex/build_tex.py data/4 --out data/4/notes.tex --asr-mode comment
+    python steps/07_json_to_tex/build_tex.py data/4 --out data/4/notes.tex --cuts 2,8,40,213,308,313,322
 """
 from __future__ import annotations
 

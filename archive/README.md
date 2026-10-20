@@ -17,7 +17,7 @@
 | `extract_frames.py` | 按 ASR 时间戳抽帧，每段出一张干净板书图（112 段 → 112 张） | 同上 |
 | `refine_lines.py` | 精筛：水印 / 播放器 UI / 包含式重复判据，就地改写 `lines.json` / `ocr.json`（run.sh 第 5 步） | 2026-10-16 步骤重排：⑤ 改为 OCR×ASR 互证互补（`steps/05_refine/` 占位） |
 | `refine_lines_README.md` | 上者的说明文档 | 同上 |
-| `tuneOcrAsr_README.md` | ⑥ 旧「OCR/ASR 调优」步骤说明（程序从未就位） | 2026-10-16 步骤重排：⑥ 改为按时间戳嵌入非文本图形（`steps/06_assemble/` 占位） |
+| `tuneOcrAsr_README.md` | ⑥ 旧「OCR/ASR 调优」步骤说明（程序从未就位） | 2026-10-20 最终并入 `steps/05_refine/`（互证 + 按 ASR 时间嵌图） |
 
 ## 为什么归档
 

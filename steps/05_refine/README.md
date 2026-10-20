@@ -1,7 +1,8 @@
-# ⑤ refine —— OCR × ASR 互证互补
+# ⑤ refine —— OCR × ASR 互证互补 + 按 ASR 时间嵌图
 
 > 路线图第 5 项。施工图是仓库根目录的 `ASR与OCR互证方案.md`。
-> **状态：L1–L4 已实现**（2026-10-17），默认只产出派生文件，不改上游证据。
+> **状态：L1–L4 已实现**（2026-10-17）；**2026-10-20 起 L5 嵌图并入本步**。
+> 默认只产出派生文件，不改上游证据。
 
 ## 运行目标
 
@@ -11,7 +12,11 @@
    用板时间窗内的 ASR 证据，把行级时间细化到 `phrase` / `unit`。
 2. **互相纠错**：用 OCR 的术语修 ASR 的同音错字，用 ASR 的讲解修 OCR 的固有误识。
 3. **整合成节**：产出 `fuse.json`，按节分块，每块带来源 id 和代码装配的时间戳。
-4. **可追溯**：原文、纠正前后、命中的证据句、夹紧过程全部进 `fuse.audit.json`。
+4. **把图放进正确的位置**：读 ④ 的 `pictures.json`，按"图所在的板 → 板窗口内的
+   ASR 证据单元 → 该单元所属的节"插入 `kind: figure` 块。**时间以 ASR 为主**，
+   图片自带的 `t_picked`/`t_first` 只作兜底并记录差异；`source_image` 对不上
+   任何板时直接进「板书图（未定位到片段）」附录，不拿图片时间猜节。
+5. **可追溯**：原文、纠正前后、命中的证据句、夹紧过程、图的定位证据全部进 `fuse.audit.json`。
 
 三条硬边界：
 
@@ -29,6 +34,7 @@
 | L2 | `ingest.py` | 字段别名归一、ASR 区间重建/粒度判定/证据单元、板级或行级 OCR 装载、分节 | 否 |
 | L3 | `align.py` | 公式口头读法归一、候选召回、LLM 选编号、短语夹紧、单调性校验 | 可选 |
 | L4 | `fuse.py` + `prompts/` | 逐节整合、来源 id → 时间戳装配、audit | 可选 |
+| L5 | `figures.py` | 读 `pictures.json`，按板窗口内的 ASR 证据把图插进节（幂等） | 否 |
 
 > 方案里写的 `io.py` 在 Python 里会与标准库 `io` 冲突（`sys.modules` 里已存在），
 > 所以实现文件叫 `ingest.py`；接口与职责不变。
@@ -40,10 +46,12 @@
 | 输入 | `asr.json`（新链路 `start`/`end`，旧链路只有 `end` 也能吃） |
 | 输入 | 板级：`boards.json` + `board_ocr/<stem>.board_ocr.json` |
 | 输入 | 行级：`ocr.json` + `lines.json` |
+| 输入 | `pictures.json` + `pictures/`（④ 的产物；没有则跳过嵌图） |
 | 输入 | `lexicon/terms.zh.json`、`lexicon/normalize.zh.json`、`steps/02_asr/hotwords-default.txt` |
-| 输出 | `fuse.json` —— 成品，按节分块，可直喂下游 |
+| 输出 | `fuse.json` —— 成品，按节分块（含 `kind: figure` 图块），可直喂 ⑦ |
 | 输出 | `fuse.audit.json` —— 原文 / 纠正 / 证据 / 夹紧 / LLM 调用 |
 | 输出 | `tune.json`、`tune_report.txt`、`refine_report.txt` |
+| 可选 | `--no-figures` 关闭嵌图；`--pictures <path>` 指定其他 manifest |
 | 可选 | `--apply` → `asr.guard.json`、`ocr.guard.json`、`board_ocr_guard/*.board_ocr.json`（原文件不动） |
 
 ## 怎么跑
@@ -77,7 +85,7 @@ $PY -m unittest discover -s steps/05_refine/tests -t steps/05_refine
 `--profile stub` 会保留 L2–L4 全部代码路径，但模型返回空结果，于是走确定性回退；
 它适合在没有 llama-server 时验收 schema 和时间装配。
 
-接进整条链路时用 `REFINE=1`（默认关，失败也不会拖垮档1/档2）：
+接进整条链路时用 `REFINE=1`（`run.sh` **默认就是开**；失败也不会拖垮 ⑦/⑧）：
 
 ```bash
 REFINE=1 REFINE_PROFILE=stub ./run.sh data/1 1.mp4
@@ -165,7 +173,7 @@ python eval/refine_coverage.py data/test1 --json
 `fuse.json` 的 `blocks` 必须是**本节时间窗内的全部内容**：OCR 行 + 全部 ASR
 单元。对齐结果只用来给 OCR 行标注证据（`sources` / `aligned`），**不能当过滤
 条件**——第一版只输出被行命中的单元，真实课上 378 段讲稿只有 10 段进产物
-（7.3%），档1/档2 只见零碎片段，而 14 例合成数据全绿没暴露。
+（7.3%），⑦/⑧ 只见零碎片段，而 14 例合成数据全绿没暴露。
 
 - 单元→节**归属制**（`_assign_units`）：每个单元恰好进一节，窗口重叠不重复
 - 未被任何行命中的讲稿以 `aligned=False` 追加，**不过 LLM**（确定性，不丢内容）
@@ -181,6 +189,28 @@ python eval/refine_coverage.py data/test1 --json
 12s/1523tok 出 JSON；不关 24s/4096tok 空内容）。严格按 OpenAI 规范、不认这个
 参数的端点请改回 `false`。`stub` 的调用记录标 `skipped`，`meta.llm_calls` 只
 统计真实调用。
+
+## 嵌图（L5，2026-10-20 并入，原独立 ⑥）
+
+图片没有自己的可靠时钟：`t_picked`/`t_first` 只说明"这一帧出现在视频里"，
+不说明老师正在讲它。所以本步把图当第三路证据，和 OCR 行用同一套时间基准：
+
+1. 由 `source_image` 找到图所在的板；
+2. 在该板的 `[t_start, t_done]` 窗口里找**重叠最多**的 ASR 单元；
+   窗口里没有语音时，取距 `t_done` 最近（30s 内）的单元；
+3. 图的时间 = 该 ASR 单元的 `start`，`time_quality = unit`，
+   `t_source = asr`，`time_evidence = uXXXX`；
+4. 用"这个 ASR 单元已经被归到哪一节"决定图落在哪一节（不是按图片时间猜）；
+5. 没有语音才退到板的 `t_done`（`board_only`）；连板都没有才用图片时间
+   （`picture_only`，并记 `figure_time_from_picture` 警告）；再没有就进
+   「板书图（未定位到片段）」附录节。
+
+图片自带时间与 ASR 证据相差 > 60s 时，会记一条 `figure_time_from_asr` 说明
+"按 ASR 定位"，原图片时间保存在 `picture_t` 里，方便追查。
+
+幂等：每次先摘掉已有的 `kind == "figure"` 块再重插；重复跑不会叠加。
+统计写在 `fuse.meta.figures`（`placed` / `appendix` / `asr_timed` /
+`board_timed` / `picture_timed` / `removed_previous`）。
 
 ## 与旧精筛的关系
 

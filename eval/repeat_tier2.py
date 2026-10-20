@@ -47,7 +47,7 @@
 
     # A/B 对比两个 prompt
     python eval/repeat_tier2.py data/5 --runs 5 \\
-        --ab steps/08_tier2_llm/prompts/notes.zh.txt steps/08_tier2_llm/prompts/exp-a.txt
+        --ab steps/07_json_to_tex/prompts/notes.zh.txt steps/07_json_to_tex/prompts/exp-a.txt
 
     # 快速看一眼（只测前 4 段）
     python eval/repeat_tier2.py data/5 --runs 3 --limit 4
@@ -67,12 +67,11 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# 档1 / 档2 现在分处两个流程文件夹，两个都要进 sys.path。
-sys.path.insert(0, str(ROOT / "steps" / "07_tier1_tex"))
-sys.path.insert(0, str(ROOT / "steps" / "08_tier2_llm"))
+# ⑦ JSON to TeX 把 TeX 构建与 LLM 生成放在同一个文件夹。
+sys.path.insert(0, str(ROOT / "steps" / "07_json_to_tex"))
 
 from build_tex import check_tex  # noqa: E402  返回"问题列表"，空列表=没问题
-from polish_tex import (  # noqa: E402
+from json_to_tex import (  # noqa: E402
     build_prompt, chat, coverage, load_prompt, load_segments, strip_fences,
 )
 

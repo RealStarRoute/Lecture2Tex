@@ -1,4 +1,7 @@
-r"""build_tex_boards.py —— 档 1：优先读 ⑤ 的 fuse.json → TeX 素材稿。
+r"""build_tex_boards.py —— ⑦ 的确定性构建：fuse.json → 带可点击时间戳的 TeX。
+
+2026-10-20 起，本文件是 ⑦ `json_to_tex.py` 的 `--no-llm` 路径与 API
+失败时的兜底：不打模型，按节/块顺序原样排版，时间戳同样由宏注入。
 
 2026-10-17 起，互证成品是**默认输入**：fuse.json 里已经有纠正后的文本、
 代码装配的时间戳和分节，档1 再回读 boards.json / board_ocr / asr.json 只会
@@ -19,15 +22,16 @@ r"""build_tex_boards.py —— 档 1：优先读 ⑤ 的 fuse.json → TeX 素�
     片段内按 (y1, x1) 几何排序          片段内**板按 t_done**、板内区域按 (y, x)
     04_pictures 从掩码抠手绘图          不再需要（整板图里本来就有图）
 
-档 1 的定位不变：**确定性素材稿**，零 LLM 依赖，每次跑结果完全一样；
-验证「片段切分 + 板级配对 + 区域排序」这条骨架链路，顺便产出档 2 输入。
+确定性构建的定位不变：**零 LLM 依赖**，每次跑结果完全一样；
+验证「片段切分 + 板级配对 + 区域排序」这条骨架链路，顺便产出
+`tier1.json` 供评测/对照。
 
 混排转换（中文和 LaTeX 混在一条里 → TeX）复用 build_tex 的 `ocrmix_to_tex`，
 硬切检测复用 `detect_cuts`，cuts.json 缓存约定也一致（有缓存就不重扫全片帧）。
 
 用法：
-    python steps/07_tier1_tex/build_tex_boards.py data/1 --video data/1/1.mp4
-    python steps/07_tier1_tex/build_tex_boards.py data/1 --compile   # 出稿后调 tectonic
+    python steps/07_json_to_tex/build_tex_boards.py data/1 --video data/1/1.mp4
+    python steps/07_json_to_tex/build_tex_boards.py data/1 --compile   # 出稿后调 tectonic
 """
 from __future__ import annotations
 
@@ -268,6 +272,13 @@ def sanitize_region_latex(s: str) -> str:
     s = _TEXT_SPAN.sub(_fix_text, s)
     for k, v in _UNICODE_MATH.items():
         s = s.replace(k, v)
+    # ⑤ 的 OCR 文本里 \left/\right 经常跨 `\\` 断开（data/test1 实测：
+    # `\left|a_n - a_{n-1} \\ \right|`），TeX 报 "Missing \right. inserted"。
+    # 确定性路径不追求自动定界符大小，直接去掉两个命令、保留括号/竖线本身。
+    # OCR 还会把 \\frac{C} 和分母 {p_1} 拆到 array 的两行（中间夹 `\\`）。
+    s = re.sub(r"(\\[dt]?frac\{[^{}]*\})\s*\\\\\s*(?=\{)", r"\1", s)
+    s = re.sub(r"\\(?:left|right)\s*\.", "", s)
+    s = re.sub(r"\\(?:left|right)(?=[\s\\{}|()\[\].]|$)", "", s)
     return s
 
 
@@ -513,6 +524,7 @@ def split_long_rows(tex: str, limit: int = ROW_LIMIT) -> str:
     out: list[str] = []
     depth = 0
     in_math = False
+    left_depth = 0          # \left...\right 之间不能断，否则 TeX 报 Missing \right
     row_len = 0
     i, n = 0, len(tex or "")
     while i < n:
@@ -523,6 +535,10 @@ def split_long_rows(tex: str, limit: int = ROW_LIMIT) -> str:
             out.append(tok)
             if tok == "\\\\":
                 row_len = 0
+            elif tok.startswith("\\left"):
+                left_depth += 1
+            elif tok.startswith("\\right"):
+                left_depth = max(0, left_depth - 1)
             i += len(tok)
             continue
         if ch == "{":
@@ -540,9 +556,11 @@ def split_long_rows(tex: str, limit: int = ROW_LIMIT) -> str:
         # 只在**安全断点**断：刚闭合一个 \text{} 组，或标点处。
         # 单纯的空格也会切进数学式（实测把 |a_m - a_{m-1}| 拆成两行），所以不算；
         # 另外断点后面不能紧跟运算符/右括号。
-        if depth == 0 and not in_math and (ch == "}" or ch in _PUNCT):
+        if depth == 0 and not in_math and left_depth == 0 and (ch == "}" or ch in _PUNCT):
             _nxt = tex[i:].lstrip()[:1]
-            if _nxt and _nxt in "+-=<>|)}":
+            # 后面紧跟组/可选项时不要断：`\frac{C}{p_1}` 的 `}` 与 `{` 之间
+            # 插 `\\` 会把命令和它的第二个参数拆到两行（data/test1 实测）。
+            if _nxt and _nxt in "+-=<>|)}[{":
                 continue
             if row_len >= limit:
                 out.append(" \\\\\n")
@@ -636,7 +654,16 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         #    （实测 data/1 的 B001L001：内容全是 `$\lim…$` + `\text{…}`）。
         complete = any(x in text for x in (r"\[", "$$")) or bool(re.search(
             r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", text))
-        body = text if complete else "\\[\n%s\n\\]" % text
+        if complete:
+            body = text
+        else:
+            # 裸公式里可能已经带行内定界符：OCR 常见 `\(...\)`，旧档1 也见过
+            # `$...$`。它们嵌进 `\[...\]` 后会触发 “Bad math environment
+            # delimiter”（data/test1 实测 24 个公式块里 14 个带 `\(`）。
+            # 既然外层已经是行间数学，内层定界符只留内容、不保留符号。
+            inner = text.replace(r"\(", "").replace(r"\)", "")
+            inner = re.sub(r"(?<!\\)\$", "", inner)
+            body = "\\[\n%s\n\\]" % inner
         rendered = row_tex({"text": body, "is_latex": True,
                             "id": b.get("src") or "fuse"},
                            verify=verify_formulas)
@@ -665,6 +692,13 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         if not img:
             return r"\textit{[图] %s}" % ocrmix_to_tex(text)
         cap = ocrmix_to_tex(text) if text else ""
+        _ft = b.get("t")
+        if isinstance(_ft, (int, float)):
+            _span = b.get("t_span") or [_ft, _ft]
+            cap = (cap + " " + tstamp(
+                fmt_clock(_ft),
+                "图 · %s · %s" % (fmt_span(_span[0], _span[1]),
+                                 b.get("t_source") or b.get("time_quality") or "?")))
         out = [r"\begin{center}",
                r"\includegraphics[width=.78\linewidth,height=.42\textheight,"
                r"keepaspectratio]{%s}" % img]
@@ -674,6 +708,86 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         return "\n".join(out)
     return ocrmix_to_tex(text)
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 可点击的时间戳（07 JSON→TeX 的「用户友好」部分）
+# ═══════════════════════════════════════════════════════════════════════════
+# 点击水印不是超链接跳页，而是展开一个隐藏层（OCG）。ocgx2 在 XeTeX/tectonic
+# 下可用（实测 2026-10-20），Acrobat / PDF-XChange / 多数浏览器 PDF 阅读器
+# 都支持 SetOCGState；不支持时仍能看见蓝色时间标签，只是点不开。
+TS_MACROS = r"""\usepackage{hyperref}
+\usepackage{ocgx2}
+\hypersetup{hidelinks}
+\newcounter{tsstamp}
+\newcommand{\tstamp}[2]{%
+  \stepcounter{tsstamp}%
+  \begin{ocg}{ts-\thetsstamp}{ts-\thetsstamp}{0}%
+    \colorbox{black!5}{\parbox[t]{.78\linewidth}{\footnotesize #2}}%
+  \end{ocg}%
+  \switchocg{ts-\thetsstamp}{%
+    \colorbox{blue!10}{\footnotesize\,\textcolor{blue!55!black}{#1}}\,}%
+}
+"""
+
+
+def fmt_clock(seconds: float | int | None) -> str:
+    """秒 → 人看的时钟串。>=1h 用 h:mm:ss，否则 mm:ss。"""
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
+        return "?"
+    total = int(round(float(seconds)))
+    h, rem = divmod(max(0, total), 3600)
+    m, sec = divmod(rem, 60)
+    return "%d:%02d:%02d" % (h, m, sec) if h else "%02d:%02d" % (m, sec)
+
+
+def fmt_span(t0: float | int | None, t1: float | int | None) -> str:
+    a = fmt_clock(t0)
+    b = fmt_clock(t1)
+    return a if a == b or b == "?" else "%s--%s" % (a, b)
+
+
+def tstamp(label: str, detail: str) -> str:
+    r"""一个可点击的时间标签；点开后展开 detail（已转义）。"""
+    return r"\tstamp{%s}{%s}" % (label, _esc_text(detail))
+
+
+def section_time_line(sec: dict) -> str:
+    """节标题下的时间条：点一下展开本节时间轴与统计。"""
+    t0, t1 = sec.get("t_start"), sec.get("t_end")
+    if not isinstance(t0, (int, float)):
+        return ""
+    blocks = [b for b in (sec.get("blocks") or []) if isinstance(b, dict)]
+    n_fig = sum(1 for b in blocks if str(b.get("kind")) == "figure")
+    detail = ("本节 %s · %d 个互证块 · %d 张图 · 时间来自 ASR/板级证据"
+              % (fmt_span(t0, t1), len(blocks), n_fig))
+    return r"\noindent\small 时间 %s\par" % tstamp(fmt_span(t0, t1), detail)
+
+
+def block_anchor_line(sec: dict, limit: int = 24) -> str:
+    """节末的「时间锚点」：每条证据一个点击标签，展开精确秒数+来源+质量。"""
+    items: list[str] = []
+    for b in (sec.get("blocks") or []):
+        if not isinstance(b, dict):
+            continue
+        t = b.get("t")
+        if not isinstance(t, (int, float)):
+            continue
+        span = b.get("t_span") or [t, t]
+        src = str(b.get("src") or ",".join(b.get("sources") or []) or "?")
+        kind = str(b.get("kind") or "?")
+        quality = str(b.get("time_quality") or "unknown")
+        snippet = _plain_text(b)[:16]
+        detail = "%s · %s · %s · %s" % (fmt_span(span[0], span[1]),
+                                        kind, quality, src)
+        if snippet:
+            detail += " · " + snippet
+        items.append(tstamp(fmt_clock(t), detail))
+        if len(items) >= limit:
+            break
+    if not items:
+        return ""
+    return (r"\par\smallskip\noindent{\footnotesize\color{gray}时间锚点：}"
+            + "".join(items))
 
 def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
                         provenance: str | None = None,
@@ -691,6 +805,7 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")
+    L.append(TS_MACROS)
     L.append(r"\usepackage{fancyhdr}")
     L.append(r"\pagestyle{fancy}")
     L.append(r"\fancyhf{}")
@@ -728,6 +843,9 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
         L.append(r"\section*{%s.\quad %s\quad\small\normalfont t=%.0f--%.0fs}"
                  % (_esc_text(str(sid)), ocrmix_to_tex(fix_glyphs(str(sec.get("title") or ""))),
                     t0, t1))
+        _time_line = section_time_line(sec)
+        if _time_line:
+            L.append(_time_line)
         blocks = sec.get("blocks") or []
         if not blocks:
             L.append(r"\textit{\small\color{gray}（本节无互证块）}")
@@ -746,6 +864,10 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
             stamp = "?" if bt is None else "%.1f" % float(bt)
             L.append("%% src=%s t=%s quality=%s" % (src, stamp, q))
             L.append(body)
+            L.append("")
+        _anchors = block_anchor_line(sec)
+        if _anchors:
+            L.append(_anchors)
             L.append("")
     # 记号速查：同一份笔记里记号混用（lim / limsup、Cauchy 大小写）是
     # 「每节独立生成、看不到全局」造成的，素材稿先把它列出来供核对。
@@ -909,6 +1031,7 @@ def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
     L.append(r"\usepackage{geometry}")
     L.append(r"\geometry{margin=2.5cm}")
     L.append(r"\usepackage{xcolor}")
+    L.append(TS_MACROS)
     L.append(r"\usepackage{fancyhdr}")
     L.append(r"\pagestyle{fancy}")
     L.append(r"\fancyhf{}")
@@ -988,7 +1111,7 @@ def find_tectonic() -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        description="档 1：优先读 ⑤ 的 fuse.json；没有时才回退板级上游")
+        description="⑦ 确定性构建：优先读 ⑤ 的 fuse.json；没有时才回退板级上游")
     ap.add_argument("data_dir", help="含 fuse.json（或 boards.json / board_ocr/ / asr.json）的目录")
     ap.add_argument("--fuse", default=None,
                     help="⑤ 的 fuse.json 路径（默认 <data_dir>/fuse.json）")
