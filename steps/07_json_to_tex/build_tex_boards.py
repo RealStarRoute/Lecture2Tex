@@ -562,7 +562,9 @@ def split_long_rows(tex: str, limit: int = ROW_LIMIT) -> str:
             # 插 `\\` 会把命令和它的第二个参数拆到两行（data/test1 实测）。
             if _nxt and _nxt in "+-=<>|)}[{":
                 continue
-            if row_len >= limit:
+            # 环境结尾（\end{array} 等）后不能断：后面紧跟 \\ 会报 "There's no line here to end"
+            if row_len >= limit and not re.search(
+                    r"\\end\{[A-Za-z*]+\}\s*$", "".join(out)):
                 out.append(" \\\\\n")
                 row_len = 0
     return "".join(out)

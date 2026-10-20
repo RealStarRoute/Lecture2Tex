@@ -167,10 +167,19 @@ def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
     #     否则模型原样抄进 TeX（实测 `! Missing $ inserted.`）；
     #   - 板级 board_ocr 的 latex 字段**本来就是完整 LaTeX**（自带
     #     `\[...\]`/`$...$`），再包一层会 Bad math delimiter —— 原样给。
-    board = "\n".join(
-        "%d. %s" % (i, r["text"] if r.get("is_latex")
-                    else ocrmix_to_tex(r["text"]))
-        for i, r in enumerate(seg["lines"], 1))
+    _ENV_ZH = {"definition": "定义", "theorem": "定理", "lemma": "引理",
+               "corollary": "推论", "proposition": "命题", "example": "例",
+               "remark": "注记"}
+
+    def _one_line(i: int, r: dict) -> str:
+        body = r["text"] if r.get("is_latex") else ocrmix_to_tex(r["text"])
+        env = _ENV_ZH.get(str(r.get("env") or ""))
+        if not env:
+            return "%d. %s" % (i, body)
+        tag = "〔板书标注：%s%s〕" % (env, ("「%s」" % r["env_name"]) if r.get("env_name") else "")
+        return "%d. %s %s" % (i, tag, body)
+
+    board = "\n".join(_one_line(i, r) for i, r in enumerate(seg["lines"], 1))
     # tier1.json 已经把本节 speech 块切好了；旧行级/板级路径才按时间过滤 asr。
     rows = seg["speech"] if "speech" in seg else [
         s for s in asr if seg["t0"] <= s["start"] < seg["t1"]]
@@ -353,6 +362,33 @@ _ALIGN_ENVS = {
 }
 
 
+# 本地小模型常把口头禅原样留下（云端 GLM 基本为 0）。这些词在任何数学语境里
+# 都不会出现，删掉不损失内容；但**必须只匹配纯文字上下文**——第一版正则写宽了，
+# 实测把 `$a_n$` 整个吃掉过，所以下面每条都要求两侧是中文/标点。
+_FILLER_WORDS = ("这个这个", "就是说", "我们来看", "我们先看", "大家注意", "对不对",
+                 "对吧", "是吧")
+
+
+def strip_fillers(t: str) -> str:
+    """删掉纯口头禅（「…由定义，对吧，可得」→「…由定义，可得」）。
+
+    两条规则，都只在纯中文上下文里生效：
+    1. 孤立的口头禅（前后都是中文/标点）直接删，并把重复标点合并；
+    2. 句首的引导语 + 紧跟的逗号一起删。
+    调用后可以用 `$`/命令计数前后一致来验证没伤到数学。
+    """
+    if not t:
+        return t
+    out = t
+    for w in _FILLER_WORDS:
+        out = re.sub(r"(?<=[\u4e00-\u9fff，,；;：:])[，,]?\s*" + re.escape(w) +
+                     r"\s*(?=[，。；：！？,.;、])", "", out)
+        out = re.sub(r"(?:^|(?<=[。！？\n]))\s*" + re.escape(w) + r"[，,、]?\s*", "", out,
+                     flags=re.M)
+    out = re.sub(r"([，。；：、])\1+", r"\1", out)
+    return out
+
+
 def sanitize_stray_ampersands(t: str) -> str:
     r"""把**非对齐环境**里的 ``&`` 转义成 ``\&``。
 
@@ -524,14 +560,30 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
             # \text{}（实测 notes_polished.tex:223 "Missing $ inserted"）。
             # 只有行内 `$…$`、没有行间定界符的，是「散文夹公式」，按散文输出：
             # 包成 \[…\] 会嵌套 $（实测 notes_polished.tex:201 Missing $ inserted）。
+            # 板书 latex 的主体是 `\text{…}`/多行排版，不是散文：包成 array 行间
+            # 公式再走「验证 → 收宽 → 断行」。原来这里一律按散文原样塞进正文，
+            # 结果 PDF 里出现 `(2) \text{任意收敛的数列都是} Cauchy \text{列}` 这种
+            # 半源码半文字的东西（实测 data/1 每节末尾都有一坨）。
             if "$" in raw and not any(x in raw for x in (r"\[", "$$")):
-                out += fix_glyphs(raw) + "\n\n"
-                continue
+                rows = [ln.rstrip().rstrip("\\\\").rstrip()
+                        for ln in raw.splitlines() if ln.strip()]
+                if len(rows) > 1 or "\\text{" in raw or "\\begin{" in raw:
+                    # 板书行里的 `$…$` 是**行内数学定界符**，包进 \[…\] 之后就变成
+                    # 嵌套数学 → "Missing $ inserted"，15 条补录全被跳过。
+                    # 进 array 前把它们去掉（内容本身已经是数学）。
+                    rows = [re.sub(r"(?<!\\)\$", "", r) for r in rows]
+                    raw = "\\[\n\\begin{array}{l}\n%s\n\\end{array}\n\\]" % (
+                        " \\\\\n".join(rows))
+                else:
+                    out += fix_glyphs(raw) + "\n\n"
+                    continue
             complete = any(x in raw for x in (r"\[", "$$")) or bool(
                 re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
             body = raw if complete else "\\[\n%s\n\\]" % raw
-            rendered = fit_width(split_long_rows(fix_glyphs(
-                row_tex({"text": body, "is_latex": True}, verify=True))))
+            # 不再二次 split：包成 array 后每行已经是独立行，再插 \ 会落在
+            # `\end{array}` 之后（实测 "There's no line here to end"）。
+            rendered = fit_width(fix_glyphs(
+                row_tex({"text": body, "is_latex": True}, verify=True)))
         except Exception:                                    # noqa: BLE001
             rendered = ""
         # ⚠️ row_tex 验证不过时会**降级成转义引用块**（`\begin{quote}\texttt{…}}`
@@ -707,7 +759,10 @@ def load_segments_tier1(path_or_doc):
             elif text:
                 lines.append({"text": text, "is_latex": kind == "formula",
                               "id": b.get("src", ""), "t": b.get("t"),
-                              "src": b.get("src", "")})
+                              "src": b.get("src", ""),
+                              # 档1 已经从板书前缀认出「定义/定理/例…」，带上它
+                              # 模型才知道该用 theorem/definition 环境
+                              "env": b.get("env"), "env_name": b.get("env_name")})
         segs.append({
             "label": sec.get("id", len(segs) + 1),
             "blocks": sec.get("blocks") or [],
