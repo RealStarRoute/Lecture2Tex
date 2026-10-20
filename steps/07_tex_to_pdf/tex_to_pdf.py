@@ -11,9 +11,9 @@ r"""⑧ TeX to PDF —— 只做本地编译：.tex 进，.pdf 出，内容与�
 - 也让「排版出问题」与「内容被模型改坏」两件事可以分开定位。
 
 用法：
-    python steps/07_tex_to_pdf/text_to_pdf.py data/1              # 编译 data/1/notes.tex
-    python steps/07_tex_to_pdf/text_to_pdf.py data/1/notes.tex    # 指定文件
-    python steps/07_tex_to_pdf/text_to_pdf.py data/1 --outdir data/1/build
+    python steps/07_tex_to_pdf/tex_to_pdf.py data/1              # 编译 data/1/notes.tex
+    python steps/07_tex_to_pdf/tex_to_pdf.py data/1/notes.tex    # 指定文件
+    python steps/07_tex_to_pdf/tex_to_pdf.py data/1 --outdir data/1/build
 
 退出码：0=成功；1=编译失败；2=输入/引擎问题。
 """
