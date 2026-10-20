@@ -128,16 +128,16 @@ class SentenceMarksTest(unittest.TestCase):
         txt = "第一句。第二句！\n第三行没有句号\n"
         out = add_sentence_marks(txt, self._seg(), lambda t: "%02d:%02d" % divmod(int(t), 60))
         # 三个句子（最后一行没句号也算一句），按顺序对到两段讲稿的时刻
-        self.assertEqual(out.count("\\tsmark{"), 3, out)
-        self.assertIn("\\tsmark{tsline-1}{00:10}", out)
-        self.assertIn("\\tsmark{tsline-1}{01:40}", out)
+        self.assertEqual(out.count("\\tsmarkcopy{"), 3, out)
+        self.assertIn("\\tsmarkcopy{00:10}", out)
+        self.assertIn("\\tsmarkcopy{01:40}", out)
 
     def test_skips_math_and_structure(self):
         from json_to_tex import add_sentence_marks
         txt = "\\section{标题}\n\\[\nx = 1.\n\\]\n正文一句。\n"
         out = add_sentence_marks(txt, self._seg(), lambda t: "%.0f" % t)
-        self.assertNotIn("\\tsmark", out.split("\\[")[0])       # 标题不加
-        self.assertEqual(out.count("\\tsmark{"), 1)             # 只正文那一句
+        self.assertNotIn("\\tsmarkcopy", out.split("\\[")[0])  # 标题不加
+        self.assertEqual(out.count("\\tsmarkcopy{"), 1)        # 只正文那一句
         self.assertIn("x = 1.", out)                            # 公式原样
 
     def test_no_speech_is_noop(self):
@@ -145,23 +145,25 @@ class SentenceMarksTest(unittest.TestCase):
         txt = "第一句。"
         self.assertEqual(add_sentence_marks(txt, {"speech": []}, lambda t: "0"), txt)
 
-    def test_default_mode_is_hyperlink(self):
-        """默认走内部超链接：任何阅读器都支持（Chrome 不支持 PDF JavaScript）。"""
+    def test_default_wraps_sentence_for_clipboard(self):
+        """默认：整句包进 \\tsmarkcopy，点句子即复制时间戳。"""
         from json_to_tex import add_sentence_marks
         out = add_sentence_marks("一句话。", self._seg(), lambda t: "00:10")
-        self.assertIn("\\tsmark{tsline-1}{00:10}", out)
-        self.assertNotIn("tsmarkcopy", out)
+        self.assertIn("\\tsmarkcopy{00:10}{一句话。}", out)
+        self.assertNotIn("\\tsmark{tsline", out)
 
-    def test_copy_mode_available(self):
+    def test_link_mode_wraps_sentence_with_goto(self):
         from json_to_tex import add_sentence_marks
-        out = add_sentence_marks("一句话。", self._seg(), lambda t: "00:10", mode="copy")
-        self.assertIn("\\tsmarkcopy{00:10}", out)
+        out = add_sentence_marks("一句话。", self._seg(), lambda t: "00:10", mode="link")
+        self.assertIn("\\tsmark{tsline-1}{00:10}{一句话。}", out)
 
     def test_macros_defined(self):
         from build_tex_boards import TS_MACROS
-        self.assertIn("\\newcommand{\\tsmark}[2]", TS_MACROS)
+        # 整句可点：两个宏都把句子文本作为参数包进去
+        self.assertIn("\\newcommand{\\tsmarkcopy}[2]", TS_MACROS)
+        self.assertIn("\\newcommand{\\tsmark}[3]", TS_MACROS)
+        self.assertIn("app.clipboard.setString", TS_MACROS)
         self.assertIn("\\hyperlink{#1}", TS_MACROS)
-        self.assertIn("app.clipboard.setString", TS_MACROS)   # copy 模式仍在
 
 
 class BareLatexTest(unittest.TestCase):

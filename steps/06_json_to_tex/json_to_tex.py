@@ -513,7 +513,7 @@ def fix_bare_latex(t: str) -> str:
 _SENT_SPLIT = re.compile(r"(?<=[。！？])")
 
 
-def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "link") -> str:
+def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "copy") -> str:
     r"""给每个句子前面加一个时间戳标记 `\tsmark`（默认内部超链接）。
 
     时间：本节有 N 段讲稿（带真实时刻）、正文有 M 句，第 k 句对到第
@@ -544,7 +544,7 @@ def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "link") -> s
                              or st.startswith(_LINE_SKIP) or _looks_bare_latex(st))
             if countable and mark_sentences:
                 parts = [x for x in _SENT_SPLIT.split(ln) if x.strip()]
-                out.append(" ".join(_mark() + p.strip() for p in parts))
+                out.append(" ".join(_mark(p.strip()) for p in parts))
             else:
                 out.append(ln)
             if st.startswith("\\[") or st == "$$":
@@ -564,14 +564,14 @@ def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "link") -> s
         return txt
     state = {"k": 0}
 
-    def _mark() -> str:
+    def _mark(sentence: str) -> str:
         idx = min(len(rows) - 1, int(state["k"] * len(rows) / total))
         state["k"] += 1
         t = rows[idx]["start"]
         label = clock(t) if clock else ("%.0f" % t)
         if mode == "copy":
-            return "\\tsmarkcopy{%s}" % label
-        return "\\tsmark{%s}{%s}" % (anchor, label)
+            return "\\tsmarkcopy{%s}{%s}" % (label, sentence)
+        return "\\tsmark{%s}{%s}{%s}" % (anchor, label, sentence)
 
     return "\n".join(_scan(True))
 
@@ -1064,9 +1064,9 @@ def main(argv=None) -> int:
                     help="已废弃：编译归 ⑧ tex_to_pdf（这里只提示）")
     ap.add_argument("--no-repair-formulas", action="store_true",
                     help="不补录 LLM 漏写的板书公式（默认会补）")
-    ap.add_argument("--mark-mode", choices=("link", "copy"), default="link",
-                    help="句级时间戳形态：link=内部超链接跳到本节时间行（默认，任何阅读器可用）；"
-                         "copy=PDF JavaScript 复制到剪贴板（Acrobat/PDF-XChange 才有效）")
+    ap.add_argument("--mark-mode", choices=("link", "copy"), default="copy",
+                    help="句级时间戳形态：copy=点正文整句即把时间戳复制到剪贴板（默认）；"
+                         "link=整句内部超链接跳到本节时间行（任何阅读器可用）")
     args = ap.parse_args(argv)
     _api_key = (args.api_key or os.environ.get("TIER2_API_KEY")
                 or os.environ.get("OPENAI_API_KEY"))

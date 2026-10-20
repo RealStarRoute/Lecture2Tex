@@ -729,11 +729,10 @@ TS_MACROS = r"""\usepackage{hyperref}
   \switchocg{ts-\thetsstamp}{%
     \colorbox{blue!10}{\footnotesize\,\,\textcolor{blue!55!black}{#1}}\,\,\,}%
 }
-\newcommand{\tsmark}[2]{%
-  \hyperlink{#1}{\textcolor{blue!55!black}{\scriptsize[#2]}}\,\,}
-\newcommand{\tsmarkcopy}[1]{%
-  \href{javascript:app.clipboard.setString('#1')}{%
-    \textcolor{blue!55!black}{\scriptsize[#1]}}\,\,}
+\newcommand{\tsmarkcopy}[2]{%
+  \href{javascript:app.clipboard.setString('#1')}{#2\,\,{\textcolor{blue!55!black}{\scriptsize[#1]}}}}
+\newcommand{\tsmark}[3]{%
+  \hyperlink{#1}{#3\,\,{\textcolor{blue!55!black}{\scriptsize[#2]}}}}
 """
 
 

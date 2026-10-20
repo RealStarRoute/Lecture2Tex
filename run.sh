@@ -317,7 +317,7 @@ if ! skip 7; then
   # 句级时间戳形态：link=内部超链接（默认，任何阅读器可点）；
   # copy=PDF JavaScript 复制到剪贴板（Acrobat/PDF-XChange 才有效）
   "$PY" -u "$S/06_json_to_tex/json_to_tex.py" "$V" \
-      --mark-mode "${MARK_MODE:-link}" \
+      --mark-mode "${MARK_MODE:-copy}" \
       --out "$V/notes.tex" "${TEX_ARGS[@]}" \
       > "$V/logs/json_to_tex.log" 2>&1 || \
       echo "⚠️ JSON to TeX 失败，notes.tex 可能不完整；详见 $V/logs/json_to_tex.log"
