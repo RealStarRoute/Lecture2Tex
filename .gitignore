@@ -64,3 +64,7 @@ desktop.ini
 
 # 03_ocr 的 API 密钥配置（样例是 api_config.example.json，这份可提交）
 steps/03_ocr/api_config.json
+
+# 手绘图检测器：标注素材、训练产物、权重
+labels/
+runs/

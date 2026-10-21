@@ -1,0 +1,175 @@
+r"""把手绘图标注（格子号）变成 YOLO 数据集，并微调一个小检测器。
+
+为什么训模型而不是继续调提示词
+==============================
+2026-10-21 实测：视觉模型（云端 GLM-4.6V / 本地 GLM-4.6V-Flash）给的结果
+**不可复现**——同一张图同一提示，第 1 次有框、第 2 次起返回空（llama.cpp 多模态缓存），
+即使绕开缓存，多次采样给的框位置也会飘；切块放大能救回小图但会误报文字笔画。
+所以改走监督学习：标注 30–50 块板，训一个单类（diagram）小检测器，毫秒级、可复现。
+
+标注怎么来
+----------
+``eval/make_label_sheets.py`` 生成 6×4 编号网格图；人工只填「哪个格子里有图」：
+
+    {"data/2/boards/b01e00_s00.png": {"cells": ["F2", "F3", "F4"]},
+     "data/2/boards/b00e01_s03.png": {"cells": ["E1", "F1"]},
+     "data/1/boards/b00e00_s01.png": {"cells": []}}      ← 空 cells = 负样本
+
+格子 → 像素：格子并集 + 每边 1.5% 外扩（图画通常会越过格子线）。
+
+划分（避免泄漏）
+----------------
+按**父目录 + 视频号**分组切分（同一条视频的板页绝不会同时出现在训练和验证集里），
+比随机切分可信得多。
+
+用法
+----
+    # 1. 生成标注图
+    python eval/make_label_sheets.py data/1/boards data/2/boards data/test/picture \
+        --outdir labels/sheets
+
+    # 2. 填好 labels/labels.json 后
+    python eval/train_diagram_detector.py labels/labels.json \
+        --base yolo11s.pt --epochs 60 --imgsz 640 --batch 4 --device 0
+
+    # 3. 产出：runs/diagram/*/weights/best.pt + 验证集指标 + 逐图召回
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import shutil
+from collections import defaultdict
+
+from PIL import Image
+from pathlib import Path
+
+COLS, ROWS = 6, 4
+LABELS = "ABCDEF"
+
+
+def cells_to_box(cells: list[str], w: int, h: int, pad_frac: float = 0.015):
+    """格子号 → 像素框（并集 + 外扩）；返回 (x1,y1,x2,y2) 或 None。"""
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for cell in cells or []:
+        s = str(cell).strip().upper()
+        if len(s) < 2 or s[0] not in LABELS or s[1] not in "1234":
+            continue
+        c = LABELS.index(s[0])
+        r = int(s[1]) - 1
+        xs0.append(c / COLS); xs1.append((c + 1) / COLS)
+        ys0.append(r / ROWS); ys1.append((r + 1) / ROWS)
+    if not xs0:
+        return None
+    px, py = pad_frac, pad_frac
+    return (max(0.0, min(xs0) - px), max(0.0, min(ys0) - py),
+            min(1.0, max(xs1) + px), min(1.0, max(ys1) + py))
+
+
+def group_key(path: str) -> str:
+    """划分用的组：父目录（data/1、data/2、data/test/picture…）。"""
+    p = Path(path)
+    parts = p.parts
+    if "data" in parts:
+        i = parts.index("data")
+        return "/".join(parts[i:i + 2])
+    return str(p.parent)
+
+
+def build_dataset(labels: dict, root: Path, out: Path, val_frac: float = 0.34,
+                  seed: int = 0) -> tuple[int, int, int]:
+    """写 YOLO 数据集；返回 (训练图数, 验证图数, 正样本框数)。"""
+    groups: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+    for img, meta in labels.items():
+        groups[group_key(img)].append((img, meta))
+    keys = sorted(groups)
+    rng = random.Random(seed)
+    rng.shuffle(keys)
+    n_val = max(1, int(round(len(keys) * val_frac))) if len(keys) > 1 else 0
+    val_groups = set(keys[:n_val])
+
+    for split in ("train", "val"):
+        (out / "images" / split).mkdir(parents=True, exist_ok=True)
+        (out / "labels" / split).mkdir(parents=True, exist_ok=True)
+
+    n_train = n_val_imgs = n_boxes = 0
+    for key, items in groups.items():
+        split = "val" if key in val_groups else "train"
+        for img, meta in items:
+            src = Path(img)
+            if not src.is_absolute():
+                src = root / img if (root / img).is_file() else Path(img)
+            if not src.is_file():
+                print(f"  ⚠️ 缺图跳过：{img}")
+                continue
+            with Image.open(src) as im:
+                w, h = im.size
+            dst = out / "images" / split / (src.parent.name + "_" + src.name)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            box = cells_to_box(meta.get("cells") or [], w, h)
+            lines = []
+            if box:
+                x1, y1, x2, y2 = box
+                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+                bw, bh = x2 - x1, y2 - y1
+                lines.append(f"0 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+                n_boxes += 1
+            (out / "labels" / split / (dst.stem + ".txt")).write_text(
+                "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            if split == "train":
+                n_train += 1
+            else:
+                n_val_imgs += 1
+    return n_train, n_val_imgs, n_boxes
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="用格子标注微调手绘图检测器")
+    ap.add_argument("labels", type=Path, help="labels.json（图路径 → {cells: [...]}）")
+    ap.add_argument("--root", default=".", help="相对路径的基准目录")
+    ap.add_argument("--dataset", default="labels/dataset", type=Path)
+    ap.add_argument("--base", default="yolo11s.pt", help="预训练权重（yolo11n/s/m 或 yoloe-26s-seg.pt）")
+    ap.add_argument("--epochs", type=int, default=60)
+    ap.add_argument("--imgsz", type=int, default=640)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--device", default="0")
+    ap.add_argument("--project", default="runs/diagram")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--val-frac", type=float, default=0.34)
+    args = ap.parse_args(argv)
+
+    labels = json.loads(args.labels.read_text(encoding="utf-8"))
+    root = Path(args.root).resolve()
+    ds = args.dataset
+    if ds.exists():
+        shutil.rmtree(ds)
+    n_tr, n_va, n_box = build_dataset(labels, root, ds, args.val_frac, args.seed)
+    print(f"  数据集：训练 {n_tr} 张 / 验证 {n_va} 张，正样本框 {n_box} 个")
+    if n_box == 0:
+        print("  ❌ 没有任何正样本（cells 全空），先标几张有图的板")
+        return 2
+
+    yaml_path = ds / "data.yaml"
+    yaml_path.write_text(
+        "path: %s\ntrain: images/train\nval: images/val\nnames:\n  0: diagram\n"
+        % ds.resolve().as_posix(), encoding="utf-8")
+
+    from ultralytics import YOLO
+    model = YOLO(args.base)
+    name = args.name or ("ft_%s" % Path(args.base).stem)
+    model.train(data=str(yaml_path), epochs=args.epochs, imgsz=args.imgsz,
+                batch=args.batch, device=args.device, seed=args.seed,
+                project=args.project, name=name, exist_ok=True,
+                patience=max(10, args.epochs // 3), plots=True)
+    best = Path(args.project) / name / "weights" / "best.pt"
+    print(f"\n  训练完成 → {best}")
+    print("  下一步：把 best.pt 接到 04（source=`trained-diagram`），或者先用它做验证：")
+    print(f"    python eval/eval_diagram_detector.py {best} {args.labels}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
