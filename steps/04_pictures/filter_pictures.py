@@ -118,6 +118,16 @@ def verdict(f: dict, strict: bool = False,
         if span < 0.20 and ink < 1.0:
             reasons.append(f"跨度 {span:.2f} <0.20 且墨迹 {ink:.2f}% <1.0（无图形成分）")
         return (not reasons), reasons
+
+    # 板级上下文里，占了大半块板的候选是「整板/面板裁片」，不是手绘图。
+    # 实测 data/1（纯公式板，真值 0 张）：heuristic 通道把一块 585x200、
+    # 占板面 59% 的文字面板判成图；而 golden 真图（picture 1~9.png）都远小于
+    # 这个比例。只在有 boards.json 的真实工作目录里生效，没有板级上下文的
+    # 旧数据集（远景照片）保持原样。
+    _frac = f.get("board_area_frac")
+    if board_ctx and _frac is not None and _frac >= 0.50:
+        return False, [f"占板面 {_frac*100:.0f}% ≥50%（整板/面板级候选，不是手绘图）"]
+
     ar_max = AR_MAX * (0.75 if strict else 1.0)
     span_min = SPAN_MIN * (1.2 if strict else 1.0)
     ink_max = INK_MAX * (0.8 if strict else 1.0)

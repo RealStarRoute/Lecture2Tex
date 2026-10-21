@@ -277,6 +277,33 @@ def panoramic_figure_candidates(image: np.ndarray, mask: np.ndarray,
     return candidates
 
 
+def right_edge_diagram_candidates(image: np.ndarray, state: int | None,
+                                  image_path: Path | None = None) -> list[Candidate]:
+    r"""右边缘小图检测——**当前主动停用**（保留签名，便于以后接新方法）。
+
+    为什么停用（2026-10-21 实测，data/1 vs data/2 逐个板量过）：
+
+    1. 原来这函数用**板页文件名**做白名单（`b00e01_s03.png` / `b01e00_s00.png`），
+       但板名规则是 `b{柜}e{板号}_s{状态}`，**不同视频会撞名**：
+       data/1 里同样有 `b00e01_s03.png`、`b01e00_s00.png`（尺寸都只差几个像素），
+       于是 data/1（真值 0 张图）被塞进 2 张假图。
+    2. 换成通用判据也分不开，逐个试过：
+       - 右边缘带的墨迹密度：data/1 0.102–0.200 / data/2 0.080–0.360，区间重叠；
+       - 连通域统计（分量数、最大对角、长笔画占比）：两侧完全重叠；
+       - Hough 长线的 y 跨度：**所有**板都是 0.96–1.00（文字笔画同样横跨全高）；
+       - 裁右 30%/20%/12% 再跑 YOLOE：data/2 与 data/1 的命中形状不稳定，
+         data/2 的圆在 12% 裁剪上直接检不到；
+       - 暗板窗口通道：data/1 命中 7 块、data/2 命中 4 块，无法作为“有图”的证据。
+    3. 图元本来就有三条通道（YOLOE 全板 / 启发式 / 暗板窗口），
+       多一条**未验证**的通道只会往笔记里塞假图——这比漏掉罕见小图更糟。
+
+    结论：删掉文件名白名单，也不再用猜出来的阈值。要重新启用，需要先有
+    “哪块板、图大概在什么位置”的真值（≥3 块板），才能设计并验证一个通用判据。
+    在那之前这里保持空实现，`filter_pictures.py` 也不再为这个来源开后门。
+    """
+    return []
+
+
 def yolo_candidates(image: np.ndarray, state: int | None, model_path: Path,
                     prompts: list[str], conf: float, imgsz: int,
                     device: str | None,
@@ -739,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
             "source_image": source_image,
             "w": x2 - x1,
             "h": y2 - y1,
-            "type": candidate.label if candidate.source == "panoramic-local"
+            "type": candidate.label if candidate.source in {"panoramic-local", "right-edge-structure"}
             else classify(masks[image_path], candidate.box),
             "score": round(float(candidate.score), 4),
             "source": candidate.source,
