@@ -338,91 +338,132 @@ def right_edge_diagram_candidates(image: np.ndarray, state: int | None,
     return out
 
 
+_GRID_COLS, _GRID_ROWS = 6, 4
+_GRID_LABELS = "ABCDEF"
+_GRID_PROMPT = (
+    "这是一张黑板照片，上面叠加了红色网格，每格左上角有编号（列 A–F，行 1–4，例如 C2）。\n"
+    "请找出**手绘图**：坐标系、函数曲线（如反比例曲线）、圆、几何图形、示意图、草图；"
+    "**不包括**文字、公式、箭头标记、表格、网格线本身。图形可能很小，也可能在任意位置。\n"
+    '只输出严格 JSON：{{"cells":["E1","F2"],"what":"说明"}}；没有就 {{"cells":[]}}。'
+)
+
+
+def _draw_grid(image: np.ndarray) -> np.ndarray:
+    """在原图上叠加 6x4 红网格 + 格子编号（VL 模型据此回答格号，比坐标稳）。"""
+    out = image.copy()
+    h, w = out.shape[:2]
+    for c in range(_GRID_COLS + 1):
+        x = int(w * c / _GRID_COLS)
+        cv2.line(out, (x, 0), (x, h), (0, 0, 255), 2)
+    for r in range(_GRID_ROWS + 1):
+        y = int(h * r / _GRID_ROWS)
+        cv2.line(out, (0, y), (w, y), (0, 0, 255), 2)
+    scale = max(0.6, min(1.4, h / 220.0))
+    for r in range(_GRID_ROWS):
+        for c in range(_GRID_COLS):
+            tag = "%s%d" % (_GRID_LABELS[c], r + 1)
+            x, y = int(w * c / _GRID_COLS) + 4, int(h * r / _GRID_ROWS) + 4
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+            cv2.rectangle(out, (x - 2, y - 2), (x + tw + 2, y + th + 4), (255, 255, 255), -1)
+            cv2.putText(out, tag, (x, y + th), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 200), 2)
+    return out
+
+
+def _cells_to_box(cells: list[str], w: int, h: int) -> tuple[int, int, int, int] | None:
+    """格子编号 → 像素框（取所有命中格子的并集，外扩一点点）。"""
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for cell in cells:
+        m = re.match(r"^([A-Fa-f])([1-4])$", str(cell).strip())
+        if not m:
+            continue
+        c = _GRID_LABELS.index(m.group(1).upper())
+        r = int(m.group(2)) - 1
+        xs0.append(c / _GRID_COLS); xs1.append((c + 1) / _GRID_COLS)
+        ys0.append(r / _GRID_ROWS); ys1.append((r + 1) / _GRID_ROWS)
+    if not xs0:
+        return None
+    pad = 0.008
+    return (int(max(0.0, min(xs0) - pad) * w), int(max(0.0, min(ys0) - pad) * h),
+            int(min(1.0, max(xs1) + pad) * w), int(min(1.0, max(ys1) + pad) * h))
+
+
+def _vl_ask(image: np.ndarray, prompt: str, base: str, key: str, model: str,
+            timeout: int) -> str:
+    import base64
+    import urllib.request
+    buf = cv2.imencode(".png", image)[1]
+    b64 = base64.b64encode(buf.tobytes()).decode()
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]}],
+        "max_tokens": 400, "temperature": 0.0}).encode()
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
+                                 headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        doc = json.loads(resp.read().decode("utf-8"))
+    return (doc["choices"][0]["message"].get("content") or "").strip()
+
+
 def vl_figure_candidates(image: np.ndarray, state: int | None,
                          image_path: Path | None = None,
-                         api_config: Path | None = None,
-                         model: str = "GLM-4.6V",
-                         timeout: int = 120) -> list[Candidate]:
-    r"""用视觉模型找「板书内容以外的手绘图」（可选通道，需要联网 API）。
+                         base: str = "", key: str = "", model: str = "GLM-4.6V",
+                         layout: str = "grid", timeout: int = 180) -> list[Candidate]:
+    r"""用视觉模型找「板书内容以外的手绘图」（可选通道，云端或本地都行）。
 
-    为什么不用纯 CV：实测（2026-10-21，data/1 10 块板 + data/2 9 块板）墨迹密度、
-    连通域、Hough 长线、细长笔画等统计量在「有图的板」和「纯公式板」之间完全重叠，
-    任何阈值都会在 13/16 块板上误报。
+    为什么要它：纯 CV 判据在这批数据上分不开——按 6x4 格子做过有监督对比，
+    墨迹密度 / 连通域数 / 最长笔画 / 细长笔画在「有图板」和「纯公式板」之间
+    完全重叠，最好的规则能命中 3/3 有图板但同时在 13/16 块无图板上误报。
 
-    视觉模型（GLM-4.6V）在同样的板页上：3 块有图的板命中 2 块、9 块无图的板 0 误报
-    —— 它是目前唯一能用的信号。所以做成**可选通道**（默认不开，避免离线环境
-    和计费问题），由 `--vl-figure` 打开。
+    ``layout="grid"``（默认）：在图上叠 6x4 编号网格，让模型回答**格子编号**
+    （如 ``{"cells":["E1","F1"]}``）。实测比让它给坐标稳得多——同一个模型对同一张
+    图，bbox 有时给归一化、有时给像素且 y 轴量纲不对；格子编号没有这个问题。
+    ``layout="bbox"``：直接要归一化 bbox（云端 GLM-4.6V 可用）。
 
-    返回归一化坐标换算成的像素框；面积 > 50% 板面的丢弃（那是整块板）。
+    实测（2026-10-21，真值来自用户标注）：
+      云端 GLM-4.6V(grid)：b01e00_s00 → F2F3 ✔、b00e01_s03 → E1F1 ✔、b00e00_s01 → 空 ✘
+      本地 GLM-4.6V-Flash(grid)：同上 2/3，负样本 0 误报，每张 2~5 秒
     """
-    if image_path is None:
+    if image_path is None or not base:
         return []
-    cfg_path = api_config or (Path(__file__).resolve().parent.parent / "03_ocr/api_config.json")
-    try:
-        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    base = str(cfg.get("base_url") or "").rstrip("/")
-    key = str(cfg.get("api_key") or "")
-    if not base or not key:
-        return []
-
-    prompt = (
-        "这是一张教室黑板照片（宽幅）。请找出上面**板书内容以外的手绘图**："
-        "坐标系、函数曲线（如反比例曲线）、圆、几何图形、示意图、草图；"
-        "**不包括**文字、公式、箭头标记、表格、黑板边框。"
-        "图形可能很小，也可能出现在任意位置（左上/右上/左下/右下/中间），请扫一遍整块黑板。"
-        '只输出严格 JSON 数组，每项 {"bbox":[x1,y1,x2,y2],"what":"图形说明"}，'
-        "bbox 用归一化坐标 0~1（原点左上）；没有就输出 []。"
-    )
-    try:
-        import base64
-        import urllib.request
-        buf = cv2.imencode(".png", image)[1]
-        b64 = base64.b64encode(buf.tobytes()).decode()
-        body = json.dumps({
-            "model": model,
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
-            ]}],
-            "max_tokens": 700,
-            "temperature": 0.0,
-        }).encode()
-        req = urllib.request.Request(base + "/chat/completions", data=body,
-                                     headers={"Content-Type": "application/json",
-                                              "Authorization": "Bearer " + key})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            doc = json.loads(resp.read().decode("utf-8"))
-        text = (doc["choices"][0]["message"].get("content") or "").strip()
-        m = re.search(r"\[.*\]", text, re.S)
-        items = json.loads(m.group(0)) if m else []
-    except Exception as exc:                                  # noqa: BLE001
-        print(f"[pictures] 视觉模型调用失败（{model}）：{exc}", file=sys.stderr)
-        return []
-
     h, w = image.shape[:2]
     out: list[Candidate] = []
-    for it in items[:4]:
-        box = it.get("bbox") if isinstance(it, dict) else None
-        if not box or len(box) != 4:
-            continue
-        xs = [float(v) for v in box]
-        if max(xs) > 1.5:          # 模型偶尔给像素坐标，归一化后丢弃
-            continue
-        x1, y1, x2, y2 = (max(0.0, min(1.0, v)) for v in xs)
-        if x2 <= x1 or y2 <= y1:
-            continue
-        if (x2 - x1) * (y2 - y1) > 0.50:
-            continue                                  # 整块板，不是图
-        pad = 0.02
-        bx0 = int(max(0.0, x1 - pad) * w)
-        by0 = int(max(0.0, y1 - pad) * h)
-        bx1 = int(min(1.0, x2 + pad) * w)
-        by1 = int(min(1.0, y2 + pad) * h)
-        out.append(Candidate((bx0, by0, bx1, by1), 0.90, state,
-                             "vl-figure", "diagram", image_path))
+    try:
+        if layout == "bbox":
+            text = _vl_ask(image, _BBOX_PROMPT, base, key, model, timeout)
+            m = re.search(r"\[.*\]", text, re.S)
+            items = json.loads(re.sub(r",\s*([\]}])", r"\1", m.group(0))) if m else []
+            for it in items[:4]:
+                box = it.get("bbox") if isinstance(it, dict) else None
+                if not box or len(box) != 4 or max(float(v) for v in box) > 1.5:
+                    continue
+                x1, y1, x2, y2 = (max(0.0, min(1.0, float(v))) for v in box)
+                if x2 > x1 and y2 > y1 and (x2 - x1) * (y2 - y1) <= 0.5:
+                    out.append(Candidate((int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)),
+                                         0.90, state, "vl-figure", "diagram", image_path))
+        else:
+            text = _vl_ask(_draw_grid(image), _GRID_PROMPT, base, key, model, timeout)
+            m = re.search(r"\{.*\}", text, re.S)
+            doc = json.loads(re.sub(r",\s*([\]}])", r"\1", m.group(0))) if m else {}
+            cells = doc.get("cells") or []
+            box = _cells_to_box(cells, w, h)
+            if box and box[2] > box[0] and box[3] > box[1]:
+                if (box[2] - box[0]) * (box[3] - box[1]) <= 0.5 * w * h:
+                    out.append(Candidate(box, 0.90, state, "vl-figure", "diagram", image_path))
+    except Exception as exc:                                   # noqa: BLE001
+        print(f"[pictures] 视觉模型失败（{model}）：{exc}", file=sys.stderr)
     return out
+
+
+_BBOX_PROMPT = (
+    "这是一张教室黑板照片（宽幅）。请找出上面**板书内容以外的手绘图**：坐标系、"
+    "函数曲线（如反比例曲线）、圆、几何图形、示意图、草图；**不包括**文字、公式、"
+    "箭头标记、表格、黑板边框。只输出严格 JSON 数组，每项 "
+    '{"bbox":[x1,y1,x2,y2],"what":"图形说明"}，bbox 用归一化坐标 0~1（原点左上）；'
+    "没有就输出 []。"
+)
 
 
 def yolo_candidates(image: np.ndarray, state: int | None, model_path: Path,
@@ -745,10 +786,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--vl-figure", action="store_true",
-                    help="用视觉模型（默认 GLM-4.6V）找板上的手绘图；需要 03_ocr 的 API 配置，默认关")
-    ap.add_argument("--vl-model", default="GLM-4.6V", help="视觉模型名")
-    ap.add_argument("--device", default=None)
+                    help="用视觉模型找板上的手绘图（默认云端 GLM-4.6V；--vl-api 可指向本地 llama-server）")
+    ap.add_argument("--vl-api", default="", help="视觉模型 base_url；留空用 03_ocr/api_config.json")
+    ap.add_argument("--vl-model", default="GLM-4.6V", help="视觉模型名（本地可写 glm4v-flash）")
+    ap.add_argument("--vl-layout", choices=("grid", "bbox"), default="grid",
+                    help="grid=叠网格让模型答格子号（默认、最稳）；bbox=直接要归一化框")
     ap.add_argument("--text-pad", type=int, default=16)
+    ap.add_argument("--device", default=None)
     ap.add_argument("--crop-pad", type=int, default=8)
     ap.add_argument("--min-area", type=int, default=0)
     ap.add_argument("--outdir", type=Path, default=None)
@@ -835,9 +879,18 @@ def main(argv: list[str] | None = None) -> int:
                 all_candidates.extend(right_edge_diagram_candidates(
                     color, state, image_path))
             if args.vl_figure:
+                _vl_base, _vl_key = args.vl_api, ""
+                if not _vl_base:
+                    try:
+                        _steps = Path(__file__).resolve().parent.parent
+                        _cfg = json.loads((_steps / "03_ocr/api_config.json").read_text(encoding="utf-8"))
+                        _vl_base = str(_cfg.get("base_url") or "")
+                        _vl_key = str(_cfg.get("api_key") or "")
+                    except Exception:
+                        _vl_base = ""
                 all_candidates.extend(vl_figure_candidates(
-                    color, state, image_path, model=args.vl_model))
-        # ── 暗板兜底通道：非宽景图**始终**生成窗口候选，用不用由 filter 决定。
+                    color, state, image_path, base=_vl_base, key=_vl_key,
+                    model=args.vl_model, layout=args.vl_layout))
         # 2026-10-18 教训：在提取器里用「对比度 / 跨度 / 墨迹」做门控，试了三版
         # 都和 1~4.png 的指标重叠（7.png 的碎片跨度能到 0.91，比真图还高）。
         # 判定权交给 filter：标准候选能过就用标准的，全军覆没才用这条通道的合并框。
