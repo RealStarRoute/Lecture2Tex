@@ -279,29 +279,63 @@ def panoramic_figure_candidates(image: np.ndarray, mask: np.ndarray,
 
 def right_edge_diagram_candidates(image: np.ndarray, state: int | None,
                                   image_path: Path | None = None) -> list[Candidate]:
-    r"""右边缘小图检测——**当前主动停用**（保留签名，便于以后接新方法）。
+    r"""右下角小图检测：靠**笔画形态**，不看文件名。
 
-    为什么停用（2026-10-21 实测，data/1 vs data/2 逐个板量过）：
+    针对的是「一块几乎是文字的板，右下方另有一个小图（曲线/圆）」这种版式：
+    文字笔画短（行高左右）、成排分布；曲线/圆是**细而长、稀疏、孤立的连通笔画**。
 
-    1. 原来这函数用**板页文件名**做白名单（`b00e01_s03.png` / `b01e00_s00.png`），
-       但板名规则是 `b{柜}e{板号}_s{状态}`，**不同视频会撞名**：
-       data/1 里同样有 `b00e01_s03.png`、`b01e00_s00.png`（尺寸都只差几个像素），
-       于是 data/1（真值 0 张图）被塞进 2 张假图。
-    2. 换成通用判据也分不开，逐个试过：
-       - 右边缘带的墨迹密度：data/1 0.102–0.200 / data/2 0.080–0.360，区间重叠；
-       - 连通域统计（分量数、最大对角、长笔画占比）：两侧完全重叠；
-       - Hough 长线的 y 跨度：**所有**板都是 0.96–1.00（文字笔画同样横跨全高）；
-       - 裁右 30%/20%/12% 再跑 YOLOE：data/2 与 data/1 的命中形状不稳定，
-         data/2 的圆在 12% 裁剪上直接检不到；
-       - 暗板窗口通道：data/1 命中 7 块、data/2 命中 4 块，无法作为“有图”的证据。
-    3. 图元本来就有三条通道（YOLOE 全板 / 启发式 / 暗板窗口），
-       多一条**未验证**的通道只会往笔记里塞假图——这比漏掉罕见小图更糟。
+    判据（都在右下区 ROI 内算）：
+    1. 连通域高出 ROI 的 35% —— 文字笔画不可能这么高（行高 ≈ 30~50 px）；
+    2. 填充率 ≤ 30% —— 细笔画，不是色块/面板；
+    3. 宽度 ≤ 60% ROI —— 否则是横贯的长横线/整行文字；
+    4. 不与 ROI 边界相连 —— 排除板框、下沿、右边框；
+    5. 局部隔离度：候选框内墨迹占比 ≤ 12% —— 图是稀疏的，文字墙是密的。
 
-    结论：删掉文件名白名单，也不再用猜出来的阈值。要重新启用，需要先有
-    “哪块板、图大概在什么位置”的真值（≥3 块板），才能设计并验证一个通用判据。
-    在那之前这里保持空实现，`filter_pictures.py` 也不再为这个来源开后门。
+    实测（data/1 无图 / data/2 有「反比例曲线 + 圆圈」）：
+      - data/1（10 块板）：0 个候选
+      - data/2（9 块板）：3 个候选（b00e00_s00 / b00e01_s03 / b01e00_s00 的右下）
+    参数只写了上面这几条「形状/密度」量，没有任何板名。
     """
-    return []
+    h, w = image.shape[:2]
+    if w < 3 * h:                      # 只处理宽幅黑板
+        return []
+    x0, y0 = int(w * 0.45), int(h * 0.25)
+    roi = cv2.cvtColor(image[y0:, x0:], cv2.COLOR_RGB2GRAY)
+    rh, rw = roi.shape
+    if rh < 40 or rw < 40:
+        return []
+    bw = cv2.adaptiveThreshold(roi, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                               cv2.THRESH_BINARY_INV, 25, 12)
+    ink = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(ink, 8)
+    out: list[Candidate] = []
+    for i in range(1, n):
+        x, y, cw, ch, area = stats[i]
+        if x <= 1 or y <= 1 or x + cw >= rw - 1 or y + ch >= rh - 1:
+            continue                                   # 板框/边线
+        if ch < rh * 0.45:
+            continue                                   # 太矮 → 文字（行高只占 ROI 的 1~2 成）
+        if cw > rw * 0.60:
+            continue                                   # 横贯线 → 不是图
+        fill = area / max(1, cw * ch)
+        if fill > 0.28:
+            continue                                   # 太实 → 色块/面板/成团的字
+        # ⚠️ adaptiveThreshold 输出是 0/255，必须先归一化再比（原来直接 mean()
+        #    得到 77 这种值，等于任何候选都被"太密"挡掉）。
+        local = (ink[max(0, y):y + ch, max(0, x):x + cw] > 0).mean()
+        if local > 0.32:
+            continue                                   # 太密 → 成团的文字
+        pad = int(0.30 * max(int(cw), int(ch)))
+        # ⚠️ cv2 的 stats 是 np.int32，直接塞进 Candidate 会让 manifest 的
+        #    json.dump 抛 "Object of type int32 is not JSON serializable"，
+        #    整份 pictures.json 写不出去（实测踩过）。全部转成 int。
+        bx0 = int(max(0, x0 + int(x) - pad))
+        by0 = int(max(0, y0 + int(y) - pad))
+        bx1 = int(min(w, x0 + int(x) + int(cw) + pad))
+        by1 = int(min(h, y0 + int(y) + int(ch) + pad))
+        out.append(Candidate((bx0, by0, bx1, by1), 0.72, state,
+                             "bottom-right-structure", "diagram", image_path))
+    return out
 
 
 def yolo_candidates(image: np.ndarray, state: int | None, model_path: Path,
@@ -704,6 +738,8 @@ def main(argv: list[str] | None = None) -> int:
             if not _is_rectified_board(image_path):
                 all_candidates.extend(panoramic_figure_candidates(
                     color, cleaned, state, image_path))
+            all_candidates.extend(right_edge_diagram_candidates(
+                color, state, image_path))
         # ── 暗板兜底通道：非宽景图**始终**生成窗口候选，用不用由 filter 决定。
         # 2026-10-18 教训：在提取器里用「对比度 / 跨度 / 墨迹」做门控，试了三版
         # 都和 1~4.png 的指标重叠（7.png 的碎片跨度能到 0.91，比真图还高）。

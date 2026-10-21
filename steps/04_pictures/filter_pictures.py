@@ -119,6 +119,14 @@ def verdict(f: dict, strict: bool = False,
             reasons.append(f"跨度 {span:.2f} <0.20 且墨迹 {ink:.2f}% <1.0（无图形成分）")
         return (not reasons), reasons
 
+    if source == "bottom-right-structure":
+        # 右下小图：提取端已经用「细长笔画 + 稀疏 + 不与板框相连」判过形态，
+        # 这里只挡住「大到快占满板面」的退化情况（那说明是面板裁片）。
+        _f = f.get("board_area_frac")
+        if _f is not None and _f >= 0.50:
+            return False, [f"占板面 {_f*100:.0f}% ≥50%（不是右下小图）"]
+        return True, []
+
     # 板级上下文里，占了大半块板的候选是「整板/面板裁片」，不是手绘图。
     # 实测 data/1（纯公式板，真值 0 张）：heuristic 通道把一块 585x200、
     # 占板面 59% 的文字面板判成图；而 golden 真图（picture 1~9.png）都远小于
