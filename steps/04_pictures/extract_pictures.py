@@ -338,6 +338,93 @@ def right_edge_diagram_candidates(image: np.ndarray, state: int | None,
     return out
 
 
+def vl_figure_candidates(image: np.ndarray, state: int | None,
+                         image_path: Path | None = None,
+                         api_config: Path | None = None,
+                         model: str = "GLM-4.6V",
+                         timeout: int = 120) -> list[Candidate]:
+    r"""用视觉模型找「板书内容以外的手绘图」（可选通道，需要联网 API）。
+
+    为什么不用纯 CV：实测（2026-10-21，data/1 10 块板 + data/2 9 块板）墨迹密度、
+    连通域、Hough 长线、细长笔画等统计量在「有图的板」和「纯公式板」之间完全重叠，
+    任何阈值都会在 13/16 块板上误报。
+
+    视觉模型（GLM-4.6V）在同样的板页上：3 块有图的板命中 2 块、9 块无图的板 0 误报
+    —— 它是目前唯一能用的信号。所以做成**可选通道**（默认不开，避免离线环境
+    和计费问题），由 `--vl-figure` 打开。
+
+    返回归一化坐标换算成的像素框；面积 > 50% 板面的丢弃（那是整块板）。
+    """
+    if image_path is None:
+        return []
+    cfg_path = api_config or (Path(__file__).resolve().parent.parent / "03_ocr/api_config.json")
+    try:
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    base = str(cfg.get("base_url") or "").rstrip("/")
+    key = str(cfg.get("api_key") or "")
+    if not base or not key:
+        return []
+
+    prompt = (
+        "这是一张教室黑板照片（宽幅）。请找出上面**板书内容以外的手绘图**："
+        "坐标系、函数曲线（如反比例曲线）、圆、几何图形、示意图、草图；"
+        "**不包括**文字、公式、箭头标记、表格、黑板边框。"
+        "图形可能很小，也可能出现在任意位置（左上/右上/左下/右下/中间），请扫一遍整块黑板。"
+        '只输出严格 JSON 数组，每项 {"bbox":[x1,y1,x2,y2],"what":"图形说明"}，'
+        "bbox 用归一化坐标 0~1（原点左上）；没有就输出 []。"
+    )
+    try:
+        import base64
+        import urllib.request
+        buf = cv2.imencode(".png", image)[1]
+        b64 = base64.b64encode(buf.tobytes()).decode()
+        body = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
+            ]}],
+            "max_tokens": 700,
+            "temperature": 0.0,
+        }).encode()
+        req = urllib.request.Request(base + "/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": "Bearer " + key})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+        text = (doc["choices"][0]["message"].get("content") or "").strip()
+        m = re.search(r"\[.*\]", text, re.S)
+        items = json.loads(m.group(0)) if m else []
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[pictures] 视觉模型调用失败（{model}）：{exc}", file=sys.stderr)
+        return []
+
+    h, w = image.shape[:2]
+    out: list[Candidate] = []
+    for it in items[:4]:
+        box = it.get("bbox") if isinstance(it, dict) else None
+        if not box or len(box) != 4:
+            continue
+        xs = [float(v) for v in box]
+        if max(xs) > 1.5:          # 模型偶尔给像素坐标，归一化后丢弃
+            continue
+        x1, y1, x2, y2 = (max(0.0, min(1.0, v)) for v in xs)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        if (x2 - x1) * (y2 - y1) > 0.50:
+            continue                                  # 整块板，不是图
+        pad = 0.02
+        bx0 = int(max(0.0, x1 - pad) * w)
+        by0 = int(max(0.0, y1 - pad) * h)
+        bx1 = int(min(1.0, x2 + pad) * w)
+        by1 = int(min(1.0, y2 + pad) * h)
+        out.append(Candidate((bx0, by0, bx1, by1), 0.90, state,
+                             "vl-figure", "diagram", image_path))
+    return out
+
+
 def yolo_candidates(image: np.ndarray, state: int | None, model_path: Path,
                     prompts: list[str], conf: float, imgsz: int,
                     device: str | None,
@@ -657,6 +744,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--prompts", default="hand-drawn diagram,plot,flowchart,coordinate axes,table,chart")
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--imgsz", type=int, default=640)
+    ap.add_argument("--vl-figure", action="store_true",
+                    help="用视觉模型（默认 GLM-4.6V）找板上的手绘图；需要 03_ocr 的 API 配置，默认关")
+    ap.add_argument("--vl-model", default="GLM-4.6V", help="视觉模型名")
     ap.add_argument("--device", default=None)
     ap.add_argument("--text-pad", type=int, default=16)
     ap.add_argument("--crop-pad", type=int, default=8)
@@ -738,8 +828,15 @@ def main(argv: list[str] | None = None) -> int:
             if not _is_rectified_board(image_path):
                 all_candidates.extend(panoramic_figure_candidates(
                     color, cleaned, state, image_path))
-            all_candidates.extend(right_edge_diagram_candidates(
-                color, state, image_path))
+            # 右下/右上小图检测：阈值还没在真值上确认（用户标了 3 块板，
+            # 但当前判据给出的框一个都不对），先不启用，避免往结果里塞假图。
+            # 真值确认后在这里打开。
+            if os.environ.get("BR_DETECT"):
+                all_candidates.extend(right_edge_diagram_candidates(
+                    color, state, image_path))
+            if args.vl_figure:
+                all_candidates.extend(vl_figure_candidates(
+                    color, state, image_path, model=args.vl_model))
         # ── 暗板兜底通道：非宽景图**始终**生成窗口候选，用不用由 filter 决定。
         # 2026-10-18 教训：在提取器里用「对比度 / 跨度 / 墨迹」做门控，试了三版
         # 都和 1~4.png 的指标重叠（7.png 的碎片跨度能到 0.91，比真图还高）。

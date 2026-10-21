@@ -119,6 +119,13 @@ def verdict(f: dict, strict: bool = False,
             reasons.append(f"跨度 {span:.2f} <0.20 且墨迹 {ink:.2f}% <1.0（无图形成分）")
         return (not reasons), reasons
 
+    if source == "vl-figure":
+        # 视觉模型给的框：只挡退化情况（整块板），其余放行
+        _f = f.get("board_area_frac")
+        if _f is not None and _f >= 0.50:
+            return False, [f"占板面 {_f*100:.0f}% ≥50%（整块板，不是图）"]
+        return True, []
+
     if source == "bottom-right-structure":
         # 右下小图：提取端已经用「细长笔画 + 稀疏 + 不与板框相连」判过形态，
         # 这里只挡住「大到快占满板面」的退化情况（那说明是面板裁片）。
