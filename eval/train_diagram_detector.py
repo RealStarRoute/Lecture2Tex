@@ -67,6 +67,31 @@ def cells_to_box(cells: list[str], w: int, h: int, pad_frac: float = 0.015):
             min(1.0, max(xs1) + px), min(1.0, max(ys1) + py))
 
 
+def entry_to_box(meta: dict, w: int, h: int):
+    """标签条目 → 归一化框 (x1,y1,x2,y2)。
+
+    支持两种写法（``eval/label_app.py`` 写 ``boxes``，旧的格子标注写 ``cells``）：
+    - ``{"boxes": [[0.84,0.25,1.0,1.0]]}``  归一化；若值 >1.5 视为像素
+    - ``{"cells": ["F2","F3"]}``            格子号
+    只取第一个框（当前每个板最多一张图）；多框时取并集。
+    """
+    boxes = meta.get("boxes") or []
+    norm = []
+    for b in boxes:
+        if not b or len(b) < 4:
+            continue
+        vals = [float(v) for v in b[:4]]
+        if max(vals) > 1.5:                      # 像素坐标
+            vals = [vals[0] / w, vals[1] / h, vals[2] / w, vals[3] / h]
+        x1, y1, x2, y2 = (max(0.0, min(1.0, v)) for v in vals)
+        if x2 > x1 and y2 > y1:
+            norm.append((x1, y1, x2, y2))
+    if norm:
+        return (min(b[0] for b in norm), min(b[1] for b in norm),
+                max(b[2] for b in norm), max(b[3] for b in norm))
+    return cells_to_box(meta.get("cells") or [], w, h)
+
+
 def group_key(path: str) -> str:
     """划分用的组：父目录（data/1、data/2、data/test/picture…）。"""
     p = Path(path)
@@ -108,7 +133,7 @@ def build_dataset(labels: dict, root: Path, out: Path, val_frac: float = 0.34,
             dst = out / "images" / split / (src.parent.name + "_" + src.name)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
-            box = cells_to_box(meta.get("cells") or [], w, h)
+            box = entry_to_box(meta, w, h)
             lines = []
             if box:
                 x1, y1, x2, y2 = box
