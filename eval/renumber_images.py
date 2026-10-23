@@ -25,8 +25,9 @@ DERIVED = ("_src", "_ocr", "_revealed", "_ink")
 
 
 def plan(directory: Path, prefixes: tuple[str, ...]) -> tuple[list[tuple[Path, Path]], int]:
-    files = [p for p in sorted(directory.glob("*.png"))
-             if not p.stem.endswith(DERIVED)]
+    files = [p for p in sorted(directory.iterdir())
+             if p.suffix.lower() in (".png", ".jpg", ".jpeg")
+             and not p.stem.endswith(DERIVED)]
     numeric = [p for p in files if re.fullmatch(r"\d+", p.stem)]
     others = [p for p in files if not re.fullmatch(r"\d+", p.stem)]
     start = max((int(p.stem) for p in numeric), default=0) + 1
@@ -67,7 +68,12 @@ def main(argv: list[str] | None = None) -> int:
         if new.exists():
             print(f"  ⚠️ 目标已存在，跳过：{new.name}")
             continue
-        old.rename(new)
+        if old.suffix.lower() in (".jpg", ".jpeg") and new.suffix == ".png":
+            from PIL import Image
+            Image.open(old).convert("RGB").save(new)
+            old.unlink()
+        else:
+            old.rename(new)
         mapping[old.name] = new.name
     map_path = d.parent / f"rename_map_{d.name}.json"
     if map_path.is_file():
