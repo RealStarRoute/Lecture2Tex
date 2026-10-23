@@ -34,6 +34,12 @@ class BoardState:
         vis_min: float = 0.6,          # 允许判定的最小可见面积比
         suspend_hold: float = 1.0,     # 完全不可观测多久算挂起
         wipe_min_abs: float = 0.03,    # 稳定板框内累计移除至少 3% 面积
+        erase_writing_min_window_rm: float = 0.03,
+        erase_writing_min_peak: float = 0.006,
+        erase_writing_min_cell_support: int = 6,
+        erase_writing_cell_min_rm: float = 0.004,
+        erase_stable_max_cell_share: float = 0.34,
+        erase_writing_min_rm_add_ratio: float = 3.0,
         wipe_window_s: float = 5.0,    # 当前移除量的短时累计窗口
         wipe_confirm_s: float = 0.75,  # 擦除证据持续确认时间，过滤短时差分突变
         wipe_min_hits: int = 3,
@@ -54,6 +60,61 @@ class BoardState:
         erase_max_window_rm: float = 0.09,
         erase_rebind_add_spike: float = 0.0225,
         erase_rebind_settle_s: float = 3.0,
+        erase_reacquire_min_window_rm: float = 0.105,
+        erase_reacquire_min_peak: float = 0.023,
+        erase_reacquire_min_cell_support: int = 7,
+        erase_reacquire_max_cell_share: float = 0.35,
+        erase_reacquire_max_window_rm: float = 0.20,
+        erase_reacquire_max_peak: float = 0.13,
+        erase_reacquire_rebind_max_window_rm: float = 0.14,
+        erase_reacquire_rebind_max_peak: float = 0.06,
+        erase_reacquire_fast_min_window_rm: float = 0.055,
+        erase_reacquire_fast_min_hits: int = 2,
+        erase_reacquire_fast_min_span_s: float = 0.4,
+        erase_reacquire_fast_min_cell_support: int = 8,
+        erase_reacquire_fast_max_peak: float = 0.06,
+        erase_reacquire_fast_rebind_min_window_rm: float = 0.08,
+        erase_reacquire_fast_rebind_min_peak: float = 0.03,
+        erase_reacquire_fast_rebind_max_peak: float = 0.05,
+        erase_reacquire_fast_rebind_min_ratio: float = 0.8,
+        erase_reacquire_fast_idle_min_ink: float = 0.12,
+        erase_reacquire_idle_min_peak: float = 0.08,
+        erase_stable_min_peak: float = 0.0,
+        erase_reacquire_fast_writing_max_window_rm: float = 0.075,
+        erase_reacquire_fast_writing_max_peak: float = 0.04,
+        erase_reacquire_fast_writing_max_cell_share: float = 0.30,
+        erase_reacquire_fast_writing_min_ratio: float = 1.4,
+        erase_reacquire_fast_writing_min_ink: float = 0.14,
+        erase_reacquire_fast_writing_min_current_rm: float = 0.005,
+        erase_reacquire_fast_writing_max_ratio: float = 2.0,
+        erase_reacquire_fast_writing_weak_min_window_rm: float = 0.065,
+        erase_reacquire_fast_writing_weak_min_peak: float = 0.012,
+        erase_reacquire_fast_writing_weak_max_peak: float = 0.020,
+        erase_reacquire_fast_writing_weak_min_ratio: float = 1.3,
+        erase_reacquire_fast_writing_weak_min_cell_support: int = 5,
+        erase_reacquire_fast_writing_weak_min_cell_share: float = 0.38,
+        erase_reacquire_fast_writing_weak_max_cell_share: float = 0.50,
+        erase_reacquire_fast_writing_weak_min_ink: float = 0.13,
+        erase_reacquire_fast_writing_broad_min_window_rm: float = 0.10,
+        erase_reacquire_fast_writing_broad_min_peak: float = 0.03,
+        erase_reacquire_fast_writing_broad_max_peak: float = 0.04,
+        erase_reacquire_fast_writing_broad_min_ratio: float = 1.2,
+        erase_reacquire_fast_writing_broad_max_ratio: float = 2.0,
+        erase_reacquire_fast_writing_broad_min_cell_support: int = 4,
+        erase_reacquire_fast_writing_broad_max_cell_share: float = 0.45,
+        erase_reacquire_fast_writing_broad_min_ink: float = 0.17,
+        erase_reacquire_fast_min_ratio: float = 0.5,
+        erase_reacquire_fast_max_ratio: float = 8.0,
+        erase_reacquire_max_rm_add_ratio: float = 2.8,
+        erase_reacquire_writing_max_rm_add_ratio: float = 1.6,
+        erase_partial_min_window_rm: float = 0.03,
+        erase_partial_min_peak: float = 0.006,
+        erase_partial_min_cell_support: int = 3,
+        erase_partial_max_cell_share: float = 0.6,
+        erase_partial_max_window_rm: float = 0.09,
+        erase_partial_min_ink: float = 0.0,
+        erase_partial_max_illum_delta: float = 6.0,
+        erase_partial_max_rm_add_ratio: float = 5.0,
     ) -> None:
         self.quiet = quiet
         self.add_hi = add_hi
@@ -62,6 +123,16 @@ class BoardState:
         self.vis_min = vis_min
         self.suspend_hold = suspend_hold
         self.wipe_min_abs = wipe_min_abs
+        self.erase_writing_min_window_rm = max(
+            self.wipe_min_abs, erase_writing_min_window_rm)
+        self.erase_writing_min_peak = max(wipe_min_peak, erase_writing_min_peak)
+        self.erase_writing_min_cell_support = max(
+            1, int(erase_writing_min_cell_support))
+        self.erase_writing_cell_min_rm = max(0.0, erase_writing_cell_min_rm)
+        self.erase_stable_max_cell_share = max(
+            0.0, min(1.0, erase_stable_max_cell_share))
+        self.erase_writing_min_rm_add_ratio = max(
+            0.0, erase_writing_min_rm_add_ratio)
         self.wipe_window_s = max(0.5, wipe_window_s)
         self.wipe_confirm_s = max(0.0, wipe_confirm_s)
         self.wipe_min_hits = max(1, int(wipe_min_hits))
@@ -93,6 +164,131 @@ class BoardState:
         self.erase_rebind_settle_s = max(0.0, erase_rebind_settle_s)
         self.erase_rebind_watch_until = -1e9
         self.erase_rebind_until = -1e9
+        # Keep only short-term per-frame removal measurements across coordinate
+        # reacquisition. They are not ink-history comparisons: this path uses
+        # the same current-frame rm/add/cell deltas as the stable detector, with
+        # stricter spatial-spread requirements while the normal path is gated.
+        self.erase_reacquire_min_window_rm = max(
+            0.0, erase_reacquire_min_window_rm)
+        self.erase_reacquire_min_peak = max(0.0, erase_reacquire_min_peak)
+        self.erase_reacquire_min_cell_support = max(
+            1, int(erase_reacquire_min_cell_support))
+        self.erase_reacquire_max_cell_share = max(
+            0.0, min(1.0, erase_reacquire_max_cell_share))
+        self.erase_reacquire_max_window_rm = max(
+            self.erase_reacquire_min_window_rm,
+            erase_reacquire_max_window_rm)
+        self.erase_reacquire_max_peak = max(
+            self.erase_reacquire_min_peak, erase_reacquire_max_peak)
+        self.erase_reacquire_rebind_max_window_rm = max(
+            self.erase_reacquire_min_window_rm,
+            erase_reacquire_rebind_max_window_rm)
+        self.erase_reacquire_rebind_max_peak = max(
+            self.erase_reacquire_min_peak, erase_reacquire_rebind_max_peak)
+        self.erase_reacquire_fast_min_window_rm = max(
+            0.0, erase_reacquire_fast_min_window_rm)
+        self.erase_reacquire_fast_min_hits = max(
+            1, int(erase_reacquire_fast_min_hits))
+        self.erase_reacquire_fast_min_span_s = max(
+            0.0, erase_reacquire_fast_min_span_s)
+        self.erase_reacquire_fast_min_cell_support = max(
+            1, int(erase_reacquire_fast_min_cell_support))
+        self.erase_reacquire_fast_max_peak = max(
+            self.erase_reacquire_min_peak, erase_reacquire_fast_max_peak)
+        self.erase_reacquire_fast_rebind_min_window_rm = max(
+            0.0, erase_reacquire_fast_rebind_min_window_rm)
+        self.erase_reacquire_fast_rebind_min_peak = max(
+            self.erase_reacquire_min_peak, erase_reacquire_fast_rebind_min_peak)
+        self.erase_reacquire_fast_rebind_max_peak = max(
+            self.erase_reacquire_fast_rebind_min_peak,
+            erase_reacquire_fast_rebind_max_peak)
+        self.erase_reacquire_fast_rebind_min_ratio = max(
+            0.0, erase_reacquire_fast_rebind_min_ratio)
+        self.erase_reacquire_fast_idle_min_ink = max(
+            0.0, erase_reacquire_fast_idle_min_ink)
+        self.erase_reacquire_idle_min_peak = max(
+            self.erase_reacquire_min_peak, erase_reacquire_idle_min_peak)
+        self.erase_stable_min_peak = max(0.0, erase_stable_min_peak)
+        self.erase_reacquire_fast_writing_max_window_rm = max(
+            self.erase_reacquire_fast_min_window_rm,
+            erase_reacquire_fast_writing_max_window_rm)
+        self.erase_reacquire_fast_writing_max_peak = max(
+            self.erase_reacquire_min_peak,
+            erase_reacquire_fast_writing_max_peak)
+        self.erase_reacquire_fast_writing_max_cell_share = max(
+            0.0, min(1.0, erase_reacquire_fast_writing_max_cell_share))
+        self.erase_reacquire_fast_writing_min_ratio = max(
+            0.0, erase_reacquire_fast_writing_min_ratio)
+        self.erase_reacquire_fast_writing_min_ink = max(
+            0.0, erase_reacquire_fast_writing_min_ink)
+        self.erase_reacquire_fast_writing_min_current_rm = max(
+            0.0, erase_reacquire_fast_writing_min_current_rm)
+        self.erase_reacquire_fast_writing_max_ratio = max(
+            0.0, erase_reacquire_fast_writing_max_ratio)
+        self.erase_reacquire_fast_writing_weak_min_window_rm = max(
+            0.0, erase_reacquire_fast_writing_weak_min_window_rm)
+        self.erase_reacquire_fast_writing_weak_min_peak = max(
+            0.0, erase_reacquire_fast_writing_weak_min_peak)
+        self.erase_reacquire_fast_writing_weak_max_peak = max(
+            self.erase_reacquire_fast_writing_weak_min_peak,
+            erase_reacquire_fast_writing_weak_max_peak)
+        self.erase_reacquire_fast_writing_weak_min_ratio = max(
+            0.0, erase_reacquire_fast_writing_weak_min_ratio)
+        self.erase_reacquire_fast_writing_weak_min_cell_support = max(
+            1, int(erase_reacquire_fast_writing_weak_min_cell_support))
+        self.erase_reacquire_fast_writing_weak_min_cell_share = max(
+            0.0, min(1.0, erase_reacquire_fast_writing_weak_min_cell_share))
+        self.erase_reacquire_fast_writing_weak_max_cell_share = max(
+            self.erase_reacquire_fast_writing_weak_min_cell_share,
+            min(1.0, erase_reacquire_fast_writing_weak_max_cell_share))
+        self.erase_reacquire_fast_writing_weak_min_ink = max(
+            0.0, erase_reacquire_fast_writing_weak_min_ink)
+        self.erase_reacquire_fast_writing_broad_min_window_rm = max(
+            self.erase_reacquire_fast_min_window_rm,
+            erase_reacquire_fast_writing_broad_min_window_rm)
+        self.erase_reacquire_fast_writing_broad_min_peak = max(
+            0.0, erase_reacquire_fast_writing_broad_min_peak)
+        self.erase_reacquire_fast_writing_broad_max_peak = max(
+            self.erase_reacquire_fast_writing_broad_min_peak,
+            erase_reacquire_fast_writing_broad_max_peak)
+        self.erase_reacquire_fast_writing_broad_min_ratio = max(
+            0.0, erase_reacquire_fast_writing_broad_min_ratio)
+        self.erase_reacquire_fast_writing_broad_max_ratio = max(
+            self.erase_reacquire_fast_writing_broad_min_ratio,
+            erase_reacquire_fast_writing_broad_max_ratio)
+        self.erase_reacquire_fast_writing_broad_min_cell_support = max(
+            1, int(erase_reacquire_fast_writing_broad_min_cell_support))
+        self.erase_reacquire_fast_writing_broad_max_cell_share = max(
+            0.0, min(1.0, erase_reacquire_fast_writing_broad_max_cell_share))
+        self.erase_reacquire_fast_writing_broad_min_ink = max(
+            0.0, erase_reacquire_fast_writing_broad_min_ink)
+        self.erase_reacquire_fast_min_ratio = max(
+            0.0, erase_reacquire_fast_min_ratio)
+        self.erase_reacquire_fast_max_ratio = max(
+            self.erase_reacquire_fast_min_ratio,
+            erase_reacquire_fast_max_ratio)
+        self.erase_reacquire_max_rm_add_ratio = max(
+            0.0, erase_reacquire_max_rm_add_ratio)
+        self.erase_reacquire_writing_max_rm_add_ratio = max(
+            0.0, erase_reacquire_writing_max_rm_add_ratio)
+        self.erase_partial_min_window_rm = max(0.0, erase_partial_min_window_rm)
+        self.erase_partial_min_cell_support = max(
+            1, int(erase_partial_min_cell_support))
+        self.erase_partial_min_peak = max(0.0, erase_partial_min_peak)
+        self.erase_partial_max_cell_share = max(
+            0.0, min(1.0, erase_partial_max_cell_share))
+        self.erase_partial_max_window_rm = max(
+            self.erase_partial_min_window_rm, erase_partial_max_window_rm)
+        self.erase_partial_min_ink = max(0.0, erase_partial_min_ink)
+        self.erase_partial_max_illum_delta = max(
+            0.0, erase_partial_max_illum_delta)
+        self.erase_partial_max_rm_add_ratio = max(
+            self.erase_min_rm_add_ratio, erase_partial_max_rm_add_ratio)
+        self.partial_wipe_candidate: dict | None = None
+        self.erase_reacquire_history: deque[
+            tuple[float, float, float, tuple[float, ...], bool]
+        ] = deque()
+        self.erase_reacquire_candidate_since: float | None = None
         self.reacquire_guard_active = False
         self.start_candidates: deque[float] = deque()
 
@@ -130,6 +326,11 @@ class BoardState:
     def _clear_rm_history(self) -> None:
         self.rm_history.clear()
         self.rm_cells_history.clear()
+        self.partial_wipe_candidate = None
+
+    def _clear_reacquire_rm_history(self) -> None:
+        self.erase_reacquire_history.clear()
+        self.erase_reacquire_candidate_since = None
 
     # ---------------------------------------------------------------- 主入口
     def feed(self, obs: Obs) -> list[Event]:
@@ -224,6 +425,7 @@ class BoardState:
             self.t_last_change = t
             self.start_candidates.clear()
             self._clear_rm_history()
+            self._clear_reacquire_rm_history()
             evs.append(Event("start", t, {
                 "state_id": self.state_id, "confirmed_at": t,
                 "cause": "rebase_existing_ink",
@@ -241,6 +443,7 @@ class BoardState:
             self.t_last_change = t
             self.rm_run = 0.0
             self._clear_rm_history()
+            self._clear_reacquire_rm_history()
             self.erase_candidate_since = None
             return evs
 
@@ -256,16 +459,22 @@ class BoardState:
         # 全板亮度突变会留下局部差分残影，尽管 accum 已扣除全局中位偏移，
         # 这些残影仍可能短暂越过 add_hi。亮度偏移超阈值时不把它当落笔/擦板；
         # 若页面正在写，则把静默计时推到当前时刻，等光照稳定后再重新计 quiet。
-        if (self.illum_motion_threshold > 0
-                and abs(obs.illum_delta) >= self.illum_motion_threshold):
+        illum_unstable = (
+            self.illum_motion_threshold > 0
+            and abs(obs.illum_delta) >= self.illum_motion_threshold)
+        if illum_unstable:
             self.start_candidates.clear()
             self.rm_run = 0.0
             if self.state == "WRITING":
                 self.t_last_change = t
-            return evs
+            # A global brightness shift can contain real local removals too.
+            # Keep rm observations in the short window; spatial spread, rm/add
+            # balance and confirmation still gate a page flip. Page starts are
+            # suppressed below while illumination is unstable.
 
         # ① 可见性门槛：看不见就不下结论
         if obs.vis_frac < self.vis_min:
+            self._clear_reacquire_rm_history()
             if self.low_vis_since is None:
                 self.low_vis_since = t
             elif not self.suspended and t - self.low_vis_since >= self.suspend_hold:
@@ -312,6 +521,29 @@ class BoardState:
                 self.erase_occlusion_until, t + self.erase_occlusion_hold)
         erase_occlusion_guard = t < self.erase_occlusion_until
 
+        # Preserve short-term rm/add/cell deltas through reacquisition guards.
+        # Normal evidence is still cleared below; this alternate route can only
+        # pass with a large, spatially broad removal signature.
+        reacquire_sample_ok = (
+            not erase_occlusion_guard
+            and obs.vis_frac >= self.vis_min
+            and obs.slide_shift == 0
+            and not obs.edge_motion
+            and obs.transition_status in ("stable", "aligned_guard")
+        )
+        if reacquire_sample_ok:
+            self.erase_reacquire_history.append((
+                t, max(0.0, obs.rm_rate), max(0.0, obs.add_rate),
+                tuple(max(0.0, value) for value in obs.rm_cells[:8]),
+                bool(obs.suppress_erase), bool(erase_rebind_guard),
+            ))
+            while (self.erase_reacquire_history
+                   and t - self.erase_reacquire_history[0][0]
+                   > self.wipe_window_s):
+                self.erase_reacquire_history.popleft()
+        elif erase_occlusion_guard:
+            self._clear_reacquire_rm_history()
+
         # A page that is still being written can produce rm when the vote mask
         # reshapes an existing stroke, then a strong add on the next frame as
         # the new stroke settles. Do not combine the pre-add rm votes with a
@@ -337,6 +569,12 @@ class BoardState:
                  or obs.add_rate >= self.erase_add_reset_strong_ratio * self.add_hi)
             and any(rate > 0.005 for _, rate in self.rm_history)
         )
+        partial_wipe_on_add = None
+        if (writing_add_reset and not erase_rebind_guard
+                and self.partial_wipe_candidate is not None
+                and t - self.partial_wipe_candidate["last_seen"]
+                <= self.wipe_confirm_s):
+            partial_wipe_on_add = dict(self.partial_wipe_candidate)
         if writing_add_reset and not erase_rebind_guard:
             self.rm_run = 0.0
             self._clear_rm_history()
@@ -376,29 +614,285 @@ class BoardState:
         armed = (self.t_start is not None
                  and t >= self.erase_refractory_until)
         window_rm = sum(item[1] for item in self.rm_history)
+        window_rm_cells = [0.0] * 8
+        for _, cells in self.rm_cells_history:
+            for i, value in enumerate(cells[:8]):
+                window_rm_cells[i] += max(0.0, value)
+        rm_cell_support = sum(
+            value >= self.erase_writing_cell_min_rm
+            for value in window_rm_cells)
+        rm_cell_share = (
+            max(window_rm_cells) / sum(window_rm_cells)
+            if sum(window_rm_cells) > 0 else 1.0)
+        has_rm_cell_data = any(cells for _, cells in self.rm_cells_history)
         strong_rm = [item for item in self.rm_history if item[1] > 0.005]
         rm_span = (strong_rm[-1][0] - strong_rm[0][0]
                    if len(strong_rm) >= 2 else 0.0)
         rm_peak = max((item[1] for item in strong_rm), default=0.0)
         window_add = sum(item[1] for item in self.add_window_history)
         rm_add_window_ratio = window_rm / max(window_add, 1e-9)
+        min_window_rm = (self.erase_writing_min_window_rm
+                         if self.state == "WRITING" else self.wipe_min_abs)
+        min_rm_peak = (self.erase_writing_min_peak
+                       if self.state == "WRITING" else self.wipe_min_peak)
+        min_rm_add_ratio = (max(self.erase_min_rm_add_ratio,
+                                self.erase_writing_min_rm_add_ratio)
+                            if self.state == "WRITING"
+                            else self.erase_min_rm_add_ratio)
+
+        reacquire_rm = sum(item[1] for item in self.erase_reacquire_history)
+        reacquire_add = sum(item[2] for item in self.erase_reacquire_history)
+        reacquire_ratio = reacquire_rm / max(reacquire_add, 1e-9)
+        reacquire_cells = [0.0] * 8
+        for item in self.erase_reacquire_history:
+            for i, value in enumerate(item[3][:8]):
+                reacquire_cells[i] += value
+        reacquire_cell_support = sum(
+            value >= self.erase_writing_cell_min_rm
+            for value in reacquire_cells)
+        reacquire_cell_share = (
+            max(reacquire_cells) / sum(reacquire_cells)
+            if sum(reacquire_cells) > 0 else 1.0)
+        reacquire_strong = [
+            item for item in self.erase_reacquire_history if item[1] > 0.005]
+        reacquire_peak = max((item[1] for item in reacquire_strong), default=0.0)
+        reacquire_span = (
+            reacquire_strong[-1][0] - reacquire_strong[0][0]
+            if len(reacquire_strong) >= 2 else 0.0)
+        reacquire_has_rebind_guard = any(
+            item[5] for item in self.erase_reacquire_history)
+        reacquire_guard_active_now = (
+            bool(obs.suppress_erase) or erase_rebind_guard)
+        reacquire_max_window_rm = (
+            self.erase_reacquire_rebind_max_window_rm
+            if reacquire_has_rebind_guard
+            else self.erase_reacquire_max_window_rm)
+        reacquire_max_peak = (
+            self.erase_reacquire_rebind_max_peak
+            if reacquire_has_rebind_guard
+            else self.erase_reacquire_max_peak)
+        reacquire_wipe = (
+            (reacquire_guard_active_now
+             and reacquire_rm >= self.erase_reacquire_min_window_rm
+             or reacquire_rm > self.erase_max_window_rm)
+            and len(reacquire_strong) >= self.wipe_min_hits
+            and reacquire_span >= self.wipe_min_span_s
+            and reacquire_rm <= reacquire_max_window_rm
+            and reacquire_peak >= self.erase_reacquire_min_peak
+            and reacquire_peak <= reacquire_max_peak
+            and self.erase_min_rm_add_ratio <= reacquire_ratio
+            <= self.erase_reacquire_max_rm_add_ratio
+            and (self.state != "WRITING"
+                 or reacquire_ratio
+                 <= self.erase_reacquire_writing_max_rm_add_ratio)
+            and reacquire_cell_support
+            >= self.erase_reacquire_min_cell_support
+            and reacquire_cell_share
+            <= self.erase_reacquire_max_cell_share
+        )
+        fast_min_window_rm = (
+            self.erase_reacquire_fast_rebind_min_window_rm
+            if reacquire_has_rebind_guard
+            else self.erase_reacquire_fast_min_window_rm)
+        fast_max_window_rm = min(
+            reacquire_max_window_rm,
+            self.erase_reacquire_fast_writing_max_window_rm
+            if self.state == "WRITING" and not reacquire_has_rebind_guard
+            else reacquire_max_window_rm)
+        fast_max_peak = min(
+            reacquire_max_peak,
+            self.erase_reacquire_fast_writing_max_peak
+            if self.state == "WRITING" and not reacquire_has_rebind_guard
+            else self.erase_reacquire_fast_max_peak)
+        fast_max_ratio = (
+            self.erase_reacquire_fast_writing_max_ratio
+            if self.state == "WRITING"
+            else self.erase_reacquire_max_rm_add_ratio
+            if reacquire_has_rebind_guard
+            else self.erase_reacquire_fast_max_ratio)
+        fast_min_ratio = (
+            self.erase_reacquire_fast_rebind_min_ratio
+            if reacquire_has_rebind_guard
+            else self.erase_reacquire_fast_min_ratio)
+        fast_min_peak = (
+            self.erase_reacquire_fast_rebind_min_peak
+            if reacquire_has_rebind_guard
+            else self.erase_reacquire_min_peak)
+        fast_max_peak = min(
+            fast_max_peak,
+            self.erase_reacquire_fast_rebind_max_peak
+            if reacquire_has_rebind_guard
+            else fast_max_peak)
+        fast_cell_support_min = (
+            max(self.erase_writing_min_cell_support,
+                self.erase_reacquire_min_cell_support)
+            if self.state == "WRITING"
+            else self.erase_reacquire_fast_min_cell_support)
+        fast_cell_share_max = (
+            self.erase_reacquire_fast_writing_max_cell_share
+            if self.state == "WRITING"
+            else self.erase_reacquire_max_cell_share)
+        idle_fast_ink_or_partial = (
+            obs.ink_frac >= self.erase_reacquire_fast_idle_min_ink
+            or (reacquire_rm <= 0.06
+                and reacquire_peak >= 0.03
+                and reacquire_ratio >= 1.5
+                and reacquire_ratio <= 2.0)
+        )
+        reacquire_writing_weak_wipe = (
+            self.state == "WRITING"
+            and not obs.suppress_erase
+            and not erase_rebind_guard
+            and reacquire_rm >= self.erase_reacquire_fast_writing_weak_min_window_rm
+            and reacquire_rm <= self.erase_reacquire_fast_writing_max_window_rm
+            and len(reacquire_strong) >= self.erase_reacquire_fast_min_hits
+            and reacquire_span >= self.erase_reacquire_fast_min_span_s
+            and self.erase_reacquire_fast_writing_weak_min_peak
+            <= reacquire_peak
+            <= self.erase_reacquire_fast_writing_weak_max_peak
+            and reacquire_ratio
+            >= self.erase_reacquire_fast_writing_weak_min_ratio
+            and reacquire_cell_support
+            >= self.erase_reacquire_fast_writing_weak_min_cell_support
+            and self.erase_reacquire_fast_writing_weak_min_cell_share
+            <= reacquire_cell_share
+            <= self.erase_reacquire_fast_writing_weak_max_cell_share
+            and obs.ink_frac
+            >= self.erase_reacquire_fast_writing_weak_min_ink
+        )
+        reacquire_writing_broad_wipe = (
+            self.state == "WRITING"
+            and not obs.suppress_erase
+            and not erase_rebind_guard
+            and reacquire_rm
+            >= self.erase_reacquire_fast_writing_broad_min_window_rm
+            and reacquire_rm <= reacquire_max_window_rm
+            and len(reacquire_strong) >= self.erase_reacquire_fast_min_hits
+            and reacquire_span >= self.erase_reacquire_fast_min_span_s
+            and self.erase_reacquire_fast_writing_broad_min_peak
+            <= reacquire_peak
+            <= self.erase_reacquire_fast_writing_broad_max_peak
+            and self.erase_reacquire_fast_writing_broad_min_ratio
+            <= reacquire_ratio
+            <= self.erase_reacquire_fast_writing_broad_max_ratio
+            and reacquire_cell_support
+            >= self.erase_reacquire_fast_writing_broad_min_cell_support
+            and reacquire_cell_share
+            <= self.erase_reacquire_fast_writing_broad_max_cell_share
+            and obs.ink_frac
+            >= self.erase_reacquire_fast_writing_broad_min_ink
+        )
+        reacquire_fast_wipe = (
+            (
+            reacquire_guard_active_now
+            and (not reacquire_has_rebind_guard or self.state != "WRITING")
+            and reacquire_rm >= fast_min_window_rm
+            and reacquire_rm <= fast_max_window_rm
+            and len(reacquire_strong) >= self.erase_reacquire_fast_min_hits
+            and reacquire_span >= self.erase_reacquire_fast_min_span_s
+            and self.erase_reacquire_min_peak <= reacquire_peak
+            <= fast_max_peak
+            and fast_min_peak <= reacquire_peak
+            and fast_min_ratio <= reacquire_ratio
+            <= fast_max_ratio
+            and reacquire_cell_support
+            >= fast_cell_support_min
+            and reacquire_cell_share
+            <= fast_cell_share_max
+            and (self.state != "WRITING"
+                 or obs.rm_rate
+                 >= self.erase_reacquire_fast_writing_min_current_rm)
+            and (self.state == "WRITING"
+                 or reacquire_has_rebind_guard
+                 or idle_fast_ink_or_partial)
+            and (self.state != "WRITING"
+                 or reacquire_ratio >= self.erase_reacquire_fast_writing_min_ratio
+                 or obs.ink_frac >= self.erase_reacquire_fast_writing_min_ink)
+            )
+            or reacquire_writing_weak_wipe
+            or reacquire_writing_broad_wipe
+        )
+        if (self.state != "WRITING" and not reacquire_has_rebind_guard
+                and reacquire_wipe
+                and reacquire_peak < self.erase_reacquire_idle_min_peak):
+            reacquire_wipe = False
+        if reacquire_wipe or reacquire_fast_wipe:
+            if self.erase_reacquire_candidate_since is None:
+                self.erase_reacquire_candidate_since = t
+        else:
+            self.erase_reacquire_candidate_since = None
+        reacquire_wipe_confirmed = (
+            (reacquire_wipe or reacquire_fast_wipe)
+            and self.erase_reacquire_candidate_since is not None
+            and (reacquire_fast_wipe
+                 or t - self.erase_reacquire_candidate_since
+                 >= self.wipe_confirm_s)
+        )
+        writing_spread_ok = (
+            self.state != "WRITING"
+            or not has_rm_cell_data
+            or rm_cell_support >= self.erase_writing_min_cell_support)
+        partial_wipe_candidate = (
+            self.state == "WRITING"
+            and not erase_occlusion_guard
+            and not erase_rebind_guard
+            and not erase_reacquire_guard
+            and len(strong_rm) >= self.wipe_min_hits
+            and self.erase_partial_min_peak <= rm_peak < self.wipe_min_peak
+            and rm_span >= self.wipe_min_span_s
+            and window_rm >= self.erase_partial_min_window_rm
+            and window_rm <= min(self.erase_max_window_rm,
+                                 self.erase_partial_max_window_rm)
+            and obs.ink_frac >= self.erase_partial_min_ink
+            and abs(obs.illum_delta) <= self.erase_partial_max_illum_delta
+            and self.erase_min_rm_add_ratio <= rm_add_window_ratio
+            <= min(self.erase_max_rm_add_ratio,
+                   self.erase_partial_max_rm_add_ratio)
+            and rm_cell_support >= self.erase_partial_min_cell_support
+            and (not has_rm_cell_data
+                 or rm_cell_share <= self.erase_partial_max_cell_share)
+        )
+        if partial_wipe_candidate:
+            if self.partial_wipe_candidate is None:
+                self.partial_wipe_candidate = {
+                    "t": strong_rm[0][0], "last_seen": t,
+                    "rm_window": window_rm, "rm_hits": len(strong_rm),
+                    "rm_peak": rm_peak, "rm_cell_support": rm_cell_support,
+                }
+            else:
+                self.partial_wipe_candidate.update({
+                    "last_seen": t, "rm_window": window_rm,
+                    "rm_hits": len(strong_rm), "rm_peak": rm_peak,
+                    "rm_cell_support": rm_cell_support,
+                })
+        elif (self.partial_wipe_candidate is not None
+              and t - self.partial_wipe_candidate["last_seen"]
+              > self.wipe_confirm_s):
+            self.partial_wipe_candidate = None
         wiped_window = (
             len(strong_rm) >= self.wipe_min_hits
-            and rm_peak >= self.wipe_min_peak
+            and rm_peak >= min_rm_peak
+            and rm_peak >= self.erase_stable_min_peak
             and rm_span >= self.wipe_min_span_s
-            and window_rm >= self.wipe_min_abs
+            and window_rm >= min_window_rm
             and window_rm <= self.erase_max_window_rm
             and rm_add_window_ratio <= self.erase_max_rm_add_ratio
+            and (not has_rm_cell_data
+                 or rm_cell_share <= self.erase_stable_max_cell_share)
+            and writing_spread_ok
         )
         # A near-complete removal window can be interrupted by a brief geometry
         # reacquisition. Keep its onset as a timestamp hint, while requiring the
         # normal full wipe criteria again before emitting an erase event.
         anchor_evidence = (
             len(strong_rm) >= max(2, self.wipe_min_hits - 1)
-            and rm_peak >= self.wipe_min_peak
-            and window_rm >= self.wipe_min_abs
+            and rm_peak >= min_rm_peak
+            and window_rm >= min_window_rm
             and window_rm <= self.erase_max_window_rm
             and rm_add_window_ratio <= self.erase_max_rm_add_ratio
+            and (not has_rm_cell_data
+                 or rm_cell_share <= self.erase_stable_max_cell_share)
+            and writing_spread_ok
         )
         if self.erase_time_anchor_t is not None and (
                 self.erase_time_anchor_seen_t is not None
@@ -432,7 +926,37 @@ class BoardState:
                                    "rm_add_window_ratio": round(rm_add_window_ratio, 3),
                                    "rm_window_below_max": (
                                        window_rm <= self.erase_max_window_rm),
+                                   "rm_window_min_required": round(min_window_rm, 5),
+                                   "rm_peak_min_required": round(min_rm_peak, 5),
+                                   "rm_cell_support": rm_cell_support,
+                                   "rm_cell_share": round(rm_cell_share, 3),
+                                   "rm_add_ratio_min_required": round(
+                                       min_rm_add_ratio, 3),
+                                   "rm_cell_support_min_required": (
+                                       self.erase_writing_min_cell_support
+                                       if self.state == "WRITING" else 0),
+                                   "writing_spread_ok": writing_spread_ok,
+                                   "reacquire_rm_window": round(reacquire_rm, 5),
+                                   "reacquire_rm_hits": len(reacquire_strong),
+                                   "reacquire_rm_span": round(reacquire_span, 3),
+                                   "reacquire_rm_peak": round(reacquire_peak, 5),
+                                   "reacquire_rm_add_ratio": round(reacquire_ratio, 3),
+                                   "reacquire_writing_max_rm_add_ratio": round(
+                                       self.erase_reacquire_writing_max_rm_add_ratio, 3),
+                                   "reacquire_cell_support": reacquire_cell_support,
+                                   "reacquire_cell_share": round(
+                                       reacquire_cell_share, 3),
+                                   "reacquire_guard_active_now": (
+                                       reacquire_guard_active_now),
+                                   "reacquire_wipe": reacquire_wipe,
+                                   "reacquire_fast_wipe": reacquire_fast_wipe,
+                                   "reacquire_wipe_confirmed": (
+                                       reacquire_wipe_confirmed),
                                    "window_wipe": wiped_window,
+                                   "partial_wipe_candidate": (
+                                       partial_wipe_candidate),
+                                   "partial_wipe_confirmed_on_add": (
+                                       partial_wipe_on_add is not None),
                                    "reacquire_erase_guard": erase_reacquire_guard,
                                    "erase_rebind_watch_until": round(
                                        self.erase_rebind_watch_until, 3),
@@ -458,28 +982,60 @@ class BoardState:
             # Apply the lower ratio at confirmation, not while accumulating
             # the candidate: delayed rm visibility can make a real wipe start
             # with mixed add/rm and become erase-dominant a few seconds later.
-            and rm_add_window_ratio >= self.erase_min_rm_add_ratio
+            and rm_add_window_ratio >= min_rm_add_ratio
         )
         if self.track:
             self.track[-1].update({
                 "erase_candidate_since": self.erase_candidate_since,
                 "wipe_confirmed": wipe_confirmed,
+                "partial_wipe_confirmed_on_add": (
+                    partial_wipe_on_add is not None),
             })
-        if (armed and not erase_occlusion_guard and not erase_rebind_guard
+        if (armed and not erase_occlusion_guard
                 and obs.slide_shift == 0
                 and not obs.edge_motion
-                and not erase_reacquire_guard and wipe_confirmed):
-            erase_t = (self.erase_time_anchor_t
-                       if self.erase_time_anchor_t is not None else t)
+                and ((not erase_rebind_guard and not erase_reacquire_guard
+                      and wipe_confirmed)
+                     or reacquire_wipe_confirmed
+                     or partial_wipe_on_add is not None)):
+            erase_t = (
+                self.erase_reacquire_candidate_since
+                if reacquire_wipe_confirmed
+                else partial_wipe_on_add["t"]
+                if partial_wipe_on_add is not None
+                else self.erase_time_anchor_t
+                if self.erase_time_anchor_t is not None else t)
             evs.append(Event("erase", erase_t, {"ink": obs.ink_frac,
                                           "rm_run": round(self.rm_run, 4),
-                                          "rm_window": round(window_rm, 4),
-                                          "rm_hits": len(strong_rm),
-                                          "rm_peak": round(rm_peak, 5),
-                                          "window_wipe": wiped_window,
+                                          "rm_window": round(
+                                              reacquire_rm if reacquire_wipe_confirmed
+                                              else partial_wipe_on_add["rm_window"]
+                                              if partial_wipe_on_add is not None
+                                              else window_rm, 4),
+                                          "rm_hits": (len(reacquire_strong)
+                                                      if reacquire_wipe_confirmed
+                                                      else partial_wipe_on_add["rm_hits"]
+                                                      if partial_wipe_on_add is not None
+                                                      else len(strong_rm)),
+                                          "rm_peak": round(
+                                              partial_wipe_on_add["rm_peak"]
+                                              if partial_wipe_on_add is not None
+                                              else max((item[1] for item in (
+                                                  reacquire_strong
+                                                  if reacquire_wipe_confirmed
+                                                  else strong_rm)),
+                                                  default=0.0), 5),
+                                          "window_wipe": (wiped_window
+                                                          or reacquire_wipe_confirmed
+                                                          or partial_wipe_on_add is not None),
                                           "closed_state_id": self.state_id,
                                           "confirmed_at": t,
-                                          "detection_delay": round(t - erase_t, 3)}))
+                                          "detection_delay": round(t - erase_t, 3),
+                                          "cause": ("broad_reacquire_rm"
+                                                    if reacquire_wipe_confirmed
+                                                    else "partial_rm_then_add"
+                                                    if partial_wipe_on_add is not None
+                                                    else "stable_rm")}))
             self.state = "IDLE"
             # 翻页：新号越过地板（见 state_floor 注释）。closed_state_id 已在
             # 上面随事件带给主循环——它才是被闭掉的那页的号。
@@ -489,6 +1045,7 @@ class BoardState:
             self.t_last_change = None
             self.rm_run = 0.0
             self._clear_rm_history()
+            self._clear_reacquire_rm_history()
             self.erase_candidate_since = None
             self.erase_time_anchor_t = None
             self.erase_time_anchor_seen_t = None
@@ -513,11 +1070,13 @@ class BoardState:
         #    更新，掩码边缘日常翻转 rm>0.01）：rm 只适合进「连续移除量」这类
         #    积分量的擦板检测，不能做逐观测的开/结案门槛。残影页交给
         #    capture.py 建页时的结构占比检查去滤（见 `_structure_dominated`）。
-        if (obs.add_rate >= self.add_hi and not geometry_reacquire_guard
+        if (obs.add_rate >= self.add_hi and not illum_unstable
+                and not geometry_reacquire_guard
                 and t >= self.erase_refractory_until
                 and self.state == "WRITING"):
             self.t_last_change = t
-        elif (obs.add_rate >= self.add_hi and not geometry_reacquire_guard
+        elif (obs.add_rate >= self.add_hi and not illum_unstable
+              and not geometry_reacquire_guard
               and t >= self.erase_refractory_until):
             # 单次新增脉冲常由追踪残差、局部反光或掩码闪烁造成。只有短窗口
             # 内重复越过落笔线才开页；确认后仍从第一次脉冲计时，减少时间偏移。
@@ -537,6 +1096,7 @@ class BoardState:
                         "state_id": self.state_id, "confirmed_at": t,
                     }))
                     self._clear_rm_history()
+                    self._clear_reacquire_rm_history()
                 elif self.state in ("COOLDOWN", "SETTLE"):
                     self.state = "WRITING"          # 同一块板续写：不新开 state
         elif (obs.add_rate <= self.add_lo and not geometry_reacquire_guard

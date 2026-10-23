@@ -10,6 +10,214 @@ from events import BoardState
 
 
 class MotionReacquireTests(unittest.TestCase):
+    def test_partial_wipe_is_confirmed_by_prompt_new_writing(self):
+        state = BoardState(
+            calib_obs=0, quiet=100.0, wipe_min_abs=0.03,
+            erase_writing_min_window_rm=0.03,
+            erase_writing_min_peak=0.006, wipe_min_peak=0.008,
+            wipe_min_hits=3, wipe_min_span_s=0.75,
+            wipe_confirm_s=0.75, erase_refractory=0.0,
+            erase_max_window_rm=0.12,
+            erase_min_rm_add_ratio=1.4, erase_max_rm_add_ratio=5.0,
+            erase_partial_min_peak=0.006,
+            erase_partial_min_cell_support=3)
+        state.t_start = 0.0
+        state.state = "WRITING"
+        distributed = (0.0065 / 8,) * 8
+        small_add = (0.002 / 8,) * 8
+        for i in range(5):
+            events = state.feed(Obs(
+                t=i * 0.5, add_rate=0.002, rm_rate=0.0065,
+                ink_frac=0.1, vis_frac=1.0, occ_frac=0.0,
+                conf=1.0, rm_cells=distributed, add_cells=small_add))
+            self.assertFalse(any(e.name == "erase" for e in events))
+        self.assertTrue(state.track[-1]["partial_wipe_candidate"])
+
+        add_cells = (0.01,) + (0.0,) * 7
+        events = state.feed(Obs(
+            t=2.5, add_rate=0.01, rm_rate=0.0,
+            ink_frac=0.11, vis_frac=1.0, occ_frac=0.0,
+            conf=1.0, add_cells=add_cells))
+        erase = next(e for e in events if e.name == "erase")
+        self.assertEqual(erase.info["cause"], "partial_rm_then_add")
+        self.assertEqual(erase.t, 0.0)
+        self.assertGreaterEqual(erase.info["rm_window"], 0.03)
+
+    def test_reacquire_wipe_requires_a_real_removal_peak(self):
+        def run(rates):
+            state = BoardState(
+                calib_obs=0, wipe_min_abs=0.02, wipe_confirm_s=0.0,
+                wipe_min_hits=3, wipe_min_span_s=0.75,
+                erase_refractory=0.0, erase_max_window_rm=0.2,
+                erase_reacquire_min_window_rm=0.105,
+                erase_reacquire_min_peak=0.04,
+                erase_reacquire_min_cell_support=7,
+                erase_reacquire_max_rm_add_ratio=4.0,
+                erase_reacquire_writing_max_rm_add_ratio=4.0)
+            state.t_start = 0.0
+            state.state = "COOLDOWN"
+            events = []
+            for i, rm in enumerate(rates):
+                cells = (rm / 8,) * 8
+                events.extend(state.feed(Obs(
+                t=i * 0.5, add_rate=rm / 1.5, rm_rate=rm,
+                    ink_frac=0.15, vis_frac=1.0, occ_frac=0.0,
+                    conf=1.0, rm_cells=cells, suppress_erase=True)))
+            return state, events
+
+        distributed_drift, drift_events = run([0.03, 0.03, 0.03, 0.02])
+        self.assertFalse(any(e.name == "erase" for e in drift_events))
+        self.assertLess(distributed_drift.track[-1]["reacquire_rm_peak"], 0.04)
+
+        broad_wipe, wipe_events = run([0.05, 0.04, 0.03])
+        self.assertTrue(any(e.name == "erase" for e in wipe_events))
+        erase = next(e for e in wipe_events if e.name == "erase")
+        self.assertGreaterEqual(erase.info["rm_peak"], 0.04)
+
+    def test_fast_reacquire_accepts_broad_moderate_rm_but_caps_spikes(self):
+        def run(rates, *, rebind=False):
+            state = BoardState(
+                calib_obs=0, quiet=100.0, wipe_confirm_s=0.75,
+                wipe_min_hits=3, wipe_min_span_s=0.75,
+                erase_refractory=0.0,
+                erase_reacquire_min_peak=0.023,
+                erase_reacquire_max_peak=0.13,
+                erase_reacquire_min_cell_support=7,
+                erase_reacquire_max_cell_share=0.35,
+                erase_reacquire_max_window_rm=0.20,
+                erase_reacquire_rebind_max_window_rm=0.14,
+                erase_reacquire_rebind_max_peak=0.06,
+                erase_reacquire_fast_min_window_rm=0.055,
+                erase_reacquire_fast_min_hits=2,
+                erase_reacquire_fast_min_span_s=0.4,
+                erase_reacquire_fast_min_ratio=0.5,
+                erase_reacquire_fast_max_ratio=8.0,
+                erase_rebind_add_spike=0.0225,
+                erase_rebind_settle_s=3.0)
+            state.t_start = 0.0
+            state.state = "WRITING"
+            events = []
+            for i, rm in enumerate(rates):
+                events.extend(state.feed(Obs(
+                    t=i * 0.5, add_rate=rm / 1.5, rm_rate=rm,
+                    ink_frac=0.15, vis_frac=1.0, occ_frac=0.0,
+                    conf=1.0, rm_cells=(rm / 8,) * 8,
+                    suppress_erase=True,
+                    transition_status=("aligned_guard"
+                                       if rebind and i == 0 else "stable"))))
+            return state, events
+
+        moderate, moderate_events = run([0.03, 0.03])
+        self.assertTrue(any(e.name == "erase" for e in moderate_events))
+        self.assertTrue(moderate.track[-1]["reacquire_fast_wipe"])
+
+        spike, spike_events = run([0.09, 0.09], rebind=True)
+        self.assertFalse(any(e.name == "erase" for e in spike_events))
+        self.assertGreater(spike.track[-1]["reacquire_rm_window"], 0.14)
+
+    def test_writing_state_requires_larger_rm_window_than_idle_page(self):
+        def run(rm):
+            state = BoardState(
+                calib_obs=0, start_confirm_hits=100, wipe_min_abs=0.02,
+                erase_writing_min_window_rm=0.05,
+                erase_writing_min_peak=0.023, wipe_window_s=5.0,
+                erase_writing_min_cell_support=2,
+                wipe_confirm_s=0.0, wipe_min_hits=3,
+                wipe_min_span_s=0.75, erase_refractory=0.0,
+                erase_max_window_rm=0.2,
+                erase_max_rm_add_ratio=1e9,
+                erase_stable_max_cell_share=1.0)
+            state.t_start = 0.0
+            state.state = "WRITING"
+            events = []
+            for t in (0.5, 1.0, 1.5):
+                events.extend(state.feed(Obs(
+                    t=t, add_rate=0.0, rm_rate=rm, ink_frac=0.1,
+                    vis_frac=1.0, occ_frac=0.0, conf=1.0,
+                    rm_cells=(rm / 2, rm / 2) + (0.0,) * 6)))
+            return state, events
+
+        weak, weak_events = run(0.012)
+        self.assertFalse(any(e.name == "erase" for e in weak_events))
+        self.assertLess(weak.track[-1]["rm_window"], 0.05)
+        strong, strong_events = run(0.03)
+        self.assertTrue(any(e.name == "erase" for e in strong_events))
+        self.assertGreaterEqual(strong.track[-1]["rm_window"], 0.05)
+
+    def test_writing_erase_needs_rm_spread_across_multiple_cells(self):
+        def run(cells):
+            state = BoardState(
+                calib_obs=0, wipe_min_abs=0.02,
+                erase_writing_min_window_rm=0.03,
+                erase_writing_min_peak=0.006,
+                erase_writing_min_cell_support=2,
+                erase_writing_cell_min_rm=0.004,
+                wipe_confirm_s=0.0, wipe_min_hits=3,
+                wipe_min_span_s=0.75, erase_refractory=0.0,
+                erase_max_window_rm=0.2,
+                erase_max_rm_add_ratio=1e9,
+                erase_stable_max_cell_share=1.0)
+            state.t_start = 0.0
+            state.state = "WRITING"
+            events = []
+            for t in (0.5, 1.0, 1.5):
+                events.extend(state.feed(Obs(
+                    t=t, add_rate=0.0, rm_rate=0.03, ink_frac=0.2,
+                    vis_frac=1.0, occ_frac=0.0, conf=1.0,
+                    rm_cells=cells)))
+            return state, events
+
+        local, local_events = run((0.03,) + (0.0,) * 7)
+        self.assertFalse(any(e.name == "erase" for e in local_events))
+        self.assertEqual(local.track[-1]["rm_cell_support"], 1)
+        spread, spread_events = run((0.015, 0.015) + (0.0,) * 6)
+        self.assertTrue(any(e.name == "erase" for e in spread_events))
+        self.assertGreaterEqual(spread.track[-1]["rm_cell_support"], 2)
+
+    def test_stable_wipe_rejects_removal_concentrated_in_one_cell(self):
+        def run(cells):
+            state = BoardState(
+                calib_obs=0, wipe_min_abs=0.02, wipe_confirm_s=0.0,
+                wipe_min_hits=3, wipe_min_span_s=0.75,
+                erase_refractory=0.0, erase_max_window_rm=0.2,
+                erase_max_rm_add_ratio=1e12,
+                erase_stable_max_cell_share=0.4)
+            state.t_start = 0.0
+            state.state = "COOLDOWN"
+            events = []
+            for t in (0.5, 1.0, 1.5):
+                events.extend(state.feed(Obs(
+                    t=t, add_rate=0.0, rm_rate=0.03, ink_frac=0.2,
+                    vis_frac=1.0, occ_frac=0.0, conf=1.0,
+                    rm_cells=cells)))
+            return state, events
+
+        local, local_events = run((0.03,) + (0.0,) * 7)
+        self.assertFalse(any(e.name == "erase" for e in local_events))
+        broad, broad_events = run((0.0075,) * 4 + (0.0,) * 4)
+        self.assertTrue(any(e.name == "erase" for e in broad_events))
+        self.assertLessEqual(broad.track[-1]["rm_cell_share"], 0.4)
+
+    def test_reacquire_rm_add_ratio_is_stricter_while_writing(self):
+        state = BoardState(
+            calib_obs=0, add_hi=1.0, wipe_confirm_s=0.0,
+            erase_refractory=0.0, erase_max_window_rm=0.2,
+            erase_reacquire_min_window_rm=0.05,
+            erase_reacquire_min_peak=0.04,
+            erase_reacquire_min_cell_support=4,
+            erase_reacquire_writing_max_rm_add_ratio=1.6,
+            erase_reacquire_fast_min_window_rm=0.2)
+        state.t_start = 0.0
+        state.state = "WRITING"
+        events = []
+        for t, rm in ((0.5, 0.06), (1.0, 0.06), (1.5, 0.06)):
+            events.extend(state.feed(Obs(
+                t=t, add_rate=0.02, rm_rate=rm, ink_frac=0.2,
+                vis_frac=1.0, occ_frac=0.0, conf=1.0,
+                rm_cells=(rm / 8,) * 8, suppress_erase=True)))
+        self.assertFalse(any(e.name == "erase" for e in events))
+        self.assertGreater(state.track[-1]["reacquire_rm_add_ratio"], 1.6)
+
     def test_confirmed_wipe_keeps_onset_across_short_reacquisition(self):
         state = BoardState(calib_obs=0, quiet=100.0,
                            start_confirm_hits=1, wipe_min_abs=0.03,
@@ -104,7 +312,7 @@ class MotionReacquireTests(unittest.TestCase):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
                                   ink_frac=0.1, vis_frac=1.0, occ_frac=0.0,
                                   conf=1.0,
-                                  rm_cells=((rm,) + (0.0,) * 7),
+                                  rm_cells=((rm / 2, rm / 2) + (0.0,) * 6),
                                   add_cells=tuple(cells)))
 
         feed(0.0, add=0.01)
@@ -122,13 +330,15 @@ class MotionReacquireTests(unittest.TestCase):
     def test_moderate_overlapping_add_does_not_cancel_confirmed_wipe_candidate(self):
         state = BoardState(calib_obs=0, quiet=100.0, start_confirm_hits=1,
                            wipe_min_abs=0.03, wipe_window_s=5.0,
-                           wipe_confirm_s=0.75, erase_refractory=0.0)
+                           wipe_confirm_s=0.75, erase_refractory=0.0,
+                           erase_stable_max_cell_share=1.0,
+                           erase_writing_min_cell_support=2)
 
         def feed(t, add=0.0, rm=0.0):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
                                   ink_frac=0.1, vis_frac=1.0, occ_frac=0.0,
                                   conf=1.0,
-                                  rm_cells=((rm,) + (0.0,) * 7),
+                                  rm_cells=((rm / 2, rm / 2) + (0.0,) * 6),
                                   add_cells=((add,) + (0.0,) * 7)))
 
         feed(0.0, add=0.01)
@@ -164,7 +374,9 @@ class MotionReacquireTests(unittest.TestCase):
                            wipe_min_abs=0.02, wipe_window_s=5.0,
                            wipe_confirm_s=0.0, wipe_min_hits=2,
                            wipe_min_span_s=0.5, erase_refractory=0.0,
-                           erase_min_rm_add_ratio=1.4)
+                           erase_min_rm_add_ratio=1.4,
+                           erase_writing_min_rm_add_ratio=1.4,
+                           erase_stable_max_cell_share=1.0)
         state.t_start = 0.0
         state.state = "COOLDOWN"
         events = []
@@ -185,6 +397,7 @@ class MotionReacquireTests(unittest.TestCase):
                            wipe_min_hits=3, wipe_min_peak=0.008,
                            wipe_min_span_s=0.75, erase_refractory=0.0,
                            erase_min_rm_add_ratio=1.4,
+                           erase_writing_min_rm_add_ratio=1.4,
                            erase_rebind_add_spike=0.0225,
                            erase_rebind_settle_s=3.0)
 
@@ -407,7 +620,8 @@ class MotionReacquireTests(unittest.TestCase):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
                            wipe_min_abs=0.02, wipe_window_s=5.0,
                            wipe_confirm_s=0.75, wipe_min_hits=3,
-                           wipe_min_peak=0.008, erase_refractory=0.0)
+                           wipe_min_peak=0.008, erase_refractory=0.0,
+                           erase_writing_min_rm_add_ratio=1.4)
 
         def feed(t, add, rm, ink):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -428,7 +642,8 @@ class MotionReacquireTests(unittest.TestCase):
 
     def test_reacquire_guard_rebases_before_counting_real_wipe(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
-                           wipe_min_abs=0.02, wipe_window_s=5.0)
+                           wipe_min_abs=0.02, wipe_window_s=5.0,
+                           erase_writing_min_rm_add_ratio=1.4)
 
         def feed(t, add, rm, ink, suppress=False, status="stable"):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -456,7 +671,8 @@ class MotionReacquireTests(unittest.TestCase):
     def test_start_guard_does_not_hide_stable_wipe_evidence(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
                            wipe_min_abs=0.02, wipe_window_s=5.0,
-                           erase_refractory=0.0)
+                           erase_refractory=0.0,
+                           erase_writing_min_rm_add_ratio=1.4)
 
         def feed(t, add, rm, ink, suppress=False):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -476,7 +692,8 @@ class MotionReacquireTests(unittest.TestCase):
     def test_rm_hits_need_temporal_spread_to_start_window_wipe(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2,
                            wipe_min_abs=0.03, wipe_window_s=5.0,
-                           wipe_confirm_s=0.0, erase_refractory=0.0)
+                           wipe_confirm_s=0.0, erase_refractory=0.0,
+                           erase_writing_min_rm_add_ratio=1.4)
 
         def feed(t, add=0.0, rm=0.0, ink=0.1):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,
@@ -499,7 +716,8 @@ class MotionReacquireTests(unittest.TestCase):
                               wipe_min_abs=0.03, wipe_window_s=5.0,
                               wipe_confirm_s=0.75, wipe_min_hits=3,
                               wipe_min_peak=0.008, wipe_min_span_s=0.75,
-                              erase_refractory=0.0)
+                              erase_refractory=0.0,
+                              erase_writing_min_rm_add_ratio=1.4)
 
         def feed(state, t, add=0.0, rm=0.0):
             return state.feed(Obs(t=t, add_rate=add, rm_rate=rm,

@@ -36,11 +36,79 @@ python steps/01_wholeboard_capture/capture.py --help
 | `--outdir` | 自动生成 | 输出目录 |
 | `--start` | `0` 秒 | 从视频的哪个时间点开始 |
 | `--duration` | `0`（全片） | 处理时长 |
+| `--erase-refractory` | `30` 秒 | 擦板翻页后的残留变化抑制时长 |
 | `--fps` | `2` | 采样帧率 |
 | `--person` | `yoloe` | 人物/遮挡检测方式；也可设 `off` 或 `heuristic` |
 | `--polarity` | `light` | 板书颜色；浅色字用 `light`，深色字用 `dark` |
 | `--repair-sample-interval` | `1.5` 秒 | 页面活动期间保存候选图的间隔 |
 | `--repair-sample-limit` | `12` | 每页最多保留的候选图数 |
+| `--wipe-min-abs` | `0.03` | 稳定擦板判据要求的最小窗口移除量；写作状态下同样设为下限 |
+| `--wipe-min-hits` | `3` | 普通擦板判据要求的最少强移除观测数 |
+| `--wipe-min-peak` | `0.008` | 普通擦板判据要求的单帧移除峰值下限 |
+| `--wipe-min-span-s` | `0.75` 秒 | 普通擦板判据的强移除观测最短跨度 |
+| `--erase-stable-min-peak` | `0.045` | 普通稳定擦板事件要求的单帧峰值下限 |
+| `--erase-writing-min-window-rm` | `0.03` | WRITING 状态下触发擦板所需的窗口移除量 |
+| `--erase-writing-min-peak` | `0.006` | WRITING 状态下单次移除峰值下限 |
+| `--erase-writing-min-cell-support` | `6` | WRITING 状态下稳定擦除证据至少覆盖的网格数 |
+| `--erase-writing-cell-min-rm` | `0.004` | 单个网格计入擦除分布的窗口移除量 |
+| `--erase-stable-max-cell-share` | `0.34` | 稳定擦除证据中单个网格占总移除量的最大比例，过滤集中在局部的书写/重配准差分 |
+| `--erase-writing-min-rm-add-ratio` | `3.0` | WRITING 状态下触发稳定擦板所需的最低窗口移除/新增比 |
+| `--erase-max-window-rm` | `0.12` | 短窗口移除量超过此值时仍按突变/配准异常处理 |
+| `--edge-erase-reacquire-guard-s` | `12` 秒 | 重新配准后普通擦板判据的保护时长；保护期另有严格的广域移除判据 |
+| `--erase-reacquire-min-window-rm` | `0.105` | 保护期内广域移除判据的 5 秒最小移除量 |
+| `--erase-reacquire-min-peak` | `0.023` | 保护期内移除判据要求的单帧峰值下限 |
+| `--erase-reacquire-min-cell-support` | `7` | 保护期内移除量至少覆盖的网格数 |
+| `--erase-reacquire-max-cell-share` | `0.35` | 保护期内单个网格允许占的最大移除比例 |
+| `--erase-reacquire-max-window-rm` | `0.20` | 对齐保护期内允许的最大窗口移除量 |
+| `--erase-reacquire-max-peak` | `0.13` | 对齐保护期内允许的最大单帧移除峰值 |
+| `--erase-reacquire-rebind-max-window-rm` | `0.14` | 边缘重绑定保护期内允许的最大窗口移除量 |
+| `--erase-reacquire-rebind-max-peak` | `0.06` | 边缘重绑定保护期内允许的最大单帧移除峰值 |
+| `--erase-reacquire-max-rm-add-ratio` | `2.8` | 保护期内移除/新增率的最大比值 |
+| `--erase-reacquire-writing-max-rm-add-ratio` | `1.6` | 保护期内仍处于书写状态时的移除/新增率上限 |
+| `--erase-reacquire-fast-min-window-rm` | `0.055` | 保护期内空间分布很广的移除证据可以快速确认的窗口下限 |
+| `--erase-reacquire-fast-min-hits` | `2` | 快速确认需要的强移除观测数 |
+| `--erase-reacquire-fast-min-span-s` | `0.4` 秒 | 快速确认需要的最短证据跨度 |
+| `--erase-reacquire-fast-min-cell-support` | `8` | 非书写状态快速确认要求的最少网格数 |
+| `--erase-reacquire-fast-max-peak` | `0.06` | 非书写状态快速确认的单帧移除峰值上限 |
+| `--erase-reacquire-fast-rebind-min-window-rm` | `0.08` | 边缘重绑定后快速确认的窗口移除量下限 |
+| `--erase-reacquire-fast-rebind-min-peak` | `0.03` | 边缘重绑定后快速确认的单帧移除峰值下限 |
+| `--erase-reacquire-fast-rebind-max-peak` | `0.05` | 边缘重绑定后快速确认的单帧移除峰值上限 |
+| `--erase-reacquire-fast-rebind-min-ratio` | `0.8` | 边缘重绑定后快速确认的移除/新增率下限 |
+| `--erase-reacquire-fast-idle-min-ink` | `0.12` | 非书写且非重绑定状态快速确认所需的当前墨迹比例下限 |
+| `--erase-reacquire-idle-min-peak` | `0.08` | 非书写且非重绑定状态常规重捕获路径要求的单帧移除峰值 |
+| `--erase-reacquire-fast-writing-max-window-rm` | `0.075` | 仍在书写时快速擦除通道的窗口移除量上限 |
+| `--erase-reacquire-fast-writing-max-peak` | `0.04` | 仍在书写时快速擦除通道的单帧移除峰值上限 |
+| `--erase-reacquire-fast-writing-max-cell-share` | `0.30` | 仍在书写时快速擦除通道的最大单网格移除占比 |
+| `--erase-reacquire-fast-writing-min-ratio` | `1.4` | 仍在书写时快速擦除通道通常要求的移除/新增率下限 |
+| `--erase-reacquire-fast-writing-min-ink` | `0.14` | 仍在书写时低移除/新增率候选允许通过所需的墨迹比例 |
+| `--erase-reacquire-fast-writing-min-current-rm` | `0.005` | 仍在书写时快速擦除确认帧的最低当前移除率 |
+| `--erase-reacquire-fast-writing-max-ratio` | `2.0` | 仍在书写时快速擦除通道的移除/新增率上限 |
+| `--erase-reacquire-fast-writing-weak-min-window-rm` | `0.065` | 书写中较弱擦除补充通道的窗口移除量下限 |
+| `--erase-reacquire-fast-writing-weak-min-peak` | `0.012` | 书写中较弱擦除补充通道的单帧峰值下限 |
+| `--erase-reacquire-fast-writing-weak-max-peak` | `0.020` | 书写中较弱擦除补充通道的单帧峰值上限 |
+| `--erase-reacquire-fast-writing-weak-min-ratio` | `1.3` | 书写中较弱擦除补充通道的移除/新增率下限 |
+| `--erase-reacquire-fast-writing-weak-min-cell-support` | `5` | 书写中较弱擦除补充通道要求的最少网格数 |
+| `--erase-reacquire-fast-writing-weak-min-cell-share` | `0.38` | 书写中较弱擦除补充通道要求的最小单网格占比 |
+| `--erase-reacquire-fast-writing-weak-max-cell-share` | `0.50` | 书写中较弱擦除补充通道允许的最大单网格占比 |
+| `--erase-reacquire-fast-writing-weak-min-ink` | `0.13` | 书写中较弱擦除补充通道要求的当前墨迹比例 |
+| `--erase-reacquire-fast-writing-broad-min-window-rm` | `0.10` | 书写中分布广泛的擦除补充通道窗口移除量下限 |
+| `--erase-reacquire-fast-writing-broad-min-peak` | `0.03` | 书写中分布广泛的擦除补充通道单帧峰值下限 |
+| `--erase-reacquire-fast-writing-broad-max-peak` | `0.04` | 书写中分布广泛的擦除补充通道单帧峰值上限 |
+| `--erase-reacquire-fast-writing-broad-min-ratio` | `1.2` | 书写中分布广泛的擦除补充通道移除/新增率下限 |
+| `--erase-reacquire-fast-writing-broad-max-ratio` | `2.0` | 书写中分布广泛的擦除补充通道移除/新增率上限 |
+| `--erase-reacquire-fast-writing-broad-min-cell-support` | `4` | 书写中分布广泛的擦除补充通道要求的最少网格数 |
+| `--erase-reacquire-fast-writing-broad-max-cell-share` | `0.45` | 书写中分布广泛的擦除补充通道允许的最大单网格占比 |
+| `--erase-reacquire-fast-writing-broad-min-ink` | `0.17` | 书写中分布广泛的擦除补充通道要求的当前墨迹比例 |
+| `--erase-reacquire-fast-min-ratio` | `0.5` | 快速确认的窗口移除/新增率下限；上限由 `--erase-reacquire-fast-max-ratio` 设置 |
+| `--erase-reacquire-fast-max-ratio` | `8.0` | 快速确认的窗口移除/新增率上限 |
+| `--erase-partial-min-peak` | `0.006` | 弱移除后短时间出现新书写时，部分擦除候选的单帧峰值下限；候选峰值还必须低于普通擦除峰值门槛 |
+| `--erase-partial-min-window-rm` | `0.03` | 弱擦除候选的窗口移除量下限，独立于普通擦除阈值 |
+| `--erase-partial-min-cell-support` | `3` | 弱擦除补充路径要求覆盖的网格数 |
+| `--erase-partial-max-cell-share` | `0.6` | 弱擦除补充路径中单个网格允许占的最大移除比例 |
+| `--erase-partial-max-window-rm` | `0.043` | 弱擦除候选窗口移除量上限 |
+| `--erase-partial-min-ink` | `0.15` | 弱擦除候选要求的当前墨迹比例下限 |
+| `--erase-partial-max-illum-delta` | `6.0` | 弱擦除候选允许的最大亮度偏移 |
+| `--erase-partial-max-rm-add-ratio` | `3.0` | 弱擦除候选允许的最大窗口移除/新增比 |
 | `--keep-empty` | 关闭 | 默认不导出判为空白的板页；加此开关可保留 |
 | `--no-diag` | 关闭 | 加此开关可跳过诊断图生成 |
 
@@ -105,3 +173,31 @@ python run_incremental.py data/1010 --video 1.mp4
 确认进程正常结束，并检查 `<outdir>/boards.json` 是否存在且可解析。`boards/` 为空不一定代表程序失败：默认会跳过空白/墨迹不足的页；可以查看 JSON 中的页面与丢弃原因，或在重新运行时使用 `--keep-empty`。若要核对检测到的板边和交换过程，应在运行期间查看日志，或使用未被清理的 `board_cut/` 中间文件。
 
 更多算法背景见同目录 `README.md` 与 `CAPTURE_GUIDE.md`；当其中示例文件名或旧流程说明与本手册不一致时，以当前 `capture.py --help` 和本手册描述的输出文件为准。
+
+## 擦板标注验收
+
+`check_wipes.py` 按事件的实体板标签（如 `b00e01`）与标注时间进行一对一、保序匹配；
+默认只把 60 秒内的事件视为同一次（可用 `--pair-window` 调整），
+输出漏报、误报、逐事件时间差及 MAE。擦板事件的 `t` 是检测到的擦板起始时刻；
+`confirmed_at` 是状态机确认时刻，仅用于诊断延迟。标签时间是近似时间时，优化目标是
+先做到零漏报、零误报和零身份错配，再降低 MAE。
+
+```bash
+python steps/01_wholeboard_capture/capture.py data/wzf/test1/1.mp4 \
+  --outdir /tmp/wzf_test1
+python steps/01_wholeboard_capture/check_wipes.py \
+  data/wzf/test1/123.txt /tmp/wzf_test1/boards.json
+
+python steps/01_wholeboard_capture/capture.py data/wzf/test2/2.mp4 \
+  --duration 3000 --outdir /tmp/wzf_test2_50m
+python steps/01_wholeboard_capture/check_wipes.py \
+  data/wzf/test2/标注.txt /tmp/wzf_test2_50m/boards.json --limit 3000
+
+python steps/01_wholeboard_capture/capture.py data/wzf/test3/3.mp4 \
+  --duration 3000 --outdir /tmp/wzf_test3_50m
+python steps/01_wholeboard_capture/check_wipes.py \
+  data/wzf/test3/标注.txt /tmp/wzf_test3_50m/boards.json --limit 3000
+```
+
+每次算法迭代应使用独立输出目录，并记录代码版本、运行参数和三组对照结果。只有三组
+均无漏报、误报及板身份错配才算通过；`check_wipes.py` 在仍有漏报或误报时返回非零状态。

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -109,13 +110,46 @@ class EdgeGate:
                 lines[-1].append(item)
             else:
                 lines.append([item])
+        # Interior chalk strokes, reflections, or projector seams can create
+        # extra horizontal tracks between a board's real top and bottom edges.
+        # Pairing only adjacent lines then loses the entire board. Find the
+        # best ordered path of plausible board-height pairs, allowing noisy
+        # intermediate lines to be skipped. Adjacent panels may share a line.
+        line_y = [float(np.mean([v[0] for v in group])) for group in lines]
+        candidates: dict[tuple[int, int], float] = {}
+        max_h = 1.32 * h0
+        for i, ya in enumerate(line_y):
+            for j in range(i + 1, len(line_y)):
+                height = line_y[j] - ya
+                if height > max_h:
+                    break
+                if 0.70 * h0 <= height <= max_h:
+                    candidates[i, j] = abs(height - h0) / h0
+
+        max_boxes = max(1, int((search_y1 - search_y0) / (0.70 * h0)))
+
+        @lru_cache(maxsize=None)
+        def best_from(i: int, remaining: int):
+            if i >= len(lines) or remaining <= 0:
+                return (0, 0.0, ())
+            best = best_from(i + 1, remaining)
+            for j in range(i + 1, len(lines)):
+                cost = candidates.get((i, j))
+                if cost is None:
+                    continue
+                count, rest_cost, rest = best_from(j, remaining - 1)
+                option = (count + 1, cost + rest_cost, ((i, j),) + rest)
+                if (option[0] > best[0]
+                        or (option[0] == best[0]
+                            and option[1] < best[1])):
+                    best = option
+            return best
+
+        selected = best_from(0, max_boxes)[2]
         out = []
-        for upper, lower in zip(lines, lines[1:]):
-            ya = float(np.mean([v[0] for v in upper]))
-            yb = float(np.mean([v[0] for v in lower]))
-            height = yb - ya
-            if not 0.70 * h0 <= height <= 1.32 * h0:
-                continue
+        for i, j in selected:
+            upper, lower = lines[i], lines[j]
+            ya, yb = line_y[i], line_y[j]
             top_ids = sorted(v[1] for v in upper)
             bot_ids = sorted(v[1] for v in lower)
             out.append({

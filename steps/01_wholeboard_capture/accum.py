@@ -65,7 +65,7 @@ class BoardAccum:
         occ_enable: bool = True,
         bg_scale: float = 0.5,
         transition_guard_s: float = 2.0,
-        erase_reacquire_guard_s: float = 5.0,
+        erase_reacquire_guard_s: float = 12.0,
         reveal_guard_s: float = 1.2,
         transition_timeout_s: float = 6.0,
         rebase_min_ink: float = 0.005,
