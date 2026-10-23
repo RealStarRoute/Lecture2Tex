@@ -121,3 +121,56 @@ def complete_unique_pair(assignment: list[int | None], scores: list[list[int]],
             and scores[other][remaining] + min_margin >= scores[owner][remaining]):
         assignment[remaining] = other
     return assignment
+
+
+def geometry_assignment(units: list[dict], boxes: list[dict],
+                        assignment: list[int | None], *,
+                        max_distance_fraction: float = 0.35,
+                        ambiguity_margin_fraction: float = 0.25
+                        ) -> tuple[list[int | None], list[bool]]:
+    """Recover an uncertain 2-board identity mapping from continuous motion.
+
+    Geometry is used only when the previous centers make one permutation
+    clearly closer, every newly assigned panel is near its previous center,
+    and no appearance-based assignment is contradicted. This handles edge
+    tracker ID churn while a physical board remains in place; large jumps still
+    require chalk-feature evidence.
+    """
+    reliable = [False] * len(boxes)
+    if len(units) != 2 or len(boxes) != 2 or len(assignment) != 2:
+        return assignment, reliable
+    old_centers = [float(unit.get("edge_center_y", float("nan")))
+                   for unit in units]
+    if not all(np.isfinite(old_centers)):
+        return assignment, reliable
+    new_centers = [(float(box["box"][1]) + float(box["box"][3])) / 2
+                   for box in boxes]
+    heights = [max(1.0, float(box["box"][3]) - float(box["box"][1]))
+               for box in boxes]
+    permutations = ((0, 1), (1, 0))
+    options = []
+    for perm in permutations:
+        if any(owner is not None and owner != perm[j]
+               for j, owner in enumerate(assignment)):
+            continue
+        distances = [abs(new_centers[j] - old_centers[perm[j]])
+                     for j in range(2)]
+        normalized = sum(distances[j] / heights[j] for j in range(2))
+        options.append((normalized, perm, distances))
+    options.sort(key=lambda item: item[0])
+    if not options:
+        return assignment, reliable
+    best = options[0]
+    if any(best[2][j] > max_distance_fraction * heights[j]
+           for j, owner in enumerate(assignment) if owner is None):
+        return assignment, reliable
+    if len(options) > 1:
+        mean_h = sum(heights) / 2
+        if (options[1][0] - best[0]
+                < ambiguity_margin_fraction * mean_h / max(mean_h, 1.0)):
+            return assignment, reliable
+    for j, owner in enumerate(assignment):
+        if owner is None:
+            assignment[j] = best[1][j]
+        reliable[j] = True
+    return assignment, reliable

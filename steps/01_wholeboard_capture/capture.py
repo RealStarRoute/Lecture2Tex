@@ -57,7 +57,8 @@ from boardloc import (Tracker, associate, board_homography,  # noqa: E402
                       warp_to_local)
 from events import BoardState                     # noqa: E402
 from edge_gate import EdgeGate, confirm_edge_boxes  # noqa: E402
-from edge_identity import (complete_unique_pair, decide_assignment, match_scores,  # noqa: E402
+from edge_identity import (complete_unique_pair, decide_assignment,
+                           geometry_assignment, match_scores,  # noqa: E402
                            remember_board)
 
 
@@ -528,6 +529,8 @@ def main(argv=None) -> int:
     ap.add_argument("--vote-frac", type=float, default=0.12)
     ap.add_argument("--vote-window", type=int, default=15)
     ap.add_argument("--quiet", type=float, default=4.0)
+    ap.add_argument("--erase-refractory", type=float, default=30.0,
+                    help="擦板翻页后忽略残留变化的时长，合并短间隔重复候选")
     ap.add_argument("--calib-obs", type=int, default=20,
                     help="用开头多少个观测标定活动量噪声地板（板在滑时噪声很大，"
                          "硬编码阈值必然失效）")
@@ -542,6 +545,18 @@ def main(argv=None) -> int:
     ap.add_argument("--vis-min", type=float, default=0.6)
     ap.add_argument("--wipe-min-abs", type=float, default=0.03,
                     help="当前帧移除墨迹的绝对下限，占整块板面积的比例")
+    ap.add_argument("--erase-writing-min-window-rm", type=float, default=0.03,
+                    help="WRITING 状态下触发擦板所需的窗口移除量")
+    ap.add_argument("--erase-writing-min-peak", type=float, default=0.006,
+                    help="WRITING 状态下触发擦板所需的单次移除峰值")
+    ap.add_argument("--erase-writing-min-cell-support", type=int, default=6,
+                    help="WRITING 状态的移除量至少分布在多少个网格，过滤局部书写差分")
+    ap.add_argument("--erase-writing-cell-min-rm", type=float, default=0.004,
+                    help="单个网格在擦板窗口内达到多少移除量才计为有效支持")
+    ap.add_argument("--erase-stable-max-cell-share", type=float, default=0.34,
+                    help="稳定擦板判据中单个网格占总移除量的最大比例")
+    ap.add_argument("--erase-writing-min-rm-add-ratio", type=float, default=3.0,
+                    help="WRITING 状态下擦板所需的最低窗口移除/新增比")
     ap.add_argument("--wipe-window-s", type=float, default=5.0,
                     help="短时当前移除量累计窗口；兼容投票窗造成的 rm 间断")
     ap.add_argument("--wipe-confirm-s", type=float, default=0.75,
@@ -552,6 +567,8 @@ def main(argv=None) -> int:
                     help="擦板窗口内强移除峰值下限")
     ap.add_argument("--wipe-min-span-s", type=float, default=0.75,
                     help="强移除命中至少跨越的时间（秒）")
+    ap.add_argument("--erase-stable-min-peak", type=float, default=0.045,
+                    help="普通稳定擦板事件要求的单帧峰值下限；独立于重捕获与弱擦除通道")
     ap.add_argument("--erase-occlusion-threshold", type=float, default=0.08,
                     help="明显遮挡比例达到该值时启动擦板判定保护（0 关闭）；" 
                          "低比例遮挡像素已由可见掩膜逐像素排除")
@@ -567,7 +584,151 @@ def main(argv=None) -> int:
                     help="5 秒窗口内移除/新增比高于此值时，视为混合书写变化而不判擦板")
     ap.add_argument("--erase-min-rm-add-ratio", type=float, default=1.4,
                     help="擦板确认帧的移除/新增比低于此值时不触发翻页；保留候选以容忍墨迹掩码延迟")
-    ap.add_argument("--erase-max-window-rm", type=float, default=0.09,
+    ap.add_argument("--erase-reacquire-min-window-rm", type=float, default=0.105,
+                    help="重新配准保护期内接受擦板的最小 5 秒移除量；仍需满足分布、命中数和持续时间条件")
+    ap.add_argument("--erase-reacquire-min-peak", type=float, default=0.023,
+                    help="重新配准擦除通道要求的单次最小移除峰值，用于过滤细碎像素漂移")
+    ap.add_argument("--erase-reacquire-min-cell-support", type=int, default=7,
+                    help="重新配准保护期内，移除量至少分布在多少个网格才允许翻页")
+    ap.add_argument("--erase-reacquire-max-cell-share", type=float, default=0.35,
+                    help="重新配准保护期内单个网格所占移除量的最大比例，限制局部错配")
+    ap.add_argument("--erase-reacquire-max-window-rm", type=float, default=0.20,
+                    help="对齐保护期内允许的最大窗口移除量，过滤过大的整体错位")
+    ap.add_argument("--erase-reacquire-max-peak", type=float, default=0.13,
+                    help="对齐保护期内允许的最大单帧移除峰值")
+    ap.add_argument("--erase-reacquire-rebind-max-window-rm", type=float,
+                    default=0.14,
+                    help="边缘重绑定保护期允许的最大窗口移除量")
+    ap.add_argument("--erase-reacquire-rebind-max-peak", type=float,
+                    default=0.06,
+                    help="边缘重绑定保护期允许的最大单帧移除峰值")
+    ap.add_argument("--erase-reacquire-fast-min-window-rm", type=float,
+                    default=0.055,
+                    help="强空间分布擦除证据可快速确认的最小窗口移除量")
+    ap.add_argument("--erase-reacquire-fast-min-hits", type=int, default=2,
+                    help="强空间分布擦除证据快速确认所需的移除观测数")
+    ap.add_argument("--erase-reacquire-fast-min-span-s", type=float,
+                    default=0.4,
+                    help="快速确认所需的移除观测最短跨度")
+    ap.add_argument("--erase-reacquire-fast-min-cell-support", type=int,
+                    default=8,
+                    help="非书写状态快速确认所需的最少移除网格数")
+    ap.add_argument("--erase-reacquire-fast-max-peak", type=float,
+                    default=0.06,
+                    help="非书写状态快速确认允许的最大单帧移除峰值")
+    ap.add_argument("--erase-reacquire-fast-rebind-min-window-rm", type=float,
+                    default=0.08,
+                    help="边缘重绑定后快速确认的窗口移除量下限")
+    ap.add_argument("--erase-reacquire-fast-rebind-min-peak", type=float,
+                    default=0.03,
+                    help="边缘重绑定后快速确认的单帧移除峰值下限")
+    ap.add_argument("--erase-reacquire-fast-rebind-max-peak", type=float,
+                    default=0.05,
+                    help="边缘重绑定后快速确认的单帧移除峰值上限")
+    ap.add_argument("--erase-reacquire-fast-rebind-min-ratio", type=float,
+                    default=0.8,
+                    help="边缘重绑定后快速确认的移除/新增率下限")
+    ap.add_argument("--erase-reacquire-fast-idle-min-ink", type=float,
+                    default=0.12,
+                    help="非书写、非重绑定状态快速确认要求的最低当前墨迹比例")
+    ap.add_argument("--erase-reacquire-idle-min-peak", type=float,
+                    default=0.08,
+                    help="非书写、非重绑定状态的常规重捕获路径要求的最小单帧移除峰值")
+    ap.add_argument("--erase-reacquire-fast-writing-max-window-rm", type=float,
+                    default=0.075,
+                    help="仍在书写时快速擦除通道允许的窗口移除量上限")
+    ap.add_argument("--erase-reacquire-fast-writing-max-peak", type=float,
+                    default=0.04,
+                    help="仍在书写时快速擦除通道允许的单帧移除峰值上限")
+    ap.add_argument("--erase-reacquire-fast-writing-max-cell-share", type=float,
+                    default=0.30,
+                    help="仍在书写时快速擦除通道允许的最大单网格移除占比")
+    ap.add_argument("--erase-reacquire-fast-writing-min-ratio", type=float,
+                    default=1.4,
+                    help="仍在书写时快速擦除通道通常要求的移除/新增率下限")
+    ap.add_argument("--erase-reacquire-fast-writing-min-ink", type=float,
+                    default=0.14,
+                    help="仍在书写时允许低移除/新增率通过的最低当前墨迹比例")
+    ap.add_argument("--erase-reacquire-fast-writing-min-current-rm", type=float,
+                    default=0.005,
+                    help="书写中快速擦除通道要求确认帧的最低当前移除率")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-min-window-rm", type=float,
+                    default=0.065,
+                    help="书写中较弱擦除补充通道的窗口移除量下限")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-min-peak", type=float,
+                    default=0.012,
+                    help="书写中较弱擦除补充通道的单帧移除峰值下限")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-max-peak", type=float,
+                    default=0.020,
+                    help="书写中较弱擦除补充通道的单帧移除峰值上限")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-min-ratio", type=float,
+                    default=1.3,
+                    help="书写中较弱擦除补充通道的移除/新增率下限")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-min-cell-support", type=int,
+                    default=5,
+                    help="书写中较弱擦除补充通道要求的最少网格数")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-min-cell-share", type=float,
+                    default=0.38,
+                    help="书写中较弱擦除补充通道要求的最小单网格占比")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-max-cell-share", type=float,
+                    default=0.50,
+                    help="书写中较弱擦除补充通道允许的最大单网格占比")
+    ap.add_argument("--erase-reacquire-fast-writing-weak-min-ink", type=float,
+                    default=0.13,
+                    help="书写中较弱擦除补充通道要求的当前墨迹比例")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-min-window-rm", type=float,
+                    default=0.10,
+                    help="书写中分布广泛的擦除补充通道窗口移除量下限")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-min-peak", type=float,
+                    default=0.03,
+                    help="书写中分布广泛的擦除补充通道单帧峰值下限")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-max-peak", type=float,
+                    default=0.04,
+                    help="书写中分布广泛的擦除补充通道单帧峰值上限")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-min-ratio", type=float,
+                    default=1.2,
+                    help="书写中分布广泛的擦除补充通道移除/新增率下限")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-max-ratio", type=float,
+                    default=2.0,
+                    help="书写中分布广泛的擦除补充通道移除/新增率上限")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-min-cell-support", type=int,
+                    default=4,
+                    help="书写中分布广泛的擦除补充通道要求的最少网格数")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-max-cell-share", type=float,
+                    default=0.45,
+                    help="书写中分布广泛的擦除补充通道允许的最大单网格占比")
+    ap.add_argument("--erase-reacquire-fast-writing-broad-min-ink", type=float,
+                    default=0.17,
+                    help="书写中分布广泛的擦除补充通道要求的当前墨迹比例")
+    ap.add_argument("--erase-reacquire-fast-writing-max-ratio", type=float,
+                    default=2.0,
+                    help="仍在书写时快速擦除通道允许的最大移除/新增率")
+    ap.add_argument("--erase-reacquire-fast-min-ratio", type=float, default=0.5,
+                    help="快速确认所需的窗口移除/新增比下限")
+    ap.add_argument("--erase-reacquire-fast-max-ratio", type=float, default=8.0,
+                    help="快速确认所需的窗口移除/新增比上限")
+    ap.add_argument("--erase-reacquire-max-rm-add-ratio", type=float, default=2.8,
+                    help="重新配准保护期内移除/新增率的最大比值")
+    ap.add_argument("--erase-reacquire-writing-max-rm-add-ratio", type=float,
+                    default=1.6,
+                    help="重新配准保护期且仍在书写时，移除/新增率的严格上限")
+    ap.add_argument("--erase-partial-min-peak", type=float, default=0.006,
+                    help="较弱擦除后紧接新书写时，部分擦除候选允许的单帧峰值下限")
+    ap.add_argument("--erase-partial-min-window-rm", type=float, default=0.03,
+                    help="部分擦除候选自己的窗口移除量下限，与普通擦除阈值分开")
+    ap.add_argument("--erase-partial-min-cell-support", type=int, default=3,
+                    help="弱擦除后紧接新书写路径要求移除量至少覆盖的网格数")
+    ap.add_argument("--erase-partial-max-cell-share", type=float, default=0.6,
+                    help="弱擦除路径允许的单网格最大移除占比")
+    ap.add_argument("--erase-partial-max-window-rm", type=float, default=0.043,
+                    help="弱擦除路径允许的窗口移除量上限")
+    ap.add_argument("--erase-partial-min-ink", type=float, default=0.15,
+                    help="弱擦除候选要求的当前墨迹比例下限")
+    ap.add_argument("--erase-partial-max-illum-delta", type=float, default=6.0,
+                    help="部分擦除通道允许的最大亮度偏移")
+    ap.add_argument("--erase-partial-max-rm-add-ratio", type=float, default=3.0,
+                    help="弱擦除候选允许的最大窗口移除/新增比")
+    ap.add_argument("--erase-max-window-rm", type=float, default=0.12,
                     help="5 秒窗口内移除总量超过此值时，视为突变/配准误差而不判擦板")
     ap.add_argument("--erase-rebind-add-spike", type=float, default=0.0225,
                     help="重配准后触发擦除保护的新增率突刺阈值")
@@ -663,7 +824,7 @@ def main(argv=None) -> int:
                     help="板框移动超过半块板高度（换位）后的冻结秒数")
     ap.add_argument("--edge-reacquire-guard-s", type=float, default=10.0,
                     help="移动后内容重新匹配成功时，额外抑制落笔判定的稳定保护秒数")
-    ap.add_argument("--edge-erase-reacquire-guard-s", type=float, default=5.0,
+    ap.add_argument("--edge-erase-reacquire-guard-s", type=float, default=12.0,
                     help="内容重新配准成功后，额外冻结擦除检测的秒数")
     ap.add_argument("--edge-rebase-timeout-s", type=float, default=6.0,
                     help="旧新画面连续配准失败多久后允许以稳定画面重建基准")
@@ -821,12 +982,25 @@ def main(argv=None) -> int:
     def _mk_state():
         return BoardState(quiet=args.quiet, add_hi=args.add_hi, add_lo=args.add_lo,
                           vis_min=args.vis_min, wipe_min_abs=args.wipe_min_abs,
+                          erase_writing_min_window_rm=args.erase_writing_min_window_rm,
+                          erase_writing_min_peak=args.erase_writing_min_peak,
+                          erase_writing_min_cell_support=(
+                              args.erase_writing_min_cell_support),
+                          erase_writing_cell_min_rm=(
+                              args.erase_writing_cell_min_rm),
+                          erase_stable_max_cell_share=(
+                              args.erase_stable_max_cell_share),
+                          erase_writing_min_rm_add_ratio=(
+                              args.erase_writing_min_rm_add_ratio),
                           wipe_window_s=args.wipe_window_s,
                           wipe_confirm_s=args.wipe_confirm_s,
                           wipe_min_hits=args.wipe_min_hits,
                           wipe_min_peak=args.wipe_min_peak,
+                          erase_stable_min_peak=args.erase_stable_min_peak,
                           wipe_min_span_s=args.wipe_min_span_s,
-                          cooldown=args.cooldown, calib_obs=args.calib_obs,
+                          cooldown=args.cooldown,
+                          erase_refractory=args.erase_refractory,
+                          calib_obs=args.calib_obs,
                           start_confirm_hits=args.start_confirm_hits,
                           start_confirm_window=args.start_confirm_window,
                           illum_motion_threshold=args.illum_motion_threshold,
@@ -839,7 +1013,113 @@ def main(argv=None) -> int:
                           erase_min_rm_add_ratio=args.erase_min_rm_add_ratio,
                           erase_max_window_rm=args.erase_max_window_rm,
                           erase_rebind_add_spike=args.erase_rebind_add_spike,
-                          erase_rebind_settle_s=args.erase_rebind_settle_s)
+                          erase_rebind_settle_s=args.erase_rebind_settle_s,
+                          erase_reacquire_min_window_rm=(
+                              args.erase_reacquire_min_window_rm),
+                          erase_reacquire_min_peak=(
+                              args.erase_reacquire_min_peak),
+                          erase_reacquire_min_cell_support=(
+                              args.erase_reacquire_min_cell_support),
+                          erase_reacquire_max_cell_share=(
+                              args.erase_reacquire_max_cell_share),
+                          erase_reacquire_max_window_rm=(
+                              args.erase_reacquire_max_window_rm),
+                          erase_reacquire_max_peak=(
+                              args.erase_reacquire_max_peak),
+                          erase_reacquire_rebind_max_window_rm=(
+                              args.erase_reacquire_rebind_max_window_rm),
+                          erase_reacquire_rebind_max_peak=(
+                              args.erase_reacquire_rebind_max_peak),
+                          erase_reacquire_fast_min_window_rm=(
+                              args.erase_reacquire_fast_min_window_rm),
+                          erase_reacquire_fast_min_hits=(
+                              args.erase_reacquire_fast_min_hits),
+                          erase_reacquire_fast_min_span_s=(
+                              args.erase_reacquire_fast_min_span_s),
+                          erase_reacquire_fast_min_cell_support=(
+                              args.erase_reacquire_fast_min_cell_support),
+                          erase_reacquire_fast_max_peak=(
+                              args.erase_reacquire_fast_max_peak),
+                          erase_reacquire_fast_rebind_min_window_rm=(
+                              args.erase_reacquire_fast_rebind_min_window_rm),
+                          erase_reacquire_fast_rebind_min_peak=(
+                              args.erase_reacquire_fast_rebind_min_peak),
+                          erase_reacquire_fast_rebind_max_peak=(
+                              args.erase_reacquire_fast_rebind_max_peak),
+                          erase_reacquire_fast_rebind_min_ratio=(
+                              args.erase_reacquire_fast_rebind_min_ratio),
+                          erase_reacquire_fast_idle_min_ink=(
+                              args.erase_reacquire_fast_idle_min_ink),
+                          erase_reacquire_idle_min_peak=(
+                              args.erase_reacquire_idle_min_peak),
+                          erase_reacquire_fast_writing_max_window_rm=(
+                              args.erase_reacquire_fast_writing_max_window_rm),
+                          erase_reacquire_fast_writing_max_peak=(
+                              args.erase_reacquire_fast_writing_max_peak),
+                          erase_reacquire_fast_writing_max_cell_share=(
+                              args.erase_reacquire_fast_writing_max_cell_share),
+                          erase_reacquire_fast_writing_min_ratio=(
+                              args.erase_reacquire_fast_writing_min_ratio),
+                          erase_reacquire_fast_writing_min_ink=(
+                              args.erase_reacquire_fast_writing_min_ink),
+                          erase_reacquire_fast_writing_min_current_rm=(
+                              args.erase_reacquire_fast_writing_min_current_rm),
+                          erase_reacquire_fast_writing_weak_min_window_rm=(
+                              args.erase_reacquire_fast_writing_weak_min_window_rm),
+                          erase_reacquire_fast_writing_weak_min_peak=(
+                              args.erase_reacquire_fast_writing_weak_min_peak),
+                          erase_reacquire_fast_writing_weak_max_peak=(
+                              args.erase_reacquire_fast_writing_weak_max_peak),
+                          erase_reacquire_fast_writing_weak_min_ratio=(
+                              args.erase_reacquire_fast_writing_weak_min_ratio),
+                          erase_reacquire_fast_writing_weak_min_cell_support=(
+                              args.erase_reacquire_fast_writing_weak_min_cell_support),
+                          erase_reacquire_fast_writing_weak_min_cell_share=(
+                              args.erase_reacquire_fast_writing_weak_min_cell_share),
+                          erase_reacquire_fast_writing_weak_max_cell_share=(
+                              args.erase_reacquire_fast_writing_weak_max_cell_share),
+                          erase_reacquire_fast_writing_weak_min_ink=(
+                              args.erase_reacquire_fast_writing_weak_min_ink),
+                          erase_reacquire_fast_writing_broad_min_window_rm=(
+                              args.erase_reacquire_fast_writing_broad_min_window_rm),
+                          erase_reacquire_fast_writing_broad_min_peak=(
+                              args.erase_reacquire_fast_writing_broad_min_peak),
+                          erase_reacquire_fast_writing_broad_max_peak=(
+                              args.erase_reacquire_fast_writing_broad_max_peak),
+                          erase_reacquire_fast_writing_broad_min_ratio=(
+                              args.erase_reacquire_fast_writing_broad_min_ratio),
+                          erase_reacquire_fast_writing_broad_max_ratio=(
+                              args.erase_reacquire_fast_writing_broad_max_ratio),
+                          erase_reacquire_fast_writing_broad_min_cell_support=(
+                              args.erase_reacquire_fast_writing_broad_min_cell_support),
+                          erase_reacquire_fast_writing_broad_max_cell_share=(
+                              args.erase_reacquire_fast_writing_broad_max_cell_share),
+                          erase_reacquire_fast_writing_broad_min_ink=(
+                              args.erase_reacquire_fast_writing_broad_min_ink),
+                          erase_reacquire_fast_writing_max_ratio=(
+                              args.erase_reacquire_fast_writing_max_ratio),
+                          erase_reacquire_fast_min_ratio=(
+                              args.erase_reacquire_fast_min_ratio),
+                          erase_reacquire_fast_max_ratio=(
+                              args.erase_reacquire_fast_max_ratio),
+                          erase_reacquire_max_rm_add_ratio=(
+                              args.erase_reacquire_max_rm_add_ratio),
+                          erase_reacquire_writing_max_rm_add_ratio=(
+                              args.erase_reacquire_writing_max_rm_add_ratio),
+                          erase_partial_min_window_rm=(
+                              args.erase_partial_min_window_rm),
+                          erase_partial_min_peak=args.erase_partial_min_peak,
+                          erase_partial_min_cell_support=(
+                              args.erase_partial_min_cell_support),
+                          erase_partial_max_cell_share=(
+                              args.erase_partial_max_cell_share),
+                          erase_partial_max_window_rm=(
+                              args.erase_partial_max_window_rm),
+                          erase_partial_min_ink=args.erase_partial_min_ink,
+                          erase_partial_max_illum_delta=(
+                              args.erase_partial_max_illum_delta),
+                          erase_partial_max_rm_add_ratio=(
+                              args.erase_partial_max_rm_add_ratio))
 
     def _mk_accum(canvas):
         return BoardAccum(canvas, polarity=args.polarity, thr=args.thr,
@@ -1186,6 +1466,8 @@ def main(argv=None) -> int:
                             assignment, scores,
                             min_inliers=args.identity_min_inliers,
                             min_margin=args.identity_min_margin)
+                    assignment, geometry_identity = geometry_assignment(
+                        members, confirmed, assignment)
                     # 只见一块完整板很久时，新墨迹可能已完全改写，内容特征无从
                     # 匹配。允许共享边缘且位置接近的唯一旧板接回；刚进入过渡期
                     # 先等另一块板，避免 11:55 的空下框抢走正在上移的有字板。
@@ -1225,6 +1507,8 @@ def main(argv=None) -> int:
                         old_id = b.get("edge_identity_id")
                         b["edge_identity_id"] = box["id"]
                         b["edge_assignment_active"] = True
+                        if geometry_identity[j]:
+                            b["identity_reliable"] = True
                         if old_id != box["id"]:
                             evidence = scores[i][j] if i < len(scores) else 0
                             corroborated = any(
@@ -1235,7 +1519,8 @@ def main(argv=None) -> int:
                                 for jj in range(len(confirmed)) if jj != j
                                 for k in range(len(members)) if k < len(scores))
                             b["identity_reliable"] = (
-                                evidence >= args.identity_min_inliers
+                                geometry_identity[j]
+                                or evidence >= args.identity_min_inliers
                                 or corroborated)
                             log(f"[组件 {comp['id']}] {t:7.1f}s 实体板 {b['tag']}"
                                 f"：{old_id} → {box['id']}"
@@ -2025,7 +2310,8 @@ def main(argv=None) -> int:
         "n_boards": len(kept_entries),
         "boards": sorted(kept_entries, key=lambda x: x["id"]),
         "dropped_pages": dropped_entries,
-        "events": [{"board_id": i, **ev} for i, b in enumerate(boards)
+        "events": [{"board_id": i, "tag": b.get("tag"), **ev}
+                   for i, b in enumerate(boards)
                    for ev in b["events"]],
     }
     if review_candidates:

@@ -1,7 +1,8 @@
 """Regression checks for identity reassignment after a sliding-board swap."""
 import unittest
 
-from edge_identity import complete_unique_pair, decide_assignment
+from edge_identity import (complete_unique_pair, decide_assignment,
+                           geometry_assignment)
 
 
 class EdgeIdentityTests(unittest.TestCase):
@@ -43,6 +44,26 @@ class EdgeIdentityTests(unittest.TestCase):
     def test_remaining_board_waits_if_content_contradicts_it(self):
         self.assertEqual(complete_unique_pair([0, None], [[61, 35], [3, 2]]),
                          [0, None])
+
+    def test_geometry_recovers_ids_after_edge_track_churn(self):
+        units = [{"edge_center_y": 413}, {"edge_center_y": 650}]
+        boxes = [
+            {"box": (0, 302, 100, 525)},
+            {"box": (0, 525, 100, 775)},
+        ]
+        assignment, reliable = geometry_assignment(units, boxes, [None, None])
+        self.assertEqual(assignment, [0, 1])
+        self.assertEqual(reliable, [True, True])
+
+    def test_geometry_does_not_choose_an_ambiguous_board(self):
+        units = [{"edge_center_y": 500}, {"edge_center_y": 500}]
+        boxes = [
+            {"box": (0, 340, 100, 560)},
+            {"box": (0, 440, 100, 660)},
+        ]
+        assignment, reliable = geometry_assignment(units, boxes, [None, None])
+        self.assertEqual(assignment, [None, None])
+        self.assertEqual(reliable, [False, False])
 
 
 if __name__ == "__main__":
