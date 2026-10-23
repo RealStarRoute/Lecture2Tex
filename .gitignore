@@ -68,3 +68,5 @@ steps/03_ocr/api_config.json
 # 手绘图检测器：标注素材、训练产物、权重
 labels/
 runs/
+# 手绘图检测器权重（18MB，重训成本高，入库）
+!models/diagram_yolo11s.pt

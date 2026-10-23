@@ -47,7 +47,12 @@ def collect_images(sources: list[str]) -> list[str]:
     out: list[str] = []
     for s in sources:
         p = (ROOT / s).resolve()
-        files = sorted(p.glob("*.png")) if p.is_dir() else ([p] if p.is_file() else [])
+        def _nat(x):
+            """1.png, 2.png … 10.png 按数字排，别按字符串（1,10,11,2…）。"""
+            return [int(t) if t.isdigit() else t.lower()
+                    for t in __import__("re").split(r"(\d+)", x.name)]
+
+        files = sorted(p.glob("*.png"), key=_nat) if p.is_dir() else ([p] if p.is_file() else [])
         for f in files:
             if f.stem.endswith(DERIVED):
                 continue
@@ -352,6 +357,11 @@ def main(argv: list[str] | None = None) -> int:
     with LOCK:
         doc = load_labels()
     done = sum(1 for p in Handler.images if p in doc)
+    unnum = [im for im in Handler.images
+             if not Path(im).stem.isdigit()]
+    if unnum:
+        print(f"  ⚠️ 有 {len(unnum)} 张没编号（{Path(unnum[0]).name} 等），"
+              "建议先跑：python eval/renumber_images.py <目录> --apply")
     print(f"  待标注 {len(Handler.images)} 张（已标 {done} 张）")
     print(f"  标签文件：{LABELS_PATH.resolve()}")
     print(f"  打开： http://localhost:{args.port}")

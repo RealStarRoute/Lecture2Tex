@@ -466,6 +466,59 @@ _BBOX_PROMPT = (
 )
 
 
+_TRAINED_MODEL: dict = {}
+
+
+def trained_diagram_candidates(image: np.ndarray, state: int | None,
+                               image_path: Path | None = None,
+                               model_path: Path | None = None,
+                               conf: float = 0.25, imgsz: int = 960) -> list[Candidate]:
+    r"""用**训练好的手绘图检测器**（YOLO11s 微调）找图。
+
+    这是 A 方案的落地通道：纯 CV 判据在这批数据上分不开（墨迹/连通域/Hough 全重叠），
+    视觉模型不可复现（缓存+采样漂移），所以改为监督学习。
+
+    实测（2026-10-23，34 张讲义页面 / 66 个框，400 epoch）：
+      - 训练集召回 100%（拟合正常）
+      - 留出验证集召回 75%、mAP50 0.62
+      - **跨域**（只训过讲义页面，去测真实黑板）：data/2 3 块有图板命中 2（圆、曲线），
+        data/2 其余 6 块 + data/1 全部 10 块 **0 误报**
+
+    模型文件：``models/diagram_yolo11s.pt``（默认，可用 ``--diagram-model`` 覆盖）。
+    """
+    if image_path is None or model_path is None:
+        return []
+    model_path = Path(model_path)
+    if not model_path.is_file():
+        return []
+    key = str(model_path.resolve())
+    model = _TRAINED_MODEL.get(key)
+    if model is None:
+        try:
+            from ultralytics import YOLO  # type: ignore
+        except Exception as exc:                               # noqa: BLE001
+            print(f"[pictures] ultralytics 不可用：{exc}", file=sys.stderr)
+            return []
+        model = YOLO(str(model_path))
+        _TRAINED_MODEL[key] = model
+    try:
+        r = model.predict(image, imgsz=imgsz, conf=conf, verbose=False)[0]
+    except Exception as exc:                                   # noqa: BLE001
+        print(f"[pictures] 检测器推理失败：{exc}", file=sys.stderr)
+        return []
+    h, w = image.shape[:2]
+    out: list[Candidate] = []
+    if r.boxes is None:
+        return out
+    for box, score in zip(r.boxes.xyxy.tolist(), r.boxes.conf.tolist()):
+        x1, y1, x2, y2 = [int(v) for v in box]
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            continue
+        out.append(Candidate((x1, y1, x2, y2), float(score), state,
+                             "trained-diagram", "diagram", image_path))
+    return out
+
+
 def yolo_candidates(image: np.ndarray, state: int | None, model_path: Path,
                     prompts: list[str], conf: float, imgsz: int,
                     device: str | None,
@@ -785,6 +838,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--prompts", default="hand-drawn diagram,plot,flowchart,coordinate axes,table,chart")
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--imgsz", type=int, default=640)
+    ap.add_argument("--diagram-model", default="models/diagram_yolo11s.pt",
+                    help="训练好的手绘图检测器（默认 models/diagram_yolo11s.pt；不存在则跳过）")
+    ap.add_argument("--diagram-conf", type=float, default=0.40)
     ap.add_argument("--vl-figure", action="store_true",
                     help="用视觉模型找板上的手绘图（默认云端 GLM-4.6V；--vl-api 可指向本地 llama-server）")
     ap.add_argument("--vl-api", default="", help="视觉模型 base_url；留空用 03_ocr/api_config.json")
@@ -878,6 +934,12 @@ def main(argv: list[str] | None = None) -> int:
             if os.environ.get("BR_DETECT"):
                 all_candidates.extend(right_edge_diagram_candidates(
                     color, state, image_path))
+            _dm = Path(args.diagram_model)
+            if not _dm.is_absolute():
+                _dm = Path(__file__).resolve().parents[2] / _dm
+            if _dm.is_file():
+                all_candidates.extend(trained_diagram_candidates(
+                    color, state, image_path, model_path=_dm, conf=args.diagram_conf))
             if args.vl_figure:
                 _vl_base, _vl_key = args.vl_api, ""
                 if not _vl_base:
