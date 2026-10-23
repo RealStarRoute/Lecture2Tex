@@ -840,7 +840,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--diagram-model", default="models/diagram_yolo11s.pt",
                     help="训练好的手绘图检测器（默认 models/diagram_yolo11s.pt；不存在则跳过）")
-    ap.add_argument("--diagram-conf", type=float, default=0.25)
+    ap.add_argument("--diagram-conf", type=float, default=0.40)
     ap.add_argument("--vl-figure", action="store_true",
                     help="用视觉模型找板上的手绘图（默认云端 GLM-4.6V；--vl-api 可指向本地 llama-server）")
     ap.add_argument("--vl-api", default="", help="视觉模型 base_url；留空用 03_ocr/api_config.json")
