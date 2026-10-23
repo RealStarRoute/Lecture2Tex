@@ -143,6 +143,14 @@ def verdict(f: dict, strict: bool = False,
     if board_ctx and _frac is not None and _frac >= 0.50:
         return False, [f"占板面 {_frac*100:.0f}% ≥50%（整板/面板级候选，不是手绘图）"]
 
+    if source == "trained-diagram":
+        # 训练好的检测器给的是「图」的框，形状/墨迹那套阈值不适用；
+        # 只挡「大到占掉半块板」的退化框。
+        _f = f.get("board_area_frac")
+        if _f is not None and _f >= 0.50:
+            return False, [f"占板面 {_f*100:.0f}% ≥50%（整板级，不是图）"]
+        return True, []
+
     ar_max = AR_MAX * (0.75 if strict else 1.0)
     span_min = SPAN_MIN * (1.2 if strict else 1.0)
     ink_max = INK_MAX * (0.8 if strict else 1.0)

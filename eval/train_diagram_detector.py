@@ -67,7 +67,7 @@ def cells_to_box(cells: list[str], w: int, h: int, pad_frac: float = 0.015):
             min(1.0, max(xs1) + px), min(1.0, max(ys1) + py))
 
 
-def entry_to_box(meta: dict, w: int, h: int):
+def entry_boxes(meta: dict, w: int, h: int) -> list[list[float]]:
     """标签条目 → 归一化框 (x1,y1,x2,y2)。
 
     支持两种写法（``eval/label_app.py`` 写 ``boxes``，旧的格子标注写 ``cells``）：
@@ -87,9 +87,11 @@ def entry_to_box(meta: dict, w: int, h: int):
         if x2 > x1 and y2 > y1:
             norm.append((x1, y1, x2, y2))
     if norm:
-        return (min(b[0] for b in norm), min(b[1] for b in norm),
-                max(b[2] for b in norm), max(b[3] for b in norm))
-    return cells_to_box(meta.get("cells") or [], w, h)
+        # ⚠️ 绝不取并集：一张图里可能有 3~7 个分散的图（实测 17.png 有 7 个），
+        #    并集会把几乎整张图框成一个目标，模型就学成「整图都是图」。
+        return [list(b) for b in norm]
+    one = cells_to_box(meta.get("cells") or [], w, h)
+    return [list(one)] if one else []
 
 
 def group_key(path: str) -> str:
@@ -103,50 +105,59 @@ def group_key(path: str) -> str:
 
 
 def build_dataset(labels: dict, root: Path, out: Path, val_frac: float = 0.34,
-                  seed: int = 0) -> tuple[int, int, int]:
-    """写 YOLO 数据集；返回 (训练图数, 验证图数, 正样本框数)。"""
-    groups: dict[str, list[tuple[str, dict]]] = defaultdict(list)
-    for img, meta in labels.items():
-        groups[group_key(img)].append((img, meta))
-    keys = sorted(groups)
-    rng = random.Random(seed)
-    rng.shuffle(keys)
-    n_val = max(1, int(round(len(keys) * val_frac))) if len(keys) > 1 else 0
-    val_groups = set(keys[:n_val])
+                  seed: int = 0, split_override=None) -> tuple[int, int, int]:
+    """写 YOLO 数据集；返回 (训练图数, 验证图数, 正样本框数)。
+
+    ``split_override=(train_dict, val_dict)`` 时直接用给定切分（--split random）。
+    """
+    if split_override:
+        train_d, val_d = split_override
+        pending = [("train", k, v) for k, v in train_d.items()] + \
+                  [("val", k, v) for k, v in val_d.items()]
+    else:
+        pending = []
+        groups: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+        for img, meta in labels.items():
+            groups[group_key(img)].append((img, meta))
+        keys = sorted(groups)
+        rng = random.Random(seed)
+        rng.shuffle(keys)
+        n_val = max(1, int(round(len(keys) * val_frac))) if len(keys) > 1 else 0
+        val_groups = set(keys[:n_val])
+        for key, items in groups.items():
+            for img, meta in items:
+                pending.append(("val" if key in val_groups else "train", img, meta))
 
     for split in ("train", "val"):
         (out / "images" / split).mkdir(parents=True, exist_ok=True)
         (out / "labels" / split).mkdir(parents=True, exist_ok=True)
 
     n_train = n_val_imgs = n_boxes = 0
-    for key, items in groups.items():
-        split = "val" if key in val_groups else "train"
-        for img, meta in items:
-            src = Path(img)
-            if not src.is_absolute():
-                src = root / img if (root / img).is_file() else Path(img)
-            if not src.is_file():
-                print(f"  ⚠️ 缺图跳过：{img}")
-                continue
-            with Image.open(src) as im:
-                w, h = im.size
-            dst = out / "images" / split / (src.parent.name + "_" + src.name)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            box = entry_to_box(meta, w, h)
-            lines = []
-            if box:
-                x1, y1, x2, y2 = box
-                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-                bw, bh = x2 - x1, y2 - y1
-                lines.append(f"0 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
-                n_boxes += 1
-            (out / "labels" / split / (dst.stem + ".txt")).write_text(
-                "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-            if split == "train":
-                n_train += 1
-            else:
-                n_val_imgs += 1
+    for split, img, meta in pending:
+        src = Path(img)
+        if not src.is_absolute():
+            src = root / img if (root / img).is_file() else Path(img)
+        if not src.is_file():
+            print(f"  ⚠️ 缺图跳过：{img}")
+            continue
+        with Image.open(src) as im:
+            w, h = im.size
+        dst = out / "images" / split / (src.parent.name + "_" + src.name)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        lines = []
+        for box in entry_boxes(meta, w, h):
+            x1, y1, x2, y2 = box
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            bw, bh = x2 - x1, y2 - y1
+            lines.append(f"0 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+            n_boxes += 1
+        (out / "labels" / split / (dst.stem + ".txt")).write_text(
+            "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        if split == "train":
+            n_train += 1
+        else:
+            n_val_imgs += 1
     return n_train, n_val_imgs, n_boxes
 
 
@@ -164,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", default="")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.34)
+    ap.add_argument("--split", choices=("group", "random"), default="group",
+                    help="group=按视频分组（默认，防泄漏）；random=按图随机（样本少时用，保证验证集有正样本）")
     args = ap.parse_args(argv)
 
     labels = json.loads(args.labels.read_text(encoding="utf-8"))
@@ -171,7 +184,21 @@ def main(argv: list[str] | None = None) -> int:
     ds = args.dataset
     if ds.exists():
         shutil.rmtree(ds)
-    n_tr, n_va, n_box = build_dataset(labels, root, ds, args.val_frac, args.seed)
+    if args.split == "random":
+        import random as _r
+        items = list(labels.items())
+        pos = [kv for kv in items if (kv[1].get("boxes") or kv[1].get("cells"))]
+        neg = [kv for kv in items if not (kv[1].get("boxes") or kv[1].get("cells"))]
+        rng = _r.Random(args.seed)
+        rng.shuffle(pos); rng.shuffle(neg)
+        n_val_pos = max(1, int(round(len(pos) * args.val_frac)))
+        n_val_neg = int(round(len(neg) * args.val_frac))
+        val = dict(pos[:n_val_pos] + neg[:n_val_neg])
+        train = dict(pos[n_val_pos:] + neg[n_val_neg:])
+        labels = {"train": train, "val": val}
+    n_tr, n_va, n_box = build_dataset(labels, root, ds, args.val_frac, args.seed,
+                                      split_override=(labels.get("train"), labels.get("val"))
+                                      if args.split == "random" else None)
     print(f"  数据集：训练 {n_tr} 张 / 验证 {n_va} 张，正样本框 {n_box} 个")
     if n_box == 0:
         print("  ❌ 没有任何正样本（cells 全空），先标几张有图的板")
@@ -183,16 +210,21 @@ def main(argv: list[str] | None = None) -> int:
         % ds.resolve().as_posix(), encoding="utf-8")
 
     from ultralytics import YOLO
+    project = Path(args.project).resolve()
     model = YOLO(args.base)
     name = args.name or ("ft_%s" % Path(args.base).stem)
     model.train(data=str(yaml_path), epochs=args.epochs, imgsz=args.imgsz,
                 batch=args.batch, device=args.device, seed=args.seed,
-                project=args.project, name=name, exist_ok=True,
-                patience=max(10, args.epochs // 3), plots=True)
+                project=str(project), name=name, exist_ok=True,
+                patience=max(10, args.epochs // 3), plots=True,
+                # 小样本 + 每图 1~7 个目标：mosaic/大角度会把目标切出画面，
+                # 等于让一部分训练样本变成负样本（实测这是第一轮「学废」的主因）
+                mosaic=0.0, close_mosaic=0, scale=0.3, translate=0.05,
+                degrees=0.0, fliplr=0.5, hsv_v=0.3)
     best = Path(args.project) / name / "weights" / "best.pt"
     print(f"\n  训练完成 → {best}")
-    print("  下一步：把 best.pt 接到 04（source=`trained-diagram`），或者先用它做验证：")
-    print(f"    python eval/eval_diagram_detector.py {best} {args.labels}")
+    print("  下一步：把 best.pt 接到 04（source=`trained-diagram`）：")
+    print(f"    cp {best} models/diagram_yolo11s.pt   # 04 默认会加载这个路径")
     return 0
 
 
