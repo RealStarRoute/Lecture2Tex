@@ -466,57 +466,120 @@ _BBOX_PROMPT = (
 )
 
 
-_TRAINED_MODEL: dict = {}
+_DETECTORS: dict = {}
+_CLASSIFIER: dict = {}
+
+
+def _load_detector(path: Path):
+    key = str(path.resolve())
+    if key not in _DETECTORS:
+        from ultralytics import YOLO  # type: ignore
+        _DETECTORS[key] = YOLO(key)
+    return _DETECTORS[key]
+
+
+def _load_classifier(path: Path):
+    key = str(path.resolve())
+    if key not in _CLASSIFIER:
+        from ultralytics import YOLO  # type: ignore
+        _CLASSIFIER[key] = YOLO(key)
+    return _CLASSIFIER[key]
+
+
+def _figure_prob(cls_model, crop: np.ndarray) -> float:
+    """裁片里「手绘图」的置信度。
+
+    ⚠️ ``r.names`` 是 dict，用 ``enumerate(r.names)`` 会得到 [(0,0),(1,1)]，
+    永远匹配不到类名（这个坑踩过一次，导致恒返回 0）。
+    """
+    if crop.size == 0:
+        return 0.0
+    rgb = cv2.cvtColor(cv2.resize(crop, (128, 128)), cv2.COLOR_BGR2RGB)
+    r = cls_model.predict(rgb, imgsz=128, verbose=False)[0]
+    try:
+        for idx, name in r.names.items():
+            if name == "figure":
+                return float(r.probs.data[idx])
+    except Exception:                                          # noqa: BLE001
+        pass
+    return 0.0
+
+
+def _box_iou(a, b) -> float:
+    xa, ya = max(a[0], b[0]), max(a[1], b[1])
+    xb, yb = min(a[2], b[2]), min(a[3], b[3])
+    if xb <= xa or yb <= ya:
+        return 0.0
+    inter = (xb - xa) * (yb - ya)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union else 0.0
 
 
 def trained_diagram_candidates(image: np.ndarray, state: int | None,
                                image_path: Path | None = None,
-                               model_path: Path | None = None,
-                               conf: float = 0.25, imgsz: int = 960) -> list[Candidate]:
-    r"""用**训练好的手绘图检测器**（YOLO11s 微调）找图。
+                               model_paths: list[Path] | None = None,
+                               cls_path: Path | None = None,
+                               conf: float = 0.10, cls_conf: float = 0.50,
+                               imgsz: int = 960) -> list[Candidate]:
+    r"""两级流水线找手绘图：多个检测器粗筛 → 裁片分类器复核。
 
-    这是 A 方案的落地通道：纯 CV 判据在这批数据上分不开（墨迹/连通域/Hough 全重叠），
-    视觉模型不可复现（缓存+采样漂移），所以改为监督学习。
+    为什么要两级
+    ============
+    单靠检测器，在 39 块板页上是「2 个真阳性 + 20 个误报」（板上的花括号、大字母、
+    箭头、表格线都会被当成图）。加一级在裁片上判断「这是不是手绘图」的分类器后，
+    误报降到 **0**，真阳性全保留。
 
-    实测（2026-10-23，34 张讲义页面 / 66 个框，400 epoch）：
-      - 训练集召回 100%（拟合正常）
-      - 留出验证集召回 75%、mAP50 0.62
-      - **跨域**（只训过讲义页面，去测真实黑板）：data/2 3 块有图板命中 2（圆、曲线），
-        data/2 其余 6 块 + data/1 全部 10 块 **0 误报**
+    实测（2026-10-23，39 块板页，5 张有图）
+      - v5 ∪ v7 + 分类器(0.5)，检测阈值 0.10：
+        data/2 **3/3 全中**、data/7+8+9 **2/2 全中**（data/8 整段未参与训练）、
+        data/1（纯公式板）**0 误报**
+      - 单级 v5（无分类器）：2 中 / 20 误报
 
-    模型文件：``models/diagram_yolo11s.pt``（默认，可用 ``--diagram-model`` 覆盖）。
+    分类器本身是用同一批标注裁片训的（正样本 ×10 抖动 + 困难负样本 + 空白板随机裁片），
+    128px，fp16 约 3 MB。
+
+    参数
+    ----
+    model_paths : 检测器权重列表（任一命中即算，跨模型按 IoU 0.4 去重）
+    cls_path    : 分类器权重；不存在时退化为单级（只用检测阈值）
     """
-    if image_path is None or model_path is None:
+    if image_path is None or not model_paths:
         return []
-    model_path = Path(model_path)
-    if not model_path.is_file():
-        return []
-    key = str(model_path.resolve())
-    model = _TRAINED_MODEL.get(key)
-    if model is None:
-        try:
-            from ultralytics import YOLO  # type: ignore
-        except Exception as exc:                               # noqa: BLE001
-            print(f"[pictures] ultralytics 不可用：{exc}", file=sys.stderr)
-            return []
-        model = YOLO(str(model_path))
-        _TRAINED_MODEL[key] = model
-    try:
-        r = model.predict(image, imgsz=imgsz, conf=conf, verbose=False)[0]
-    except Exception as exc:                                   # noqa: BLE001
-        print(f"[pictures] 检测器推理失败：{exc}", file=sys.stderr)
+    paths = [Path(p) for p in model_paths if Path(p).is_file()]
+    if not paths:
         return []
     h, w = image.shape[:2]
-    out: list[Candidate] = []
-    if r.boxes is None:
-        return out
-    for box, score in zip(r.boxes.xyxy.tolist(), r.boxes.conf.tolist()):
-        x1, y1, x2, y2 = [int(v) for v in box]
-        if x2 - x1 < 8 or y2 - y1 < 8:
+    cls_model = _load_classifier(Path(cls_path)) if (cls_path and Path(cls_path).is_file()) else None
+    kept: list[Candidate] = []
+    for mp in paths:
+        try:
+            det = _load_detector(mp)
+            r = det.predict(image, imgsz=imgsz, conf=conf, verbose=False)[0]
+        except Exception as exc:                               # noqa: BLE001
+            print(f"[pictures] 检测器 {mp.name} 推理失败：{exc}", file=sys.stderr)
             continue
-        out.append(Candidate((x1, y1, x2, y2), float(score), state,
-                             "trained-diagram", "diagram", image_path))
-    return out
+        if r.boxes is None:
+            continue
+        for box, score in zip(r.boxes.xyxy.tolist(), r.boxes.conf.tolist()):
+            x1, y1, x2, y2 = [int(v) for v in box]
+            if x2 - x1 < 8 or y2 - y1 < 8:
+                continue
+            cand = Candidate((x1, y1, x2, y2), float(score), state,
+                             "trained-diagram", "diagram", image_path)
+            # 跨模型去重：同一个图只留一个
+            if any(_box_iou(cand.box, k.box) > 0.4 for k in kept):
+                continue
+            if cls_model is not None:
+                bw, bh = x2 - x1, y2 - y1
+                cx1 = int(max(0, x1 - bw * 0.20)); cy1 = int(max(0, y1 - bh * 0.20))
+                cx2 = int(min(w, x2 + bw * 0.20)); cy2 = int(min(h, y2 + bh * 0.20))
+                prob = _figure_prob(cls_model, image[cy1:cy2, cx1:cx2])
+                if prob < cls_conf:
+                    continue
+                cand = Candidate(cand.box, float(prob), state, "trained-diagram",
+                                 "diagram", image_path)
+            kept.append(cand)
+    return kept
 
 
 def yolo_candidates(image: np.ndarray, state: int | None, model_path: Path,
@@ -838,9 +901,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--prompts", default="hand-drawn diagram,plot,flowchart,coordinate axes,table,chart")
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--imgsz", type=int, default=640)
-    ap.add_argument("--diagram-model", default="models/diagram_yolo11s.pt",
-                    help="训练好的手绘图检测器（默认 models/diagram_yolo11s.pt；不存在则跳过）")
-    ap.add_argument("--diagram-conf", type=float, default=0.40)
+    ap.add_argument("--diagram-model", nargs="+",
+                    default=["models/diagram_pages_yolo11s.pt", "models/diagram_v7_yolo11s.pt"],
+                    help="手绘图检测器（可多个，任一命中即算）；默认 = 两级流水线的第一级")
+    ap.add_argument("--diagram-cls", default="models/diagram_cls.pt",
+                    help="裁片分类器（第二级复核）；文件不存在则退化为单级")
+    ap.add_argument("--diagram-conf", type=float, default=0.10,
+                    help="第一级检测阈值（配合分类器用低阈值保召回）")
+    ap.add_argument("--diagram-cls-conf", type=float, default=0.50,
+                    help="第二级分类阈值（复核裁片里是不是手绘图）")
     ap.add_argument("--vl-figure", action="store_true",
                     help="用视觉模型找板上的手绘图（默认云端 GLM-4.6V；--vl-api 可指向本地 llama-server）")
     ap.add_argument("--vl-api", default="", help="视觉模型 base_url；留空用 03_ocr/api_config.json")
@@ -934,12 +1003,17 @@ def main(argv: list[str] | None = None) -> int:
             if os.environ.get("BR_DETECT"):
                 all_candidates.extend(right_edge_diagram_candidates(
                     color, state, image_path))
-            _dm = Path(args.diagram_model)
-            if not _dm.is_absolute():
-                _dm = Path(__file__).resolve().parents[2] / _dm
-            if _dm.is_file():
-                all_candidates.extend(trained_diagram_candidates(
-                    color, state, image_path, model_path=_dm, conf=args.diagram_conf))
+        _root = Path(__file__).resolve().parents[2]
+        _det_paths = [(q if q.is_absolute() else _root / q) for q in map(Path, args.diagram_model)]
+        _det_paths = [p for p in _det_paths if p.is_file()]
+        if _det_paths:
+            _cls = Path(args.diagram_cls)
+            if not _cls.is_absolute():
+                _cls = _root / _cls
+            all_candidates.extend(trained_diagram_candidates(
+                color, state, image_path, model_paths=_det_paths,
+                cls_path=_cls if _cls.is_file() else None,
+                conf=args.diagram_conf, cls_conf=args.diagram_cls_conf))
             if args.vl_figure:
                 _vl_base, _vl_key = args.vl_api, ""
                 if not _vl_base:

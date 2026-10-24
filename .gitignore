@@ -70,3 +70,7 @@ labels/
 runs/
 # 手绘图检测器权重（18MB，重训成本高，入库）
 !models/diagram_yolo11s.pt
+!models/diagram_v7_yolo11s.pt
+!models/diagram_cls.pt
+!models/diagram_pages_yolo11s.pt
+!models/diagram_v6_yolo11s.pt
