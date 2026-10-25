@@ -810,6 +810,10 @@ def main(argv=None) -> int:
                     help="板边轨迹允许插值的最大缺口；超过后该板框视为不完整")
     ap.add_argument("--edge-tracks", type=str, default=None,
                     help="复用已完成的全片板边轨迹，用于短片段回归诊断")
+    ap.add_argument("--device", type=str, default=None,
+                    help="YOLOE 推理设备（cuda / cpu）；默认有 CUDA 就用 GPU")
+    ap.add_argument("--edge-min-height-frac", type=float, default=0.58,
+                    help="完整板框的最小可见高度占期望板高的比例；滑动板只露出一截时仍可参与")
     ap.add_argument("--edge-search-pad-px", type=int, default=48,
                     help="在柜体检测框下方额外搜索板底边的像素数")
     ap.add_argument("--edge-confirm-s", type=float, default=5.0,
@@ -910,6 +914,8 @@ def main(argv=None) -> int:
     cut_cmd = [sys.executable, str(cut_script), "--video", str(video),
                "--outdir", str(cut_dir), "--start", str(args.start),
                "--edge-search-pad-px", str(args.edge_search_pad_px)]
+    if args.device:
+        cut_cmd += ["--device", str(args.device)]
     if args.duration > 0:
         cut_cmd += ["--limit", str(args.start + args.duration)]
     cap.release()
@@ -922,7 +928,8 @@ def main(argv=None) -> int:
             if source_tracks != tracks_path:
                 shutil.copy2(source_tracks, tracks_path)
             log(f"▶ 复用板边轨迹 {source_tracks}；不完整板框将被冻结", logpath)
-        edge_gate = EdgeGate(tracks_path, max_gap_s=args.edge_gap_s)
+        edge_gate = EdgeGate(tracks_path, max_gap_s=args.edge_gap_s,
+                             min_height_frac=args.edge_min_height_frac)
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
         log(f"❌ 板边预扫描失败，无法安全判断完整框：{e}", logpath)
         return 2
@@ -935,7 +942,7 @@ def main(argv=None) -> int:
     # 引导：首帧可能恰好检不到（老师挡住/运动模糊/画面里还没有板），
     # 于是沿采样步长往后扫几帧，用**第一帧真正检出板**的作为起点。
     # ⚠️ 这不是固定 ROI —— 找到之后仍然每帧重新定位。
-    det = load_detector(args.weights)
+    det = load_detector(args.weights, device=args.device)
     seed: list[np.ndarray] = []
     boot_idx, boot_t = f0, args.start
     cap0 = cv2.VideoCapture(str(video))
@@ -1278,7 +1285,8 @@ def main(argv=None) -> int:
     if args.person == "yoloe":
         from detect_board import BoardDetector
         from weights import find as find_weights
-        det = BoardDetector(weights=find_weights(args.weights), verbose=False)
+        det = BoardDetector(weights=find_weights(args.weights),
+                            device=args.device, verbose=False)
         log("[人] 人物掩码：YOLOE（降频）", logpath)
 
     PROF: dict[str, float] = {}

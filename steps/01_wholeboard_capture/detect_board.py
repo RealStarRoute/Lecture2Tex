@@ -242,6 +242,15 @@ class BoardDetector:
 
         if device:
             self.model.to(device)
+        else:
+            # ultralytics 在本机默认把模型留在 CPU；有 CUDA 时显式搬过去，
+            # 否则「用 GPU 跑」不会真正生效（--device 可覆盖）。
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    self.model.to("cuda")
+            except Exception:  # noqa: BLE001  没有 CUDA 就保持 CPU
+                pass
 
         # set_classes() 首次会联网下文本编码器，见模块文档「坑二」
         self.model.set_classes(self.classes)

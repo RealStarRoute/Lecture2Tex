@@ -187,11 +187,11 @@ def boards_from_yoloe(
 
 
 # ────────────────────────────────────────────────────────────── 逐帧定位
-def load_detector(weights: str | None = None):
+def load_detector(weights: str | None = None, device: str | None = None):
     """YOLOE 检测器（逐帧定板面用；板会滑动，所以不能只检测一次）。"""
     from detect_board import BoardDetector
     from weights import find as find_weights
-    return BoardDetector(weights=find_weights(weights), verbose=False)
+    return BoardDetector(weights=find_weights(weights), device=device, verbose=False)
 
 
 def detect_board_quads(frame, det, *, min_area_frac: float = 0.01) -> list[np.ndarray]:

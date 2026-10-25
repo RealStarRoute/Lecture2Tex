@@ -666,6 +666,10 @@ class MotionReacquireTests(unittest.TestCase):
         events += feed(4.5, 0, 0, 0.07)
         events += feed(5.0, 0, 0, 0.06)
         events += feed(5.5, 0, 0, 0.05)
+        # 整板空白先挂起 5 秒：滑板/遮挡造成的空白会在这期间恢复，
+        # 真擦板才在保护期结束后落账。
+        for k in range(6, 12):
+            events += feed(float(k), 0, 0, 0.05)
         self.assertTrue(any(e.name == "erase" for e in events))
 
     def test_start_guard_does_not_hide_stable_wipe_evidence(self):

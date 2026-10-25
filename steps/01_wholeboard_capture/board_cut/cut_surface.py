@@ -44,6 +44,7 @@ AP.add_argument("--move-range", type=float, default=15.0,
                 help="位移超过此值判为移动轨迹（px）")
 AP.add_argument("--edge-search-pad-px", type=int, default=48,
                 help="在柜体检测框下方额外搜索板底边的像素数；不改变板高基准")
+AP.add_argument("--device", default=None, help="YOLOE 设备（cuda / cpu；默认自动）")
 args = AP.parse_args()
 
 video = Path(args.video)
@@ -90,7 +91,7 @@ ok, f0 = cap.read()
 assert ok, "读首帧失败"
 H, W = f0.shape[:2]
 
-det = BoardDetector(weights=find_weights())
+det = BoardDetector(weights=find_weights(), device=args.device)
 votes = []                                    # 每帧 [(x1,y1,x2,y2)]
 for ts in (args.start + 0.5, args.start + 1.5, args.start + 2.5,
            args.start + 3.5, args.start + 4.5):

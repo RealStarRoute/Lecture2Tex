@@ -79,6 +79,12 @@ class BoardState:
         erase_reacquire_fast_rebind_min_ratio: float = 0.8,
         erase_reacquire_fast_idle_min_ink: float = 0.12,
         erase_reacquire_idle_min_peak: float = 0.08,
+        erase_reacquire_full_clear_min_window_rm: float = 0.08,
+        erase_reacquire_full_clear_min_hits: int = 3,
+        erase_reacquire_full_clear_max_ink: float = 0.06,
+        erase_reacquire_full_clear_min_cell_support: int = 6,
+        erase_reacquire_full_clear_min_drop: float = 0.10,
+
         erase_stable_min_peak: float = 0.0,
         erase_reacquire_fast_writing_max_window_rm: float = 0.075,
         erase_reacquire_fast_writing_max_peak: float = 0.04,
@@ -107,6 +113,9 @@ class BoardState:
         erase_reacquire_fast_max_ratio: float = 8.0,
         erase_reacquire_max_rm_add_ratio: float = 2.8,
         erase_reacquire_writing_max_rm_add_ratio: float = 1.6,
+        erase_blank_recover_s: float = 5.0,
+        erase_blank_recover_ink: float = 0.075,
+        erase_blank_max_ink: float = 0.06,
         erase_partial_min_window_rm: float = 0.03,
         erase_partial_min_peak: float = 0.006,
         erase_partial_min_cell_support: int = 3,
@@ -208,6 +217,11 @@ class BoardState:
             0.0, erase_reacquire_fast_idle_min_ink)
         self.erase_reacquire_idle_min_peak = max(
             self.erase_reacquire_min_peak, erase_reacquire_idle_min_peak)
+        self.erase_reacquire_full_clear_min_window_rm = erase_reacquire_full_clear_min_window_rm
+        self.erase_reacquire_full_clear_min_hits = erase_reacquire_full_clear_min_hits
+        self.erase_reacquire_full_clear_max_ink = erase_reacquire_full_clear_max_ink
+        self.erase_reacquire_full_clear_min_cell_support = erase_reacquire_full_clear_min_cell_support
+        self.erase_reacquire_full_clear_min_drop = erase_reacquire_full_clear_min_drop
         self.erase_stable_min_peak = max(0.0, erase_stable_min_peak)
         self.erase_reacquire_fast_writing_max_window_rm = max(
             self.erase_reacquire_fast_min_window_rm,
@@ -271,6 +285,10 @@ class BoardState:
             0.0, erase_reacquire_max_rm_add_ratio)
         self.erase_reacquire_writing_max_rm_add_ratio = max(
             0.0, erase_reacquire_writing_max_rm_add_ratio)
+        self.erase_blank_recover_s = erase_blank_recover_s
+        self.erase_blank_recover_ink = erase_blank_recover_ink
+        self.erase_blank_max_ink = erase_blank_max_ink
+        self.pending_erase: dict | None = None
         self.erase_partial_min_window_rm = max(0.0, erase_partial_min_window_rm)
         self.erase_partial_min_cell_support = max(
             1, int(erase_partial_min_cell_support))
@@ -315,6 +333,7 @@ class BoardState:
         self.motion_active = False
         self.erase_refractory_until = -1e9
         self.rm_history: deque[tuple[float, float]] = deque()
+        self.ink_history: deque[tuple[float, float]] = deque(maxlen=64)
         self.rm_cells_history: deque[tuple[float, tuple[float, ...]]] = deque()
         self.add_window_history: deque[tuple[float, float]] = deque()
         # state 地板：合并回滚（capture.py 里的续页判定）会把 state_id 拨回旧号，
@@ -335,6 +354,9 @@ class BoardState:
     # ---------------------------------------------------------------- 主入口
     def feed(self, obs: Obs) -> list[Event]:
         t = obs.t
+        self.ink_history.append((t, float(obs.ink_frac)))
+        while self.ink_history and t - self.ink_history[0][0] > 12.0:
+            self.ink_history.popleft()
         self.track.append({
             "t": t, "add": obs.add_rate, "rm": obs.rm_rate, "ink": obs.ink_frac,
             "held_ink": obs.held_ink_frac,
@@ -353,6 +375,21 @@ class BoardState:
             "erase_rebind_guard": False,
         })
         evs: list[Event] = []
+
+        # 全板空白可能来自板面滑走/被完全挡住，而不是擦板。空白出现时
+        # 先把擦板挂起；若数秒内墨迹重新出现，就撤销这次擦板。
+        if self.pending_erase is not None:
+            pending = self.pending_erase
+            if (t - pending["at"] < self.erase_blank_recover_s
+                    and obs.ink_frac >= self.erase_blank_recover_ink):
+                self.pending_erase = None
+            elif t - pending["at"] >= self.erase_blank_recover_s:
+                self.pending_erase = None
+                evs.append(Event("erase", pending["erase_t"], pending["info"]))
+                self._close_page(t)
+                return evs
+            else:
+                return evs
 
         # 先记录重配准状态。运动、照明突变和低可见率都可能使本次观测
         # 提前返回；若在这些分支之后才记录，保护期会被整个跳过，旧坐标
@@ -782,6 +819,25 @@ class BoardState:
             and obs.ink_frac
             >= self.erase_reacquire_fast_writing_broad_min_ink
         )
+        # 保护期内整板墨迹塌到接近空白：这比“窗口移除量”更硬——即使
+        # 几何重配准保护把常规证据清空，整板从有字变为近空也只能是擦除
+        # （滑板位移会造成整块内容消失，但已有 slide_shift/edge_motion 拦截）。
+        reacquire_full_clear = (
+            self.state == "WRITING"
+            and reacquire_guard_active_now
+            and not erase_occlusion_guard
+            and reacquire_rm >= self.erase_reacquire_full_clear_min_window_rm
+            and reacquire_rm <= reacquire_max_window_rm
+            and len(reacquire_strong) >= self.erase_reacquire_full_clear_min_hits
+            and reacquire_span >= self.wipe_min_span_s
+            and reacquire_peak >= self.erase_reacquire_min_peak
+            and reacquire_peak <= reacquire_max_peak
+            and obs.ink_frac <= self.erase_reacquire_full_clear_max_ink
+            and (max((ink for _, ink in self.ink_history), default=0.0)
+                 - obs.ink_frac) >= self.erase_reacquire_full_clear_min_drop
+            and reacquire_cell_support >= self.erase_reacquire_full_clear_min_cell_support
+            and reacquire_cell_share <= self.erase_reacquire_max_cell_share
+        )
         reacquire_fast_wipe = (
             (
             reacquire_guard_active_now
@@ -811,6 +867,7 @@ class BoardState:
             )
             or reacquire_writing_weak_wipe
             or reacquire_writing_broad_wipe
+            or reacquire_full_clear
         )
         if (self.state != "WRITING" and not reacquire_has_rebind_guard
                 and reacquire_wipe
@@ -1005,56 +1062,43 @@ class BoardState:
                 if partial_wipe_on_add is not None
                 else self.erase_time_anchor_t
                 if self.erase_time_anchor_t is not None else t)
-            evs.append(Event("erase", erase_t, {"ink": obs.ink_frac,
-                                          "rm_run": round(self.rm_run, 4),
-                                          "rm_window": round(
-                                              reacquire_rm if reacquire_wipe_confirmed
-                                              else partial_wipe_on_add["rm_window"]
-                                              if partial_wipe_on_add is not None
-                                              else window_rm, 4),
-                                          "rm_hits": (len(reacquire_strong)
-                                                      if reacquire_wipe_confirmed
-                                                      else partial_wipe_on_add["rm_hits"]
-                                                      if partial_wipe_on_add is not None
-                                                      else len(strong_rm)),
-                                          "rm_peak": round(
-                                              partial_wipe_on_add["rm_peak"]
-                                              if partial_wipe_on_add is not None
-                                              else max((item[1] for item in (
-                                                  reacquire_strong
-                                                  if reacquire_wipe_confirmed
-                                                  else strong_rm)),
-                                                  default=0.0), 5),
-                                          "window_wipe": (wiped_window
-                                                          or reacquire_wipe_confirmed
-                                                          or partial_wipe_on_add is not None),
-                                          "closed_state_id": self.state_id,
-                                          "confirmed_at": t,
-                                          "detection_delay": round(t - erase_t, 3),
-                                          "cause": ("broad_reacquire_rm"
-                                                    if reacquire_wipe_confirmed
-                                                    else "partial_rm_then_add"
-                                                    if partial_wipe_on_add is not None
-                                                    else "stable_rm")}))
-            self.state = "IDLE"
-            # 翻页：新号越过地板（见 state_floor 注释）。closed_state_id 已在
-            # 上面随事件带给主循环——它才是被闭掉的那页的号。
-            self.state_id = max(self.state_id + 1, self.state_floor)
-            self.revision = 0
-            self.t_start = None
-            self.t_last_change = None
-            self.rm_run = 0.0
-            self._clear_rm_history()
-            self._clear_reacquire_rm_history()
-            self.erase_candidate_since = None
-            self.erase_time_anchor_t = None
-            self.erase_time_anchor_seen_t = None
-            self.erase_time_anchor_interrupted = False
-            self.motion_active = False
-            self.add_sum = 0.0
-            self.rm_sum = 0.0
-            self.erase_refractory_until = t + self.erase_refractory
-            self.cooldown_until = t + self.cooldown
+            info = {"ink": obs.ink_frac,
+                    "rm_run": round(self.rm_run, 4),
+                    "rm_window": round(
+                        reacquire_rm if reacquire_wipe_confirmed
+                        else partial_wipe_on_add["rm_window"]
+                        if partial_wipe_on_add is not None
+                        else window_rm, 4),
+                    "rm_hits": (len(reacquire_strong)
+                                if reacquire_wipe_confirmed
+                                else partial_wipe_on_add["rm_hits"]
+                                if partial_wipe_on_add is not None
+                                else len(strong_rm)),
+                    "rm_peak": round(
+                        partial_wipe_on_add["rm_peak"]
+                        if partial_wipe_on_add is not None
+                        else max((item[1] for item in (
+                            reacquire_strong
+                            if reacquire_wipe_confirmed
+                            else strong_rm)),
+                            default=0.0), 5),
+                    "window_wipe": (wiped_window
+                                    or reacquire_wipe_confirmed
+                                    or partial_wipe_on_add is not None),
+                    "closed_state_id": self.state_id,
+                    "confirmed_at": t,
+                    "detection_delay": round(t - erase_t, 3),
+                    "cause": ("broad_reacquire_rm"
+                              if reacquire_wipe_confirmed
+                              else "partial_rm_then_add"
+                              if partial_wipe_on_add is not None
+                              else "stable_rm")}
+            if obs.ink_frac <= self.erase_blank_max_ink:
+                self.pending_erase = {"at": t, "erase_t": erase_t,
+                                      "info": info}
+                return evs
+            evs.append(Event("erase", erase_t, info))
+            self._close_page(t)
             return evs
 
         # ②′ 逐观测轨迹已记入 self.track（add/rm/ink/vis…），供离线分析判据
@@ -1117,6 +1161,25 @@ class BoardState:
                     "ink": obs.ink_frac,
                 }))
         return evs
+
+    def _close_page(self, t: float) -> None:
+        self.state = "IDLE"
+        self.state_id = max(self.state_id + 1, self.state_floor)
+        self.revision = 0
+        self.t_start = None
+        self.t_last_change = None
+        self.rm_run = 0.0
+        self._clear_rm_history()
+        self._clear_reacquire_rm_history()
+        self.erase_candidate_since = None
+        self.erase_time_anchor_t = None
+        self.erase_time_anchor_seen_t = None
+        self.erase_time_anchor_interrupted = False
+        self.motion_active = False
+        self.add_sum = 0.0
+        self.rm_sum = 0.0
+        self.erase_refractory_until = t + self.erase_refractory
+        self.cooldown_until = t + self.cooldown
 
     # ---------------------------------------------------------------- 收尾
     def finish(self, t: float, obs: Obs | None = None) -> list[Event]:

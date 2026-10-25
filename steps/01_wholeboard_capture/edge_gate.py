@@ -44,9 +44,13 @@ class EdgeGate:
     sides close each rectangle; both horizontal edges must be observed nearby.
     """
 
-    def __init__(self, tracks_path: Path, *, max_gap_s: float = 2.0):
+    def __init__(self, tracks_path: Path, *, max_gap_s: float = 2.0,
+                 min_height_frac: float = 0.58):
         self.data = json.loads(Path(tracks_path).read_text(encoding="utf-8"))
         self.max_gap_s = float(max_gap_s)
+        # 滑动板只露出一截时，可见高度的“整板”仍可能是真实板面；0.70 会把
+        # 上板缩到 0.60 的时段整块冻结（实测 test2 6319–6535s 漏掉擦板）。
+        self.min_height_frac = float(min_height_frac)
         self.cabinets = {}
         for name, cab in self.data["cabinets"].items():
             x0, y0, x1, y1 = map(float, cab["box"])
@@ -118,15 +122,18 @@ class EdgeGate:
         line_y = [float(np.mean([v[0] for v in group])) for group in lines]
         candidates: dict[tuple[int, int], float] = {}
         max_h = 1.32 * h0
+        min_h = self.min_height_frac * h0
         for i, ya in enumerate(line_y):
             for j in range(i + 1, len(line_y)):
                 height = line_y[j] - ya
                 if height > max_h:
                     break
-                if 0.70 * h0 <= height <= max_h:
+                if min_h <= height <= max_h:
                     candidates[i, j] = abs(height - h0) / h0
 
-        max_boxes = max(1, int((search_y1 - search_y0) / (0.70 * h0)))
+        # 一个柜体最多两块物理板；放宽最小高度后按面积算会得到 3 个
+        # 候选（实测 test1 出现 3+2 个框，身份在 2 块板之间反复错配）。
+        max_boxes = max(1, min(2, int((search_y1 - search_y0) / max(min_h, 1.0))))
 
         @lru_cache(maxsize=None)
         def best_from(i: int, remaining: int):
@@ -147,9 +154,17 @@ class EdgeGate:
 
         selected = best_from(0, max_boxes)[2]
         out = []
+        cab_center = (cy0 + cy1) / 2.0
         for i, j in selected:
             upper, lower = lines[i], lines[j]
             ya, yb = line_y[i], line_y[j]
+            # 放宽最小高度后，柜体下方的粉笔槽/底框会凑出一条“矮板”；
+            # 真实被遮住的板只可能是上半块（上板滑到下板后面），
+            # 因此矮框只接受位于柜体中线上方的。
+            if yb - ya < 0.70 * h0 and (
+                    ya > cab_center or yb - ya < 0.70 * h0
+                    and ya - cy0 < 0.12 * h0):
+                continue
             top_ids = sorted(v[1] for v in upper)
             bot_ids = sorted(v[1] for v in lower)
             out.append({
