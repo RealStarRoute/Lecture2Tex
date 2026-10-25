@@ -324,7 +324,7 @@ class UnionEvidenceTest(unittest.TestCase):
         class DropLLM:
             def integrate_section(self, payload):
                 return {"title": "tt", "blocks": [
-                    {"kind": "text", "text": "kept", "src": ["ocr:B001L001"]}
+                    {"kind": "formula", "text": "x^2+1", "src": ["ocr:B001L001"]}
                 ]}
         with tempfile.TemporaryDirectory() as td:
             b = ingest.load_inputs(_board_workdir(Path(td)))

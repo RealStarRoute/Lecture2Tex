@@ -15,7 +15,7 @@ CASES = [
      "设 f 是从 X 到 Y 的一个映射"),
     ("量词", "\\forall x \\in X,\\ \\exists! y \\in Y,\\ f(x)=y", "formula",
      "任意 x 属于 X，存在唯一的 y 属于 Y，使得 f x 等于 y"),
-    ("分数", "\\frac{a}{b}", "formula", "a 分之 b"),
+    ("分数", "\\frac{a}{b}", "formula", "b 分之 a"),
     ("上标", "x^2+1", "formula", "x 平方加一"),
     ("反函数", "f^{-1}(5)=\\{2,-2\\}", "formula",
      "f 逆五等于正负二"),

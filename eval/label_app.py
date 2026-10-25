@@ -357,8 +357,11 @@ def main(argv: list[str] | None = None) -> int:
     with LOCK:
         doc = load_labels()
     done = sum(1 for p in Handler.images if p in doc)
+    import re as _re
     unnum = [im for im in Handler.images
-             if not Path(im).stem.isdigit()]
+             if not Path(im).stem.isdigit()
+             # 板页名 b00e00_s00 是采集产物，被 boards.json 引用，不算「没编号」
+             and not _re.fullmatch(r"b\d{2}e\d{2}_s\d{2}", Path(im).stem)]
     if unnum:
         print(f"  ⚠️ 有 {len(unnum)} 张没编号（{Path(unnum[0]).name} 等），"
               "建议先跑：python eval/renumber_images.py <目录> --apply")

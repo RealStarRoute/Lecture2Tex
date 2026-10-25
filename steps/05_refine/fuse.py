@@ -152,7 +152,8 @@ def _chunk_evidence(evidence: list[dict],
 
 
 def _validate_blocks(raw: Any, evidence: list[dict],
-                     warnings: list[dict]) -> tuple[str | None, list[dict]]:
+                     warnings: list[dict],
+                     corrections: list[dict] | None = None) -> tuple[str | None, list[dict]]:
     if not isinstance(raw, dict):
         return None, []
     title = raw.get("title") if isinstance(raw.get("title"), str) else None
@@ -175,18 +176,49 @@ def _validate_blocks(raw: Any, evidence: list[dict],
         if not isinstance(srcs, list):
             srcs = []
         srcs = [str(x) for x in srcs]
-        valid = [x for x in srcs if x in by_src]
-        if not valid:
+        valid = list(dict.fromkeys(x for x in srcs if x in by_src))
+        invalid = [x for x in srcs if x not in by_src]
+        if not valid or invalid:
             warnings.append({"level": "warn", "code": "llm_bad_src",
-                             "detail": f"block {i}: no valid source in {srcs}"})
+                             "detail": f"block {i}: invalid or missing sources in {srcs}"})
             continue
         text = b.get("text")
         if not isinstance(text, str) or not text.strip():
             text = "\n".join(by_src[x]["text"] for x in valid)
+        formula_sources = [x for x in valid if by_src[x]["kind"] == "formula"]
+        if formula_sources or kind == "formula":
+            # A source id alone does not prove that its formula survived.
+            # Reject altered/relabelled/merged formulas; the union guard will
+            # restore each original source with its own time and coordinates.
+            exact = (kind == "formula" and len(valid) == 1
+                     and formula_sources == valid
+                     and text.strip() == by_src[valid[0]]["text"].strip())
+            if not exact:
+                warnings.append({
+                    "level": "warn", "code": "llm_formula_rejected",
+                    "detail": f"block {i}: formula changed, merged, relabelled "
+                              f"or unsupported; restoring evidence {valid}"})
+                if corrections is not None:
+                    corrections.append({
+                        "where": "llm:" + valid[0], "action": "rejected",
+                        "reason": "formula_integrity", "sources": valid,
+                        "before": [{"src": x, "text": by_src[x]["text"]} for x in valid],
+                        "after": text, "kind": kind})
+                continue
+            text = by_src[valid[0]]["text"]
+        else:
+            text = text.strip()
+            before = "\n".join(by_src[x]["text"] for x in valid)
+            if corrections is not None and text != before:
+                corrections.append({
+                    "where": "llm:" + valid[0], "action": "rewritten",
+                    "sources": valid,
+                    "before": [{"src": x, "text": by_src[x]["text"]} for x in valid],
+                    "after": text, "kind": kind})
         ts = [by_src[x]["t"] for x in valid if by_src[x]["t"] is not None]
         spans = [by_src[x]["t_span"] for x in valid if by_src[x]["t_span"]]
         out.append({
-            "kind": kind, "text": text.strip(), "src": valid[0],
+            "kind": kind, "text": text, "src": valid[0],
             "sources": valid, "t": min(ts) if ts else None,
             "t_span": [min(s[0] for s in spans), max(s[1] for s in spans)] if spans else None,
             "time_quality": _worst_quality([by_src[x]["time_quality"] for x in valid]),
@@ -215,7 +247,7 @@ def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str,
                 "section": section.to_dict(), "evidence": chunk,
                 "chunk": {"index": ci, "total": len(chunks)},
             })
-            title2, part = _validate_blocks(raw, chunk, warnings)
+            title2, part = _validate_blocks(raw, chunk, warnings, corrections)
             if title2 and not title_from_llm:
                 title = _correct(title2, "ocr", terms, corrections,
                                  f"section:{section.id}:title")
@@ -261,14 +293,9 @@ def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str,
     # behaviour into a real union without trusting the LLM.
     used_sources = {x for b in blocks for x in (b.get("sources") or [b.get("src")]) if x}
     missing = [e for e in evidence if e["src"] not in used_sources]
-    for e in missing:
-        blocks.append({
-            "kind": e["kind"], "text": e["text"],
-            "src": e["src"], "sources": [e["src"]],
-            "t": e["t"], "t_span": e["t_span"],
-            "time_quality": e["time_quality"],
-            "added_by": "union_guard",
-        })
+    for block in _fallback_blocks(section, missing):
+        block["added_by"] = "union_guard"
+        blocks.append(block)
     if missing:
         warnings.append({
             "level": "info", "code": "union_guard_added",
@@ -405,6 +432,11 @@ def run(workdir: str | Path, video: str | None = None,
         corrected = _correct(ln.text, "ocr", lex["terms"], _scratch, f"match:{ln.key}")
         if corrected and corrected != ln.text:
             ln.match_text = corrected
+    for item in bundle.asr_items:
+        corrected = _correct(item.text, "asr", lex["terms"], _scratch,
+                             f"match:a{item.idx:05d}")
+        if corrected and corrected != item.text:
+            item.match_text = corrected
     for u in bundle.asr_units:
         corrected = _correct(u.text, "asr", lex["terms"], _scratch, f"match:{u.id}")
         if corrected and corrected != u.text:
@@ -543,8 +575,11 @@ def run(workdir: str | Path, video: str | None = None,
                         if str(w.get("code", "")).startswith("line_time_conflict")),
                     "llm_repairs": sum(
                         1 for c in corrections
-                        if str(c.get("where", "")).startswith("llm:")),
-                    "lexicon_corrections": len(corrections)},
+                        if str(c.get("where", "")).startswith("llm:")
+                        and c.get("action") != "rejected"),
+                    "llm_rewrites": sum(c.get("action") == "rewritten" for c in corrections),
+                    "llm_rejected": sum(c.get("action") == "rejected" for c in corrections),
+                    "lexicon_corrections": sum("action" not in c for c in corrections)},
         "formula_format": "latex",
         "figures": fig_stats,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -654,7 +689,8 @@ def _text_report(fuse: dict, tune: dict, warnings: list[dict]) -> str:
         f"  unknown      {q.get('unknown', 0):4d}",
         f"  时间冲突     {q.get('time_conflicts', 0):4d}",
         "",
-        f"词库纠正  {tune['corrections']} 处   警告 {tune['warnings']} 条",
+        f"词库纠错  {q['lexicon_corrections']} 处   告警 {tune['warnings']} 条",
+        f"LLM 改写  {q.get('llm_rewrites', 0)} 处   拦截公式改写 {q.get('llm_rejected', 0)} 处",
         f"LLM        {tune['llm_calls']} 次，prompt {tune['llm_usage'].get('prompt_tokens', 0)} tok，"
         f"completion {tune['llm_usage'].get('completion_tokens', 0)} tok",
     ]

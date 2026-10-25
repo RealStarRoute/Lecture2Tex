@@ -116,10 +116,12 @@ class AsrItem:
     end: float
     text: str
     path: str = ""
+    match_text: str | None = None
 
     def to_dict(self) -> dict:
         return {"id": f"a{self.idx:05d}", "start": round(self.start, 3),
-                "end": round(self.end, 3), "text": self.text, "path": self.path}
+                "end": round(self.end, 3), "text": self.text, "path": self.path,
+                "match_text": self.match_text}
 
 
 @dataclass

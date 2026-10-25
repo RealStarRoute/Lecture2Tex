@@ -230,3 +230,21 @@ python eval/fuse_eval.py data/math_cases_1018
 求和、矩阵、分段函数、中英混排、积分、根号。确定性路径实测 **14/14 对齐、
 13/13 公式保真**；本地 Qwen3-8B 同样 14/14。失败项会由
 `eval/fuse_eval.py` 逐条列出，不再靠肉眼看 `fuse.json`。
+
+## 互证可靠性修正（2026-10-24）
+
+- 召回、LLM 选择校验、续句校验和短语定位统一使用词库纠正后的
+  match_text；audit 同时保留 ASR 原句和匹配形。候选 token 在每节内缓存。
+- LaTeX 命令按完整名称处理，避免 leq / subseteq 被短命令截断；
+  分数按“分母分之分子”归一，上标 {2} 与 2 一致，数学变量不会被误拼成单词。
+- LLM 的重复单元编号去重，单个泛词不能独自证明多词板书的匹配；
+  对齐分数只反映实际选中的证据。
+- 公式原文由代码校验。改写公式、把公式换成 text、把公式和讲解合并、
+  或凭语音生成公式的输出会被拒绝，并回填原始证据。
+  补回的板书保留 board/bbox。普通文字仍允许模型整理。
+- fuse.audit.json 的 corrections 记录普通文字改写前后及来源；
+  拒绝的公式候选标 action=rejected，不能当成已接受纠错。
+  meta.quality 分别统计词库修正、LLM 改写和被拒绝的公式候选。
+  这些检查保证来源和公式保留；普通文字的语义正确性仍需人工标注评估。
+
+离线回归：python -B -m unittest discover -s steps/05_refine/tests -t steps/05_refine

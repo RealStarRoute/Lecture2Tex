@@ -100,23 +100,31 @@ def normalize_text(s: str, is_latex: bool = False) -> str:
     s = s or ""
     s = s.translate(str.maketrans("０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
                                   "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"))
-    # \frac{a}{b} -> a 分之 b; run twice for simple nesting
+    # \frac{a}{b} is spoken as b 分之 a; handle simple nesting.
     for _ in range(2):
-        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r" \1 分之 \2 ", s)
+        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r" \2 分之 \1 ", s)
         s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r" 根号 \1 ", s)
     s = re.sub(r"\\(?:text|textrm|mathrm|mathbb|mathcal|mathbf|mathit|mathsf|operatorname)\s*\{([^{}]*)\}", r" \1 ", s)
     s = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg)\b", " ", s)
     s = re.sub(r"\^\s*\{\s*-\s*1\s*\}", " 逆 ", s)
     s = re.sub(r"\^\s*-\s*1\b", " 逆 ", s)
-    s = s.replace("^2", " 平方 ").replace("^3", " 立方 ")
-    s = re.sub(r"\^\s*\{?([0-9a-zA-Z]+)\}?", r" \1 次方 ", s)
+    def power(m: re.Match) -> str:
+        exponent = m.group(1) or m.group(2)
+        return " " + {"2": "平方", "3": "立方"}.get(exponent, exponent + " 次方") + " "
+
+    s = re.sub(r"\^\s*(?:\{\s*([0-9a-zA-Z]+)\s*\}|([0-9a-zA-Z]))",
+               power, s)
     s = s.replace("_", " 下标 ")
-    for cmd, word in _GREEK.items():
-        s = s.replace("\\" + cmd, f" {word[0]} {word[1]} ")
-    for cmd, word in _LATEX_WORDS.items():
-        aliases = (word,) + _EXTRA_ALIASES.get(cmd, ())
-        s = s.replace("\\" + cmd, " " + " ".join(aliases) + " ")
-    s = re.sub(r"\\[A-Za-z]+", " ", s)
+    # Match whole commands: replacing \\le before \\leq leaves a bogus q.
+    def command(m: re.Match) -> str:
+        cmd = m.group()[1:]
+        if cmd in _GREEK:
+            return " " + " ".join(_GREEK[cmd]) + " "
+        if cmd in _LATEX_WORDS:
+            return " " + " ".join((_LATEX_WORDS[cmd],) + _EXTRA_ALIASES.get(cmd, ())) + " "
+        return " "
+
+    s = re.sub(r"\\[A-Za-z]+", command, s)
     s = re.sub(r"\\[()\[\]]", " ", s)
     s = s.replace("$", " ").replace("{", " ").replace("}", " ")
     s = s.replace("&", " ").replace("\\\\", " ")
@@ -130,8 +138,11 @@ def normalize_text(s: str, is_latex: bool = False) -> str:
     # Python treats CJK as \w, so "Cauchy列" has no  after "cauchy".
     # Use ASCII-only lookarounds or the alias silently misses the most
     # common spelling on the board.
+    # Join spaced letters only for known terms; x y z are distinct variables.
     s = re.sub(r"(?<![a-z])(?:[a-z] ){2,}[a-z](?![a-z])",
-               lambda m: m.group(0).replace(" ", ""), s)
+               lambda m: (m.group().replace(" ", "")
+                          if m.group().replace(" ", "") in _TERM_ALIASES
+                          else m.group()), s)
     for latin, cjk in _TERM_ALIASES.items():
         # No padding spaces: "Cauchy列" must become "柯西列" as one CJK run so
         # its bigrams ("柯西", "西列") line up with the spoken form.
@@ -244,7 +255,8 @@ def candidates_for(section: Section, units: list[AsrUnit],
         return []
     back = section.backtrack if margin is None else margin
     lo, hi = section.t_start - back, section.t_end + 2.0
-    return [u for u in units if u.end >= lo and u.start <= hi]
+    return sorted((u for u in units if u.end >= lo and u.start <= hi),
+                  key=lambda u: (u.start, u.end, u.id))
 
 
 def _clamp_phrase(line_tokens: set[str], unit: AsrUnit, item_map: dict[int, AsrItem],
@@ -256,7 +268,7 @@ def _clamp_phrase(line_tokens: set[str], unit: AsrUnit, item_map: dict[int, AsrI
     best: tuple[float, int, int] | None = None
     for a in range(len(its)):
         for b in range(a, min(len(its), a + 8)):
-            text = " ".join(x.text for x in its[a:b + 1])
+            text = " ".join(x.match_text or x.text for x in its[a:b + 1])
             sc = score(line_tokens, tokens(text), idf, formula=formula)
             if best is None or sc > best[0] + 1e-9:
                 best = (sc, a, b)
@@ -284,13 +296,21 @@ def _parse_llm_matches(raw: Any, line_keys: set[str],
                              "detail": f"LLM returned unknown line id {k}"})
             continue
         ids = v if isinstance(v, list) else [v]
-        good = [str(x) for x in ids if str(x) in candidate_ids]
+        good = list(dict.fromkeys(str(x) for x in ids if str(x) in candidate_ids))
         bad = [str(x) for x in ids if str(x) not in candidate_ids]
         if bad:
             warnings.append({"level": "warn", "code": "llm_align_bad_unit",
                              "detail": f"{k}: ignored out-of-range units {bad}"})
         out[k] = good
     return out, warnings
+
+
+def _has_support(line_tokens: set[str], unit_tokens: set[str]) -> bool:
+    """A generic shared word alone cannot corroborate a multi-token line."""
+    strong = [t for t in line_tokens & unit_tokens if _strong(t, True)]
+    return bool(strong) and (
+        len(strong) >= 2 or len(line_tokens) <= 1
+        or (len(strong) == 1 and len(strong[0]) >= 3))
 
 
 def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
@@ -301,10 +321,11 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
     cands = candidates_for(section, units)
     line_tokens = {ln.key: tokens(ln.match_text or ln.text, bool(ln.latex))
                    for ln in section.lines}
+    unit_tokens = {u.id: tokens(u.match_text or u.text) for u in cands}
     scores: dict[str, list[tuple[float, AsrUnit]]] = {}
     for ln in section.lines:
         scores[ln.key] = sorted(
-            ((score(line_tokens[ln.key], tokens(u.match_text or u.text), idf,
+            ((score(line_tokens[ln.key], unit_tokens[u.id], idf,
                      formula=ln.is_formula), u) for u in cands),
             key=lambda x: (-x[0], x[1].start))
     warnings: list[dict] = []
@@ -323,7 +344,7 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             for ranked in scores.values():
                 for sc, u in ranked:
                     best_of[u.id] = max(best_of[u.id], sc)
-            keep = set(sorted(keep, key=lambda x: -best_of.get(x, 0.0))
+            keep = set(sorted(keep, key=lambda x: (-best_of.get(x, 0.0), x))
                        [:MAX_LLM_CANDIDATES])
         llm_cands = [u for u in cands if u.id in keep]
         warnings.append({
@@ -336,10 +357,12 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
     if llm is not None and llm_cands and hasattr(llm, "select_units"):
         payload = {
             "section": section.to_dict(),
-            "lines": [{"id": ln.key, "text": ln.text, "is_formula": ln.is_formula}
+            "lines": [{"id": ln.key, "text": ln.text,
+                       "match_text": ln.match_text or ln.text, "is_formula": ln.is_formula}
                       for ln in section.lines],
             "units": [{"id": u.id, "t": [round(u.start, 2), round(u.end, 2)],
-                       "text": u.text} for u in llm_cands],
+                       "text": u.text, "match_text": u.match_text or u.text}
+                      for u in llm_cands],
         }
         raw = llm.select_units(payload)
         if raw is not None:
@@ -358,9 +381,9 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             dropped = 0
             for uid in llm_matches[ln.key]:
                 u = unit_by_id[uid]
-                sc = score(line_tokens[ln.key], tokens(u.text), idf,
+                sc = score(line_tokens[ln.key], unit_tokens[u.id], idf,
                            formula=ln.is_formula)
-                if sc >= 0.10:
+                if sc >= 0.10 and _has_support(line_tokens[ln.key], unit_tokens[u.id]):
                     picked.append((sc, u))
                 else:
                     dropped += 1
@@ -376,16 +399,7 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             # 公式的 token 分母里有大量运算符/结构符号，覆盖率天然偏低；
             # 3 个符号命中已经很有说服力，阈值按 0.75 折算。
             threshold = min_score * (0.75 if ln.is_formula else 1.0)
-            shared = line_tokens[ln.key] & tokens(best_unit.text)
-            # Count single letters/digits as evidence here even for OCR text
-            # lines: "x^2+1" only arrives as LaTeX when the board pipeline
-            # tagged it, and x / 1 / 平方 together are a strong match.
-            strong = [t for t in shared if _strong(t, True)]
-            # One generic word (准则 / 定义 / 收敛) must not prove a match for a
-            # multi-word line: that is how a single long ASR segment becomes a
-            # hub for every line on the board.
-            enough = (len(strong) >= 2 or len(line_tokens[ln.key]) <= 1
-                      or (len(strong) == 1 and len(strong[0]) >= 3))
+            enough = _has_support(line_tokens[ln.key], unit_tokens[best_unit.id])
             if best >= threshold and enough:
                 chosen = [best_unit]
                 # include a second unit when it is comparably good (continuation)
@@ -394,6 +408,7 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
                     # an upper bound a line can pick units 400 s apart and its
                     # span swallows the whole panel.
                     if (sc >= max(threshold, best * 0.72)
+                            and _has_support(line_tokens[ln.key], unit_tokens[u.id])
                             and best_unit.end - 0.5 <= u.start <= best_unit.end + 15.0):
                         chosen.append(u)
         if not chosen:
@@ -416,9 +431,8 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             line=ln, t=t0, t_span=[t0, t1], time_quality=quality,
             raw_t_span=[t0, t1],
             unit_ids=[u.id for u in chosen],
-            score=max(scores[ln.key][0][0], min(1.0, max(
-                score(line_tokens[ln.key], tokens(u.match_text or u.text), idf,
-                      formula=ln.is_formula) for u in chosen))),
+            score=max(score(line_tokens[ln.key], unit_tokens[u.id], idf,
+                            formula=ln.is_formula) for u in chosen),
             evidence=[x for s in spans for x in s[3]]))
 
     # interpolate unmatched lines between known neighbors, then enforce monotonicity
