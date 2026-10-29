@@ -55,6 +55,12 @@ check_hub() {
 }
 check_hub "deepdml/faster-whisper-large-v3-turbo-ct2" "model.bin"
 check_hub "PaddlePaddle/PaddleOCR-VL-1.6"   "config.json"
+# ② 的默认后端（2026-10-28 起）：Qwen3-ASR + 对齐器，跑在独立 venv
+ASR_PY=${ASR_PY:-$HOME/venvs/asr/bin/python}
+check_hub "Qwen/Qwen3-ASR-1.7B"             "config.json"
+check_hub "Qwen/Qwen3-ForcedAligner-0.6B"   "config.json"
+"$ASR_PY" -c "import qwen_asr" >/dev/null 2>&1 && ok "ASR 环境 $ASR_PY（qwen_asr）" \
+  || bad "缺 ASR 环境 $ASR_PY（见 steps/02_asr/README.md）"
 
 # YOLOE 权重：两个都要，缺一个就有模块会去联网
 # ⚠️ 查找位置与 steps/01_wholeboard_capture/weights.py 保持一致：仓库根优先，其次 yolo26/
@@ -80,7 +86,7 @@ done
 if [ -d ~/.cache/Tectonic ]; then
   ok "tectonic 缓存 $(du -sh ~/.cache/Tectonic | cut -f1)"
 else
-  bad "没有 ~/.cache/Tectonic —— 断网编译必失败（联网预热一次即可）"
+  bad "没有 ~/.cache/Tectonic —— 断网编译必失败（联网编一次 steps/07_tex_to_pdf/warm_cache.tex 预热）"
 fi
 
 # prompt 文件（⑦ 从外部读，缺了直接跑不了）
@@ -203,6 +209,10 @@ echo "  ── 语音与文字识别 ──"
 [ -f "$CLIP" ] && run_t "asr_whisper（faster-whisper local）" 1200 "$TMP/asr.log" \
   "$PY" $S/02_asr/asr_whisper.py "$CLIP" --json "$TMP/asr.json" --quiet
 
+# asr_qwen：② 的默认后端；确认模型从本地快照加载、断网能转写
+[ -f "$CLIP" ] && run_t "asr_qwen（Qwen3-ASR + ForcedAligner local）" 1200 "$TMP/asr_qwen.log" \
+  "$ASR_PY" $S/02_asr/asr_qwen.py "$CLIP" --json "$TMP/asr_qwen.json" --quiet
+
 # extract_frames 需要 asr.json
 if [ -f "$TMP/asr.json" ]; then
   run_t "extract_frames（已归档）" 600 "$TMP/ex.log" \
@@ -247,6 +257,11 @@ if [ -f "$BOARDS_DIR/notes.tex" ]; then
 else
   skip "tectonic（$BOARDS_DIR/notes.tex 不存在）"
 fi
+# 上面那份 notes.tex 只覆盖它碰巧用到的字体；预热文档把模板各字号/数学字体都走一遍
+# （data/1 断网实测：标题里的数学要 cmr17，缓存没有 → 整本编译失败）
+mkdir -p "$TMP/tw"
+run_t "tectonic 编译 warm_cache.tex（模板全字号）" 600 "$TMP/tw.log" \
+  "$TECTONIC" -X compile $S/07_tex_to_pdf/warm_cache.tex --outdir "$TMP/tw"
 
 echo
 echo "  ── ⑦：netns 里起 LLM 再跑（最接近真实断网场景）──"
@@ -258,7 +273,7 @@ if [ -f "$BOARDS_DIR/boards.json" ] && [ -d "$BOARDS_DIR/board_ocr" ] \
     ip link set lo up 2>/dev/null
     ~/llm/bin13/llama-b11382/llama-server \
       -m ~/llm/models/Qwen3-8B-Q4_K_M.gguf --host 127.0.0.1 --port 8099 \
-      -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja > '$TMP/llm.log' 2>&1 &
+      -ngl 99 -c 24576 -np 1 -ctk q8_0 -ctv q8_0 -t 8 --jinja > '$TMP/llm.log' 2>&1 &
     LLM=\$!
     # ⚠️ 不能只判断"curl 有没有拿到响应"—— 加载模型期间 /health 返回
     #    HTTP 503，curl 拿到响应所以退出码是 0，会误判成就绪。

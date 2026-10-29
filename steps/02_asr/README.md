@@ -1,5 +1,41 @@
 # 02_asr —— 语音转写
 
+> ## ⭐ 2026-10-28 起默认后端换成 Qwen3-ASR（`asr_qwen.py`）
+>
+> data/1（50 分钟 Cauchy 准则）术语召回：**Whisper 37% → Qwen3-ASR 87%（无上下文）/ 92%（+术语表）**，
+> 片头静音幻觉（Thank you/感谢观看）与复读循环消失。完整数字与口径见
+> **`ASR_换模型评测.md`**。下文是 Whisper 时代的记录，仍适用于 `ASR_BACKEND=whisper`。
+>
+> | | Whisper（旧） | Qwen3-ASR（新默认） |
+> |---|---|---|
+> | 脚本 | `asr_whisper.py` | `asr_qwen.py`（复用 whisper 的响度归一/VAD/Segment） |
+> | 术语引导 | hotwords，**223 token 上限**（实际只吃进前 ~50 个词） | 任意文本上下文：**本讲板书 OCR** + 去重术语表（≤1500 字） |
+> | 时间戳 | 片段级 | ForcedAligner 逐字 → **按句切** |
+> | 在流水线里 | 与 ① 并行 | **③ OCR 之后串行**（要板书上下文；峰值显存 7.7 GB） |
+> | 环境 | 主 venv `~/venvs/scinote` | **独立 venv `~/venvs/asr`**（qwen-asr 钉死 transformers 4.57.6，装进主环境会降级 PaddleOCR-VL 用的 5.x） |
+>
+> **安装**（一次性，约 8 GB 下载）：
+>
+> ```bash
+> uv venv -p /usr/bin/python3.14 ~/venvs/asr          # 本机 python3 没有 ensurepip，用 uv
+> VIRTUAL_ENV=~/venvs/asr uv pip install torch==2.14.1 torchaudio --index-url https://download.pytorch.org/whl/cu130
+> VIRTUAL_ENV=~/venvs/asr uv pip install qwen-asr faster-whisper==1.2.1 av==16.1.0 pypinyin
+> # 权重首次运行自动从 hf-mirror 下：Qwen/Qwen3-ASR-1.7B、Qwen/Qwen3-ForcedAligner-0.6B
+> ```
+>
+> **单独跑**：
+>
+> ```bash
+> ~/venvs/asr/bin/python steps/02_asr/asr_qwen.py data/1/1.mp4 \
+>     --hotwords-file steps/02_asr/hotwords-default.txt --ocr data/1/ocr.json \
+>     --json data/1/asr.json --srt data/1/1.srt
+> ```
+>
+> **回退**：`ASR_BACKEND=whisper ./run.sh …`；venv 不可用时 run.sh 会自动回退并提示。
+>
+> ⚠️ 踩过的坑：torch 2.14 会把 rope 里的 bmm 路由到 Triton JIT，本机缺 `Python.h`
+> 编译失败 → `asr_qwen.py` 开头设了 `TORCH_DISABLE_NATIVE_JIT=1`。
+
 ## 路线图位置
 
 > 对应 `方案-挑战杯版.md` §5 第 4 项（ASR / turbo 性能比较）。

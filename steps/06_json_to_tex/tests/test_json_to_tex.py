@@ -107,9 +107,6 @@ class SanitizeCommandsTest(unittest.TestCase):
         self.assertEqual(s, r"C\theta^{n}+k\varepsilon")
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 
 class SentenceMarksTest(unittest.TestCase):
     """一句一个时间戳：位置、可点击、不破坏排版。"""
@@ -185,3 +182,117 @@ class BareLatexTest(unittest.TestCase):
         self.assertIn("lim", plain)
         self.assertIn("varepsilon", plain)
         self.assertNotIn("_{n", plain)
+
+
+class DisplayMathTest(unittest.TestCase):
+    """定界符各占一行的行间公式必须原样保留（2026-10-28 data/1 实测被整段删掉）。"""
+
+    PROOF = "\n".join([
+        r"\begin{proof}",
+        r"取 $\varepsilon=1$，则当 $m,n>N$ 时，有",
+        r"\[",
+        r"|a_m-a_n|<1.",
+        r"\]",
+        r"于是",
+        r"$$",
+        r"|a_n|\leq |a_n-a_{N+1}|+|a_{N+1}|.",
+        r"$$",
+        r"\end{proof}",
+    ])
+
+    def test_fix_bare_latex_keeps_paired_display_math(self):
+        out = J.fix_bare_latex(self.PROOF)
+        self.assertEqual(out, self.PROOF)
+
+    def test_unpaired_delimiter_is_still_dropped(self):
+        out = J.drop_stray_delims("正文。\n\\]\n下一句。")
+        self.assertEqual(out, "正文。\n下一句。")
+
+    def test_bare_line_outside_math_still_dropped(self):
+        out = J.fix_bare_latex("正文。\n|a_n| \\le |a_n - a_{N+1}| + 1\n下一句。")
+        self.assertNotIn("a_{N+1}", out)
+
+    def test_sentence_marks_skip_display_math(self):
+        seg = {"label": 1, "speech": [{"start": 10.0}, {"start": 20.0}]}
+        txt = "第一句。\n\\[\nx=1。\n\\]\n第二句。\n\\[ y=2。 \\]\n第三句。"
+        out = J.add_sentence_marks(txt, seg, J.fmt_clock, "copy")
+        self.assertIn("\\[\nx=1。\n\\]", out)
+        self.assertIn("\\[ y=2。 \\]", out)
+        # 单行 \[…\] 之后的散文仍要打标记（原实现在这里卡在「公式里」不出来）
+        self.assertIn("\\tsmarkcopy{00:20}{第三句。}", out)
+
+
+class PlaceAfterHeadingTest(unittest.TestCase):
+    def test_time_line_goes_under_section_heading(self):
+        body = "\\section{Cauchy 列}\n正文。"
+        out = J.place_after_heading(body, "TIME")
+        self.assertEqual(out, "\\section{Cauchy 列}\nTIME\n正文。")
+
+    def test_no_heading_puts_line_first(self):
+        self.assertEqual(J.place_after_heading("封面", "TIME"), "TIME\n封面")
+
+
+class ProseGuardTest(unittest.TestCase):
+    """正文守卫不能误伤合法正文（2026-10-28 data/1 实测）。"""
+
+    def test_textbf_in_prose_is_not_a_fragment(self):
+        line = r"对于级数 $\sum_{k=1}^{\infty} b_k$，定义它的\textbf{部分和}为前 $n$ 项之和"
+        self.assertEqual(J.fix_bare_latex(line), line)
+
+    def test_written_chinese_connective_survives(self):
+        self.assertEqual(J.strip_fillers("也就是说，级数收敛。"), "也就是说，级数收敛。")
+        self.assertEqual(J.strip_fillers("由定义，就是说，可得。"), "由定义，可得。")
+
+class FigureInsertTest(unittest.TestCase):
+    def _figs(self):
+        return [{"image": "pictures/a.png", "image_clean": "pictures/a_clean.png",
+                 "text": "数轴示意图", "t": 61.0, "_n": 3},
+                {"image": "pictures/b.png", "text": "函数图像", "t": None, "_n": 4}]
+
+    def test_marker_is_replaced_in_place_and_rest_goes_before_summary(self):
+        txt = "例题正文。\n%%FIG1%%\n后文。\n\n\\paragraph{本节小结}\n小结。"
+        out, n = J.insert_figures(txt, self._figs(), Path("/nonexistent"))
+        self.assertEqual(n, 1)
+        self.assertLess(out.index("例题正文"), out.index("a_clean.png"))
+        self.assertLess(out.index("a_clean.png"), out.index("后文"))
+        self.assertLess(out.index("b.png"), out.index("本节小结"))
+        self.assertIn("图 3", out)
+        self.assertNotIn("%%FIG", out)
+
+    def test_duplicate_or_bad_markers_are_dropped(self):
+        out, n = J.insert_figures("%%FIG1%%\n%%FIG1%%\n%%FIG9%%", self._figs()[:1],
+                                  Path("/nonexistent"))
+        self.assertEqual(n, 1)
+        self.assertEqual(out.count("a_clean.png"), 1)
+        self.assertNotIn("%%FIG", out)
+
+    def test_tikz_redraw_sits_beside_original(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "pictures").mkdir()
+            (Path(td) / "pictures" / "a.tikz").write_text(
+                "\\begin{tikzpicture}\n\n\\draw (0,0)--(1,0);\n\\end{tikzpicture}\n",
+                encoding="utf-8")
+            g = dict(self._figs()[0], tikz="pictures/a.tikz")
+            tex = J.figure_tex(g, Path(td))
+        self.assertIn("a_clean.png", tex)
+        self.assertIn("\\resizebox{\\linewidth}{!}{\\begin{tikzpicture}", tex)
+        self.assertNotIn("\n\n\\draw", tex)         # 空行会在 \resizebox 里炸
+
+
+class ProseBlockRepairTest(unittest.TestCase):
+    def test_whole_board_prose_is_not_repaired(self):
+        raw = "\\text{有结论：在} \\mathbb{R} \\\\\n\\text{则} F \\\\\n\\text{证明：}"
+        self.assertTrue(J._is_prose_block(raw))
+        self.assertTrue(J._is_prose_block("\\begin{verbatim}\nabc\n\\end{verbatim}"))
+        self.assertFalse(J._is_prose_block("$\\lim_{n\\to\\infty} a_n = a$"))
+        self.assertFalse(J._is_prose_block("\\text{当} n>N \\text{时} |a_n-a|<\\varepsilon"))
+
+
+class AdjacentCommandTest(unittest.TestCase):
+    def test_second_command_keeps_backslash(self):
+        s = "$[a,b]\\subseteq\\bigcup_{i=1}^n U_i$"
+        self.assertEqual(J.sanitize_llm_commands(s), s)
+
+
+if __name__ == "__main__":
+    unittest.main()

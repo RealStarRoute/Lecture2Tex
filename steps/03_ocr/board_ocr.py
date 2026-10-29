@@ -54,17 +54,56 @@ _API_PROMPTS = {
         "你是数学公式 OCR 引擎。把这张黑板区域中的数学对象完整转换为 LaTeX，"
         "保留矩阵、行列式、方程组、分段函数及上下标结构。只输出 LaTeX，不要解释。"
     ),
+    # 2026-10-28：整板逐行转写。formula 提示词把整块板当「一个数学对象」，
+    # 结果满屏 \text{}、偶尔带 \documentclass，且 ⑤ 因 latex 字段整块不拆，
+    # 一块板只成 1~2 条证据。board 格式逐行输出、行内 $…$，⑤ 能按行对齐。
+    "board": (
+        "你是课堂板书转写引擎。图片是一块黑板（可能被竖线分成左右两栏：先左栏从上到下，"
+        "再右栏从上到下，两栏之间空一行）。\n"
+        "要求：\n"
+        "1. 逐字转写板上实际写着的全部内容：中文、英文、编号（①②、eg、证、Thm、Prop 等）、"
+        "公式，一个不漏；不补写、不改写、不推导、不总结；看不清的字写 [?]。\n"
+        "2. 板上的一行输出为一行。普通文字直接写，数学式写成行内 LaTeX：$...$。"
+        "不要输出 \\documentclass、Markdown 代码块、标题或任何解释。\n"
+        "3. 细小笔画决定含义，逐个核对：lim 上方有横线是上极限 \\varlimsup，下方有横线是"
+        "下极限 \\varliminf；集合花括号写 \\{ \\}；上下标、分式的分子分母、求和/极限的"
+        "上下限、绝对值竖线、撇号和帽子按板上原样；圈号数字写 ①②③；"
+        "形近字母（m/n、u/v、p/q、1/l、c/C）以板上字形为准。"
+    ),
 }
+# 讲话只许帮着「认字」，不许帮着「改数学」：宽松版提示下，带讲话的终稿会把
+# 板上的式子往「讲话/常理」上靠（data/1 实测：n=N+2,N+3 → N+1,N+2、
+# limsup ≤ liminf+ε 写反、= 写成 ≤），而不带讲话的首轮反而是对的。
+# 收紧后 data/1 TER 2.5% → 2.0%（各 2 次），data/2 留出集持平（3.8 / 3.9%）。
+_ASR_HINT = (
+    "\n\n参考：老师写这块板时说的话（语音识别，可能有同音错字）。它**只能**帮你认出"
+    "潦草、模糊的字形（比如分清 ε 和 e、认出一个术语）。下面这些**只看图、不看讲话**："
+    "符号的先后顺序、上下标、数字、等号与不等号的方向、lim 横线在上还是在下。"
+    "板上写的数学即使看起来与讲话或常理不符，也照板上原样转写，不要替老师改正；"
+    "板上没写的内容不要写进输出：\n"
+)
 
 
 class APIBoardModel:
     """Board recognizer that keeps local spotting and sends region OCR to API."""
 
-    def __init__(self, *, mode: str, max_new_tokens: int, device: str | None):
+    def __init__(self, *, mode: str, max_new_tokens: int, device: str | None,
+                 upscale: float = 1.0, think: bool = True, model: str | None = None):
         from api_base import APIClient, load_api_config
 
-        self._client = APIClient(load_api_config())
+        cfg = load_api_config()
+        if model:
+            cfg["model"] = model
+        if not think:
+            # 两种写法一起给：DeepSeek/GLM 认 thinking.type，Qwen/Kimi 认 enable_thinking；
+            # 实测这家网关上各模型都忽略不认识的那个字段。
+            cfg["extra_body"] = {**(cfg.get("extra_body") or {}),
+                                 "thinking": {"type": "disabled"}, "enable_thinking": False}
+        self._client = APIClient(cfg)
         self._max_tokens = int(max_new_tokens)
+        self._upscale = float(upscale)
+        #: 本板的语音上下文（逐板由 main 设置；空串=不给）
+        self.context = ""
         self._spotter = None
         if mode in {"spotting", "hybrid"}:
             from ocr_paddle import PaddleOCRVL
@@ -87,9 +126,15 @@ class APIBoardModel:
                 max_new_tokens=max_new_tokens or self._max_tokens,
             )
         task_name = task if task in _API_PROMPTS else "ocr"
-        text, _ = self._client.chat_image(
-            _API_PROMPTS[task_name], image, max_tokens=self._max_tokens
-        )
+        prompt = _API_PROMPTS[task_name]
+        if self.context and task_name == "board":
+            prompt += _ASR_HINT + self.context
+        if self._upscale > 1.0:
+            # 板页只有 ~990×210（1080p 画面里的一块板），粉笔的细横线、下标
+            # 在 JPEG 压缩后只剩 1~2 像素；先放大再编码，模型更容易看清。
+            image = cv2.resize(image, None, fx=self._upscale, fy=self._upscale,
+                               interpolation=cv2.INTER_CUBIC)
+        text, _ = self._client.chat_image(prompt, image, max_tokens=self._max_tokens)
         return text
 
     def unload(self) -> None:
@@ -239,6 +284,41 @@ def _make_regions(
     )
 
 
+#: 书写窗之后再多取多少秒的讲话（老师常写完再讲解）
+SPEECH_PAD_AFTER_S = 30.0
+#: 每板语音上下文上限（字）：太长会稀释图像注意力，也拖慢推理
+SPEECH_MAX_CHARS = 1200
+
+
+def _board_speech(asr_path: str, boards_path: str | None) -> dict[str, str]:
+    """板名 → 该板书写期间（t_start … t_done+30s）的讲话文本。
+
+    ASR→OCR 方向的互证：板上一个看不清的「上极限」记号，老师嘴上多半
+    正好在念「上极限」。只作辨认参考，提示词里明确禁止抄进输出。
+    """
+    if not boards_path:
+        print("[warn] --asr 需要配 --boards-json 才知道每板的时间窗；已忽略")
+        return {}
+    segs = json.loads(Path(asr_path).read_text(encoding="utf-8")).get("segments", [])
+    boards = json.loads(Path(boards_path).read_text(encoding="utf-8")).get("boards", [])
+    out: dict[str, str] = {}
+    for b in boards:
+        stem = Path(str(b.get("image") or "")).stem
+        t0 = b.get("t_start")
+        t1 = b.get("t_last_change") or b.get("t_done")
+        if not stem or t1 is None:
+            continue
+        if t0 is None:  # 首页可能没有 t_start：取首次截图前 5 分钟
+            caps = [c.get("t_done") for c in b.get("captures", []) if c.get("t_done")]
+            t0 = (min(caps) if caps else t1) - 300.0
+        text = "".join(s.get("text", "") for s in segs
+                       if t0 <= float(s.get("start", 0)) <= float(t1) + SPEECH_PAD_AFTER_S
+                       and not s.get("suspect"))
+        if text:
+            out[stem] = text[:SPEECH_MAX_CHARS]
+    return out
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="whole blackboard OCR")
     ap.add_argument("images", help="one image or a directory of board images")
@@ -251,10 +331,19 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--task",
-        choices=["auto", "formula", "ocr"],
+        choices=["auto", "formula", "ocr", "board"],
         default="auto",
-        help="recognition task for each large region",
+        help="recognition task for each large region; board = 逐行转写+行内$…$（仅 API）",
     )
+    ap.add_argument("--api-model", default=None,
+                    help="API 后端：覆盖 api_config.json 的 model（模型对比用）")
+    ap.add_argument("--no-think", action="store_true",
+                    help="API 后端：关闭推理模型的思考（快 ~10×；DeepSeek 用 thinking.type=disabled）")
+    ap.add_argument("--upscale", type=float, default=1.0,
+                    help="API 后端：送图前放大倍数（板页很小，2 通常更准）")
+    ap.add_argument("--asr", default=None,
+                    help="asr.json：把该板书写期间的讲话作为辨认参考（需 --boards-json，仅 board 任务）")
+    ap.add_argument("--boards-json", default=None, help="boards.json（取每板的书写时间窗）")
     ap.add_argument(
         "--ocr-backend",
         choices=["local", "api"],
@@ -341,6 +430,9 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.mode,
                 device=args.device,
                 max_new_tokens=args.max_new_tokens,
+                upscale=args.upscale,
+                think=not args.no_think,
+                model=args.api_model,
             )
         else:
             from ocr_paddle import PaddleOCRVL
@@ -349,6 +441,11 @@ def main(argv: list[str] | None = None) -> int:
                 device=args.device,
                 max_new_tokens=args.max_new_tokens,
             )
+
+    if args.task == "board" and args.ocr_backend != "api":
+        print("[warn] board 任务只有 API 提示词；本地后端退回 ocr 任务")
+        args.task = "ocr"
+    speech = _board_speech(args.asr, args.boards_json) if args.asr else {}
 
     started = time.time()
     all_ok = True
@@ -360,6 +457,8 @@ def main(argv: list[str] | None = None) -> int:
                 all_ok = False
                 continue
             t0 = time.time()
+            if isinstance(model, APIBoardModel):
+                model.context = speech.get(path.stem, "")
             regions, spotting_raw = _make_regions(
                 image,
                 mode=args.mode,

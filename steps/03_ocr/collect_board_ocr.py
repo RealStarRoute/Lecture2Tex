@@ -32,6 +32,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="汇总 board_ocr/*.board_ocr.json → ocr.json")
     ap.add_argument("workdir", type=Path, help="工作目录（含 boards.json 与 board_ocr/）")
     ap.add_argument("--out", type=Path, default=None, help="默认 <workdir>/ocr.json")
+    ap.add_argument("--ocr-dir", type=Path, default=None,
+                    help="逐板结果目录，默认 <workdir>/board_ocr（首轮 OCR 用 board_ocr_pass1）")
     args = ap.parse_args(argv)
 
     d = args.workdir
@@ -40,9 +42,10 @@ def main(argv=None) -> int:
     boards = json.loads((d / "boards.json").read_text(encoding="utf-8"))["boards"]
     by_image = {b["image"]: b for b in boards}
 
-    ocr_files = sorted((d / "board_ocr").glob("*.board_ocr.json"))
+    ocr_dir = args.ocr_dir or (d / "board_ocr")
+    ocr_files = sorted(ocr_dir.glob("*.board_ocr.json"))
     if not ocr_files:
-        print(f"  ⚠️ {d}/board_ocr/ 里没有 *.board_ocr.json —— 先跑第③步 board_ocr.py",
+        print(f"  ⚠️ {ocr_dir}/ 里没有 *.board_ocr.json —— 先跑第③步 board_ocr.py",
               file=sys.stderr)
         return 2
 

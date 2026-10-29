@@ -14,6 +14,9 @@ from board_regions import BoardRegion, enhance_board
 
 _FENCE_RE = re.compile(r"^```(?:latex|tex|math)?\s*|\s*```$", re.I)
 _LOC_RE = re.compile(r"<\|LOC_\d+\|>")
+_CHATTER_RE = re.compile(
+    r"^(?:\\text\{)?\s*(?:以下是|下面是|这是|图中|图片中|Here is|Here's|Below is)"
+    r".{0,60}[:：]\s*\}?\s*$", re.I)
 # 同一 LaTeX 宏连续出现 6 次以上：模型在复杂区域上的重复崩坏（如 \cdots ×24）。
 _REPEAT_RE = re.compile(r"(?:(\\cdots|\\vdots|\\ldots|\\dots|\\ddots|\\\\)\s*){6,}")
 _ARRAY_BEGIN_RE = re.compile(r"\\begin\{array\}\{([^{}]*)\}")
@@ -67,6 +70,11 @@ def clean_text(text: str | None) -> str:
     for prefix in ("Formula Recognition:", "OCR:", "公式识别:"):
         if value.startswith(prefix):
             value = value[len(prefix) :].strip()
+    # 对话式模型的开场白（实测 DeepSeek：「\text{以下是图片中数学公式对应的} LaTeX
+    # \text{代码：}」）——不删就原样进讲义正文。只认首行、以冒号结尾。
+    first, _, rest = value.partition("\n")
+    if _CHATTER_RE.match(first.strip()):
+        value = rest.strip()
     return value
 
 
@@ -165,6 +173,38 @@ def _widen_spec(spec: str, needed: int) -> str:
     kinds = [c for c in spec if c in "clr"]
     fill = kinds[-1] if kinds else "c"
     return spec + fill * (needed - have)
+
+
+_PREAMBLE_RE = re.compile(
+    r"\\documentclass(?:\[[^\]]*\])?\{[^}]*\}|\\usepackage(?:\[[^\]]*\])?\{[^}]*\}"
+    r"|\\(?:begin|end)\{document\}"
+)
+
+
+def clean_board_text(text: str | None) -> str:
+    r"""``board`` 任务（逐行转写、行内 ``$…$``）的输出清洗。
+
+    与 :func:`repair_latex` 不同，这里**不**把汉字包进 ``\text{}``——
+    board 格式里汉字本来就在数学模式之外。只做三件事：
+
+    1. 去掉模型偶尔吐出的文档导言（实测 data/1 有一块板整段带着
+       ``\documentclass{article}\begin{document}``）和代码块围栏；
+    2. 行间数学 ``\[…\]`` / ``$$…$$`` / ``\(…\)`` 统一成行内 ``$…$``
+       （⑥ 把每条板书放进 ``\item``，只能用行内数学）；
+    3. 去掉空行首尾空白，保留行结构（⑤ 按行拆证据）。
+    """
+
+    value = clean_text(text)
+    value = _PREAMBLE_RE.sub("", value)
+    value = re.sub(r"\$\$(.+?)\$\$", r"$\1$", value, flags=re.S)
+    value = re.sub(r"\\\[(.+?)\\\]", r"$\1$", value, flags=re.S)
+    value = re.sub(r"\\\((.+?)\\\)", r"$\1$", value, flags=re.S)
+    lines = [ln.strip() for ln in value.splitlines()]
+    out: list[str] = []
+    for ln in lines:  # 连续空行折成一个（左右栏分隔）
+        if ln or (out and out[-1]):
+            out.append(ln)
+    return "\n".join(out).strip()
 
 
 def _strip_inline_math_delims(text: str) -> str:
@@ -387,15 +427,15 @@ def recognize_region(
         attempts += 1
         try:
             text = model.recognize(pixels, task=task_name)
-            candidates.append(
-                RecognitionCandidate(task_name, repair_latex(clean_text(text)), variant=variant)
-            )
+            cleaned = (clean_board_text(text) if task_name == "board"
+                       else repair_latex(clean_text(text)))
+            candidates.append(RecognitionCandidate(task_name, cleaned, variant=variant))
         except Exception as exc:  # model failure is recorded per region
             candidates.append(
                 RecognitionCandidate(task_name, "", variant=variant, error=f"{type(exc).__name__}: {exc}")
             )
 
-    if task not in {"auto", "formula", "ocr"}:
+    if task not in {"auto", "formula", "ocr", "board"}:
         raise ValueError(f"unsupported board recognition task: {task!r}")
     first = "formula" if task == "auto" else task
     run(first, crop, "original")
@@ -426,7 +466,8 @@ def recognize_region(
     if verbose and best is not None:
         print(f"    {region.region_id} {best.task}/{best.variant}: {best.text[:100]}")
 
-    selected = clean_text(best.text) if best else ""
+    selected = (best.text if best and best.task == "board"
+                else clean_text(best.text) if best else "")
     diag = latex_diagnostics(selected)
     return {
         "id": region.region_id,

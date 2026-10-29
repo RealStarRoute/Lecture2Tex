@@ -63,11 +63,14 @@ def _errors_from_log(log: Path, limit: int = 10) -> list[str]:
     return bad[:limit]
 
 
-_ERR_LINE = re.compile(r"\.tex:(\d+):|^l\.(\d+)")
+# 只认**错误**：tectonic 把警告也写成 ``warning: notes.tex:90: Underfull \hbox``，
+# 原来的 ``\.tex:(\d+):`` 连警告一起抓，autoheal 每轮把一批只是排版不满的行
+# （节标题、空行）注释掉——data/1 实测 1 处真错误带走了 13 行，含 3 个 \section。
+_ERR_LINE = re.compile(r"^error: .*?\.tex:(\d+):|^l\.(\d+)")
 
 
 def _bad_lines(output: str) -> list[int]:
-    """从 tectonic/XeTeX 输出里抠出出错的行号。"""
+    """从 tectonic/XeTeX 输出里抠出出错的行号（只要错误，不要警告）。"""
     nums: list[int] = []
     for line in (output or "").splitlines():
         m = _ERR_LINE.search(line)

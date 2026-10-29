@@ -69,7 +69,7 @@ def find_tectonic() -> str:
 # 档1 的 build_tex.py 是上一个流程（07_tier1_tex），跨文件夹 import。
 sys.path.insert(0, str(HERE))
 from build_tex import (  # noqa: E402
-    assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
+    _esc_text, assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
 )
 from build_tex_boards import (  # noqa: E402
     TS_MACROS, _fuse_block_tex, assign_board_segments, block_anchor_line,
@@ -77,6 +77,7 @@ from build_tex_boards import (  # noqa: E402
     fmt_span, load_board_rows, row_tex, section_time_line, split_long_rows,
     tstamp,
 )
+from plan import replan as replan_sections  # noqa: E402
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Prompt —— 全部放在外部文件里，改 prompt 不用碰代码
@@ -223,6 +224,18 @@ def _context_block(seg: dict) -> str:
     if notation:
         top = "、".join("%s×%d" % (r["cmd"], r["count"]) for r in notation[:15])
         parts.append("【本讲已用记号】%s —— 沿用同一记号，不要自造同义写法。" % top)
+    figs = seg.get("figures") or []
+    if figs:
+        rows = []
+        for k, g in enumerate(figs, 1):
+            row = "%%%%FIG%d%%%%  → 图 %s：%s" % (k, g.get("_n", k), g.get("text") or "板书手绘图")
+            if g.get("anchor_text"):
+                row += "（画在这行旁边：%s）" % g["anchor_text"]
+            rows.append(row)
+        parts.append("【插图】本节有 %d 幅老师手绘的图，由程序排版。请在正文里**最合适的位置**"
+                     "（一般是它所配的那道例题/那句话之后）单独一行写下占位符，每个恰好一次；"
+                     "正文可以写「如图 N 所示」，但不要自己写 \\includegraphics，"
+                     "也不要凭想象描述图里没说明的细节：\n%s" % (len(figs), "\n".join(rows)))
     parts.append("【本节收尾】正文最后另起一段写 `\\paragraph{本节小结}` 加 2~3 句概括，"
                  "讲清本节讲了什么、结论是什么，不要写废话。")
     return ("\n\n" + "\n".join(parts)) if parts else ""
@@ -403,6 +416,9 @@ def _looks_bare_latex(line: str) -> bool:
     if "\\[" in st or "$$" in st or "\\]" in st:
         return False
     outside = re.sub(r"\$[^$]*\$", "", st)
+    # 正文里的文本命令是合法的（「定义它的\\textbf{部分和}为…」被当碎片丢过）
+    outside = re.sub(r"\\(?:textbf|emph|textit|underline|ref|eqref|cite)\{[^{}$\\]*\}",
+                     "", outside)
     if "\\" not in outside:
         return False
     return bool(_MATHY.search(outside) or _BARE_LATEX_HINT.search(outside))
@@ -411,15 +427,69 @@ def _looks_bare_latex(line: str) -> bool:
 _STRAY_DELIM_LINE = re.compile(r"^\s*(?:\$\$|\\\[|\\\])\s*$")
 
 
+def display_math_mask(lines: list[str]) -> list[bool]:
+    r"""逐行标出「属于行间公式」的行（含定界符行本身）。
+
+    认 ``\[ … \]`` 与 ``$$ … $$``，单行或跨多行都认；没配上对的定界符**不算**
+    （留给 drop_stray_delims 删）。模型写行间公式最自然的格式就是定界符各占一行：
+
+        \[
+        |a_m-a_n|<1.
+        \]
+
+    原来的守卫把单独成行的 ``\[``/``\]`` 一律当「悬空定界符」删掉，公式本体
+    变成裸行，再被当成「板书 latex 碎片」丢弃或直接编译报错——data/1 用
+    DeepSeek-V4.1-Flash 写的「Cauchy 列必有界」证明 5 个行间公式全军覆没
+    （2026-10-28 实测，⑦ autoheal 随后还把节标题注释掉了）。
+    """
+    mask = [False] * len(lines)
+    i = 0
+    n = len(lines)
+    while i < n:
+        st = lines[i].strip()
+        opener = None
+        if st.startswith("\\["):
+            opener, closer = "\\[", "\\]"
+        elif st.startswith("$$"):
+            opener, closer = "$$", "$$"
+        if opener is None:
+            i += 1
+            continue
+        rest = st[len(opener):]
+        if closer in rest:                       # 单行 \[ … \]
+            mask[i] = True
+            i += 1
+            continue
+        j = i + 1
+        while j < n and closer not in lines[j]:
+            # 中途撞上节标题/证明边界：说明开定界符是悬空的，不是一对
+            if lines[j].lstrip().startswith(("\\section", "\\begin{proof}",
+                                             "\\end{proof}", "\\paragraph")):
+                break
+            j += 1
+        if j < n and closer in lines[j] and not lines[j].lstrip().startswith(
+                ("\\section", "\\paragraph")):
+            for k in range(i, j + 1):
+                mask[k] = True
+            i = j + 1
+        else:
+            i += 1                               # 悬空的开定界符：不标
+    return mask
+
+
 def drop_stray_delims(t: str) -> str:
-    r"""删掉**单独占一行**的 `$$` / `\[` / `\]`。
+    r"""删掉**没配上对**、单独占一行的 `$$` / `\[` / `\]`。
 
     实测模型会写：`$$` 换行 内容 换行 `$$`；一旦内容被守卫收进 adjustbox，
-    那个孤立的 `$$` 就悬空了 → "Missing $ inserted"。
+    那个孤立的 `$$` 就悬空了 → "Missing $ inserted"。配成对的行间公式
+    （display_math_mask）原样保留。
     """
     if not t:
         return t
-    return "\n".join(ln for ln in t.split("\n") if not _STRAY_DELIM_LINE.match(ln))
+    lines = t.split("\n")
+    mask = display_math_mask(lines)
+    return "\n".join(ln for ln, m in zip(lines, mask)
+                     if m or not _STRAY_DELIM_LINE.match(ln))
 
 
 _MATH_SYMS = ("varepsilon", "epsilon", "leq", "geq", "neq", "notin", "forall",
@@ -476,6 +546,7 @@ def fix_bare_latex(t: str) -> str:
     if not t:
         return t
     lines = drop_stray_delims(t).split("\n")
+    in_display = display_math_mask(lines)
     out: list[str] = []
     dropped = 0
     math_depth = 0
@@ -487,13 +558,13 @@ def fix_bare_latex(t: str) -> str:
             out.append("%% [已省略 %d 行无法排版的板书 latex 碎片]" % dropped)
             dropped = 0
 
-    for ln in lines:
+    for ln, disp in zip(lines, in_display):
         st = ln.strip()
         opening = any(st.startswith("\\begin{%s}" % e) for e in _MATH_ENVS)
         closing = any(st.startswith("\\end{%s}" % e) for e in _MATH_ENVS)
         in_box = box_depth > 0 or "\\adjustbox{" in ln
-        if (math_depth == 0 and box_depth == 0 and not opening and not closing
-                and not in_box and _looks_bare_latex(ln)):
+        if (not disp and math_depth == 0 and box_depth == 0 and not opening
+                and not closing and not in_box and _looks_bare_latex(ln)):
             dropped += 1
             continue
         _flush()
@@ -530,36 +601,36 @@ def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "copy") -> s
     anchor = "tsline-%s" % seg.get("label")
     lines = txt.split("\n")
 
+    in_display = display_math_mask(lines)
+
+    counted = {"n": 0}
+
     def _scan(mark_sentences: bool):
         out: list[str] = []
-        in_math = False
         depth = 0
-        for ln in lines:
+        for ln, disp in zip(lines, in_display):
             st = ln.strip()
             opening = st.startswith("\\begin{")
             closing = st.startswith("\\end{")
-            if not opening and not closing and st.endswith("\\]"):
-                in_math = False
-            countable = not (in_math or depth > 0 or not st
+            countable = not (disp or depth > 0 or not st or st.startswith("$$")
                              or st.startswith(_LINE_SKIP) or _looks_bare_latex(st))
-            if countable and mark_sentences:
+            if countable:
                 parts = [x for x in _SENT_SPLIT.split(ln) if x.strip()]
+                counted["n"] += len(parts)
+            if countable and mark_sentences:
                 out.append(" ".join(_mark(p.strip()) for p in parts))
             else:
                 out.append(ln)
-            if st.startswith("\\[") or st == "$$":
-                in_math = True
             if opening:
                 depth += 1
             elif closing:
                 depth = max(0, depth - 1)
         return out
 
-    def _count() -> int:
-        return sum(len([x for x in _SENT_SPLIT.split(ln) if x.strip()])
-                   for ln in _scan(False))
-
-    total = _count()
+    # 分母只数会被打标记的句子（原来把公式行、环境内部也数进去，
+    # 时间被压到本节前半段：data/1 实测整节标记全是同一个时刻）
+    _scan(False)
+    total = counted["n"]
     if not total:
         return txt
     state = {"k": 0}
@@ -587,7 +658,10 @@ def strip_fillers(t: str) -> str:
         return t
     out = t
     for w in _FILLER_WORDS:
-        out = re.sub(r"(?<=[\u4e00-\u9fff，,；;：:])[，,]?\s*" + re.escape(w) +
+        # 「也就是说 / 这就是说」是书面语，不是口头禅：只删光秃秃的「就是说」
+        # （data/1 实测「也就是说，级数的收敛性…」被删成「也，级数的收敛性…」）
+        guard = r"(?<![也这那])" if w == "就是说" else ""
+        out = re.sub(r"(?<=[\u4e00-\u9fff，,；;：:])[，,]?\s*" + guard + re.escape(w) +
                      r"\s*(?=[，。；：！？,.;、])", "", out)
         out = re.sub(r"(?:^|(?<=[。！？\n]))\s*" + re.escape(w) + r"[，,、]?\s*", "", out,
                      flags=re.M)
@@ -662,6 +736,18 @@ def sanitize_section_titles(t: str) -> str:
     return _SEC_RE.sub(_fix, t)
 
 
+_HEADING_RE = re.compile(r"\\section\*?\{(?:[^{}]|\{[^{}]*\})*\}[^\n]*\n?")
+
+
+def place_after_heading(body: str, line: str) -> str:
+    """把 ``line`` 插到本节第一个 ``\\section{…}`` 之后；没有标题（封面节）就放最前。"""
+    m = _HEADING_RE.search(body)
+    if not m:
+        return line + "\n" + body
+    head = body[:m.end()].rstrip("\n")
+    return head + "\n" + line + "\n" + body[m.end():].lstrip("\n")
+
+
 def strip_fences(t: str) -> str:
     r"""模型爱用 markdown 代码围栏把 LaTeX 包起来，去掉。
 
@@ -728,15 +814,50 @@ def sanitize_llm_commands(t: str) -> str:
     """
 
     def _fix(m: re.Match) -> str:
-        cmd = m.group(1)
-        return ("\\" + cmd) if cmd in _TEX_COMMANDS else cmd
+        if m.group(1) is None:                 # 一个完整的命令名，原样保留
+            return m.group(0)
+        word, cmd = m.group(1), m.group(2)
+        return word + (("\\" + cmd) if cmd in _TEX_COMMANDS else cmd)
 
-    return re.sub(r"(?<=[A-Za-z])\\([A-Za-z]+)", _fix, t)
+    # 先整段吃掉 \命令名：旧写法只看「反斜杠前是字母」，把 \subseteq\bigcup 里
+    # subseteq 的 q 当成普通单词，删成 \subseteqbigcup（data/2 整课实测，⑦ autoheal 掉一行公式）
+    return re.sub(r"\\[A-Za-z]+|([A-Za-z]+)\\([A-Za-z]+)", _fix, t)
+
+
+_CANON_DROP = re.compile(
+    r"\\(?:quad|qquad|left|right|limits|displaystyle|textstyle|[,;:!]|big|Big)(?![A-Za-z])")
+_CANON_SYN = ((r"\leqslant", r"\le"), (r"\leq", r"\le"), (r"\geqslant", r"\ge"),
+              (r"\geq", r"\ge"), (r"\ldots", r"\cdots"), (r"\dots", r"\cdots"),
+              (r"\rightarrow", r"\to"), (r"\dfrac", r"\frac"), (r"\tfrac", r"\frac"))
 
 
 def _canon_tex(s: str) -> str:
-    return re.sub(r"\s+", "", s).replace("$", "").replace(r"\[", "").replace(
-        r"\]", "").replace(r"\(", "").replace(r"\)", "")
+    """比较「这条公式模型写了没有」用的骨架。
+
+    只去定界符和空白不够：模型把板书的 ``|a_n| \\leq M, \\forall n\\geq 1`` 写成
+    ``|a_n|\\leq M,\\quad \\forall n\\geq 1.``，就被判成「漏了」再补录一遍
+    （data/1 实测本节小结后面挂着一行重复公式）。
+    """
+    # 先换同义命令、去排版命令，再去空白：反过来 `\\leq M` 会粘成 `\\leqM`
+    s = _CANON_DROP.sub("", s)
+    for a, b in _CANON_SYN:
+        s = re.sub(re.escape(a) + r"(?![A-Za-z])", b.replace("\\", "\\\\"), s)
+    s = re.sub(r"\s+", "", s)
+    for a in (r"\[", r"\]", r"\(", r"\)", "$", "{", "}"):
+        s = s.replace(a, "")
+    return s.strip(".,;:，。；：")
+
+
+def _is_prose_block(raw: str) -> bool:
+    """整段文字（多行 \\text{…} 或 verbatim 包着的整板转写）不是「公式」，不补录。
+
+    旧格式的整板 OCR 一块就是半块板（data/2：五行 \\text 拼成一个 array），
+    补录会把整段原文用小字号贴在节末，跟模型写好的正文重复。
+    """
+    if "\\begin{verbatim}" in raw:
+        return True
+    n_text = raw.count("\\text")
+    return n_text >= 3 or (n_text >= 2 and raw.count("\n") >= 2)
 
 
 def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
@@ -747,11 +868,18 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
         if not r.get("is_latex"):
             continue
         raw = str(r.get("text") or "").strip()
+        if _is_prose_block(raw):
+            continue
         core = _canon_tex(raw)
         if core and core not in body:
             missing.append(raw)
     if not missing:
         return txt, 0
+    # 补录放在「本节小结」之前：挂在小结后面读起来像小结的一部分
+    tail = ""
+    m = re.search(r"\n?\\paragraph\{本节小结\}", txt)
+    if m:
+        txt, tail = txt[:m.start()], txt[m.start():]
     out = txt.rstrip() + "\n\n% [档2 公式补录：模型输出缺失以下板书公式]\n"
     skipped = 0
     for raw in missing:
@@ -807,7 +935,80 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
         out += rendered + "\n"
     if skipped:
         print(f"  ℹ️ 补录时跳过 {skipped} 个无法编译的板书公式（成品不塞 latex 源码）")
+    if tail:
+        out = out.rstrip() + "\n\n" + tail.lstrip("\n")
     return out, len(missing) - skipped
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 插图：模型在正文里留 %%FIGk%% 占位，代码换成图（没留的补在本节小结之前）
+# ═══════════════════════════════════════════════════════════════════════════
+FIG_MARK = re.compile(r"%%FIG(\d+)%%")
+
+
+def figure_tex(g: dict, base: Path) -> str:
+    """一幅板书手绘图 → TeX。优先用 ④c 的矢量重描图（剔掉了正文、统一笔宽），
+    其次 ④b 的白底纸面图，最后原裁片；有过了复核的 TikZ 重绘时与原图并排
+    （重绘只作参考，永远不替代原图）。"""
+    img = g.get("image_vec") or g.get("image_clean") or g["image"]
+    tikz = ""
+    if g.get("tikz"):
+        p = base / str(g["tikz"])
+        if p.is_file():
+            # 空行在 \resizebox 参数里会变成 \par 报错
+            tikz = "\n".join(ln for ln in p.read_text(encoding="utf-8").splitlines()
+                             if ln.strip())
+    cap = ocrmix_to_tex(g.get("text") or "")
+    t = g.get("t")
+    if isinstance(t, (int, float)):
+        cap = (cap + " " + tstamp(fmt_clock(t), "图 · %s · %s"
+                                  % (fmt_span(t, t), g.get("src") or "figure"))).strip()
+    head = "图 %s" % g["_n"] if g.get("_n") else "图"
+    out = ["", "\\begin{center}"]
+    if tikz:
+        out += ["\\begin{minipage}[c]{.46\\linewidth}\\centering",
+                "\\includegraphics[width=\\linewidth,height=.28\\textheight,"
+                "keepaspectratio]{%s}\\\\[1pt]{\\footnotesize\\color{gray}板书原图}" % img,
+                "\\end{minipage}\\hfill",
+                "\\begin{minipage}[c]{.46\\linewidth}\\centering",
+                "\\resizebox{\\linewidth}{!}{%s}\\\\[1pt]"
+                "{\\footnotesize\\color{gray}按原图重绘，仅供参考}" % tikz,
+                "\\end{minipage}"]
+    else:
+        # 纸面图放大过 4 倍，宽给到 .6 行宽就够清楚；矮胖的数轴图按高度不会撑满页面
+        out.append("\\includegraphics[width=.55\\linewidth,height=.22\\textheight,"
+                   "keepaspectratio]{%s}" % img)
+    out.append("\\\\[2pt]{\\small\\textbf{%s}\\quad %s}" % (head, cap))
+    out.append("\\end{center}")
+    out.append("")
+    return "\n".join(out)
+
+
+def insert_figures(txt: str, figs: list[dict], base: Path) -> tuple[str, int]:
+    """把正文里的 %%FIGk%% 换成图；返回 (正文, 按占位放进去的图数)。
+
+    没留占位（或编号写错）的图补在「本节小结」之前；同一编号写了两次只认第一次。
+    """
+    if not figs:
+        return FIG_MARK.sub("", txt), 0
+    used: set[int] = set()
+
+    def _sub(m):
+        k = int(m.group(1))
+        if 1 <= k <= len(figs) and k not in used:
+            used.add(k)
+            return figure_tex(figs[k - 1], base)
+        return ""
+
+    txt = FIG_MARK.sub(_sub, txt)
+    rest = [figure_tex(g, base) for k, g in enumerate(figs, 1) if k not in used]
+    if rest:
+        tail = ""
+        m = re.search(r"\n?\\paragraph\{本节小结\}", txt)
+        if m:
+            txt, tail = txt[:m.start()], txt[m.start():]
+        txt = txt.rstrip() + "\n" + "\n".join(rest) + ("\n" + tail.lstrip("\n") if tail else "")
+    return txt, len(used)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -835,6 +1036,9 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \newtheorem{proposition}{命题}[section]
 \newtheorem{example}{例}[section]
 \newtheorem{remark}{注}[section]
+\newtheorem{exercise}{练习}[section]
+\newtheorem{problem}{问题}[section]
+\newtheorem{claim}{断言}[section]
 \title{%(title)s}
 \author{%(author)s}
 \date{}
@@ -955,7 +1159,12 @@ def load_segments_tier1(path_or_doc):
                 # ⑥ 插进来的图：档2 不交给模型改写（改写只会丢图/改错路径），
                 # 由代码在节末原样排出来。
                 figures.append({"image": str(b["image"]), "text": text,
-                                "t": b.get("t"), "src": b.get("src", "")})
+                                "t": b.get("t"), "src": b.get("src", ""),
+                                # ④b 精修：白底纸面图 / TikZ 重绘 / 所配板书行
+                                "image_clean": b.get("image_clean"),
+                                "image_vec": b.get("image_vec"),
+                                "tikz": b.get("tikz"),
+                                "anchor_text": b.get("anchor_text")})
                 continue
             if kind == "speech":
                 t = b.get("t")
@@ -993,9 +1202,15 @@ def load_segments_tier1(path_or_doc):
 
 
 def load_segments_fuse(fuse_path):
-    """⑦ 的正式入口：直接吃 ⑤ 的 fuse.json（不要求先落 tier1.json）。"""
-    p = Path(fuse_path)
-    fuse = json.loads(p.read_text(encoding="utf-8"))
+    """⑦ 的正式入口：直接吃 ⑤ 的 fuse.json（不要求先落 tier1.json）。
+
+    ``fuse_path`` 也可以是内存里的 fuse 文档（plan.replan 重新分节后的版本）。
+    """
+    if isinstance(fuse_path, dict):
+        fuse, p = fuse_path, "fuse.json（重新分节）"
+    else:
+        p = Path(fuse_path)
+        fuse = json.loads(p.read_text(encoding="utf-8"))
     sections = fuse.get("sections") or []
     if not sections:
         raise SystemExit("❌ %s 里没有 sections" % p)
@@ -1028,6 +1243,15 @@ def _fallback_section_tex(seg: dict, verify: bool = True) -> str:
     return "\n\n".join(parts)
 
 
+def _engine_label(args) -> str:
+    """页脚出处里的「谁写的」：模型名 + 本地/云端（只用 ASCII，见 provenance_line）。"""
+    host = re.sub(r"^https?://", "", str(args.api or "")).split("/", 1)[0]
+    where = "local" if host.startswith(("127.0.0.1", "localhost")) else "cloud " + host
+    # 页脚原样进 TeX：只留不会触发 TeX 特殊含义的字符（_ # % & 都会炸）
+    name = re.sub(r"[^A-Za-z0-9.:+-]", "-", str(args.model or "?"))
+    return "LLM %s (%s)" % (name, where)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="⑦ JSON to TeX：fuse.json → 带可点击时间戳的 notes.tex（调用 API）")
@@ -1041,8 +1265,10 @@ def main(argv=None) -> int:
     ap.add_argument("--no-llm", action="store_true",
                     help="不调 API，直接用确定性构建出 notes.tex（离线/调试）")
     ap.add_argument("--api", default="http://127.0.0.1:8080/v1",
-                    help="OpenAI 兼容接口的基地址")
-    ap.add_argument("--model", default="qwen3-8b")
+                    help="OpenAI 兼容接口的基地址；写 shared 则与 ③/⑤ 共用 "
+                         "steps/03_ocr/api_config.json（地址、密钥、模型）")
+    ap.add_argument("--model", default=None,
+                    help="默认：本地 qwen3-8b；--api shared 时取 api_config.json 的模型")
     ap.add_argument("--api-key", default=None,
                     help="云端 Bearer key；默认读 TIER2_API_KEY / OPENAI_API_KEY"
                          "（本地 llama-server 不用给）")
@@ -1064,12 +1290,27 @@ def main(argv=None) -> int:
                     help="已废弃：编译归 ⑧ tex_to_pdf（这里只提示）")
     ap.add_argument("--no-repair-formulas", action="store_true",
                     help="不补录 LLM 漏写的板书公式（默认会补）")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="逐节写稿并发数（默认：云端 6、本地 1）")
+    ap.add_argument("--no-plan", action="store_true",
+                    help="不重新分节，沿用 ⑤ fuse.json 的分节（一块板页一节）")
+    ap.add_argument("--plan-model", default=None,
+                    help="重新分节用的模型（默认同 --model）")
     ap.add_argument("--mark-mode", choices=("link", "copy"), default="copy",
                     help="句级时间戳形态：copy=点正文整句即把时间戳复制到剪贴板（默认）；"
                          "link=整句内部超链接跳到本节时间行（任何阅读器可用）")
     args = ap.parse_args(argv)
     _api_key = (args.api_key or os.environ.get("TIER2_API_KEY")
                 or os.environ.get("OPENAI_API_KEY"))
+    if args.api == "shared":
+        # 与 ③ OCR、⑤ 互证同一份配置；密钥不走命令行（ps 里看得见）
+        sys.path.insert(0, str(ROOT / "steps" / "03_ocr"))
+        from api_base import load_api_config
+        _cfg = load_api_config()
+        args.api = str(_cfg["base_url"])
+        _api_key = args.api_key or str(_cfg.get("api_key") or "")
+        args.model = args.model or str(_cfg.get("model") or "")
+    args.model = args.model or "qwen3-8b"
 
     d = Path(args.data_dir)
     cuts = None
@@ -1078,6 +1319,7 @@ def main(argv=None) -> int:
 
     fuse_doc = None
     tier1_doc = None
+    _lecture_title = None          # 通读分节时模型从板书上认出的本讲标题
     if args.tier1:
         tier1_path = Path(args.tier1)
         segs, asr = load_segments_tier1(tier1_path)
@@ -1087,10 +1329,26 @@ def main(argv=None) -> int:
         fuse_path = Path(args.fuse) if args.fuse else (d / "fuse.json")
         if fuse_path.exists() and not args.boards:
             segs, asr, tier1_doc, fuse_doc = load_segments_fuse(fuse_path)
+            print("输入   : %s（⑤ 互证成品）" % fuse_path)
+            # 先通读全课、按教学逻辑重新分节（plan.py）；失败则沿用 ⑤ 的分节
+            if not (args.no_llm or args.no_plan or args.show_prompt or args.dry_run):
+                print("分节   : 通读全课，按教学逻辑重新分节（%s）…"
+                      % (args.plan_model or args.model))
+                _pm = args.plan_model or args.model
+
+                def _plan_chat(system: str, user: str) -> str:
+                    txt, _u = chat(args.api, _pm, system, user, max_tokens=8192,
+                                   temperature=0.0, api_key=_api_key)
+                    return txt
+                _new, _audit = replan_sections(fuse_doc, _plan_chat)
+                (d / "plan.json").write_text(
+                    json.dumps(_audit, ensure_ascii=False, indent=2), encoding="utf-8")
+                if _new is not fuse_doc:
+                    segs, asr, tier1_doc, _ = load_segments_fuse(_new)
+                    _lecture_title = (_new.get("meta") or {}).get("lecture_title")
             # 中间快照：07 的调试/评测仍可以看 tier1.json，但**不再是必需输入**
             (d / "tier1.json").write_text(
                 json.dumps(tier1_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-            print("输入   : %s（⑤ 互证成品）" % fuse_path)
         elif args.boards:
             segs, asr = load_segments_boards(args.data_dir, cuts=cuts)
             print("输入   : 旧板级路径（boards.json + board_ocr/）")
@@ -1099,8 +1357,12 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
 
-    title = args.title or "高等数学讲义（%s）" % d.name
-    title = ocrmix_to_tex(title)
+    if args.title or _lecture_title:
+        title = ocrmix_to_tex(args.title or _lecture_title)
+    else:
+        # 目录名是纯文本：交给 ocrmix_to_tex 会把 "1_off" 当公式（$1_off$ → 下标 o、
+        # 17pt 数学字体 cmr17 —— 断网时 tectonic 缓存里正好没有，整本编译失败）
+        title = "高等数学讲义（%s）" % _esc_text(d.name)
     out = Path(args.out) if args.out else (d / "notes.tex")
 
     # --no-llm：完全确定性出稿（不需要 8080）。时间戳同样可点。
@@ -1145,11 +1407,11 @@ def main(argv=None) -> int:
 
     bodies: list[tuple[dict, str]] = []
     empty_segs: list[int] = []
-    for seg in segs:
-        prompt = build_prompt(seg, asr["segments"], user_template)
-        (raw_dir / ("seg_%02d.prompt.txt" % seg["label"])).write_text(
-            prompt, encoding="utf-8")
-        if args.dry_run:
+    if args.dry_run:
+        for seg in segs:
+            prompt = build_prompt(seg, asr["segments"], user_template)
+            (raw_dir / ("seg_%02d.prompt.txt" % seg["label"])).write_text(
+                prompt, encoding="utf-8")
             print("\n" + "─" * 70)
             print("片段 %d  t=%.0f--%.0fs  (%d 行板书)"
                   % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])))
@@ -1158,67 +1420,87 @@ def main(argv=None) -> int:
             if len(prompt) > 1500:
                 print("…（prompt 共 %d 字，完整版见 %s）"
                       % (len(prompt), raw_dir / ("seg_%02d.prompt.txt" % seg["label"])))
-            continue
+        return 0
+
+    def _write_one(seg: dict) -> tuple[str, list[str], bool]:
+        """写一节：返回 (正文, 日志行, 是否空输出)。日志攒起来按节序打印。"""
+        log: list[str] = []
+        prompt = build_prompt(seg, asr["segments"], user_template)
+        (raw_dir / ("seg_%02d.prompt.txt" % seg["label"])).write_text(
+            prompt, encoding="utf-8")
         t0 = time.time()
-        print("\n片段 %d  t=%.0f--%.0fs  (%d 行板书) 生成中…"
-              % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])), flush=True)
+        log.append("\n片段 %d  t=%.0f--%.0fs  (%d 行板书)"
+                   % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])))
         try:
             txt, usage = chat(args.api, args.model, system, prompt,
                               max_tokens=args.max_tokens,
                               temperature=args.temperature,
                               api_key=_api_key)
         except Exception as exc:                       # noqa: BLE001
-            print("      ❌ API 失败：%s；本节改用确定性兜底" % exc)
-            bodies.append((seg, _fallback_section_tex(seg)))
-            continue
+            log.append("      ❌ API 失败：%s；本节改用确定性兜底" % exc)
+            return _fallback_section_tex(seg), log, False
+        # 模型裸输出另存一份：seg_XX.tex 是后处理之后的，守卫删错东西时没法对照
+        (raw_dir / ("seg_%02d.raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         txt = strip_fences(txt)
         txt = sanitize_llm_commands(txt)
         txt = sanitize_section_titles(txt)
         # 字形替换 → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
         txt = fix_bare_latex(strip_fillers(
             sanitize_stray_ampersands(fix_glyphs(txt))))
-        if seg.get("figures"):
-            _parts = []
-            for _g in seg["figures"]:
-                _cap = ocrmix_to_tex(_g.get("text") or "")
-                _t = _g.get("t")
-                if isinstance(_t, (int, float)):
-                    _cap = (_cap + " " + tstamp(
-                        fmt_clock(_t),
-                        "图 · %s · %s" % (fmt_span(_t, _t), _g.get("src") or "figure")))
-                _parts.append("\\begin{center}")
-                _parts.append(
-                    "\\includegraphics[width=.78\\linewidth,"
-                    "height=.42\\textheight,keepaspectratio]{%s}" % _g["image"])
-                if _cap:
-                    _parts.append("\\\\[2pt]{\\small %s}" % _cap)
-                _parts.append("\\end{center}")
-            txt = (txt.rstrip() + "\n\n" + "\n".join(_parts)).strip()
         if not txt.strip():
-            print("      ❌ 片段 %d 返回空内容（模型拒答或接口异常），"
-                  "本节改用确定性兜底" % seg["label"])
-            bodies.append((seg, _fallback_section_tex(seg)))
-            empty_segs.append(seg["label"])
-            continue
+            log.append("      ❌ 片段 %d 返回空内容（模型拒答或接口异常），"
+                       "本节改用确定性兜底" % seg["label"])
+            return _fallback_section_tex(seg), log, True
+        txt, n_fig = insert_figures(txt, seg.get("figures") or [], d)
+        if seg.get("figures"):
+            log.append("     插图 %d 幅（按模型占位 %d 幅，其余补在节末）"
+                       % (len(seg["figures"]), n_fig))
         (raw_dir / ("seg_%02d.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         dt = time.time() - t0
         cov = coverage(seg, txt)
-        print("  ✅ %.1fs  输出 %d 字  (prompt %s tok / completion %s tok)"
-              % (dt, len(txt), usage.get("prompt_tokens"),
-                 usage.get("completion_tokens")))
+        log.append("  ✅ %.1fs  输出 %d 字  (prompt %s tok / completion %s tok)"
+                   % (dt, len(txt), usage.get("prompt_tokens"),
+                      usage.get("completion_tokens")))
         gp = cov["gram_hit"] / cov["gram_tot"] * 100 if cov["gram_tot"] else 100.0
-        print("     公式 %d/%d   中文2-gram %.0f%%%s"
-              % (cov["math_hit"], cov["math_tot"], gp,
-                 ("   公式漏: " + ", ".join(cov["math_miss"][:6]))
-                 if cov["math_miss"] else ""))
+        log.append("     公式 %d/%d   中文2-gram %.0f%%%s"
+                   % (cov["math_hit"], cov["math_tot"], gp,
+                      ("   公式漏: " + ", ".join(cov["math_miss"][:6]))
+                      if cov["math_miss"] else ""))
         if not args.no_repair_formulas:
             txt, n_rep = repair_missing_formulas(seg, txt)
             if n_rep:
-                print("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
+                log.append("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
             # 补录附在节末的板书原文也可能是裸 latex → 再过一遍守卫
             txt = fix_bare_latex(txt)
         # 一句一个时间戳（默认内部超链接；MARK_MODE=copy 则复制到剪贴板）
         txt = add_sentence_marks(txt, seg, fmt_clock, args.mark_mode)
+        return txt, log, False
+
+    # 云端各节并发写（data/1 实测串行 8 节 ~4 分钟）；本地 llama-server 单槽位、
+    # 且前缀缓存会让输出依赖调用历史（见 eval/repeat_tier2.py），保持串行。
+    # 图全篇统一编号（各节并发写，编号要先定好，模型才能写「如图 N」）
+    _n_fig = 0
+    for seg in segs:
+        for g in seg.get("figures") or []:
+            _n_fig += 1
+            g["_n"] = _n_fig
+    workers = args.workers if args.workers else (6 if _api_key else 1)
+    print("写稿   : %d 节，%d 路并发，模型 %s" % (len(segs), workers, args.model),
+          flush=True)
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_write_one, segs))
+    else:
+        results = []
+        for seg in segs:
+            results.append(_write_one(seg))
+            print("\n".join(results[-1][1]), flush=True)
+    for seg, (txt, log, empty) in zip(segs, results):
+        if workers > 1:
+            print("\n".join(log))
+        if empty:
+            empty_segs.append(seg["label"])
         bodies.append((seg, txt))
 
     if empty_segs:
@@ -1230,8 +1512,14 @@ def main(argv=None) -> int:
 
     L = [PREAMBLE % {"title": title,
                      "author": "(7) JSON to TeX：%s 生成" % args.model,   # 圈号字体里无字形
-                     "provenance": provenance_line(args.provenance),
+                     "provenance": provenance_line(args.provenance, _engine_label(args)),
                      "ts_macros": TS_MACROS}]
+    if any("\\begin{tikzpicture}" in b for _, b in bodies):
+        L[0] = L[0].replace("\\usepackage{graphicx}", "\\usepackage{graphicx}\n\\usepackage{tikz}", 1)
+    # 分节按教学逻辑重排后，节标题本身就是一份提纲：放个目录
+    if len(bodies) >= 3:
+        L.append(r"{\small\tableofcontents}\medskip")
+        L.append("")
     L.append(r"\noindent\colorbox{yellow!20}{\parbox{\dimexpr\linewidth-2\fboxsep}{"
              r"\small\textbf{时间戳用法：}蓝色时间标签点一下，会在原处展开"
              r"精确秒数、来源 id 与时间质量；再点一下收起。}}")
@@ -1240,9 +1528,9 @@ def main(argv=None) -> int:
         sec = seg.get("_section") or {}
         _chip = section_time_line(sec) if sec else ""
         if _chip:
-            L.append(_chip)
-
-
+            # 时间条放在模型写的 \section{…} **下面**：放在前面时，它排在上一节
+            # 末尾，读起来像上一节的时间（data/1 旧稿每节都这样）。
+            body = place_after_heading(body, _chip)
         L.append(body)
         L.append("")
         _anchors = block_anchor_line(sec) if sec else ""

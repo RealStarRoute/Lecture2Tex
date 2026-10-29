@@ -59,7 +59,7 @@ _TIMESTAMP = re.compile(r"^\[\s*[\d.]+\s*[-–—→]+\s*[\d.]+\]\s*", re.M)
 _STRIP = re.compile(r"[\s，。、；：？！“”‘’（）()\[\]0-9A-Za-z.\-–—]")
 
 
-def load_text(path: str | Path) -> str:
+def load_text(path: str | Path, aliases: dict[str, str] | None = None) -> str:
     """读入转写文本并去掉时间戳与标点，只留可比对的字。
 
     ⚠️ JSON 必须单独处理。`asr_whisper.py --json` 的产物里，`text` 是全文、
@@ -85,8 +85,20 @@ def load_text(path: str | Path) -> str:
                     t = str(d.get("text", ""))
             else:
                 t = raw
-            return _STRIP.sub("", _TIMESTAMP.sub("", t))
-    return _STRIP.sub("", _TIMESTAMP.sub("", raw))
+            return _clean(t, aliases)
+    return _clean(raw, aliases)
+
+
+def _clean(t: str, aliases: dict[str, str] | None) -> str:
+    """去时间戳、套别名、去标点与拉丁字母。
+
+    别名要在剥拉丁字母**之前**套：板书写 `Cauchy`、有的模型也直接输出
+    `Cauchy`，不先换成「柯西」的话它会被 `_STRIP` 整个吃掉，被算成漏听。
+    """
+    t = _TIMESTAMP.sub("", t)
+    for src, dst in (aliases or {}).items():
+        t = re.sub(re.escape(src), dst, t, flags=re.I)
+    return _STRIP.sub("", t)
 
 
 def term_recall(hyp: str, terms: dict[str, list[str]]) -> dict[str, tuple[int, int]]:
@@ -100,6 +112,30 @@ def term_recall(hyp: str, terms: dict[str, list[str]]) -> dict[str, tuple[int, i
         n_right = hyp.count(right)
         n_wrong = sum(hyp.count(w) for w in wrongs)
         out[right] = (n_right, n_right + n_wrong)
+    return out
+
+
+def term_recall_pinyin(hyp: str, terms: dict[str, list[str]]) -> dict[str, tuple[int, int]]:
+    """同上，但「总提及」按**无声调拼音**数，不依赖错法表。
+
+    为什么：错法表是照着某一个模型的错误抄的（科西/科系 是 Whisper 的错法），
+    换一个模型它会错成别的字，按错法表数分母就会把新模型的错误漏掉、
+    召回虚高。按拼音数则对任何模型同口径：凡是读音等于「柯西」的两个字
+    都算一次提及，其中字面正确的才算对。错法表里另列的近音错法（如
+    收领≠收敛 的拼音）仍并入分母。
+    """
+    from pypinyin import lazy_pinyin
+
+    # 逐字转（传 list）：保证与 hyp 一一对齐——整串转时非汉字会被并成一项
+    py = lazy_pinyin(list(hyp))
+    out: dict[str, tuple[int, int]] = {}
+    for right, wrongs in terms.items():
+        key = lazy_pinyin(list(right))
+        n = len(right)
+        hit = [i for i in range(len(hyp) - n + 1) if py[i:i + n] == key]
+        n_right = sum(1 for i in hit if hyp[i:i + n] == right)
+        extra = sum(hyp.count(w) for w in wrongs if lazy_pinyin(list(w)) != key)
+        out[right] = (n_right, len(hit) + extra)
     return out
 
 
@@ -120,19 +156,30 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    ap.add_argument("--ref", required=True, help="人工校对的参考文本")
+    ap.add_argument("--ref", required=True, help="人工校对的参考文本（没有就传 -）")
     ap.add_argument("--hyp", required=True, help="ASR 输出（可带时间戳）")
     ap.add_argument("--hyp2", default=None, help="第二个 ASR 输出，用于对比")
     ap.add_argument("--label", default="当前", help="--hyp 的标签")
     ap.add_argument("--label2", default="对比", help="--hyp2 的标签")
     ap.add_argument("--json", default=None, help="把结果写到这里")
+    ap.add_argument("--terms", default=None,
+                    help="术语表 JSON：{\"terms\": {正确: [错法…]}, \"aliases\": {Cauchy: 柯西}}；"
+                         "默认用内置 DEFAULT_TERMS（data/4）")
+    ap.add_argument("--pinyin", action="store_true",
+                    help="分母按无声调拼音数（换模型对比时用，不依赖错法表）")
     args = ap.parse_args(argv)
 
-    ref = load_text(args.ref)
-    h1 = load_text(args.hyp)
-    h2 = load_text(args.hyp2) if args.hyp2 else None
+    terms, aliases = DEFAULT_TERMS, {}
+    if args.terms:
+        spec = json.loads(Path(args.terms).read_text(encoding="utf-8"))
+        terms, aliases = spec["terms"], spec.get("aliases", {})
+    recall = term_recall_pinyin if args.pinyin else term_recall
 
-    s1 = term_recall(h1, DEFAULT_TERMS)
+    ref = load_text(args.ref, aliases) if args.ref != "-" else ""
+    h1 = load_text(args.hyp, aliases)
+    h2 = load_text(args.hyp2, aliases) if args.hyp2 else None
+
+    s1 = recall(h1, terms)
     l1, t1 = _fmt(s1)
 
     print("  参考文本 %d 字    %s %d 字" % (len(ref), args.label, len(h1)))
@@ -148,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s2 = None
     if h2 is not None:
-        s2 = term_recall(h2, DEFAULT_TERMS)
+        s2 = recall(h2, terms)
         l2, t2 = _fmt(s2)
         print()
         print("  【%s】" % args.label2)
@@ -158,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print("  " + "-" * 46)
         print("  %-8s %10s %10s" % ("术语", args.label, args.label2))
-        for term in DEFAULT_TERMS:
+        for term in terms:
             a, b = s1.get(term, (0, 0)), s2.get(term, (0, 0))
             if a[1] == 0 and b[1] == 0:
                 continue
@@ -169,8 +216,6 @@ def main(argv: list[str] | None = None) -> int:
         print("  %-8s %9.0f%% %9.0f%%" % ("合计", t1, t2))
 
     if args.json:
-        import json
-
         Path(args.json).write_text(json.dumps(
             {"ref_chars": len(ref),
              args.label: {"chars": len(h1), "terms": s1, "recall": t1},

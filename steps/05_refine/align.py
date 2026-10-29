@@ -6,7 +6,9 @@ from the candidate list; seconds are computed here.
 from __future__ import annotations
 
 import math
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -532,6 +534,14 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
     return aligned, warnings
 
 
+def llm_workers() -> int:
+    """⑤ 按节并发调 LLM 的线程数（FUSE_LLM_WORKERS，默认 6；1 = 串行）。"""
+    try:
+        return max(1, int(os.environ.get("FUSE_LLM_WORKERS", "6")))
+    except ValueError:
+        return 6
+
+
 def align_all(bundle: Any, llm: Any | None = None,
               min_score: float = 0.30,
               sections: list[Section] | None = None
@@ -541,8 +551,18 @@ def align_all(bundle: Any, llm: Any | None = None,
     warnings: list[dict] = []
     ordered = sorted((sections if sections is not None else bundle.sections),
                      key=lambda s: (s.t_start, s.t_end, s.id))
-    for sec in ordered:
-        rows, w = align_section(sec, bundle.asr_units, bundle.asr_items, llm, idf, min_score)
+
+    def _one(sec: Section):
+        return align_section(sec, bundle.asr_units, bundle.asr_items, llm, idf, min_score)
+
+    # 节与节互不依赖：有真模型时并发调（结果仍按节序收集，产物与串行一致）。
+    # data/1 实测 23 次调用串行 7 分钟。
+    if llm is not None and getattr(llm, "name", "") == "llm" and len(ordered) > 1:
+        with ThreadPoolExecutor(max_workers=llm_workers()) as pool:
+            results = list(pool.map(_one, ordered))
+    else:
+        results = [_one(sec) for sec in ordered]
+    for sec, (rows, w) in zip(ordered, results):
         # Sections may overlap when several panels are written at the same
         # time.  Per-section monotonicity is enforced in align_section; a
         # global clamp across overlapping boards would invent false conflicts.

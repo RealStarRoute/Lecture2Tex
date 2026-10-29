@@ -60,8 +60,11 @@
 12. 第一行输出 `\section{本节标题}`（≤12 字，概括数学内容，不用时间戳）。
     若这一段是**课程封面**（书名/版本/主讲人），则不输出 section，
     改用 `\begin{center}...\end{center}` 排出来。
-13. 板书上写明是"定义"的用 `\begin{definition}[名称]...\end{definition}`，
-    写明是"定理"的用 `\begin{theorem}[名称]...\end{theorem}`，其余写普通段落。
+13. 环境按板书上的标记选，**没有标记的写普通段落**，不要自己升格：
+    「定义」→ `definition`，「定理 / Thm」→ `theorem`，「命题 / Prop」→ `proposition`，
+    「例 / eg」→ `example`，「注」→ `remark`，「证」→ `\begin{proof}...\end{proof}`。
+    写法如 `\begin{theorem}[Cauchy 准则]...\end{theorem}`。
+    （实测：板书写「eg ④」的例题被写成了 theorem。）
 14. **板书是骨架，不是正文，绝不逐行照抄。** 板书里**符合上下文逻辑的**公式
     必须全部出现（读不通的除外，见 10），但排列方式由你决定，
     行文要用你自己的话把板书和讲解**融合成通顺的段落**。

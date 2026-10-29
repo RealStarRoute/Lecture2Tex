@@ -210,6 +210,8 @@ def build_steps() -> list[Step]:
               "steps/01_wholeboard_capture/edge_gate.py",
               "steps/01_wholeboard_capture/edge_identity.py",
               "steps/01_wholeboard_capture/diagnostics.py",
+              "steps/01_wholeboard_capture/page_dedup.py",
+              "steps/01_wholeboard_capture/dedup_states.py",
               "steps/01_wholeboard_capture/report.py",
               "steps/01_wholeboard_capture/weights.py",
               "steps/01_wholeboard_capture/board_cut/cut_surface.py",
@@ -223,10 +225,13 @@ def build_steps() -> list[Step]:
         cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/capture.py"),
                           str(c.video), "--outdir", str(c.workdir),
                           "--repair-sample-interval", "1.5",
-                          "--repair-sample-limit", "12"], {})],
+                          "--repair-sample-limit", "12"]
+                         # 与 run.sh 一致：收尾诊断（轨迹重绘/换位检测）默认跳过
+                         + ([] if os.environ.get("CAPTURE_DIAG") == "1"
+                            else ["--no-post-analysis"]), {})],
     ))
 
-    steps.append(Step(
+    asr_whisper = Step(
         sid="2", name="ASR 转写",
         code=["steps/02_asr/asr_whisper.py"],
         # 热词表改了就重转：它的内容直接决定这次转写的输出
@@ -241,48 +246,123 @@ def build_steps() -> list[Step]:
                           "--hotwords", c.hotwords,
                           "--json", str(c.workdir / "asr.json"),
                           "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
-    ))
+    )
+    # Qwen3-ASR（默认）：板书 OCR 当上下文 → 输入含 ocr.json，自动依赖第③步，
+    # 所以必须排在第③步**之后**（步骤按列表顺序执行）。与 run.sh 一致。
+    asr_qwen = Step(
+        sid="2", name="ASR 转写（Qwen3-ASR）",
+        code=["steps/02_asr/asr_qwen.py", "steps/02_asr/asr_whisper.py"],
+        inputs=["@steps/02_asr/hotwords-default.txt", "ocr.json"],
+        params={"backend": "qwen3-asr", "model": "Qwen/Qwen3-ASR-1.7B",
+                "aligner": "Qwen/Qwen3-ForcedAligner-0.6B"},
+        outputs=["asr.json", f"{name_srt_placeholder}"],
+        cmds=lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"), str(c.video),
+                          "--hotwords-file", str(S / "02_asr/hotwords-default.txt"),
+                          "--ocr", str(c.workdir / "ocr.json"),
+                          "--json", str(c.workdir / "asr.json"),
+                          "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
+    )
+    use_qwen = asr_backend() == "qwen"
+    if not use_qwen:
+        steps.append(asr_whisper)
 
+    ocr_code = ["steps/03_ocr/board_ocr.py",
+                "steps/03_ocr/board_regions.py",
+                "steps/03_ocr/board_structure.py",
+                "steps/03_ocr/api_base.py",
+                "steps/03_ocr/collect_board_ocr.py"]
+    ocr_params = {"mode": "whole", "ocr_backend": "api", "task": "board",
+                  "think": False, "upscale": 2}
+
+    def ocr_cmds(outdir: str, out_json: str, asr_ctx: bool):
+        def make(c):
+            extra = (["--asr", str(c.workdir / "asr.json"),
+                      "--boards-json", str(c.workdir / "boards.json")] if asr_ctx else [])
+            return [
+                ([c.py, "-u", str(S / "03_ocr/board_ocr.py"), str(c.workdir / "boards"),
+                  "--mode", "whole", "--task", "board", "--no-think", "--upscale", "2",
+                  "--ocr-backend", "api", "--outdir", str(c.workdir / outdir)] + extra, {}),
+                ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"), str(c.workdir),
+                  "--ocr-dir", str(c.workdir / outdir),
+                  "--out", str(c.workdir / out_json)], {}),
+            ]
+        return make
+
+    # 与 run.sh 一致：qwen 时 OCR⇄ASR 排成 ③a → ② → ③（终稿带讲话上下文），
+    # 产物分开（board_ocr_pass1/ocr.pass1.json vs board_ocr/ocr.json），依赖无环。
+    if use_qwen:
+        steps.append(Step(
+            sid="3a", name="板级 OCR · 首轮（给 ASR 当上下文）",
+            code=ocr_code, inputs=["boards.json", "boards"], from_steps=["1"],
+            params=ocr_params, outputs=["board_ocr_pass1", "ocr.pass1.json"], slow=True,
+            cmds=ocr_cmds("board_ocr_pass1", "ocr.pass1.json", asr_ctx=False)))
+        # 有板书时不带通用术语表：data/1 实测它只把上下文从 ~300 字撑到 1500 字、
+        # 转写慢 3~4 倍，准确率不升（见 ASR_换模型评测.md）。
+        asr_qwen.inputs = ["ocr.pass1.json"]
+        asr_qwen.cmds = lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"),
+                                     str(c.video),
+                                     "--ocr", str(c.workdir / "ocr.pass1.json"),
+                                     "--json", str(c.workdir / "asr.json"),
+                                     "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))],
+                                    {})]
+        steps.append(asr_qwen)
+    final_cmds = ocr_cmds("board_ocr", "ocr.json", asr_ctx=True)
+    if use_qwen:
+        # ③c 与 run.sh 一致：两轮在数学记号上不一致的行看图仲裁，再重新汇总 ocr.json
+        def final_cmds(c, _base=final_cmds):
+            return _base(c) + [
+                ([c.py, "-u", str(S / "03_ocr/arbitrate.py"),
+                  str(c.workdir / "board_ocr_pass1"), str(c.workdir / "board_ocr"),
+                  "--images", str(c.workdir / "boards")], {}),
+                ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"), str(c.workdir),
+                  "--ocr-dir", str(c.workdir / "board_ocr"),
+                  "--out", str(c.workdir / "ocr.json")], {}),
+            ]
     steps.append(Step(
-        sid="3", name="板级 OCR（大型数学对象）",
-        code=["steps/03_ocr/board_ocr.py",
-              "steps/03_ocr/board_regions.py",
-              "steps/03_ocr/board_structure.py",
-              "steps/03_ocr/ocr_paddle.py",
-              "steps/03_ocr/collect_board_ocr.py"],
-        inputs=["boards.json", "boards"], from_steps=["1"],
-        params={"mode": "whole", "ocr_backend": "api", "task": "auto"},
-        outputs=["board_ocr", "ocr.json"],
-        slow=True,
-        cmds=lambda c: [
-            ([c.py, "-u", str(S / "03_ocr/board_ocr.py"),
-              str(c.workdir / "boards"),
-              "--mode", "whole", "--task", "auto", "--ocr-backend", "api",
-              "--outdir", str(c.workdir / "board_ocr")], {}),
-            ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"),
-              str(c.workdir)], {}),
-        ],
-    ))
+        sid="3", name="板级 OCR · 终稿（讲话上下文）",
+        code=ocr_code + (["steps/03_ocr/arbitrate.py"] if use_qwen else []),
+        inputs=["boards.json", "boards", "asr.json"]
+               + (["board_ocr_pass1"] if use_qwen else []),
+        from_steps=["1"],
+        params={**ocr_params, "asr_context": True, "arbitrate": use_qwen},
+        outputs=["board_ocr", "ocr.json"], slow=True,
+        cmds=final_cmds))
 
     # ④ 板书手绘图：整板图 → pictures/ + pictures.json（06 按时间戳嵌图的前提）。
-    # extract 的自动发现只认旧 board_state_N 命名，板图要显式传。
+    # extract 的自动发现只认旧 board_state_N 命名，板图要显式传；只传主图
+    # （与 run.sh 的 board_images 一致：boards/ 里还有 _src/_ocr/_revealed/_ink 派生图）。
+    # ④b 精修（看图配说明/锚点 + 白底纸面图）与 run.sh 一致，FIG_REFINE=0 关闭。
+    fig_refine = os.environ.get("FIG_REFINE", "1") == "1"
+    fig_tikz = os.environ.get("FIG_TIKZ", "0") == "1"
+    fig_beautify = os.environ.get("FIG_BEAUTIFY", "1") == "1"
+
+    def _main_boards(v: Path) -> list[Path]:
+        return [p for p in sorted((v / "boards").glob("*.png"))
+                if not p.stem.endswith(("_src", "_ocr", "_revealed", "_ink"))]
+
     steps.append(Step(
-        sid="4", name="板书手绘图提取",
+        sid="4", name="板书手绘图提取" + (" + ④b 精修" if fig_refine else ""),
         code=["steps/04_pictures/extract_pictures.py",
-              "steps/04_pictures/filter_pictures.py"],
+              "steps/04_pictures/filter_pictures.py"]
+             + (["steps/04_pictures/refine_figures.py"] if fig_refine else [])
+             + (["steps/04_pictures/beautify.py", "steps/04_pictures/textdet_paddle.py"]
+                if fig_beautify else []),
         inputs=["boards", "ocr.json"], from_steps=["3"],
-        params={"prune": True},
+        params={"prune": True, "refine": fig_refine, "tikz": fig_tikz,
+                "beautify": fig_beautify},
         outputs=["pictures.json", "pictures"],
         slow=True,
         cmds=lambda c: [
             ([c.py, "-u", str(S / "04_pictures/extract_pictures.py"),
               str(c.workdir)]
-             + sum([["--image", str(p)]
-                    for p in sorted((c.workdir / "boards").glob("*.png"))], [])
+             + sum([["--image", str(p)] for p in _main_boards(c.workdir)], [])
              + ["--lines-json", "ocr.json"], {}),
             ([c.py, "-u", str(S / "04_pictures/filter_pictures.py"),
               str(c.workdir), "--prune"], {}),
-        ],
+        ] + ([([c.py, "-u", str(S / "04_pictures/refine_figures.py"), str(c.workdir)]
+               + (["--tikz"] if fig_tikz else []), {})] if fig_refine else [])
+          + ([([c.py, "-u", str(S / "04_pictures/beautify.py"), str(c.workdir)], {})]
+             if fig_beautify else []),
     ))
 
     # ⑤ 档1 板级素材稿 + 编译。硬切点检测在步骤内部做且有 cuts.json 缓存
@@ -498,6 +578,24 @@ def pick_py() -> str:
         if c and os.access(c, os.X_OK):
             return c
     return shutil.which("python3") or sys.executable
+
+
+def asr_python() -> str:
+    """Qwen3-ASR 的独立 venv（qwen-asr 钉死 transformers 4.57，不能进主环境）。"""
+    return os.environ.get("ASR_PY") or str(Path.home() / "venvs/asr/bin/python")
+
+
+def asr_backend() -> str:
+    """与 run.sh 一致：默认 qwen；venv 里没有 qwen_asr 时退回 whisper。"""
+    want = os.environ.get("ASR_BACKEND", "qwen")
+    if want != "qwen":
+        return want
+    py = asr_python()
+    ok = Path(py).exists() and subprocess.run(
+        [py, "-c", "import qwen_asr"], capture_output=True).returncode == 0
+    if not ok:
+        print(f"⚠️ ASR_BACKEND=qwen 但 {py} 里没有 qwen_asr，退回 whisper", file=sys.stderr)
+    return "qwen" if ok else "whisper"
 
 
 def pick_tectonic() -> str:

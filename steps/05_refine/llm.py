@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -102,6 +103,8 @@ class LlmClient:
         self.calls: list[dict] = []
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0,
                       "total_tokens": 0, "calls": 0}
+        # ⑤ 按节并发调用（fuse.LLM_WORKERS），计数与调用记录要加锁
+        self._lock = threading.Lock()
 
     def _endpoint(self) -> str:
         base = self.config.base_url.rstrip("/")
@@ -129,6 +132,12 @@ class LlmClient:
         }
         if self.config.enable_thinking is False and self.config.send_template_kwargs:
             body["chat_template_kwargs"] = {"enable_thinking": False}
+            # paratera 网关上的 DeepSeek-V4.1-Flash **不认** chat_template_kwargs，
+            # 只认 thinking.type（2026-10-28 实测：只带前者 30s / reasoning 75 tok
+            # 才答一道乘法；两个都带 2.6s / reasoning 0）。云端两个都给；本地
+            # llama-server 不需要、也不带 key。
+            if self.config.api_key:
+                body["thinking"] = {"type": "disabled"}
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = "Bearer " + self.config.api_key
@@ -142,25 +151,27 @@ class LlmClient:
                     doc = json.loads(resp.read().decode("utf-8"))
                 msg = doc["choices"][0]["message"]
                 u = doc.get("usage") or {}
-                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    try:
-                        self.usage[key] += int(u.get(key, 0) or 0)
-                    except (TypeError, ValueError):
-                        pass
-                self.usage["calls"] += 1
                 content = (msg.get("content") or "").strip()
                 if not content and msg.get("reasoning_content"):
                     content = str(msg["reasoning_content"]).strip()
-                self.calls.append({"kind": "chat", "attempt": attempt,
-                                   "system": system, "user": user,
-                                   "response": content, "usage": u})
+                with self._lock:
+                    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        try:
+                            self.usage[key] += int(u.get(key, 0) or 0)
+                        except (TypeError, ValueError):
+                            pass
+                    self.usage["calls"] += 1
+                    self.calls.append({"kind": "chat", "attempt": attempt,
+                                       "system": system, "user": user,
+                                       "response": content, "usage": u})
                 return content
             except (urllib.error.URLError, urllib.error.HTTPError, KeyError,
                     json.JSONDecodeError, TimeoutError, OSError) as exc:
                 last = f"{type(exc).__name__}: {exc}"
-                self.calls.append({"kind": "chat", "attempt": attempt,
-                                   "system": system, "user": user,
-                                   "error": last})
+                with self._lock:
+                    self.calls.append({"kind": "chat", "attempt": attempt,
+                                       "system": system, "user": user,
+                                       "error": last})
         return None
 
     def _ask_json(self, prompt_name: str, values: dict[str, str]) -> Any:

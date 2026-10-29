@@ -105,3 +105,24 @@ class SplitLongTest(unittest.TestCase):
         for line in out.split("\\\\\n"):
             self.assertFalse(line.lstrip().startswith(("-", "+", "=")),
                              "断行不能以运算符开头：%r" % line[:20])
+
+
+class InlineMixedBoardLineTest(unittest.TestCase):
+    """03 board 格式（中文 + 行内 $…$）不能被当成整段公式塞进行间数学。"""
+
+    LINE = "定义（Cauchy列）对于数列 $\\{a_n\\}$，若 $\\forall \\varepsilon>0$，s.t."
+
+    def test_chinese_outside_math_is_kept(self):
+        tex = btb._fuse_block_tex({"kind": "text", "text": self.LINE})
+        self.assertIn("对于数列", tex)
+        self.assertIn("$\\{a_n\\}$", tex)
+        self.assertNotIn("\\displaystyle", tex)
+
+    def test_definition_environment_still_detected(self):
+        tex = btb._fuse_block_tex({"kind": "text", "text": self.LINE})
+        self.assertTrue(tex.startswith("\\begin{definition}"))
+
+    def test_pure_math_and_old_format_are_not_mixed(self):
+        self.assertFalse(btb.is_inline_mixed("$|a_n|\\le M$"))
+        self.assertFalse(btb.is_inline_mixed("\\text{证：} $x$"))
+        self.assertFalse(btb.is_inline_mixed("取 $m$ 和 $n"))      # $ 不成对

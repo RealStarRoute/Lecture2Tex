@@ -183,6 +183,8 @@ class BoardInfo:
     t_done: float | None
     lines: list[OcrLine] = field(default_factory=list)
     raw_path: str = ""
+    #: 物理面板号（boards.json 的 board_id）：同一面板的先后页才可能「带过来」旧内容
+    panel: str | None = None
 
     def to_dict(self) -> dict:
         return {"key": self.key, "image": self.image,
@@ -523,7 +525,8 @@ def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
                     if t_done is not None:
                         break
         board = BoardInfo(f"B{bi+1:03d}", image, t_start, t_done,
-                          raw_path=str(workdir / "boards.json"))
+                          raw_path=str(workdir / "boards.json"),
+                          panel=None if b.get("board_id") is None else str(b.get("board_id")))
         oc = _find_board_ocr_file(workdir, image, board_ocr_dir)
         if oc is None:
             _warn(warnings, "board_ocr_missing", f"board {image} has no OCR result", board=image)
@@ -541,6 +544,49 @@ def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
         boards.append(board)
     boards.sort(key=lambda x: (x.t_done is None, x.t_done or 0.0, x.key))
     return boards, lines
+
+
+_FP_DROP = re.compile(r"\\(?:text|mathrm|textbf)\b|[\s$\\{}，。,.、：:；;（）()]")
+#: 两行「是同一行」的相似度门槛（同一行在两页上各识别一次，OCR 会有小出入）
+CARRY_SIMILARITY = 0.85
+#: 太短的行（「证：」「eg①」）不判重复——不同页上本来就会各写一次
+CARRY_MIN_CHARS = 6
+
+
+def _fingerprint(text: str) -> str:
+    return _FP_DROP.sub("", text or "")
+
+
+def _drop_carried_lines(boards: list[BoardInfo]) -> list[OcrLine]:
+    r"""去掉「部分擦除续页」从上一页原样带过来的行，返回被去掉的行。
+
+    01 采集把「擦掉右半板、左半板留着继续写」记成同一面板的新一页，新页图
+    自然也包含没擦的左半板。逐行 OCR（03 的 board 任务）后，这些行在两页里
+    各出现一次 —— 实测 data/1 面板 1 的「Prop Cauchy 列必为有界数列」与整段
+    证明在 1#1、1#2 两页重复，讲义里就会讲两遍。
+
+    规则：同一面板（``panel``）按 t_done 先后，后页里与先页某行相似度
+    ≥ CARRY_SIMILARITY 的行视为带过来的，丢掉；**先出现的那份保留**，它的
+    时间也正是老师实际写下它的时间。boards 需已按时间排序。
+    """
+    from difflib import SequenceMatcher
+
+    seen: dict[str, list[str]] = {}
+    dropped: list[OcrLine] = []
+    for b in boards:
+        if b.panel is None:
+            continue
+        prior = seen.setdefault(b.panel, [])
+        kept: list[OcrLine] = []
+        for ln in b.lines:
+            fp = _fingerprint(ln.text)
+            dup = len(fp) >= CARRY_MIN_CHARS and any(
+                SequenceMatcher(None, fp, old, autojunk=False).ratio() >= CARRY_SIMILARITY
+                for old in prior)
+            (dropped if dup else kept).append(ln)
+        prior.extend(_fingerprint(ln.text) for ln in b.lines)
+        b.lines = kept
+    return dropped
 
 
 def _load_line_ocr(workdir: Path, ocr_doc: Any,
@@ -729,6 +775,13 @@ def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
         raw_ocr = {"boards": raw_ocr.get("boards", []) if isinstance(raw_ocr, dict) else [],
                    "board_ocr": board_docs}
         boards, lines = _load_boards(wd, raw_ocr, bod, warnings)
+        carried = _drop_carried_lines(boards)
+        if carried:
+            gone = {id(x) for x in carried}
+            lines = [x for x in lines if id(x) not in gone]
+            _warn(warnings, "ocr_carried_lines_dropped",
+                  f"去掉 {len(carried)} 行部分擦除续页带过来的重复板书（保留首次出现）",
+                  count=len(carried), keys=[x.key for x in carried])
     elif op.exists():
         raw_ocr = json.loads(op.read_text(encoding="utf-8"))
         source_paths["ocr"] = str(op)

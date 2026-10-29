@@ -255,6 +255,10 @@ class APIClient:
         }
         if max_tokens:
             body["max_tokens"] = int(max_tokens)
+        # 配置里的 extra_body 原样并进请求（如 {"thinking": {"type": "disabled"}}）。
+        # 实测 DeepSeek-V4.1-Flash 读一块板：思考模式 68s / 7.5k token（7.3k 是思考），
+        # 关掉思考 5s / 0.2k token，输出几乎一样；且思考会把 max_tokens 吃光、回空串。
+        body.update(self.cfg.get("extra_body") or {})
         data = self._json("POST", self.endpoints["chat"], payload=body)
         try:
             choices = data["choices"]

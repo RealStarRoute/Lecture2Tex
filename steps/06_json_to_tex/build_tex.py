@@ -47,7 +47,7 @@ import subprocess
 import time
 from pathlib import Path
 
-def provenance_line(explicit: str | None = None) -> str:
+def provenance_line(explicit: str | None = None, engine: str | None = None) -> str:
     r"""生成页脚那一行：这份讲义是谁、什么时候、从哪次提交生成的。
 
     为什么值得印在 PDF 上
@@ -79,7 +79,9 @@ def provenance_line(explicit: str | None = None) -> str:
             bits.append("commit " + c)
     except Exception:
         pass                       # 没有 git 命令行也照样出稿，只是少一段
-    bits.append("offline build (local LLM, no cloud)")
+    # engine：谁写的正文（ASCII）。原来写死 "offline build (local LLM, no cloud)"，
+    # 走云端模型出的稿也印着这句，页脚反而成了错误出处。
+    bits.append(engine or "offline build (no LLM)")
     bits.append(time.strftime("%Y-%m-%d %H:%M"))
     return " | ".join(bits)
 

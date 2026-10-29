@@ -21,11 +21,14 @@ r"""⑤ 互证内的「按时间戳嵌图」：把 04 提图的结果并进 fuse
 from __future__ import annotations
 
 import json
+import re
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 FIGURE_KIND = "figure"
 APPENDIX_TITLE = "板书图（未定位到片段）"
+ANCHOR_SIMILARITY = 0.5   # ④b 抄出的锚点与板书行的相似度下限
 
 
 def _norm_image(value: Any) -> str:
@@ -88,6 +91,8 @@ def _nearest_unit(units: list[Any], t: float | None, limit: float = 30.0) -> Any
 
 
 def _caption(pic: dict) -> str:
+    if str(pic.get("caption") or "").strip():      # ④b 看图写的说明
+        return str(pic["caption"]).strip()
     kind = str(pic.get("type") or "diagram")
     label = {"diagram": "示意图", "plot": "函数图像", "chart": "图表"}.get(kind, kind)
     return "板书手绘图（%s）" % label
@@ -157,6 +162,11 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
         "time_quality": quality,
         # 07 靠这个字段出 \includegraphics；相对工作目录
         "image": str(pic.get("image") or ""),
+        # ④b 精修产物：白底纸面图、TikZ 重绘（过了编译+复核才有）、所配板书行
+        "image_clean": pic.get("image_clean"),
+        "image_vec": pic.get("image_vec"),          # ④c 美化：剔正文 + 统一笔宽的矢量 PDF
+        "tikz": pic.get("tikz"),
+        "anchor_text": pic.get("anchor_text"),
         "board": pic.get("source_image"),
         "bbox": pic.get("bbox_native"),
         "t_source": t_source,
@@ -164,6 +174,39 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
         "time_evidence": evidence,
     }
     return block
+
+
+def _norm(text: str) -> str:
+    t = re.sub(r"\\(text|mathrm|mathbf|operatorname)\b", "", str(text or ""))
+    return re.sub(r"[\s$\\{}()（）,，.。:：;；]", "", t).lower()
+
+
+def _anchor_hit(sections: list[dict], pic: dict) -> tuple[dict, dict] | None:
+    """④b 给了锚点（这幅图配的那行板书）时，找同一块板上最像它的板书块。
+
+    比时间可靠：一块板常讲十几分钟，「板窗口内重叠最多的讲话」落在哪都有可能；
+    图紧挨着它配的那道例题写，例题行在哪节，图就该在哪节、紧跟在那行后面。
+    """
+    anchor = _norm(pic.get("anchor_text") or "")
+    if len(anchor) < 4:
+        return None
+    key = _norm_image(pic.get("source_image"))
+    best, best_r = None, ANCHOR_SIMILARITY
+    for s in sections:
+        for b in s.get("blocks") or []:
+            if str(b.get("kind")) in ("speech", FIGURE_KIND):
+                continue
+            if key and _norm_image(b.get("board")) != key:
+                continue
+            bt = _norm(b.get("text") or "")
+            if not bt:
+                continue
+            r = SequenceMatcher(None, anchor, bt).ratio()
+            if anchor in bt or bt in anchor:
+                r = max(r, 0.9 if min(len(bt), len(anchor)) >= 6 else r)
+            if r > best_r:
+                best, best_r = (s, b), r
+    return best
 
 
 def _pick_section_by_time(sections: list[dict], t: float) -> dict | None:
@@ -240,6 +283,20 @@ def attach_figures(sections: list[dict], bundle: Any, pictures_path: Path,
         stats["figures"] += 1
         stats[blk["t_source"] + "_timed" if blk["t_source"] in
               ("asr", "board", "picture") else "no_time"] += 1
+        hit = _anchor_hit(sections, pic)
+        if hit is not None:
+            sec, anchor_blk = hit
+            at = anchor_blk.get("t")
+            if isinstance(at, (int, float)):
+                # 紧跟在所配那行之后（_sort_blocks 按时间排，图排在同刻的板书后面）
+                blk["t"] = float(at)
+                blk["t_span"] = anchor_blk.get("t_span")
+                blk["t_source"] = "anchor"
+            blk["anchor_src"] = anchor_blk.get("src")
+            sec.setdefault("blocks", []).append(blk)
+            stats["placed"] += 1
+            stats["anchored"] = stats.get("anchored", 0) + 1
+            continue
         t = blk.get("t")
         if t is None:
             misplaced.append(blk)

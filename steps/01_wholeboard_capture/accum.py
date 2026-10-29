@@ -22,6 +22,16 @@ import cv2
 import numpy as np
 
 
+#: 「已成形」的墨迹：连续这么多次可信观测都是字（2 fps 下约 10 s）
+ESTABLISHED_OBS = 20
+#: 擦除量只算最近这么久内被擦掉的（配准噪声长期累积不会冒充擦板）
+ERASED_WINDOW_S = 120.0
+#: 已成形的字要连续这么多次可信观测都是空白才算擦掉；一次空白多半是手臂阴影/二值化抖动
+ERASE_CONFIRM_OBS = 6
+#: 被记为擦掉的像素又连续这么多次是字 → 撤销（人走开、阴影散了，字原样还在）
+ERASE_REVERT_OBS = 3
+
+
 @dataclass
 class Obs:
     """一次观测的汇总量（喂给事件状态机）。"""
@@ -46,6 +56,11 @@ class Obs:
     cy: float = 0.0      # 面板四角中心 y（帧坐标，主循环填）
     illum_delta: float = 0.0  # 当前帧相对底板的全局亮度偏移（诊断）
     rm_cells: tuple[float, ...] = ()  # 擦除量在 4×2 板面网格中的分布
+    # 最近 ERASED_WINDOW_S 内被擦掉的「已成形」墨迹：占本页（已成形 ∪ 已擦）的比例、
+    # 占板面的比例、开始擦的时刻。边擦边写时新写的字不会抵消它（held 墨迹会）。
+    erased_frac: float = 0.0
+    erased_abs: float = 0.0
+    erased_t0: float | None = None
     add_cells: tuple[float, ...] = ()  # 新增量在同一网格中的分布
 
 
@@ -96,6 +111,10 @@ class BoardAccum:
         self.held_ink = np.zeros((self.h, self.w), bool)
         self.known_ink = np.zeros((self.h, self.w), bool)
         self.visible_streak = np.zeros((self.h, self.w), np.uint8)
+        self.ink_age = np.zeros((self.h, self.w), np.uint8)
+        self.erased_at = np.full((self.h, self.w), -1e9, np.float32)
+        self.blank_run = np.zeros((self.h, self.w), np.uint8)
+        self.blank_t0 = np.zeros((self.h, self.w), np.float32)
         self.ever_seen = np.zeros((self.h, self.w), np.int32)   # 每像素被看到过多少帧
         self.n_obs = 0
         self.last_occ = np.zeros((self.h, self.w), np.uint8)
@@ -211,8 +230,17 @@ class BoardAccum:
         ink_now = ink & visible_now
         add_mask = (ink & both & ~self.prev_ink) if not mask_frozen else None
         add = 0 if add_mask is None else int(add_mask.sum())
-        rm = 0 if mask_frozen else int((~ink & both & self.prev_ink).sum())
         rm_mask = (~ink & both & self.prev_ink) if not mask_frozen else None
+        if rm_mask is not None:
+            # 被挡着时擦掉的字：人挡在板前擦，擦完走开，这些像素从「不可见」
+            # 直接变成「可见的空白」，从没有「两帧都可见」过，上面的 rm 永远数不到。
+            # 用遮挡前最后一次可信的墨迹（held_ink）比：曾经是字、重新可见满
+            # 3 帧（与下方 trust_current 同一门槛）后已经不是字 → 也算移除。
+            # data/2：人形掩码改成逐帧后，b01e00 2657s 那次边讲边擦的擦板就只剩这条证据。
+            reveal_rm = (visible_now & ~ink & self.known_ink & self.held_ink
+                         & (self.visible_streak >= 2) & ~rm_mask)
+            rm_mask |= reveal_rm
+        rm = 0 if rm_mask is None else int(rm_mask.sum())
         rm_cells: tuple[float, ...] = ()
         add_cells: tuple[float, ...] = ()
         if rm_mask is not None and add_mask is not None:
@@ -240,6 +268,29 @@ class BoardAccum:
                          & ((self.visible_streak >= 3) | ~self.known_ink))
         metric_ink = np.where(trust_current, ink, self.held_ink)
         self.held_ink[trust_current] = ink[trust_current]
+        # 已成形的字在可信观测里连续 ERASE_CONFIRM_OBS 次是空白 → 记为擦掉，时刻取
+        # 空白开始的那次。data/2 只要一次空白就记时，人边写边挡（掩码外的手臂、阴影）
+        # 把旁边的字记成「擦了」，erased_frac 在不擦板时也常冲到 0.6+。
+        blank = trust_current & ~ink
+        grow = trust_current & ink
+        self.blank_run[blank] = np.minimum(self.blank_run[blank].astype(np.uint16) + 1,
+                                           255).astype(np.uint8)
+        self.blank_run[grow] = 0
+        self.blank_t0[blank & (self.blank_run == 1)] = t
+        confirmed = blank & (self.blank_run == ERASE_CONFIRM_OBS)
+        hit = confirmed & (self.ink_age >= ESTABLISHED_OBS)
+        self.erased_at[hit] = self.blank_t0[hit]
+        self.ink_age[confirmed] = 0
+        self.ink_age[grow] = np.minimum(self.ink_age[grow].astype(np.uint16) + 1,
+                                        255).astype(np.uint8)
+        # 记为擦掉后字又回来了 → 是遮挡不是擦。真擦后在原处重写的只占新字的一小部分，
+        # 撤销它们只让 erased_frac 略低
+        self.erased_at[grow & (self.ink_age >= ERASE_REVERT_OBS)] = -1e9
+        recent = self.erased_at >= t - ERASED_WINDOW_S
+        n_recent = int(recent.sum())
+        n_page = int((recent | (self.ink_age >= ESTABLISHED_OBS)).sum())
+        erased_t0 = (float(np.percentile(self.erased_at[recent], 10))
+                     if n_recent else None)
         self.known_ink |= visible_now
         self.ever_seen += visible_now.astype(np.int32)
 
@@ -249,13 +300,12 @@ class BoardAccum:
                             and abs(int(visible_now.sum())
                                     - int(self.prev_vis.sum()))
                             >= 0.05 * self.w * self.h)
+        # 只防假开页。擦除证据不再因此清空：人形掩码逐帧更新后，老师走动就会让
+        # 可见面积每帧变 5% 以上，旧做法会在他边走边擦时反复清掉擦除证据；
+        # 重新露出的像素已由上面的 reveal_rm 按遮挡前的墨迹正确计入。
         if visibility_shift:
             self._suppress_start_until = max(
                 self._suppress_start_until, t + self.reveal_guard_s)
-            self._suppress_erase_until = max(
-                self._suppress_erase_until, t + self.reveal_guard_s)
-            if transition_status == "stable":
-                transition_status = "visibility_guard"
 
         # 滑板检测：相邻两次观测的墨迹**行剖面**做一维相关。整体纵向平移
         # （滚动黑板）→ 相关峰在非零位移且明显强于原地重合；写字/擦板只改
@@ -330,6 +380,9 @@ class BoardAccum:
             suppress_erase=t < self._suppress_erase_until,
             transition_status=transition_status,
             preexisting_ink=preexisting_ink,
+            erased_frac=n_recent / max(1, n_page),
+            erased_abs=n_recent / (self.w * self.h),
+            erased_t0=erased_t0,
         )
 
     def _rebase_from_stable_view(self, gray: np.ndarray,
@@ -377,6 +430,9 @@ class BoardAccum:
         self.held_ink = ink.copy()
         self.known_ink = vis.copy()
         self.visible_streak = vis.astype(np.uint8)
+        self.ink_age = np.where(ink, ESTABLISHED_OBS, 0).astype(np.uint8)
+        self.erased_at.fill(-1e9)
+        self.blank_run.fill(0)
         self._last_gray = gray.copy()
         self._transition_pending = False
         self._transition_ref_gray = None
@@ -446,6 +502,11 @@ class BoardAccum:
         self.visible_streak = cv2.warpAffine(
             self.visible_streak, affine, size, flags=cv2.INTER_NEAREST,
             borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        self.ink_age = cv2.warpAffine(
+            self.ink_age, affine, size, flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        self.erased_at.fill(-1e9)
+        self.blank_run.fill(0)
         self.ever_seen = cv2.warpAffine(
             self.ever_seen, affine, size, flags=cv2.INTER_NEAREST,
             borderMode=cv2.BORDER_CONSTANT, borderValue=0)
@@ -551,6 +612,9 @@ class BoardAccum:
         self.held_ink = np.zeros((self.h, self.w), bool)
         self.known_ink = np.zeros((self.h, self.w), bool)
         self.visible_streak = np.zeros((self.h, self.w), np.uint8)
+        self.ink_age = np.zeros((self.h, self.w), np.uint8)
+        self.erased_at.fill(-1e9)
+        self.blank_run.fill(0)
         self._last_gray = None
         self._transition_ref_gray = None
         self._transition_ref_vis = None

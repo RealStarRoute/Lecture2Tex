@@ -14,11 +14,12 @@ import json
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import guard as guard_mod
-from align import AlignedLine, align_all
+from align import AlignedLine, align_all, llm_workers
 from ingest import InputBundle, InputError, Section, inspect, load_inputs
 from llm import make_client
 
@@ -421,8 +422,12 @@ def run(workdir: str | Path, video: str | None = None,
     lex_dir = Path(lexicon_dir) if lexicon_dir else HERE / "lexicon"
     lex, g_report, g_findings = _guard_report(bundle, lex_dir, hotwords)
     warnings = list(bundle.warnings)
+    # detail 带上命中处：原来只有一句通用理由，日志里同一句话刷 8 遍，看不出是哪个词
     warnings.extend({"level": f.get("severity", "low"), "code": f.get("code", ""),
-                     "detail": f.get("reason", ""), "source": f.get("source", "")}
+                     "detail": ("%s → %s ｜ %s" % (f.get("snippet", ""), f.get("suggestion", ""),
+                                                  f.get("reason", ""))
+                                if f.get("snippet") else f.get("reason", "")),
+                     "source": f.get("source", "")}
                     for f in g_findings if f.get("severity") in ("high", "medium"))
     # 匹配视图：把词库纠正结果写进 match_text（只影响对齐，不改产物文本）。
     # 「Couchy / 客系列 → Cauchy」这类纠错必须在**匹配之前**生效，否则真实课
@@ -488,11 +493,25 @@ def run(workdir: str | Path, video: str | None = None,
     unit_map = {u.id: u for u in bundle.asr_units}
     corrections: list[dict] = []
     llm_usage = getattr(llm, "usage", {}) if llm is not None else {}
+    # 每节各用一份 corrections/warnings，再按节序合并：并发时审计顺序也不变
+    def _one(item):
+        sec, rows = item
+        c: list[dict] = []
+        w: list[dict] = []
+        out = _assemble_section(sec, rows, unit_map, lex["terms"], c, llm, w,
+                                section_units.get(sec.id, []))
+        return out, c, w
+
+    if llm is not None and getattr(llm, "name", "") == "llm" and len(aligned) > 1:
+        with ThreadPoolExecutor(max_workers=llm_workers()) as pool:
+            results = list(pool.map(_one, aligned))
+    else:
+        results = [_one(item) for item in aligned]
     sections = []
-    for sec, rows in aligned:
-        sections.append(_assemble_section(
-            sec, rows, unit_map, lex["terms"], corrections, llm, warnings,
-            section_units.get(sec.id, [])))
+    for out, c, w in results:
+        sections.append(out)
+        corrections.extend(c)
+        warnings.extend(w)
     # Reading order is fixed; renumber the emitted ids/titles together so that
     # downstream fragment labels do not jump (2, 1, 3...).
     for idx, sec_out in enumerate(sections, 1):

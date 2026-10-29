@@ -1,0 +1,267 @@
+r"""arbitrate.py —— ③c 两轮 OCR 不一致的行，看图仲裁。
+
+为什么
+======
+③b 终稿带着讲话上下文转写，整体更准（data/1 TER 3.4% → 2.0%），但会把板上的
+式子往「讲话 / 数学常理」上靠，而且错得**看起来很对**：
+
+    首轮（对）  特别地，对于 $n=N+2,N+3,\cdots$
+    终稿（错）  特别地，对于 $n=N+1,N+2,\cdots$         ← 两次重跑都这样
+    首轮（对）  再对 $a_n$ 取下极限得 $\varlimsup a_n \le \varliminf a_n+\varepsilon$
+    终稿（错）  再对 $a_n$ 取下极限得 $\varliminf a_n \le \varlimsup a_n+\varepsilon$
+
+这种错下游谁也查不出来：⑥ 的写稿模型以板书为准，四个模型全都照抄了写反的
+不等式。两轮读法不一致本身就是信号——只对这些行，把图和两种读法一起给
+模型（**不给讲话**），问哪一种与板上一致。每块板最多一次调用，没有分歧的板不调。
+
+规则
+====
+- 只仲裁「同一行的两种读法」：两轮各自逐行，按相似度配对（≥0.6），完全相同的跳过；
+- 只仲裁**数学记号**不同的行（math_tokens）：只差汉字、标点、空白、同义命令的不问；
+- 模型只能选 A / B（首版允许它自己写第三种读法，结果编出 ``\boxed{证}``）；
+  答不上来、JSON 坏、编号越界 → 保留终稿原样；
+- 改动原地写回终稿目录的 ``*.board_ocr.json``，每条仲裁记进 region 的
+  ``arbitration`` 字段（两种读法、选择、理由），可追溯。
+
+用法
+====
+    python steps/03_ocr/arbitrate.py <V>/board_ocr_pass1 <V>/board_ocr --images <V>/boards
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+PAIR_SIMILARITY = 0.6
+
+PROMPT = """图片是一块黑板。下面每一处给了同一行板书的两种转写 A 和 B，它们只在个别符号上不同。
+请**只看图**，逐处判断哪一种与黑板上实际写的一致。重点核对：数字、上下标、
+符号的先后顺序、等号/不等号的方向、lim 的横线在上（上极限 \\varlimsup）还是在下（下极限 \\varliminf）。
+不要按数学常理推断老师「应该」写什么——老师写错了也照板上的算。
+
+{items}
+
+只输出 JSON：{{"1": "A", "2": "B", ...}}，每处只能填 "A" 或 "B"。"""
+
+
+def _lines(doc: dict) -> list[str]:
+    out: list[str] = []
+    for r in doc.get("regions") or []:
+        t = r.get("text") or r.get("latex") or ""
+        out.extend(ln for ln in t.split("\n"))
+    return out
+
+
+def _fp(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
+_SYN = ((r"\leqslant", r"\le"), (r"\leq", r"\le"), (r"\geqslant", r"\ge"),
+        (r"\geq", r"\ge"), (r"\ldots", r"\cdots"), (r"\dots", r"\cdots"),
+        (r"\rightarrow", r"\to"), (r"\overline{\lim}", r"\varlimsup"),
+        (r"\underline{\lim}", r"\varliminf"), (r"\limsup", r"\varlimsup"),
+        (r"\liminf", r"\varliminf"), (r"\dfrac", r"\frac"))
+_LAYOUT = re.compile(r"\\(?:left|right|limits|displaystyle|quad|qquad|[,;:!]|text|mathrm)"
+                     r"(?![A-Za-z])")
+
+
+def math_tokens(s: str) -> list[str]:
+    """一行里决定数学含义的记号序列：命令、字母、数字、运算/关系符。
+
+    汉字、标点、花括号、空白、排版命令一律不算——两轮只差这些的不值得仲裁
+    （首版连 ``\\leq``/``\\le``、句号都拿去问，31 处分歧里大半是这种，模型
+    反而趁机改坏了 ``$\\square$`` 这类本来对的地方，TER 2.0% → 2.2~2.6%）。
+    """
+    for a, b in _SYN:
+        s = s.replace(a, b)
+    # 证毕记号（□ / \\square / \\boxed{…}）不影响数学含义，模型又最爱在这里乱选
+    s = re.sub(r"\\boxed\{[^{}]*\}|\\(?:square|Box|blacksquare)(?![A-Za-z])", " ", s)
+    s = _LAYOUT.sub(" ", s)
+    return re.findall(r"\\[A-Za-z]+|[A-Za-z0-9]|[=<>+\-|^_/]", s)
+
+
+SIBLING_SIMILARITY = 0.8   # 兄弟板上的行混着别的内容，配对门槛更高
+
+
+def _best(cand: list[str], ln: str) -> tuple[str, float]:
+    best = max(cand, key=lambda x: SequenceMatcher(None, _fp(x), _fp(ln)).ratio())
+    return best, SequenceMatcher(None, _fp(best), _fp(ln)).ratio()
+
+
+def disputes(pass1: list[str], final: list[str],
+             siblings: list[str] | None = None) -> list[tuple[int, str, str]]:
+    """终稿每一行的「另一种读法」；数学记号不同的列为分歧 (终稿行号, 终稿, 另一种)。
+
+    另一种读法先找首轮同一行；首轮与终稿一致时，再找**同一面板其他板页**上的同一行
+    （部分擦除时旧字会在相邻板页再出现一次，两张图各读一遍就是天然的第二意见）。
+    data/1 端到端实测：b01e01_s01 两轮都把上下极限读反（没有分歧可查），
+    同一行在 b01e01_s02 上读对了——只比首轮就放过了。
+    """
+    cand = [x for x in pass1 if x.strip()]
+    sib = [x for x in (siblings or []) if x.strip()]
+    out: list[tuple[int, str, str]] = []
+    for i, ln in enumerate(final):
+        if not ln.strip():
+            continue
+        if cand:
+            best, r = _best(cand, ln)
+            if r >= PAIR_SIMILARITY and math_tokens(best) != math_tokens(ln):
+                out.append((i, ln, best))
+                continue
+        if sib:
+            best, r = _best(sib, ln)
+            if r >= SIBLING_SIMILARITY and math_tokens(best) != math_tokens(ln):
+                out.append((i, ln, best))
+    return out
+
+
+def _parse(text: str) -> dict:
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+    try:
+        d = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.S)
+        try:
+            d = json.loads(m.group(0)) if m else {}
+        except json.JSONDecodeError:
+            d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
+                    upscale: float = 2.0, max_tokens: int = 2048,
+                    siblings: list[str] | None = None) -> list[dict]:
+    """仲裁一块板；就地改 final_doc，返回仲裁记录。"""
+    import cv2
+
+    final_lines = _lines(final_doc)
+    items = disputes(_lines(pass1_doc), final_lines, siblings)
+    if not items:
+        return []
+    # A/B 的先后随行号交替，免得模型有「总选 A」的位置偏好时系统性偏向某一轮
+    shown = []
+    for k, (i, fin, p1) in enumerate(items, 1):
+        a, b = (fin, p1) if k % 2 else (p1, fin)
+        shown.append((k, i, a, b))
+    listing = "\n\n".join("第 %d 处\nA: %s\nB: %s" % (k, a, b) for k, _, a, b in shown)
+    img = cv2.imread(str(image))
+    if img is None:
+        return []
+    if upscale > 1.0:
+        img = cv2.resize(img, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
+    try:
+        text, _ = client.chat_image(PROMPT.format(items=listing), img,
+                                    max_tokens=max_tokens)
+    except Exception as exc:                            # noqa: BLE001
+        return [{"error": "%s: %s" % (type(exc).__name__, exc)}]
+    answer = _parse(text)
+    records: list[dict] = []
+    for k, i, a, b in shown:
+        pick = str(answer.get(str(k), "")).strip()
+        fin = final_lines[i]
+        if pick.upper() == "A":
+            chosen = a
+        elif pick.upper() == "B":
+            chosen = b
+        else:
+            chosen = fin                  # 答不上来 → 保留终稿
+        records.append({"line": i, "final": fin, "pass1": b if a == fin else a,
+                        "answer": pick, "chosen": chosen,
+                        "changed": _fp(chosen) != _fp(fin)})
+        final_lines[i] = chosen
+    # 写回（whole 模式只有一个区域；多区域时按行数切回各区域）
+    pos = 0
+    for r in final_doc.get("regions") or []:
+        key = "text" if r.get("text") is not None else "latex"
+        n = len((r.get(key) or "").split("\n"))
+        mine = [rec for rec in records if pos <= rec.get("line", -1) < pos + n]
+        r[key] = "\n".join(final_lines[pos:pos + n])
+        if mine:
+            r["arbitration"] = mine
+        pos += n
+    return records
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="③c 两轮 OCR 不一致的行，看图仲裁（原地改终稿）")
+    ap.add_argument("pass1_dir")
+    ap.add_argument("final_dir")
+    ap.add_argument("--images", required=True, help="板页主图目录（<V>/boards）")
+    ap.add_argument("--upscale", type=float, default=2.0)
+    ap.add_argument("--api-model", default=None)
+    ap.add_argument("--workers", type=int, default=6)
+    # 默认开思考：这里只回一小段 JSON，不会像整板转写那样把预算烧空；
+    # data/1 实测关思考时它会把对的 |a_m-a_n| 改成 |a_n-a_m|、□ 改成 \boxed{证}，
+    # 开思考两次重跑只改了真错的那几处（N+2,N+3、两处上下极限写反、多余的 ∀）。
+    ap.add_argument("--no-think", dest="think", action="store_false",
+                    help="仲裁时关思考（默认开）")
+    args = ap.parse_args(argv)
+
+    from api_base import APIClient, load_api_config
+    cfg = load_api_config()
+    if args.api_model:
+        cfg["model"] = args.api_model
+    # 关思考：同 board_ocr --no-think（思考模式会把预算烧完回空串）
+    if not args.think:
+        cfg["extra_body"] = {**(cfg.get("extra_body") or {}),
+                             "thinking": {"type": "disabled"}, "enable_thinking": False}
+    client = APIClient(cfg)
+    max_tokens = 8192 if args.think else 2048
+
+    p1_dir, fin_dir, img_dir = Path(args.pass1_dir), Path(args.final_dir), Path(args.images)
+    jobs = []
+    for fin in sorted(fin_dir.glob("*.board_ocr.json")):
+        p1 = p1_dir / fin.name
+        stem = fin.name[:-len(".board_ocr.json")]
+        img = img_dir / (stem + ".png")
+        if p1.is_file() and img.is_file():
+            jobs.append((fin, p1, img))
+
+    # 同一面板（板名 `_s` 之前的前缀，如 b01e01）其他板页的终稿行：先整体快照，
+    # 免得并发改写时互相读到半成品
+    snapshot = {fin.name: _lines(json.loads(fin.read_text(encoding="utf-8")))
+                for fin, _, _ in jobs}
+
+    def _siblings(name: str) -> list[str]:
+        panel = name.rsplit("_s", 1)[0]
+        return [ln for other, lines in snapshot.items()
+                if other != name and other.rsplit("_s", 1)[0] == panel for ln in lines]
+
+    def _one(job):
+        fin, p1, img = job
+        fdoc = json.loads(fin.read_text(encoding="utf-8"))
+        pdoc = json.loads(p1.read_text(encoding="utf-8"))
+        recs = arbitrate_board(client, img, pdoc, fdoc, args.upscale, max_tokens,
+                               siblings=_siblings(fin.name))
+        if any(r.get("changed") for r in recs):
+            fin.write_text(json.dumps(fdoc, ensure_ascii=False, indent=2), encoding="utf-8")
+        return fin.name, recs
+
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        results = list(pool.map(_one, jobs))
+    n_disp = n_changed = 0
+    for name, recs in results:
+        for r in recs:
+            if "error" in r:
+                print("  ⚠️ %s：%s" % (name, r["error"]))
+                continue
+            n_disp += 1
+            if r["changed"]:
+                n_changed += 1
+                print("  ✎ %s 第 %d 行\n      终稿 %s\n      改为 %s"
+                      % (name, r["line"] + 1, r["final"], r["chosen"]))
+    print("③c 仲裁：%d 块板，%d 处分歧，改回 %d 处（其余保留终稿）"
+          % (len(jobs), n_disp, n_changed))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,41 @@
+% tectonic 缓存预热：联网编译一次，把讲义模板会用到的宏包和**各字号**字体都拉进
+% ~/.cache/Tectonic。tectonic 只按需下载，缓存里只有以前编译过的东西：
+% data/1 断网实测里标题带了数学（$1_off$），要 17pt 数学字体 cmr17，缓存没有 → 整本编译失败。
+%
+%   ~/bin/tectonic -X compile steps/07_tex_to_pdf/warm_cache.tex --outdir /tmp/warm
+%   （download_models.sh 装 tectonic 时会自动跑；offline_check.sh 断网再编一遍验证）
+\documentclass[11pt]{ctexart}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{geometry}
+\usepackage{graphicx}
+\usepackage{adjustbox}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{ocgx2}
+\usepackage{zref-savepos}
+\usepackage{eso-pic}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usepackage{booktabs}
+\newtheorem{theorem}{定理}[section]
+\title{讲义 $x_n \to \xi$ \textbf{粗体} \emph{强调}}
+\author{预热}
+\date{}
+\newcommand{\sample}{中文 Latin \textbf{粗} \textit{斜} \texttt{mono}
+  $a_n^{2}\sum_{k=1}^\infty \frac{1}{k^2} \int_a^b f \,\mathrm{d}x \mathbb{R}\mathcal{F}\mathfrak{g}
+   \varepsilon \le \lim_{n\to\infty} \left|\frac{x}{y}\right| \boldsymbol{v}$}
+\begin{document}
+\maketitle
+\tableofcontents
+\section{节标题 $x_n$}\subsection{小节 $\epsilon$}\subsubsection{三级 $\delta$}
+\begin{theorem}[名称]\sample\end{theorem}
+\begin{proof}\sample\end{proof}
+{\tiny\sample}\par{\scriptsize\sample}\par{\footnotesize\sample}\par{\small\sample}\par
+{\normalsize\sample}\par{\large\sample}\par{\Large\sample}\par{\LARGE\sample}\par
+{\huge\sample}\par{\Huge\sample}\par
+\[ \begin{aligned} f(x) &= \displaystyle\sum_{n} a_n x^n \\ \end{aligned}
+   \quad \begin{pmatrix}1&0\\0&1\end{pmatrix} \quad
+   \begin{array}{cc} \text{文字} & \operatorname{sgn} \end{array} \]
+\begin{tikzpicture}\draw (0,0) -- (1,1) node[right]{$x$};\end{tikzpicture}
+\begin{tabular}{cc}\toprule a & b \\ \bottomrule\end{tabular}
+\end{document}

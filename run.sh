@@ -13,6 +13,13 @@
 #   REFINE_PROFILE=stub（默认，离线）| local | api
 #   REFINE_APPLY=1 另写 asr.guard.json / ocr.guard.json（原文件仍不改）
 # 旧的按行切下游（lines.json）已从正式入口移除；独立 06 已并入 ⑤。
+#
+# ASR_BACKEND=qwen（默认，2026-10-28 起）| whisper
+#   qwen：Qwen3-ASR-1.7B + ForcedAligner，跑在独立 venv（ASR_PY，默认 ~/venvs/asr）。
+#         **挪到 ③ 之后串行跑**：一是拿本讲板书 OCR 当上下文（术语召回 37%→9x%，
+#         见 steps/02_asr/ASR_换模型评测.md），二是峰值 7.7GB 显存不能和 ① 并行。
+#         venv 不可用时自动退回 whisper。
+#   whisper：旧路径，与 ① 并行。
 set -euo pipefail
 
 # ─────────────────────────────────────────────── llama-server 生命周期
@@ -56,18 +63,32 @@ _ensure_llm() {
   if curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok; then
     return 0
   fi
+  # ⑤ 拉起的那个 120s 内没就绪、⑥ 又来调用：接着等它，不要再起一个。
+  # 以前会再起一个并覆盖 LLM_PID，第一个就成了没人关的孤儿（data/1 断网实测：
+  # 3 个孤儿 llama-server 占着 7G 显存，后面的采集只能和它们抢）。
+  if [ "$LLM_STARTED" = "1" ] && _llm_alive "$LLM_PID"; then
+    echo "  继续等 llama-server 就绪（PID $LLM_PID）…"
+    for _ in $(seq 1 60); do
+      curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok && return 0
+      _llm_alive "$LLM_PID" || break
+      sleep 2
+    done
+    echo "  ⚠️ llama-server 仍未就绪"
+    return 1
+  fi
   echo "拉起 llama-server…"
   # `exec` 让子 shell **被 llama-server 取代**，这样 $! 就是服务自己的 PID。
   # 有了 PID 才能只关自己拉起的那个（用 pkill 会误杀别人的服务，见上面）。
   ( cd "$HOME/llm" && exec nohup ./bin13/llama-b11382/llama-server \
       -m models/Qwen3-8B-Q4_K_M.gguf --host 127.0.0.1 --port 8080 \
-      -ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -t 8 --jinja -a qwen3-8b \
+      -ngl 99 -c 24576 -np 1 -ctk q8_0 -ctv q8_0 -t 8 --jinja -a qwen3-8b \
       > "$V/logs/llama-server.log" 2>&1 ) &
   LLM_PID=$!
   LLM_STARTED=1
   echo "  等 llama-server 就绪（PID $LLM_PID）…"
   for _ in $(seq 1 60); do
     curl -s --max-time 2 http://127.0.0.1:8080/health | grep -q ok && return 0
+    _llm_alive "$LLM_PID" || { echo "  ⚠️ llama-server 已退出，见 $V/logs/llama-server.log"; return 1; }
     sleep 2
   done
   echo "  ⚠️ llama-server 未在 120s 内就绪"
@@ -83,8 +104,9 @@ NAME=${2:?用法: ./run.sh <工作目录> <视频文件名>}
 #    "$V/logs/llama-server.log" 重定向日志——相对路径会写到 ~/llm 下
 #    不存在的目录，重定向失败 → 服务起不来 → 档2 白等 5 分钟（实测踩过）。
 OCR_BACKEND=api
-# 档2 默认用**本地** llama-server（离线可跑）；--TEXapi 才走云端。
-TEX_BACKEND=${TEX_BACKEND:-local}
+# ⑥ 写稿后端：默认跟 OCR 走——OCR 用 API 时写稿也用同一个网关（与 ⑤ 互证一致），
+# --OCRlocal 时用本地 llama-server（离线可跑）。--TEXapi / --TEXlocal 显式指定。
+TEX_BACKEND=${TEX_BACKEND:-}
 for arg in "${@:3}"; do
   case "$arg" in
     --OCRapi) OCR_BACKEND=api ;;
@@ -96,8 +118,11 @@ for arg in "${@:3}"; do
       exit 2 ;;
   esac
 done
-# 全链路默认整图 API；--OCRlocal 只切换识别后端，不改变整图输入。
-OCR_MODE=whole
+[[ -z "$TEX_BACKEND" ]] && { [[ "$OCR_BACKEND" == "api" ]] && TEX_BACKEND=api || TEX_BACKEND=local; }
+# 全链路默认整图 API。本地 PaddleOCR-VL 整图会把整块板当成一个公式（乱码、循环），
+# 改走 hybrid（先找文字行再逐块识别，找不到就退回切片）。data/1 对 ocr_gt.json（10 板）：
+# whole TER 46.6% / 中文召回 70.4% / 数学 60.8%；hybrid 21.3% / 88.7% / 81.8%，耗时 7→14 分钟。
+if [[ "$OCR_BACKEND" == "local" ]]; then OCR_MODE=${OCR_MODE:-hybrid}; else OCR_MODE=${OCR_MODE:-whole}; fi
 V=$(cd "$V" && pwd)
 VID="$V/$NAME"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -123,6 +148,12 @@ HOTWORDS=${HOTWORDS:-$(paste -sd, "$S/02_asr/hotwords-default.txt")}
 #   要回退：ASR_MODEL=large-v3 ./run.sh ...
 ASR_MODEL=${ASR_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
 ASR_VAD=${ASR_VAD:-0}   # 1=开 VAD；实测能显著减少长段幻觉
+ASR_BACKEND=${ASR_BACKEND:-qwen}
+ASR_PY=${ASR_PY:-$HOME/venvs/asr/bin/python}
+if [[ "$ASR_BACKEND" == "qwen" ]] && ! "$ASR_PY" -c "import qwen_asr" >/dev/null 2>&1; then
+  echo "⚠️ ASR_BACKEND=qwen 但 $ASR_PY 里没有 qwen_asr（见 steps/02_asr/README.md 安装），退回 whisper" >&2
+  ASR_BACKEND=whisper
+fi
 VAD_ARG=()
 [[ "$ASR_VAD" == "1" ]] && VAD_ARG=(--vad)
 SKIP=",${SKIP:-},"
@@ -166,14 +197,18 @@ echo "环境: PY=$PY"
 # ── ① 整板采集：视频 → boards/ + boards.json ──────────────────────────
 if ! skip 1; then
   say "1/7 整板采集"
+  # 收尾的轨迹重绘 + 换位检测是纯诊断（2 小时视频约 6 分钟），默认跳过；CAPTURE_DIAG=1 打开
+  CAPTURE_EXTRA=()
+  [[ "${CAPTURE_DIAG:-0}" == "1" ]] || CAPTURE_EXTRA=(--no-post-analysis)
   "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
-      --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 \
+      --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 "${CAPTURE_EXTRA[@]}" \
       > "$V/logs/wholeboard_capture.log" 2>&1 &
   CAPTURE_PID=$!
 fi
 
 # ── ② ASR 转写 ────────────────────────────────────────────────────────
-if ! skip 2; then
+# qwen 后端不在这里跑：推迟到 ③ 之后（要板书当上下文，且不能和 ① 抢显存）。
+if ! skip 2 && [[ "$ASR_BACKEND" == "whisper" ]]; then
   say "2/7 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
       --language zh --model "$ASR_MODEL" --beam-size 5 "${VAD_ARG[@]}" \
@@ -213,25 +248,99 @@ fi
 # ── ③ 板级 OCR：整板图 → 每板的区域 LaTeX（board_ocr/*.board_ocr.json）─
 # 大型数学对象（矩阵/行列式/方程组）为识别单位；spotted 区域分组后整组识别。
 # 末尾把每板结果汇成单文件 ocr.json（人工核对 + ④ 的文字擦除都吃它）。
-if ! skip 3; then
-  say "3/7 板级 OCR（大型数学对象）"
+# OCR 一轮：run_ocr <输出目录> <汇总文件> [board_ocr 额外参数…]
+# API 后端默认 board 任务（逐行转写 + 行内 $…$）、关思考、放大 2 倍：
+#   data/1 十块板 TER 6.8% → 2.7%，再加讲话上下文 → 1.7%；每板 68s → ~5s。
+#   见 steps/03_ocr/OCR_优化评测.md。OCR_TASK=auto 可回到旧的 formula 提示词。
+if [[ "$OCR_BACKEND" == "api" ]]; then
+  OCR_ARGS=(--task "${OCR_TASK:-board}" --no-think --upscale "${OCR_UPSCALE:-2}")
+else
+  OCR_ARGS=(--task auto)
+fi
+run_ocr() {
+  local outdir="$1" out_json="$2"; shift 2
   # board_ocr 收目录时会把 *_src/_ocr/_revealed/_ink 一起识别（RUNBOOK 里这些
   # 都是派生图），所以用一个只含主图的临时 staging 目录（符号链接，不复制）。
-  STAGE=$(mktemp -d)
+  local stage _rc
+  stage=$(mktemp -d)
   while read -r rel; do
-    [ -n "$rel" ] && ln -sf "$V/$rel" "$STAGE/$(basename "$rel")"
+    [ -n "$rel" ] && ln -sf "$V/$rel" "$stage/$(basename "$rel")"
   done < <(board_images)
-  echo "  板页主图 $(ls -1 "$STAGE" | wc -l) 张（已排除 _src/_ocr/_revealed/_ink）"
-  "$PY" -u "$S/03_ocr/board_ocr.py" "$STAGE" \
-      --mode "$OCR_MODE" --task auto --ocr-backend "$OCR_BACKEND" --outdir "$V/board_ocr" \
-      > "$V/logs/board_ocr.log" 2>&1
-  _rc=$?
-  rm -rf "$STAGE"
-  [ $_rc -eq 0 ] || exit $_rc
-  tail -5 "$V/logs/board_ocr.log"
-  "$PY" -u "$S/03_ocr/collect_board_ocr.py" "$V" \
+  echo "  板页主图 $(ls -1 "$stage" | wc -l) 张（已排除 _src/_ocr/_revealed/_ink）"
+  _rc=0
+  "$PY" -u "$S/03_ocr/board_ocr.py" "$stage" \
+      --mode "$OCR_MODE" "${OCR_ARGS[@]}" --ocr-backend "$OCR_BACKEND" --outdir "$outdir" "$@" \
+      > "$V/logs/$(basename "$outdir").log" 2>&1 || _rc=$?
+  rm -rf "$stage"
+  [ $_rc -eq 0 ] || { tail -5 "$V/logs/$(basename "$outdir").log" >&2; exit $_rc; }
+  tail -2 "$V/logs/$(basename "$outdir").log"
+  "$PY" -u "$S/03_ocr/collect_board_ocr.py" "$V" --ocr-dir "$outdir" --out "$out_json" \
       > "$V/logs/collect_ocr.log" 2>&1
-  tail -2 "$V/logs/collect_ocr.log"
+  tail -1 "$V/logs/collect_ocr.log"
+}
+# OCR ⇄ ASR 互为上下文，排成无环的三步：
+#   ③a OCR 首轮（无语音）→ ②' ASR（用 ③a 的板书）→ ③b OCR 终稿（用 ② 的讲话）
+# 只有 API + qwen 时才分两轮（API 关思考后一轮 ~1 分钟）；其余情况单轮，
+# 有现成 asr.json（whisper 已并行跑完）就直接带上讲话上下文。
+TWO_PASS=0
+[[ "$OCR_BACKEND" == "api" && "$ASR_BACKEND" == "qwen" ]] && ! skip 2 && TWO_PASS=1
+asr_ctx() {
+  if [[ "$OCR_BACKEND" == "api" && -f "$V/asr.json" && -f "$V/boards.json" ]]; then
+    echo --asr "$V/asr.json" --boards-json "$V/boards.json"
+  fi
+}
+
+if ! skip 3; then
+  if [[ "$TWO_PASS" == "1" ]]; then
+    say "3/7 板级 OCR · 首轮（给 ASR 当上下文）"
+    run_ocr "$V/board_ocr_pass1" "$V/ocr.pass1.json"
+  else
+    say "3/7 板级 OCR"
+    # shellcheck disable=SC2046
+    run_ocr "$V/board_ocr" "$V/ocr.json" $(asr_ctx)
+  fi
+fi
+
+# ── ②' Qwen3-ASR（③a 之后串行）：时间局部板书当上下文 ─────────────────
+if ! skip 2 && [[ "$ASR_BACKEND" == "qwen" ]]; then
+  say "2/7 ASR 转写（Qwen3-ASR，板书上下文）"
+  OCR_CTX=()
+  if [[ "$TWO_PASS" == "1" && -f "$V/ocr.pass1.json" ]]; then
+    OCR_CTX=(--ocr "$V/ocr.pass1.json")
+  elif [ -f "$V/ocr.json" ]; then
+    OCR_CTX=(--ocr "$V/ocr.json")
+  fi
+  # 没有板书时退回通用术语表（有板书时术语表只会拖慢 3~4 倍、不提准确率）
+  TERMS_ARG=()
+  [ ${#OCR_CTX[@]} -eq 0 ] && TERMS_ARG=(--hotwords-file "$S/02_asr/hotwords-default.txt")
+  if ! "$ASR_PY" -u "$S/02_asr/asr_qwen.py" "$VID" "${OCR_CTX[@]}" "${TERMS_ARG[@]}" \
+      --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
+      > "$V/logs/asr.log" 2>&1; then
+    echo "  ASR 失败，日志：$V/logs/asr.log" >&2
+    tail -8 "$V/logs/asr.log" >&2 || true
+    exit 1
+  fi
+  grep -E "^\[Qwen3-ASR\]" "$V/logs/asr.log" | tail -3
+fi
+
+# ── ③b OCR 终稿：带上 ② 的讲话当辨认参考（ASR→OCR 方向的互证）──────────
+if ! skip 3 && [[ "$TWO_PASS" == "1" ]]; then
+  say "3/7 板级 OCR · 终稿（讲话上下文）"
+  # shellcheck disable=SC2046
+  run_ocr "$V/board_ocr" "$V/ocr.json" $(asr_ctx)
+  # ③c 两轮读法在数学记号上不一致的行，看图（不给讲话）仲裁一次：终稿会把
+  # 式子往讲话/常理上靠（n=N+2→N+1、上下极限写反），而下游写稿模型照抄。
+  # ARBITRATE=0 关闭。
+  if [[ "$OCR_BACKEND" == "api" && "${ARBITRATE:-1}" == "1" ]]; then
+    if "$PY" -u "$S/03_ocr/arbitrate.py" "$V/board_ocr_pass1" "$V/board_ocr" \
+        --images "$V/boards" > "$V/logs/arbitrate.log" 2>&1; then
+      tail -1 "$V/logs/arbitrate.log"
+      "$PY" -u "$S/03_ocr/collect_board_ocr.py" "$V" --ocr-dir "$V/board_ocr" \
+          --out "$V/ocr.json" > "$V/logs/collect_ocr.log" 2>&1
+    else
+      echo "  ⚠️ ③c 仲裁失败（保留终稿原样）；详见 $V/logs/arbitrate.log"
+    fi
+  fi
 fi
 
 # ── ④ 板书手绘图提取：整板图 → pictures/ + pictures.json ──────────────
@@ -249,6 +358,28 @@ if ! skip 4; then
   "$PY" -u "$S/04_pictures/filter_pictures.py" "$V" --prune \
       >> "$V/logs/pictures.log" 2>&1
   tail -3 "$V/logs/pictures.log"
+  # ④b 精修：补全被切的笔画 → 白底纸面图；看图写一句说明、找出所配的那行板书
+  # （⑤ 据此把图插到那一行后面，不再按板窗口时间猜）。FIG_REFINE=0 关闭；
+  # FIG_TIKZ=1 试做 TikZ 重绘（编译 + 看图复核把关，data/2 三张全被拒，默认关）。
+  if [[ "$OCR_BACKEND" == "api" && "${FIG_REFINE:-1}" == "1" ]]; then
+    FIG_ARGS=()
+    [[ "${FIG_TIKZ:-0}" == "1" ]] && FIG_ARGS=(--tikz)
+    if "$PY" -u "$S/04_pictures/refine_figures.py" "$V" "${FIG_ARGS[@]}" \
+        >> "$V/logs/pictures.log" 2>&1; then
+      tail -1 "$V/logs/pictures.log"
+    else
+      echo "  ⚠️ ④b 精修失败（图保持原样）；详见 $V/logs/pictures.log"
+    fi
+  fi
+  # ④c 美化（全本地）：DBNet 文字检测剔掉混进图里的正文 → 骨架化统一笔宽 → 矢量 PDF。
+  # 没有 ~/venvs/paddle_det 时只做重描、不剔正文。FIG_BEAUTIFY=0 关闭。
+  if [[ "${FIG_BEAUTIFY:-1}" == "1" ]]; then
+    if "$PY" -u "$S/04_pictures/beautify.py" "$V" >> "$V/logs/pictures.log" 2>&1; then
+      tail -1 "$V/logs/pictures.log"
+    else
+      echo "  ⚠️ ④c 美化失败（用纸面图）；详见 $V/logs/pictures.log"
+    fi
+  fi
 fi
 
 # ── ⑤ 互证：OCR × ASR 对齐 + 纠错 + 按 ASR 嵌图 → fuse.json ─────────────
@@ -297,13 +428,14 @@ fi
 
 # ── ⑥ JSON to TeX：fuse.json → notes.tex（调用 API；带可点击时间戳）────
 if ! skip 7; then
-  say "6/7 JSON to TeX（API）"
+  say "6/7 JSON to TeX（$TEX_BACKEND：通读分节 → 逐节写稿）"
   TEX_ARGS=()
   if [[ "$TEX_BACKEND" == "api" ]]; then
     if [[ -z "${TIER2_API:-}" ]]; then
-      echo "⚠️  --TEXapi 需要先设 TIER2_API（OpenAI 兼容基地址），已回退本地" >&2
-      START_LLM=${START_LLM:-1}
-      _ensure_llm
+      # 没单独指定写稿端点：与 ③ OCR / ⑤ 互证共用 api_config.json（密钥不上命令行）
+      TEX_ARGS+=(--api shared --max-tokens "${TIER2_MAX_TOKENS:-8192}")
+      [[ -n "${TIER2_MODEL:-}" ]] && TEX_ARGS+=(--model "$TIER2_MODEL")
+      echo "  ⑥ 走云端：共用 api_config.json${TIER2_MODEL:+ / $TIER2_MODEL}"
     else
       TEX_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
                  --max-tokens "${TIER2_MAX_TOKENS:-8192}")

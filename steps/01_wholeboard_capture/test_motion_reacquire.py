@@ -522,14 +522,84 @@ class MotionReacquireTests(unittest.TestCase):
         revealed = accum.observe(frame, all_vis, 2.5)
         self.assertAlmostEqual(revealed.held_ink_frac, before.held_ink_frac,
                                places=4)
-        self.assertEqual(revealed.transition_status, "visibility_guard")
+        # 只防假开页，不再清空擦除证据（逐帧人形掩码下老师走动就会触发）
+        self.assertEqual(revealed.transition_status, "stable")
         self.assertTrue(revealed.suppress_start)
+        self.assertFalse(revealed.suppress_erase)
 
         erased = frame.copy()
         erased[20:30, 20:50] = 80
         for t in (3.0, 3.5, 4.0, 4.5):
             after = accum.observe(erased, all_vis, t)
         self.assertLess(after.held_ink_frac, before.held_ink_frac * 0.1)
+
+    def test_ink_erased_while_hidden_counts_as_removed_on_reveal(self):
+        accum = BoardAccum((100, 60), vote_window=3, occ_enable=False)
+        accum.bg = np.full((60, 100), 80, np.float32)
+        accum.bg_small = np.full((accum.bh, accum.bw), 80, np.float32)
+        frame = np.full((60, 100), 80, np.uint8)
+        frame[20:30, 20:50] = 210
+        all_vis = np.ones((60, 100), bool)
+        masked = all_vis.copy()
+        masked[:, :60] = False                       # 人挡住整段字
+        for t in (0.0, 0.5, 1.0):
+            accum.observe(frame, all_vis, t)
+        erased = np.full_like(frame, 80)
+        for t in (1.5, 2.0, 2.5):                     # 挡着的时候擦掉
+            accum.observe(erased, masked, t)
+        rms = [accum.observe(erased, all_vis, t).rm_rate for t in (3.0, 3.5, 4.0, 4.5)]
+        # 300 px 的字，重新可见后以「移除」计入（只计一次）
+        self.assertGreater(sum(rms) * 100 * 60, 250)
+        self.assertLess(sum(rms) * 100 * 60, 350)
+
+    def test_erase_then_rewrite_is_measured_by_erased_fraction(self):
+        # 边擦边写：擦掉左半段、马上在右边写同样多的字 —— held 墨迹几乎不变，
+        # 「已成形墨迹被擦掉的比例」应 ≈ 一半，并给出开始擦的时刻
+        accum = BoardAccum((100, 60), vote_window=3, occ_enable=False)
+        accum.bg = np.full((60, 100), 80, np.float32)
+        accum.bg_small = np.full((accum.bh, accum.bw), 80, np.float32)
+        vis = np.ones((60, 100), bool)
+        page = np.full((60, 100), 80, np.uint8)
+        page[20:30, 20:60] = 210
+        for k in range(30):
+            obs = accum.observe(page, vis, 0.5 * k)
+        self.assertEqual(obs.erased_frac, 0.0)
+        rewritten = np.full((60, 100), 80, np.uint8)
+        rewritten[20:30, 40:60] = 210                 # 右半段留着
+        rewritten[40:50, 30:50] = 210                 # 新写的一样多
+        for k in range(30, 40):
+            obs = accum.observe(rewritten, vis, 0.5 * k)
+        self.assertAlmostEqual(obs.held_ink_frac, 400 / 6000, delta=0.01)
+        self.assertGreater(obs.erased_frac, 0.4)
+        self.assertLess(obs.erased_frac, 0.6)
+        self.assertGreaterEqual(obs.erased_t0, 15.0)
+        self.assertLess(obs.erased_t0, 17.0)
+        # 窗口过了就不再算
+        for k in range(40, 300):
+            obs = accum.observe(rewritten, vis, 0.5 * k)
+        self.assertEqual(obs.erased_frac, 0.0)
+
+    def test_shadow_over_ink_is_not_counted_as_erased(self):
+        # 人边写边挡：掩码外的阴影让一半字暂时测不出来，过一会儿字原样回来
+        accum = BoardAccum((100, 60), vote_window=3, occ_enable=False)
+        accum.bg = np.full((60, 100), 80, np.float32)
+        accum.bg_small = np.full((accum.bh, accum.bw), 80, np.float32)
+        vis = np.ones((60, 100), bool)
+        page = np.full((60, 100), 80, np.uint8)
+        page[20:30, 20:60] = 210
+        for k in range(30):
+            accum.observe(page, vis, 0.5 * k)
+        shadow = page.copy()
+        shadow[20:30, 20:40] = 80
+        for k in range(30, 32):                       # 一两帧空白：不算擦
+            obs = accum.observe(shadow, vis, 0.5 * k)
+        self.assertEqual(obs.erased_frac, 0.0)
+        for k in range(32, 50):                       # 挡得久：先记成擦了
+            obs = accum.observe(shadow, vis, 0.5 * k)
+        self.assertGreater(obs.erased_frac, 0.3)
+        for k in range(50, 60):                       # 人走开，字原样在 → 撤销
+            obs = accum.observe(page, vis, 0.5 * k)
+        self.assertEqual(obs.erased_frac, 0.0)
 
     def test_visibility_loss_cannot_be_counted_as_wipe(self):
         state = BoardState(calib_obs=0, start_confirm_hits=2)
@@ -787,6 +857,64 @@ class MotionReacquireTests(unittest.TestCase):
         for t in (6, 6.5, 7):
             self.assertFalse(any(e.name == "erase" for e in
                                  feed(t, 0, 0.0)))
+
+
+class SlowWipeTests(unittest.TestCase):
+    @staticmethod
+    def _hist(points, dt=0.5):
+        return [(i * dt, v) for i, v in enumerate(points)]
+
+    def test_gradual_erase_fires_and_is_backdated(self):
+        from events import slow_wipe
+        # 写满 0.15 → 35 s 内一点点擦到 0.05，之后停在低位
+        pts = [0.15] * 60 + [0.15 - 0.10 * k / 70 for k in range(70)] + [0.05] * 14
+        h = self._hist(pts)
+        t0 = slow_wipe(h, h[-1][0])
+        self.assertIsNotNone(t0)
+        self.assertAlmostEqual(t0, 30.0, delta=4.0)      # 下降开始在 30 s
+
+    def test_small_or_short_dips_do_not_fire(self):
+        from events import slow_wipe
+        small = self._hist([0.15] * 60 + [0.12] * 20)                  # 只降 20%
+        self.assertIsNone(slow_wipe(small, small[-1][0]))
+        brief = self._hist([0.15] * 60 + [0.05] * 6)                   # 低位只 3 s
+        self.assertIsNone(slow_wipe(brief, brief[-1][0]))
+        spike = self._hist([0.05] * 30 + [0.20] + [0.05] * 30)         # 单帧尖峰不算峰
+        self.assertIsNone(slow_wipe(spike, spike[-1][0]))
+        sparse = self._hist([0.04] * 60 + [0.015] * 20)                # 绝对量太小
+        self.assertIsNone(slow_wipe(sparse, sparse[-1][0]))
+
+
+class ErasedWipeTests(unittest.TestCase):
+    def _run(self, enable, frac, hold_obs):
+        state = BoardState(calib_obs=0, start_confirm_hits=2,
+                           erased_wipe_enable=enable)
+        evs = []
+
+        def feed(t, add, ink, ef=0.0, ea=0.0, t0=None):
+            evs.extend(state.feed(Obs(t=t, add_rate=add, rm_rate=0.0, ink_frac=ink,
+                                      vis_frac=0.98, occ_frac=0, conf=1,
+                                      held_ink_frac=ink, erased_frac=ef,
+                                      erased_abs=ea, erased_t0=t0)))
+        for k in range(20):                       # 写字：开页
+            feed(0.5 * k, 0.01, 0.02 + 0.004 * k)
+        for k in range(20, 60):                   # 写完，静止
+            feed(0.5 * k, 0.0, 0.10)
+        # 边擦边写：净墨迹量不变，但一半已成形的字被擦了（擦除开始于 30 s）
+        for k in range(60, 60 + hold_obs):
+            feed(0.5 * k, 0.0, 0.10, frac, 0.05, 30.0)
+        return [e for e in evs if e.name == "erase"]
+
+    def test_fires_backdated_when_enabled(self):
+        er = self._run(True, 0.6, 24)
+        self.assertEqual(len(er), 1)
+        self.assertEqual(er[0].info["cause"], "erased_frac")
+        self.assertAlmostEqual(er[0].t, 30.0)
+
+    def test_needs_flag_fraction_and_hold(self):
+        self.assertEqual(self._run(False, 0.6, 24), [])
+        self.assertEqual(self._run(True, 0.3, 24), [])     # 比例不够
+        self.assertEqual(self._run(True, 0.6, 16), [])     # 只持续 7.5 s
 
 
 if __name__ == "__main__":

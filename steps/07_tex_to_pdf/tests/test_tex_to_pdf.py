@@ -39,3 +39,14 @@ class PickTexTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BadLinesTest(unittest.TestCase):
+    def test_warnings_are_not_healed(self):
+        out = "\n".join([
+            "warning: notes.tex:90: Underfull \\hbox (badness 10000) in paragraph",
+            "error: notes.tex:214: Missing $ inserted",
+            "! Missing $ inserted.",
+            "l.214 |a_",
+        ])
+        self.assertEqual(T._bad_lines(out), [214])

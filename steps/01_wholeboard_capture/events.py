@@ -23,10 +23,63 @@ class Event:
     info: dict = field(default_factory=dict)
 
 
+#: 慢擦：本页墨迹（含遮挡前沿用值）比近期峰值至少低这么多（相对）
+SLOW_WIPE_DROP = 0.4
+#: 慢擦：且绝对下降至少这么多（板面比例），防止稀疏页的小抖动
+SLOW_WIPE_MIN_ABS = 0.035
+#: 慢擦：低位要持续这么久才确认（老师边擦边讲，擦一半停下是常态）
+SLOW_WIPE_HOLD_S = 6.0
+#: 慢擦：峰值只在最近这么久内找
+SLOW_WIPE_LOOKBACK_S = 180.0
+#: 峰值用这么多个相邻观测的中位数，单帧尖峰（人影边缘、反光）不算峰
+SLOW_WIPE_PEAK_SMOOTH = 5
+
+#: 擦除比例判定（accum.erased_frac）：最近被擦掉的已成形墨迹占本页至少这么多
+ERASED_WIPE_FRAC = 0.4
+#: 且被擦面积占板面至少这么多（稀疏页擦两个字不算擦板）
+ERASED_WIPE_ABS = 0.04
+#: 且持续这么久（人刚走开、撤销还没来得及发生的那几帧不算）
+ERASED_WIPE_HOLD_S = 10.0
+
+
+def slow_wipe(hist, t: float) -> float | None:
+    """边讲边擦：本页墨迹一点点被擦掉，任何 5 s 窗口里的移除量都不够「擦板」。
+
+    data/2 b01 2657s：held 墨迹 35 s 内 0.152 → 0.054，单帧 rm 只有零点几个百分点。
+    ``hist`` 是本页 (t, held_ink) 序列（板动/重配准时清空，所以峰值与当前值
+    同一坐标系）。近期平滑峰值之后，墨迹持续 ``SLOW_WIPE_HOLD_S`` 低于峰值的
+    (1-DROP) 且绝对下降 ≥ MIN_ABS → 返回下降开始的时刻（峰值之后最后一次
+    还在峰值 95% 以上的时刻），否则 None。
+    """
+    pts = [(ti, v) for ti, v in hist if t - ti <= SLOW_WIPE_LOOKBACK_S]
+    k = SLOW_WIPE_PEAK_SMOOTH
+    if len(pts) < k + 4:
+        return None
+    vals = [v for _, v in pts]
+    smooth = [sorted(vals[i:i + k])[k // 2] for i in range(len(vals) - k + 1)]
+    i_peak = max(range(len(smooth)), key=lambda i: smooth[i])
+    peak = smooth[i_peak]
+    low = peak * (1.0 - SLOW_WIPE_DROP)
+    if peak - low < SLOW_WIPE_MIN_ABS:
+        low = peak - SLOW_WIPE_MIN_ABS
+    tail = [(ti, v) for ti, v in pts if t - ti <= SLOW_WIPE_HOLD_S]
+    if (len(tail) < 4 or tail[0][0] > t - SLOW_WIPE_HOLD_S + 1.0
+            or tail[0][0] <= pts[i_peak + k // 2][0]
+            or max(v for _, v in tail) > low):
+        return None
+    t_begin = pts[i_peak + k // 2][0]
+    for ti, v in pts[i_peak + k // 2:]:
+        if v >= 0.95 * peak:
+            t_begin = ti
+    return t_begin
+
+
 class BoardState:
     def __init__(
         self,
         *,
+        slow_wipe_enable: bool = False,  # 慢擦判定；capture.py 默认开（--no-slow-wipe 关）
+        erased_wipe_enable: bool = False,  # 擦除比例判定（见 ERASED_WIPE_*）
         quiet: float = 4.0,            # 停笔多久算写完
         add_hi: float = 0.0015,        # 落笔阈值（新增率）
         add_lo: float = 0.0004,        # 停笔阈值（双阈值迟滞，避免抖动反复触发）
@@ -334,6 +387,10 @@ class BoardState:
         self.erase_refractory_until = -1e9
         self.rm_history: deque[tuple[float, float]] = deque()
         self.ink_history: deque[tuple[float, float]] = deque(maxlen=64)
+        self.held_history: deque[tuple[float, float]] = deque(maxlen=1200)
+        self.slow_wipe_enable = slow_wipe_enable
+        self.erased_wipe_enable = erased_wipe_enable
+        self.erased_since: float | None = None
         self.rm_cells_history: deque[tuple[float, tuple[float, ...]]] = deque()
         self.add_window_history: deque[tuple[float, float]] = deque()
         # state 地板：合并回滚（capture.py 里的续页判定）会把 state_id 拨回旧号，
@@ -1048,6 +1105,51 @@ class BoardState:
                 "partial_wipe_confirmed_on_add": (
                     partial_wipe_on_add is not None),
             })
+        # ②″ 慢擦（见 slow_wipe）。板动、重配准、看不清时清空历史：峰值必须与
+        #     当前值在同一坐标系里比，否则旧坐标下的峰值会把正常回落当成擦板。
+        if (obs.edge_motion or obs.slide_shift != 0
+                or obs.transition_status != "stable" or erase_rebind_guard
+                or erase_reacquire_guard):
+            self.held_history.clear()
+        elif obs.vis_frac >= self.vis_min and self.t_start is not None:
+            self.held_history.append((t, float(obs.held_ink_frac)))
+        slow_t = (slow_wipe(self.held_history, t)
+                  if armed and self.slow_wipe_enable else None)
+        # ②‴ 擦除比例：边擦边写时净墨迹量被新字补回，慢擦看不出；但「已成形的字
+        #     被擦掉了多少」不会被别处的新字抵消（accum.erased_frac）。
+        erased_ok = (self.erased_wipe_enable and self.t_start is not None
+                     and obs.vis_frac >= self.vis_min and not obs.edge_motion
+                     and obs.slide_shift == 0 and obs.transition_status == "stable"
+                     and not erase_rebind_guard and not erase_reacquire_guard
+                     and obs.erased_frac >= ERASED_WIPE_FRAC
+                     and obs.erased_abs >= ERASED_WIPE_ABS)
+        if not erased_ok:
+            self.erased_since = None
+        elif self.erased_since is None:
+            self.erased_since = t
+        if (slow_t is None and armed and erased_ok
+                and t - self.erased_since >= ERASED_WIPE_HOLD_S):
+            slow_t = obs.erased_t0 if obs.erased_t0 is not None else self.erased_since
+            slow_cause = "erased_frac"
+        else:
+            slow_cause = "slow_held_drop"
+        if slow_t is not None and not wipe_confirmed:
+            vals = [v for _, v in self.held_history]
+            info = {"ink": obs.ink_frac, "rm_run": round(self.rm_run, 4),
+                    "rm_window": round(window_rm, 4), "rm_hits": 0,
+                    "rm_peak": 0.0, "window_wipe": False,
+                    "held_peak": round(max(vals, default=0.0), 4),
+                    "held_now": round(float(obs.held_ink_frac), 4),
+                    "closed_state_id": self.state_id, "confirmed_at": t,
+                    "detection_delay": round(t - slow_t, 3),
+                    "erased_frac": round(float(obs.erased_frac), 4),
+                    "erased_abs": round(float(obs.erased_abs), 4),
+                    "cause": slow_cause}
+            self.erased_since = None
+            evs.append(Event("erase", slow_t, info))
+            self._close_page(t)
+            return evs
+
         if (armed and not erase_occlusion_guard
                 and obs.slide_shift == 0
                 and not obs.edge_motion
@@ -1180,6 +1282,7 @@ class BoardState:
         self.rm_sum = 0.0
         self.erase_refractory_until = t + self.erase_refractory
         self.cooldown_until = t + self.cooldown
+        self.held_history.clear()
 
     # ---------------------------------------------------------------- 收尾
     def finish(self, t: float, obs: Obs | None = None) -> list[Event]:

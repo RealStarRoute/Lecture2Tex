@@ -124,5 +124,44 @@ class FigureTimingTest(unittest.TestCase):
             self.assertEqual(stats["figures"], 0)
 
 
+class FigureAnchorTest(unittest.TestCase):
+    """④b 给了锚点（所配板书行）时：跟着那一行走，带上说明与纸面图。"""
+
+    def _fuse_with_line(self):
+        fuse = _fuse()
+        # 板 b2 的例题行被 ⑤ 分进了第一节（板窗口时间会把图猜到第二节）
+        fuse["sections"][0]["blocks"].append(
+            {"kind": "text", "text": "(2) $f(x)=\\frac{1}{x}$ 在 $(0,1)$ 上局部有界",
+             "src": "ocr:B002L003", "sources": ["ocr:B002L003"], "t": 30.0,
+             "t_span": [30.0, 33.0], "board": "boards/b2.png"})
+        return fuse
+
+    def test_anchor_line_decides_section(self):
+        pics = _pictures({"anchor_text": "(2) f(x) = \\frac{1}{x} 在 (0, 1) 上局部有界",
+                          "caption": "函数 $y=1/x$ 的图像",
+                          "image_clean": "pictures/f7_clean.png"})
+        td, fuse, stats, _ = TestHelper._run(self, [("u0002", 80.0, 82.0)], pics,
+                                             self._fuse_with_line())
+        with td:
+            fig = [b for b in fuse["sections"][0]["blocks"] if b["kind"] == "figure"]
+            self.assertEqual(len(fig), 1)
+            self.assertEqual(fig[0]["anchor_src"], "ocr:B002L003")
+            self.assertEqual(fig[0]["t"], 30.0)
+            self.assertEqual(fig[0]["text"], "函数 $y=1/x$ 的图像")
+            self.assertEqual(fig[0]["image_clean"], "pictures/f7_clean.png")
+            self.assertEqual(stats.get("anchored"), 1)
+
+    def test_unmatched_anchor_falls_back_to_time(self):
+        pics = _pictures({"anchor_text": "完全无关的一行字，没有出现在板书里"})
+        td, fuse, stats, _ = TestHelper._run(self, [("u0002", 80.0, 82.0)], pics,
+                                             self._fuse_with_line())
+        with td:
+            self.assertFalse(stats.get("anchored"))
+            self.assertTrue(any(b["kind"] == "figure" for b in fuse["sections"][1]["blocks"]))
+
+
+TestHelper = FigureTimingTest
+
+
 if __name__ == "__main__":
     unittest.main()

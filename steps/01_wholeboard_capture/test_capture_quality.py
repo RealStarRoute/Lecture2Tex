@@ -3,8 +3,10 @@ import unittest
 
 import numpy as np
 
-from capture import (fill_hidden_from_history, page_frame_score,
+from capture import (edge_track_swap_offset, single_edge_jitter, fill_hidden_from_history,
+                     page_frame_score, page_selection_samples,
                      page_revision_score, remember_repair_sample,
+                     newer_revision_wins, person_mask_from,
                      select_repaired_view, stitch_surface)
 
 
@@ -14,6 +16,17 @@ class CaptureQualityTests(unittest.TestCase):
 
     def test_revision_score_does_not_apply_an_occlusion_penalty(self):
         self.assertAlmostEqual(page_revision_score(0.1, 0.9, 1.0), 0.09)
+
+    def test_newer_clear_revision_replaces_older_page(self):
+        # data/1 板 0#0：rev7（vis 0.99，内容更全）分数低于 rev5，也必须覆盖
+        self.assertTrue(newer_revision_wins(7, 5, 0.99, 1.0, False, 0.5))
+
+    def test_newer_revision_needs_clear_view_and_no_degradation(self):
+        self.assertFalse(newer_revision_wins(7, 5, 0.88, 1.0, False, 0.5))   # 被挡
+        self.assertFalse(newer_revision_wins(7, 5, 0.99, 1.0, True, 0.5))    # 退化
+        self.assertFalse(newer_revision_wins(7, 5, 0.99, 0.3, False, 0.5))   # 不完整
+        self.assertFalse(newer_revision_wins(5, 5, 0.99, 1.0, False, 0.5))   # 同一版
+        self.assertFalse(newer_revision_wins(7, None, 0.99, 1.0, False, 0.5))
 
     def test_hidden_pixels_are_filled_from_history_only(self):
         current = np.zeros((2, 3, 3), np.uint8)
@@ -138,6 +151,75 @@ class CaptureQualityTests(unittest.TestCase):
         repaired = result[1]
         # Latest sample wins the tie; its visible region remains exactly intact.
         np.testing.assert_array_equal(repaired[1, 1], b[1, 1])
+
+
+
+class EdgeTrackSwapTests(unittest.TestCase):
+    """data/2 第 50 分钟后：下边在板沿/柜框两条平行线间来回认，每次都冻结 4 秒。"""
+
+    def test_one_edge_swapped_to_nearby_line_is_not_motion(self):
+        off = edge_track_swap_offset((524.0, 755.5, "cabinet_0:e33-e5"),
+                                     "cabinet_0:e33-e4", 524.0, 765.8, tol_px=20)
+        self.assertEqual(off[0], 0.0)
+        self.assertAlmostEqual(off[1], 10.3)
+
+    def test_real_slide_or_new_rectangle_is_not_a_swap(self):
+        prev = (524.0, 755.5, "cabinet_0:e33-e5")
+        self.assertIsNone(edge_track_swap_offset(prev, "cabinet_0:e33-e4", 524, 820, 20))
+        self.assertIsNone(edge_track_swap_offset(prev, "cabinet_0:e47-e49", 300, 520, 20))
+        self.assertIsNone(edge_track_swap_offset(prev, "cabinet_1:e33-e4", 524, 760, 20))
+        self.assertIsNone(edge_track_swap_offset(prev, "cabinet_0:e33-e5", 524, 760, 20))
+
+
+class SingleEdgeJitterTests(unittest.TestCase):
+    def test_bottom_edge_hopping_between_parallel_lines_is_jitter(self):
+        # data/2 b00e01：上沿 525 不动，下沿 755 ↔ 745
+        self.assertTrue(single_edge_jitter((525.0, 755.0, "x"), 525, 745, tol_px=20))
+        self.assertTrue(single_edge_jitter((525.0, 745.0, "x"), 526, 755, tol_px=20))
+
+    def test_rigid_slide_and_large_jumps_are_not_jitter(self):
+        self.assertFalse(single_edge_jitter((525.0, 755.0, "x"), 515, 745, tol_px=20))
+        self.assertFalse(single_edge_jitter((525.0, 755.0, "x"), 300, 530, tol_px=20))
+        self.assertFalse(single_edge_jitter((525.0, 755.0, "x"), 525, 700, tol_px=20))
+
+
+class PageSelectionWindowTests(unittest.TestCase):
+    def _s(self, t):
+        return {"t": t, "img": None, "vis": None}
+
+    def test_frames_after_erase_start_are_excluded(self):
+        got = page_selection_samples([self._s(t) for t in (500, 530, 2205.5, 2206.6)],
+                                     t_done=530, t_erase=2207.0)
+        self.assertEqual([s["t"] for s in got], [500, 530])
+
+    def test_early_frames_far_before_last_revision_are_excluded(self):
+        # b00e00_s01：1746s（页刚开始、留着上一页残字）不能再赢过 2218s 的完整内容
+        got = page_selection_samples([self._s(t) for t in (1746.7, 2204.2, 2218.6)],
+                                     t_done=2198.9 + 600 - 1, t_erase=None)
+        self.assertEqual([s["t"] for s in got], [2204.2, 2218.6])
+
+    def test_empty_window_falls_back_to_all(self):
+        got = page_selection_samples([self._s(100.0)], t_done=5000.0, t_erase=None)
+        self.assertEqual(len(got), 1)
+
+
+class PersonMaskTests(unittest.TestCase):
+    class _Det:
+        def __init__(self, label, mask):
+            self.label, self.mask = label, mask
+
+    def test_uses_this_frames_person_boxes_padded(self):
+        person = np.zeros((100, 200), bool)
+        person[40:60, 90:110] = True
+        board = np.ones((100, 200), bool)
+        m = person_mask_from([self._Det("blackboard", board),
+                              self._Det("person", person)], (100, 200))
+        self.assertTrue(m[40:60, 90:110].all())
+        self.assertTrue(m[35, 100])           # 外扩一圈
+        self.assertFalse(m[5, 5])             # 板面不算人
+
+    def test_no_person_is_empty(self):
+        self.assertFalse(person_mask_from([], (10, 10)).any())
 
 
 if __name__ == "__main__":

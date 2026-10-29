@@ -132,6 +132,8 @@ dl_tectonic() {
   run "mkdir -p \"$HOME/bin\""
   run "curl -L -o /tmp/tectonic.tar.gz https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.15.0/tectonic-0.15.0-x86_64-unknown-linux-musl.tar.gz"
   run "tar -xzf /tmp/tectonic.tar.gz -C \"$HOME/bin\" tectonic"
+  # tectonic 按需下载宏包/字体：联网把讲义模板全字号编一遍，之后断网才编得动
+  run "mkdir -p /tmp/tectonic_warm && \"$HOME/bin/tectonic\" -X compile \"$ROOT/steps/07_tex_to_pdf/warm_cache.tex\" --outdir /tmp/tectonic_warm"
 }
 
 check_one() {  # $1 代号  $2 判据函数  $3 说明  $4 下载函数

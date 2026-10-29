@@ -485,6 +485,22 @@ def looks_like_latex(text: str) -> bool:
     return len(_LATEX_HINT.findall(str(text or ""))) >= 2
 
 
+def is_inline_mixed(text: str) -> bool:
+    r"""03 board 任务的行：中文正文 + 行内 ``$…$``（2026-10-28 起的默认格式）。
+
+    它也会被 :func:`looks_like_latex` 认成「整段 LaTeX」（``$`` 多于 2 个），
+    但走公式分支会**剥掉全部 $ 再整行塞进行间数学**——数学模式里的汉字直接
+    排不出来（实测「定义（Cauchy列）对于数列 $\{a_n\}$，若 …」只剩
+    「Cauchy {a_n} ∀ε…」）。判据：``$`` 成对、不含旧格式的 ``\text{`` /
+    行间定界符，且**数学之外**还有汉字。
+    """
+    t = str(text or "")
+    if "\\text{" in t or "$$" in t or "\\[" in t or t.count("$") % 2 or "$" not in t:
+        return False
+    outside = re.sub(r"\$[^$]*\$", "", t)
+    return bool(re.search(r"[\u4e00-\u9fff]", outside))
+
+
 _PUNCT = "，。；：、！？,;:!?）)】」"
 
 # 一条 \text{…} 里塞多少字就该折行（中文 40 字 ≈ 版心半行）
@@ -643,6 +659,13 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     text = str(b.get("text") or "").strip()
     if not text:
         return ""
+    if kind == "text" and is_inline_mixed(text):
+        rendered = ocrmix_to_tex(text)
+        env, name = _detect_env(b)
+        if env:
+            head = "\\begin{%s}" % env + ("[%s]" % _esc_text(name) if name else "")
+            return "%s\n%s\n\\end{%s}" % (head, rendered, env)
+        return rendered
     # 互证偶尔把整段 LaTeX 判成 text —— 按内容纠正，否则会走转义分支又超宽
     if kind == "text" and looks_like_latex(text):
         kind = "formula"
@@ -719,16 +742,37 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
 # 都支持 SetOCGState；不支持时仍能看见蓝色时间标签，只是点不开。
 TS_MACROS = r"""\usepackage{hyperref}
 \usepackage{ocgx2}
+\usepackage{zref-savepos}
+\usepackage{eso-pic}
 \hypersetup{hidelinks}
 \newcounter{tsstamp}
+\makeatletter
+% 时间标签：行内只排一个小色块；点开后的说明框在 shipout 时画到**页面最上层**
+% （eso-pic 前景层，位置由 zref-savepos 记下，需两遍编译，tectonic 自动重跑）。
+% 旧写法把 .78\linewidth 的 parbox 直接排在行内：OCG 只管显隐、不管排版，
+% 隐藏时也照占位置 —— 每个标签独占一行，「时间锚点」竖排出半页空白
+% （data/1 旧稿 8 页里 3 页是这个）；排在行内的浮层又会被后文压住。
 \newcommand{\tstamp}[2]{%
   \stepcounter{tsstamp}%
-  \begin{ocg}{ts-\thetsstamp}{ts-\thetsstamp}{0}%
-    \colorbox{black!5}{\parbox[t]{.78\linewidth}{\footnotesize #2}}%
-  \end{ocg}%
-  \switchocg{ts-\thetsstamp}{%
-    \colorbox{blue!10}{\footnotesize\,\,\textcolor{blue!55!black}{#1}}\,\,\,}%
+  \edef\ts@id{ts-\thetsstamp}%
+  \zsavepos{\ts@id}%
+  \switchocg{\ts@id}{%
+    \colorbox{blue!10}{\footnotesize\,\,\textcolor{blue!55!black}{#1}}}%
+  \expandafter\gdef\csname ts@text@\ts@id\endcsname{#2}%
+  \begingroup\edef\x{\endgroup
+    \noexpand\AddToShipoutPictureFG*{\noexpand\ts@draw{\ts@id}}}\x
+  \,\,%
 }
+\newcommand{\ts@draw}[1]{%
+  \setlength{\@tempdima}{\zposx{#1}sp}%
+  \ifdim\@tempdima>.55\paperwidth \setlength{\@tempdima}{.55\paperwidth}\fi
+  \put(\strip@pt\dimexpr\@tempdima-2em\relax,%
+       \strip@pt\dimexpr\zposy{#1}sp-6pt\relax){%
+    \begin{ocg}{#1}{#1}{0}%
+    \makebox[0pt][l]{\raisebox{-\height}{\fcolorbox{black!30}{yellow!8}{%
+      \parbox[t]{.4\paperwidth}{\footnotesize\csname ts@text@#1\endcsname}}}}%
+    \end{ocg}}}
+\makeatother
 \newcommand{\tsmarkcopy}[2]{%
   \href{javascript:app.clipboard.setString('#1')}{#2\,\,{\textcolor{blue!55!black}{\scriptsize[#1]}}}}
 \newcommand{\tsmark}[3]{%
@@ -772,19 +816,25 @@ def section_time_line(sec: dict) -> str:
     detail = ("本节 %s · %d 个互证块 · %d 张图 · 时间来自 ASR/板级证据"
               % (fmt_span(t0, t1), len(blocks), n_fig))
     # hypertarget：句级时间戳（\tsmark）跳到这一行，任何阅读器都支持
-    return (r"\hypertarget{tsline-%s}{}\noindent\small 时间 %s\par"
+    # 外面套一层组：\small 不能漏到后面的正文里
+    return (r"\hypertarget{tsline-%s}{}{\noindent\small\color{gray}时间 %s\par}"
             % (sec.get("id"), tstamp(fmt_span(t0, t1), detail)))
 
 
 def block_anchor_line(sec: dict, limit: int = 24) -> str:
     """节末的「时间锚点」：每条证据一个点击标签，展开精确秒数+来源+质量。"""
-    items: list[str] = []
+    items: list[tuple[float, str]] = []
+    seen: set[str] = set()
     for b in (sec.get("blocks") or []):
         if not isinstance(b, dict):
             continue
         t = b.get("t")
         if not isinstance(t, (int, float)):
             continue
+        # 同一秒的证据（板书行与它配上的讲话）只出一个标签，不然一排重复的 10:38
+        if fmt_clock(t) in seen:
+            continue
+        seen.add(fmt_clock(t))
         span = b.get("t_span") or [t, t]
         src = str(b.get("src") or ",".join(b.get("sources") or []) or "?")
         kind = str(b.get("kind") or "?")
@@ -794,13 +844,14 @@ def block_anchor_line(sec: dict, limit: int = 24) -> str:
                                         kind, quality, src)
         if snippet:
             detail += " · " + snippet
-        items.append(tstamp(fmt_clock(t), detail))
+        items.append((float(t), tstamp(fmt_clock(t), detail)))
         if len(items) >= limit:
             break
     if not items:
         return ""
+    # 按时间排：块序是「板书行在前、讲话在后」，原样排出来是 07:04 09:05 05:07…
     return (r"\par\smallskip\noindent{\footnotesize\color{gray}时间锚点：}"
-            + "".join(items))
+            + "".join(x for _, x in sorted(items, key=lambda p: p[0])))
 
 def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
                         provenance: str | None = None,

@@ -194,15 +194,17 @@ def load_detector(weights: str | None = None, device: str | None = None):
     return BoardDetector(weights=find_weights(weights), device=device, verbose=False)
 
 
-def detect_board_quads(frame, det, *, min_area_frac: float = 0.01) -> list[np.ndarray]:
+def detect_board_quads(frame, det, *, min_area_frac: float = 0.01,
+                       dets=None) -> list[np.ndarray]:
     """一帧里所有「板面」实例的四边形，按面积从大到小。
 
-    这是**每帧都要做**的事：板会滑动，位置不是常量。
+    这是**每帧都要做**的事：板会滑动，位置不是常量。``dets`` 传入本帧已有的
+    ``det.detect(frame)`` 结果时直接复用（人形掩码也要同一次检测）。
     """
     from detect_board import BOARD_LABELS
     out: list[tuple[float, np.ndarray]] = []
     h, w = frame.shape[:2]
-    for b in det.detect(frame):
+    for b in (det.detect(frame) if dets is None else dets):
         if b.label not in BOARD_LABELS:
             continue
         poly = getattr(b, "polygon", None)

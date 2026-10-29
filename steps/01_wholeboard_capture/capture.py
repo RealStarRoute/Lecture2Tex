@@ -140,6 +140,69 @@ def page_frame_score(vis_frac: float, sharpness: float) -> float:
     return max(0.0, float(vis_frac)) * (1.0 + max(0.0, float(sharpness)) / 500.0)
 
 
+def edge_track_swap_offset(prev_edge: tuple, new_id: str, y0: float, y1: float,
+                           tol_px: float) -> tuple[float, float] | None:
+    """框 id 变了但只是**一条边换了相邻轨迹**时，返回 (dy0, dy1) 偏移；否则 None。
+
+    ``prev_edge`` 是 (y0, y1, box_id)，box_id 形如 ``cabinet_0:e33-e5``（上边-下边）。
+    条件：同一柜体、上下边恰好一条 id 相同、两条边的位移都不超过 ``tol_px``。
+    真正的推拉移动是几十到几百像素，且同一 id 的逐帧位移另有判据，不受影响。
+    """
+    py0, py1, pid = prev_edge
+    if not pid or pid == new_id or ":" not in pid or ":" not in new_id:
+        return None
+    pc, pe = pid.split(":", 1)
+    nc, ne = new_id.split(":", 1)
+    pe, ne = pe.split("-"), ne.split("-")
+    if pc != nc or len(pe) != 2 or len(ne) != 2:
+        return None
+    if (pe[0] == ne[0]) == (pe[1] == ne[1]):        # 两条都同或都不同
+        return None
+    d0, d1 = float(y0) - float(py0), float(y1) - float(py1)
+    if abs(d0) > tol_px or abs(d1) > tol_px:
+        return None
+    return d0, d1
+
+
+def single_edge_jitter(prev_edge: tuple, y0: float, y1: float, tol_px: float,
+                       still_px: float = 2.5) -> bool:
+    """只有一条边跳了一小段、另一条纹丝不动 → 边缘检测在两条平行线之间跳，板没动。
+
+    推拉板是刚体，滑动时上下沿一起走；高度变了只能是检测器换了线。data/2 b00e01
+    1690~1780s：轨迹 id 一直是 e3-e4，下沿却在 755（板沿）和 745（粉笔槽）之间来回跳，
+    上沿钉在 525 —— 每跳一次触发 4 秒冻结、错位产生假的移除量，擦板和慢擦都判不出来。
+    """
+    d0, d1 = abs(float(y0) - prev_edge[0]), abs(float(y1) - prev_edge[1])
+    return min(d0, d1) <= still_px and max(d0, d1) <= tol_px
+
+
+#: 收尾选帧只看最后一次结案前这么久以内的样本
+SELECT_WINDOW_S = 600.0
+#: 擦板起始估计前留的余量（擦板判定有回溯误差）
+ERASE_GUARD_S = 2.0
+
+
+def page_selection_samples(samples: list[dict], t_done: float | None,
+                           t_erase: float | None) -> list[dict]:
+    """收尾「定时帧修复选优」的候选：只要擦板之前、且靠近最后一次结案的样本。
+
+    data/2 整课实测：``select_repaired_view`` 只按覆盖率×清晰度打分，不看内容是否写全，
+    16 页里 5 页挑中了比最后一次结案早 8~50 分钟的帧——b00e00_s01 最终图取自
+    1746s（该页刚开始、板还在下方、留着上一页的残字），而 2218s 的完整内容被丢掉；
+    另有页挑中擦板起始前 0.4s 的帧。同一页的内容以最后一次结案为准，所以：
+    擦板起始前 ``ERASE_GUARD_S`` 之后的样本一律不要；其余优先取最后一次结案前
+    ``SELECT_WINDOW_S`` 以内的，窗口里没有样本时才退回全部。
+    """
+    if t_erase is not None:
+        samples = [s for s in samples
+                   if float(s.get("t", 0.0)) <= float(t_erase) - ERASE_GUARD_S] or samples
+    if t_done is None:
+        return samples
+    near = [s for s in samples
+            if float(s.get("t", 0.0)) >= float(t_done) - SELECT_WINDOW_S]
+    return near or samples
+
+
 def select_repaired_view(samples: list[dict]) -> tuple | None:
     """Repair each periodic view from nearby views, then select its best result.
 
@@ -211,6 +274,48 @@ def page_revision_score(ink_clean: float, vis_frac: float,
     """Page score excludes person occlusion; hidden pixels are filled temporally."""
     return (max(0.0, float(ink_clean)) * max(0.0, float(vis_frac))
             * max(float(coverage), 0.05))
+
+
+#: 人形掩码向外扩的像素（YOLOE 掩码边缘贴得紧，衣角/手臂常漏一圈）
+PERSON_MASK_PAD_PX = 12
+
+
+def person_mask_from(dets, shape: tuple[int, int]) -> np.ndarray:
+    """本帧检测结果里所有 person 的并集，外扩 ``PERSON_MASK_PAD_PX``。
+
+    必须用**本帧**的检测：以前人形单独降频（2 s 一次）再跑一遍 YOLOE，中间帧沿用
+    旧掩码。data/2 b00e01_s03：老师 2 s 内从板左端走到板中间，新位置被当成
+    「可见板面」，成品图里留下两个人影，累积器也把被挡住的字当成「被擦掉」。
+    而板面定位本来就逐帧跑 YOLOE，结果里就有 person——复用它，零额外开销。
+    """
+    m = np.zeros(shape, np.uint8)
+    for b in dets:
+        if b.label == "person" and b.mask is not None:
+            m |= b.mask.astype(np.uint8)
+    if not m.any():
+        return m.astype(bool)
+    pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * PERSON_MASK_PAD_PX + 1,) * 2)
+    return cv2.dilate(m, pad) > 0
+
+
+#: 新一次结案（同页更晚的 revision）至少要这么「看得清」才无条件覆盖旧图
+NEWER_REV_VIS_MIN = 0.95
+
+
+def newer_revision_wins(revision: int, kept_revision: int | None, vis_frac: float,
+                        coverage: float, degraded: bool, min_coverage: float) -> bool:
+    """同一页上更晚的一次结案，只要看得清，就应覆盖旧图。
+
+    同一 state 内书写只增不减（擦板会开新 state），所以**更晚 = 内容更全**。
+    质量分 ``page_revision_score`` 却不随内容单调：实测 data/1 板 0#0，
+    rev5（老师半挡在板前，vis 0.935）细笔画分 0.104，而内容更全、完全无遮挡的
+    rev7（vis 0.99）只有 0.088 —— 人的轮廓被算成了笔画。于是 rev6/rev7 都被
+    判 "worse"，成品缺了最后一行「从而 Σ1/n = +∞」，下游 OCR 无从识别。
+
+    这里不碰质量分本身（它还用于跨页去重），只加一条「新且清楚就赢」的规则。
+    """
+    return (not degraded and kept_revision is not None and revision > kept_revision
+            and vis_frac >= NEWER_REV_VIS_MIN and coverage >= min_coverage)
 
 
 def fill_hidden_from_history(image: np.ndarray, visible: np.ndarray,
@@ -806,6 +911,21 @@ def main(argv=None) -> int:
     ap.add_argument("--max-occ", type=float, default=0.5,
                     help="结案时被遮挡比例高于它 → 判为看不清，keep=false")
     ap.add_argument("--no-diag", action="store_true")
+    ap.add_argument("--slow-wipe", action=argparse.BooleanOptionalAction, default=True,
+                    help="按本页墨迹相对近期峰值的持续下降判「边讲边擦」（见 events.slow_wipe）；"
+                         "data/2 整课命中 3→5，误报交给收尾去重")
+    ap.add_argument("--erased-wipe", action=argparse.BooleanOptionalAction, default=True,
+                    help="按「最近被擦掉的已成形墨迹占本页比例」判擦板（accum.erased_frac，"
+                         "边擦边写时慢擦看不出来）；data/2 整课按板命中 3→9（按柜 11/12），"
+                         "多切的页见 采集优化记录")
+    ap.add_argument("--no-page-dedup", dest="page_dedup", action="store_false",
+                    help="不做收尾的相邻页去重（page_dedup.py）")
+    ap.add_argument("--obs-trace", type=Path, default=None,
+                    help="诊断：每块板每次观测（add/rm/ink/held/vis/事件）写成 JSONL，"
+                         "调擦板判定时用（整课约 60 MB）")
+    ap.add_argument("--no-post-analysis", dest="post_analysis", action="store_false",
+                    help="跳过收尾的轨迹重绘与换位检测（纯诊断，2 小时视频约 6 分钟；"
+                         "不影响 boards/ 与 boards.json）")
     ap.add_argument("--edge-gap-s", type=float, default=2.0,
                     help="板边轨迹允许插值的最大缺口；超过后该板框视为不完整")
     ap.add_argument("--edge-tracks", type=str, default=None,
@@ -987,7 +1107,9 @@ def main(argv=None) -> int:
     cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
 
     def _mk_state():
-        return BoardState(quiet=args.quiet, add_hi=args.add_hi, add_lo=args.add_lo,
+        return BoardState(slow_wipe_enable=args.slow_wipe,
+                          erased_wipe_enable=args.erased_wipe,
+                          quiet=args.quiet, add_hi=args.add_hi, add_lo=args.add_lo,
                           vis_min=args.vis_min, wipe_min_abs=args.wipe_min_abs,
                           erase_writing_min_window_rm=args.erase_writing_min_window_rm,
                           erase_writing_min_peak=args.erase_writing_min_peak,
@@ -1283,11 +1405,8 @@ def main(argv=None) -> int:
     person_mask = None
     next_yolo = 0.0
     if args.person == "yoloe":
-        from detect_board import BoardDetector
-        from weights import find as find_weights
-        det = BoardDetector(weights=find_weights(args.weights),
-                            device=args.device, verbose=False)
-        log("[人] 人物掩码：YOLOE（降频）", logpath)
+        # 与板面定位共用同一个检测器、同一次逐帧检测（以前另载一份模型、2 s 才跑一次）
+        log("[人] 人物掩码：YOLOE（与板面定位同帧检测）", logpath)
 
     PROF: dict[str, float] = {}
     import time as _time
@@ -1329,6 +1448,8 @@ def main(argv=None) -> int:
     edge_box_history = []
     edge_candidates: dict[int, dict[str, dict[str, float]]] = {}
     identity_state: dict[int, dict] = {}
+    obs_trace = (open(args.obs_trace, "w", encoding="utf-8", buffering=1)
+                 if args.obs_trace else None)
 
     while unknown_length or idx < f0 + n_proc:
         _tg = _time.perf_counter()
@@ -1345,22 +1466,25 @@ def main(argv=None) -> int:
                 _time.perf_counter() - _tg)
 
             # 人物掩码（可选，降频）
-            if args.person == "yoloe" and t >= next_yolo:
-                p = np.zeros(gray.shape, bool)
-                for b in det.detect(frame):
-                    if b.label == "person":
-                        p |= b.mask
-                person_mask = p
+            # 板面定位与人形掩码共用同一次检测（逐帧）；只有 --det-every>1 时，
+            # 非检测帧才按 --yolo-every 单独补跑人形
+            run_det = (n_seen - 1) % max(args.det_every, 1) == 0
+            dets = None
+            if run_det or (args.person == "yoloe" and t >= next_yolo):
+                _t0 = _time.perf_counter()
+                dets = det.detect(frame)
+                PROF["1_yoloe_detect"] = PROF.get("1_yoloe_detect", 0.0) + (
+                    _time.perf_counter() - _t0)
+            if args.person == "yoloe" and dets is not None:
+                person_mask = person_mask_from(dets, gray.shape)
                 next_yolo = t + args.yolo_every
 
             # ③-1 逐帧定位（板会滑动，不能一次定死）：YOLOE 检出 → 与上一帧按 IoU 关联
             hit: dict[int, np.ndarray] = {}
             # ⚠️ 别写 `n_seen % det_every == 1`：det_every=1 时 x%1 恒为 0，永远不触发
-            if (n_seen - 1) % max(args.det_every, 1) == 0:
-                _t0 = _time.perf_counter()
-                new_q = detect_board_quads(frame, det, min_area_frac=args.det_min_area)
-                PROF["1_yoloe_detect"] = PROF.get("1_yoloe_detect", 0.0) + (
-                    _time.perf_counter() - _t0)
+            if run_det:
+                new_q = detect_board_quads(frame, det, min_area_frac=args.det_min_area,
+                                           dets=dets)
                 _t0 = _time.perf_counter()
                 hit = associate([c["quad"] for c in comps], new_q, gray.shape[:2])
                 PROF["2_associate"] = PROF.get("2_associate", 0.0) + (
@@ -1561,6 +1685,27 @@ def main(argv=None) -> int:
                                 t + args.edge_motion_hold_s)
                         x0, y0, x1, y1 = found["box"]
                         prev_edge = b.get("_edge_motion_box")
+                        # 同一块板的一条边在两条平行线（板沿 / 柜框横档，相距
+                        # 6~13 px）之间来回认：只换了轨迹 id、板没动。记下偏移，
+                        # 之后按偏移把这条轨迹折回原几何，免得每次换轨都触发
+                        # 4 秒冻结（data/2 第 50 分钟后 436 次换轨，擦板全漏）。
+                        offsets = b.setdefault("_edge_track_offsets", {})
+                        if prev_edge is not None and found["id"] not in offsets:
+                            off = edge_track_swap_offset(
+                                prev_edge, found["id"], float(y0), float(y1),
+                                tol_px=max(2.5 * args.edge_motion_threshold_px,
+                                           0.08 * (float(y1) - float(y0))))
+                            if off is not None:
+                                offsets[found["id"]] = off
+                        if found["id"] in offsets:
+                            y0 = float(y0) - offsets[found["id"]][0]
+                            y1 = float(y1) - offsets[found["id"]][1]
+                        if prev_edge is not None and single_edge_jitter(
+                                prev_edge, y0, y1,
+                                tol_px=max(2.5 * args.edge_motion_threshold_px,
+                                           0.08 * (prev_edge[1] - prev_edge[0]))):
+                            # 只有一条边在两条平行线间跳：沿用上一帧几何，不算移动
+                            y0, y1 = prev_edge[0], prev_edge[1]
                         if prev_edge is not None:
                             edge_delta = max(abs(float(y0) - prev_edge[0]),
                                              abs(float(y1) - prev_edge[1]))
@@ -1578,6 +1723,10 @@ def main(argv=None) -> int:
                                 b["edge_motion_until"] = max(
                                     float(b.get("edge_motion_until", -1e9)),
                                     t + hold_s)
+                                # 真动了：换轨偏移作废（几何已经变了），用原始框
+                                if offsets:
+                                    offsets.clear()
+                                    x0, y0, x1, y1 = found["box"]
                         b["_edge_motion_box"] = (float(y0), float(y1), found["id"])
                         b["quad"] = rect_quad(x0, y0, x1, y1)
                         b["edge_box_id"] = found["id"]
@@ -1686,7 +1835,16 @@ def main(argv=None) -> int:
                         f"add_hi={st.add_hi:.4f} add_lo={st.add_lo:.4f}", logpath)
                 obs.cx = float(b["quad"][:, 0].mean())     # 面板中心（轨迹诊断）
                 obs.cy = float(b["quad"][:, 1].mean())
-                for ev in st.feed(obs):
+                _evs = st.feed(obs)
+                if obs_trace is not None:
+                    _o = {k: (round(v, 5) if isinstance(v, float) else v)
+                          for k, v in vars(obs).items()
+                          if not isinstance(v, (tuple, list, np.ndarray))}
+                    _o.update(tag=b["tag"], state_id=st.state_id,
+                              events=[[e.name, round(e.t, 2), e.info.get("cause")]
+                                      for e in _evs])
+                    obs_trace.write(json.dumps(_o, ensure_ascii=False) + "\n")
+                for ev in _evs:
                     b["events"].append({"name": ev.name, "t": ev.t, **ev.info})
                     if (ev.name == "start"
                             and ev.info.get("cause") == "rebase_existing_ink"):
@@ -1707,6 +1865,9 @@ def main(argv=None) -> int:
                         sid = ev.info.get("closed_state_id", b["state"].state_id - 1)
                         prev_entry = next((e for e in b["entries"]
                                            if e["state_id"] == sid), None)
+                        if prev_entry is not None:
+                            # 擦板起始估计：收尾选帧不许用这之后的帧（板正在被擦）
+                            prev_entry["t_erase"] = float(ev.t)
                         comp = _page_group(b["tag"])
                         closed = page_reg.setdefault(comp, [])
                         pref = b.get("page_ink_ref")
@@ -2232,7 +2393,9 @@ def main(argv=None) -> int:
                 old = unique.get(key)
                 if old is None or float(sample.get("q", 0.0)) > float(old.get("q", 0.0)):
                     unique[key] = sample
-            result = select_repaired_view(list(unique.values()))
+            cands = page_selection_samples(list(unique.values()),
+                                           e.get("t_done"), e.get("t_erase"))
+            result = select_repaired_view(cands)
             if result is None:
                 continue
             score, img, src, picked_t, coverage, sharp, _ = result
@@ -2307,8 +2470,8 @@ def main(argv=None) -> int:
                      for b in boards},
         "processed": {"start": args.start, "duration": args.duration,
                       "fps": native_fps / stride, "frames": n_seen},
-        "params": {k: v for k, v in vars(args).items()
-                   if k not in ("video", "outdir")},
+        "params": {k: (str(v) if isinstance(v, Path) else v)
+                   for k, v in vars(args).items() if k not in ("video", "outdir")},
         "units": "「页」= 一块面板在两次擦板之间的一次状态（state）：擦板翻页、"
                  "部分擦除续页（滑窗墨迹掩码自动淡出被擦笔画）、滑走又滑回且内容"
                  "一致（包含度≥0.6 或 IoU≥0.5，不限时）也续页。boards 只留非空页；"
@@ -2335,6 +2498,15 @@ def main(argv=None) -> int:
         "samples": edge_box_history,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"✅ 板表 → {outdir/'boards.json'}（{payload['n_boards']} 块）", logpath)
+    # 收尾去重：被遮挡误判的擦板会交付几张内容相同的页（data/2：b01e01 s01~s04）
+    if getattr(args, "page_dedup", True):
+        try:
+            from page_dedup import dedup_boards
+            n_dup = dedup_boards(outdir, log=lambda m: log(m, logpath))
+            if n_dup:
+                log(f"✅ 收尾去重：并掉 {n_dup} 页内容相同的页（挪到 boards_dup/）", logpath)
+        except Exception as e:                                # noqa: BLE001
+            log(f"⚠️ 收尾去重失败（boards.json 保持原样）：{type(e).__name__}: {e}", logpath)
 
     if args.profile:
         total = time.time() - t_start
@@ -2364,6 +2536,9 @@ def main(argv=None) -> int:
 
     log(f"完成：{n_seen} 帧 / {wall:.0f}s（{timing['ms_per_frame']} ms/帧；"
         f"处理了 {vid_s/60:.1f} 分钟视频，约 {timing['speed_vs_realtime']}× 实时）", logpath)
+    if not getattr(args, "post_analysis", True):
+        log(f"✅ 板边框已用于逐帧处理（跳过轨迹重绘/换位检测；需要时去掉 --no-post-analysis）", logpath)
+        return 0
     try:
         for plotter in ("replot.py", "bands.py"):
             result = subprocess.run([sys.executable, str(HERE / "board_cut" / plotter),
@@ -2697,6 +2872,9 @@ def capture(board: dict, ring: deque, outdir: Path, args, t: float,
     else:
         improves = ((not degraded and not entry.get("keep", False))
                     or q > entry.get("quality_score", -1.0))
+    improves = improves or newer_revision_wins(
+        entry["revision"], entry.get("kept_revision"), obs.vis_frac, cov,
+        degraded, args.min_coverage)
     # 时代帧也要走合成路径：拼接需要**每个时代**的最佳帧，而不是只有比
     # 全页历史最佳更好的那几个（实测 b01p10_s01 约 20 个时代只收到 2 帧，
     # 板面大半还是丢了）。多时代页的成品最终由收尾 stitch_surface 覆盖，
@@ -2833,6 +3011,7 @@ def capture(board: dict, ring: deque, outdir: Path, args, t: float,
         "keep": not degraded,
         "drop_reason": why,
         "quality_score": round(max(q, entry.get("quality_score", -1.0)), 5),
+        "kept_revision": entry["revision"],
         "status": "final" if final else "pending",
         "ink_coverage": round(cov, 3),
         "out_size": [int(board_bgr.shape[1]), int(board_bgr.shape[0])],

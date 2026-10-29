@@ -190,6 +190,15 @@ for k, (x1, y1, x2, y2) in enumerate(crops):
 step = max(1, int(round(args.cadence * fps)))
 idx, t, n_samples = 1, args.start, 0
 while True:
+    # 只在采样帧上取图：跳过的帧只 grab()（照样解码，但不做 BGR 转换与拷贝）。
+    # 2 小时视频 17.9 万帧里只用 1/12，cap.read() 全取时预扫描要 8.5 分钟。
+    if idx % step:
+        if not cap.grab():
+            break
+        idx += 1
+        if args.limit and args.start + idx / fps > args.limit:
+            break
+        continue
     ok, fr = cap.read()
     if not ok:
         break

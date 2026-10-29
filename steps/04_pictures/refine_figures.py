@@ -1,0 +1,445 @@
+r"""refine_figures.py —— ④b 手绘图精修：补全裁框、粉笔转纸面、配说明、找所配板书、TikZ 重绘。
+
+为什么
+======
+④ 切出来的图是板面原像素（data/2 的 1/x 图只有 118×112），绿底、糊、边上还带着
+半行正文（「例 (0,1)」「解」）；⑤ 只知道图在哪块板上，节里随便找个时间插到节末，
+⑥ 原样 ``\includegraphics`` 一张绿色小方块。本步对每张图做四件事：
+
+1. **补全裁框**（确定性）：④ 的框常把刻度标签、曲线端点切掉一截。把**穿过框边**
+   的粉笔连通域整个收进来（只在四周 25% 的余量里长）。
+   最初让视觉模型给紧框坐标——实测不可靠：数轴图上它把 0、½、⅓、1 的刻度标签
+   全裁掉了，另一张反而把旁边正文框了进来。模型说「不是图」时再问一次，
+   **两次都说不是才去掉**（单问一次时同一张数轴图三次里有一次被判非图；
+   而被手和板擦挡掉大半的图不去掉，讲义里就是一团看不懂的笔画）。
+2. **配说明 + 找锚点**：一句话说明画了什么（只描述看得见的东西），并从这块板的 OCR
+   文字里**原样抄出**这幅图配的那一行 —— ⑤ 用它把图插到那一行所在的节，⑥ 插到行文里。
+3. **粉笔转纸面**（纯 OpenCV，确定性）：减板面背景、软阈值、放大，出白底黑线的
+   ``fig_XXXX_clean.png``，印在讲义上比绿底清楚得多。
+4. **TikZ 重绘**（``--tikz`` 才开，默认关）：模型按图重画；代码先离线编译，编不过就扔；
+   编过的再渲染成图，和原图并排给模型**复核**，说不像就扔。讲义里重绘图永远和原图
+   并排、标「重绘」，不替代原图。
+   默认关的原因（data/2 三张图实测）：三张重绘全被复核拒掉，而且拒得对——数轴把
+   0、½、⅓、1 画成了 0、½、1 三个空心点，1/x 图编了 $f(x_0)$ 标注还压在曲线上，
+   开集图丢了虚线和区间括号。被拒的渲染留在 ``logs/figure_refine/`` 备查。
+
+任何一步失败都退回原样（原裁片、无说明、无重绘），不阻断流水线。
+
+用法
+====
+    python steps/04_pictures/refine_figures.py <V> [--tikz] [--think] [--workers 4]
+
+读写 ``<V>/pictures.json``（原地加字段：``image_clean``、``bbox_refined``、
+``caption``、``anchor_text``、``tikz``、``refine``），图写进 ``<V>/pictures/``。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "03_ocr"))
+
+CROP_PAD = 0.25          # 候选框四周多看一圈（相对边长），标签常在框外
+CROP_UPSCALE = 3.0       # 给模型看的裁片放大倍数
+CLEAN_SCALE = 4          # 纸面图放大倍数（板面原像素太小，直接印会糊）
+REFINE_FIELDS = ("image_clean", "bbox_refined", "caption", "anchor_text", "tikz")
+TIKZ_PREAMBLE = (r"\documentclass[11pt]{ctexart}" "\n"
+                 r"\usepackage{amsmath,amssymb,tikz}" "\n"
+                 r"\pagestyle{empty}" "\n" r"\begin{document}" "\n")
+
+REFINE_PROMPT = """第一张图是一整块黑板，红框标出了程序找到的一个「手绘图」候选。
+第二张图是这个候选放大后的样子（四周多留了一圈）。
+
+这块板的文字（OCR，可能有错）：
+{ocr}
+
+请判断并输出 JSON：
+1. "is_figure"：红框里是不是**手绘的图形**（坐标图、数轴、几何图、示意图、韦恩图等）。
+   只有文字/公式、或空白黑板、或人；或者图被人/手/板擦挡住大半、看不出画了什么 → false。
+2. "caption"：一句中文说明图上画了什么（≤30 字）。只写看得见的内容，不推断、不评价。
+   数学记号用 $...$。
+3. "anchor"：从上面的板书文字里**原样抄一段**（10~40 字），是这幅图所配的那一行/那道例题；
+   找不到就填 ""。
+{tikz_rule}
+只输出 JSON，不要解释。"""
+
+TIKZ_RULE = """4. "tikz"：用 TikZ 把这幅图**照原样**重画：`\\begin{tikzpicture}...\\end{tikzpicture}`，
+   宽不超过 6cm。只画图上真有的东西（曲线形状、虚线、端点开闭、刻度与标签位置都照着画），
+   不添加图上没有的元素；标签用数学模式，用 below/left/above right 等放在线旁，
+   **标签之间、标签与线条都不许重叠**。只用 TikZ 基本命令（\\draw \\node \\fill plot circle，
+   不要 \\usetikzlibrary）。图太复杂画不像就填 ""。
+"""
+
+VERIFY_PROMPT = """第一张图是黑板上的手绘图，第二张是根据它重画的图。
+请核对重画图是否**忠实**：曲线/线段的形状与走向、端点和标注的位置、虚实线、数量
+（几条线、几个点）是否一致。手绘的歪斜、粗细不算差异；多画了、少画了、画反了、
+标注错了才算。另外，重画图里**标注互相重叠、文字压在线上**也算不合格。
+只输出 JSON：{"faithful": true/false, "issues": "不一致之处，没有填空串"}"""
+
+
+# ─────────────────────────────────────────────── 图像处理（确定性）
+
+def pad_box(box, w: int, h: int, pad: float = CROP_PAD) -> list[int]:
+    x0, y0, x1, y1 = [int(v) for v in box]
+    px = int(round((x1 - x0) * pad)) + 6
+    py = int(round((y1 - y0) * pad)) + 6
+    return [max(0, x0 - px), max(0, y0 - py), min(w, x1 + px), min(h, y1 + py)]
+
+
+def chalk_to_paper(crop: np.ndarray, scale: int = CLEAN_SCALE) -> np.ndarray:
+    """粉笔板书 → 白底黑线：放大后减去大尺度背景，按亮度差软阈值。
+
+    板面背景（绿/黑、光照不匀）用大核中值滤波估计；粉笔比背景亮，差值归一化到
+    99.5 分位后做软阈值，低于 18% 的雾（擦除残影、压缩噪声）直接归零。
+    """
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    g = cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    k = int(31 * scale / 2) * 2 + 1
+    bg = cv2.medianBlur(g, k).astype(np.float32)
+    ink = np.clip(g.astype(np.float32) - bg, 0, None)
+    hi = float(np.percentile(ink, 99.5))
+    ink = np.clip(ink / max(hi, 1.0), 0, 1)
+    ink = np.clip((ink - 0.18) / 0.6, 0, 1)
+    ink = cv2.GaussianBlur(ink, (0, 0), 0.8)
+    return (255 * (1 - ink)).astype(np.uint8)
+
+
+def parse_json(text: str) -> dict | None:
+    t = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
+    m = re.search(r"\{.*\}", t, re.S)
+    if not m:
+        return None
+    try:
+        v = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def grow_box(board: np.ndarray, box, pad: float = CROP_PAD) -> list[int]:
+    """把穿过框边的粉笔笔画整个收进来（只在 pad_box 的余量里长），返回新框。
+
+    墨迹按 chalk_to_paper 的口径（scale=1）取，3×3 膨胀把粉笔断笔连上；
+    一个连通域至少 1/4 在原框里、又伸出框外，就把框扩到包住它——但整个连通域
+    必须落在余量区里（伸到余量外的是成行正文或别的东西，不收）。
+    data/2 数轴图：只要求「相交」时把下一行正文一个字一个字全收了进来。
+    """
+    H, W = board.shape[:2]
+    ob = [int(v) for v in box]
+    pb = pad_box(ob, W, H, pad)
+    region = board[pb[1]:pb[3], pb[0]:pb[2]]
+    if region.size == 0:
+        return ob
+    ink = (chalk_to_paper(region, scale=1) < 128).astype(np.uint8)
+    ink = cv2.dilate(ink, np.ones((3, 3), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    rw, rh = region.shape[1], region.shape[0]
+    bx0, by0, bx1, by1 = ob[0] - pb[0], ob[1] - pb[1], ob[2] - pb[0], ob[3] - pb[1]
+    nx0, ny0, nx1, ny1 = bx0, by0, bx1, by1
+    for i in range(1, n):
+        x, y, w, h, area = [int(v) for v in stats[i]]
+        if area < 6:
+            continue
+        iw = max(0, min(x + w, bx1) - max(x, bx0))
+        ih = max(0, min(y + h, by1) - max(y, by0))
+        inside = x >= bx0 and y >= by0 and x + w <= bx1 and y + h <= by1
+        # 至少 1/4 在框里才算「被框边切断」的笔画；只擦到框边的是旁边正文行的字
+        if inside or iw * ih < 0.25 * w * h:
+            continue
+        if x <= 0 or y <= 0 or x + w >= rw or y + h >= rh:
+            continue            # 碰到余量边：是更大的东西（正文行），不收
+        nx0, ny0 = min(nx0, x), min(ny0, y)
+        nx1, ny1 = max(nx1, x + w), max(ny1, y + h)
+    return [pb[0] + nx0, pb[1] + ny0, pb[0] + nx1, pb[1] + ny1]
+
+
+def board_ocr_lines(v: Path, source_image: str) -> list[str]:
+    """该板的终稿 OCR 行（board_ocr/<stem>.board_ocr.json），去掉文档壳与 \\text{}。"""
+    stem = Path(str(source_image)).stem
+    p = v / "board_ocr" / (stem + ".board_ocr.json")
+    if not p.is_file():
+        return []
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    out = []
+    for r in doc.get("regions") or []:
+        for ln in str(r.get("text") or r.get("latex") or "").split("\n"):
+            ln = ln.strip()
+            if not ln or ln.startswith(("\\documentclass", "\\usepackage", "\\begin{document}",
+                                        "\\end{document}")):
+                continue
+            out.append(ln)
+    return out
+
+
+# ─────────────────────────────────────────────── TikZ 校验
+
+def find_tectonic() -> str | None:
+    for c in (os.environ.get("TECTONIC"), str(Path.home() / "bin" / "tectonic"),
+              shutil.which("tectonic")):
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def clean_tikz(code: str) -> str | None:
+    code = (code or "").strip()
+    m = re.search(r"\\begin\{tikzpicture\}.*?\\end\{tikzpicture\}", code, re.S)
+    if not m:
+        return None
+    code = m.group(0)
+    # 不许拉库、不许读写文件、不许改全局
+    if re.search(r"\\(usetikzlibrary|input|include|write|immediate|openout|def|"
+                 r"newcommand|renewcommand|catcode|usepackage)\b", code):
+        return None
+    return code
+
+
+def compile_tikz(code: str, tectonic: str, workdir: Path) -> Path | None:
+    """离线编一页只含这幅 TikZ 的 PDF，成功返回 PDF 路径。"""
+    tex = workdir / "fig.tex"
+    tex.write_text(TIKZ_PREAMBLE + code + "\n\\end{document}\n", encoding="utf-8")
+    try:
+        r = subprocess.run([tectonic, "--only-cached", "-c", "minimal", tex.name],
+                           cwd=workdir, capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    pdf = workdir / "fig.pdf"
+    return pdf if r.returncode == 0 and pdf.is_file() else None
+
+
+def render_pdf(pdf: Path, dpi: int = 200) -> np.ndarray | None:
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz  # type: ignore
+        except ImportError:
+            return None
+    doc = fitz.open(str(pdf))
+    page = doc[0]
+    # 裁到内容（页面大半是空白）
+    rect = None
+    for b in page.get_drawings():
+        rect = b["rect"] if rect is None else rect | b["rect"]
+    for b in page.get_text("blocks"):
+        r = fitz.Rect(b[:4])
+        rect = r if rect is None else rect | r
+    clip = (rect + (-6, -6, 6, 6)) if rect is not None else None
+    pix = page.get_pixmap(dpi=dpi, clip=clip)
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+    return cv2.cvtColor(img, cv2.COLOR_RGB2BGR if pix.n == 3 else cv2.COLOR_RGBA2BGR)
+
+
+# ─────────────────────────────────────────────── 模型调用
+
+def _data_url(img: np.ndarray) -> str:
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise RuntimeError("JPEG 编码失败")
+    return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def ask(client, prompt: str, images: list[np.ndarray], max_tokens: int) -> dict | None:
+    content = [{"type": "text", "text": prompt}]
+    content += [{"type": "image_url", "image_url": {"url": _data_url(im)}} for im in images]
+    text, usage = client.chat([{"role": "user", "content": content}], max_tokens=max_tokens)
+    v = parse_json(text)
+    if v is None:
+        raise ValueError("回答不是 JSON（completion %s tok）：%r"
+                         % (usage.get("completion_tokens"), (text or "")[-160:]))
+    return v
+
+
+def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
+               max_tokens: int) -> dict:
+    """精修一张图，返回要并进 pic 的字段（失败的部分不出现）。"""
+    board = cv2.imread(str(v / pic["source_image"]))
+    if board is None:
+        return {"refine": {"error": "读不到板图 %s" % pic["source_image"]}}
+    H, W = board.shape[:2]
+    ob = [int(x) for x in pic["bbox_native"]]
+    audit: dict = {}
+    out: dict = {}
+
+    ctx = board.copy()
+    cv2.rectangle(ctx, (ob[0], ob[1]), (ob[2] - 1, ob[3] - 1), (0, 0, 255), 2)
+    ctx = cv2.resize(ctx, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    pb = pad_box(ob, W, H)
+    crop = cv2.resize(board[pb[1]:pb[3], pb[0]:pb[2]], None, fx=CROP_UPSCALE,
+                      fy=CROP_UPSCALE, interpolation=cv2.INTER_CUBIC)
+    ocr = board_ocr_lines(v, pic["source_image"])
+    prompt = REFINE_PROMPT.format(ocr="\n".join(ocr[:60]) or "（无）",
+                                  tikz_rule=TIKZ_RULE if tikz else "")
+    box = grow_box(board, ob)
+    if box != ob:
+        out["bbox_refined"] = box
+    ans = None
+    for attempt in range(2):            # 回答偶尔不是 JSON（思考把预算吃光），再问一次
+        try:
+            ans = ask(client, prompt, [ctx, crop], max_tokens)
+        except Exception as exc:                        # noqa: BLE001
+            audit["error"] = "精修调用失败：%s" % exc
+        if ans:
+            audit.pop("error", None)
+            break
+    if ans:
+        audit["answer"] = {k: ans.get(k) for k in ("is_figure", "caption", "anchor")}
+        # 说「不是图」时再问一次，两次都说不是才否决：同一张数轴图单问一次时
+        # 三次运行里有一次说不是；而 data/2 整课里被手和板擦挡掉大半的那张，
+        # 不否决就会印出一团看不懂的笔画
+        if ans.get("is_figure") is False:
+            audit["model_says_not_figure"] = True
+            try:
+                again = ask(client, prompt, [ctx, crop], max_tokens)
+            except Exception:                           # noqa: BLE001
+                again = None
+            if again and again.get("is_figure") is False:
+                out["figure"] = False
+                audit["rejected"] = "两次都判为非图（遮挡/空板/纯文字）"
+            elif again:
+                ans = again
+        cap = str(ans.get("caption") or "").strip()
+        if cap:
+            out["caption"] = cap[:80]
+        anc = str(ans.get("anchor") or "").strip()
+        if anc:
+            out["anchor_text"] = anc[:120]
+
+    # 纸面图：按（收紧后的）框裁，四周留 4px
+    fb = [max(0, box[0] - 4), max(0, box[1] - 4), min(W, box[2] + 4), min(H, box[3] + 4)]
+    stem = Path(pic["image"]).stem
+    paper = chalk_to_paper(board[fb[1]:fb[3], fb[0]:fb[2]])
+    clean_rel = "pictures/%s_clean.png" % stem
+    cv2.imwrite(str(v / clean_rel), paper)
+    out["image_clean"] = clean_rel
+
+    code = clean_tikz(ans.get("tikz", "")) if (ans and tikz) else None
+    if ans and tikz and not code:
+        audit["tikz"] = "无重绘或含禁用命令"
+    if code and not tectonic:
+        audit["tikz"] = "找不到 tectonic，跳过重绘"
+        code = None
+    if code:
+        with tempfile.TemporaryDirectory() as td:
+            pdf = compile_tikz(code, tectonic, Path(td))
+            render = render_pdf(pdf) if pdf else None
+            if pdf is None:
+                audit["tikz"] = "重绘编译失败，已丢弃"
+            elif render is None:
+                audit["tikz"] = "重绘渲染失败，已丢弃"
+            else:
+                orig = cv2.cvtColor(paper, cv2.COLOR_GRAY2BGR)
+                try:
+                    ver = ask(client, VERIFY_PROMPT, [orig, render], max_tokens)
+                except Exception as exc:                # noqa: BLE001
+                    ver = None
+                    audit["tikz"] = "复核调用失败：%s" % exc
+                if ver and ver.get("faithful") is True:
+                    rel = "pictures/%s.tikz" % stem
+                    (v / rel).write_text(code + "\n", encoding="utf-8")
+                    cv2.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), render)
+                    out["tikz"] = rel
+                    audit["tikz"] = "通过复核"
+                elif ver:
+                    audit["tikz"] = "复核不通过：%s" % str(ver.get("issues") or "")[:200]
+                    # 被拒的重绘留在日志目录备查（pictures/ 只放最终产物）
+                    rej = v / "logs" / "figure_refine"
+                    rej.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(rej / ("%s_tikz_rejected.png" % stem)), render)
+                    (rej / ("%s_rejected.tikz" % stem)).write_text(code + "\n", encoding="utf-8")
+                elif "tikz" not in audit:
+                    audit["tikz"] = "复核回答不是 JSON"
+    out["refine"] = audit
+    return out
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="④b 手绘图精修（补框/纸面/说明/锚点/重绘）")
+    ap.add_argument("workdir")
+    ap.add_argument("--pictures", default="pictures.json")
+    ap.add_argument("--tikz", action="store_true", help="试做 TikZ 重绘（编译+复核把关）")
+    ap.add_argument("--api-model", default=None)
+    ap.add_argument("--workers", type=int, default=4)
+    # 默认关思考：data/2 实测开思考 3 分钟、1/x 图两次都把 12k token 预算想光回空串；
+    # 关思考 30 秒，三张图的说明与锚点都对
+    ap.add_argument("--think", action="store_true")
+    args = ap.parse_args(argv)
+
+    v = Path(args.workdir).resolve()
+    pj = v / args.pictures
+    if not pj.is_file():
+        print("没有 %s，跳过" % pj)
+        return 0
+    doc = json.loads(pj.read_text(encoding="utf-8"))
+    pics = [p for p in doc.get("pictures") or []
+            if isinstance(p, dict) and p.get("image") and p.get("source_image")
+            and p.get("bbox_native")]
+    if not pics:
+        print("pictures.json 里没有图，跳过")
+        return 0
+
+    from api_base import APIClient, load_api_config
+    cfg = load_api_config()
+    if args.api_model:
+        cfg["model"] = args.api_model
+    if not args.think:
+        cfg["extra_body"] = {**(cfg.get("extra_body") or {}),
+                             "thinking": {"type": "disabled"}, "enable_thinking": False}
+    client = APIClient(cfg)
+    tectonic = find_tectonic() if args.tikz else None
+    max_tokens = 12000 if args.think else 4096
+
+    def _one(pic):
+        try:
+            return pic, refine_one(client, v, pic, tikz=args.tikz, tectonic=tectonic,
+                                   max_tokens=max_tokens)
+        except Exception as exc:                        # noqa: BLE001
+            return pic, {"refine": {"error": "精修异常：%s" % exc}}
+
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        results = list(pool.map(_one, pics))
+    n_tikz = n_rej = n_box = 0
+    for pic, upd in results:
+        # 幂等：先清掉上一次精修写的字段（含早期版本写过的 figure=false 否决）
+        for k in REFINE_FIELDS:
+            pic.pop(k, None)
+        if (pic.get("refine") or {}).get("rejected"):
+            pic.pop("figure", None)
+        pic.pop("refine", None)
+        pic.update(upd)
+        a = upd.get("refine") or {}
+        n_tikz += bool(upd.get("tikz"))
+        n_rej += upd.get("figure") is False
+        n_box += bool(upd.get("bbox_refined"))
+        print("  %s  %s%s  框%s  重绘：%s%s" % (
+            Path(pic["image"]).stem, "✗ 去掉（两次判非图） " if upd.get("figure") is False
+            else "(模型疑非图，复问后保留) " if a.get("model_says_not_figure") else "",
+            upd.get("caption") or "（无说明）",
+            "已补全" if upd.get("bbox_refined") else "原样",
+            a.get("tikz", "—"), ("  ⚠️ " + a["error"]) if a.get("error") else ""))
+    doc["refined"] = True
+    pj.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("④b 精修 %d 张：补全框 %d、去掉非图 %d、TikZ 重绘通过 %d（%d 次请求）"
+          % (len(pics), n_box, n_rej, n_tikz, client.usage["requests"]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
