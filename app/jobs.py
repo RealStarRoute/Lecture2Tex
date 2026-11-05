@@ -111,6 +111,9 @@ class JobManager:
                     j.stage = it.get("stage", "done")
                     j.error = it.get("error", "")
                 j.finished = it.get("finished", 0)
+                # 旧版 tasks.json 无 started 字段：已完成的任务用创建时间近似（任务创建后即启动）
+                j.started = it.get("started") or (
+                    it.get("created", 0) if it.get("finished") else 0)
                 self.jobs[j.id] = j
                 self.order.append(j.id)
             # 统一按创建时间倒序（新任务在前），避免 tasks.json 写读顺序翻转
@@ -127,7 +130,8 @@ class JobManager:
                 items.append({
                     "id": j.id, "media_path": j.media_path, "params": j.params,
                     "out_dir": str(j.out_dir), "status": j.status, "stage": j.stage,
-                    "error": j.error, "created": j.created, "finished": j.finished,
+                    "error": j.error, "created": j.created, "started": j.started,
+                    "finished": j.finished,
                 })
             self._state_path.write_text(json.dumps(items, ensure_ascii=False, indent=1), "utf-8")
         except Exception as e:

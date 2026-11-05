@@ -319,6 +319,7 @@ function toast(msg,ok=true){const t=$('toast');t.textContent=msg;t.style.borderC
 function fmtSize(n){const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+u[i]}
 function fmtTime(ts){if(!ts)return '';const d=new Date(ts*1000);return d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
 function fmtRemain(s){if(s==null)return '';if(s<90)return Math.round(s)+' 秒';if(s<5400)return Math.round(s/60)+' 分钟';return (s/3600).toFixed(1)+' 小时'}
+function fmtDur(s){s=Math.max(0,Math.round(s));if(s<60)return s+' 秒';if(s<3600)return Math.floor(s/60)+' 分'+(s%60?' '+Math.round(s%60)+' 秒':'');return Math.floor(s/3600)+' 小时 '+Math.round((s%3600)/60)+' 分'}
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 
 /* ---------------- system & config ---------------- */
@@ -593,7 +594,12 @@ async function pollDetail(){
     const ex=(j.params&&j.params.extra_request)||'';
     $('dReq').style.display=ex?'block':'none';
     $('dReq').innerHTML=ex?`<b>本任务附加要求：</b>${esc(ex)}`:'';
-    $('dMeta').textContent=(j.started?('开始 '+fmtTime(j.started)):'')+(j.finished?(' · 用时 '+Math.round(j.finished-j.started)+'s'):'');
+    let dmeta=j.started?('开始 '+fmtTime(j.started)):'';
+    let dur=null;
+    if((j.status==='running'||j.status==='queued')&&j.started) dur=Date.now()/1000-j.started;      // 运行中：实时用时
+    else if(j.finished&&j.started&&j.finished>=j.started) dur=j.finished-j.started;                 // 已结束：最终用时
+    if(dur!=null) dmeta+=(dmeta?' · ':'')+'用时 '+fmtDur(dur);
+    $('dMeta').textContent=dmeta;
     $('btnCancel').style.display=(j.status==='running'||j.status==='queued')?'':'none';
     const canResume=(j.status==='error'||j.status==='cancelled'||j.status==='done');
     $('btnResume').style.display=canResume?'':'none';
