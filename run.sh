@@ -33,5 +33,9 @@ fi
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TOKENIZERS_PARALLELISM=false
 
+# 4) GLM 走国内直连，绕过系统代理（代理软件掉线曾导致请求挂死）
+export no_proxy="${no_proxy:+$no_proxy,}llmapi.paratera.com,open.bigmodel.cn,.paratera.com,.bigmodel.cn"
+export NO_PROXY="$no_proxy"
+
 cd "$DIR"
 exec "$PY" server.py "$@"
