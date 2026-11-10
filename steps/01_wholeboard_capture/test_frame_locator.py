@@ -42,5 +42,24 @@ class FrameLocatorTest(unittest.TestCase):
         self.assertIsNone(res)
 
 
+class PickPanelRowsTests(unittest.TestCase):
+    def _rel(self, rel, hh=390.0):
+        from frame_locator import pick_panel_rows
+        return [(round(a / hh, 2), round(b / hh, 2))
+                for a, b in pick_panel_rows([r * hh for r in rel], hh)]
+
+    def test_two_adjacent_panels(self):
+        self.assertEqual(self._rel([0.02, 0.51, 0.98]), [(0.02, 0.51), (0.51, 0.98)])
+
+    def test_inner_line_does_not_hide_upper_panel(self):
+        # data/2 右柜：上板里多出一条 0.24 的横线
+        self.assertEqual(self._rel([0.03, 0.24, 0.49, 0.94]),
+                         [(0.03, 0.49), (0.49, 0.94)])
+
+    def test_skip_pair_may_not_swallow_part_of_other_panel(self):
+        # 下板下沿被挡住：只有 (0.2, 0.65) 一块，(0.2, 0.78) 不能顶替
+        self.assertEqual(self._rel([0.2, 0.65, 0.78]), [(0.2, 0.65)])
+
+
 if __name__ == "__main__":
     unittest.main()

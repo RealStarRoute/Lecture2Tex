@@ -33,6 +33,9 @@ def main() -> int:
     if not cap.isOpened():
         raise SystemExit(f"打不开视频 {args.video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    if args.start > 0:
+        # 以前只把 t 加了 start、视频没跳过去：帧 0 被标成 t=start，整段错位
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(args.start * fps)))
     step = max(1, int(round(args.cadence * fps)))
     loc = FrameLocator()
     smoothers = {k: FrameSmoother() for k in cabinets}

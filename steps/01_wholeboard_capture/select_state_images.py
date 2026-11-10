@@ -19,17 +19,21 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from boardloc import board_homography, rect_quad  # noqa: E402
-from dedup_states import dedup  # noqa: E402
+from dedup_states import dedup, global_dedup  # noqa: E402
 from detect_board import BoardDetector  # noqa: E402
-from board_io import load_boxes, nearest_box  # noqa: E402
+from board_io import load_boxes, nearest_box, stroke_ink  # noqa: E402
 from weights import find as find_weights  # noqa: E402
 
 CANVAS = (1000, 260)
+#: 候选帧墨迹至少是本状态最满一帧的这么多，才轮到比「有没有人」「清不清楚」。
+#: 原来 0.55：data/2 b00e00 第一段 0–1690 s 选中了 390 s 的空板（亮像素墨迹被反光撑到 55% 以上）
+MIN_INK_RATIO = 0.85
+#: 状态里最满的一帧细笔画墨迹都不到这个 → 空板（擦后残迹/误切），不出图
+EMPTY_INK = 0.015
 
 
 def _ink_frac(img):
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    return float(((hsv[:, :, 2] > 150) & (hsv[:, :, 1] < 90)).mean())
+    return stroke_ink(img)
 
 
 def _cabinet_map(boxes, cabinets):
@@ -104,10 +108,13 @@ def run(states_json, boxes_json, frames_json, tracks_json, video, outdir,
         rows = boxes.get(tag, [])
         cab = cmap.get(tag)
         cab_box = cabinets.get(cab, [0, 0, 1920, 1080])
-        for s in items:
-            lo, hi = s["t"], s.get("t_end") or 1e9
+        for k, s in enumerate(items):
+            lo = s["t"]
+            hi = s.get("t_end") or (cap.get(cv2.CAP_PROP_FRAME_COUNT) / fps)
             pool = []
-            for t in np.arange(lo, min(hi, lo + 1800) + 0.1, 10.0):
+            # 只扫区间**最后** 30 分钟：板在擦之前最满。以前扫开头 30 分钟，
+            # 写了半小时以上的板（第一段、整课没擦的板）选到的是半成品。
+            for t in np.arange(max(lo, hi - 1800), hi + 0.1, 10.0):
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
                 ok, frame = cap.read()
                 if not ok:
@@ -117,10 +124,9 @@ def run(states_json, boxes_json, frames_json, tracks_json, video, outdir,
                             (cab_box[1] + cab_box[3]) / 2)
                 pq = _panel_for(by_cab.get(cab, []), cab, t, target_y, cab_box)
                 if pq is None:
-                    # 四边定位模式下，没有面板四角就不选这一帧；
-                    # 只有完全没有 frames 数据时才退回板框裁剪。
-                    if by_cab.get(cab):
-                        continue
+                    # 没有对得上的面板四角 → 退回板框裁剪。以前四边定位模式下直接跳过这一帧：
+                    # data/2 右柜下板 5400 s 后滑到柜体框（tracks.json）下沿以外，下沿进不了扫描区，
+                    # 只剩上板，下板此后每一帧都被跳过，整块「聚点定理」板丢了。
                     if b is None:
                         continue
                     Hm = board_homography(rect_quad(b[0] - 8, b[1] - 8,
@@ -142,14 +148,23 @@ def run(states_json, boxes_json, frames_json, tracks_json, video, outdir,
                 s["incomplete"] = True
                 s["image_clean"] = None
                 continue
+            # 板框裁剪只在整段都没有面板四角时用：它带进板沿/边框线，细笔画墨迹虚高，
+            # 混在一起比会压过正经的面板裁剪
+            if any(x[6] for x in pool):
+                pool = [x for x in pool if x[6]]
             max_ink = max(x[0] for x in pool)
+            if max_ink < EMPTY_INK:
+                s["empty"] = True
+                s["image_clean"] = None
+                continue
             # 先保证内容接近该状态最满的一帧，再优先无人、清晰
-            best = min(pool, key=lambda x: (x[0] < 0.55 * max_ink, x[1], -x[2]))
+            best = min(pool, key=lambda x: (x[0] < MIN_INK_RATIO * max_ink, x[1], -x[2]))
             _, person, _, t, crop, pmw, used_panel = best
             if pmw.any():
                 crop = cv2.inpaint(crop, cv2.dilate(pmw, np.ones((15, 15), np.uint8)),
                                    3, cv2.INPAINT_TELEA)
-            rel = f"states_frame/{tag}_s{s.get('index', 0):02d}.png"
+            # 没给 index 时按顺序编号（以前一律 s00，同板各状态互相覆盖）
+            rel = f"states_frame/{tag}_s{s.get('index', k):02d}.png"
             cv2.imwrite(str(out / rel), crop)
             s["image_clean"] = rel
             s["cand_t"] = float(t)
@@ -160,6 +175,7 @@ def run(states_json, boxes_json, frames_json, tracks_json, video, outdir,
             data["boards"][tag] = dedup(items, out, "image_clean")
             for i, s in enumerate(data["boards"][tag]):
                 s["index"] = i
+        global_dedup(data["boards"], out, "image_clean")
     Path(out / "states.json").write_text(json.dumps(data, ensure_ascii=False, indent=1),
                                          encoding="utf-8")
     cap.release()

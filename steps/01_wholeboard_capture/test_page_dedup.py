@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from page_dedup import dedup_boards, same_page
+from page_dedup import contained, dedup_boards, same_page
 
 LINES = ["Prop. every bounded sequence", "has a convergent subsequence",
          "Proof: take a_n in [a,b], bisect", "one half has infinitely many",
@@ -41,6 +41,29 @@ class SamePageTest(unittest.TestCase):
                  "Q is dense in R", "every open interval meets Q", "Heine-Borel"]
         ok, _ = same_page(_board(LINES), _board(other))
         self.assertFalse(ok)
+
+
+class ContainedTest(unittest.TestCase):
+    def test_continued_page_contains_the_earlier_one(self):
+        lost, ev = contained(_board(LINES[:4]), _board(LINES, shift=(3, 2), noise=1))
+        self.assertLess(lost, 0.06, ev)
+
+    def test_direction_matters(self):
+        lost, ev = contained(_board(LINES), _board(LINES[:3]))
+        self.assertGreater(lost, 0.3, ev)
+
+    def test_partial_rewrite_is_not_contained(self):
+        rewritten = LINES[:3] + ["Cauchy criterion: a_n converges", "iff for all eps > 0",
+                                 "exists N with |a_m - a_n| < eps"]
+        lost, ev = contained(_board(LINES), _board(rewritten))
+        self.assertGreater(lost, 0.06, ev)
+
+    def test_content_cropped_out_of_the_other_frame_counts_as_lost(self):
+        full = _board(LINES)
+        cropped = full.copy()
+        cropped[250:] = (60, 90, 50)            # 另一张图的裁框只拍到上面几行
+        lost, ev = contained(full, cropped)
+        self.assertGreater(lost, 0.06, ev)
 
 
 class DedupBoardsTest(unittest.TestCase):

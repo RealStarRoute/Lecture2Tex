@@ -58,6 +58,33 @@ def _is_convex(q: np.ndarray) -> bool:
     return all(s > 0 for s in signs) or all(s < 0 for s in signs)
 
 
+def pick_panel_rows(h_lines, hh: float, lo: float = 0.35, hi: float = 0.65,
+                    max_overlap: float = 0.05) -> list[tuple[float, float]]:
+    """从横边 y 坐标里挑出至多两块板面的 (上沿, 下沿)。
+
+    板高须在柜体高的 [lo, hi] 之间。先用相邻横边，同级里高的优先；再允许**跳过一条**中间横边。
+    板面里的长板书下划线或推拉板内沿会多出一条横线，只看相邻对，上板就永远拼不出来。
+    data/2 右柜 80% 的帧因此只剩一块板（横边常见 0.03/0.24/0.49/0.94）。
+    跳过的组合不许和已选板面重叠超过 ``max_overlap``·柜高；
+    例如 (0.2, 0.78) 会吞掉下板一截，有 (0.2, 0.65) 时就不选它。
+    """
+    ys = sorted(h_lines)
+    cand = []
+    for i in range(len(ys)):
+        for skip in (0, 1):
+            j = i + 1 + skip
+            if j < len(ys) and lo * hh <= ys[j] - ys[i] <= hi * hh:
+                cand.append((skip, -(ys[j] - ys[i]), ys[i], ys[j]))
+    rows: list[tuple[float, float]] = []
+    for _, _, a, b in sorted(cand):
+        if len(rows) >= 2:
+            break
+        if any(min(b, d) - max(a, c) > max_overlap * hh for c, d in rows):
+            continue
+        rows.append((a, b))
+    return sorted(rows)
+
+
 class FrameLocator:
     """单帧四边定位。ROI 为柜体框；输出四角四边形。"""
 
@@ -196,30 +223,16 @@ class FrameLocator:
         complete = 'top' in visible and 'bottom' in visible
         conf = 1.0 if complete else 0.4
         h_lines = sorted({round(float(y), 1) for _, y in hl})
-        # 柜体内部板面：相邻横边高度接近柜体的一半，最多取两块
+        # 柜体内部板面：两条横边之间高度接近柜体的一半，最多取两块（见 pick_panel_rows）
         panels = []
-        hh = y1 - y0
-        cand = []
-        for a, b in zip(h_lines, h_lines[1:]):
-            hgt = b - a
-            if 0.35 * hh <= hgt <= 0.65 * hh:
-                pa = _intersect(_line_params((0, a), (1, a)), lleft)
-                pb = _intersect(_line_params((0, a), (1, a)), lright)
-                pc = _intersect(_line_params((0, b), (1, b)), lright)
-                pd = _intersect(_line_params((0, b), (1, b)), lleft)
-                if any(p is None for p in (pa, pb, pc, pd)):
-                    continue
-                cand.append((hgt, _order_quad(np.stack([pa, pb, pc, pd]))))
-        if cand:
-            cand.sort(key=lambda z: -z[0])
-            used = []
-            for hgt, pq in cand:
-                if len(panels) >= 2:
-                    break
-                if any(abs(float(pq[:, 1].mean()) - float(qq[:, 1].mean())) < 0.3 * hh
-                       for qq in panels):
-                    continue
-                panels.append(pq)
+        for a, b in pick_panel_rows(h_lines, y1 - y0):
+            pa = _intersect(_line_params((0, a), (1, a)), lleft)
+            pb = _intersect(_line_params((0, a), (1, a)), lright)
+            pc = _intersect(_line_params((0, b), (1, b)), lright)
+            pd = _intersect(_line_params((0, b), (1, b)), lleft)
+            if any(p is None for p in (pa, pb, pc, pd)):
+                continue
+            panels.append(_order_quad(np.stack([pa, pb, pc, pd])))
         panels.sort(key=lambda q: float(q[:, 1].mean()))
         return FrameQuad(q, conf, visible,
                          {'top': top[0], 'bottom': bottom[0]},

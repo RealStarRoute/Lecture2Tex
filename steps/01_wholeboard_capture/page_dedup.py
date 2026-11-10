@@ -140,6 +140,67 @@ def same_page(a, b, max_lost: float = MAX_LOST) -> tuple[bool, dict]:
     return small_inked > 0 and lost <= max_lost, ev
 
 
+#: contained()：细笔画（白顶帽）掩码、6×16 格、对方笔画膨胀 2 px 后盖住本格 ≥50% 才算还在。
+#: data/2 选图（ev4）同内容的 7 对：丢格 0~5.6%；合成「右侧 30% 改写」：13~19%，
+#: 「右侧 15% 改写」3~9%——改得比这更少的分不出来，阈值取 6%，宁可漏并。
+STROKE_DILATE = 2
+STROKE_COVER = 0.5
+STROKE_MIN_PX = 40
+MAX_LOST_STROKE = 0.06
+
+
+def _strokes(img: np.ndarray) -> np.ndarray:
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+    return (th > 35).astype(np.uint8)
+
+
+def contained(a, b, grid=(6, 16)) -> tuple[float, dict]:
+    """a 的字有多少**不在** b 里（0 = a ⊆ b）。单向：b 多写的字不影响。
+
+    same_page 的逐格相关在两张不同时刻的单帧之间太严：同一板面 77 格里 14 格「冲突」
+    （光照、模糊、裁框差几像素），data/2 ev4 七对明显重复一对都没并上。这里只问 a 的
+    每一笔在 b 里附近有没有笔画；a 有字、却落在 b 画面以外的格子也算丢（b 没拍到）。
+    """
+    if a is None or b is None:
+        return 1.0, {}
+    if a.shape[:2] != b.shape[:2]:
+        b = cv2.resize(b, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_AREA)
+    inl, ratio, H = _match(a, b)
+    ev = {"inliers": inl, "ratio": round(ratio, 4)}
+    if inl < MIN_INLIERS or ratio < MIN_RATIO or H is None:
+        return 1.0, ev
+    h, w = a.shape[:2]
+    sa = _strokes(a)
+    sb = cv2.warpPerspective(_strokes(b), H, (w, h), flags=cv2.INTER_NEAREST)
+    db = cv2.dilate(sb, cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * STROKE_DILATE + 1, 2 * STROKE_DILATE + 1)))
+    cover = cv2.warpPerspective(np.ones(b.shape[:2], np.uint8), H, (w, h),
+                                flags=cv2.INTER_NEAREST)
+    rows, cols = grid
+    n = {"had": 0, "lost": 0, "out": 0}
+    for r in range(rows):
+        for c in range(cols):
+            sl = (slice(r * h // rows, (r + 1) * h // rows),
+                  slice(c * w // cols, (c + 1) * w // cols))
+            na = int(sa[sl].sum())
+            if na < STROKE_MIN_PX:
+                continue
+            n["had"] += 1
+            # 裁框差几像素时边上一圈格子只被盖住一部分：过半在画面里就只比画面里的那部分笔画
+            inside = sa[sl] & cover[sl]
+            if cover[sl].mean() < 0.5 or inside.sum() < STROKE_MIN_PX // 2:
+                n["out"] += 1
+            elif (inside & db[sl]).sum() / inside.sum() < STROKE_COVER:
+                n["lost"] += 1
+    ev.update(n)
+    if not n["had"]:
+        return 0.0, ev
+    lost = (n["lost"] + n["out"]) / n["had"]
+    ev["lost_frac"] = round(lost, 3)
+    return lost, ev
+
+
 def dedup_boards(v: Path, log=print) -> int:
     """原地改 <v>/boards.json，返回并掉的页数。"""
     bj = v / "boards.json"

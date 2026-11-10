@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from dedup_states import dedup
+from dedup_states import dedup, global_dedup
 
 
 def _page(seed):
@@ -44,6 +44,56 @@ class DedupStatesTest(unittest.TestCase):
             out = dedup([{"t": 0, "image_clean": "a.png"},
                          {"t": 10, "image_clean": "b.png"}], tmp)
             self.assertEqual(len(out), 2)
+        finally:
+            shutil.rmtree(tmp)
+
+
+    def test_shared_title_but_new_body_is_kept(self):
+        # 同一行标题、正文全换（推拉板换上另一块板）：不能并
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            a, b = _page(3), _page(4)
+            b[:110] = a[:110]
+            cv2.imwrite(str(tmp / "a.png"), a)
+            cv2.imwrite(str(tmp / "b.png"), b)
+            out = dedup([{"t": 0, "image_clean": "a.png"},
+                         {"t": 10, "image_clean": "b.png"}], tmp)
+            self.assertEqual(len(out), 2)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_continued_page_merges_into_fuller_one(self):
+        # 续写：b = a + 新写的几行 → 并成一页，留 b 的图
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            b = _page(5)
+            a = b.copy()
+            a[150:] = 40
+            cv2.imwrite(str(tmp / "a.png"), a)
+            cv2.imwrite(str(tmp / "b.png"), b)
+            out = dedup([{"t": 0, "image_clean": "a.png"},
+                         {"t": 10, "image_clean": "b.png"}], tmp)
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0]["image_clean"], "b.png")
+        finally:
+            shutil.rmtree(tmp)
+
+class GlobalDedupTest(unittest.TestCase):
+    def test_same_board_seen_under_two_tags_is_kept_once(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            cv2.imwrite(str(tmp / "up.png"), _page(3))
+            cv2.imwrite(str(tmp / "down.png"), _page(3))      # 推拉板换位后另一个板号又拍一次
+            cv2.imwrite(str(tmp / "other.png"), _page(5))
+            boards = {"b00e00": [{"t": 0, "t_end": 900, "image_clean": "up.png"}],
+                      "b00e01": [{"t": 1000, "t_end": 2000, "image_clean": "down.png"},
+                                 {"t": 2000, "t_end": 3000, "image_clean": "other.png"}]}
+            self.assertEqual(global_dedup(boards, tmp, log=lambda *_: None), 1)
+            kept = [s for rows in boards.values() for s in rows if s["image_clean"]]
+            self.assertEqual(len(kept), 2)
+            dup = [s for rows in boards.values() for s in rows if s.get("duplicate_of")]
+            self.assertEqual(len(dup), 1)
+            self.assertTrue(dup[0]["image_dup"])
         finally:
             shutil.rmtree(tmp)
 
