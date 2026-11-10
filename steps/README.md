@@ -20,22 +20,28 @@
 | `07_tex_to_pdf/` | **第 7 项** 本地编译出 PDF（内容/格式零改动） |
 | `08_test/` | **第 8 项** 自检评测算法（针对 step 1–8 逐步骤建评测） |
 
-> **2026-10-20 步骤调整**：
+> **步骤编号（2026-11-10 起为连续编号）**：
 > - 原 ⑤（互证）与原 ⑥（嵌图）合并为 **⑤ `05_refine/`**，图片作为第三路输入；
 > - 原 ⑥（档1）+ ⑦（档2）合并/重命名为 **⑥ `06_json_to_tex/`**（JSON to TeX，调 API）；
-> - 新增 **⑦ `07_tex_to_pdf/`**（Text to PDF，只本地编译）。
-> - 编号 6 已空出，旧文档里的 `06_assemble`、`07_tier1_tex`、`08_tier2_llm` 都已作废。
+> - 新增 **⑦ `07_tex_to_pdf/`**（Text to PDF，只本地编译）；
+> - `09_test` 改名 **⑧ `08_test/`**（评测，不在 `run.sh` 里）。
+> - 2026-10-20 曾把编号 6 空出，2026-11-10 起改回连续编号。旧名 `06_assemble`、
+>   `07_tier1_tex`、`08_tier2_llm`、`07_json_to_tex`、`08_tex_to_pdf`、`09_test` 一律作废。
 
 ## 当前全链路（run.sh）
 
 ```
 ① 整板采集          capture.py           视频 → boards/*.png + boards.json
-② ASR 转写          asr_whisper.py       → asr.json + .srt
-③ 板级 OCR          board_ocr.py         整板图 → 每板区域 LaTeX（board_ocr/）
+③a 板级 OCR 首轮    board_ocr.py         整板图 → board_ocr/*.json（无语音上下文）
+② ASR 转写          asr_qwen.py          → asr.json + .srt（默认；用 ③a 的板书当上下文）
+③b 板级 OCR 终稿    board_ocr.py         用 ② 的讲话当辨认参考（仅 API+qwen 时两轮）
                     collect_board_ocr.py 汇成单文件 ocr.json
-④ 手绘图提取        extract_pictures.py  整板图 → pictures/ + pictures.json
+④ 手绘图提取        extract_pictures.py  整板图 → pictures.json
+                    filter/refine/beautify  剔文字 → 补裁框 → 矢量化
 ⑤ 互证 + 嵌图       tune_ocr_asr.py      → fuse.json（含 figure 块）+ fuse.audit.json
 ⑥ JSON to TeX       json_to_tex.py       fuse.json → notes.tex（调 API；可点击时间戳）
+> ② 的 qwen 后端不参与上面的 ①∥② 并行：它必须在 ③a 之后串行（要板书上下文，且峰值 7.7 GB 显存）。
+> `ASR_BACKEND=whisper` 时仍与 ① 并行，③ 单轮。
 ⑦ Text to PDF       tex_to_pdf.py       notes.tex → build/notes.pdf（只编译）
 ```
 
