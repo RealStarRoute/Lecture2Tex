@@ -21,6 +21,8 @@ DEFAULTS = {
         "initial_prompt": "",
     },
     "llm": {
+        # provider: glm（智谱云端，需 api_key）| local（仓库约定的本地 llama-server，离线）
+        "provider": "glm",
         "api_key": "",             # 也可用环境变量 ZHIPUAI_API_KEY / GLM_API_KEY
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "model": "glm-5.3-flash",
@@ -64,6 +66,19 @@ def load() -> dict:
 def save(cfg: dict) -> None:
     """仅保存与默认值可 JSON 化的部分；保证目录存在。"""
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+#: provider=local 时实际使用的端点与模型（llama-server 的 -a 别名）
+LOCAL_LLM = {"base_url": "http://127.0.0.1:8080/v1", "model": "qwen3-8b",
+             "chunk_chars": 6000, "max_workers": 1}
+
+
+def llm_settings(cfg: dict) -> dict:
+    """按 provider 给出本次调用用的 llm 配置。"""
+    llm = dict(cfg["llm"])
+    if llm.get("provider") == "local":
+        llm.update(LOCAL_LLM)
+    return llm
 
 
 def outputs_dir(cfg: dict) -> Path:

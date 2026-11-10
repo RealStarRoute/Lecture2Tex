@@ -11,6 +11,7 @@
 | # | 资源 | 体积 | 哪一步用 | 必须落在 | 来源 |
 |---|---|---|---|---|---|
 | 1 | `deepdml/faster-whisper-large-v3-turbo-ct2` | 1.6 G | ② ASR | `~/.cache/huggingface/hub/` | HuggingFace ⚠️ Systran 无 turbo 版 |
+| 1b | **`Qwen/Qwen3-ASR-1.7B` + `Qwen/Qwen3-ForcedAligner-0.6B`** | ~6 G | ② ASR（**默认后端**，跑在 `~/venvs/asr`） | `~/.cache/huggingface/hub/` | **ModelScope**：`steps/00_env/ms_to_hf_cache.sh Qwen/Qwen3-ASR-1.7B Qwen/Qwen3-ForcedAligner-0.6B`（按 HF 缓存结构落盘）。2026-11 hf-mirror 对它 308 跳回 hf.co、经代理下大文件卡住 |
 | 2 | `PaddlePaddle/PaddleOCR-VL-1.6` | 1.8 G | ③ 板书行 OCR | `~/.cache/huggingface/hub/` | HuggingFace |
 | 3 | `yoloe-26s-seg.pt` | 30 M | ① 黑板检测 | 仓库根 **或** `yolo26/` | ultralytics 自动 / 仓库自带 |
 | 4 | `mobileclip2_b.ts` | 253 M | ① YOLOE `set_classes()` 的文本编码器 | **仓库根** | ultralytics 自动 |

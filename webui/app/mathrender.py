@@ -45,9 +45,17 @@ def _formula_key(mode: str, tex: str) -> str:
     return hashlib.sha1((mode + "\x00" + tex).encode("utf-8")).hexdigest()[:24]
 
 
+# 公式来自大模型输出，不可信：禁 \write18，且只许读写工作目录内的文件
+# （openin_any=p 挡住 \input{/etc/passwd} 一类把本机文件渲进图里的写法）
+_TEX_ENV = dict(os.environ, openin_any="p", openout_any="p", shell_escape="f")
+
+
 def _run(cmd: list[str], cwd: str, timeout: int = 60) -> bool:
+    if cmd and cmd[0] in ("latex", "xelatex"):
+        cmd = [cmd[0], "-no-shell-escape"] + cmd[1:]
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                           env=_TEX_ENV)
         return p.returncode == 0
     except Exception:
         return False

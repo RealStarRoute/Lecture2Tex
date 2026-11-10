@@ -16,6 +16,7 @@ from pathlib import Path
 
 from app import config as cfgmod
 from app import jobs as jobsmod
+from app import pipeline
 from app.summarize import LLMAuthError, _chat
 from app.utils import is_media_file, find_local_models
 
@@ -34,13 +35,17 @@ def api_system(cfg: dict) -> dict:
     except Exception as e:
         gpu = f"未知({e})"
     import sys
+    notes_ok, notes_why = pipeline.available()
     return {
+        "notes_pipeline": notes_ok,
+        "notes_pipeline_info": notes_why,
         "python": sys.version.split()[0],
         "device": gpu,
         "models": find_local_models(),
         "asr_model": cfg["asr"].get("model"),
-        "llm_model": cfg["llm"].get("model"),
-        "llm_base_url": cfg["llm"].get("base_url"),
+        "llm_provider": cfg["llm"].get("provider", "glm"),
+        "llm_model": cfgmod.llm_settings(cfg).get("model"),
+        "llm_base_url": cfgmod.llm_settings(cfg).get("base_url"),
         "has_key": bool(cfgmod.load()["llm"].get("api_key")),
         "key_masked": cfgmod.mask_key(cfgmod.load()["llm"].get("api_key", "")),
     }
@@ -108,7 +113,9 @@ def api_browse(cfg: dict, raw_path: str) -> dict:
 
 
 def api_test_llm(cfg: dict) -> dict:
-    llm = cfgmod.load()["llm"]
+    llm = cfgmod.llm_settings(cfgmod.load())
+    if pipeline.is_local_url(llm.get("base_url", "")) and not pipeline._llm_healthy(llm["base_url"]):
+        return {"ok": False, "error": "本地 llama-server 未运行（任务开始时会自动拉起，测试不拉起）"}
     try:
         out = _chat(llm, [{"role": "user",
                            "content": "回复两个字：正常"}], None)
@@ -158,8 +165,32 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
 
+    def _same_origin(self) -> bool:
+        """只接受本机页面发来的请求。
+
+        服务虽然只听 127.0.0.1，但用户浏览器里的**任何网页**都能往 127.0.0.1:8322 发请求：
+        没有这道检查时，恶意网页可以 POST /api/config 把 llm.base_url 改成自己的服务器，
+        下一次总结就把 API Key 连同讲稿一起发过去。浏览器跨站请求一定带 Origin（或至少
+        Sec-Fetch-Site），Host 也要是本机名（挡 DNS 重绑定）。
+        """
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            o = urllib.parse.urlparse(origin)
+            return o.hostname in ("127.0.0.1", "localhost", "::1") and \
+                o.port == self.server.server_address[1]
+        return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
+
     def _route(self, method: str):
         try:
+            if not self._same_origin():
+                return self._json({"error": "拒绝跨站请求"}, 403)
+            if method == "POST" and self.headers.get("Content-Length", "0") not in ("", "0") \
+                    and "application/json" not in (self.headers.get("Content-Type") or ""):
+                # text/plain 的跨站 POST 不触发 CORS 预检，这里一并挡掉
+                return self._json({"error": "只接受 application/json"}, 415)
             self._dispatch(method)
         except BrokenPipeError:
             pass
@@ -264,7 +295,20 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json({"error": f"文件不存在: {media}"}, 400)
                     if not is_media_file(media):
                         return self._json({"error": "不是支持的音视频格式"}, 400)
+                    mode = body.get("mode") or "summary"
+                    if mode not in ("summary", "notes"):
+                        return self._json({"error": f"未知任务类型: {mode}"}, 400)
+                    if mode == "notes":
+                        ok, why = pipeline.available()
+                        if not ok:
+                            return self._json({"error": why}, 400)
+                    backend = body.get("backend") or "local"
+                    if backend not in ("local", "api"):
+                        return self._json({"error": f"未知后端: {backend}"}, 400)
                     job = MGR.create(media, {
+                        "mode": mode,
+                        "backend": backend,
+                        "summarize": bool(body.get("summarize", mode == "summary")),
                         "language": body.get("language") or "auto",
                         "style": body.get("style") or "course",
                         "title": body.get("title") or Path(media).stem,
@@ -302,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                     name = q.get("name", "summary.md")
                     if name not in SAFE_RESULT_FILES:
                         return self._json({"error": "非法文件名"}, 400)
-                    f = job.out_dir / name
+                    f = job.result_path(name)
                     if not f.exists():
                         return self._json({"error": "文件尚未生成"}, 404)
                     return self._json({"name": name, "content": f.read_text(encoding="utf-8", errors="replace")})
@@ -318,9 +362,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"name": name, "html": html})
                 if action == "file" and method == "GET":
                     name = q.get("name", "")
-                    if name not in SAFE_RESULT_FILES:
+                    f = job.result_path(name)          # 白名单：转写/总结 + 讲义 PDF/TeX
+                    if f is None:
                         return self._json({"error": "非法文件名"}, 400)
-                    f = job.out_dir / name
                     if not f.exists():
                         return self._json({"error": "文件尚未生成"}, 404)
                     return self._file(f, download_name=f"{job.title}_{name}")
@@ -359,15 +403,16 @@ def main():
   ╚██╗ ██╔╝██║██╔══██╗██╔════╝██║   ██║████╗ ████║   本地视频语音转写 + GLM 总结
    ╚████╔╝ ██║██║  ██║███████╗██║   ██║██╔████╔██║
     ╚██╔╝  ██║██║  ██║╚════██║██║   ██║██║╚██╔╝██║   ASR: {cfg['asr'].get('model')}
-     ██║   ██║██████╔╝███████║╚██████╔╝██║ ╚═╝ ██║   LLM: {cfg['llm'].get('model')}
+     ██║   ██║██████╔╝███████║╚██████╔╝██║ ╚═╝ ██║   LLM: {cfgmod.llm_settings(cfg).get('model')}
      ╚═╝   ╚═╝╚═════╝ ╚══════╝ ╚═════╝ ╚═╝     ╚═╝
   服务已启动: http://{host}:{port}   (Ctrl+C 退出)
 """, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("\n正在退出 …")
-        srv.shutdown()
+        print("\n正在退出 …（取消在跑的任务）")
+        MGR.shutdown()
+        srv.server_close()
 
 
 if __name__ == "__main__":

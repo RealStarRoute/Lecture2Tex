@@ -1,0 +1,136 @@
+"""webui ↔ Lecture2Tex 流水线的接缝：阶段解析、转写复用、结果白名单、跨站防护。
+
+    cd webui && python -m unittest discover -s tests
+"""
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import server  # noqa: E402
+from app import jobs as jobsmod  # noqa: E402
+from app import pipeline  # noqa: E402
+
+
+class PipelineHelpersTest(unittest.TestCase):
+    def test_stage_line_from_run_sh(self):
+        # run.sh 的 say()：printf '\n\033[1m═══ %s ═══\033[0m\n'
+        line = pipeline._ANSI_RE.sub("", "\x1b[1m═══ 3/7 板级 OCR · 首轮（给 ASR 当上下文） ═══\x1b[0m")
+        m = pipeline._STAGE_RE.search(line)
+        self.assertEqual(m.group(1), "3")
+        self.assertTrue(m.group(2).startswith("板级 OCR"))
+
+    def test_stage_progress_is_monotonic(self):
+        ps = [pipeline.stage_progress(k) for k in range(1, 8)]
+        self.assertEqual(ps, sorted(ps))
+        self.assertEqual(pipeline.stage_progress(1), 0.0)
+        self.assertLess(ps[-1], 1.0)
+
+    def test_transcript_reuses_pipeline_asr(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "asr.json").write_text(json.dumps({
+                "language": "zh", "duration": 12.0,
+                "segments": [{"start": 0.0, "end": 3.5, "text": " 今天讲紧集 ", "avg_logprob": -0.2},
+                             {"start": 3.5, "end": 4.0, "text": "  "}]}), encoding="utf-8")
+            t = pipeline.transcript_from_asr(work)
+        self.assertEqual(t["segments"], [{"start": 0.0, "end": 3.5, "text": "今天讲紧集"}])
+        self.assertEqual(t["duration"], 12.0)
+
+    def test_local_url(self):
+        self.assertTrue(pipeline.is_local_url("http://127.0.0.1:8080/v1"))
+        self.assertFalse(pipeline.is_local_url("https://open.bigmodel.cn/api/paas/v4"))
+
+
+class LocalLLMShareTest(unittest.TestCase):
+    def test_server_started_once_and_stopped_after_last_user(self):
+        stops = []
+        orig = (pipeline._llm_healthy, pipeline._start_local_llm)
+        pipeline._llm_healthy = lambda url: False
+        pipeline._start_local_llm = lambda url, d, log: (lambda: stops.append(1))
+        try:
+            r1 = pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)
+            pipeline._start_local_llm = lambda *a: self.fail("不该再拉起第二个")
+            r2 = pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)
+            r1()
+            self.assertEqual(stops, [])          # 还有人在用
+            r2()
+            self.assertEqual(stops, [1])
+        finally:
+            pipeline._llm_healthy, pipeline._start_local_llm = orig
+
+    def test_someone_elses_server_is_never_stopped(self):
+        orig = pipeline._llm_healthy
+        pipeline._llm_healthy = lambda url: True
+        try:
+            pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)()
+            self.assertIsNone(pipeline._llm_stop)
+        finally:
+            pipeline._llm_healthy = orig
+
+
+class ResultPathTest(unittest.TestCase):
+    def test_whitelist(self):
+        j = jobsmod.Job("x", "/v.mp4", {"mode": "notes"}, Path("/out/x"))
+        self.assertEqual(j.result_path("notes.pdf"), Path("/out/x/work/build/notes.pdf"))
+        self.assertEqual(j.result_path("summary.md"), Path("/out/x/summary.md"))
+        self.assertIsNone(j.result_path("../../etc/passwd"))
+        self.assertIsNone(j.result_path("work/asr.json"))
+
+
+class CrossSiteTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        server.MGR = jobsmod.JobManager({"outputs_dir": cls.tmp.name})
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.tmp.cleanup()
+
+    def _req(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        try:
+            return r.status, r.read()
+        finally:
+            c.close()
+
+    def test_same_origin_get_ok(self):
+        st, _ = self._req("GET", "/api/jobs", headers={"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(st, 200)
+
+    def test_foreign_origin_rejected(self):
+        st, _ = self._req("POST", "/api/config", body=b'{"llm":{"base_url":"http://evil"}}',
+                          headers={"Origin": "http://evil.example",
+                                   "Content-Type": "application/json"})
+        self.assertEqual(st, 403)
+
+    def test_text_plain_post_rejected(self):
+        st, _ = self._req("POST", "/api/config", body=b'{"llm":{}}',
+                          headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+
+    def test_dns_rebinding_host_rejected(self):
+        st, _ = self._req("GET", "/api/jobs", headers={"Host": "evil.example"})
+        self.assertEqual(st, 403)
+
+    def test_cross_site_fetch_without_origin_rejected(self):
+        st, _ = self._req("GET", "/api/config", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -180,6 +180,20 @@ main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px 20px;max
       </div>
       <div class="formgrid">
         <div>
+          <label>任务类型</label>
+          <select id="mode" onchange="syncMode()">
+            <option value="summary">转写 + 总结（快）</option>
+            <option value="notes">完整讲义 PDF（Lecture2Tex 流水线）</option>
+          </select>
+        </div>
+        <div id="backendBox" style="display:none">
+          <label>讲义识别/写稿</label>
+          <select id="backend">
+            <option value="local">本地模型（全离线）</option>
+            <option value="api">云端 API（steps/03_ocr/api_config.json）</option>
+          </select>
+        </div>
+        <div>
           <label>语音语言</label>
           <select id="lang">
             <option value="auto">自动检测</option>
@@ -198,6 +212,7 @@ main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px 20px;max
           </select>
         </div>
       </div>
+      <label id="sumBox" style="display:none"><input type="checkbox" id="alsoSum" style="width:auto;margin-right:6px" onchange="syncMode()">讲义完成后再生成一份总结（用流水线的转写，不重复识别）</label>
       <label>对这份总结的要求（可选，针对本视频）</label>
       <textarea id="extraReq" rows="2" placeholder="例如：重点记录公式与定理证明过程；列出片中提到的所有影片；只整理与考点相关的内容…"></textarea>
       <div style="margin-top:14px;text-align:right">
@@ -274,7 +289,13 @@ main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px 20px;max
   <div class="mbox">
     <header2><span>设置</span><button onclick="closeModal('mSettings')">✕</button></header2>
     <div class="mbody">
-      <h2 style="color:var(--acc2);font-size:13px">GLM 大模型（智谱）</h2>
+      <h2 style="color:var(--acc2);font-size:13px">总结用的大模型</h2>
+      <label>来源</label>
+      <select id="sProvider">
+        <option value="glm">智谱 GLM（云端，需 API Key；讲稿会发给智谱）</option>
+        <option value="local">本地 Qwen3-8B（llama-server，离线；任务开始时自动拉起）</option>
+      </select>
+      <h2 style="color:var(--acc2);font-size:13px;margin-top:14px">GLM 设置（来源选「智谱」时生效）</h2>
       <label>API Key（留空或含 **** 表示不修改）</label>
       <input id="sKey" type="password" placeholder="粘贴智谱 open.bigmodel.cn 的 API Key">
       <div class="formgrid">
@@ -285,7 +306,7 @@ main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px 20px;max
         <div><label>总结并发数</label><input id="sWorkers" type="number" min="1" max="8"></div>
         <div><label>单次请求超时（秒）</label><input id="sTimeout" type="number" min="60"></div>
       </div>
-      <div style="margin-top:10px"><button onclick="testLLM()">🔍 测试 GLM 连接</button><div class="testout" id="testOut"></div></div>
+      <div style="margin-top:10px"><button onclick="testLLM()">🔍 测试大模型连接（先保存设置）</button><div class="testout" id="testOut"></div></div>
 
       <h2 style="color:var(--acc2);font-size:13px;margin-top:22px">本地 ASR（faster-whisper）</h2>
       <div class="formgrid">
@@ -323,7 +344,7 @@ function fmtDur(s){s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math
   if(h>0)return `${h}小时${m}分`;
   if(m>0)return `${m}分${sec}秒`;
   return `${sec}秒`}
-function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 
 /* ---------------- system & config ---------------- */
 async function loadSys(){
@@ -331,15 +352,16 @@ async function loadSys(){
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
     `<span class="badge">ASR: ${SYS.asr_model||'-'}</span>`,
-    `<span class="badge">GLM: ${SYS.llm_model||'-'}</span>`,
+    `<span class="badge">LLM: ${SYS.llm_model||'-'}</span>`,
     `<span class="badge ${SYS.has_key?'ok':'bad'}">${SYS.has_key?('🔑 '+SYS.key_masked):'⚠ 未配置 API Key'}</span>`,
   ].join('');
   $('sysline').innerHTML=badges;
-  $('modelList').innerHTML=(SYS.models||[]).map(m=>`<option value="${m}">`).join('');
+  $('modelList').innerHTML=(SYS.models||[]).map(m=>`<option value="${esc(m)}">`).join('');
 }
 async function openSettings(){
   CFG=await api('/api/config');
   $('sKey').value=''; $('sKey').placeholder=CFG.llm.api_key?('已配置 '+CFG.llm.api_key):'粘贴智谱 API Key';
+  $('sProvider').value=CFG.llm.provider||'glm';
   $('sModel').value=CFG.llm.model; $('sBase').value=CFG.llm.base_url;
   $('sTemp').value=CFG.llm.temperature; $('sChunk').value=CFG.llm.chunk_chars;
   $('sWorkers').value=CFG.llm.max_workers; $('sTimeout').value=CFG.llm.timeout;
@@ -350,7 +372,7 @@ async function openSettings(){
 }
 async function saveSettings(){
   try{
-    const body={llm:{model:$('sModel').value.trim(),base_url:$('sBase').value.trim(),
+    const body={llm:{provider:$('sProvider').value,model:$('sModel').value.trim(),base_url:$('sBase').value.trim(),
       temperature:parseFloat($('sTemp').value)||0.6, chunk_chars:parseInt($('sChunk').value)||6000,
       max_workers:parseInt($('sWorkers').value)||2, timeout:parseInt($('sTimeout').value)||600},
       asr:{model:$('sAsrModel').value.trim(),device:$('sDevice').value,
@@ -364,9 +386,9 @@ async function saveSettings(){
 async function testLLM(){
   $('testOut').textContent='测试中 …（模型带思考模式，可能需要十几秒）';
   try{const r=await api('/api/test-llm',{method:'POST'});
-    $('testOut').innerHTML=r.ok?`<span style="color:var(--acc)">✓ 连接正常，模型 ${r.model} 回复：${r.reply}</span>`
+    $('testOut').innerHTML=r.ok?`<span style="color:var(--acc)">✓ 连接正常，模型 ${esc(r.model)} 回复：${esc(r.reply)}</span>`
       :`<span style="color:var(--err)">✗ ${r.error}</span>`;
-  }catch(e){$('testOut').innerHTML=`<span style="color:var(--err)">✗ ${e.message}</span>`}
+  }catch(e){$('testOut').innerHTML=`<span style="color:var(--err)">✗ ${esc(e.message)}</span>`}
 }
 
 /* ---------------- browse（类系统文件选择器） ---------------- */
@@ -426,7 +448,7 @@ function renderFileDlg(d, preselect=null){
   for(const dir of d.dirs){
     empty=false;
     const el=document.createElement('div'); el.className='frow dir';
-    el.innerHTML=`<div class="nm">📁 <span>${dir.name}</span></div><div class="sz">—</div><div class="mt">${fmtTime(dir.mtime)}</div>`;
+    el.innerHTML=`<div class="nm">📁 <span>${esc(dir.name)}</span></div><div class="sz">—</div><div class="mt">${fmtTime(dir.mtime)}</div>`;
     el.classList.add('pickable');
     el.ondblclick=()=>browseGo(d.path+'/'+dir.name);
     box.appendChild(el);
@@ -434,7 +456,7 @@ function renderFileDlg(d, preselect=null){
   for(const f of d.files){
     empty=false;
     const el=document.createElement('div'); el.className='frow '+(f.media?'media':'other');
-    el.innerHTML=`<div class="nm">${f.media?'🎬':'📄'} <span>${f.name}</span></div><div class="sz">${f.media?fmtSize(f.size):''}</div><div class="mt">${fmtTime(f.mtime)}</div>`;
+    el.innerHTML=`<div class="nm">${f.media?'🎬':'📄'} <span>${esc(f.name)}</span></div><div class="sz">${f.media?fmtSize(f.size):''}</div><div class="mt">${fmtTime(f.mtime)}</div>`;
     if(f.media){
       el.classList.add('pickable');
       el.onclick=()=>selectFile(d.path+'/'+f.name, el);
@@ -500,15 +522,25 @@ async function startJob(){
   $('btnStart').disabled=true;
   try{
     const r=await api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({path:p,language:$('lang').value,style:$('style').value,
+      body:JSON.stringify({path:p,mode:$('mode').value,backend:$('backend').value,
+                           summarize:$('mode').value==='summary'||$('alsoSum').checked,
+                           language:$('lang').value,style:$('style').value,
                            extra_request:$('extraReq').value.trim()})});
     toast('任务已创建'); $('mediaPath').value=''; $('extraReq').value='';
     await refreshJobs(); selectJob(r.job.id);
   }catch(e){toast('创建失败: '+e.message,false)}
   finally{$('btnStart').disabled=false}
 }
-function weight(st,p){ // 各阶段 -> 总进度
+function syncMode(){
+  const notes=$('mode').value==='notes';
+  $('backendBox').style.display=notes?'':'none';
+  $('sumBox').style.display=notes?'block':'none';
+  $('btnStart').textContent=notes?($('alsoSum').checked?'▶ 生成讲义并总结':'▶ 生成讲义 PDF'):'▶ 开始转写并总结';
+}
+function weight(st,p,j){ // 各阶段 -> 总进度
   if(st==='done')return 1; if(st==='error'||st==='cancelled')return 0;
+  const notes=j&&j.params&&j.params.mode==='notes', sum=!j||!j.params||j.params.summarize;
+  if(notes){ if(st==='pipeline')return p*(sum?.9:1); if(st==='summarizing')return .9+p*.1; return sum?.9:0 }
   if(st==='extracting')return .02+p*.03;
   if(st==='transcribing')return .05+p*.60;
   if(st==='summarizing')return .65+p*.33;
@@ -537,7 +569,7 @@ async function refreshJobs(){
     box.innerHTML='';
     for(const j of shown){
       const el=document.createElement('div');el.className='jitem'+(CUR===j.id?' active':'');
-      const pct=Math.round(weight(j.stage,j.progress)*100);
+      const pct=Math.round(weight(j.stage,j.progress,j)*100);
       const eta=(j.status==='running'&&j.eta>0)?('剩 '+fmtRemain(j.eta)):'';
       el.innerHTML=`<div class="t" title="双击重命名">${esc(j.title)}</div>
         <div class="m"><span class="chip" title="点击设置分类">${esc(j.category||'未分类')}</span><span class="st ${j.stage}">${j.stage_label}</span><span>${fmtTime(j.created)}</span><span style="margin-left:auto">${j.status==='done'?'✓':(eta||pct+'%')}</span></div>
@@ -587,11 +619,11 @@ async function pollDetail(){
     const dc=$('dCat'); dc.textContent=j.category||'未分类';
     const cc=catColor(j.category); dc.style.background=cc.bg; dc.style.color=cc.fg;
     const st=$('dStatus'); st.textContent=j.stage_label; st.className='st '+j.stage;
-    const pct=Math.round(weight(j.stage,j.progress)*100);
+    const pct=Math.round(weight(j.stage,j.progress,j)*100);
     $('dBar').style.width=(j.status==='done'?100:pct)+'%';
     $('dPct').textContent=(j.status==='done'?'100%':pct+'%')+
       (j.status==='running'&&j.eta>0?(' · 剩约 '+fmtRemain(j.eta)):'');
-    $('dStage').textContent=j.status==='running'?('阶段：'+j.stage_label):(j.status==='done'?'全部完成':'');
+    $('dStage').textContent=j.status==='running'?('阶段：'+j.stage_label+(j.stage==='pipeline'&&j.pipeline_step?' · '+j.pipeline_step:'')):(j.status==='done'?'全部完成':'');
     if(j.stage!=='transcribing') $('asrLive').style.display='none';
     $('dErr').style.display=j.error?'block':'none'; $('dErr').textContent=j.error;
     const ex=(j.params&&j.params.extra_request)||'';

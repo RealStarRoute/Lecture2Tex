@@ -23,6 +23,8 @@ pick_py() {
   command -v python3
 }
 PY=$(pick_py)
+# ⚠️ 2026-11 实测 hf-mirror 对 Qwen/* 一律 308 跳回 huggingface.co，huggingface_hub 认为
+#    「不是 Hub」直接报 LocalEntryNotFoundError。有代理时用 HF_ENDPOINT=https://huggingface.co 。
 export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
 
 # ⚠️ no_proxy 里的 `[::1]` 会让 httpx 崩（InvalidURL: Invalid port: ':1]'），
@@ -69,6 +71,11 @@ have_asr()       {
   ls "$HF_HUB"/models--deepdml--faster-whisper-large-v3-turbo-ct2/snapshots/*/model.bin >/dev/null 2>&1 \
     || ls "$HF_HUB"/models--Systran--faster-whisper-large-v3/snapshots/*/model.bin >/dev/null 2>&1
 }
+# ② 默认后端 Qwen3-ASR（run.sh ASR_BACKEND=qwen）：识别模型 + 逐字对齐模型都要在
+have_qwen_asr()  {
+  ls "$HF_HUB"/models--Qwen--Qwen3-ASR-1.7B/snapshots/*/config.json >/dev/null 2>&1 \
+    && ls "$HF_HUB"/models--Qwen--Qwen3-ForcedAligner-0.6B/snapshots/*/config.json >/dev/null 2>&1
+}
 have_ocr()       { ls "$HF_HUB"/models--PaddlePaddle--PaddleOCR-VL-1.6/snapshots/*/config.json >/dev/null 2>&1; }
 have_yoloe()     { [ -f "$ROOT/yoloe-26s-seg.pt" ] || [ -f "$ROOT/yolo26/yoloe-26s-seg.pt" ]; }
 have_mobileclip(){ [ -f "$ROOT/mobileclip2_b.ts" ]; }
@@ -93,6 +100,14 @@ from huggingface_hub import snapshot_download
 import os
 repo = os.environ.get("ASR_REPO", "Systran/faster-whisper-large-v3")
 print("→", snapshot_download(repo))
+PY
+}
+dl_qwen_asr() {
+  # 用 ASR 独立 venv 的 huggingface_hub（run.sh 的 ASR_PY 也是它）
+  "${ASR_PY:-$HOME/venvs/asr/bin/python}" - <<'PY'
+from huggingface_hub import snapshot_download
+for repo in ("Qwen/Qwen3-ASR-1.7B", "Qwen/Qwen3-ForcedAligner-0.6B"):
+    print("→", snapshot_download(repo))
 PY
 }
 dl_ocr() {
@@ -152,6 +167,7 @@ echo "════ 外部资源检查（解释器: $PY）════"
 echo "  HF 镜像: $HF_ENDPOINT   HF 缓存: $HF_HUB"
 echo
 check_one asr        have_asr        "① ② faster-whisper large-v3 / turbo（1.6G）"  dl_asr
+check_one qwen_asr   have_qwen_asr   "② Qwen3-ASR-1.7B + ForcedAligner-0.6B（~6G，默认 ASR）"  dl_qwen_asr
 check_one ocr        have_ocr        "③ PaddleOCR-VL-1.6（1.8G）"                  dl_ocr
 check_one yoloe      have_yoloe      "① yoloe-26s-seg.pt（30M）"                   true
 check_one mobileclip have_mobileclip "① mobileclip2_b.ts（253M）"                 true

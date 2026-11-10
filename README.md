@@ -99,7 +99,7 @@
 | `steps/07_tex_to_pdf/` | ⑦ Text to PDF | `tex_to_pdf.py`：本地编译 `notes.tex` → `build/notes.pdf`，内容/格式零改动 |
 | `steps/08_test/` | 评测算法（**不在 `run.sh` 里**） | 针对各步骤建评测，只测性能、不干扰主流程 |
 
-**入口有三个**：
+**入口**：
 
 | 入口 | 用途 |
 |---|---|
@@ -107,6 +107,7 @@
 | `./run.sh <工作目录> <视频> --OCRlocal` | 全链路使用本地整图 PaddleOCR-VL；互证可用 `REFINE_PROFILE=local` 切换本地 LLM |
 | `python run_incremental.py <工作目录> --video <视频>` | ⭐ **增量重跑**：按内容指纹只跑变了的那几步。`--plan` 先看计划，`--adopt` 认账 |
 | `./offline_check.sh` | ⭐ **断网自检**：验证全本地链路不依赖网络（当前 **12/12 通过**） |
+| `webui/run.sh` → http://127.0.0.1:8322 | ⭐ **网页界面**（队友 VidSum 并入）：选视频 → 「完整讲义 PDF」跑上面的 `run.sh` 并显示 ①–⑦ 进度、下载 PDF/TeX；或「转写 + 总结」快速出 Markdown 总结。总结可用本地 Qwen3-8B（离线）或智谱 GLM。见 `webui/README.md` |
 
 **怎么跑**看 **`运行手册.md`**（一页命令手册，**§9 是推送 GitHub 的两个坑**）；
 **环境搭建、参数依据、踩过的坑、评测方法**看 **`experience.md`**。

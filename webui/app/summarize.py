@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures as futures
+import re
 import time
 from pathlib import Path
 from typing import Callable
@@ -27,12 +28,16 @@ class LLMAuthError(Exception):
 
 def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = None) -> str:
     """调用 GLM Chat Completion，带重试；返回正文文本。"""
+    from .pipeline import is_local_url
     api_key = (cfg_llm.get("api_key") or "").strip()
-    if not api_key:
+    local = is_local_url(cfg_llm.get("base_url", ""))
+    if not api_key and not local:
         raise LLMAuthError("未配置 GLM API Key：请打开页面右上角“设置”填入智谱 API Key，"
-                           "或设置环境变量 ZHIPUAI_API_KEY。")
+                           "或设置环境变量 ZHIPUAI_API_KEY；也可改用本地大模型（离线）。")
     url = cfg_llm["base_url"].rstrip("/") + "/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json"}
+    if api_key and not local:            # 本地 llama-server 不要 key，也别把 GLM 的 key 发过去
+        headers["Authorization"] = f"Bearer {api_key}"
     payload = {
         "model": cfg_llm.get("model") or "glm-5.3-flash",
         "messages": messages,
@@ -59,11 +64,12 @@ def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = 
                 raise RuntimeError(f"GLM API HTTP {r.status_code}: {r.text[:500]}")
             data = r.json()
             msg = (data.get("choices") or [{}])[0].get("message") or {}
-            text = (msg.get("content") or "").strip()
+            # Qwen3 等思考模型可能把 <think>…</think> 混在正文里
+            text = re.sub(r"<think>[\s\S]*?</think>", "", msg.get("content") or "").strip()
             if not text:
                 text = (msg.get("reasoning_content") or "").strip()
             if not text:
-                raise RuntimeError(f"GLM 返回空内容: {str(data)[:400]}")
+                raise RuntimeError(f"大模型返回空内容: {str(data)[:400]}")
             return text
         except LLMAuthError:
             raise

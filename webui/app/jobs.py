@@ -10,17 +10,23 @@ import uuid
 from pathlib import Path
 
 from . import config as cfgmod
-from . import summarize, transcribe
+from . import pipeline, summarize, transcribe
 from .utils import build_srt, build_txt, fmt_dur
 
-STAGES = ["queued", "extracting", "transcribing", "summarizing", "done"]
+STAGES = ["queued", "extracting", "transcribing", "pipeline", "summarizing", "done"]
 STAGE_LABEL = {
     "queued": "排队中", "extracting": "抽取音频", "transcribing": "本地转写",
-    "summarizing": "GLM 总结", "done": "完成", "error": "出错", "cancelled": "已取消",
+    "pipeline": "生成讲义", "summarizing": "大模型总结", "done": "完成", "error": "出错",
+    "cancelled": "已取消",
 }
 
 # 断点续传判断依赖的中间产物
 _F = ["audio.wav", "transcript.json", "transcript.srt", "transcript.txt", "summary.md"]
+#: mode=notes（完整讲义）任务额外的产物：名字 → work/ 下的相对路径
+NOTES_FILES = pipeline.RESULT_FILES
+
+
+_PIPELINE_LOCK = threading.Lock()
 
 
 class Job:
@@ -43,6 +49,7 @@ class Job:
         self.started = 0.0
         self.finished = 0.0
         self.thread: threading.Thread | None = None
+        self.pipeline_step = ""         # 完整讲义任务：当前在主流水线的第几步
 
     def to_dict(self, brief=False):
         d = {
@@ -56,7 +63,19 @@ class Job:
         }
         if not brief:
             d["files"] = {f: (self.out_dir / f).exists() for f in _F}
+            if self.params.get("mode") == "notes":
+                d["files"].update({n: (self.out_dir / "work" / rel).exists()
+                                   for n, rel in NOTES_FILES.items()})
+        d["pipeline_step"] = self.pipeline_step
         return d
+
+    def result_path(self, name: str) -> Path | None:
+        """结果文件名 → 路径；不在白名单里返回 None。"""
+        if name in _F:
+            return self.out_dir / name
+        if name in NOTES_FILES:
+            return self.out_dir / "work" / NOTES_FILES[name]
+        return None
 
     def log(self, msg: str, type_: str = "log"):
         line = {"t": time.time(), "type": type_, "msg": msg}
@@ -170,6 +189,15 @@ class JobManager:
         self.persist()
         return j
 
+    def shutdown(self, timeout: float = 60.0) -> None:
+        """服务退出前取消在跑的任务：讲义流水线是独立进程组，不取消会在后台接着占 GPU。"""
+        running = [j for j in self.jobs.values() if j.status in ("queued", "running")]
+        for j in running:
+            j.cancel_event.set()
+        for j in running:
+            if j.thread is not None:
+                j.thread.join(timeout=timeout)
+
     def get(self, jid: str) -> Job | None:
         return self.jobs.get(jid)
 
@@ -241,8 +269,9 @@ class JobManager:
     # ------------------------------------------------------------ 管线 --
     def _run(self, j: Job):
         cfg = cfgmod.load()  # 每任务开始时取最新配置（key 可在运行中被更新）
+        notes_mode = j.params.get("mode") == "notes"
         asr_cfg = cfg["asr"]
-        llm_cfg = dict(cfg["llm"])
+        llm_cfg = cfgmod.llm_settings(cfg)
         lang = j.params.get("language") or "auto"
         style = j.params.get("style") or "course"
         extra = (j.params.get("extra_request") or "").strip()
@@ -260,17 +289,61 @@ class JobManager:
             if not Path(j.media_path).exists():
                 raise FileNotFoundError(f"文件不存在: {j.media_path}")
 
+            transcript = None
+            if notes_mode:
+                # 0) 完整讲义：跑主流水线（采集→ASR→OCR→提图→互证→写稿→PDF）
+                set_stage("pipeline", 0.0)
+                j.pipeline_step = ""
+
+                def on_stage(step, label):
+                    j.pipeline_step = f"{step}/7 {label}"
+                    j.progress = pipeline.stage_progress(step)
+
+                pdf = j.out_dir / "work" / NOTES_FILES["notes.pdf"]
+                if pdf.exists():
+                    # 「重新总结」：讲义已经出过，不再整条重跑（一次要几十分钟）
+                    j.log(f"讲义已存在，跳过主流水线：{pdf}")
+                else:
+                    # 一次只跑一条流水线：① 的检测模型、Qwen3-ASR、llama-server 都要显存
+                    if not _PIPELINE_LOCK.acquire(blocking=False):
+                        j.log("等前一个讲义任务跑完 …")
+                        while not _PIPELINE_LOCK.acquire(timeout=1.0):
+                            if j.cancel_event.is_set():
+                                raise transcribe.CancelledError("已取消")
+                    try:
+                        pdf = pipeline.run_notes(j.media_path, j.out_dir / "work",
+                                                 j.params.get("backend") or "local",
+                                                 j.cancel_event, j.log, on_stage)
+                    finally:
+                        _PIPELINE_LOCK.release()
+                    j.log(f"讲义已生成：{pdf}")
+                j.progress = 1.0
+                if not j.params.get("summarize"):
+                    j.status, j.stage, j.progress = "done", "done", 1.0
+                    j.finished = time.time()
+                    j.log(f"任务完成，总耗时 {fmt_dur(j.finished - j.started)}", "done")
+                    return
+                # 总结直接用流水线的转写（Qwen3-ASR + 板书上下文），不再跑一遍 whisper
+                transcript = pipeline.transcript_from_asr(j.out_dir / "work")
+                if transcript is None:
+                    j.log("流水线没有可用的 asr.json，改用本地 whisper 转写", "warn")
+
             # 1) 抽音频 ------------------------------------------------------
             wav = j.out_dir / "audio.wav"
-            if wav.exists() and wav.stat().st_size > 44:
-                j.log("audio.wav 已存在，跳过抽取（断点续传）")
-            else:
-                set_stage("extracting")
-                transcribe.extract_audio(j.media_path, wav, on_log=j.log)
+            tj = j.out_dir / "transcript.json"
+            if transcript is not None:
+                tj.write_text(json.dumps(transcript, ensure_ascii=False, indent=1), "utf-8")
+            elif not (tj.exists() and tj.stat().st_size > 2):
+                if wav.exists() and wav.stat().st_size > 44:
+                    j.log("audio.wav 已存在，跳过抽取（断点续传）")
+                else:
+                    set_stage("extracting")
+                    transcribe.extract_audio(j.media_path, wav, on_log=j.log)
 
             # 2) 本地转写 ----------------------------------------------------
-            tj = j.out_dir / "transcript.json"
-            if tj.exists() and tj.stat().st_size > 2:
+            if transcript is not None:
+                pass
+            elif tj.exists() and tj.stat().st_size > 2:
                 j.log("transcript.json 已存在，跳过转写（断点续传）")
                 transcript = json.loads(tj.read_text(encoding="utf-8"))
             else:
@@ -325,10 +398,16 @@ class JobManager:
                     j.eta = max(0.0, (1.0 - p) / max(rate, 1e-9))
                     prog_state["last_p"], prog_state["last_t"] = p, now
 
-            summary, _blocks = summarize.summarize_transcript(
-                transcript["segments"], j.title, transcript.get("duration") or 0.0,
-                style, llm_cfg, blocks_dir, cancel=j.cancel_event,
-                on_log=j.log, on_progress=on_prog, extra_request=extra)
+            stop_llm = lambda: None  # noqa: E731
+            if pipeline.is_local_url(llm_cfg.get("base_url", "")):
+                stop_llm = pipeline.ensure_local_llm(llm_cfg["base_url"], j.out_dir / "logs", j.log)
+            try:
+                summary, _blocks = summarize.summarize_transcript(
+                    transcript["segments"], j.title, transcript.get("duration") or 0.0,
+                    style, llm_cfg, blocks_dir, cancel=j.cancel_event,
+                    on_log=j.log, on_progress=on_prog, extra_request=extra)
+            finally:
+                stop_llm()
             (j.out_dir / "summary.md").write_text(summary, "utf-8")
             j.log("总结已写入 summary.md")
 

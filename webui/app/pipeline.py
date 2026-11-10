@@ -1,0 +1,230 @@
+# -*- coding: utf-8 -*-
+"""「完整讲义」任务：在网页里跑 Lecture2Tex 主流水线（仓库根目录的 run.sh）。
+
+run.sh 要求视频放在工作目录里（`./run.sh <工作目录> <视频文件名>`），这里给每个任务建
+`outputs/<任务id>/work/`，把视频软链进去（不复制几个 GB 的文件）；run.sh 的标准输出逐行
+转成任务日志，`═══ N/7 … ═══` 这种阶段行换算成进度。产物：
+
+    work/build/notes.pdf   成稿
+    work/notes.tex         TeX 源（含可点击时间戳）
+    work/asr.json          转写（Qwen3-ASR，带板书上下文），可直接拿去做总结
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+from pathlib import Path
+
+#: 仓库根目录（webui/ 的上一级）
+REPO = Path(__file__).resolve().parent.parent.parent
+RUN_SH = REPO / "run.sh"
+
+_STAGE_RE = re.compile(r"═══\s*(\d)/7\s*(.*?)\s*═══")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+#: 各步在整条流水线里大致占的时间（data/2 实测量级），用于把「第 N 步」换算成总进度
+_STEP_WEIGHT = {1: 0.30, 2: 0.15, 3: 0.20, 4: 0.08, 5: 0.07, 6: 0.17, 7: 0.03}
+
+RESULT_FILES = {
+    "notes.pdf": "build/notes.pdf",
+    "notes.tex": "notes.tex",
+}
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+def available() -> tuple[bool, str]:
+    if not RUN_SH.is_file():
+        return False, f"找不到主流水线 {RUN_SH}（webui 需放在 Lecture2Tex 仓库里）"
+    return True, str(RUN_SH)
+
+
+def stage_progress(step: int, within: float = 0.0) -> float:
+    done = sum(w for k, w in _STEP_WEIGHT.items() if k < step)
+    return min(1.0, done + _STEP_WEIGHT.get(step, 0.0) * max(0.0, min(within, 1.0)))
+
+
+def _link_video(media: Path, work: Path) -> str:
+    """把视频放进工作目录：软链 → 硬链 → 复制（Windows 盘上软链可能建不了）。"""
+    work.mkdir(parents=True, exist_ok=True)
+    dst = work / media.name
+    if dst.exists() or dst.is_symlink():
+        return media.name
+    try:
+        os.symlink(media, dst)
+    except OSError:
+        try:
+            os.link(media, dst)
+        except OSError:
+            shutil.copy2(media, dst)
+    return media.name
+
+
+def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage) -> Path:
+    """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
+
+    on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
+    run.sh 的 trap 会关掉它自己拉起的 llama-server。
+    """
+    ok, why = available()
+    if not ok:
+        raise PipelineError(why)
+    media = Path(media_path).resolve()
+    name = _link_video(media, work)
+    cmd = ["bash", str(RUN_SH), str(work), name]
+    env = dict(os.environ)
+    # webui/run.sh 给 whisper 注入的 CUDA 库路径不能带进主流水线：各步跑在不同 venv，
+    # 各自的 torch 要用各自的 cuDNN
+    if "VIDSUM_ORIG_LD_LIBRARY_PATH" in env:
+        orig = env.pop("VIDSUM_ORIG_LD_LIBRARY_PATH")
+        if orig:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    if backend == "local":
+        cmd.append("--OCRlocal")          # ③ 本地 OCR，⑥ 跟着用本地 llama-server
+        env.setdefault("START_LLM", "1")
+    on_log("运行主流水线: " + " ".join(cmd[1:]))
+    proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1,
+                            start_new_session=True)
+
+    def watch():
+        # 流水线一步可以几分钟不出声（日志写进 work/logs/），不能等下一行输出才看取消
+        while proc.poll() is None:
+            if cancel.wait(1.0):
+                if proc.poll() is None:
+                    on_log("取消：通知流水线退出（会关掉它拉起的 llama-server）…")
+                    os.killpg(proc.pid, signal.SIGINT)
+                    try:
+                        proc.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    for raw in proc.stdout:
+        line = _ANSI_RE.sub("", raw.rstrip("\n"))
+        if not line.strip():
+            continue
+        m = _STAGE_RE.search(line)
+        if m:
+            on_stage(int(m.group(1)), m.group(2))
+        on_log(line)
+    rc = proc.wait()
+    watcher.join(timeout=5)
+    if cancel.is_set():
+        from .transcribe import CancelledError
+        raise CancelledError("已取消")
+    pdf = work / RESULT_FILES["notes.pdf"]
+    if rc != 0:
+        raise PipelineError(f"主流水线退出码 {rc}，详见上方日志与 {work}/logs/")
+    if not pdf.exists():
+        raise PipelineError(f"流水线跑完但没有生成 PDF，详见 {work}/logs/tex_to_pdf.log")
+    return pdf
+
+
+def transcript_from_asr(work: Path) -> dict | None:
+    """把流水线的 asr.json 转成 VidSum 的转写格式（segments: start/end/text）。"""
+    import json
+    p = work / "asr.json"
+    if not p.exists():
+        return None
+    d = json.loads(p.read_text(encoding="utf-8"))
+    segs = [{"start": round(float(s["start"]), 3), "end": round(float(s["end"]), 3),
+             "text": str(s.get("text", "")).strip()}
+            for s in d.get("segments") or [] if str(s.get("text", "")).strip()]
+    if not segs:
+        return None
+    return {"language": d.get("language") or "zh",
+            "duration": d.get("duration") or segs[-1]["end"], "segments": segs}
+
+
+# ───────────────────────────────────────────── 本地大模型（总结离线跑）
+#: 与 run.sh 的 _ensure_llm 同一套参数（改那边时同步这里）
+LLM_HOME = Path(os.environ.get("LLM_HOME", str(Path.home() / "llm")))
+LLM_CMD = ["./bin13/llama-b11382/llama-server", "-m", "models/Qwen3-8B-Q4_K_M.gguf",
+           "--host", "127.0.0.1", "--port", "8080", "-ngl", "99", "-c", "24576", "-np", "1",
+           "-ctk", "q8_0", "-ctv", "q8_0", "-t", "8", "--jinja", "-a", "qwen3-8b"]
+LOCAL_LLM_URL = "http://127.0.0.1:8080/v1"
+
+
+def is_local_url(url: str) -> bool:
+    from urllib.parse import urlparse
+    return (urlparse(url or "").hostname or "") in ("127.0.0.1", "localhost", "::1")
+
+
+def _llm_healthy(base_url: str) -> bool:
+    import urllib.request
+    from urllib.parse import urlparse
+    u = urlparse(base_url)
+    try:
+        with urllib.request.urlopen(f"{u.scheme}://{u.netloc}/health", timeout=2) as r:
+            return b"ok" in r.read()
+    except Exception:
+        return False
+
+
+_llm_lock = threading.Lock()
+_llm_users = 0
+_llm_stop = None          # 我们拉起的那个 llama-server 的 stop()；别人开的服务为 None
+
+
+def ensure_local_llm(base_url: str, log_dir: Path, on_log):
+    """本地端点没在跑就拉起仓库约定的 llama-server；返回 release()。
+
+    几个任务同时总结时共用一个服务：引用计数归零才关，而且只关自己拉起的那个。
+    """
+    global _llm_users, _llm_stop
+    with _llm_lock:
+        if _llm_users == 0 and not _llm_healthy(base_url):
+            _llm_stop = _start_local_llm(base_url, log_dir, on_log)
+        _llm_users += 1
+
+    def release():
+        global _llm_users, _llm_stop
+        with _llm_lock:
+            _llm_users -= 1
+            if _llm_users == 0 and _llm_stop is not None:
+                _llm_stop()
+                _llm_stop = None
+    return release
+
+
+def _start_local_llm(base_url: str, log_dir: Path, on_log):
+    exe = LLM_HOME / LLM_CMD[0]
+    if base_url.rstrip("/") != LOCAL_LLM_URL or not exe.exists():
+        raise PipelineError(f"本地大模型 {base_url} 没有响应；请先启动它（或改用 GLM）")
+    import time
+    log_dir.mkdir(parents=True, exist_ok=True)
+    on_log("拉起本地 llama-server（Qwen3-8B）…")
+    log = open(log_dir / "llama-server.log", "w")
+    proc = subprocess.Popen(LLM_CMD, cwd=str(LLM_HOME), stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+
+    def stop():
+        if proc.poll() is None:
+            on_log("关闭本次拉起的 llama-server")
+            proc.terminate()
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        log.close()
+
+    for _ in range(120):
+        if _llm_healthy(base_url):
+            on_log("llama-server 已就绪")
+            return stop
+        if proc.poll() is not None:
+            break
+        time.sleep(1)
+    stop()
+    raise PipelineError(f"llama-server 没起来，见 {log_dir / 'llama-server.log'}")

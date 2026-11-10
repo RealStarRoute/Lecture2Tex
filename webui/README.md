@@ -12,6 +12,33 @@
 - ⏸ 断点续传：转写/分块摘要落盘缓存，失败或重启后可"从断点继续"，不重复烧 API
 - 🖥 网页界面：目录浏览选文件、实时进度与日志、结果在线预览（Markdown 渲染）与下载
 
+## 在 Lecture2Tex 仓库里（2026-11 并入）
+
+VidSum 作为 `webui/` 并入讲义项目（`git subtree`，保留原提交历史），多了这些：
+
+- **任务类型「完整讲义 PDF」**：在网页里选视频，后台跑仓库根目录的 `run.sh`
+  （① 整板采集 → ② ASR → ③ OCR → ④ 手绘图 → ⑤ 互证 → ⑥ 写稿 → ⑦ PDF），
+  任务详情显示当前在第几步，完成后可下载 `notes.pdf` / `notes.tex`。
+  - 产物在 `outputs/<任务id>/work/`（视频以软链放进去，不复制）；流水线各步日志在 `work/logs/`。
+  - 「讲义识别/写稿」选 **本地模型** = `run.sh --OCRlocal`，全程离线；选 **云端 API** = 读
+    `steps/03_ocr/api_config.json`。
+  - 勾选「讲义完成后再生成一份总结」时，总结直接用流水线的转写（Qwen3-ASR + 板书上下文），
+    不再用 whisper 识别一遍；已出过讲义的任务「重新总结」不会重跑流水线。
+  - 取消任务会给整个流水线进程组发 SIGINT，`run.sh` 的 trap 会关掉它自己拉起的 llama-server。
+- **总结可以离线**：⚙ 设置 → 「总结用的大模型」选 **本地 Qwen3-8B**，用仓库约定的
+  `~/llm` llama-server（与 `run.sh` 同一套参数，端口 8080）；没在跑会自动拉起、用完关掉，
+  不需要 API Key。选「智谱 GLM」时讲稿会发到智谱——**带版权的课程内容请用本地模型**。
+- **安全**：只接受本机同源页面的请求（校验 Host / Origin / Sec-Fetch-Site，POST 只收
+  `application/json`），防止别的网页借浏览器改设置、把 API Key 和讲稿转发出去；
+  文件名、模型回复写进页面前转义；公式渲染的 LaTeX 禁 shell-escape、只许读写工作目录。
+- Python 解释器优先用 `~/venvs/scinote`（与主流水线同一个）。`run.sh` 为 whisper 注入的
+  CUDA 库路径不会带进主流水线（各步在不同 venv，混用 cuDNN 会让 Qwen3-ASR 报
+  `CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`）。
+- 实测（data/4，8 分钟）：网页提交「完整讲义 + 本地总结」→ 13 分 33 秒出 3 页 PDF + summary.md，
+  结束后没有遗留 llama-server；中途取消会连同流水线进程组一起退出。
+- 网页里的公式渲染需要 `latex` + `dvisvgm`（见上文系统依赖）；没装时显示公式源码，PDF 讲义不受影响。
+- 测试：`cd webui && python -m unittest discover -s tests`
+
 ## 快速开始
 
 ```bash

@@ -7,6 +7,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
   for c in \
+    "$HOME/venvs/scinote/bin/python" \
     "$HOME/miniconda3/envs/20260930/bin/python" \
     "$HOME/anaconda3/envs/20260930/bin/python" \
     "$HOME/miniconda3/bin/python" \
@@ -17,6 +18,9 @@ fi
 [ -n "$PY" ] || { echo "错误：未找到 Python，可用 PYTHON=/path/to/python 启动" >&2; exit 1; }
 
 # 2) 注入 pip nvidia 包里的 CUDA/cuDNN 库路径（ctranslate2 需要）
+#    原值记下来：「完整讲义」任务调主流水线时要还原，否则 ~/venvs/asr 的 torch 会加载到
+#    这个 venv 的 cuDNN（实测 CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED）
+export VIDSUM_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 SP="$("$PY" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])" 2>/dev/null || true)"
 if [ -n "$SP" ] && [ -d "$SP/nvidia" ]; then
   NV_LIBS="$(find "$SP/nvidia" -maxdepth 2 -type d -name lib 2>/dev/null | tr '\n' ':')"
