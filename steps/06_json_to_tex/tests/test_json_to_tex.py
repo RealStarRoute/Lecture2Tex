@@ -106,6 +106,10 @@ class SanitizeCommandsTest(unittest.TestCase):
         s = J.sanitize_llm_commands(r"C\theta^{n}+k\varepsilon")
         self.assertEqual(s, r"C\theta^{n}+k\varepsilon")
 
+    def test_composition_operator_after_letter_is_kept(self):
+        s = J.sanitize_llm_commands(r"$(f\circ g)'(x)=f'(g(x))g'(x)$")
+        self.assertEqual(s, r"$(f\circ g)'(x)=f'(g(x))g'(x)$")
+
 
 
 class SentenceMarksTest(unittest.TestCase):
