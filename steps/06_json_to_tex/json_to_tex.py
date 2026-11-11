@@ -530,6 +530,41 @@ def _latex_to_plain(line: str) -> str:
     return re.sub(r"\s+", " ", t).strip(" {})(")
 
 
+def split_glued_inline_math(t: str) -> str:
+    r"""``$a$$b$``（两个行内公式首尾相接）→ ``$a$ $b$``。
+
+    模型偶尔省掉两段行内公式之间的空格，TeX 把中间的 ``$$`` 读成行间公式的开头，
+    后面整篇定界符错位；⑦ 自动修复逐行注释，最后连 ``\end{document}`` 都注释掉
+    （data/5 实测：「设 $g(x) = 2x^2$$g$ 是…」整篇编译失败）。
+    逐行扫描：行内公式开着时遇到 ``$$`` 才是「关 + 开」；不在行内公式里的 ``$$``
+    是真正的行间公式定界符，原样保留。
+    """
+    out_lines = []
+    for line in t.split("\n"):
+        if "$$" not in line:
+            out_lines.append(line)
+            continue
+        buf, i, inline, display = [], 0, False, False
+        while i < len(line):
+            c = line[i]
+            if c == "\\" and i + 1 < len(line):
+                buf.append(line[i:i + 2]); i += 2
+                continue
+            if line.startswith("$$", i):
+                if inline:
+                    buf.append("$ $")            # 关上一个、开下一个
+                else:
+                    display = not display
+                    buf.append("$$")
+                i += 2
+                continue
+            if c == "$" and not display:
+                inline = not inline
+            buf.append(c); i += 1
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
 def fix_bare_latex(t: str) -> str:
     r"""丢弃混进正文的「板书 latex 碎片行」，只留一行不可见注释。
 
@@ -1446,7 +1481,7 @@ def main(argv=None) -> int:
         txt = sanitize_section_titles(txt)
         # 字形替换 → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
         txt = fix_bare_latex(strip_fillers(
-            sanitize_stray_ampersands(fix_glyphs(txt))))
+            sanitize_stray_ampersands(fix_glyphs(split_glued_inline_math(txt)))))
         if not txt.strip():
             log.append("      ❌ 片段 %d 返回空内容（模型拒答或接口异常），"
                        "本节改用确定性兜底" % seg["label"])

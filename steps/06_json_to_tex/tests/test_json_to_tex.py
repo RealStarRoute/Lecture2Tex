@@ -294,5 +294,15 @@ class AdjacentCommandTest(unittest.TestCase):
         self.assertEqual(J.sanitize_llm_commands(s), s)
 
 
+class GluedInlineMathTest(unittest.TestCase):
+    def test_adjacent_inline_formulas_are_split(self):
+        self.assertEqual(J.split_glued_inline_math("设 $g(x) = 2x^2$$g$ 是映射"),
+                         "设 $g(x) = 2x^2$ $g$ 是映射")
+
+    def test_display_math_untouched(self):
+        for t in ("$$f(g(x)) = 1.$$", "得$$f(x)$$，且", "$$\n\\sum a_n\n$$", "价格 \\$5 与 $x$"):
+            self.assertEqual(J.split_glued_inline_math(t), t)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -228,7 +228,7 @@ def build_steps() -> list[Step]:
                           "--repair-sample-limit", "12"]
                          # 与 run.sh 一致：收尾诊断（轨迹重绘/换位检测）默认跳过
                          + ([] if os.environ.get("CAPTURE_DIAG") == "1"
-                            else ["--no-post-analysis"]), {})],
+                            else ["--no-post-analysis", "--no-diag"]), {})],
     ))
 
     asr_whisper = Step(
@@ -244,6 +244,7 @@ def build_steps() -> list[Step]:
         cmds=lambda c: [([c.py, "-u", str(S / "02_asr/asr_whisper.py"), str(c.video),
                           "--language", "zh", "--model", "large-v3-turbo", "--beam-size", "5",
                           "--hotwords", c.hotwords,
+                          "--batch-size", os.environ.get("ASR_BATCH", "16"),
                           "--json", str(c.workdir / "asr.json"),
                           "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
     )
@@ -259,6 +260,7 @@ def build_steps() -> list[Step]:
         cmds=lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"), str(c.video),
                           "--hotwords-file", str(S / "02_asr/hotwords-default.txt"),
                           "--ocr", str(c.workdir / "ocr.json"),
+                          "--batch-size", os.environ.get("ASR_BATCH", "16"),
                           "--json", str(c.workdir / "asr.json"),
                           "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
     )
@@ -281,7 +283,7 @@ def build_steps() -> list[Step]:
             return [
                 ([c.py, "-u", str(S / "03_ocr/board_ocr.py"), str(c.workdir / "boards"),
                   "--mode", "whole", "--task", "board", "--no-think", "--upscale", "2",
-                  "--ocr-backend", "api", "--outdir", str(c.workdir / outdir)] + extra, {}),
+                  "--workers", "4", "--ocr-backend", "api", "--outdir", str(c.workdir / outdir)] + extra, {}),
                 ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"), str(c.workdir),
                   "--ocr-dir", str(c.workdir / outdir),
                   "--out", str(c.workdir / out_json)], {}),
@@ -302,6 +304,7 @@ def build_steps() -> list[Step]:
         asr_qwen.cmds = lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"),
                                      str(c.video),
                                      "--ocr", str(c.workdir / "ocr.pass1.json"),
+                                     "--batch-size", os.environ.get("ASR_BATCH", "16"),
                                      "--json", str(c.workdir / "asr.json"),
                                      "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))],
                                     {})]

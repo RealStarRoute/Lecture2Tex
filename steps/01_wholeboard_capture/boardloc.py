@@ -42,13 +42,30 @@ def quad_bbox(q: np.ndarray) -> tuple[int, int, int, int]:
     return int(x0), int(y0), int(x1), int(y1)
 
 
+def _raster_window(quads, shape):
+    """只在几个四边形的外接框（裁到画面内）里栅格化：结果与整幅画布逐像素相同，
+    1080p 下每次少分配/扫描 ~2 MB（原来 quad_iou 占 ① 单帧 ~24 ms）。"""
+    h, w = shape
+    pts = [np.round(q).astype(np.int32) for q in quads]
+    allp = np.concatenate(pts)
+    x0, y0 = np.clip(allp.min(0), 0, [w, h])
+    x1, y1 = np.clip(allp.max(0) + 1, 0, [w, h])
+    if x1 <= x0 or y1 <= y0:
+        return None, pts
+    off = np.array([x0, y0], np.int32)
+    return (int(x0), int(y0), int(x1), int(y1)), [p - off for p in pts]
+
+
 def quad_iou(a: np.ndarray, b: np.ndarray, shape: tuple[int, int]) -> float:
     """两个四边形的 IoU（栅格化求交，够用且不怕凹形）。"""
-    h, w = shape
-    ma = np.zeros((h, w), np.uint8)
-    mb = np.zeros((h, w), np.uint8)
-    cv2.fillPoly(ma, [np.round(a).astype(np.int32)], 1)
-    cv2.fillPoly(mb, [np.round(b).astype(np.int32)], 1)
+    win, (pa, pb) = _raster_window([a, b], shape)
+    if win is None:
+        return 0.0
+    x0, y0, x1, y1 = win
+    ma = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    mb = np.zeros_like(ma)
+    cv2.fillPoly(ma, [pa], 1)
+    cv2.fillPoly(mb, [pb], 1)
     inter = int((ma & mb).sum())
     union = int((ma | mb).sum())
     return inter / union if union else 0.0
@@ -56,8 +73,12 @@ def quad_iou(a: np.ndarray, b: np.ndarray, shape: tuple[int, int]) -> float:
 
 def quad_area_frac(q: np.ndarray, shape: tuple[int, int]) -> float:
     h, w = shape
-    m = np.zeros((h, w), np.uint8)
-    cv2.fillPoly(m, [np.round(q).astype(np.int32)], 1)
+    win, (pq,) = _raster_window([q], shape)
+    if win is None:
+        return 0.0
+    x0, y0, x1, y1 = win
+    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.fillPoly(m, [pq], 1)
     return float(m.sum()) / (h * w)
 
 

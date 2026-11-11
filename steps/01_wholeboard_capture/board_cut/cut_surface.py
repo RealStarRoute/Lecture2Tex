@@ -45,6 +45,9 @@ AP.add_argument("--move-range", type=float, default=15.0,
 AP.add_argument("--edge-search-pad-px", type=int, default=48,
                 help="在柜体检测框下方额外搜索板底边的像素数；不改变板高基准")
 AP.add_argument("--device", default=None, help="YOLOE 设备（cuda / cpu；默认自动）")
+AP.add_argument("--no-plot", action="store_true", help="不画 trajectory_cut.png / cabinets_debug.png")
+AP.add_argument("--workers", type=int, default=4,
+                help="分段并行解码的段数（1 = 串行；结果逐帧一致，校验不过自动退回串行）")
 args = AP.parse_args()
 
 video = Path(args.video)
@@ -186,50 +189,166 @@ for k, (x1, y1, x2, y2) in enumerate(crops):
     for py in profile_peaks(y_profile(f0[y1:y2, x1:x2])):
         tracks[k].append(Track(args.start, float(y1 + py)))
 
-# 顺序解码
+# ── 解码 + 剖面峰（只依赖帧本身）与轨迹跟踪（必须按时间顺序）分开 ──────────
 step = max(1, int(round(args.cadence * fps)))
-idx, t, n_samples = 1, args.start, 0
-while True:
-    # 只在采样帧上取图：跳过的帧只 grab()（照样解码，但不做 BGR 转换与拷贝）。
-    # 2 小时视频 17.9 万帧里只用 1/12，cap.read() 全取时预扫描要 8.5 分钟。
-    if idx % step:
-        if not cap.grab():
+
+
+def frame_peaks(fr: np.ndarray) -> list[list[int]]:
+    return [[y1 + p for p in profile_peaks(y_profile(fr[y1:y2, x1:x2]))]   # 转帧坐标
+            for (x1, y1, x2, y2) in crops]
+
+
+def scan(cap_, idx: int, j_lo: int, j_hi: int | None, keep_md5: tuple[int, ...] = ()):
+    """从帧号 start_frame+idx（cap_ 已定位于此）顺序解码，采样号 j=idx/step。
+
+    返回 ([(t, 峰)…] 仅 j_lo ≤ j < j_hi, {j: md5}) 。逻辑与原来的串行循环逐行对应：
+    跳过的帧只 grab()（照样解码，但不做 BGR 转换与拷贝）——2 小时视频 17.9 万帧
+    里只用 1/12，cap.read() 全取时预扫描要 8.5 分钟。
+    """
+    import hashlib
+
+    out, md5 = [], {}
+    while True:
+        if idx % step:
+            if not cap_.grab():
+                break
+            idx += 1
+            if args.limit and args.start + idx / fps > args.limit:
+                break
+            continue
+        j = idx // step
+        if j_hi is not None and j >= j_hi:
             break
+        ok, fr = cap_.read()
+        if not ok:
+            break
+        if j in keep_md5:
+            md5[j] = hashlib.md5(fr.tobytes()).hexdigest()
+        if j >= j_lo:
+            out.append((args.start + idx / fps, frame_peaks(fr)))
         idx += 1
         if args.limit and args.start + idx / fps > args.limit:
             break
-        continue
-    ok, fr = cap.read()
+    return out, md5
+
+
+def seek_offset() -> int | None:
+    """串行那一路「跳到第 1 帧」实际落在第几帧，返回偏差 d（真实帧号 = 编号 + d）。
+
+    OpenCV 在片头跳帧不准：data/2 上 set(1)、set(2)、set(13) 都落到第 14 帧。串行
+    预扫描一直按这个偏差编号（t 整体差 ~0.5s，是既有行为），分段并行要复现同一
+    编号才能逐帧一致。顺序解码片头 600 帧找不到就放弃并行。
+    """
+    import hashlib
+
+    c = cv2.VideoCapture(str(video))
+    c.set(cv2.CAP_PROP_POS_FRAMES, start_frame + 1)
+    ok, fr = c.read()
+    c.release()
     if not ok:
-        break
-    if idx % step == 0:
-        t = args.start + idx / fps
-        for k, (x1, y1, x2, y2) in enumerate(crops):
-            prof = y_profile(fr[y1:y2, x1:x2])
-            cand = [y1 + p for p in profile_peaks(prof)]   # 转帧坐标
-            for tr in tracks[k]:
-                if not cand:
-                    tr.miss += 1
-                    continue
-                best = min(cand, key=lambda p: abs(p - tr.y[-1]))
-                if abs(best - tr.y[-1]) <= args.max_speed:
-                    tr.feed(t, float(best))
-                    cand.remove(best)
-                else:
-                    tr.miss += 1
-            for p in cand:                    # 剩余峰 → 新轨迹（中途出现的新边缘）
-                tracks[k].append(Track(t, float(p)))
-            active = []
-            for tr in tracks[k]:
-                if tr.miss > max_miss:
-                    finished_tracks[k].append(tr)
-                else:
-                    active.append(tr)
-            tracks[k] = active
-        n_samples += 1
-    idx += 1
-    if args.limit and args.start + idx / fps > args.limit:
-        break
+        return None
+    want = hashlib.md5(fr.tobytes()).hexdigest()
+    c = cv2.VideoCapture(str(video))
+    try:
+        for true_idx in range(600):
+            ok, fr = c.read()
+            if not ok:
+                return None
+            if hashlib.md5(fr.tobytes()).hexdigest() == want:
+                return true_idx - 1
+    finally:
+        c.release()
+    return None
+
+
+def scan_parallel(n_workers: int):
+    """按时间切 n 段并行解码（2h 1080p：解码占预扫描大半，且单路解码吃不满 CPU）。
+
+    逐帧一致性：H.264 跳帧后头几帧可能缺参考帧（data/2 实测 16 个跳点错 1 个），
+    所以每段从段首前 WARM_S 秒开始解（越过至少一个关键帧），并校验「本段预热时
+    解出的交界采样帧」与「上一段顺序解出的同一帧」md5 相同；任何一段对不上就
+    返回 None，调用方退回整段串行。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if start_frame != 0:
+        return None
+    d = seek_offset()
+    if d is None:
+        return None
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    end_frame = n_frames
+    if args.limit:
+        end_frame = min(end_frame, int(args.limit * fps) + 1)
+    n_samp = (end_frame - start_frame) // step
+    if n_frames <= 0 or n_samp < n_workers * 200:
+        return None
+    bounds = [1 + (n_samp * k) // n_workers for k in range(n_workers)] + [None]
+    warm = int(round(WARM_S * fps))
+
+    def work(k: int):
+        j_lo, j_hi = bounds[k], bounds[k + 1]
+        c = cv2.VideoCapture(str(video))
+        if k == 0:
+            c.set(cv2.CAP_PROP_POS_FRAMES, start_frame + 1)       # 与串行完全相同
+            idx = 1
+        else:
+            # 帧号沿用串行那一路的编号（真实帧号 − d），解码位置用真实帧号
+            idx = max(1, j_lo * step - warm)
+            c.set(cv2.CAP_PROP_POS_FRAMES, idx + d)
+        keep = tuple(x for x in (j_lo - 1, (j_hi - 1) if j_hi else None) if x is not None)
+        try:
+            return scan(c, idx, j_lo, j_hi, keep)
+        finally:
+            c.release()
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        parts = list(pool.map(work, range(n_workers)))
+    for k in range(1, n_workers):
+        if not parts[k][0]:                   # 本段没解出东西（视频比帧数短）：后面也该是空
+            if any(p[0] for p in parts[k + 1:]):
+                return None
+            break
+        j = bounds[k] - 1
+        a, b = parts[k - 1][1].get(j), parts[k][1].get(j)
+        if a is None or a != b:
+            print(f"[跟踪] 分段解码第 {k} 段交界帧不一致 → 退回串行")
+            return None
+    return [x for p in parts for x in p[0]]
+
+
+WARM_S = 30.0
+samples = None
+if args.workers > 1:
+    samples = scan_parallel(args.workers)
+if samples is None:
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame + 1)
+    samples, _ = scan(cap, 1, 1, None)
+
+n_samples = 0
+for t, cands in samples:
+    for k in range(len(crops)):
+        cand = list(cands[k])
+        for tr in tracks[k]:
+            if not cand:
+                tr.miss += 1
+                continue
+            best = min(cand, key=lambda p: abs(p - tr.y[-1]))
+            if abs(best - tr.y[-1]) <= args.max_speed:
+                tr.feed(t, float(best))
+                cand.remove(best)
+            else:
+                tr.miss += 1
+        for p in cand:                    # 剩余峰 → 新轨迹（中途出现的新边缘）
+            tracks[k].append(Track(t, float(p)))
+        active = []
+        for tr in tracks[k]:
+            if tr.miss > max_miss:
+                finished_tracks[k].append(tr)
+            else:
+                active.append(tr)
+        tracks[k] = active
+    n_samples += 1
 cap.release()
 print(f"[跟踪] 采样 {n_samples} 次（cadence={args.cadence}s）")
 
@@ -269,6 +388,9 @@ for k, active in enumerate(tracks):
 (out / "tracks.json").write_text(json.dumps(
     {"video": str(video), "cadence": args.cadence, "cabinets": report},
     ensure_ascii=False, indent=1), encoding="utf-8")
+if args.no_plot:                          # capture --no-diag：只要 tracks.json（画图 ~9s）
+    print("→", out / "tracks.json")
+    raise SystemExit(0)
 
 import matplotlib
 matplotlib.use("Agg")                     # 无显示器环境（默认 Tk 会连 X11 失败）

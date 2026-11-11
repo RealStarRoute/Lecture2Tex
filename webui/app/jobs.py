@@ -311,9 +311,12 @@ class JobManager:
                             if j.cancel_event.is_set():
                                 raise transcribe.CancelledError("已取消")
                     try:
+                        keep = bool(j.params.get("summarize")) and pipeline.is_local_url(
+                            llm_cfg.get("base_url", "")) and llm_cfg["base_url"].rstrip("/") == \
+                            pipeline.LOCAL_LLM_URL
                         pdf = pipeline.run_notes(j.media_path, j.out_dir / "work",
                                                  j.params.get("backend") or "local",
-                                                 j.cancel_event, j.log, on_stage)
+                                                 j.cancel_event, j.log, on_stage, keep_llm=keep)
                     finally:
                         _PIPELINE_LOCK.release()
                     j.log(f"讲义已生成：{pdf}")
@@ -429,4 +432,5 @@ class JobManager:
             j.log(f"出错: {j.error}", "error")
             j.log(traceback.format_exc(limit=6), "error")
         finally:
+            pipeline.release_idle()      # 接管的 llama-server 在任务结束时一定关掉
             self.persist()

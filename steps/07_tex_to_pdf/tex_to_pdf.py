@@ -69,6 +69,9 @@ def _errors_from_log(log: Path, limit: int = 10) -> list[str]:
 _ERR_LINE = re.compile(r"^error: .*?\.tex:(\d+):|^l\.(\d+)")
 
 
+_STRUCT_LINE = re.compile(r"^\s*\\(begin|end)\{[^}]*\}\s*(\[[^\]]*\])?\s*$")
+
+
 def _bad_lines(output: str) -> list[int]:
     """从 tectonic/XeTeX 输出里抠出出错的行号（只要错误，不要警告）。"""
     nums: list[int] = []
@@ -100,8 +103,13 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
     src = tex.read_text(encoding="utf-8")
     healed: list[int] = []
     last_out = ""
-    for _round in range(max_heal + 1):
+    # 先只用本地宏包缓存编译：tectonic 默认每次都联网核对宏包索引，经代理时实测在
+    # 一份 3 页讲义上卡了 ~3.5 分钟（本身编译 5 秒）。缓存缺东西才联网重试一次。
+    online = False
+    for _round in range(max_heal + 2):
         cmd = [exe, "-X", "compile", str(tex), "--outdir", str(outdir)]
+        if not online:
+            cmd.append("--only-cached")
         if keep_logs:
             cmd.append("--keep-logs")
         try:
@@ -112,6 +120,9 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             return 2, None, "启动失败：%s" % exc
         last_out = ((r.stdout or "") + (r.stderr or "")).strip()
         pdf = outdir / (tex.stem + ".pdf")
+        if r.returncode != 0 and not online and not _bad_lines(last_out):
+            online = True          # 不是源码错误 → 多半是缓存里缺宏包/字体
+            continue
         if r.returncode == 0 and pdf.is_file():
             if healed:
                 print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
@@ -119,10 +130,14 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             return 0, pdf, exe
         if not autoheal:
             break
-        bad = [n for n in _bad_lines(last_out) if n not in healed]
+        lines = src.split("\n")
+        # 结构行（\begin/\end 环境、文档首尾）不能注释：注释掉一个 \end{example} 会让
+        # 后面每一行都报错，逐轮注释到 \end{document}，整篇彻底失败（data/5 实测）
+        bad = [n for n in _bad_lines(last_out)
+               if n not in healed and not (1 <= n <= len(lines)
+                                           and _STRUCT_LINE.match(lines[n - 1]))]
         if not bad:
             break
-        lines = src.split("\n")
         for n in bad:
             if 1 <= n <= len(lines) and not lines[n - 1].lstrip().startswith("%"):
                 lines[n - 1] = "% [autoheal] " + lines[n - 1]

@@ -158,7 +158,16 @@ VAD_ARG=()
 [[ "$ASR_VAD" == "1" ]] && VAD_ARG=(--vad)
 SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
-say() { printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"; }
+RUN_T0=$(date +%s)
+LAST_T=$RUN_T0
+LAST_STEP=""
+# 每进入一步打印上一步耗时；webui 按「═══ N/7 … ═══」解析进度，计时行另起一行
+say() {
+  local now; now=$(date +%s)
+  [ -n "$LAST_STEP" ] && printf '  ⏱ %s 用时 %ds（累计 %ds）\n' "$LAST_STEP" $((now - LAST_T)) $((now - RUN_T0))
+  LAST_T=$now; LAST_STEP="$*"
+  printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"
+}
 
 # ── 板页主图清单（按 01 RUNBOOK：只有 {板名}.png 是给下游的主图）──────────
 # capture 会在 boards/ 里同时写 *_src / *_ocr / *_revealed / *_ink 等派生图；
@@ -197,9 +206,10 @@ echo "环境: PY=$PY"
 # ── ① 整板采集：视频 → boards/ + boards.json ──────────────────────────
 if ! skip 1; then
   say "1/7 整板采集"
-  # 收尾的轨迹重绘 + 换位检测是纯诊断（2 小时视频约 6 分钟），默认跳过；CAPTURE_DIAG=1 打开
+  # 收尾的轨迹重绘 + 换位检测、每板诊断曲线图是纯诊断（2 小时视频约 6 分钟；曲线图里的
+  # 中文标注 matplotlib 排字很慢，每板 ~10 秒），默认跳过；CAPTURE_DIAG=1 打开
   CAPTURE_EXTRA=()
-  [[ "${CAPTURE_DIAG:-0}" == "1" ]] || CAPTURE_EXTRA=(--no-post-analysis)
+  [[ "${CAPTURE_DIAG:-0}" == "1" ]] || CAPTURE_EXTRA=(--no-post-analysis --no-diag)
   "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
       --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 "${CAPTURE_EXTRA[@]}" \
       > "$V/logs/wholeboard_capture.log" 2>&1 &
@@ -253,7 +263,9 @@ fi
 #   data/1 十块板 TER 6.8% → 2.7%，再加讲话上下文 → 1.7%；每板 68s → ~5s。
 #   见 steps/03_ocr/OCR_优化评测.md。OCR_TASK=auto 可回到旧的 formula 提示词。
 if [[ "$OCR_BACKEND" == "api" ]]; then
-  OCR_ARGS=(--task "${OCR_TASK:-board}" --no-think --upscale "${OCR_UPSCALE:-2}")
+  # --workers：API 每张图 4~15s 都在等网关，并发 4 张（data/2 24 张：串行 152s）
+  OCR_ARGS=(--task "${OCR_TASK:-board}" --no-think --upscale "${OCR_UPSCALE:-2}"
+            --workers "${OCR_WORKERS:-4}")
 else
   OCR_ARGS=(--task auto)
 fi
@@ -313,7 +325,10 @@ if ! skip 2 && [[ "$ASR_BACKEND" == "qwen" ]]; then
   # 没有板书时退回通用术语表（有板书时术语表只会拖慢 3~4 倍、不提准确率）
   TERMS_ARG=()
   [ ${#OCR_CTX[@]} -eq 0 ] && TERMS_ARG=(--hotwords-file "$S/02_asr/hotwords-default.txt")
+  # batch 16：data/5（35 分钟）转写+对齐 213s → 168s，显存峰值不变（~7.8G），文本 99.98% 相同；
+  # 32 反而更慢（显存不够来回腾挪）。ASR_BATCH 可改
   if ! "$ASR_PY" -u "$S/02_asr/asr_qwen.py" "$VID" "${OCR_CTX[@]}" "${TERMS_ARG[@]}" \
+      --batch-size "${ASR_BATCH:-16}" \
       --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
       > "$V/logs/asr.log" 2>&1; then
     echo "  ASR 失败，日志：$V/logs/asr.log" >&2
@@ -466,6 +481,14 @@ if ! skip 8; then
 fi
 
 say "全链路完成"
+VID_DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$VID" 2>/dev/null || echo 0)
+"$PY" - "$RUN_T0" "$VID_DUR" <<'PY_SNIPPET'
+import sys, time
+t0, dur = float(sys.argv[1]), float(sys.argv[2] or 0)
+tot = time.time() - t0
+ratio = f"，占视频时长 {tot / dur * 100:.0f}%" if dur > 0 else ""
+print(f"总耗时 {tot / 60:.1f} 分钟（视频 {dur / 60:.1f} 分钟{ratio}）")
+PY_SNIPPET
 echo "整板图：$V/boards/"
 echo "板表：  $V/boards.json"
 echo "板书 LaTeX：$V/board_ocr/"

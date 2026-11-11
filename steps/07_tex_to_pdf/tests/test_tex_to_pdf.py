@@ -50,3 +50,10 @@ class BadLinesTest(unittest.TestCase):
             "l.214 |a_",
         ])
         self.assertEqual(T._bad_lines(out), [214])
+
+
+class StructLineTest(unittest.TestCase):
+    def test_environment_lines_are_structural(self):
+        for ln in ("\\end{example}", "  \\begin{theorem}[Cauchy]", "\\end{document}"):
+            self.assertTrue(T._STRUCT_LINE.match(ln), ln)
+        self.assertFalse(T._STRUCT_LINE.match("设 $x$ \\end{example} 之后还有字"))

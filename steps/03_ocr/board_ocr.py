@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import copy
 import json
 from pathlib import Path
 import sys
@@ -384,6 +385,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     ap.add_argument("--save-crops", action="store_true")
     ap.add_argument("--no-retry", action="store_true")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="API 后端同时识别几张图（本地后端恒为 1）")
     ap.add_argument("--verbose", action="store_true")
     return ap.parse_args(argv)
 
@@ -447,85 +450,103 @@ def main(argv: list[str] | None = None) -> int:
         args.task = "ocr"
     speech = _board_speech(args.asr, args.boards_json) if args.asr else {}
 
+    def process(index: int, path: Path) -> bool:
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None:
+            print(f"[{index}/{len(paths)}] {path.name}: cannot read")
+            return False
+        t0 = time.time()
+        model = base_model
+        if isinstance(model, APIBoardModel):
+            # 每张图一份浅拷贝：context 各管各的，HTTP 客户端共用（urllib 每次单独连）
+            model = copy.copy(model)
+            model.context = speech.get(path.stem, "")
+        regions, spotting_raw = _make_regions(
+            image,
+            mode=args.mode,
+            model=model,
+            tile_width=args.tile_width,
+            overlap=args.overlap,
+            include_full=not args.no_full,
+            spotting_max_new_tokens=args.spotting_max_new_tokens,
+            spotting_raw_override=spotting_raw_override,
+            dry_run=args.dry_run,
+            split_oversized=not args.no_split_oversized,
+        )
+        if args.max_regions > 0:
+            regions = regions[: args.max_regions]
+        overlay = draw_regions(image, regions)
+        overlay_path = outdir / f"{path.stem}.regions.png"
+        cv2.imwrite(str(overlay_path), overlay)
+
+        rows: list[dict[str, object]] = []
+        crop_dir = outdir / f"{path.stem}.crops"
+        if args.save_crops:
+            crop_dir.mkdir(parents=True, exist_ok=True)
+        for region in regions:
+            if args.save_crops:
+                cv2.imwrite(
+                    str(crop_dir / f"{region.region_id}.png"),
+                    _region_crop(image, region),
+                )
+            if args.dry_run or args.detect_only:
+                rows.append(region.to_dict())
+            else:
+                rows.append(
+                    recognize_region(
+                        model,
+                        image,
+                        region,
+                        task=args.task,
+                        retry=not args.no_retry,
+                        verbose=args.verbose,
+                    )
+                )
+
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "image": str(path),
+            "image_size": [int(image.shape[1]), int(image.shape[0])],
+            "model": (
+                "OpenAI-compatible API"
+                if args.ocr_backend == "api" and model is not None
+                else "PaddleOCR-VL-1.6" if model is not None else None
+            ),
+            "ocr_backend": args.ocr_backend,
+            "mode": args.mode,
+            "task": args.task if not args.dry_run and not args.detect_only else None,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "n_regions": len(rows),
+            "regions": rows,
+            "overlay": str(overlay_path),
+        }
+        if spotting_raw is not None:
+            payload["spotting_raw"] = spotting_raw
+        output = outdir / f"{path.stem}.board_ocr.json"
+        output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(
+            f"[{index}/{len(paths)}] {path.name}: {len(rows)} regions, "
+            f"{time.time() - t0:.1f}s -> {output}"
+        )
+        return True
+
+    # API 后端每张图 4~15s 几乎全在等网关：并发发出去（data/2 24 张串行 152s）。
+    # 本地 Paddle 要占 GPU、检测器有状态，保持串行。
+    workers = max(1, args.workers) if (
+        isinstance(model, APIBoardModel) and model._spotter is None) else 1
     started = time.time()
     all_ok = True
+    base_model = model
     try:
-        for index, path in enumerate(paths, 1):
-            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-            if image is None:
-                print(f"[{index}/{len(paths)}] {path.name}: cannot read")
-                all_ok = False
-                continue
-            t0 = time.time()
-            if isinstance(model, APIBoardModel):
-                model.context = speech.get(path.stem, "")
-            regions, spotting_raw = _make_regions(
-                image,
-                mode=args.mode,
-                model=model,
-                tile_width=args.tile_width,
-                overlap=args.overlap,
-                include_full=not args.no_full,
-                spotting_max_new_tokens=args.spotting_max_new_tokens,
-                spotting_raw_override=spotting_raw_override,
-                dry_run=args.dry_run,
-                split_oversized=not args.no_split_oversized,
-            )
-            if args.max_regions > 0:
-                regions = regions[: args.max_regions]
-            overlay = draw_regions(image, regions)
-            overlay_path = outdir / f"{path.stem}.regions.png"
-            cv2.imwrite(str(overlay_path), overlay)
+        if workers == 1:
+            for index, path in enumerate(paths, 1):
+                all_ok &= process(index, path)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
 
-            rows: list[dict[str, object]] = []
-            crop_dir = outdir / f"{path.stem}.crops"
-            if args.save_crops:
-                crop_dir.mkdir(parents=True, exist_ok=True)
-            for region in regions:
-                if args.save_crops:
-                    cv2.imwrite(
-                        str(crop_dir / f"{region.region_id}.png"),
-                        _region_crop(image, region),
-                    )
-                if args.dry_run or args.detect_only:
-                    rows.append(region.to_dict())
-                else:
-                    rows.append(
-                        recognize_region(
-                            model,
-                            image,
-                            region,
-                            task=args.task,
-                            retry=not args.no_retry,
-                            verbose=args.verbose,
-                        )
-                    )
-
-            payload: dict[str, object] = {
-                "schema_version": 1,
-                "image": str(path),
-                "image_size": [int(image.shape[1]), int(image.shape[0])],
-                "model": (
-                    "OpenAI-compatible API"
-                    if args.ocr_backend == "api" and model is not None
-                    else "PaddleOCR-VL-1.6" if model is not None else None
-                ),
-                "ocr_backend": args.ocr_backend,
-                "mode": args.mode,
-                "task": args.task if not args.dry_run and not args.detect_only else None,
-                "created_utc": datetime.now(timezone.utc).isoformat(),
-                "n_regions": len(rows),
-                "regions": rows,
-                "overlay": str(overlay_path),
-            }
-            if spotting_raw is not None:
-                payload["spotting_raw"] = spotting_raw
-            output = outdir / f"{path.stem}.board_ocr.json"
-            output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            print(
-                f"[{index}/{len(paths)}] {path.name}: {len(rows)} regions, "
-                f"{time.time() - t0:.1f}s -> {output}"
-            )
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for ok in pool.map(process, range(1, len(paths) + 1), paths):
+                    all_ok &= ok
     finally:
         if model is not None:
             model.unload()

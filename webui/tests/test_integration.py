@@ -76,6 +76,33 @@ class LocalLLMShareTest(unittest.TestCase):
             pipeline._llm_healthy = orig
 
 
+class AdoptedLLMTest(unittest.TestCase):
+    def test_adopted_server_stopped_once_idle(self):
+        killed = []
+        orig = pipeline._kill_pid
+        pipeline._kill_pid = killed.append
+        try:
+            pipeline.adopt_llm(4242)
+            orig_h = pipeline._llm_healthy
+            pipeline._llm_healthy = lambda url: True
+            try:
+                release = pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)
+                pipeline.release_idle()          # 还在用：不关
+                self.assertEqual(killed, [])
+                release()                        # 最后一个用户结束 → 关
+                self.assertEqual(killed, [4242])
+                pipeline.release_idle()          # 幂等
+                self.assertEqual(killed, [4242])
+            finally:
+                pipeline._llm_healthy = orig_h
+        finally:
+            pipeline._kill_pid = orig
+
+    def test_run_sh_pid_line(self):
+        m = pipeline._LLM_PID_RE.search("  等 llama-server 就绪（PID 5163）…")
+        self.assertEqual(int(m.group(1)), 5163)
+
+
 class ResultPathTest(unittest.TestCase):
     def test_whitelist(self):
         j = jobsmod.Job("x", "/v.mp4", {"mode": "notes"}, Path("/out/x"))

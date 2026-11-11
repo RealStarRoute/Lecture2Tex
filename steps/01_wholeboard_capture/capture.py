@@ -50,7 +50,7 @@ for p in (str(HERE), str(ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from accum import BoardAccum                      # noqa: E402
+from accum import BoardAccum, nan_median0         # noqa: E402
 from boardloc import (Tracker, associate, board_homography,  # noqa: E402
                       canvas_for, detect_board_quads, load_detector,
                       order_quad, rect_quad, split_panels, trim_frame, visible_local_mask,
@@ -280,6 +280,56 @@ def page_revision_score(ink_clean: float, vis_frac: float,
 PERSON_MASK_PAD_PX = 12
 
 
+class FramePrefetch:
+    """后台线程：按步长 grab/retrieve 采样帧，并（可选）先跑好 YOLOE。
+
+    队列里放 ``(idx, frame, dets, 解码秒, 检测秒)``；读完放 ``None``，``end_idx`` 是
+    停下时的帧号（等于原串行循环结束时的 ``idx``）。torch 推理和 OpenCV 解码都释放 GIL，
+    能与主线程的 numpy/OpenCV 处理真正并行。队列有界，最多领先几帧。
+    """
+
+    def __init__(self, cap, f0: int, n_proc: int, stride: int, unknown_length: bool,
+                 detect=None, depth: int = 4):
+        import queue
+        import threading
+        self.q: "queue.Queue" = queue.Queue(maxsize=depth)
+        self.end_idx = f0
+        self.error: BaseException | None = None
+        self._args = (cap, f0, n_proc, stride, unknown_length, detect)
+        self._t = threading.Thread(target=self._run, daemon=True, name="frame-prefetch")
+        self._t.start()
+
+    def _run(self):
+        cap, f0, n_proc, stride, unknown_length, detect = self._args
+        idx = f0
+        try:
+            while unknown_length or idx < f0 + n_proc:
+                t0 = time.perf_counter()
+                if not cap.grab():
+                    break
+                if (idx - f0) % stride == 0:
+                    ok, frame = cap.retrieve()
+                    if not ok:
+                        break
+                    t1 = time.perf_counter()
+                    dets = detect(frame) if detect is not None else None
+                    self.q.put((idx, frame, dets, t1 - t0, time.perf_counter() - t1))
+                idx += 1
+        except BaseException as e:             # noqa: BLE001  交给主线程抛
+            self.error = e
+        finally:
+            self.end_idx = idx
+            self.q.put(None)
+
+    def get(self):
+        item = self.q.get()
+        if item is None:
+            self._t.join()
+            if self.error is not None:
+                raise self.error
+        return item
+
+
 def person_mask_from(dets, shape: tuple[int, int]) -> np.ndarray:
     """本帧检测结果里所有 person 的并集，外扩 ``PERSON_MASK_PAD_PX``。
 
@@ -485,9 +535,7 @@ def _nanmedian_build(items: list[dict], ckey: str, vkey: str,
     for i, it in enumerate(items):
         v = it[vkey]
         stack[i] = np.where(v[..., None], it[ckey].astype(np.float32), np.nan)
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        base = np.nanmedian(stack, axis=0)
+    base = nan_median0(stack)          # 与 np.nanmedian(axis=0) 逐像素相同，快且不刷警告
     del stack
     hole = np.isnan(base).any(axis=2)
     if hole.any():
@@ -1036,6 +1084,8 @@ def main(argv=None) -> int:
                "--edge-search-pad-px", str(args.edge_search_pad_px)]
     if args.device:
         cut_cmd += ["--device", str(args.device)]
+    if args.no_diag:
+        cut_cmd += ["--no-plot"]
     if args.duration > 0:
         cut_cmd += ["--limit", str(args.start + args.duration)]
     cap.release()
@@ -1451,18 +1501,24 @@ def main(argv=None) -> int:
     obs_trace = (open(args.obs_trace, "w", encoding="utf-8", buffering=1)
                  if args.obs_trace else None)
 
-    while unknown_length or idx < f0 + n_proc:
+    # 解码 + YOLOE 放到预取线程里，和本线程的累积/事件/选图（CPU）重叠：
+    # data/2 1080p 每帧 ~200 ms 里 YOLOE ~65 ms、解码 ~5 ms。只在逐帧检测（--det-every 1，
+    # 默认）时预取检测——那时「哪些帧要检测」与处理结果无关，结果和串行逐帧完全相同。
+    prefetch = FramePrefetch(cap, f0, n_proc, stride, unknown_length,
+                             det.detect if max(args.det_every, 1) == 1 else None)
+    while True:
         _tg = _time.perf_counter()
-        if not cap.grab():
+        item = prefetch.get()
+        if item is None:
+            idx = prefetch.end_idx
             break
+        idx, frame, pre_dets, t_decode, t_detect = item
         t = idx / native_fps
-        if (idx - f0) % stride == 0:
-            ok, frame = cap.retrieve()
-            if not ok:
-                break
+        if frame is not None:                 # 预取线程只送采样帧
             n_seen += 1
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            PROF["0_grab_decode"] = PROF.get("0_grab_decode", 0.0) + (
+            PROF["0_grab_decode"] = PROF.get("0_grab_decode", 0.0) + t_decode
+            PROF["0_wait_prefetch"] = PROF.get("0_wait_prefetch", 0.0) + (
                 _time.perf_counter() - _tg)
 
             # 人物掩码（可选，降频）
@@ -1471,10 +1527,14 @@ def main(argv=None) -> int:
             run_det = (n_seen - 1) % max(args.det_every, 1) == 0
             dets = None
             if run_det or (args.person == "yoloe" and t >= next_yolo):
-                _t0 = _time.perf_counter()
-                dets = det.detect(frame)
-                PROF["1_yoloe_detect"] = PROF.get("1_yoloe_detect", 0.0) + (
-                    _time.perf_counter() - _t0)
+                if pre_dets is not None:
+                    dets = pre_dets
+                    PROF["1_yoloe_detect"] = PROF.get("1_yoloe_detect", 0.0) + t_detect
+                else:
+                    _t0 = _time.perf_counter()
+                    dets = det.detect(frame)
+                    PROF["1_yoloe_detect"] = PROF.get("1_yoloe_detect", 0.0) + (
+                        _time.perf_counter() - _t0)
             if args.person == "yoloe" and dets is not None:
                 person_mask = person_mask_from(dets, gray.shape)
                 next_yolo = t + args.yolo_every

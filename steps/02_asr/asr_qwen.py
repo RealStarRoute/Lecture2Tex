@@ -245,6 +245,40 @@ def build_context(terms: Sequence[str] = (), ocr_text: str = "", extra: str = ""
     return "\n".join(chunks)[:CONTEXT_MAX_CHARS]
 
 
+#: 复述上下文的判据：输出里有多大比例的字落在「与上下文逐字相同、≥ECHO_RUN 字」的片段里。
+#: 短块（零点几秒的咳嗽/语气词）上 Qwen3-ASR 会把上下文原样吐出来——术语表
+#: 「连续、可导、导数…」式的术语列表或「本节课板书：…」，data/2 有 53 段这样的假话进了 asr.json，
+#: 还把整批的生成拖到 170+ token。原样复述连空格、顿号都一模一样；老师照板书念，
+#: ASR 写出的标点/语气词与 OCR 不同，逐字长片段覆盖不到一半。
+ECHO_RUN = 6
+ECHO_COVER = 0.5
+#: 且重合至少这么多字：「这就是某某定理。」这类老师真说的短句也会和板书逐字相同
+ECHO_MIN_CHARS = 20
+#: 每批 max_new_tokens = 基数 + 每秒上限 × 本批最长块时长（≤ 模型上限 384）。
+#: 实测正常讲话最快 ~10.5 字/秒（中文约 1 token/字）；复述/复读在这里被截住，
+#: 不再让一个 1 秒的块把整批拖到 384 步。
+TOKENS_BASE = 24
+TOKENS_PER_S = 14
+TOKENS_MAX = 384
+
+
+def echoes_context(text: str, context: str) -> bool:
+    """``text`` 是不是在复述 ``context``（而不是在说话）。"""
+    t = text.strip()
+    if not t or not context:
+        return False
+    if t.startswith(("本节课板书", "术语：")):
+        return True
+    import difflib
+    sm = difflib.SequenceMatcher(None, t, context, autojunk=False)
+    covered = sum(b.size for b in sm.get_matching_blocks() if b.size >= ECHO_RUN)
+    return covered >= max(ECHO_MIN_CHARS, ECHO_COVER * len(t))
+
+
+def token_budget(max_dur: float) -> int:
+    return min(TOKENS_MAX, int(TOKENS_BASE + TOKENS_PER_S * max_dur))
+
+
 # ------------------------------------------------------------------ 切块
 @dataclass
 class Chunk:
@@ -357,6 +391,38 @@ def _local_or_repo(name: str | None) -> str | None:
         return name
 
 
+def _last_position_logits(m: Any) -> None:
+    """只算 prompt 最后一个位置的 logits（生成结果不变，显存省几个 G）。
+
+    qwen_asr 的 thinker.forward 对**每个位置**都过 lm_head（词表 15.2 万），
+    prefill 时 batch 16 × ~900 token（板书上下文 + 音频）× 151936 × bf16 ≈ 4.4G，
+    8G 卡直接爆进 WSL 的共享内存：不报错，但慢 3~4 倍（data/2：上下文 399 字，
+    每秒语音 0.37s；data/5：55 字，0.10s）。generate 只读 ``logits[:, -1]``，
+    所以只给最后一个位置算。只包 ASR 这一个实例的头——ForcedAligner 是另一个
+    模型，它要每个位置的输出，不能动。
+    """
+    import torch
+
+    thinker = m.model.thinker
+    if isinstance(thinker.lm_head, _LastPositionHead):
+        return
+    thinker.lm_head = _LastPositionHead(thinker.lm_head)
+
+
+try:
+    import torch as _torch
+
+    class _LastPositionHead(_torch.nn.Module):
+        def __init__(self, head: Any) -> None:
+            super().__init__()
+            self.head = head
+
+        def forward(self, x: Any) -> Any:
+            return self.head(x[:, -1:, :])
+except ImportError:                                     # 纯 CPU 单测环境
+    _LastPositionHead = object  # type: ignore[misc,assignment]
+
+
 # ------------------------------------------------------------------ 主类
 class QwenASR:
     """Qwen3-ASR + ForcedAligner 的封装，接口对齐 WhisperASR（load/transcribe/unload）。"""
@@ -384,6 +450,7 @@ class QwenASR:
             max_new_tokens=384,
             **kw,
         )
+        _last_position_logits(self._model)
         print(f"[Qwen3-ASR] 模型={self.model_name} 对齐器={self.aligner_name} 设备={self.device}")
         return self
 
@@ -410,15 +477,31 @@ class QwenASR:
         """``context`` 可以是一段固定文字，也可以是「块 → 文字」的函数（按时间给局部板书）。"""
         from faster_whisper.audio import decode_audio
 
-        self.load()
-        m = self._model
-        audio = decode_audio(str(path), sampling_rate=SR)
-        duration = len(audio) / SR
-        if normalize:
-            audio, gain = _normalize_loudness(audio)
-            print(f"[Qwen3-ASR] 响度归一 {gain:+.1f} dB")
+        # 模型加载（读盘 + 上卡，2h 课冷启动 ~60s）与音频解码/响度归一/VAD（CPU，~80s）
+        # 互不依赖：并行做。
+        import threading
+        load_err: list[BaseException] = []
 
-        chunks = speech_chunks(audio)
+        def _load() -> None:
+            try:
+                self.load()
+            except BaseException as e:            # noqa: BLE001 —— 主线程里再抛
+                load_err.append(e)
+
+        loader = threading.Thread(target=_load, name="asr-load")
+        loader.start()
+        try:
+            audio = decode_audio(str(path), sampling_rate=SR)
+            duration = len(audio) / SR
+            if normalize:
+                audio, gain = _normalize_loudness(audio)
+                print(f"[Qwen3-ASR] 响度归一 {gain:+.1f} dB")
+            chunks = speech_chunks(audio)
+        finally:
+            loader.join()
+        if load_err:
+            raise load_err[0]
+        m = self._model
         speech = sum(c.dur for c in chunks)
         ctxs = [context(c) for c in chunks] if callable(context) else [context] * len(chunks)
         avg = sum(map(len, ctxs)) / max(1, len(ctxs))
@@ -428,12 +511,41 @@ class QwenASR:
 
         wavs = [(audio[int(c.start * SR):int(c.end * SR)], SR) for c in chunks]
         t0 = time.time()
-        texts: list[str] = []
-        for i in range(0, len(wavs), self.batch_size):
-            res = m.transcribe(audio=wavs[i:i + self.batch_size],
-                               context=ctxs[i:i + self.batch_size], language=language)
-            texts.extend(r.text for r in res)
-            print(f"  转写 {min(i + self.batch_size, len(wavs))}/{len(wavs)} 块", flush=True)
+        # 按时长分批：同批块长相近，token 上限才能按本批收紧（混批时一个 30s 块
+        # 会让同批的 1s 块也能跑满）。结果按原顺序放回。
+        order = sorted(range(len(chunks)), key=lambda i: chunks[i].dur)
+        texts: list[str] = [""] * len(chunks)
+
+        def transcribe_batch(b: list[int], ctx_of: Callable[[int], str]) -> list[str]:
+            m.max_new_tokens = token_budget(max(chunks[i].dur for i in b))
+            res = m.transcribe(audio=[wavs[i] for i in b],
+                               context=[ctx_of(i) for i in b], language=language)
+            if os.environ.get("ASR_MEMLOG"):
+                import torch
+                print(f"    mem {torch.cuda.max_memory_allocated() / 2**30:.2f}G "
+                      f"dur≤{max(chunks[i].dur for i in b):.1f}s "
+                      f"ctx≤{max(len(ctx_of(i)) for i in b)}", flush=True)
+                torch.cuda.reset_peak_memory_stats()
+            return [r.text for r in res]
+
+        def run(idx: list[int], ctx_of: Callable[[int], str]) -> None:
+            for k in range(0, len(idx), self.batch_size):
+                b = idx[k:k + self.batch_size]
+                for i, t in zip(b, transcribe_batch(b, ctx_of)):
+                    texts[i] = t
+                print(f"  转写 {min(k + self.batch_size, len(idx))}/{len(idx)} 块", flush=True)
+
+        run(order, lambda i: ctxs[i])
+        echo = [i for i in order if echoes_context(texts[i], ctxs[i])]
+        if echo:
+            # 复述上下文的块不带上下文重转一次；还复述（不可能，但兜底）或转不出就丢掉
+            run(echo, lambda i: "")
+            for i in echo:
+                if echoes_context(texts[i], ctxs[i]):
+                    texts[i] = ""
+            print(f"[Qwen3-ASR] {len(echo)} 块复述了上下文，已去掉上下文重转", flush=True)
+        self.last_echo_chunks = len(echo)
+        m.max_new_tokens = TOKENS_MAX
         t_asr = time.time() - t0
 
         segments: list[Segment] = []

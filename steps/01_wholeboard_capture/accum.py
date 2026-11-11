@@ -22,6 +22,24 @@ import cv2
 import numpy as np
 
 
+def nan_median0(stack: np.ndarray) -> np.ndarray:
+    """沿第 0 轴的 NaN 中值，与 ``np.nanmedian(stack, axis=0)`` 逐像素相同；全 NaN 给 NaN。
+
+    numpy 对短轴（这里 ≤16 帧）走掩码数组的慢路径，并对每个全 NaN 像素发一次警告：
+    data/2 1080p 实测每次 17 ms、3 分钟片段触发约 200 万次 warnings.warn，占 ① 单帧耗时 ~1/4。
+    排序后 NaN 落在末尾，按每像素有效个数取中间一两个即可。
+    """
+    s = np.sort(stack, axis=0)
+    n = (~np.isnan(stack)).sum(axis=0)
+    lo = np.maximum((n - 1) // 2, 0)[None]
+    hi = np.maximum(n // 2, 0)[None]
+    if n.max(initial=0) == 0:
+        return np.full(stack.shape[1:], np.nan, dtype=stack.dtype)
+    med = (np.take_along_axis(s, lo, 0)[0] + np.take_along_axis(s, hi, 0)[0]) * 0.5
+    med[n == 0] = np.nan
+    return med
+
+
 #: 「已成形」的墨迹：连续这么多次可信观测都是字（2 fps 下约 10 s）
 ESTABLISHED_OBS = 20
 #: 擦除量只算最近这么久内被擦掉的（配准噪声长期累积不会冒充擦板）
@@ -345,10 +363,7 @@ class BoardAccum:
             bg_vis = small_vis & ~protected_small
             self.bg_buf.append(np.where(bg_vis, small, np.nan).astype(np.float32))
             if len(self.bg_buf) >= 3:
-                stack = np.stack(self.bg_buf)
-                with np.errstate(all="ignore"), warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)   # 全 NaN 正常
-                    new_bg = np.nanmedian(stack, axis=0)
+                new_bg = nan_median0(np.stack(self.bg_buf))
                 if self.bg_small is not None:
                     new_bg = np.where(np.isnan(new_bg), self.bg_small, new_bg)
                 if not np.isnan(new_bg).all():

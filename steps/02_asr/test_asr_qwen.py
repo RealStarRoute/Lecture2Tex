@@ -90,5 +90,35 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(q.load_terms(f), ["集合", "映射", "单射"])
 
 
+class EchoTest(unittest.TestCase):
+    """短块上模型会把上下文原样吐出来（data/2 实测 53 段），要认出来重转。"""
+    # 自编示例（不用真实课程内容）
+    CTX = ("本节课板书：均值定理 设 在 上连续 在 内可导 则存在 使得 导数等于割线斜率\n"
+           "术语：连续、可导、导数、区间、端点、割线、斜率、中值、定理、函数、极值、单调、凹凸")
+
+    def test_term_list_echo(self):
+        self.assertTrue(q.echoes_context("连续、可导、导数、区间、端点、割线、斜率、中值、定理、函数。", self.CTX))
+
+    def test_board_echo_without_prefix(self):
+        self.assertTrue(q.echoes_context("均值定理 设 在 上连续 在 内可导 则存在 使得 导数等于割线斜率", self.CTX))
+
+    def test_prefix_echo(self):
+        self.assertTrue(q.echoes_context("本节课板书：", self.CTX))
+
+    def test_short_phrase_read_from_board_is_speech(self):
+        for t in ("这就是均值定理。", "它在区间内可导，是吧？", "导数等于割线斜率。"):
+            self.assertFalse(q.echoes_context(t, self.CTX), t)
+
+    def test_no_context(self):
+        self.assertFalse(q.echoes_context("连续、可导", ""))
+
+    def test_token_budget(self):
+        self.assertEqual(q.token_budget(30.0), q.TOKENS_MAX)
+        self.assertLess(q.token_budget(1.0), 40)
+        # 最快的正常讲话（~10.5 字/秒）不能被截
+        for d in (0.8, 3.0, 12.0, 25.0):
+            self.assertGreater(q.token_budget(d), 11 * d)
+
+
 if __name__ == "__main__":
     unittest.main()

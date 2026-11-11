@@ -66,7 +66,11 @@ def _link_video(media: Path, work: Path) -> str:
     return media.name
 
 
-def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage) -> Path:
+_LLM_PID_RE = re.compile(r"llama-server 就绪（PID (\d+)）")
+
+
+def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
+              keep_llm: bool = False) -> Path:
     """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
@@ -90,6 +94,10 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if backend == "local":
         cmd.append("--OCRlocal")          # ③ 本地 OCR，⑥ 跟着用本地 llama-server
         env.setdefault("START_LLM", "1")
+        if keep_llm:
+            # 后面紧接着用本地模型做总结：别让 run.sh 关掉 ⑥ 的 llama-server，省一次
+            # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
+            env["KEEP_LLM"] = "1"
     on_log("运行主流水线: " + " ".join(cmd[1:]))
     proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -108,6 +116,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                         os.killpg(proc.pid, signal.SIGKILL)
                 return
 
+    llm_pid = 0
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     for raw in proc.stdout:
@@ -117,9 +126,17 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         m = _STAGE_RE.search(line)
         if m:
             on_stage(int(m.group(1)), m.group(2))
+        m = _LLM_PID_RE.search(line)
+        if m:
+            llm_pid = int(m.group(1))
         on_log(line)
     rc = proc.wait()
     watcher.join(timeout=5)
+    if llm_pid and env.get("KEEP_LLM") == "1":
+        if cancel.is_set() or rc != 0:
+            _kill_pid(llm_pid)
+        else:
+            adopt_llm(llm_pid)
     if cancel.is_set():
         from .transcribe import CancelledError
         raise CancelledError("已取消")
@@ -175,6 +192,35 @@ def _llm_healthy(base_url: str) -> bool:
 _llm_lock = threading.Lock()
 _llm_users = 0
 _llm_stop = None          # 我们拉起的那个 llama-server 的 stop()；别人开的服务为 None
+
+
+def _kill_pid(pid: int) -> None:
+    import time
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(40):
+            os.kill(pid, 0)
+            time.sleep(0.5)
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def adopt_llm(pid: int) -> None:
+    """接管 run.sh（KEEP_LLM=1）留下的 llama-server：之后由我们按引用计数关。"""
+    global _llm_stop
+    with _llm_lock:
+        if _llm_stop is None:
+            _llm_stop = lambda: _kill_pid(pid)  # noqa: E731
+
+
+def release_idle() -> None:
+    """没人在用时关掉我们拉起/接管的 llama-server（任务结束时调用，幂等）。"""
+    global _llm_stop
+    with _llm_lock:
+        if _llm_users == 0 and _llm_stop is not None:
+            _llm_stop()
+            _llm_stop = None
 
 
 def ensure_local_llm(base_url: str, log_dir: Path, on_log):

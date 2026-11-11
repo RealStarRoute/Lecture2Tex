@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -173,6 +174,9 @@ def _content_text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+_USAGE_LOCK = threading.Lock()
+
+
 class APIClient:
     """OpenAI 兼容客户端：chat / 视觉 chat / batch 全生命周期。"""
 
@@ -266,9 +270,10 @@ class APIClient:
             usage = data.get("usage") or {}
         except (KeyError, IndexError, TypeError) as exc:
             raise APIError(f"chat 返回结构异常: {json.dumps(data, ensure_ascii=False)[:400]}") from exc
-        self.usage["requests"] += 1
-        self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
-        self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+        with _USAGE_LOCK:                 # board_ocr --workers 多线程共用一个客户端
+            self.usage["requests"] += 1
+            self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+            self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
         return text, usage
 
     def chat_image(
