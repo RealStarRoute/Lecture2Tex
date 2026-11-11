@@ -66,5 +66,20 @@ class EdgeIdentityTests(unittest.TestCase):
         self.assertEqual(reliable, [False, False])
 
 
+class LazyChalkTests(unittest.TestCase):
+    def test_lazy_features_match_eager(self):
+        import numpy as np
+        from edge_identity import LazyChalk, chalk_features, chalk_inliers
+        rng = np.random.default_rng(3)
+        crop = np.zeros((192, 768, 3), np.uint8)
+        for _ in range(60):                      # 「粉笔」：白色短线
+            x, y = int(rng.integers(10, 750)), int(rng.integers(10, 180))
+            crop[y:y + 3, x:x + int(rng.integers(5, 15))] = 230
+        lazy, eager = LazyChalk(crop.copy()), chalk_features(crop)
+        self.assertEqual(chalk_inliers(lazy.get(), eager), chalk_inliers(eager, eager))
+        self.assertTrue(np.array_equal(lazy.get()[1], eager[1]))
+        self.assertIs(lazy.get(), lazy.get())    # 只算一次
+
+
 if __name__ == "__main__":
     unittest.main()

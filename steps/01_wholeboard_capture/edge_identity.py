@@ -46,6 +46,29 @@ def chalk_inliers(a, b) -> int:
     return int(inliers.sum()) if inliers is not None else 0
 
 
+class LazyChalk:
+    """参考视图的 SIFT 特征，用到时才算（结果与当场算完全相同）。
+
+    remember_board 每个单元约每秒存一张参考图，但特征只在身份有歧义、
+    match_scores 比对时才读——data/2 上逐帧算 SIFT 占 ① 主线程 ~10%。
+    """
+    __slots__ = ("_crop", "_feat")
+
+    def __init__(self, crop: np.ndarray):
+        self._crop = crop
+        self._feat = None
+
+    def get(self):
+        if self._feat is None:
+            self._feat = chalk_features(self._crop)
+            self._crop = None
+        return self._feat
+
+
+def _feat(ref):
+    return ref.get() if isinstance(ref, LazyChalk) else ref
+
+
 def remember_board(unit: dict, frame: np.ndarray, box: tuple[float, ...],
                    t: float, *, interval_s: float = 5.0) -> None:
     """Keep several recent clean views; preserve them while the box is frozen."""
@@ -54,12 +77,12 @@ def remember_board(unit: dict, frame: np.ndarray, box: tuple[float, ...],
         return
     crop = board_crop(frame, box)
     if crop is not None:
-        refs.append((t, chalk_features(crop)))
+        refs.append((t, LazyChalk(crop)))
 
 
 def match_scores(units: list[dict], boxes: list[dict], frame: np.ndarray) -> list[list[int]]:
     current = [chalk_features(board_crop(frame, box["box"])) for box in boxes]
-    return [[max((chalk_inliers(ref, cur) for _, ref in unit.get("identity_refs", ())),
+    return [[max((chalk_inliers(_feat(ref), cur) for _, ref in unit.get("identity_refs", ())),
                  default=0) for cur in current] for unit in units]
 
 

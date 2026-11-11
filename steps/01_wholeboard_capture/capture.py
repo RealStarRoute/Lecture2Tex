@@ -110,6 +110,28 @@ def to_ocr_image(board_bgr: np.ndarray, polarity: str, scale: float = 2.0) -> np
     return cv2.cvtColor(big, cv2.COLOR_GRAY2BGR)
 
 
+class LazyPlate:
+    """中值板缓存的一帧：存原帧引用 + 单应，用到时才透视变换（结果与当场变换相同）。
+
+    缓存每帧都进（每个单元一次 1080p → 成品分辨率的变换），但只在结案/切分时
+    取用——逐帧变换占 ① 主线程 ~10%。原帧在主循环里不被原地改写。
+    """
+    __slots__ = ("_frame", "_H", "_size", "_img")
+
+    def __init__(self, frame: np.ndarray, H: np.ndarray, size: tuple[int, int]):
+        self._frame, self._H, self._size, self._img = frame, H, size, None
+
+    def get(self) -> np.ndarray:
+        if self._img is None:
+            self._img = warp_to_local(self._frame, self._H, self._size)
+            self._frame = None
+        return self._img
+
+
+def _plate_img(img) -> np.ndarray:
+    return img.get() if isinstance(img, LazyPlate) else img
+
+
 def median_plate(buf: deque, size: tuple[int, int]) -> np.ndarray | None:
     """结算窗口内的板本地中值板（NaN 中值：只吃可见像素）。"""
     if not buf:
@@ -117,7 +139,7 @@ def median_plate(buf: deque, size: tuple[int, int]) -> np.ndarray | None:
     w, h = size
     frames, masks = [], []
     for _t, img, m in buf:
-        im = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+        im = cv2.resize(_plate_img(img), (w, h), interpolation=cv2.INTER_AREA)
         mm = cv2.resize(m.astype(np.uint8), (w, h),
                         interpolation=cv2.INTER_NEAREST).astype(bool)
         if mm.sum() < 0.2 * w * h:            # 这一帧基本看不见，不参与
@@ -126,11 +148,11 @@ def median_plate(buf: deque, size: tuple[int, int]) -> np.ndarray | None:
         masks.append(mm)
     if not frames:
         return None
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        plate = np.nanmedian(np.stack(frames), axis=0)
+    with np.errstate(all="ignore"):
+        # 与 np.nanmedian 逐位相同；后者对短轴走掩码慢路径（16 帧成品板 ~350ms → ~90ms）
+        plate = nan_median0(np.stack(frames))
     if np.isnan(plate).any():                 # 从没露出的像素用最后一帧补
-        last = cv2.resize(buf[-1][1], (w, h), interpolation=cv2.INTER_AREA)
+        last = cv2.resize(_plate_img(buf[-1][1]), (w, h), interpolation=cv2.INTER_AREA)
         plate = np.where(np.isnan(plate), last.astype(np.float32), plate)
     return np.clip(plate, 0, 255).astype(np.uint8)
 
@@ -345,7 +367,15 @@ def person_mask_from(dets, shape: tuple[int, int]) -> np.ndarray:
     if not m.any():
         return m.astype(bool)
     pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * PERSON_MASK_PAD_PX + 1,) * 2)
-    return cv2.dilate(m, pad) > 0
+    # 只在人形包围盒外扩 pad 的范围里膨胀：框外离任何人形像素都超过 pad，
+    # 结果必为 0，与整帧膨胀逐像素相同（整帧 1080p 大核膨胀占主线程 ~7%）。
+    x, y, w, h = cv2.boundingRect(m)
+    r = PERSON_MASK_PAD_PX
+    y0, y1 = max(0, y - r), min(m.shape[0], y + h + r)
+    x0, x1 = max(0, x - r), min(m.shape[1], x + w + r)
+    out = np.zeros(m.shape, bool)
+    out[y0:y1, x0:x1] = cv2.dilate(np.ascontiguousarray(m[y0:y1, x0:x1]), pad) > 0
+    return out
 
 
 #: 新一次结案（同页更晚的 revision）至少要这么「看得清」才无条件覆盖旧图
@@ -1880,7 +1910,7 @@ def main(argv=None) -> int:
                                      interpolation=cv2.INTER_NEAREST).astype(bool)
                     valid &= ~occ
                     _tp = _time.perf_counter()
-                    b["plate_buf"].append((t, warp_to_local(frame, Hp, pc), valid))
+                    b["plate_buf"].append((t, LazyPlate(frame, Hp, pc), valid))
                     PROF["4_plate_buffer"] = PROF.get("4_plate_buffer", 0.0) + (
                         _time.perf_counter() - _tp)
                 b["last_obs"] = obs

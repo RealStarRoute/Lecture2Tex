@@ -147,7 +147,11 @@ class Board:
 
     @property
     def area(self) -> int:
-        return int(self.mask.sum())
+        # 掩码生成后不再改；整帧 1080p 求和每帧要被读好几次（排序、遮挡、选板）
+        a = self.__dict__.get("_area")
+        if a is None:
+            a = self.__dict__["_area"] = int(self.mask.sum())
+        return a
 
     @property
     def visible_ratio(self) -> float:

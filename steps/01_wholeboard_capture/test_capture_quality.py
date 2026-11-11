@@ -222,5 +222,65 @@ class PersonMaskTests(unittest.TestCase):
         self.assertFalse(person_mask_from([], (10, 10)).any())
 
 
+class SpeedupEquivalenceTests(unittest.TestCase):
+    """① 主循环提速（2026-11-11）的几处改写必须与原算法逐像素相同。"""
+
+    def test_person_mask_roi_dilation_matches_full_frame(self):
+        import cv2
+        from types import SimpleNamespace as NS
+        from capture import PERSON_MASK_PAD_PX
+        rng = np.random.default_rng(0)
+        pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * PERSON_MASK_PAD_PX + 1,) * 2)
+        for k in range(40):
+            m = np.zeros((240, 320), bool)
+            for _ in range(int(rng.integers(1, 4))):
+                y0, x0 = int(rng.integers(0, 240)), int(rng.integers(0, 320))
+                y1, x1 = min(240, y0 + int(rng.integers(1, 90))), min(320, x0 + int(rng.integers(1, 90)))
+                m[y0:y1, x0:x1] = rng.random((y1 - y0, x1 - x0)) > 0.3
+            if k % 5 == 0:
+                m[0, 0] = m[-1, -1] = True            # 贴边
+            ref = cv2.dilate(m.astype(np.uint8), pad) > 0
+            got = person_mask_from([NS(label="person", mask=m)], m.shape)
+            self.assertTrue(np.array_equal(got, ref))
+
+    def test_lazy_plate_matches_eager_warp_and_nanmedian(self):
+        import warnings
+        from collections import deque
+        from boardloc import board_homography, warp_to_local
+        from capture import LazyPlate, median_plate
+        rng = np.random.default_rng(1)
+        quad = np.array([[20, 30], [300, 25], [305, 200], [15, 205]], np.float32)
+        size = (160, 96)
+        H = board_homography(quad, size)
+        lazy, eager = deque(), deque()
+        for i in range(7):
+            frame = rng.integers(0, 255, (240, 320, 3), np.uint8)
+            valid = rng.random((size[1], size[0])) > 0.3
+            lazy.append((float(i), LazyPlate(frame, H, size), valid))
+            eager.append((float(i), warp_to_local(frame, H, size), valid))
+        got = median_plate(lazy, (120, 72))
+        # 原实现：预先变换 + np.nanmedian
+        frames = []
+        for _t, img, m in eager:
+            im = cv2_resize(img, (120, 72), area=True)
+            mm = cv2_resize(m.astype(np.uint8), (120, 72)).astype(bool)
+            if mm.sum() < 0.2 * 120 * 72:
+                continue
+            frames.append(np.where(mm[..., None], im.astype(np.float32), np.nan))
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ref = np.nanmedian(np.stack(frames), axis=0)
+        if np.isnan(ref).any():
+            last = cv2_resize(eager[-1][1], (120, 72), area=True).astype(np.float32)
+            ref = np.where(np.isnan(ref), last, ref)
+        ref = np.clip(ref, 0, 255).astype(np.uint8)
+        self.assertTrue(np.array_equal(got, ref))
+
+
+def cv2_resize(img, size, area=False):
+    import cv2
+    return cv2.resize(img, size, interpolation=cv2.INTER_AREA if area else cv2.INTER_NEAREST)
+
+
 if __name__ == "__main__":
     unittest.main()
