@@ -818,6 +818,8 @@ leq geq le ge neq ne approx sim simeq equiv cong propto
 subset subseteq supset supseteq cup cap setminus emptyset varnothing
 in notin ni forall exists nexists neg land lor lnot
 pm mp times div cdot cdots ldots dots vdots ddots
+circ ast star bullet oplus otimes odot bigcup bigcap bigoplus bigotimes
+bigvee bigwedge ell mid nmid parallel perp top bot hbar
 infty partial nabla prime backslash
 mathbb mathbf mathrm mathsf mathit mathcal mathfrak mathscr mathop mathrel
 mathbin mathord text textbf textit textrm operatorname
