@@ -90,7 +90,7 @@ Web 界面现在是“工作台 + 课程学习/备考”结构，默认 `#/works
 
 ```bash
 cd webui
-python -m unittest discover -s tests -v      # 29 项：只读汇总 + 计划 + 知识库/生成 + 练习/批改
+python -m unittest discover -s tests -v      # 37 项：只读汇总 + 计划 + 知识库/生成 + 练习/批改 + 自动云端/本地
 python server.py --host 0.0.0.0 --port 8399 # WSL2 本机预览；不需要局域网时改回 127.0.0.1
 # WSL2 NAT 下 Windows 打不开 127.0.0.1 时，用日志里的 WSL / 局域网地址；
 # 也可在 WSL 执行 hostname -I 查看。
@@ -189,7 +189,7 @@ webui/
 │   └── js/*.js         原生 ES modules（无构建）
 ├── data.example/       示例课程/考点/计划/作业
 ├── data/               运行期数据（默认 .gitignore）
-├── tests/              unittest（29 项）
+├── tests/              unittest（37 项）
 └── outputs/<任务id>/   audio.wav / transcript.* / summary.md / work/notes.*
 ```
 
