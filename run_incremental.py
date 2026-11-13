@@ -201,35 +201,51 @@ def build_steps() -> list[Step]:
     W = "{V}"
     steps: list[Step] = []
 
-    steps.append(Step(
-        sid="1", name="整板采集（最慢）",
-        code=["steps/01_wholeboard_capture/capture.py",
-              "steps/01_wholeboard_capture/boardloc.py",
-              "steps/01_wholeboard_capture/accum.py",
-              "steps/01_wholeboard_capture/events.py",
-              "steps/01_wholeboard_capture/edge_gate.py",
-              "steps/01_wholeboard_capture/edge_identity.py",
-              "steps/01_wholeboard_capture/diagnostics.py",
-              "steps/01_wholeboard_capture/page_dedup.py",
-              "steps/01_wholeboard_capture/dedup_states.py",
-              "steps/01_wholeboard_capture/report.py",
-              "steps/01_wholeboard_capture/weights.py",
-              "steps/01_wholeboard_capture/board_cut/cut_surface.py",
-              "steps/01_wholeboard_capture/board_cut/board_edges.py",
-              "steps/01_wholeboard_capture/board_cut/bands.py"],
-        inputs=[], from_steps=[],
-        params={"fps": 1.5, "repair_sample_interval": 1.5,
-                "repair_sample_limit": 12},
-        outputs=["boards.json", "boards"],
-        slow=True,
-        cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/capture.py"),
-                          str(c.video), "--outdir", str(c.workdir),
-                          "--repair-sample-interval", "1.5",
-                          "--repair-sample-limit", "12"]
-                         # 与 run.sh 一致：收尾诊断（轨迹重绘/换位检测）默认跳过
-                         + ([] if os.environ.get("CAPTURE_DIAG") == "1"
-                            else ["--no-post-analysis", "--no-diag"]), {})],
-    ))
+    if os.environ.get("CAPTURE_ENGINE", "v2") == "v1":
+        steps.append(Step(
+            sid="1", name="整板采集（最慢）",
+            code=["steps/01_wholeboard_capture/capture.py",
+                  "steps/01_wholeboard_capture/boardloc.py",
+                  "steps/01_wholeboard_capture/accum.py",
+                  "steps/01_wholeboard_capture/events.py",
+                  "steps/01_wholeboard_capture/edge_gate.py",
+                  "steps/01_wholeboard_capture/edge_identity.py",
+                  "steps/01_wholeboard_capture/diagnostics.py",
+                  "steps/01_wholeboard_capture/page_dedup.py",
+                  "steps/01_wholeboard_capture/dedup_states.py",
+                  "steps/01_wholeboard_capture/report.py",
+                  "steps/01_wholeboard_capture/weights.py",
+                  "steps/01_wholeboard_capture/board_cut/cut_surface.py",
+                  "steps/01_wholeboard_capture/board_cut/board_edges.py",
+                  "steps/01_wholeboard_capture/board_cut/bands.py"],
+            inputs=[], from_steps=[],
+            params={"engine": "v1", "fps": 1.5, "repair_sample_interval": 1.5,
+                    "repair_sample_limit": 12},
+            outputs=["boards.json", "boards"],
+            slow=True,
+            cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/capture.py"),
+                              str(c.video), "--outdir", str(c.workdir),
+                              "--repair-sample-interval", "1.5",
+                              "--repair-sample-limit", "12"]
+                             # 与 run.sh 一致：收尾诊断（轨迹重绘/换位检测）默认跳过
+                             + ([] if os.environ.get("CAPTURE_DIAG") == "1"
+                                else ["--no-post-analysis", "--no-diag"]), {})],
+        ))
+    else:
+        # 与 run.sh 一致：默认 v2（boardscan.py）
+        steps.append(Step(
+            sid="1", name="整板采集（最慢）",
+            code=["steps/01_wholeboard_capture/boardscan.py",
+                  "steps/01_wholeboard_capture/boardloc.py",
+                  "steps/01_wholeboard_capture/detect_board.py",
+                  "steps/01_wholeboard_capture/weights.py"],
+            inputs=[], from_steps=[],
+            params={"engine": "v2"},
+            outputs=["boards.json", "boards"],
+            slow=True,
+            cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/boardscan.py"),
+                              str(c.video), "--outdir", str(c.workdir)], {})],
+        ))
 
     asr_whisper = Step(
         sid="2", name="ASR 转写",

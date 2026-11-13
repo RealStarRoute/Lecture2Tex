@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -37,11 +38,23 @@ def delivered(path: Path) -> list[Path]:
     return out
 
 
-def evaluate(ref_dir: Path, pages: list[Path], slack: float) -> dict:
+def _blank_border(img, frac: float):
+    """参考图四周 frac 宽的一圈抹成板面色（中位色）：板框线、横梁、话筒根不算板书。"""
+    if frac <= 0:
+        return img
+    h, w = img.shape[:2]
+    by, bx = int(round(h * frac)), int(round(w * frac / 4))
+    out = img.copy()
+    fill = np.median(img[by:h - by, bx:w - bx].reshape(-1, 3), axis=0).astype(img.dtype)
+    out[:by], out[h - by:], out[:, :bx], out[:, w - bx:] = fill, fill, fill, fill
+    return out
+
+
+def evaluate(ref_dir: Path, pages: list[Path], slack: float, border: float = 0.0) -> dict:
     imgs = {p: cv2.imread(str(p)) for p in pages}
     rows = []
     for ref in sorted(ref_dir.glob("*.png")):
-        r = cv2.imread(str(ref))
+        r = _blank_border(cv2.imread(str(ref)), border)
         best = (1.0, None)
         for p, im in imgs.items():
             if im is None:
@@ -62,9 +75,12 @@ def main() -> int:
     ap.add_argument("--ref", type=Path, required=True)
     ap.add_argument("--pages", type=Path, required=True, nargs="+")
     ap.add_argument("--slack", type=float, default=0.15)
+    ap.add_argument("--ignore-border", type=float, default=0.0,
+                    help="忽略参考图四周这么宽（占高度比例；左右取其 1/4）的一圈：板框线/横梁不算板书。"
+                         "不同方法裁框不同，边框线会被算成「丢字」")
     a = ap.parse_args()
     for path in a.pages:
-        r = evaluate(a.ref, delivered(path), a.slack)
+        r = evaluate(a.ref, delivered(path), a.slack, a.ignore_border)
         print(f"{path}: 覆盖 {r['covered']}/{r['refs']}，交付 {r['pages']} 张")
         for x in r["detail"]:
             if not x["covered"]:

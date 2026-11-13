@@ -208,11 +208,18 @@ if ! skip 1; then
   say "1/7 整板采集"
   # 收尾的轨迹重绘 + 换位检测、每板诊断曲线图是纯诊断（2 小时视频约 6 分钟；曲线图里的
   # 中文标注 matplotlib 排字很慢，每板 ~10 秒），默认跳过；CAPTURE_DIAG=1 打开
-  CAPTURE_EXTRA=()
-  [[ "${CAPTURE_DIAG:-0}" == "1" ]] || CAPTURE_EXTRA=(--no-post-analysis --no-diag)
-  "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
-      --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 "${CAPTURE_EXTRA[@]}" \
-      > "$V/logs/wholeboard_capture.log" 2>&1 &
+  # 默认 v2（boardscan.py：粗扫全片 → 按擦除出快照 → 原图合成 + 去重，任意板型/板数）；
+  # CAPTURE_ENGINE=v1 用旧的逐帧跟踪（capture.py）
+  if [[ "${CAPTURE_ENGINE:-v2}" == "v1" ]]; then
+    CAPTURE_EXTRA=()
+    [[ "${CAPTURE_DIAG:-0}" == "1" ]] || CAPTURE_EXTRA=(--no-post-analysis --no-diag)
+    "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
+        --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 "${CAPTURE_EXTRA[@]}" \
+        > "$V/logs/wholeboard_capture.log" 2>&1 &
+  else
+    "$PY" -u "$S/01_wholeboard_capture/boardscan.py" "$VID" --outdir "$V" \
+        > "$V/logs/wholeboard_capture.log" 2>&1 &
+  fi
   CAPTURE_PID=$!
 fi
 
