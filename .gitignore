@@ -74,3 +74,9 @@ runs/
 !models/diagram_cls.pt
 !models/diagram_pages_yolo11s.pt
 !models/diagram_v6_yolo11s.pt
+
+# 会话记录、课程术语表、与本项目无关的申请表：都不入库
+/claude.txt
+/eval/terms/
+/template/
+/第三十五届挑战杯附件/
