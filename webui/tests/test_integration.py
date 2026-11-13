@@ -140,6 +140,12 @@ class CrossSiteTest(unittest.TestCase):
         st, _ = self._req("GET", "/api/jobs", headers={"Origin": f"http://127.0.0.1:{self.port}"})
         self.assertEqual(st, 200)
 
+    def test_private_ip_host_and_origin_ok(self):
+        host = f"192.168.1.10:{self.port}"
+        st, _ = self._req("GET", "/api/jobs", headers={
+            "Host": host, "Origin": f"http://{host}"})
+        self.assertEqual(st, 200)
+
     def test_foreign_origin_rejected(self):
         st, _ = self._req("POST", "/api/config", body=b'{"llm":{"base_url":"http://evil"}}',
                           headers={"Origin": "http://evil.example",

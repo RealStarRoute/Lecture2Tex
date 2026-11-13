@@ -8,7 +8,10 @@ import time
 from pathlib import Path
 from typing import Callable
 
-import requests
+try:
+    import requests
+except ImportError:  # 只读页面/离线演示不依赖 requests；真正调 LLM 时再提示安装
+    requests = None
 
 from .utils import fmt_dur
 
@@ -28,6 +31,8 @@ class LLMAuthError(Exception):
 
 def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = None) -> str:
     """调用 GLM Chat Completion，带重试；返回正文文本。"""
+    if requests is None:
+        raise RuntimeError("缺少 requests 依赖：请先 pip install -r requirements.txt")
     from .pipeline import is_local_url
     api_key = (cfg_llm.get("api_key") or "").strip()
     local = is_local_url(cfg_llm.get("base_url", ""))

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import mimetypes
 import re
+import socket
+import sys
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +20,12 @@ from pathlib import Path
 from app import config as cfgmod
 from app import jobs as jobsmod
 from app import pipeline
+from app import readonly as readonlymod
+from app import plans as plansmod
+from app import knowledge as knowledgemod
+from app import generate as generatemod
+from app import practice as practicemod
+from app import grading as gradingmod
 from app.summarize import LLMAuthError, _chat
 from app.utils import is_media_file, find_local_models
 
@@ -129,7 +138,30 @@ def api_test_llm(cfg: dict) -> dict:
         return {"ok": False, "error": f"{e}"}
 
 
-SAFE_RESULT_FILES = {"summary.md", "transcript.txt", "transcript.srt", "transcript.json"}
+SAFE_RESULT_FILES = {"summary.md", "transcript.txt", "transcript.srt", "transcript.json", "notes.tex"}
+
+
+def _lan_ip() -> str:
+    """本机在 WSL / 局域网里的 IPv4 地址（UDP connect 不发包，离线可用）。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+
+
+def _local_host(host: str) -> bool:
+    """回环或私有网段的 IP 字面量；域名只认 localhost。"""
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -176,13 +208,14 @@ class Handler(BaseHTTPRequestHandler):
         下一次总结就把 API Key 连同讲稿一起发过去。浏览器跨站请求一定带 Origin（或至少
         Sec-Fetch-Site），Host 也要是本机名（挡 DNS 重绑定）。
         """
+        # WSL2 NAT 下浏览器会用私网 IP 直连；只放行 IP 字面量，域名仍挡 DNS 重绑定。
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-        if host not in ("127.0.0.1", "localhost", "::1"):
+        if not _local_host(host):
             return False
         origin = self.headers.get("Origin")
         if origin:
             o = urllib.parse.urlparse(origin)
-            return o.hostname in ("127.0.0.1", "localhost", "::1") and \
+            return _local_host(o.hostname or "") and \
                 o.port == self.server.server_address[1]
         return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
 
@@ -195,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
                 # text/plain 的跨站 POST 不触发 CORS 预检，这里一并挡掉
                 return self._json({"error": "只接受 application/json"}, 415)
             self._dispatch(method)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
             traceback.print_exc()
@@ -219,6 +252,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "GET" and path in ("/", "/index.html"):
             return self._file(WEB_DIR / "index.html")
+
+        if method == "GET" and path.startswith("/assets/"):
+            rel = path[len("/assets/"):]
+            root = WEB_DIR.resolve()
+            f = (root / rel).resolve()
+            if root not in f.parents:
+                return self._json({"error": "非法路径"}, 403)
+            if not f.is_file():
+                return self._json({"error": "not found"}, 404)
+            return self._file(f)
 
         # 临时诊断：绕过前端 JS，直接看服务端渲染产物是否正常
         if method == "GET" and path == "/diag":
@@ -260,6 +303,208 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             if method == "GET" and path == "/api/system":
                 return self._json(api_system(cfg))
+            if method == "GET" and path == "/api/courses":
+                return self._json(readonlymod.courses(MGR))
+            if method == "GET" and path.startswith("/api/courses/"):
+                cid = urllib.parse.unquote(path[len("/api/courses/"):])
+                data = readonlymod.courses(MGR)
+                course = next((c for c in data.get("courses", []) if c.get("id") == cid), None)
+                if not course:
+                    return self._json({"error": "课程不存在"}, 404)
+                return self._json({"source": data.get("source"), "course": course})
+            if method == "GET" and path == "/api/exam-points":
+                return self._json(readonlymod.exam_points(
+                    q.get("course") or None,
+                    q.get("importance") or None,
+                    q.get("mastery") or None,
+                    q.get("q") or None,
+                ))
+            if method == "GET" and path == "/api/library":
+                return self._json(readonlymod.library(MGR))
+            if method == "GET" and path == "/api/search":
+                return self._json(readonlymod.search(q.get("q", ""), MGR))
+            if path == "/api/plans":
+                if method == "GET":
+                    return self._json(plansmod.load())
+                if method == "POST":
+                    body = self._body()
+                    try:
+                        plan = plansmod.generate(body, readonlymod.exam_points())
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+                    return self._json({"plan": plansmod.upsert(plan)})
+            if path.startswith("/api/plans/"):
+                rest = [x for x in path[len("/api/plans/"):].split("/") if x]
+                if not rest:
+                    return self._json({"error": "未知接口"}, 404)
+                pid = urllib.parse.unquote(rest[0])
+                if method == "POST" and len(rest) == 1:
+                    plan = plansmod.set_done(pid, self._body().get("done_ids") or [])
+                    if not plan:
+                        return self._json({"error": "计划不存在"}, 404)
+                    return self._json({"plan": plan})
+                if method == "POST" and len(rest) == 2 and rest[1] == "delete":
+                    return self._json({"ok": plansmod.delete(pid)})
+                return self._json({"error": "未知接口"}, 404)
+            if method == "GET" and path == "/api/health":
+                return self._json(readonlymod.health(MGR))
+            if method == "GET" and path == "/api/knowledge":
+                return self._json(knowledgemod.knowledge(q.get("course") or None))
+            if method == "GET" and path == "/api/glossary":
+                return self._json(knowledgemod.glossary(q.get("course") or None))
+            if method == "GET" and path == "/api/formulas":
+                return self._json(knowledgemod.formulas(q.get("course") or None))
+            if method == "GET" and path == "/api/past-exams":
+                return self._json(knowledgemod.past_exams(q.get("course") or None))
+            if method == "GET" and path == "/api/graph":
+                return self._json(knowledgemod.graph(q.get("course") or None))
+            if method == "GET" and path == "/api/mindmap":
+                return self._json(knowledgemod.mindmap(q.get("course") or None))
+            if method == "GET" and path == "/api/compare":
+                return self._json(knowledgemod.compare(q.get("course") or None))
+            if method == "GET" and path == "/api/timeline":
+                return self._json(knowledgemod.timeline(q.get("course") or None))
+            if method == "GET" and path == "/api/syllabus":
+                return self._json(knowledgemod.syllabus(q.get("course") or None))
+            if path == "/api/generated":
+                if method == "GET":
+                    return self._json(generatemod.list_generated(q.get("course") or None))
+                if method == "POST":
+                    try:
+                        return self._json({"item": generatemod.create(self._body(), MGR)})
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+            if method == "GET" and path == "/api/generated/diff":
+                try:
+                    return self._json(generatemod.diff(q.get("left") or "", q.get("right") or ""))
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
+            if path.startswith("/api/generated/"):
+                rest = [x for x in path[len("/api/generated/"):].split("/") if x]
+                if not rest:
+                    return self._json({"error": "未知接口"}, 404)
+                gid = urllib.parse.unquote(rest[0])
+                if method == "GET" and len(rest) == 1:
+                    item = generatemod.get_generated(gid)
+                    return self._json(item) if item else self._json({"error": "资料不存在"}, 404)
+                if method == "GET" and len(rest) == 2 and rest[1] == "file":
+                    name = q.get("name", "")
+                    f = generatemod.artifact_path(gid, name)
+                    if not f:
+                        return self._json({"error": "非法文件名"}, 400)
+                    return self._file(f, download_name=f"{gid}-{name}")
+                if method == "POST" and len(rest) == 2 and rest[1] == "delete":
+                    return self._json({"ok": generatemod.delete(gid)})
+                return self._json({"error": "未知接口"}, 404)
+            if path == "/api/questions":
+                if method == "GET":
+                    return self._json(practicemod.list_questions(q.get("course") or None,
+                                                               q.get("point") or None))
+                if method == "POST":
+                    try:
+                        return self._json(practicemod.generate_questions(self._body()))
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+            if method == "POST" and path == "/api/questions/check":
+                return self._json(practicemod.check_questions(self._body()))
+            if path.startswith("/api/questions/"):
+                rest = [x for x in path[len("/api/questions/"):].split("/") if x]
+                if method == "POST" and len(rest) == 2 and rest[1] == "delete":
+                    return self._json({"ok": practicemod.delete_question(urllib.parse.unquote(rest[0]))})
+                return self._json({"error": "未知接口"}, 404)
+            if path == "/api/quizzes":
+                if method == "GET":
+                    return self._json(practicemod.list_quizzes(q.get("course") or None))
+                if method == "POST":
+                    try:
+                        return self._json({"quiz": practicemod.build_quiz(self._body())})
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+            if path.startswith("/api/quizzes/"):
+                rest = [x for x in path[len("/api/quizzes/"):].split("/") if x]
+                if not rest:
+                    return self._json({"error": "未知接口"}, 404)
+                qid = urllib.parse.unquote(rest[0])
+                if method == "GET" and len(rest) == 1:
+                    quiz = practicemod.get_quiz(qid, with_answers=q.get("answers") == "1")
+                    return self._json(quiz) if quiz else self._json({"error": "试卷不存在"}, 404)
+                if method == "POST" and len(rest) == 2 and rest[1] == "submit":
+                    try:
+                        return self._json(practicemod.submit_quiz(qid, self._body().get("answers") or {}))
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+                return self._json({"error": "未知接口"}, 404)
+            if method == "GET" and path == "/api/flashcards":
+                return self._json(practicemod.flashcards(q.get("course") or None))
+            if path.startswith("/api/flashcards/"):
+                rest = [x for x in path[len("/api/flashcards/"):].split("/") if x]
+                if method == "POST" and len(rest) == 2 and rest[1] == "review":
+                    return self._json(practicemod.review_card(urllib.parse.unquote(rest[0]),
+                                                               self._body().get("grade") or "good"))
+                return self._json({"error": "未知接口"}, 404)
+            if method == "GET" and path == "/api/wrongbook":
+                return self._json(practicemod.list_wrong(q.get("course") or None,
+                                                          include_resolved=q.get("all") == "1"))
+            if path.startswith("/api/wrongbook/"):
+                rest = [x for x in path[len("/api/wrongbook/"):].split("/") if x]
+                wid = urllib.parse.unquote(rest[0]) if rest else ""
+                if method == "POST" and len(rest) == 2 and rest[1] == "resolve":
+                    return self._json({"ok": practicemod.update_wrong(wid, True)})
+                if method == "POST" and len(rest) == 2 and rest[1] == "delete":
+                    return self._json({"ok": practicemod.delete_wrong(wid)})
+                return self._json({"error": "未知接口"}, 404)
+            if method == "GET" and path == "/api/grading/export.csv":
+                aid = q.get("assignment") or None
+                text = gradingmod.export_csv(aid)
+                data = text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''grades.csv")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if method == "GET" and path == "/api/grading/similarity":
+                aid = q.get("assignment") or ""
+                if not aid:
+                    return self._json({"error": "缺少 assignment"}, 400)
+                try:
+                    return self._json(gradingmod.similarity(aid, float(q.get("threshold") or 0.6)))
+                except (ValueError, TypeError) as e:
+                    return self._json({"error": str(e)}, 400)
+            if path == "/api/grading":
+                if method == "GET":
+                    aid = q.get("assignment") or ""
+                    if aid:
+                        data = gradingmod.assignment(aid)
+                        return self._json(data) if data else self._json({"error": "作业不存在"}, 404)
+                    return self._json(gradingmod.overview())
+                if method == "POST":
+                    body = self._body()
+                    try:
+                        return self._json(gradingmod.batch_grade(body.get("assignment_id") or ""))
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+            if path.startswith("/api/grading/"):
+                rest = [x for x in path[len("/api/grading/"):].split("/") if x]
+                if not rest:
+                    return self._json({"error": "未知接口"}, 404)
+                sid = urllib.parse.unquote(rest[0])
+                if method == "GET" and len(rest) == 1:
+                    data = gradingmod.get_submission(sid)
+                    return self._json(data) if data else self._json({"error": "提交不存在"}, 404)
+                if method == "POST" and len(rest) == 2:
+                    action = rest[1]
+                    if action == "grade":
+                        data = gradingmod.grade(sid)
+                        return self._json(data) if data else self._json({"error": "提交不存在"}, 404)
+                    if action == "accept":
+                        data = gradingmod.accept(sid, self._body())
+                        return self._json(data) if data else self._json({"error": "提交不存在"}, 404)
+                    if action == "appeal":
+                        data = gradingmod.appeal(sid, self._body().get("reason") or "")
+                        return self._json(data) if data else self._json({"error": "提交不存在"}, 404)
+                return self._json({"error": "未知接口"}, 404)
             if method == "GET" and path == "/api/config":
                 safe = json.loads(json.dumps(cfg, ensure_ascii=False))
                 safe["llm"]["api_key"] = cfgmod.mask_key(safe["llm"].get("api_key", ""))
@@ -386,6 +631,16 @@ def _match_job(path: str):
     return None
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """浏览器关闭标签页时不要打印无意义的连接重置 traceback。"""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     global MGR
     ap = argparse.ArgumentParser()
@@ -400,7 +655,7 @@ def main():
     MGR = jobsmod.JobManager(cfg)
     cfgmod.outputs_dir(cfg).mkdir(parents=True, exist_ok=True)
 
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = QuietThreadingHTTPServer((host, port), Handler)
     print(f"""
   ██╗   ██╗██╗██████╗ ███████╗██╗   ██╗███╗   ███╗
   ╚██╗ ██╔╝██║██╔══██╗██╔════╝██║   ██║████╗ ████║   本地视频语音转写 + GLM 总结
@@ -408,8 +663,11 @@ def main():
     ╚██╔╝  ██║██║  ██║╚════██║██║   ██║██║╚██╔╝██║   ASR: {cfg['asr'].get('model')}
      ██║   ██║██████╔╝███████║╚██████╔╝██║ ╚═╝ ██║   LLM: {cfgmod.llm_settings(cfg).get('model')}
      ╚═╝   ╚═╝╚═════╝ ╚══════╝ ╚═════╝ ╚═╝     ╚═╝
-  服务已启动: http://{host}:{port}   (Ctrl+C 退出)
+  服务已启动: http://{"127.0.0.1" if host in ("0.0.0.0", "::", "") else host}:{port}   (Ctrl+C 退出)
 """, flush=True)
+    lan_ip = _lan_ip() if host in ("0.0.0.0", "::", "") else ""
+    if lan_ip and not lan_ip.startswith("127."):
+        print(f"  WSL / 局域网访问: http://{lan_ip}:{port}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

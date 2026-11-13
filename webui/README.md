@@ -41,6 +41,65 @@ VidSum 作为 `webui/` 并入讲义项目（`git subtree`，保留原提交历�
 - 网页里的公式渲染需要 `latex` + `dvisvgm`（见上文系统依赖）；没装时显示公式源码，PDF 讲义不受影响。
 - 测试：`cd webui && python -m unittest discover -s tests`
 
+## 学生端学习与备考工作台（2026-11）
+
+Web 界面现在是“工作台 + 课程学习/备考”结构，默认 `#/workspace` 保留原有转写/讲义流程；其余页面全部是原生 JS + ES modules，无构建步骤、无登录。没有真实任务或 API Key 时，页面自动读取 `data.example/`，仍可完整点通。
+
+### 页面路由
+
+| 路由 | 页面 | 能力 |
+|---|---|---|
+| `#/workspace` | 工作台 | 新建转写/讲义任务、进度、结果预览与下载；讲义结果支持 PDF / TeX 页签 |
+| `#/courses` | 我的课程 | 课程/讲次/考点覆盖、课程健康度、任务分类归组 |
+| `#/exam` | 考点汇总 | 重要度/掌握度/关键词筛选、来源抽屉、CSV 导出 |
+| `#/knowledge` | 知识库 | 知识点、术语表、公式库、历年真题、思维导图、对比表、时间线、大纲对齐；支持搜索与当前视图 CSV |
+| `#/plan` | 复习计划 | 按考试日期与每天可用时长排期，月历负载、完成勾选、CSV |
+| `#/practice` | 练习与测验 | 自动出题、六项质量检测、组卷、答题判分、闪卡间隔重复、错题本 |
+| `#/generate` | 资料生成 | 多讲义合并、分层/专题/双语、考前速查、导图、对比表；输出 MD/TeX/JSON/CSV，支持预览、删除、版本对比 |
+| `#/grading` | 作业批改 | 提交概览、rubric 评分、置信度、教师确认、申诉、CSV 导出、班级统计 |
+| `#/library` | 资料库 | 汇总 `outputs/<job>/` 的 summary / transcript / notes，也能看到生成资料 |
+| `#/search` | 跨讲搜索 | 搜课程、考点、讲次，并扫描 `transcript.json` / `summary.md` 原文片段 |
+| `#/jobs` | 任务中心 | 类型/状态/分类/关键词筛选；新建/取消仍回工作台 |
+| `#/settings` | 设置 | 只读系统状态；完整配置仍走右上角 ⚙ 弹窗 |
+
+筛选条件会写进 hash（如 `#/exam?importance=high&mastery=low`），刷新/前进/后退不丢；`/` 聚焦当前页搜索框，`Ctrl/Cmd+Enter` 提交当前表单。
+
+### 数据文件
+
+- `data.example/courses.json`、`exam_points.json`、`plans.json`、`submissions.json` 是 `source: "demo"` 示例数据，页面显示“示例数据”徽章；接真实课程时复制到 `data/` 并替换内容，`data/` 优先读取。
+- 生成资料落在 `data/generated/<id>/`（`notes.md` / `notes.tex` / `notes.json` / `notes.csv` / `meta.json`），已被 `.gitignore` 忽略。
+- 练习运行数据：`data/questions.json`、`quizzes.json`、`flashcards.json`、`wrongbook.json`。
+- 批改运行数据：`data/submissions.json`；首次访问会从 `data.example/submissions.json` 初始化。
+- 复习计划：`data/plans.json`，示例在 `data.example/plans.json`。
+
+### 主要 API
+
+只读汇总：`GET /api/system`、`/api/courses`、`/api/courses/<id>`、`/api/exam-points`、`/api/library`、`/api/search`、`/api/health`、`/api/knowledge`、`/api/glossary`、`/api/formulas`、`/api/past-exams`、`/api/graph`、`/api/mindmap`、`/api/compare`、`/api/timeline`、`/api/syllabus`。
+
+资料生成：`GET/POST /api/generated`、`GET /api/generated/<id>`、`GET /api/generated/<id>/file?name=...`、`GET /api/generated/diff?left=&right=`、`POST /api/generated/<id>/delete`。下载只允许白名单文件名，路径穿越返回 400。
+
+练习：`GET/POST /api/questions`、`POST /api/questions/check`、`POST /api/questions/<id>/delete`、`GET/POST /api/quizzes`、`GET /api/quizzes/<id>`、`POST /api/quizzes/<id>/submit`、`GET /api/flashcards`、`POST /api/flashcards/<id>/review`、`GET /api/wrongbook`、`POST /api/wrongbook/<id>/resolve|delete`。
+
+批改：`GET/POST /api/grading`、`GET /api/grading?assignment=<id>`、`GET /api/grading/<sid>`、`POST /api/grading/<sid>/grade|accept|appeal`、`GET /api/grading/export.csv`。 相似度：`GET /api/grading/similarity?assignment=<id>`。
+
+复习计划：`GET/POST /api/plans`、`POST /api/plans/<id>`、`POST /api/plans/<id>/delete`。
+
+所有 POST 只收 `application/json`，并保留原有 Host/Origin/Sec-Fetch-Site 同源校验。
+
+### 测试与演示
+
+```bash
+cd webui
+python -m unittest discover -s tests -v      # 29 项：只读汇总 + 计划 + 知识库/生成 + 练习/批改
+python server.py --host 0.0.0.0 --port 8399 # WSL2 本机预览；不需要局域网时改回 127.0.0.1
+# WSL2 NAT 下 Windows 打不开 127.0.0.1 时，用日志里的 WSL / 局域网地址；
+# 也可在 WSL 执行 hostname -I 查看。
+```
+
+无模型、无 API Key、无真实任务时也能演示：工作台保持空任务状态，课程/考点/计划/批改读示例数据，资料生成与练习使用确定性模板。
+
+静态资源通过 `/assets/*` 提供（`server.py`），前端拆分为 `web/styles.css` + `web/js/*`。
+
 ## 快速开始
 
 ```bash
@@ -108,17 +167,30 @@ cp config.example.json config.json   # 编辑 api_key（智谱 open.bigmodel.cn 
 ## 目录结构
 
 ```
-vidsum/
+webui/
 ├── run.sh              启动脚本（自动设置 CUDA 库路径）
-├── server.py           HTTP 服务 + API
+├── server.py           HTTP 服务 + 只读/生成/练习/批改 API
 ├── app/
 │   ├── transcribe.py   ffmpeg 抽音频 + faster-whisper 转写
 │   ├── summarize.py    GLM 调用 + 分块 map-reduce 总结
 │   ├── jobs.py         任务线程、进度事件、断点续传
+│   ├── pipeline.py     完整讲义流水线（7 步）
+│   ├── readonly.py     课程/考点/资料库/搜索/健康度
+│   ├── knowledge.py    知识库、术语、公式、真题、图谱、导图、对比、时间线、大纲
+│   ├── plans.py        复习计划排期与持久化
+│   ├── generate.py     7 类资料生成、多格式导出、版本对比
+│   ├── practice.py     出题、质量检测、组卷、判分、闪卡、错题本
+│   ├── grading.py      作业评分、rubric、确认、申诉、相似度、统计、CSV
 │   ├── config.py       配置读写
 │   └── utils.py        SRT/文本生成、模型路径解析
-├── web/index.html      前端单页
-└── outputs/<任务id>/   audio.wav / transcript.* / summary.md / blocks/
+├── web/
+│   ├── index.html      页面 shell + 各页面容器
+│   ├── styles.css      全部样式
+│   └── js/*.js         原生 ES modules（无构建）
+├── data.example/       示例课程/考点/计划/作业
+├── data/               运行期数据（默认 .gitignore）
+├── tests/              unittest（29 项）
+└── outputs/<任务id>/   audio.wav / transcript.* / summary.md / work/notes.*
 ```
 
 ## 常见问题

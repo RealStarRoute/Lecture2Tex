@@ -1,0 +1,268 @@
+{
+  "source": "demo",
+  "updated": "2026-11-11",
+  "points": [
+    {
+      "id": "ep_001",
+      "course_id": "ds2026",
+      "course": "数据结构",
+      "title": "Dijkstra 最短路",
+      "summary": "非负权单源最短路：贪心选择当前距离最小的点，用优先队列松弛邻边。",
+      "importance": 0.95,
+      "frequency": 6,
+      "mastery": 0.35,
+      "lecture_id": "L09",
+      "lecture_no": 9,
+      "lecture_title": "图论基础与拓扑排序",
+      "start": 902,
+      "end": 1105,
+      "source_text": "Dijkstra 的关键是每次取出当前 dist 最小的未访问点，然后松弛它的所有出边；不能有负权边。",
+      "tags": [
+        "图论",
+        "最短路",
+        "优先队列"
+      ],
+      "confidence": 0.9
+    },
+    {
+      "id": "ep_002",
+      "course_id": "ds2026",
+      "course": "数据结构",
+      "title": "Bellman-Ford 与负权边",
+      "summary": "通过 V-1 轮全局松弛处理负权边，并检测负环。",
+      "importance": 0.7,
+      "frequency": 3,
+      "mastery": 0.55,
+      "lecture_id": "L10",
+      "lecture_no": 10,
+      "lecture_title": "最短路与最小生成树",
+      "start": 1280,
+      "end": 1450,
+      "source_text": "Bellman-Ford 每轮把所有边松弛一遍，做 V-1 轮；第 V 轮还能更新就说明有负环。",
+      "tags": [
+        "图论",
+        "最短路",
+        "负环"
+      ],
+      "confidence": 0.86
+    },
+    {
+      "id": "ep_003",
+      "course_id": "ds2026",
+      "course": "数据结构",
+      "title": "红黑树的性质与插入",
+      "summary": "用颜色约束维持近似平衡；插入后通过变色和旋转恢复性质。",
+      "importance": 0.92,
+      "frequency": 5,
+      "mastery": 0.25,
+      "lecture_id": "L12",
+      "lecture_no": 12,
+      "lecture_title": "红黑树与查找结构",
+      "start": 1880,
+      "end": 2230,
+      "source_text": "红黑树要求根是黑的、红节点的孩子是黑的、每个节点到叶子的黑高相同；插入默认染红再修复。",
+      "tags": [
+        "树",
+        "红黑树",
+        "平衡"
+      ],
+      "confidence": 0.91
+    },
+    {
+      "id": "ep_004",
+      "course_id": "ds2026",
+      "course": "数据结构",
+      "title": "AVL 树的旋转",
+      "summary": "通过 LL/RR/LR/RL 四种旋转维持左右子树高度差不超过 1。",
+      "importance": 0.65,
+      "frequency": 2,
+      "mastery": 0.6,
+      "lecture_id": "L11",
+      "lecture_no": 11,
+      "lecture_title": "平衡树：AVL",
+      "start": 640,
+      "end": 820,
+      "source_text": "AVL 的平衡因子是左高减右高；失衡时先看孩子哪边高，再决定单旋还是双旋。",
+      "tags": [
+        "树",
+        "AVL",
+        "旋转"
+      ],
+      "confidence": 0.84
+    },
+    {
+      "id": "ep_005",
+      "course_id": "ds2026",
+      "course": "数据结构",
+      "title": "Kruskal 最小生成树",
+      "summary": "按边权排序，用并查集判断是否成环，选够 V-1 条边。",
+      "importance": 0.8,
+      "frequency": 4,
+      "mastery": 0.45,
+      "lecture_id": "L10",
+      "lecture_no": 10,
+      "lecture_title": "最短路与最小生成树",
+      "start": 2100,
+      "end": 2350,
+      "source_text": "Kruskal 的核心是排序加并查集；只要加入一条边不形成环就选它，选到 V-1 条为止。",
+      "tags": [
+        "图论",
+        "最小生成树",
+        "并查集"
+      ],
+      "confidence": 0.88
+    },
+    {
+      "id": "ep_006",
+      "course_id": "ds2026",
+      "course": "数据结构",
+      "title": "拓扑排序与 DAG",
+      "summary": "对有向无环图做线性排序；用入度或 DFS 完成时间。",
+      "importance": 0.6,
+      "frequency": 2,
+      "mastery": 0.7,
+      "lecture_id": "L09",
+      "lecture_no": 9,
+      "lecture_title": "图论基础与拓扑排序",
+      "start": 300,
+      "end": 520,
+      "source_text": "拓扑排序只适用于 DAG；Kahn 算法每次取入度为 0 的点，删掉它的出边。",
+      "tags": [
+        "图论",
+        "DAG",
+        "拓扑排序"
+      ],
+      "confidence": 0.9
+    },
+    {
+      "id": "ep_007",
+      "course_id": "algo2026",
+      "course": "算法设计与分析",
+      "title": "动态规划的最优子结构",
+      "summary": "把问题拆成重叠子问题，定义状态与转移，注意边界和遍历顺序。",
+      "importance": 0.9,
+      "frequency": 5,
+      "mastery": 0.4,
+      "lecture_id": "L03",
+      "lecture_no": 3,
+      "lecture_title": "动态规划",
+      "start": 1500,
+      "end": 1820,
+      "source_text": "先确认最优子结构，再写状态定义和转移方程；如果子问题有后效性，就要增加状态维度。",
+      "tags": [
+        "动态规划",
+        "最优子结构"
+      ],
+      "confidence": 0.89
+    },
+    {
+      "id": "ep_008",
+      "course_id": "algo2026",
+      "course": "算法设计与分析",
+      "title": "分治与主定理",
+      "summary": "把问题分成规模更小的子问题，用主定理估计递归复杂度。",
+      "importance": 0.85,
+      "frequency": 4,
+      "mastery": 0.5,
+      "lecture_id": "L02",
+      "lecture_no": 2,
+      "lecture_title": "分治与主定理",
+      "start": 720,
+      "end": 980,
+      "source_text": "主定理比较 f(n) 与 n 的 log_b(a) 次方，分三种情况；归并排序对应第二种。",
+      "tags": [
+        "分治",
+        "复杂度",
+        "主定理"
+      ],
+      "confidence": 0.87
+    },
+    {
+      "id": "ep_009",
+      "course_id": "algo2026",
+      "course": "算法设计与分析",
+      "title": "NP 完全性与归约",
+      "summary": "用多项式时间归约证明问题至少和已知 NP 完全问题一样难。",
+      "importance": 0.75,
+      "frequency": 3,
+      "mastery": 0.2,
+      "lecture_id": "L04",
+      "lecture_no": 4,
+      "lecture_title": "NP 完全性",
+      "start": 2400,
+      "end": 2700,
+      "source_text": "证明 NP 完全要两步：先说明问题在 NP 里，再把一个已知 NP 完全问题归约到它。",
+      "tags": [
+        "复杂度",
+        "NP",
+        "归约"
+      ],
+      "confidence": 0.82
+    },
+    {
+      "id": "ep_010",
+      "course_id": "algo2026",
+      "course": "算法设计与分析",
+      "title": "贪心算法的正确性",
+      "summary": "用交换论证或拟阵证明局部最优能导出全局最优。",
+      "importance": 0.7,
+      "frequency": 3,
+      "mastery": 0.55,
+      "lecture_id": "L01",
+      "lecture_no": 1,
+      "lecture_title": "算法分析基础与贪心",
+      "start": 1800,
+      "end": 2050,
+      "source_text": "贪心不是永远正确；证明通常用交换论证，把最优解逐步换成贪心选择而不变差。",
+      "tags": [
+        "贪心",
+        "正确性",
+        "交换论证"
+      ],
+      "confidence": 0.85
+    },
+    {
+      "id": "ep_011",
+      "course_id": "math2026",
+      "course": "概率统计",
+      "title": "大数定律",
+      "summary": "样本均值在样本量增大时依概率收敛到期望。",
+      "importance": 0.8,
+      "frequency": 4,
+      "mastery": 0.35,
+      "lecture_id": "L06",
+      "lecture_no": 6,
+      "lecture_title": "大数定律",
+      "start": 1100,
+      "end": 1320,
+      "source_text": "弱大数定律说的是依概率收敛；切比雪夫不等式是最常见的证明工具。",
+      "tags": [
+        "概率",
+        "极限定理"
+      ],
+      "confidence": 0.86
+    },
+    {
+      "id": "ep_012",
+      "course_id": "math2026",
+      "course": "概率统计",
+      "title": "中心极限定理",
+      "summary": "独立同分布变量之和标准化后依分布收敛到标准正态。",
+      "importance": 0.85,
+      "frequency": 5,
+      "mastery": 0.3,
+      "lecture_id": "L07",
+      "lecture_no": 7,
+      "lecture_title": "中心极限定理",
+      "start": 1600,
+      "end": 1900,
+      "source_text": "中心极限定理不要求原分布正态，只要求独立同分布且方差有限；标准化后趋于 N(0,1)。",
+      "tags": [
+        "概率",
+        "极限定理",
+        "正态分布"
+      ],
+      "confidence": 0.88
+    }
+  ]
+}
