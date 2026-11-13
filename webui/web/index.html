@@ -189,8 +189,8 @@ main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px 20px;max
         <div id="backendBox" style="display:none">
           <label>讲义识别/写稿</label>
           <select id="backend">
-            <option value="local">本地模型（全离线）</option>
             <option value="api">云端 API（steps/03_ocr/api_config.json）</option>
+            <option value="local">本地模型（全离线）</option>
           </select>
         </div>
         <div>
@@ -292,6 +292,7 @@ main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px 20px;max
       <h2 style="color:var(--acc2);font-size:13px">总结用的大模型</h2>
       <label>来源</label>
       <select id="sProvider">
+        <option value="auto">自动（配了 API Key 用智谱云端，否则本地 Qwen3-8B）</option>
         <option value="glm">智谱 GLM（云端，需 API Key；讲稿会发给智谱）</option>
         <option value="local">本地 Qwen3-8B（llama-server，离线；任务开始时自动拉起）</option>
       </select>
@@ -347,21 +348,28 @@ function fmtDur(s){s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 
 /* ---------------- system & config ---------------- */
+let SYS_BACKEND_SET=false;  // 只在首次加载时设默认，之后不覆盖用户的手动选择
 async function loadSys(){
   SYS=await api('/api/system');
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
     `<span class="badge">ASR: ${SYS.asr_model||'-'}</span>`,
-    `<span class="badge">LLM: ${SYS.llm_model||'-'}</span>`,
+    `<span class="badge">LLM: ${SYS.llm_model||'-'}${SYS.llm_provider_effective==='local'?'（本地）':'（云端）'}</span>`,
+    `<span class="badge ${SYS.notes_api?'ok':''}">讲义: ${SYS.notes_api?'云端 API':'本地（未配 api_config.json）'}</span>`,
     `<span class="badge ${SYS.has_key?'ok':'bad'}">${SYS.has_key?('🔑 '+SYS.key_masked):'⚠ 未配置 API Key'}</span>`,
   ].join('');
   $('sysline').innerHTML=badges;
   $('modelList').innerHTML=(SYS.models||[]).map(m=>`<option value="${esc(m)}">`).join('');
+  // 能连 API 就默认走 API（api_config.json 里没有 key 时退回本地并标注）
+  const be=$('backend');
+  be.querySelector('option[value="api"]').textContent=SYS.notes_api
+    ?'云端 API（steps/03_ocr/api_config.json）':'云端 API（未配置 steps/03_ocr/api_config.json）';
+  if(!SYS_BACKEND_SET){be.value=SYS.default_backend||'local'; SYS_BACKEND_SET=true}
 }
 async function openSettings(){
   CFG=await api('/api/config');
   $('sKey').value=''; $('sKey').placeholder=CFG.llm.api_key?('已配置 '+CFG.llm.api_key):'粘贴智谱 API Key';
-  $('sProvider').value=CFG.llm.provider||'glm';
+  $('sProvider').value=CFG.llm.provider||'auto';
   $('sModel').value=CFG.llm.model; $('sBase').value=CFG.llm.base_url;
   $('sTemp').value=CFG.llm.temperature; $('sChunk').value=CFG.llm.chunk_chars;
   $('sWorkers').value=CFG.llm.max_workers; $('sTimeout').value=CFG.llm.timeout;

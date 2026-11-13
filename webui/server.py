@@ -43,7 +43,10 @@ def api_system(cfg: dict) -> dict:
         "device": gpu,
         "models": find_local_models(),
         "asr_model": cfg["asr"].get("model"),
-        "llm_provider": cfg["llm"].get("provider", "glm"),
+        "llm_provider": cfg["llm"].get("provider", "auto"),
+        "llm_provider_effective": cfgmod.effective_provider(cfg),
+        "notes_api": cfgmod.notes_api_available(),
+        "default_backend": cfgmod.default_backend(),
         "llm_model": cfgmod.llm_settings(cfg).get("model"),
         "llm_base_url": cfgmod.llm_settings(cfg).get("base_url"),
         "has_key": bool(cfgmod.load()["llm"].get("api_key")),
@@ -302,7 +305,7 @@ class Handler(BaseHTTPRequestHandler):
                         ok, why = pipeline.available()
                         if not ok:
                             return self._json({"error": why}, 400)
-                    backend = body.get("backend") or "local"
+                    backend = body.get("backend") or cfgmod.default_backend()
                     if backend not in ("local", "api"):
                         return self._json({"error": f"未知后端: {backend}"}, 400)
                     job = MGR.create(media, {

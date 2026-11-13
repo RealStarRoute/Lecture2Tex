@@ -21,8 +21,9 @@ DEFAULTS = {
         "initial_prompt": "",
     },
     "llm": {
-        # provider: glm（智谱云端，需 api_key）| local（仓库约定的本地 llama-server，离线）
-        "provider": "glm",
+        # provider: auto（默认：有 api_key 走智谱，否则本地）| glm（智谱云端，需 api_key）
+        #           | local（仓库约定的本地 llama-server，离线）
+        "provider": "auto",
         "api_key": "",             # 也可用环境变量 ZHIPUAI_API_KEY / GLM_API_KEY
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "model": "glm-5.3-flash",
@@ -73,12 +74,41 @@ LOCAL_LLM = {"base_url": "http://127.0.0.1:8080/v1", "model": "qwen3-8b",
              "chunk_chars": 6000, "max_workers": 1}
 
 
+def effective_provider(cfg: dict) -> str:
+    """auto → 能连 API（配了 key）就 glm，否则 local。"""
+    p = cfg["llm"].get("provider") or "auto"
+    if p == "auto":
+        return "glm" if cfg["llm"].get("api_key") else "local"
+    return p
+
+
 def llm_settings(cfg: dict) -> dict:
     """按 provider 给出本次调用用的 llm 配置。"""
     llm = dict(cfg["llm"])
-    if llm.get("provider") == "local":
+    llm["provider"] = effective_provider(cfg)
+    if llm["provider"] == "local":
         llm.update(LOCAL_LLM)
     return llm
+
+
+#: 讲义流水线 OCR/写稿的云端配置（与 run.sh --OCRapi 共用）
+NOTES_API_CONFIG = ROOT.parent / "steps" / "03_ocr" / "api_config.json"
+
+
+def notes_api_available() -> bool:
+    """讲义流水线能不能走云端：api_config.json 或 DEEPSEEK_API_KEY 里有 key。只答有没有，不读出 key。"""
+    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        return True
+    try:
+        return bool(str(json.loads(NOTES_API_CONFIG.read_text(encoding="utf-8"))
+                        .get("api_key") or "").strip())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def default_backend() -> str:
+    """讲义流水线默认后端：能连 API 就 api，否则 local。"""
+    return "api" if notes_api_available() else "local"
 
 
 def outputs_dir(cfg: dict) -> Path:

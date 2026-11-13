@@ -20,11 +20,13 @@ VidSum 作为 `webui/` 并入讲义项目（`git subtree`，保留原提交历�
   （① 整板采集 → ② ASR → ③ OCR → ④ 手绘图 → ⑤ 互证 → ⑥ 写稿 → ⑦ PDF），
   任务详情显示当前在第几步，完成后可下载 `notes.pdf` / `notes.tex`。
   - 产物在 `outputs/<任务id>/work/`（视频以软链放进去，不复制）；流水线各步日志在 `work/logs/`。
-  - 「讲义识别/写稿」选 **本地模型** = `run.sh --OCRlocal`，全程离线；选 **云端 API** = 读
-    `steps/03_ocr/api_config.json`。
+  - 「讲义识别/写稿」**默认云端 API**（读 `steps/03_ocr/api_config.json`，或环境变量
+    `DEEPSEEK_API_KEY`）；没配 key 时默认退回 **本地模型** = `run.sh --OCRlocal`，全程离线。
+    语音转写（②）始终在本地，不上传。
   - 勾选「讲义完成后再生成一份总结」时，总结直接用流水线的转写（Qwen3-ASR + 板书上下文），
     不再用 whisper 识别一遍；已出过讲义的任务「重新总结」不会重跑流水线。
   - 取消任务会给整个流水线进程组发 SIGINT，`run.sh` 的 trap 会关掉它自己拉起的 llama-server。
+- **总结默认「自动」**：配了智谱 API Key 就用智谱云端，没配就用本地 Qwen3-8B。
 - **总结可以离线**：⚙ 设置 → 「总结用的大模型」选 **本地 Qwen3-8B**，用仓库约定的
   `~/llm` llama-server（与 `run.sh` 同一套参数，端口 8080）；没在跑会自动拉起、用完关掉，
   不需要 API Key。选「智谱 GLM」时讲稿会发到智谱——**带版权的课程内容请用本地模型**。
@@ -97,6 +99,7 @@ cp config.example.json config.json   # 编辑 api_key（智谱 open.bigmodel.cn 
 | `asr.device` | auto | auto / cuda / cpu |
 | `asr.vad_filter` | true | VAD 静音过滤（长视频明显提速） |
 | `asr.initial_prompt` | "" | 热词提示，帮助识别专有名词 |
+| `llm.provider` | auto | auto（有 key 用智谱，否则本地）/ glm / local |
 | `llm.model` | glm-5.3-flash | 智谱模型 code |
 | `llm.chunk_chars` | 6000 | 长转写稿分块阈值（字符） |
 | `llm.max_workers` | 2 | 分块摘要并发数 |

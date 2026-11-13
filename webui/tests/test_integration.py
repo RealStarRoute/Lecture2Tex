@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from app import config as cfgmod  # noqa: E402
 from app import jobs as jobsmod  # noqa: E402
 from app import pipeline  # noqa: E402
 
@@ -157,6 +158,54 @@ class CrossSiteTest(unittest.TestCase):
     def test_cross_site_fetch_without_origin_rejected(self):
         st, _ = self._req("GET", "/api/config", headers={"Sec-Fetch-Site": "cross-site"})
         self.assertEqual(st, 403)
+
+
+class DefaultToAPITest(unittest.TestCase):
+    """能连 API 就默认走 API。"""
+
+    def _cfg(self, provider, key):
+        cfg = cfgmod.load()
+        cfg["llm"] = dict(cfg["llm"], provider=provider, api_key=key)
+        return cfg
+
+    def test_auto_provider_uses_cloud_when_key_present(self):
+        s = cfgmod.llm_settings(self._cfg("auto", "sk-test"))
+        self.assertEqual(s["provider"], "glm")
+        self.assertFalse(pipeline.is_local_url(s["base_url"]))
+
+    def test_auto_provider_falls_back_to_local_without_key(self):
+        s = cfgmod.llm_settings(self._cfg("auto", ""))
+        self.assertEqual(s["provider"], "local")
+        self.assertTrue(pipeline.is_local_url(s["base_url"]))
+
+    def test_explicit_choice_is_respected(self):
+        self.assertEqual(cfgmod.llm_settings(self._cfg("local", "sk-test"))["provider"], "local")
+
+    def test_default_is_auto(self):
+        self.assertEqual(cfgmod.DEFAULTS["llm"]["provider"], "auto")
+
+    def test_notes_backend_follows_api_config(self):
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "api_config.json"
+            with mock.patch.object(cfgmod, "NOTES_API_CONFIG", p), \
+                    mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+                self.assertEqual(cfgmod.default_backend(), "local")      # 文件不存在
+                p.write_text(json.dumps({"api_key": ""}), encoding="utf-8")
+                self.assertEqual(cfgmod.default_backend(), "local")      # 空 key
+                p.write_text(json.dumps({"api_key": "k"}), encoding="utf-8")
+                self.assertEqual(cfgmod.default_backend(), "api")
+            with mock.patch.object(cfgmod, "NOTES_API_CONFIG", Path(td) / "none.json"), \
+                    mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}):
+                self.assertEqual(cfgmod.default_backend(), "api")        # 环境变量也算
+
+    def test_system_info_never_leaks_notes_key(self):
+        info = server.api_system(cfgmod.load()) if hasattr(server, "api_system") else None
+        if info is None:
+            self.skipTest("api_system 不可直接调用")
+        self.assertIn("notes_api", info)
+        self.assertNotIn("api_key", json.dumps(info))
 
 
 if __name__ == "__main__":
