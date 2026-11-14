@@ -137,6 +137,9 @@ class PaginateTest(unittest.TestCase):
         h, w = frames[0].shape
         sc = {"t": np.arange(n, dtype=np.float32),
               "ink": np.stack(frames).astype(np.uint8),
+              # 板书：暗底 → gmean 低于 SLIDE_BRIGHT，走原来的擦除分页
+              "dark": np.zeros((n, h, w), np.uint8),
+              "gmean": np.full((n, 1), 60.0, np.float32),
               "occ": np.zeros((n, h, w), np.uint8) if occ is None else occ}
         slot = {"roi": 0, "band": 0, "i0": 0, "i1": n, "rect": [0, 0, w * B.GRID, h * B.GRID]}
         return B.paginate_slot(slot, sc)
@@ -189,3 +192,110 @@ class PaginateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SlidePaginateTest(unittest.TestCase):
+    """投影课（PPT）：只认「整页静止够久」，动画中间态与翻页残影都不该出页。"""
+
+    def _run(self, frames, bright=210.0, sample_s=1.0):
+        n = len(frames)
+        h, w = frames[0].shape
+        t = np.arange(n, dtype=np.float32) * sample_s
+        sc = {"t": t,
+              "ink": np.zeros((n, h, w), np.uint8),
+              "dark": np.stack(frames).astype(np.uint8),
+              "gmean": np.full((n, 1), bright, np.float32),
+              "occ": np.zeros((n, h, w), np.uint8)}
+        slot = {"roi": 0, "band": 0, "i0": 0, "i1": n, "rect": [0, 0, w * B.GRID, h * B.GRID]}
+        return B.paginate_slot(slot, sc)
+
+    @staticmethod
+    def slide(a=0, b=None):
+        m = np.zeros((20, 60), np.uint8)
+        m[3:9, 2:8 + a] = 8          # a = 动画已出现几块
+        if b is not None:
+            m[12:16, 30:50] = 8 if b else 0
+        return m
+
+    def test_slide_mode_is_detected_by_brightness(self):
+        frames = [self.slide() for _ in range(10)]
+        n = len(frames)
+        h, w = frames[0].shape
+        slot = {"roi": 0, "band": 0, "i0": 0, "i1": n, "rect": [0, 0, w * B.GRID, h * B.GRID]}
+        bright = {"gmean": np.full((n, 1), 210.0, np.float32)}
+        dark_board = {"gmean": np.full((n, 1), 60.0, np.float32)}
+        self.assertTrue(B.is_slide_slot(slot, bright))
+        self.assertFalse(B.is_slide_slot(slot, dark_board))
+
+    def test_animation_steps_do_not_create_pages(self):
+        # 一页动画：每 2 秒多一块内容，最后静止 6 秒 → 只该出 1 页
+        frames = []
+        for step in range(3):
+            frames += [self.slide(a=step * 10) for _ in range(2)]
+        frames += [self.slide(a=20) for _ in range(12)]
+        pages = self._run(frames)
+        self.assertEqual(len(pages), 1, [p["cause"] for p in pages])
+        self.assertEqual(pages[0]["cause"], "slide")
+
+    def test_two_slides_give_two_pages(self):
+        # 两页内容不同，不能是包含关系（后者不能覆盖前者）
+        frames = [self.slide(a=20) for _ in range(12)] + [self.slide(a=0, b=True) for _ in range(12)]
+        pages = self._run(frames)
+        self.assertEqual(len(pages), 2)
+        self.assertLess(pages[0]["t1"], pages[1]["t0"] + 1e-6)
+
+    def test_transient_change_does_not_make_a_page(self):
+        # 翻页过程中的短暂中间态（只出现 1 秒）不算一页
+        frames = ([self.slide(a=20) for _ in range(12)]
+                  + [self.slide(a=25) for _ in range(1)]
+                  + [self.slide(a=0, b=True) for _ in range(12)])
+        pages = self._run(frames)
+        self.assertEqual(len(pages), 2, [p["cause"] for p in pages])
+
+    def test_histogram_cut_keeps_full_slide_only(self):
+        h, w = 20, 60
+        a = np.zeros((h, w), np.uint8); a[2:10, 2:35] = 8
+        b = np.zeros((h, w), np.uint8); b[8:16, 25:55] = 8
+        dark_frames = [a] * 12 + [b] * 12
+        # 灰度直方图不变时，即使暗色内容有动画增量，也只是一页；
+        # 整页灰度明显改变时才换页。
+        gray_frames = [np.full((h, w), 220, np.uint8)] * 12 + [np.full((h, w), 40, np.uint8)] * 12
+        n = len(dark_frames)
+        sc = {"t": np.arange(n, dtype=np.float32),
+              "ink": np.zeros((n, h, w), np.uint8),
+              "dark": np.stack(dark_frames),
+              "gray": np.stack(gray_frames),
+              "gmean": np.full((n, 1), 210.0, np.float32),
+              "occ": np.zeros((n, h, w), np.uint8)}
+        slot = {"roi": 0, "band": 0, "i0": 0, "i1": n, "rect": [0, 0, w * B.GRID, h * B.GRID]}
+        pages = B.slide_pages(slot, sc)
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(pages[0]["t1"], 11.0)
+        self.assertEqual(pages[1]["t1"], 23.0)
+
+
+class LayoutModeTest(unittest.TestCase):
+    """PPT 布局与全教室录像的判定、以及 PPT 只裁左侧投影区。"""
+
+    def _sc(self, left=210, right=50, n=8):
+        g = np.full((n, 135, 240), right, np.uint8)
+        g[:, :, :160] = left
+        z = np.zeros((n, 135, 240), np.uint8)
+        return {"t": np.arange(n, dtype=np.float32), "gray": g, "dark": z,
+                "ink": z, "occ": z, "nb": z, "gmean": np.full((n, 1), float(left), np.float32)}
+
+    def test_detects_ppt_layout_and_classroom(self):
+        cal = {"size": [960, 540], "rois": [[0, 0, 640, 540], [650, 0, 960, 540]]}
+        A = B.layout_modes(cal, self._sc(left=210, right=50))
+        self.assertGreater(float(A.mean()), 0.9)
+        C = B.layout_modes(cal, self._sc(left=80, right=80))
+        self.assertLess(float(C.mean()), 0.1)
+
+    def test_ppt_crop_stops_before_right_column(self):
+        cal = {"size": [960, 540], "rois": [[0, 0, 640, 540], [650, 0, 960, 540]]}
+        sc = self._sc(left=210, right=50)
+        page = {"roi": 0, "i0": 0, "i1": 0, "rect": [0, 0, 960, 540], "cause": "slide",
+                "grid": np.zeros((135, 240), bool)}
+        box = B.slide_bbox(page, sc, cal)
+        self.assertIsNotNone(box)
+        self.assertLessEqual(box[2], 640)       # 右侧一列不进 PPT 裁剪
+        self.assertGreater(box[2] - box[0], 500)

@@ -121,9 +121,13 @@ class Feat:
                  & (d[..., 0] < 3 * self.mad[0]))
         g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, self.k_th)
+        # 暗笔画 = 底帽：亮底（投影幕/白板）上的深色字。粉笔字是「亮笔画」（tophat），
+        # 幻灯片是「暗笔画」（bottom-hat）——两者极性相反，扫描时都存下来，
+        # 分页时按这块区域是板书还是幕布选用哪一种。
+        bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, self.k_th)
         nb = (~board).astype(np.uint8)
         blob = cv2.morphologyEx(nb, cv2.MORPH_OPEN, self.k_occ)
-        return small, board, th > INK_THR, blob > 0, g
+        return small, board, th > INK_THR, blob > 0, g, bh > INK_THR
 
     def person(self, small: np.ndarray) -> np.ndarray:
         """检测器给的人形掩码（粗扫分辨率，外扩一圈）。颜色判不出穿得和板一个颜色的人
@@ -139,7 +143,7 @@ class Feat:
         return cv2.dilate(m.astype(np.uint8), self.k_pad) > 0
 
     def __call__(self, frame: np.ndarray) -> dict:
-        small, board, ink, blob, g = self.masks(frame)
+        small, board, ink, blob, g, dark = self.masks(frame)
         blob = blob | self.person(small)
         nb = ~board
         sy = np.abs(cv2.Sobel(g, cv2.CV_16S, 0, 1, ksize=3))
@@ -160,8 +164,13 @@ class Feat:
 
         def pool(m):
             return m[:H4, :W4].reshape(self.gh, GRID, self.gw, GRID).sum((1, 3)).astype(np.uint8)
+
+        def pool_mean(m):
+            return m[:H4, :W4].reshape(self.gh, GRID, self.gw, GRID).mean((1, 3)).astype(np.uint8)
         # 墨迹 = 亮的细笔画（话筒等暗的固定物不算）
-        return {"prof": prof, "ink": pool(ink & ~blob), "occ": pool(blob), "nb": pool(nb)}
+        gmean = [float(g[y0:y1, x0:x1].mean()) for x0, y0, x1, y1 in self.rois]
+        return {"prof": prof, "ink": pool(ink & ~blob), "dark": pool(dark & ~blob),
+                "occ": pool(blob), "nb": pool(nb), "gmean": gmean, "gray": pool_mean(g)}
 
 
 def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=None) -> dict:
@@ -204,6 +213,9 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
     return {
         "t": T,
         "ink": np.stack([f["ink"] for _, f in rows]),
+        "dark": np.stack([f["dark"] for _, f in rows]),
+        "gmean": np.stack([np.array(f["gmean"], np.float32) for _, f in rows]),
+        "gray": np.stack([f["gray"] for _, f in rows]),
         "occ": np.stack([f["occ"] for _, f in rows]),
         "nb": np.stack([f["nb"] for _, f in rows]),
         "rowp": [np.stack([f["prof"][i][0] for _, f in rows]) for i in range(len(feat.rois))],
@@ -213,7 +225,8 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
 
 
 def save_scan(path: Path, cal: dict, sc: dict) -> None:
-    d = {"t": sc["t"], "ink": sc["ink"], "occ": sc["occ"], "nb": sc["nb"]}
+    d = {"t": sc["t"], "ink": sc["ink"], "dark": sc["dark"], "gmean": sc["gmean"],
+         "gray": sc["gray"], "occ": sc["occ"], "nb": sc["nb"], "schema": np.int32(SCAN_SCHEMA)}
     for i, (r, c, sp) in enumerate(zip(sc["rowp"], sc["colp"], sc["edge"])):
         d[f"rowp{i}"], d[f"colp{i}"], d[f"edge{i}"] = r, c, sp
     np.savez_compressed(path, cal=json.dumps(cal), **d)
@@ -223,7 +236,10 @@ def load_scan(path: Path) -> tuple[dict, dict]:
     z = np.load(path, allow_pickle=False)
     cal = json.loads(str(z["cal"]))
     k = len(cal["rois"])
-    return cal, {"t": z["t"], "ink": z["ink"], "occ": z["occ"], "nb": z["nb"],
+    if int(z["schema"]) not in (2, SCAN_SCHEMA):
+        raise ValueError("scan.npz 格式太旧，请重新粗扫")
+    return cal, {"t": z["t"], "ink": z["ink"], "dark": z["dark"], "gmean": z["gmean"],
+                 "gray": (z["gray"] if "gray" in z else None), "occ": z["occ"], "nb": z["nb"],
                  "rowp": [z[f"rowp{i}"] for i in range(k)],
                  "colp": [z[f"colp{i}"] for i in range(k)],
                  "edge": [z[f"edge{i}"] for i in range(k)]}
@@ -374,11 +390,173 @@ def slots_of(cal: dict, sc: dict) -> list[dict]:
     return out
 
 
-def paginate_slot(slot: dict, sc: dict) -> list[dict]:
+def slot_brightness(slot: dict, sc: dict) -> np.ndarray:
+    """该板位每个采样时刻的平均灰度（只取它自己的矩形，不拿整块 ROI 平均）。
+
+    一个 ROI 里可能同时有投影幕和粉笔板，整块 ROI 平均会把局部 PPT 拉暗。
+    ``gray`` 是粗扫保存的分区平均灰度网格；老缓存没有它时才退回 ROI 平均。
+    """
+    if sc.get("gray") is not None:
+        x0, y0, x1, y1 = slot["rect"]
+        gx0, gy0, gx1, gy1 = x0 // GRID, y0 // GRID, -(-x1 // GRID), -(-y1 // GRID)
+        return sc["gray"][slot["i0"]:slot["i1"], gy0:gy1, gx0:gx1].mean(axis=(1, 2))
+    return sc["gmean"][slot["i0"]:slot["i1"], slot["roi"]]
+
+
+def is_slide_slot(slot: dict, sc: dict) -> bool:
+    """这段板位是「投影幕/白板」而不是粉笔黑板吗？
+
+    判据只有一条：该板位自己的平均灰度。投影屏/白板整片是亮的（data/3 实测 200+），
+    粉笔黑板是暗底（data/2 实测 40~90）。用「亮底采样占比」而不是平均值，
+    这样板写到一半、老师挡住半块时也不会误判。
+    """
+    g = slot_brightness(slot, sc)
+    if len(g) == 0:
+        return False
+    return float((g >= SLIDE_BRIGHT).mean()) >= SLIDE_BRIGHT_FRAC
+
+
+def slide_pages(slot: dict, sc: dict) -> list[dict]:
+    """按整页画面的突变切分 PPT，取每页切换前的最后完整画面。
+
+    不能按静止段逐段出图：动画展开会产生多个稳定段，每张都像一页。
+    这里比较相邻采样的灰度直方图（只统计看得见的格子），直方图明显不同才翻页；
+    增加一个要点、展开一行公式这类动画不会改变整页灰度分布，因此不会出半成品。
+    """
+    if sc.get("gray") is None:
+        return slide_pages_stable(slot, sc)
+    x0, y0, x1, y1 = slot["rect"]
+    gx0, gy0, gx1, gy1 = x0 // GRID, y0 // GRID, -(-x1 // GRID), -(-y1 // GRID)
+    gray = sc["gray"][slot["i0"]:slot["i1"], gy0:gy1, gx0:gx1]
+    dark = sc["dark"][slot["i0"]:slot["i1"], gy0:gy1, gx0:gx1] >= INK_STRONG
+    occ = sc["occ"][slot["i0"]:slot["i1"], gy0:gy1, gx0:gx1] >= OCC_ON
+    t = sc["t"][slot["i0"]:slot["i1"]]
+    n = len(t)
+    if n == 0:
+        return []
+    hist = []
+    for i in range(n):
+        values = gray[i][~occ[i]]
+        h = np.histogram(values, bins=16, range=(0, 256))[0].astype(np.float64)
+        hist.append(h / max(1.0, h.sum()))
+    dist = np.zeros(n, np.float64)
+    for i in range(1, n):
+        dist[i] = 1.0 - np.minimum(hist[i], hist[i - 1]).sum()
+
+    # 大幅变化后下一帧恢复稳定才算翻页，避免镜头抖动/单帧噪声触发。
+    bounds = [0]
+    for i in range(1, n - 1):
+        if dist[i] >= SLIDE_CUT and dist[i + 1] <= SLIDE_CUT * 0.5:
+            bounds.append(i)
+    bounds.append(n)
+
+    pages: list[dict] = []
+    for a, b in zip(bounds, bounds[1:]):
+        if b - a < 2 or t[b - 1] - t[a] < SLIDE_MIN_PAGE_S:
+            continue
+        pick = b - 1
+        content = int(dark[pick].sum())
+        if content < MIN_PAGE_CELLS:
+            continue
+        sig = dark[pick]
+        page = {"roi": slot["roi"], "band": slot["band"], "rect": slot["rect"],
+                "i0": slot["i0"] + a, "i1": slot["i0"] + pick,
+                "t0": float(t[a]), "t1": float(t[pick]),
+                "cells": content, "cause": "slide", "grid": sig.copy()}
+        # 直方图很接近的重复段只留最后一张（回到上一页再展开时不重复截）。
+        if pages:
+            prev = pages[-1]
+            pa, pb = prev["grid"], sig
+            changed = float((pa ^ pb).sum()) / max(1, int(pa.sum()), int(pb.sum()))
+            missing = float((pa & ~pb).sum()) / max(1, int(pa.sum()))
+            if missing <= 0.03 or changed <= SLIDE_MERGE_CHANGE:
+                pages[-1] = page
+                continue
+        pages.append(page)
+    return pages
+
+
+def slide_pages_stable(slot: dict, sc: dict) -> list[dict]:
+    """投影课分页：只在「整页稳定显示够久」之后取一帧。
+
+    为什么不按擦除：PPT 翻页是整屏替换、动画是一步步加元素，都没有「擦掉一片字」
+    这个动作；按擦除分页会把动画中间态和翻页残影都截进来。这里只看静止：
+    连续 SLIDE_SETTLE_S 秒画面几乎不变（变化 ≤ SLIDE_QUIET 格子的比例），
+    就在这段静止的末尾取一帧——那时这一页已经放完、动画也走完了。
+    """
+    x0, y0, x1, y1 = slot["rect"]
+    gx0, gy0, gx1, gy1 = x0 // GRID, y0 // GRID, -(-x1 // GRID), -(-y1 // GRID)
+    dark = sc["dark"][slot["i0"]:slot["i1"], gy0:gy1, gx0:gx1] >= INK_STRONG
+    occ = sc["occ"][slot["i0"]:slot["i1"], gy0:gy1, gx0:gx1] >= OCC_ON
+    t = sc["t"][slot["i0"]:slot["i1"]]
+    n = len(t)
+    if n == 0:
+        return []
+    cells = dark.shape[1] * dark.shape[2]
+    # 相邻两帧的变化率：只比两边都看得见的格子（人挡住的不算「变了」）
+    change = np.zeros(n, np.float32)
+    for i in range(1, n):
+        vis = ~(occ[i] | occ[i - 1])
+        if not vis.any():
+            change[i] = 1.0
+            continue
+        change[i] = float((dark[i] != dark[i - 1])[vis].mean())
+    quiet = change <= SLIDE_QUIET
+    quiet[0] = True if n > 1 else False
+    settle_n = max(2, int(round(SLIDE_SETTLE_S / max(1e-6, float(np.median(np.diff(t))) if n > 1 else 1.0))))
+
+    def merge_into(pages: list[dict], start: int, pick: int, content: int) -> None:
+        """把动画中间态并到该页最后一次完整显示，而不是每次稳定都新建一页。"""
+        sig = dark[pick]
+        page = {"roi": slot["roi"], "band": slot["band"], "rect": slot["rect"],
+                "i0": slot["i0"] + start, "i1": slot["i0"] + pick,
+                "t0": float(t[start]), "t1": float(t[pick]),
+                "cells": content, "cause": "slide", "grid": sig.copy()}
+        if not pages:
+            pages.append(page)
+            return
+        prev = pages[-1]
+        # 只与同一块幕布的上一页合并。连续动画通常只增加内容；若新画面丢掉
+        # 了上一页较多内容，就是换页了，不能合并（“定理→证明”属于同页展开）。
+        a, b = prev["grid"], sig
+        prev_n = int(a.sum())
+        missing = float((a & ~b).sum()) / max(1, prev_n)
+        changed = float((a ^ b).sum()) / max(1, int(a.sum()), int(b.sum()))
+        if prev_n and (missing <= 0.03 or changed <= SLIDE_MERGE_CHANGE):
+            # 内容只小幅增删：同页的动画/展开，保留最后一次完整状态；
+            # 内容大幅更换才是另一页。不能只看“新增像素”，否则同页改字也会多截。
+            pages[-1] = page
+            return
+        pages.append(page)
+
+    pages: list[dict] = []
+    i = 0
+    while i < n:
+        if not quiet[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and quiet[j + 1]:
+            j += 1
+        if (j - i + 1) >= settle_n and t[j] - t[i] >= SLIDE_MIN_PAGE_S:
+            # 取稳定段的最后一帧，确保是这一页全部展开后的状态；不能为了避开
+            # 淡入而往前退几秒，否则可能截到还没出全的半页。
+            pick = j
+            content = int(dark[pick].sum())
+            if content >= MIN_PAGE_CELLS:
+                merge_into(pages, i, pick, content)
+        i = j + 1
+    return pages
+
+
+def board_pages(slot: dict, sc: dict) -> list[dict]:
     """一个板位（布局不变的一段时间里的一块板）→ 若干快照。
 
-    宁多勿漏：只要有明显一批字被擦掉（整板擦或擦一半都算），就在擦之前、板上字最多的
-    那一刻出一张快照。快照之间谁是谁的子集交给 dedup 判断。
+    板书课「宁多勿漏」：只要有明显一批字被擦掉（整板擦或擦一半都算），就在擦之前、
+    板上字最多的那一刻出一张快照；快照之间谁是谁的子集交给 dedup 判断。
+
+    投影课（亮底）不按擦除：PPT 翻页是整屏替换、动画是一步步加内容，都没有「擦掉
+    一片字」的动作。改成「整页静止够久才取一帧」，见 slide_pages()。
     """
     x0, y0, x1, y1 = slot["rect"]
     gx0, gy0, gx1, gy1 = x0 // GRID, y0 // GRID, -(-x1 // GRID), -(-y1 // GRID)
@@ -449,10 +627,207 @@ def paginate_slot(slot: dict, sc: dict) -> list[dict]:
     return pages
 
 
+def paginate_slot(slot: dict, sc: dict) -> list[dict]:
+    """按帧区分 PPT 与板书，在同一板位内也避免把 PPT 翻页当擦板。
+
+    整个板位以亮底为主 → 全走幻灯片稳定分页；混合板位 → 连续亮底区间走幻灯片
+    分页，其余区间走原来的板书擦除分页。板书课没有亮底帧，行为完全不变。
+    """
+    if is_slide_slot(slot, sc):
+        return slide_pages(slot, sc)
+    bright = slot_brightness(slot, sc) >= SLIDE_BRIGHT
+    t = sc["t"][slot["i0"]:slot["i1"]]
+    if len(t) == 0:
+        return []
+    settle_n = max(2, int(round(SLIDE_SETTLE_S / max(1e-6, float(np.median(np.diff(t))) if len(t) > 1 else 1.0))))
+    slide_runs = [(a, b) for a, b in _runs(bright)
+                  if b - a >= settle_n and t[b - 1] - t[a] >= SLIDE_SETTLE_S]
+    if not slide_runs:
+        return board_pages(slot, sc)
+    pages = []
+    prev = 0
+    for a, b in slide_runs:
+        if a > prev:
+            sub = dict(slot, i0=slot["i0"] + prev, i1=slot["i0"] + a)
+            pages += board_pages(sub, sc)
+        sub = dict(slot, i0=slot["i0"] + a, i1=slot["i0"] + b)
+        pages += slide_pages(sub, sc)
+        prev = b
+    if prev < len(t):
+        sub = dict(slot, i0=slot["i0"] + prev, i1=slot["i1"])
+        pages += board_pages(sub, sc)
+    return pages
+
+
+def layout_modes(cal: dict, sc: dict) -> np.ndarray | None:
+    """每一采样帧属于哪种布局：True=投影幕/PPT 模式，False=全教室录像。
+
+    投影布局：左侧 2/3 是一整块亮底（PPT），右侧一列是深色栏目；
+    全教室：画面各区域都有内容，左侧不是均匀亮底。
+    """
+    gray = sc.get("gray")
+    if gray is None:
+        return None
+    H, W = gray.shape[1:]
+    x0, y0, x1, y1 = cal["rois"][0]
+    gx0, gy0 = x0 // GRID, y0 // GRID
+    gx1, gy1 = -(-x1 // GRID), -(-y1 // GRID)
+    left = gray[:, gy0:gy1, gx0:gx1]
+    rx = int(W * 0.66)
+    right = gray[:, :, rx:].mean(axis=(1, 2))
+    bright = (left > 170).mean(axis=(1, 2))
+    lm = left.mean(axis=(1, 2))
+    A = (bright > 0.55) & (lm > 145) & (right < 120)
+    # 去掉 1~2 帧的抖动，再补上短暂相反判定
+    if len(A) > 5:
+        for _ in range(2):
+            pad = np.r_[A[0], A, A[-1]]
+            A = (pad[:-2].astype(np.int8) + pad[1:-1] + pad[2:]) >= 2
+    return A
+
+
+def slide_bbox(page: dict, sc: dict, cal: dict) -> list[int] | None:
+    """PPT 页的完整投影幕矩形（960 宽坐标系）。
+
+    取该帧最大的亮底连通块。这样右侧深色栏目、桌面任务栏都不会进裁剪。
+    """
+    gray = sc.get("gray")
+    if gray is None or page["i1"] >= len(gray):
+        return None
+    img = gray[page["i1"]]
+    mask = (img > 150).astype(np.uint8)
+    if mask.mean() < 0.05:
+        return None
+    k = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    best = None
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        if area < 0.08 * mask.size:
+            continue
+        if best is None or area > best[4]:
+            best = (x, y, w, h, area)
+    if best is None:
+        return None
+    x, y, w, h, _ = best
+    pad = 2
+    # 只保留左侧投影区域：右侧一列是栏目/桌面，不属于 PPT 页面
+    sx = 960.0 / cal["size"][0]
+    x_lim = int(cal["rois"][0][2] * sx)
+    return [int(max(0, (x - pad) * GRID)), int(max(0, (y - pad) * GRID)),
+            int(min(x_lim, (x + w + pad) * GRID)),
+            int(min(gray.shape[1] * GRID, (y + h + pad) * GRID))]
+
+
+def classroom_board_bbox(page: dict, sc: dict, cal: dict,
+                         A: np.ndarray | None) -> list[int] | None:
+    """全教室录像里的黑板矩形：只取深色板书区域，亮着投影幕的部分不算。
+
+    以分页给出的 rect 为提示，在该区域内找最大的深色连通块；若黑板被降下的
+    投影幕挡住一部分，就从前后同一段全教室录像里取深色区域的最大范围，把被挡
+    住的板边补回来（“去掉银幕后的黑板边缘”）。
+    """
+    gray = sc.get("gray")
+    if gray is None:
+        return None
+    H, W = gray.shape[1], gray.shape[2]
+    # 提示框用整块板位（不是分页的小板带）：全教室的一页应当给出整板，
+    # 而不是一条条横带。投影幕是亮的，会被下面的深色掩码排除。
+    rx0, ry0, rx1, ry1 = cal["rois"][page["roi"]]
+    sx, sy = 960.0 / cal["size"][0], 540.0 / cal["size"][1]
+    hx0, hy0 = max(0, int(rx0 * sx) // GRID), max(0, int(ry0 * sy) // GRID)
+    hx1, hy1 = min(W, -(-int(rx1 * sx) // GRID)), min(H, -(-int(ry1 * sy) // GRID))
+    if hx1 - hx0 < 4 or hy1 - hy0 < 4:
+        return None
+
+    def dark_box(i: int):
+        img = gray[i]
+        mask = ((img < 150) & (img > 8)).astype(np.uint8)
+        m = np.zeros_like(mask)
+        m[hy0:hy1, hx0:hx1] = mask[hy0:hy1, hx0:hx1]
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+        if n <= 1:
+            return None
+        # 取提示框里最大的深色块；不要求覆盖中心（投影幕可能正盖在中间，
+        # 中心是亮的，但黑板边缘还在两侧）
+        best = None
+        for k in range(1, n):
+            x, y, w, h, area = stats[k]
+            if area < 0.05 * (hx1 - hx0) * (hy1 - hy0):
+                continue
+            if best is None or area > best[4]:
+                best = (x, y, w, h, area)
+        if best is None:
+            return None
+        return best[:4]
+
+    box = dark_box(page["i1"])
+    if box is None:
+        return None
+    bx0, by0, bw, bh = box
+    bx1, by1 = bx0 + bw, by0 + bh
+    # 投影幕降下时黑板只露出两侧/上下；向同一段录像里找更完整的板边
+    if A is not None:
+        lo = page["i0"]
+        hi = page["i1"]
+        for i in list(range(page["i1"], min(len(gray), page["i1"] + 60), 5)) + \
+                 list(range(page["i1"], max(0, page["i1"] - 60), -5)):
+            if 0 <= i < len(A) and A[i]:
+                continue                 # 只看全教室帧
+            other = dark_box(i)
+            if other is None:
+                continue
+            ox, oy, ow, oh = other
+            # 只有和当前板同一列/同一行、且确实更大时才扩边
+            if abs(ox - bx0) < 0.15 * W and abs((ox + ow) - bx1) < 0.15 * W:
+                bx0, bx1 = min(bx0, ox), max(bx1, ox + ow)
+                by0, by1 = min(by0, oy), max(by1, oy + oh)
+    if (bx1 - bx0) < 0.12 * W or (by1 - by0) < 0.10 * H:
+        return None
+    return [int(bx0 * GRID), int(by0 * GRID), int(bx1 * GRID), int(by1 * GRID)]
+
+
+def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
+    """按布局模式过滤页面：PPT 页只留左侧投影幕，丢掉右侧栏目。"""
+    A = layout_modes(cal, sc)
+    if A is None or float(A.mean()) < 0.25:
+        return pages                     # 板书课：完全走原来的逻辑
+    out = []
+    for p in pages:
+        i0, i1 = p["i0"], min(p["i1"], len(A) - 1)
+        if i1 < i0:
+            continue
+        frac = float(A[i0:i1 + 1].mean())
+        if frac >= 0.5:                  # PPT 模式
+            if p["roi"] != 0:
+                continue                 # 右侧栏目整列裁掉
+            box = slide_bbox(p, sc, cal)
+            if box is not None:
+                p["rect"] = box
+            p["mode"] = "ppt"
+        else:
+            p["mode"] = "classroom"
+            box = classroom_board_bbox(p, sc, cal, A)
+            if box is not None:
+                p["rect"] = box
+            # 全教室录像里亮着的投影幕不是黑板：裁剪区里深色像素太少就丢掉
+            gray = sc.get("gray")
+            if gray is not None and p["i1"] < len(gray):
+                x0, y0, x1, y1 = p["rect"]
+                sub = gray[p["i1"], y0 // GRID:-(-y1 // GRID), x0 // GRID:-(-x1 // GRID)]
+                if sub.size and float((sub < 150).mean()) < 0.45:
+                    continue
+        out.append(p)
+    return out
+
+
 def paginate(cal: dict, sc: dict) -> list[dict]:
     pages = []
     for slot in slots_of(cal, sc):
         pages += paginate_slot(slot, sc)
+    pages = apply_layout_modes(cal, sc, pages)
     pages.sort(key=lambda p: (p["roi"], p["t1"], p["band"]))
     return pages
 
@@ -465,6 +840,20 @@ EARLIER_MARGIN = 0.05  # 更早的页要吞掉更晚的页，B 多出来的至�
 LOST_STRIPS = 8
 STROKE_BORDER = 18
 MIN_STROKE_FRAC = 0.004   # 一页的笔画像素至少占这么大比例，否则当空板
+
+# ── 幻灯片（PPT/投影）模式 ──────────────────────────────────────────────
+# 板页课看「哪一批字被擦掉」，投影课不能这么看：翻页是整屏替换、动画是一步步加内容，
+# 按「擦除」分页会把动画中间态、翻页残影全截下来（data/3 两小时截出 121 页，大量半页）。
+# 投影课只认一件事：**整页静止显示够久** = 这一页已经放完，此时取一帧。
+SCAN_SCHEMA = 3          # scan.npz 格式版本（dark/gmean + 分区亮度 gray）
+SLIDE_BRIGHT = 170.0     # ROI 平均灰度 ≥ 它 = 亮底（投影幕/白板）
+SLIDE_BRIGHT_FRAC = 0.5  # 一个板位里亮底采样占比 ≥ 它 → 整段按幻灯片处理
+SLIDE_SETTLE_S = 4.0     # 整页连续不变 ≥ 这么久 = 已放完
+SLIDE_QUIET = 0.01       # 相邻两帧变化 ≤ 1% 格子 = 静止（抖动/压缩噪声不算变）
+SLIDE_MIN_PAGE_S = 8.0   # 一页至少完整展示 8 s；4~7 s 的淡入淡出稳定段不算一页
+SLIDE_MERGE_CHANGE = 0.20  # 相邻稳定画面内容变化 ≤20% = 同页动画，不算翻页
+SLIDE_CUT = 0.20        # 整页灰度直方图差异 ≥5% 且连续两帧 = 真正翻页
+
 
 
 def strokes(img: np.ndarray, valid: np.ndarray | None = None) -> np.ndarray:
@@ -537,7 +926,10 @@ def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -
     时才丢（两份几乎一样时，留看清像素更多的那份）。笔画数不能直接比——人身上的亮边、
     被挡住没补上的地方都会让它失真。
     """
-    S = [strokes(im, v) for im, v in zip(imgs, valids)]
+    # 幻灯片不能按粉笔的亮笔画去重：白底黑字时 tophat 基本为空，动画中间态
+    # 因而会被当成不同页。幻灯片直接使用分页时保存的暗色内容网格。
+    S = [p.get("grid") if p.get("cause") == "slide" and p.get("grid") is not None
+         else strokes(im, v) for p, im, v in zip(pages, imgs, valids)]
     n = [int(m.sum()) for m in S]
     seen = [float(v.mean()) for v in valids]
     N = len(pages)
@@ -549,9 +941,29 @@ def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -
 
     def lost(i: int, j: int) -> float:
         if (i, j) not in cache:
-            dx = int(round((pages[j]["rect"][0] - pages[i]["rect"][0]) * imgs[i].shape[1]
-                           / max(1, pages[i]["rect"][2] - pages[i]["rect"][0])))
-            cache[(i, j)] = lost_frac(S[i], S[j], dx)
+            if pages[i].get("cause") == "slide" or pages[j].get("cause") == "slide":
+                # 幻灯片没有黑板推拉造成的纵向位移；直接比较内容网格。
+                # 允许上下 ±2 格的小位移，容忍投影轻微抖动。
+                a, b = S[i].astype(bool), S[j].astype(bool)
+                if a.shape != b.shape:
+                    b = cv2.resize(b.astype(np.uint8), (a.shape[1], a.shape[0]),
+                                   interpolation=cv2.INTER_NEAREST) > 0
+                best = 1.0
+                for dy in range(-2, 3):
+                    shifted = np.zeros_like(b)
+                    if dy < 0:
+                        shifted[-dy:] = b[:dy]
+                    elif dy > 0:
+                        shifted[:-dy] = b[dy:]
+                    else:
+                        shifted = b
+                    inter = int((a & shifted).sum())
+                    best = min(best, 1.0 - inter / max(1, int(a.sum())))
+                cache[(i, j)] = best
+            else:
+                dx = int(round((pages[j]["rect"][0] - pages[i]["rect"][0]) * imgs[i].shape[1]
+                               / max(1, pages[i]["rect"][2] - pages[i]["rect"][0])))
+                cache[(i, j)] = lost_frac(S[i], S[j], dx)
         return cache[(i, j)]
 
     def better(j: int, i: int) -> bool:
@@ -582,6 +994,8 @@ def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -
             for j in range(N):
                 if i == j or not keep[j] or pages[i]["roi"] != pages[j]["roi"]:
                     continue
+                if pages[i].get("mode") != pages[j].get("mode"):
+                    continue                      # PPT 页与全教室页互不去重
                 if n[j] < 0.7 * n[i]:
                     continue
                 if better(j, i):
@@ -660,7 +1074,7 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
     for i in views:
         f = frames[i]
         crop = f[y0:y1, x0:x1]
-        _small, _board, _ink, blob, _g = feat.masks(f)
+        _small, _board, _ink, blob, _g, _dark = feat.masks(f)
         occ = cv2.resize(blob.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST)
         occ[y0:y1, x0:x1][static] = 0
         per = (person[i].astype(np.uint8) if person is not None and i in person
