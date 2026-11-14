@@ -76,6 +76,21 @@ REFINE_PROMPT = """第一张图是一整块黑板，红框标出了程序找到�
 {tikz_rule}
 只输出 JSON，不要解释。"""
 
+PPT_REFINE_PROMPT = """第一张图是一页 PPT/投影画面，红框标出了程序找到的一个「图」候选。
+第二张图是这个候选放大后的样子。
+
+这页 PPT 的文字（OCR，可能有错）：
+{ocr}
+
+请判断并输出 JSON：
+1. "is_figure"：红框里是不是**值得进讲义的图**（坐标图、曲线、几何图、示意图、流程图、图表等）。
+   纯文字、表格、目录、二维码、界面截图、整页空白 → false。
+2. "caption"：一句中文说明图上画了什么（≤30 字）。只写看得见的内容，不推断、不评价。
+   数学记号用 $...$。不要说“板书手绘图”。
+3. "anchor"：从上面的 PPT 文字里**原样抄一段**（10~40 字），是这幅图所属的标题/那一条；
+   找不到就填 ""。
+只输出 JSON，不要解释。"""
+
 TIKZ_RULE = """4. "tikz"：用 TikZ 把这幅图**照原样**重画：`\\begin{tikzpicture}...\\end{tikzpicture}`，
    宽不超过 6cm。只画图上真有的东西（曲线形状、虚线、端点开闭、刻度与标签位置都照着画），
    不添加图上没有的元素；标签用数学模式，用 below/left/above right 等放在线旁，
@@ -285,8 +300,10 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     crop = cv2.resize(board[pb[1]:pb[3], pb[0]:pb[2]], None, fx=CROP_UPSCALE,
                       fy=CROP_UPSCALE, interpolation=cv2.INTER_CUBIC)
     ocr = board_ocr_lines(v, pic["source_image"])
-    prompt = REFINE_PROMPT.format(ocr="\n".join(ocr[:60]) or "（无）",
-                                  tikz_rule=TIKZ_RULE if tikz else "")
+    is_ppt = pic.get("board_mode") == "ppt"
+    prompt = (PPT_REFINE_PROMPT if is_ppt else REFINE_PROMPT).format(
+        ocr="\n".join(ocr[:60]) or "（无）",
+        tikz_rule=("" if is_ppt else (TIKZ_RULE if tikz else "")))
     box = grow_box(board, ob)
     if box != ob:
         out["bbox_refined"] = box
@@ -321,6 +338,11 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
         anc = str(ans.get("anchor") or "").strip()
         if anc:
             out["anchor_text"] = anc[:120]
+
+    if is_ppt:
+        # PPT 图不做任何像素改动：只回填图注/锚点/是否保留
+        out["figure_mode"] = "ppt-direct"
+        return out
 
     # 纸面图：按（收紧后的）框裁，四周留 4px
     fb = [max(0, box[0] - 4), max(0, box[1] - 4), min(W, box[2] + 4), min(H, box[3] + 4)]
@@ -391,15 +413,6 @@ def main(argv=None) -> int:
     pics = [p for p in doc.get("pictures") or []
             if isinstance(p, dict) and p.get("image") and p.get("source_image")
             and p.get("bbox_native")]
-    # PPT 页上的图是电子画面：不补笔画、不转白底纸面、不矢量化，原图直接贴。
-    ppt = [p for p in pics if p.get("board_mode") == "ppt"]
-    pics = [p for p in pics if p.get("board_mode") != "ppt"]
-    for pic in ppt:
-        for k in ("image_clean", "bbox_refined", "refine", "tikz", "caption", "anchor_text"):
-            pic.pop(k, None)
-        pic["figure_mode"] = "ppt-direct"
-    if ppt:
-        print("  ℹ️ 跳过 %d 张 PPT 图（原图直接贴，不做白底/矢量化）" % len(ppt))
     if not pics:
         pj.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
         print("pictures.json 里没有需要精修的图，跳过")

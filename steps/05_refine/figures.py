@@ -26,6 +26,9 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
+
 FIGURE_KIND = "figure"
 APPENDIX_TITLE = "板书图（未定位到片段）"
 ANCHOR_SIMILARITY = 0.5   # ④b 抄出的锚点与板书行的相似度下限
@@ -243,6 +246,79 @@ def _sort_blocks(blocks: list[dict]) -> list[dict]:
                                          order.get(str(b.get("kind")), 5)))
 
 
+ADJACENT_S = 180.0       # 相邻时间窗：同一块板/连续板上的重复图
+DUP_HAMMING = 8          # 64-bit dHash 距离阈值
+
+
+def _pic_time(pic: dict) -> float | None:
+    for k in ("t_picked", "t_first", "t_start"):
+        v = pic.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+    return None
+
+
+def _dhash(path: Path) -> int | None:
+    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if im is None or im.size == 0:
+        return None
+    im = cv2.resize(im, (9, 8), interpolation=cv2.INTER_AREA)
+    bits = im[:, 1:] > im[:, :-1]
+    out = 0
+    for b in bits.flatten():
+        out = (out << 1) | int(bool(b))
+    return out
+
+
+def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[dict]]:
+    """相邻时间段的重复图合并，保留信息量更大的一张。
+
+    判重两条：同一来源板且图注相同；或时间差 ≤180s 且 dHash 距离 ≤8。
+    后者解决同一块板被检测器/窗口通道裁成两个相近框、以及连续两页 PPT
+    重复放同一张图的情况。
+    """
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    hashes: dict[int, int] = {}
+    for pic in pics:
+        t = _pic_time(pic)
+        h = None
+        img = workdir / str(pic.get("image") or "")
+        if img.is_file():
+            h = _dhash(img)
+        dup = None
+        for j, old in enumerate(kept):
+            ot = _pic_time(old)
+            same_board = _norm_image(old.get("source_image")) == _norm_image(pic.get("source_image"))
+            old_cap = str(old.get("caption") or "").strip()
+            new_cap = str(pic.get("caption") or "").strip()
+            same_cap = bool(old_cap) and old_cap == new_cap
+            cap_sim = (SequenceMatcher(None, old_cap, new_cap).ratio()
+                       if old_cap and new_cap else 0.0)
+            near_t = t is not None and ot is not None and abs(t - ot) <= ADJACENT_S
+            # 同一块板上同一个模型的不同缩放/局部裁图：图注会高度相似
+            if same_board and (same_cap or cap_sim >= 0.45):
+                dup = j
+                break
+            if near_t and h is not None and hashes.get(id(old)) is not None:
+                if bin(h ^ hashes[id(old)]).count("1") <= DUP_HAMMING:
+                    dup = j
+                    break
+        if dup is None:
+            kept.append(pic)
+            if h is not None:
+                hashes[id(pic)] = h
+        else:
+            old = kept[dup]
+            area_old = float(old.get("w") or 0) * float(old.get("h") or 0)
+            area_new = float(pic.get("w") or 0) * float(pic.get("h") or 0)
+            if area_new > area_old:
+                kept[dup] = pic
+                hashes[id(pic)] = h or 0
+            dropped.append(pic)
+    return kept, dropped
+
+
 def attach_figures(sections: list[dict], bundle: Any, pictures_path: Path,
                    warnings: list[dict] | None = None,
                    dry_run: bool = False) -> dict:
@@ -273,6 +349,13 @@ def attach_figures(sections: list[dict], bundle: Any, pictures_path: Path,
         return stats
     pics = [x for x in (doc.get("pictures") or [])
             if isinstance(x, dict) and x.get("figure", True)]
+    pics, deduped = _dedup_pictures(pics, p.parent)
+    stats["deduped"] = len(deduped)
+    if deduped:
+        warnings.append({"level": "info", "code": "figures_deduplicated",
+                         "detail": "相邻时间段重复图合并 %d 张：%s" % (
+                             len(deduped),
+                             "、".join(str(x.get("image")) for x in deduped[:6]))})
 
     misplaced: list[dict] = []
     for pic in pics:
