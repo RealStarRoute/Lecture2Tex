@@ -662,24 +662,27 @@ def paginate_slot(slot: dict, sc: dict) -> list[dict]:
 def layout_modes(cal: dict, sc: dict) -> np.ndarray | None:
     """每一采样帧属于哪种布局：True=投影幕/PPT 模式，False=全教室录像。
 
-    投影布局：左侧 2/3 是一整块亮底（PPT），右侧一列是深色栏目；
-    全教室：画面各区域都有内容，左侧不是均匀亮底。
+    判据是**结构**，不是亮度：PPT 录屏在画面约 75% 处有一道竖直断崖
+    （左边幻灯片 / 右边深色栏目）；全教室录像没有这道边，右侧也不是深色。
+    这样深色模板的 PPT 也不会被误判成教室（data/3 的 s18/s20 实测）。
     """
     gray = sc.get("gray")
     if gray is None:
         return None
-    H, W = gray.shape[1:]
-    x0, y0, x1, y1 = cal["rois"][0]
-    gx0, gy0 = x0 // GRID, y0 // GRID
-    gx1, gy1 = -(-x1 // GRID), -(-y1 // GRID)
-    left = gray[:, gy0:gy1, gx0:gx1]
-    rx = int(W * 0.66)
-    right = gray[:, :, rx:].mean(axis=(1, 2))
-    bright = (left > 170).mean(axis=(1, 2))
-    lm = left.mean(axis=(1, 2))
-    # 右侧一列是深色栏目、且比左侧暗出明显一截 = 投影/PPT 布局。
-    # 不要求左侧一定是亮底：深色模板的 PPT 也属于这种布局（data/3 的 dark slide）。
-    A = ((right < 120) & ((lm - right) > 25)) | ((bright > 0.55) & (lm > 145) & (right < 120))
+    n, H, W = gray.shape
+    col = gray.mean(axis=1).astype(np.float32)          # (n, W) 每列平均亮度
+    cs = np.cumsum(col, axis=1)
+    best_drop = np.full(n, -1e9, np.float32)
+    best_right = np.zeros(n, np.float32)
+    bx0, bx1 = int(W * 0.60), int(W * 0.85)
+    for bx in range(bx0, bx1):
+        left = (cs[:, bx - 1] - cs[:, max(0, bx - 5)]) / max(1, bx - max(0, bx - 5))
+        right = (cs[:, W - 1] - cs[:, bx - 1]) / max(1, W - bx)
+        drop = left - right
+        upd = drop > best_drop
+        best_drop[upd] = drop[upd]
+        best_right[upd] = right[upd]
+    A = (best_drop > 80) & (best_right < 120)
     # 去掉 1~2 帧的抖动，再补上短暂相反判定
     if len(A) > 5:
         for _ in range(2):
@@ -1166,7 +1169,14 @@ def main(argv=None) -> int:
 def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
     t0 = time.time()
     pages = paginate(cal, sc)
-    views = [pick_views(p, sc) for p in pages]
+    views = []
+    for p in pages:
+        if p.get("mode") == "ppt":
+            # PPT 只取“这一页放完”的那一帧原图，绝不做多帧补洞/合成：
+            # 动画、翻页过渡会被拼成重影（s08/s10/s21 实测）。
+            views.append([min(p["i1"], len(sc["t"]) - 1)])
+        else:
+            views.append(pick_views(p, sc))
     frames = read_frames(video, cal, sc["t"], [i for v in views for i in v])
     person = {}
     if det is not None:
@@ -1179,7 +1189,20 @@ def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
     views = [[i for i in v if i in frames] for v in views]
     ok = [k for k, v in enumerate(views) if v]
     pages, views = [pages[k] for k in ok], [views[k] for k in ok]
-    rend = [render_page(p, v, frames, cal, person, sc) for p, v in zip(pages, views)]
+    rend = []
+    feat = Feat(cal)
+    scale = 1.0 / feat.s
+    for p, v in zip(pages, views):
+        if p.get("mode") == "ppt" and v:
+            f = frames[v[0]]
+            H, W = f.shape[:2]
+            x0, y0, x1, y1 = [int(round(t * scale)) for t in p["rect"]]
+            x0, x1 = max(0, x0), min(W, x1)
+            y0, y1 = max(0, y0), min(H, y1)
+            crop = f[y0:y1, x0:x1].copy()
+            rend.append((crop, np.ones(crop.shape[:2], np.uint8)))
+        else:
+            rend.append(render_page(p, v, frames, cal, person, sc))
     imgs, valids = [r[0] for r in rend], [r[1] for r in rend]
     kept = dedup(pages, imgs, valids)
     if os.environ.get("BOARDSCAN_DEBUG"):           # 去重前的全部页，调去重用

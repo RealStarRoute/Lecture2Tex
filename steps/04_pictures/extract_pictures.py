@@ -904,6 +904,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--diagram-model", nargs="+",
                     default=["models/diagram_pages_yolo11s.pt", "models/diagram_v7_yolo11s.pt"],
                     help="手绘图检测器（可多个，任一命中即算）；默认 = 两级流水线的第一级")
+    ap.add_argument("--diagram-ppt-model", default="models/diagram_ppt_yolo11s.pt",
+                    help="PPT 页专用检测器；存在时 PPT 页只用它，不影响黑板")
     ap.add_argument("--diagram-cls", default="models/diagram_cls.pt",
                     help="裁片分类器（第二级复核）；文件不存在则退化为单级")
     ap.add_argument("--diagram-conf", type=float, default=0.10,
@@ -969,6 +971,7 @@ def main(argv: list[str] | None = None) -> int:
     prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
 
     all_candidates: list[Candidate] = []
+    image_modes: dict[Path, str | None] = {}
     colors: dict[Path, np.ndarray] = {}
     masks: dict[Path, np.ndarray] = {}
     dim_paths: set[Path] = set()
@@ -982,6 +985,7 @@ def main(argv: list[str] | None = None) -> int:
         if mode is None and board_names:
             mode = "ppt" if float(gray.mean()) > 170 else "classroom"
         is_ppt = mode == "ppt"
+        image_modes[image_path] = ("ppt" if is_ppt else ("classroom" if mode else None))
         ink = load_ink(workdir, image_path, gray.shape)
         if is_ppt:
             # PPT 是电子画面，不能按粉笔字做「文字擦除」；原图直接检测/裁切。
@@ -1020,15 +1024,21 @@ def main(argv: list[str] | None = None) -> int:
                 all_candidates.extend(right_edge_diagram_candidates(
                     color, state, image_path))
         _root = Path(__file__).resolve().parents[2]
+        _ppt_model = Path(args.diagram_ppt_model)
+        if not _ppt_model.is_absolute():
+            _ppt_model = _root / _ppt_model
         _det_paths = [(q if q.is_absolute() else _root / q) for q in map(Path, args.diagram_model)]
         _det_paths = [p for p in _det_paths if p.is_file()]
+        if is_ppt and _ppt_model.is_file():
+            _det_paths = [_ppt_model]
         if _det_paths:
             _cls = Path(args.diagram_cls)
             if not _cls.is_absolute():
                 _cls = _root / _cls
             all_candidates.extend(trained_diagram_candidates(
                 color, state, image_path, model_paths=_det_paths,
-                cls_path=_cls if _cls.is_file() else None,
+                # PPT 是电子画面，不用粉笔图分类器复核；原图直接保留
+                cls_path=(None if is_ppt else (_cls if _cls.is_file() else None)),
                 conf=args.diagram_conf, cls_conf=args.diagram_cls_conf))
             if args.vl_figure:
                 _vl_base, _vl_key = args.vl_api, ""
@@ -1109,7 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
             else classify(masks[image_path], candidate.box),
             "score": round(float(candidate.score), 4),
             "source": candidate.source,
-            "board_mode": ("ppt" if is_ppt else ("classroom" if mode else None)),
+            "board_mode": image_modes.get(image_path),
             "image": f"pictures/{filename}",
         })
 
