@@ -391,8 +391,18 @@ def main(argv=None) -> int:
     pics = [p for p in doc.get("pictures") or []
             if isinstance(p, dict) and p.get("image") and p.get("source_image")
             and p.get("bbox_native")]
+    # PPT 页上的图是电子画面：不补笔画、不转白底纸面、不矢量化，原图直接贴。
+    ppt = [p for p in pics if p.get("board_mode") == "ppt"]
+    pics = [p for p in pics if p.get("board_mode") != "ppt"]
+    for pic in ppt:
+        for k in ("image_clean", "bbox_refined", "refine", "tikz", "caption", "anchor_text"):
+            pic.pop(k, None)
+        pic["figure_mode"] = "ppt-direct"
+    if ppt:
+        print("  ℹ️ 跳过 %d 张 PPT 图（原图直接贴，不做白底/矢量化）" % len(ppt))
     if not pics:
-        print("pictures.json 里没有图，跳过")
+        pj.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("pictures.json 里没有需要精修的图，跳过")
         return 0
 
     from api_base import APIClient, load_api_config

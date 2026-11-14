@@ -939,9 +939,15 @@ def main(argv: list[str] | None = None) -> int:
     # 宽高比 ≥3 就走 panoramic 兜底，于是每块板都截一张 42% 板面的面板图，
     # filter 又对它无条件放行 —— 实测 10 块纯公式板被"提取"出 10 张假图。
     board_names = set()
+    board_modes: dict[str, str] = {}
     try:
         bj = json.loads((workdir / "boards.json").read_text(encoding="utf-8"))
-        board_names = {Path(str(b.get("image") or "")).name for b in bj.get("boards", [])}
+        for b in bj.get("boards", []):
+            name = Path(str(b.get("image") or "")).name
+            if name:
+                board_names.add(name)
+                if b.get("mode"):
+                    board_modes[name] = str(b["mode"])
     except (OSError, json.JSONDecodeError):
         pass
     def _is_rectified_board(path: Path) -> bool:
@@ -970,15 +976,25 @@ def main(argv: list[str] | None = None) -> int:
         color = read_color(image_path)
         gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
         wide = gray.shape[1] >= 3 * gray.shape[0]
+        # 这块板是 PPT 屏还是粉笔黑板？有 boards.json 的 mode 就用它；
+        # 旧数据没有 mode 时，板级上下文里按亮度兜底（PPT 白底/亮底）。
+        mode = board_modes.get(image_path.name)
+        if mode is None and board_names:
+            mode = "ppt" if float(gray.mean()) > 170 else "classroom"
+        is_ppt = mode == "ppt"
         ink = load_ink(workdir, image_path, gray.shape)
-        text_boxes = load_text_boxes(lines_json if lines_json.is_file() else None,
-                                     gray.shape, args.text_pad)
-        cleaned = erase_boxes(ink, text_boxes)
+        if is_ppt:
+            # PPT 是电子画面，不能按粉笔字做「文字擦除」；原图直接检测/裁切。
+            cleaned = ink
+        else:
+            text_boxes = load_text_boxes(lines_json if lines_json.is_file() else None,
+                                         gray.shape, args.text_pad)
+            cleaned = erase_boxes(ink, text_boxes)
         colors[image_path] = color
         masks[image_path] = cleaned
         min_area = args.min_area or max(80, int(gray.shape[0] * gray.shape[1] * 0.0015))
-        heuristic = heuristic_candidates(cleaned, state, min_area,
-                                         args.crop_pad, image_path)
+        heuristic = ([] if is_ppt else heuristic_candidates(
+            cleaned, state, min_area, args.crop_pad, image_path))
         # A low-contrast panoramic photo commonly produces one full-width
         # haze component.  It is a segmentation failure, never a useful
         # figure crop; the local-panel fallback below recovers diagrams from
@@ -994,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
                     or (c.box[2] - c.box[0] < 0.08 * gray.shape[1])
                 ))
             # 整板渲染图跳过全景兜底：面板裁片不是手绘图，只会造出假图
-            if not _is_rectified_board(image_path):
+            if not is_ppt and not _is_rectified_board(image_path):
                 all_candidates.extend(panoramic_figure_candidates(
                     color, cleaned, state, image_path))
             # 右下/右上小图检测：阈值还没在真值上确认（用户标了 3 块板，
@@ -1030,12 +1046,13 @@ def main(argv: list[str] | None = None) -> int:
         # 2026-10-18 教训：在提取器里用「对比度 / 跨度 / 墨迹」做门控，试了三版
         # 都和 1~4.png 的指标重叠（7.png 的碎片跨度能到 0.91，比真图还高）。
         # 判定权交给 filter：标准候选能过就用标准的，全军覆没才用这条通道的合并框。
-        if not wide:
-            all_candidates.extend(window_figure_candidates(color, state, image_path))
-        if not args.no_yolo:
-            all_candidates.extend(yolo_candidates(color, state, model, prompts,
-                                                  args.conf, args.imgsz, args.device,
-                                                  image_path))
+        if not is_ppt:
+            if not wide:
+                all_candidates.extend(window_figure_candidates(color, state, image_path))
+            if not args.no_yolo:
+                all_candidates.extend(yolo_candidates(color, state, model, prompts,
+                                                      args.conf, args.imgsz, args.device,
+                                                      image_path))
 
     # ⚠️ 两个家族**各自去重**：窗口合并框（score 0.5 的兜底选项）不能把
     # 标准候选挤掉（3.png 的真图框就是被 IoU 去重挤掉的）。取舍交给 filter。
@@ -1092,6 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
             else classify(masks[image_path], candidate.box),
             "score": round(float(candidate.score), 4),
             "source": candidate.source,
+            "board_mode": ("ppt" if is_ppt else ("classroom" if mode else None)),
             "image": f"pictures/{filename}",
         })
 

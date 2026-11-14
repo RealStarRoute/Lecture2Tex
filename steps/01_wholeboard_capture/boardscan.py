@@ -1204,7 +1204,8 @@ def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
         stem = f"b{p['roi']:02d}e{p['band']:02d}_s{n:02d}"
         cv2.imwrite(str(out / "boards" / f"{stem}.png"), imgs[k])
         rows.append({"stem": stem, "image": f"boards/{stem}.png", "board_id": p["roi"],
-                     "t_start": p["t0"], "t_done": p["t1"], "t_picked": float(sc["t"][v[0]]),
+                     "mode": p.get("mode"), "t_start": p["t0"], "t_done": p["t1"],
+                     "t_picked": float(sc["t"][v[0]]),
                      "cause": p["cause"], "cells": p["cells"], "views": len(v),
                      "rect": p["rect"], "keep": True})
     (out / "boards.json").write_text(json.dumps(

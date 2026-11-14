@@ -97,6 +97,16 @@ def verdict(f: dict, strict: bool = False,
     bg+28~110 全部 < 0.34），本筛选器的亮板判据对它失效——而提取器那条路
     已经做过自适应阈值 + 窗格双轴打分，且经人工确认。特征照样记录，供复查。
     """
+    # PPT 页的图就是电子画面的一部分：不能用粉笔判据（跨度/墨迹/AR）卡它。
+    # 只要不是“几乎整张幻灯片”这种退化框，就直接保留原图。
+    if f.get("board_mode") == "ppt":
+        frac = f.get("board_area_frac")
+        if frac is not None and frac >= 0.90:
+            return False, [f"占板面 {frac*100:.0f}% ≥90%（整页，不是图）"]
+        if float(f.get("ar") or 0) >= 10:
+            return False, [f"AR {f['ar']} ≥10（整页/条带）"]
+        return True, []
+
     if source == "panoramic-local":
         # ⚠️ 历史行为：**无条件放行**（为「暗淡全景照片里抠出的局部面板」设的，
         # 它的笔画细弱到任何全局阈值下都没有跨图骨架，本筛选器的亮板判据对它
@@ -217,6 +227,7 @@ def main(argv=None) -> int:
             if bw and bh:
                 f["board_area_frac"] = round(
                     (float(it.get("w") or 0) * float(it.get("h") or 0)) / (bw * bh), 4)
+        f["board_mode"] = it.get("board_mode")
         if it["_is_window"]:
             # 暗板通道的框先挂起，等这个图的标准候选判完再定（见下面 pass 2）
             pending.append((it, f))
