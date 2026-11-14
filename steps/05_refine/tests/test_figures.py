@@ -147,7 +147,7 @@ class FigureAnchorTest(unittest.TestCase):
             self.assertEqual(len(fig), 1)
             self.assertEqual(fig[0]["anchor_src"], "ocr:B002L003")
             self.assertEqual(fig[0]["t"], 30.0)
-            self.assertEqual(fig[0]["text"], "函数 $y=1/x$ 的图像")
+            self.assertEqual(fig[0]["text"], "板书：函数 $y=1/x$ 的图像")
             self.assertEqual(fig[0]["image_clean"], "pictures/f7_clean.png")
             self.assertEqual(stats.get("anchored"), 1)
 
