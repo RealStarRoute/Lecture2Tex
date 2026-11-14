@@ -879,12 +879,33 @@ def merge_window_clusters(candidates: list[Candidate],
     return out
 
 
+def _contains(a, b, frac: float = 0.75) -> bool:
+    """b 的面积有多少落在 a 里（嵌套框的 IoU 可能很小）。"""
+    xa, ya = max(a[0], b[0]), max(a[1], b[1])
+    xb, yb = min(a[2], b[2]), min(a[3], b[3])
+    if xb <= xa or yb <= ya:
+        return False
+    inter = (xb - xa) * (yb - ya)
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    return area_b > 0 and inter / area_b >= frac
+
+
 def deduplicate(candidates: list[Candidate]) -> list[Candidate]:
+    """同一块板上：大框吞掉完全落在它里面的小框，再按 IoU 去重。
+
+    检测器经常对同一张图给出「整图框 + 局部框」，两者 IoU 只有 0.1~0.3，
+    旧逻辑只比 IoU，于是同一块板留下两三份（data/3 的 s06/s14/s20 实测）。
+    这里先按面积从大到小保留，包含关系（≥75%）直接丢小的；不同图不相含则都留。
+    """
     kept: list[Candidate] = []
-    for candidate in sorted(candidates, key=lambda c: (-c.score, c.board_state or 10**9,
-                                                        c.box[1], c.box[0])):
+    for candidate in sorted(candidates, key=lambda c: (
+            -(c.box[2] - c.box[0]) * (c.box[3] - c.box[1]),
+            -c.score, c.board_state or 10**9, c.box[1], c.box[0])):
         if any(candidate.image_path == old.image_path and
-               box_iou(candidate.box, old.box) >= 0.45 for old in kept):
+               (box_iou(candidate.box, old.box) >= 0.45 or
+                _contains(old.box, candidate.box, 0.75) or
+                _contains(candidate.box, old.box, 0.75))
+               for old in kept):
             continue
         kept.append(candidate)
     return sorted(kept, key=lambda c: (c.board_state is None, c.board_state or 0,
@@ -1069,7 +1090,10 @@ def main(argv: list[str] | None = None) -> int:
     _std = [c for c in all_candidates if not str(c.source).startswith("window")]
     _win = [c for c in all_candidates if str(c.source).startswith("window")]
     candidates = deduplicate(_std)
-    candidates += merge_window_clusters(_win + _std, colors, emit_rest=False)
+    # ⚠️ 只能把**已去重**的 _std 交给 merge：它内部对「没有 window 候选」的图
+    # 会把 rest 原样返回；传原始 _std 会把刚删掉的嵌套重复框又塞回来
+    #（data/3 s20 同一张 DNA 图被留 3 份，就是这个原因）。
+    candidates += merge_window_clusters(_win + candidates, colors, emit_rest=False)
     # 窗口通道产物统一外扩一圈（人工真值：暗板"稍大一圈"）；标准候选不动，
     # 保证 1~6.png 这种已验证的板面框大小不变。
     _dim_paths = {p for p, c in colors.items()
