@@ -48,6 +48,17 @@ def main(argv=None) -> int:
         print(f"  ⚠️ {ocr_dir}/ 里没有 *.board_ocr.json —— 先跑第③步 board_ocr.py",
               file=sys.stderr)
         return 2
+    # 只汇总**当前 boards.json 里还有的板**：重跑 ① 后板数可能变少，
+    # 旧板名的 .board_ocr.json 仍留在目录里，不过滤会把上一轮的板也带进来
+    # （data/3 实测：48 张新板被汇总成 121 板）。
+    stale = [oc for oc in ocr_files
+             if "boards/%s.png" % oc.name[: -len(".board_ocr.json")] not in by_image]
+    if stale:
+        print(f"  ℹ️ 忽略 {len(stale)} 个旧板 OCR 结果（boards.json 里已没有）")
+    ocr_files = [oc for oc in ocr_files if oc not in stale]
+    if not ocr_files:
+        print(f"  ⚠️ {ocr_dir}/ 里没有当前板的 *.board_ocr.json", file=sys.stderr)
+        return 2
 
     lines = []
     rid = 0
