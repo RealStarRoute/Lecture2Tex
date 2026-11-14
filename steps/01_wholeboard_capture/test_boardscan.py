@@ -297,5 +297,6 @@ class LayoutModeTest(unittest.TestCase):
                 "grid": np.zeros((135, 240), bool)}
         box = B.slide_bbox(page, sc, cal)
         self.assertIsNotNone(box)
-        self.assertLessEqual(box[2], 640)       # 右侧一列不进 PPT 裁剪
+        # 合成图右列从 160 格（640）开始，允许 2 格外扩边
+        self.assertLessEqual(box[2], 660)       # 右侧一列不进 PPT 裁剪
         self.assertGreater(box[2] - box[0], 500)

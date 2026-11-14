@@ -677,7 +677,9 @@ def layout_modes(cal: dict, sc: dict) -> np.ndarray | None:
     right = gray[:, :, rx:].mean(axis=(1, 2))
     bright = (left > 170).mean(axis=(1, 2))
     lm = left.mean(axis=(1, 2))
-    A = (bright > 0.55) & (lm > 145) & (right < 120)
+    # 右侧一列是深色栏目、且比左侧暗出明显一截 = 投影/PPT 布局。
+    # 不要求左侧一定是亮底：深色模板的 PPT 也属于这种布局（data/3 的 dark slide）。
+    A = ((right < 120) & ((lm - right) > 25)) | ((bright > 0.55) & (lm > 145) & (right < 120))
     # 去掉 1~2 帧的抖动，再补上短暂相反判定
     if len(A) > 5:
         for _ in range(2):
@@ -712,79 +714,87 @@ def slide_bbox(page: dict, sc: dict, cal: dict) -> list[int] | None:
         return None
     x, y, w, h, _ = best
     pad = 2
-    # 只保留左侧投影区域：右侧一列是栏目/桌面，不属于 PPT 页面
-    sx = 960.0 / cal["size"][0]
-    x_lim = int(cal["rois"][0][2] * sx)
+    # 右侧栏目 / 小视频窗的起点 = 从右往左一大片持续深色的列。
+    # PPT 的真实宽度由这条竖直分界线决定，不能按固定比例裁（data/3 实测
+    # PPT 到画面的 75%，按 65% 裁会切掉右边一截）。
+    col = img.mean(axis=0)
+    boundary = None
+    for bx in range(int(gray.shape[2] * 0.45), gray.shape[2]):
+        if float(col[bx:].mean()) < 120 and float(col[bx:].std()) < 45:
+            boundary = bx
+            break
+    x_end = ((boundary + pad) if boundary is not None else (x + w + pad)) * GRID
     return [int(max(0, (x - pad) * GRID)), int(max(0, (y - pad) * GRID)),
-            int(min(x_lim, (x + w + pad) * GRID)),
+            int(min(gray.shape[2] * GRID, x_end)),
             int(min(gray.shape[1] * GRID, (y + h + pad) * GRID))]
 
 
 def classroom_board_bbox(page: dict, sc: dict, cal: dict,
                          A: np.ndarray | None) -> list[int] | None:
-    """全教室录像里的黑板矩形：只取深色板书区域，亮着投影幕的部分不算。
+    """全教室录像里的黑板矩形：按深色列剖面找板，排除左侧亮幕布和右边缘。
 
-    以分页给出的 rect 为提示，在该区域内找最大的深色连通块；若黑板被降下的
-    投影幕挡住一部分，就从前后同一段全教室录像里取深色区域的最大范围，把被挡
-    住的板边补回来（“去掉银幕后的黑板边缘”）。
+    投影幕即使偏暗，也往往贴着画面左边、纹理与黑板不同；黑板是一块**居中的
+    深色竖条**（data/3 实测板约占画面 35%–65%）。这里按列统计深色占比，
+    取不贴边、面积最大的一条；上下再用同样的剖面收紧。幕布挡住时，从同一段
+    录像前后 60 秒取更大范围的板边补回。
     """
     gray = sc.get("gray")
     if gray is None:
         return None
     H, W = gray.shape[1], gray.shape[2]
-    # 提示框用整块板位（不是分页的小板带）：全教室的一页应当给出整板，
-    # 而不是一条条横带。投影幕是亮的，会被下面的深色掩码排除。
     rx0, ry0, rx1, ry1 = cal["rois"][page["roi"]]
     sx, sy = 960.0 / cal["size"][0], 540.0 / cal["size"][1]
     hx0, hy0 = max(0, int(rx0 * sx) // GRID), max(0, int(ry0 * sy) // GRID)
     hx1, hy1 = min(W, -(-int(rx1 * sx) // GRID)), min(H, -(-int(ry1 * sy) // GRID))
-    if hx1 - hx0 < 4 or hy1 - hy0 < 4:
+    if hx1 - hx0 < 8 or hy1 - hy0 < 8:
         return None
 
-    def dark_box(i: int):
-        img = gray[i]
-        mask = ((img < 150) & (img > 8)).astype(np.uint8)
-        m = np.zeros_like(mask)
-        m[hy0:hy1, hx0:hx1] = mask[hy0:hy1, hx0:hx1]
-        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
-        if n <= 1:
-            return None
-        # 取提示框里最大的深色块；不要求覆盖中心（投影幕可能正盖在中间，
-        # 中心是亮的，但黑板边缘还在两侧）
-        best = None
-        for k in range(1, n):
-            x, y, w, h, area = stats[k]
-            if area < 0.05 * (hx1 - hx0) * (hy1 - hy0):
-                continue
-            if best is None or area > best[4]:
-                best = (x, y, w, h, area)
-        if best is None:
-            return None
-        return best[:4]
+    def runs(mask: np.ndarray, min_len: int):
+        d = np.diff(np.r_[0, mask.astype(np.int8), 0])
+        return [(a, b) for a, b in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1))
+                if b - a >= min_len]
 
-    box = dark_box(page["i1"])
+    def profile_box(i: int):
+        img = gray[i]
+        dark = (img < 110) & (img > 8)
+        # 列：深色占比高的一条竖带。贴画面左右边的幕布/墙不算黑板。
+        col = dark[hy0:hy1, hx0:hx1].mean(axis=0)
+        cands = [(a + hx0, b + hx0) for a, b in
+                 runs(col > 0.55, max(8, int(0.06 * W)))]
+        edge = int(0.02 * W)
+        inner = [(a, b) for a, b in cands if a > hx0 + edge and b < hx1 - edge]
+        pool = inner or cands
+        if not pool:
+            return None
+        a, b = max(pool, key=lambda ab: (ab[1] - ab[0]) *
+                   float(col[ab[0] - hx0:ab[1] - hx0].mean()))
+        # 行：在选中的竖带里找最长的深色横带
+        row = dark[hy0:hy1, a:b].mean(axis=1)
+        rr = [(c + hy0, d + hy0) for c, d in
+              runs(row > 0.45, max(6, int(0.06 * H)))]
+        if not rr:
+            return None
+        c, d = max(rr, key=lambda cd: cd[1] - cd[0])
+        return (a, c, b, d)
+
+    box = profile_box(page["i1"])
     if box is None:
         return None
-    bx0, by0, bw, bh = box
-    bx1, by1 = bx0 + bw, by0 + bh
-    # 投影幕降下时黑板只露出两侧/上下；向同一段录像里找更完整的板边
+    bx0, by0, bx1, by1 = box
+    # 幕布部分遮挡时，从同段全教室帧里找更完整的板边（同一条竖带才并）
     if A is not None:
-        lo = page["i0"]
-        hi = page["i1"]
         for i in list(range(page["i1"], min(len(gray), page["i1"] + 60), 5)) + \
                  list(range(page["i1"], max(0, page["i1"] - 60), -5)):
             if 0 <= i < len(A) and A[i]:
-                continue                 # 只看全教室帧
-            other = dark_box(i)
+                continue
+            other = profile_box(i)
             if other is None:
                 continue
-            ox, oy, ow, oh = other
-            # 只有和当前板同一列/同一行、且确实更大时才扩边
-            if abs(ox - bx0) < 0.15 * W and abs((ox + ow) - bx1) < 0.15 * W:
-                bx0, bx1 = min(bx0, ox), max(bx1, ox + ow)
-                by0, by1 = min(by0, oy), max(by1, oy + oh)
-    if (bx1 - bx0) < 0.12 * W or (by1 - by0) < 0.10 * H:
+            ox0, oy0, ox1, oy1 = other
+            if abs(ox0 - bx0) <= 0.12 * W and abs(ox1 - bx1) <= 0.12 * W:
+                bx0, bx1 = min(bx0, ox0), max(bx1, ox1)
+                by0, by1 = min(by0, oy0), max(by1, oy1)
+    if (bx1 - bx0) < 0.10 * W or (by1 - by0) < 0.08 * H:
         return None
     return [int(bx0 * GRID), int(by0 * GRID), int(bx1 * GRID), int(by1 * GRID)]
 
@@ -818,6 +828,17 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
                 x0, y0, x1, y1 = p["rect"]
                 sub = gray[p["i1"], y0 // GRID:-(-y1 // GRID), x0 // GRID:-(-x1 // GRID)]
                 if sub.size and float((sub < 150).mean()) < 0.45:
+                    continue
+            # 一条窄带（例如只有话筒/桌面）不是整板
+            if (p["rect"][2] - p["rect"][0]) < 0.15 * 960 or \
+                    (p["rect"][3] - p["rect"][1]) < 0.12 * 540:
+                continue
+            # 裁剪区左边仍是一片亮幕布（没能找到黑板左沿）→ 不要把这页当黑板
+            if gray is not None and p["i1"] < len(gray):
+                x0, y0, x1, y1 = p["rect"]
+                strip = gray[p["i1"], y0 // GRID:-(-y1 // GRID),
+                             x0 // GRID:max(x0 // GRID + 1, -(-x1 // GRID) // 6)]
+                if strip.size and float(strip.mean()) > 150:
                     continue
         out.append(p)
     return out
