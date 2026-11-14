@@ -7,6 +7,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
   for c in \
+    "$HOME/ChallengeCup/venv/bin/python" \
     "$HOME/venvs/scinote/bin/python" \
     "$HOME/miniconda3/envs/20260930/bin/python" \
     "$HOME/anaconda3/envs/20260930/bin/python" \
