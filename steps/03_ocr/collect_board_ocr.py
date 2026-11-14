@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -61,6 +62,7 @@ def main(argv=None) -> int:
         return 2
 
     lines = []
+    skipped_meta = 0
     rid = 0
     model_info = {}
     for oc in ocr_files:
@@ -73,6 +75,16 @@ def main(argv=None) -> int:
         b = by_image.get(image)
         regions = [r for r in data.get("regions", [])
                    if r.get("latex") or r.get("text")]
+        # 视觉模型对空白/遮挡的板会写“图片中没有黑板…”这类说明，它不是板书。
+        # 这类文字进 ocr.json 后会变成章节标题与正文（data/3 实测）。
+        meta = re.compile(r"(图片中|画面中).{0,12}(没有|未识别|未检测|无法)|"
+                          r"无法进行板书|无法看到板书|被大面积遮挡")
+        regions = [r for r in regions
+                   if not (len(str(r.get("latex") or r.get("text") or "")) < 120
+                           and meta.search(str(r.get("latex") or r.get("text") or "")))]
+        for r in data.get("regions", []):
+            if r not in regions:
+                skipped_meta += 1
         regions.sort(key=lambda r: (r["bbox"][1], r["bbox"][0]))
         for r in regions:
             rid += 1
@@ -113,6 +125,8 @@ def main(argv=None) -> int:
         "lines": lines,
     }
     out.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    if skipped_meta:
+        print("  ℹ️ 忽略 %d 个「没有板书」说明区域" % skipped_meta)
     print("  ✓ %d 板 %d 区域 -> %s" % (len(ocr_files), len(lines), out))
     return 0
 

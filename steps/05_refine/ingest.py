@@ -17,6 +17,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+# 视觉模型对空白/遮挡板的说明，不是板书；不能进 fuse（data/3 曾把
+# “图片中未识别到任何板书内容”变成章节标题）。
+_OCR_META = re.compile(
+    r"(?:图片中|画面中).{0,12}(?:没有|未识别|未检测|无法)|"
+    r"无法进行板书|无法看到板书|被大面积遮挡")
+
 ASR_LIST_KEYS = ("segments", "items", "sentences", "utterances", "results",
                  "result", "words", "transcription", "data")
 ASR_TEXT_KEYS = ("text", "sentence", "transcript", "content", "utterance")
@@ -473,6 +479,8 @@ def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
             continue
         text, latex = _ocr_text(r)
         if not text:
+            continue
+        if len(text) < 120 and _OCR_META.search(text):
             continue
         for line_text, line_latex, line_kind in _split_ocr_region(
                 text, latex, r.get("kind")):
