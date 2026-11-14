@@ -81,3 +81,4 @@ runs/
 /template/
 /第三十五届挑战杯附件/
 !models/diagram_ppt_yolo11s.pt
+!models/diagram_cls_v2.pt

@@ -277,36 +277,51 @@ def _dhash(path: Path) -> int | None:
 
 
 def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[dict]]:
-    """相邻时间段的重复图合并，保留信息量更大的一张。
+    """全局去重：相似或相含的图只保留**最先出现**的一张。
 
-    判重两条：同一来源板且图注相同；或时间差 ≤180s 且 dHash 距离 ≤8。
-    后者解决同一块板被检测器/窗口通道裁成两个相近框、以及连续两页 PPT
-    重复放同一张图的情况。
+    判重（不再限 180s 邻域）：
+    1. 同一来源板 + 图注高度相似（≥0.45）；
+    2. 64-bit dHash 距离 ≤8；
+    3. 同一块板上一张框包住另一张（包含面积 ≥80%）。
+    时间早的优先；后出现的一律丢弃，不因“更大/更清楚”替换先出现的图。
     """
+    ordered = sorted(pics, key=lambda x: (_pic_time(x) is None, _pic_time(x) or 0.0))
     kept: list[dict] = []
     dropped: list[dict] = []
     hashes: dict[int, int] = {}
-    for pic in pics:
-        t = _pic_time(pic)
+    for pic in ordered:
         h = None
         img = workdir / str(pic.get("image") or "")
         if img.is_file():
             h = _dhash(img)
         dup = None
         for j, old in enumerate(kept):
-            ot = _pic_time(old)
-            same_board = _norm_image(old.get("source_image")) == _norm_image(pic.get("source_image"))
+            same_board = (_norm_image(old.get("source_image"))
+                          == _norm_image(pic.get("source_image")))
             old_cap = str(old.get("caption") or "").strip()
             new_cap = str(pic.get("caption") or "").strip()
-            same_cap = bool(old_cap) and old_cap == new_cap
             cap_sim = (SequenceMatcher(None, old_cap, new_cap).ratio()
                        if old_cap and new_cap else 0.0)
-            near_t = t is not None and ot is not None and abs(t - ot) <= ADJACENT_S
-            # 同一块板上同一个模型的不同缩放/局部裁图：图注会高度相似
-            if same_board and (same_cap or cap_sim >= 0.45):
+            # 图注完全相同/高度相似，即使换了板也视为同一张图（保留较早的）
+            if old_cap and new_cap and (old_cap == new_cap or cap_sim >= 0.75):
                 dup = j
                 break
-            if near_t and h is not None and hashes.get(id(old)) is not None:
+            if same_board and (old_cap == new_cap or cap_sim >= 0.45):
+                dup = j
+                break
+            # 同一块板上，一个框包含另一个框 = 同一张图的不同裁法
+            if same_board:
+                a, b = old.get("bbox_native"), pic.get("bbox_native")
+                if a and b:
+                    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+                    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+                    inter = ix * iy
+                    small = min((a[2] - a[0]) * (a[3] - a[1]),
+                                (b[2] - b[0]) * (b[3] - b[1]))
+                    if small > 0 and inter / small >= 0.8:
+                        dup = j
+                        break
+            if h is not None and hashes.get(id(old)) is not None:
                 if bin(h ^ hashes[id(old)]).count("1") <= DUP_HAMMING:
                     dup = j
                     break
@@ -315,12 +330,6 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
             if h is not None:
                 hashes[id(pic)] = h
         else:
-            old = kept[dup]
-            area_old = float(old.get("w") or 0) * float(old.get("h") or 0)
-            area_new = float(pic.get("w") or 0) * float(pic.get("h") or 0)
-            if area_new > area_old:
-                kept[dup] = pic
-                hashes[id(pic)] = h or 0
             dropped.append(pic)
     return kept, dropped
 

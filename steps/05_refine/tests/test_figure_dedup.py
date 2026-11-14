@@ -20,7 +20,7 @@ def _img(path: Path, shift: int = 0) -> None:
 
 
 class FigureDedupTest(unittest.TestCase):
-    def test_same_board_similar_caption_keeps_larger(self):
+    def test_same_board_similar_caption_keeps_first(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             (d / "a.png").parent.mkdir(exist_ok=True)
@@ -34,7 +34,7 @@ class FigureDedupTest(unittest.TestCase):
             ]
             kept, dropped = F._dedup_pictures(pics, d)
             self.assertEqual(len(kept), 1)
-            self.assertEqual(kept[0]["id"], 2)
+            self.assertEqual(kept[0]["id"], 1)     # 只保留最先出现
             self.assertEqual(len(dropped), 1)
 
     def test_adjacent_time_identical_image_dedup(self):

@@ -906,11 +906,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="手绘图检测器（可多个，任一命中即算）；默认 = 两级流水线的第一级")
     ap.add_argument("--diagram-ppt-model", default="models/diagram_ppt_yolo11s.pt",
                     help="PPT 页专用检测器；存在时 PPT 页只用它，不影响黑板")
-    ap.add_argument("--diagram-cls", default="models/diagram_cls.pt",
+    ap.add_argument("--diagram-cls", default="models/diagram_cls_v2.pt",
                     help="裁片分类器（第二级复核）；文件不存在则退化为单级")
     ap.add_argument("--diagram-conf", type=float, default=0.10,
                     help="第一级检测阈值（配合分类器用低阈值保召回）")
-    ap.add_argument("--diagram-cls-conf", type=float, default=0.50,
+    ap.add_argument("--diagram-cls-conf", type=float, default=0.10,
                     help="第二级分类阈值（复核裁片里是不是手绘图）")
     ap.add_argument("--vl-figure", action="store_true",
                     help="用视觉模型找板上的手绘图（默认云端 GLM-4.6V；--vl-api 可指向本地 llama-server）")
