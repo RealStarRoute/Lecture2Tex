@@ -84,6 +84,50 @@ def _bad_lines(output: str) -> list[int]:
     return nums
 
 
+def _drop_empty_lists(src: str) -> str:
+    """把「一个 \\item 都不剩」的 itemize/enumerate 整段注释掉。
+
+    autoheal 逐行注释 \\item 时，如果整段都被注释，LaTeX 会报
+    ``Something's wrong--perhaps a missing \\item``——错误信息指向 \\end{itemize}，
+    已经和真正的原因无关了（data/3 实测：5 个助教邮箱的 \\item 全被注释，
+    真正的原因是前面有一张图找不到）。空列表没有任何信息量，直接注释掉。
+    """
+    import re as _re
+
+    lines = src.split("\n")
+    out: list[str] = []
+    i = 0
+    pat = _re.compile(r"^\s*\\begin\{(itemize|enumerate)\}").match
+    end_pat = _re.compile(r"^\s*\\end\{(itemize|enumerate)\}").match
+    while i < len(lines):
+        m = pat(lines[i])
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        env = m.group(1)
+        j = i + 1
+        has_item = False
+        while j < len(lines):
+            if end_pat(lines[j]):
+                break
+            stripped = lines[j].lstrip()
+            if stripped.startswith("\\item"):
+                has_item = True
+            j += 1
+        if j >= len(lines):
+            out.append(lines[i])
+            i += 1
+            continue
+        if has_item:
+            out.extend(lines[i:j + 1])
+        else:
+            print("  🔧 去掉空列表 %s（%d 行）" % (env, j - i + 1))
+            out.extend("% [autoheal-empty] " + ln for ln in lines[i:j + 1])
+        i = j + 1
+    return "\n".join(out)
+
+
 def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 keep_logs: bool = True, timeout: int = 600,
                 autoheal: bool = True, max_heal: int = 25) -> tuple[int, Path | None, str]:
@@ -100,6 +144,15 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         return 2, None, ("找不到 tectonic：设 $TECTONIC，或放到 ~/bin/tectonic，"
                          "或 apt/官方安装后加入 PATH")
     outdir.mkdir(parents=True, exist_ok=True)
+    # 清掉上次残留的中间文件：上一次 autoheal 把源码改坏时写出的 .aux/.toc 会被
+    # 这次读进来，报出和当前源码无关的错误（data/3 实测：l.14 书签里的中文报
+    # Undefined control sequence，删掉旧 build/ 就好了）。
+    for pat in ("*.aux", "*.toc", "*.out", "*.xdv", "*.bbl", "*.blg"):
+        for stale in outdir.glob(pat):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
     src = tex.read_text(encoding="utf-8")
     healed: list[int] = []
     last_out = ""
@@ -113,7 +166,10 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         if keep_logs:
             cmd.append("--keep-logs")
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            # cwd 必须是 tex 所在目录：正文里的 pictures/fig_xxx_vec.pdf 是相对
+            # teX 写的，继承调用方的 cwd（仓库根）会让所有图都找不到（data/3 实测）
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                               cwd=str(tex.parent))
         except subprocess.TimeoutExpired:
             return 1, None, "编译超时（%ss）" % timeout
         except OSError as exc:
@@ -133,16 +189,22 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         lines = src.split("\n")
         # 结构行（\begin/\end 环境、文档首尾）不能注释：注释掉一个 \end{example} 会让
         # 后面每一行都报错，逐轮注释到 \end{document}，整篇彻底失败（data/5 实测）
+        # 导言区（\begin{document} 之前）一行都不能注释：注释掉
+        # \usepackage{hyperref} 会让 \href 未定义，接着每一行 \tsmarkcopy 都报
+        # Undefined control sequence，autoheal 一路注释到 100+ 行（data/3 实测：
+        # 真正的错误只是有一张图找不到）。
+        body_start = next((i for i, ln in enumerate(lines)
+                           if ln.lstrip().startswith("\\begin{document}")), 0) + 1
         bad = [n for n in _bad_lines(last_out)
-               if n not in healed and not (1 <= n <= len(lines)
-                                           and _STRUCT_LINE.match(lines[n - 1]))]
+               if n not in healed and n > body_start
+               and not (1 <= n <= len(lines) and _STRUCT_LINE.match(lines[n - 1]))]
         if not bad:
             break
         for n in bad:
             if 1 <= n <= len(lines) and not lines[n - 1].lstrip().startswith("%"):
                 lines[n - 1] = "% [autoheal] " + lines[n - 1]
                 healed.append(n)
-        src = "\n".join(lines)
+        src = _drop_empty_lists("\n".join(lines))
         tex.write_text(src, encoding="utf-8")
     tail = last_out.splitlines()[-8:]
     return 1, None, "\n".join(tail)
@@ -159,7 +221,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     tex = pick_tex(Path(args.target))
+    tex = tex.resolve()                # compile_tex 以 tex.parent 为 cwd
     outdir = Path(args.outdir) if args.outdir else (tex.parent / "build")
+    outdir = outdir.resolve()          # compile_tex 会以 tex.parent 为 cwd
     print("⑧ TeX to PDF")
     print("  输入：%s" % tex)
     print("  输出：%s" % outdir)
