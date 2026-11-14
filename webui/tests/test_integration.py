@@ -117,6 +117,10 @@ class CrossSiteTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
+        cls.original_auth_db = server.auth.DB
+        server.auth.DB = Path(cls.tmp.name) / "auth.sqlite3"
+        server.auth.register("integration", "Integration123!")
+        cls.cookie = "vidsum_session=" + server.auth.login("integration", "Integration123!")
         server.MGR = jobsmod.JobManager({"outputs_dir": cls.tmp.name})
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.srv.server_address[1]
@@ -125,11 +129,12 @@ class CrossSiteTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        server.auth.DB = cls.original_auth_db
         cls.tmp.cleanup()
 
     def _req(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        c.request(method, path, body=body, headers=headers or {})
+        c.request(method, path, body=body, headers={"Cookie": self.cookie, **(headers or {})})
         r = c.getresponse()
         try:
             return r.status, r.read()

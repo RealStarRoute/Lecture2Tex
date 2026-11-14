@@ -19,6 +19,7 @@ from pathlib import Path
 
 from app import config as cfgmod
 from app import jobs as jobsmod
+from app import auth
 from app import pipeline
 from app import readonly as readonlymod
 from app import plans as plansmod
@@ -172,10 +173,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # 静默默认访问日志
         pass
 
-    def _json(self, obj, code=200):
+    def _json(self, obj, code=200, cookie=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if cookie is not None:
+            self.send_header("Set-Cookie", auth.cookie(cookie))
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -249,6 +252,39 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         path = u.path
         cfg = cfgmod.load()
+
+        token = auth.token_from(self.headers.get("Cookie"))
+        username = auth.user(token)
+        if path == "/api/auth/me" and method == "GET":
+            return self._json({"username": username}) if username else self._json({"error": "请先登录"}, 401)
+        if path in ("/api/auth/login", "/api/auth/register") and method == "POST":
+            try:
+                body = self._body()
+                if not isinstance(body, dict):
+                    raise ValueError("请求格式错误")
+                name, password = body.get("username"), body.get("password")
+                if path.endswith("/register"):
+                    auth.register(name, password)
+                session = auth.login(name, password)
+                if not session:
+                    return self._json({"error": "用户名或密码错误"}, 401)
+                auth.logout(token)
+                return self._json({"username": name}, cookie=session)
+            except (ValueError, TypeError) as e:
+                return self._json({"error": str(e)}, 400)
+        if path == "/api/auth/logout" and method == "POST":
+            auth.logout(token)
+            return self._json({"ok": True}, cookie="")
+        if path == "/login" and method == "GET":
+            return self._file(WEB_DIR / "login.html")
+        if not username and not path.startswith("/assets/"):
+            if path in ("/", "/index.html") and method == "GET":
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            return self._json({"error": "请先登录"}, 401)
 
         if method == "GET" and path in ("/", "/index.html"):
             return self._file(WEB_DIR / "index.html")
