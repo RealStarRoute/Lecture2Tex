@@ -94,11 +94,17 @@ def _nearest_unit(units: list[Any], t: float | None, limit: float = 30.0) -> Any
 
 
 def _caption(pic: dict) -> str:
+    prefix = "PPT：" if pic.get("board_mode") == "ppt" else "板书："
     if str(pic.get("caption") or "").strip():      # ④b 看图写的说明
-        return str(pic["caption"]).strip()
+        return prefix + str(pic["caption"]).strip()
+    # 没有模型说明时，用锚点板书行/图类型兜底，绝不再印“板书手绘图（other）”
+    anchor = str(pic.get("anchor_text") or "").strip()
+    if anchor:
+        return prefix + anchor[:40]
     kind = str(pic.get("type") or "diagram")
-    label = {"diagram": "示意图", "plot": "函数图像", "chart": "图表"}.get(kind, kind)
-    return "板书手绘图（%s）" % label
+    label = {"diagram": "示意图", "plot": "函数图像", "chart": "图表",
+             "table": "表格", "photo": "照片"}.get(kind, "示意图")
+    return prefix + label
 
 
 def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
