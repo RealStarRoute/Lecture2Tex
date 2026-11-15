@@ -802,11 +802,33 @@ def classroom_board_bbox(page: dict, sc: dict, cal: dict,
     return [int(bx0 * GRID), int(by0 * GRID), int(bx1 * GRID), int(by1 * GRID)]
 
 
+def split_classroom_page(p: dict) -> list[dict]:
+    """教室黑板是上下两块时，拆成上/下两个板页。
+
+    data/3 的黑板横梁在板面中线附近；两块板各自独立成页，避免上半页的
+    板书和下半页的内容被 OCR/提图混在一起。只对“PPT 录屏课里的教室段”
+    启用（调用方保证），普通板书课不拆。
+    """
+    x0, y0, x1, y1 = p["rect"]
+    mid = (y0 + y1) // 2
+    if mid - y0 < 40 or y1 - mid < 40:
+        return [p]
+    top = dict(p); bot = dict(p)
+    top["rect"] = [x0, y0, x1, mid - 2]
+    bot["rect"] = [x0, mid + 2, x1, y1]
+    top["roi"] = int(p["roi"]) * 2
+    bot["roi"] = int(p["roi"]) * 2 + 1
+    top["band"] = int(p.get("band") or 0) * 2
+    bot["band"] = int(p.get("band") or 0) * 2 + 1
+    return [top, bot]
+
+
 def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
     """按布局模式过滤页面：PPT 页只留左侧投影幕，丢掉右侧栏目。"""
     A = layout_modes(cal, sc)
     if A is None or float(A.mean()) < 0.25:
         return pages                     # 板书课：完全走原来的逻辑
+    ppt_video = True
     out = []
     for p in pages:
         i0, i1 = p["i0"], min(p["i1"], len(A) - 1)
@@ -835,6 +857,10 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
             # 一条窄带（例如只有话筒/桌面）不是整板
             if (p["rect"][2] - p["rect"][0]) < 0.15 * 960 or \
                     (p["rect"][3] - p["rect"][1]) < 0.12 * 540:
+                continue
+            # PPT 录屏课里的教室黑板常是上下两块：拆开，各自成页
+            if ppt_video:
+                out.extend(split_classroom_page(p))
                 continue
             # 裁剪区左边仍是一片亮幕布（没能找到黑板左沿）→ 不要把这页当黑板
             if gray is not None and p["i1"] < len(gray):

@@ -300,3 +300,15 @@ class LayoutModeTest(unittest.TestCase):
         # 合成图右列从 160 格（640）开始，允许 2 格外扩边
         self.assertLessEqual(box[2], 660)       # 右侧一列不进 PPT 裁剪
         self.assertGreater(box[2] - box[0], 500)
+
+class ClassroomSplitTest(unittest.TestCase):
+    """data/3 的教室黑板是上下两块：拆成两个板页，各自独立 OCR/提图。"""
+
+    def test_split_top_and_bottom(self):
+        p = {"rect": [336, 44, 628, 248], "roi": 0, "band": 0,
+             "mode": "classroom", "t0": 10, "t1": 20}
+        out = B.split_classroom_page(p)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["rect"], [336, 44, 628, 144])
+        self.assertEqual(out[1]["rect"], [336, 148, 628, 248])
+        self.assertEqual([x["roi"] for x in out], [0, 1])
