@@ -376,6 +376,29 @@ class SplitPanelBlankTest(unittest.TestCase):
         self.assertEqual(out[0]["roi"], 0)
 
 
+class ClassroomFusionTest(unittest.TestCase):
+    def test_dilation_halo_recovers_real_pixels_without_paint(self):
+        class FakeFeat:
+            def __init__(self, cal):
+                pass
+            s = 1.0
+            med = np.array([50, 128, 128])
+            def masks(self, frame):
+                z = np.zeros(frame.shape[:2], np.uint8)
+                return frame, z, z, z, z, z
+        frame = np.full((80, 100, 3), 73, np.uint8)
+        frame[38:43, 48:53] = 190
+        mask = np.zeros((80, 100), bool)
+        mask[38:43, 48:53] = True
+        page = {"rect": [10, 10, 90, 70], "mode": "classroom"}
+        with patch.object(B, "Feat", FakeFeat):
+            out, valid = B.render_page(page, [0], {0: frame}, {}, {0: mask})
+        expected = frame[4:76, 4:96]
+        np.testing.assert_array_equal(out, expected)
+        self.assertTrue(valid[20, 20])  # former dilation halo is observed
+        self.assertFalse(valid[36, 46])  # actual person remains unresolved
+
+
 class ClassroomSplitTest(unittest.TestCase):
     """data/3 的教室黑板是上下两块：拆成两个板页，各自独立 OCR/提图。"""
 

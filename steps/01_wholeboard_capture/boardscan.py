@@ -1143,8 +1143,8 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
                 sc: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """原分辨率合成：新帧优先，被挡的像素用更早的帧补。
 
-    每一帧都被挡住的像素填板面底色（那里的字本来就看不见；留人影只会干扰 OCR）。
-    返回 (图, 看清过的像素掩码)。
+    教室模式用未外扩的人形掩码二次恢复安全边；仍不可见的区域保留原帧，
+    不填纯色。普通板书模式保留历史处理。返回 (图, 看清过的像素掩码)。
     """
     feat = Feat(cal)
     s = 1.0 / feat.s
@@ -1176,6 +1176,22 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
             out[take] = crop[take]
             filled |= take
             unseen &= per
+    if page.get("mode") == "classroom" and person:
+        # Dilated masks are conservative first-pass exclusion zones, not proof
+        # that their entire halo is occluded. Recover halo pixels from real
+        # frames using the unexpanded person mask plus a small boundary guard.
+        guard = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        for i in views:
+            if i not in person:
+                continue                 # absent detector output is not evidence
+            raw = cv2.dilate(person[i].astype(np.uint8), guard)[y0:y1, x0:x1] > 0
+            take = ~filled & ~raw
+            out[take] = frames[i][y0:y1, x0:x1][take]
+            filled |= take
+        # Unknown content must remain an observed pixel, never invented board
+        # colour. filled=False still records that it was not recovered.
+        return out, filled
+
     # 所有帧里都被**人**挡着的像素填板面底色（字本来就看不见，留人影只会干扰 OCR）。
     # 只按人形掩码填：颜色判出来的「遮挡」可能是板框阴影/粗粉笔，填了会抹掉字
     unseen &= ~filled
