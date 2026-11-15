@@ -482,6 +482,9 @@ def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
             continue
         if len(text) < 120 and _OCR_META.search(text):
             continue
+        compact = re.sub(r"[\s\[\]【】()（）{}<>?？,，。.;；:：]", "", text)
+        if not compact or (len(text) <= 12 and ("?" in text or "？" in text)):
+            continue                         # [?] 是“整块看不清”占位，不是板书
         for line_text, line_latex, line_kind in _split_ocr_region(
                 text, latex, r.get("kind")):
             if not line_text.strip():

@@ -79,6 +79,11 @@ def main(argv=None) -> int:
         # 这类文字进 ocr.json 后会变成章节标题与正文（data/3 实测）。
         meta = re.compile(r"(图片中|画面中).{0,12}(没有|未识别|未检测|无法)|"
                           r"无法进行板书|无法看到板书|被大面积遮挡")
+        def _placeholder(r) -> bool:
+            t = str(r.get("latex") or r.get("text") or "").strip()
+            compact = re.sub(r"[\s\[\]【】()（）{}<>?？,，。.;；:：]", "", t)
+            return not compact or (len(t) <= 12 and "?" in t or "？" in t)
+        regions = [r for r in regions if not _placeholder(r)]
         regions = [r for r in regions
                    if not (len(str(r.get("latex") or r.get("text") or "")) < 120
                            and meta.search(str(r.get("latex") or r.get("text") or "")))]

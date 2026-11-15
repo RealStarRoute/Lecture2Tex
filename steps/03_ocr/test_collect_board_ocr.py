@@ -28,6 +28,22 @@ def ocr_doc(stem: str) -> dict:
                          "text": stem, "source": "api"}]}
 
 
+class PlaceholderTest(unittest.TestCase):
+    def test_placeholder_only_region_is_not_board_text(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td); (d / "board_ocr").mkdir()
+            (d / "boards.json").write_text(json.dumps(
+                {"boards": [board("b00e00_s00")]}), encoding="utf-8")
+            doc = ocr_doc("b00e00_s00")
+            doc["regions"][0]["latex"] = None
+            doc["regions"][0]["text"] = "[?]"
+            (d / "board_ocr" / "b00e00_s00.board_ocr.json").write_text(
+                json.dumps(doc), encoding="utf-8")
+            self.assertEqual(collect_board_ocr.main([str(d)]), 0)
+            out = json.loads((d / "ocr.json").read_text(encoding="utf-8"))
+            self.assertEqual(out["n_regions"], 0)
+
+
 class StaleBoardTest(unittest.TestCase):
     def test_ignores_files_for_boards_no_longer_in_boards_json(self):
         with tempfile.TemporaryDirectory() as td:
