@@ -264,6 +264,19 @@ def _pic_time(pic: dict) -> float | None:
     return None
 
 
+def _thumb(path: Path) -> np.ndarray | None:
+    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if im is None or im.size == 0:
+        return None
+    return cv2.resize(im, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def _board_group(pic: dict) -> str:
+    """b01e01_s02/s03/s04 是同一块物理板的不同页，归为同一组。"""
+    stem = _norm_image(pic.get("source_image"))
+    return re.sub(r"_s\d+(?:\.\w+)?$", "", stem)
+
+
 def _dhash(path: Path) -> int | None:
     im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if im is None or im.size == 0:
@@ -289,15 +302,19 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
     kept: list[dict] = []
     dropped: list[dict] = []
     hashes: dict[int, int] = {}
+    thumbs: dict[int, np.ndarray] = {}
     for pic in ordered:
         h = None
+        th = None
         img = workdir / str(pic.get("image") or "")
         if img.is_file():
             h = _dhash(img)
+            th = _thumb(img)
         dup = None
         for j, old in enumerate(kept):
             same_board = (_norm_image(old.get("source_image"))
                           == _norm_image(pic.get("source_image")))
+            same_board_group = _board_group(old) == _board_group(pic)
             old_cap = str(old.get("caption") or "").strip()
             new_cap = str(pic.get("caption") or "").strip()
             cap_sim = (SequenceMatcher(None, old_cap, new_cap).ratio()
@@ -321,6 +338,12 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
                     if small > 0 and inter / small >= 0.8:
                         dup = j
                         break
+            # 低对比度黑板上 dHash 会失真；同一块物理板用 64×64 灰度 MAE
+            if th is not None and thumbs.get(id(old)) is not None and \
+                    same_board_group and \
+                    float(np.abs(th - thumbs[id(old)]).mean()) <= 10.0:
+                dup = j
+                break
             if h is not None and hashes.get(id(old)) is not None:
                 if bin(h ^ hashes[id(old)]).count("1") <= DUP_HAMMING:
                     dup = j
@@ -329,6 +352,8 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
             kept.append(pic)
             if h is not None:
                 hashes[id(pic)] = h
+            if th is not None:
+                thumbs[id(pic)] = th
         else:
             dropped.append(pic)
     return kept, dropped

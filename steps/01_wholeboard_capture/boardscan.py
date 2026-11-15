@@ -858,9 +858,18 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
             if (p["rect"][2] - p["rect"][0]) < 0.15 * 960 or \
                     (p["rect"][3] - p["rect"][1]) < 0.12 * 540:
                 continue
-            # PPT 录屏课里的教室黑板常是上下两块：拆开，各自成页
+            # PPT 录屏课里的教室黑板常是上下两块：拆开，各自成页。
+            # 空白面板（没写字的那半块）不进板表，否则 OCR/提图会拿它当一页。
             if ppt_video:
-                out.extend(split_classroom_page(p))
+                gray = sc.get("gray")
+                for q in split_classroom_page(p):
+                    if gray is not None:
+                        qx0, qy0, qx1, qy1 = q["rect"]
+                        sub = gray[q["i1"], qy0 // GRID:-(-qy1 // GRID),
+                                   qx0 // GRID:-(-qx1 // GRID)]
+                        if sub.size and float(sub.mean()) < 52 and float(sub.std()) < 22:
+                            continue
+                    out.append(q)
                 continue
             # 裁剪区左边仍是一片亮幕布（没能找到黑板左沿）→ 不要把这页当黑板
             if gray is not None and p["i1"] < len(gray):
