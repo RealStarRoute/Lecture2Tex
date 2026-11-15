@@ -3,6 +3,7 @@
     cd steps/01_wholeboard_capture && python -m unittest test_boardscan
 """
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -300,6 +301,80 @@ class LayoutModeTest(unittest.TestCase):
         # 合成图右列从 160 格（640）开始，允许 2 格外扩边
         self.assertLessEqual(box[2], 660)       # 右侧一列不进 PPT 裁剪
         self.assertGreater(box[2] - box[0], 500)
+
+class SplitPanelBlankTest(unittest.TestCase):
+    def panel(self, value=40):
+        return np.full((24, 60), value, np.uint8)
+
+    def blank(self, image, **extra):
+        p = {"i1": 0, "rect": [0, 0, image.shape[1] * B.GRID, image.shape[0] * B.GRID]}
+        return B.is_blank_split_panel(p, dict(gray=image[None], **extra))
+
+    def test_uniform_blank_at_different_exposures(self):
+        for value in (20, 50, 80, 120):
+            with self.subTest(value=value):
+                self.assertTrue(self.blank(self.panel(value)))
+
+    def test_smooth_lighting_and_bright_frame_are_blank(self):
+        image = np.tile(np.linspace(20, 100, 60).astype(np.uint8), (24, 1))
+        image[:2] = image[-2:] = 240
+        image[:, :2] = image[:, -2:] = 240
+        self.assertTrue(self.blank(image))
+
+    def test_wide_frame_is_not_chalk_but_interior_writing_survives(self):
+        image = self.panel(30)
+        # Cached classroom crops include a bright rail up to five cells deep.
+        image[2:5] = 100
+        image[-5:-2] = 100
+        image[:, 2:5] = image[:, -5:-2] = 100
+        self.assertTrue(self.blank(image))
+        image[10, 20:24] = 40
+        self.assertFalse(self.blank(image))
+
+    def test_sparse_faint_chalk_survives_old_mean_std_cut(self):
+        image = self.panel(30)
+        image[10, 20:24] = 40
+        self.assertLess(image.mean(), 52)
+        self.assertLess(image.std(), 22)
+        self.assertFalse(self.blank(image))
+
+    def test_chalk_survives_on_brighter_board(self):
+        image = self.panel(90)
+        image[8:14, 20] = 115
+        self.assertFalse(self.blank(image))
+
+    def test_isolated_compression_speck_is_blank(self):
+        image = self.panel()
+        image[10, 20] = 70
+        self.assertTrue(self.blank(image))
+
+    def test_insufficient_observation_kept(self):
+        p = {"i1": 0, "rect": [0, 0, 240, 96]}
+        self.assertFalse(B.is_blank_split_panel(p, {}))
+        self.assertFalse(B.is_blank_split_panel(dict(p, i1=2), {"gray": self.panel()[None]}))
+        self.assertTrue(self.blank(self.panel()))
+        self.assertFalse(self.blank(np.zeros((6, 6), np.uint8)))
+        # With five cells removed per edge, fewer than five interior rows is
+        # insufficient evidence to discard a small panel.
+        self.assertFalse(self.blank(np.zeros((14, 60), np.uint8)))
+        self.assertTrue(self.blank(np.zeros((15, 60), np.uint8)))
+        self.assertFalse(self.blank(self.panel(), occ=np.full((1, 24, 60), 8, np.uint8)))
+        self.assertFalse(B.is_blank_split_panel(dict(p, rect=[-4, 0, 240, 96]),
+                                               {"gray": self.panel()[None]}))
+
+    def test_layout_filter_drops_only_blank_half(self):
+        gray = np.full((4, 60, 80), 80, np.uint8)
+        gray[3, 10, 20:24] = 95
+        p = {"roi": 0, "band": 0, "i0": 2, "i1": 3,
+             "rect": [0, 0, 320, 240], "t0": 2, "t1": 3}
+        # Isolate split filtering from the unrelated layout/bbox detectors.
+        with patch.object(B, "layout_modes", return_value=np.array([True, True, False, False])), \
+             patch.object(B, "classroom_board_bbox", return_value=p["rect"]):
+            out = B.apply_layout_modes({}, {"gray": gray}, [p])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["rect"], [0, 0, 320, 118])
+        self.assertEqual(out[0]["roi"], 0)
+
 
 class ClassroomSplitTest(unittest.TestCase):
     """data/3 的教室黑板是上下两块：拆成两个板页，各自独立 OCR/提图。"""

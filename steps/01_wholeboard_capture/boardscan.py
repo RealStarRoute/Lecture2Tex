@@ -823,6 +823,39 @@ def split_classroom_page(p: dict) -> list[dict]:
     return [top, bot]
 
 
+def is_blank_split_panel(page: dict, sc: dict) -> bool:
+    """Reject only panels with no local bright strokes in their interior.
+
+    ``gray`` is already GRID-pooled, so even faint chalk can have only a few
+    levels of contrast. A small white top-hat removes smooth illumination rather
+    than comparing absolute brightness. Ignore five grid cells of frame/seam
+    (20 scan pixels: the frame can extend well inside the estimated crop);
+    two contrasting interior cells suffice to keep even very sparse writing.
+    Missing, clipped, tiny or substantially occluded observations are uncertain:
+    keep them for the later full-resolution filtering instead of losing content.
+    """
+    gray = sc.get("gray")
+    i = page["i1"]
+    if gray is None or not 0 <= i < len(gray):
+        return False
+    x0, y0, x1, y1 = page["rect"]
+    h, w = gray.shape[1:]
+    a, b, c, d = x0 // GRID, y0 // GRID, -(-x1 // GRID), -(-y1 // GRID)
+    if not (0 <= a < c <= w and 0 <= b < d <= h):
+        return False
+    border = 5
+    if min(d - b, c - a) < 2 * border + 5:
+        return False
+    interior = np.s_[b + border:d - border, a + border:c - border]
+    occ = sc.get("occ")
+    if occ is not None and (i >= len(occ) or
+                            float((occ[i][interior] >= OCC_ON).mean()) > 0.1):
+        return False
+    sub = np.ascontiguousarray(gray[i][interior])
+    contrast = cv2.morphologyEx(sub, cv2.MORPH_TOPHAT, np.ones((5, 5), np.uint8))
+    return int(np.count_nonzero(contrast >= 6)) < 2
+
+
 def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
     """按布局模式过滤页面：PPT 页只留左侧投影幕，丢掉右侧栏目。"""
     A = layout_modes(cal, sc)
@@ -861,14 +894,9 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
             # PPT 录屏课里的教室黑板常是上下两块：拆开，各自成页。
             # 空白面板（没写字的那半块）不进板表，否则 OCR/提图会拿它当一页。
             if ppt_video:
-                gray = sc.get("gray")
                 for q in split_classroom_page(p):
-                    if gray is not None:
-                        qx0, qy0, qx1, qy1 = q["rect"]
-                        sub = gray[q["i1"], qy0 // GRID:-(-qy1 // GRID),
-                                   qx0 // GRID:-(-qx1 // GRID)]
-                        if sub.size and float(sub.mean()) < 52 and float(sub.std()) < 22:
-                            continue
+                    if is_blank_split_panel(q, sc):
+                        continue
                     out.append(q)
                 continue
             # 裁剪区左边仍是一片亮幕布（没能找到黑板左沿）→ 不要把这页当黑板

@@ -53,5 +53,20 @@ class FigureDedupTest(unittest.TestCase):
             self.assertEqual(len(dropped), 1)
 
 
+class CaptionSafetyTest(unittest.TestCase):
+    def test_same_caption_different_images_are_not_duplicates(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cv2.imwrite(str(d / "a.png"), np.full((64, 64, 3), 25, np.uint8))
+            cv2.imwrite(str(d / "b.png"), np.full((64, 64, 3), 225, np.uint8))
+            pics = [{"id": i, "image": name, "source_image": f"boards/b{i}.png",
+                     "caption": "同一个图注", "t_picked": i}
+                    for i, name in enumerate(("a.png", "b.png"))]
+            # Uniform images also share dHash: captions/hash alone are unsafe.
+            kept, dropped = F._dedup_pictures(pics, d)
+            self.assertEqual(len(kept), 2)
+            self.assertFalse(dropped)
+
+
 if __name__ == "__main__":
     unittest.main()

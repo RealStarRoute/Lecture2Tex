@@ -1481,6 +1481,8 @@ def main(argv=None) -> int:
         txt = strip_fences(txt)
         txt = sanitize_llm_commands(txt)
         txt = sanitize_section_titles(txt)
+        from table_safety import repair_tabular_columns
+        txt = repair_tabular_columns(txt)
         # 字形替换 → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
         txt = fix_bare_latex(strip_fillers(
             sanitize_stray_ampersands(fix_glyphs(split_glued_inline_math(txt)))))

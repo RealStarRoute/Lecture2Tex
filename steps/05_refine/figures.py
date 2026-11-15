@@ -319,11 +319,13 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
             new_cap = str(pic.get("caption") or "").strip()
             cap_sim = (SequenceMatcher(None, old_cap, new_cap).ratio()
                        if old_cap and new_cap else 0.0)
-            # 图注完全相同/高度相似，即使换了板也视为同一张图（保留较早的）
-            if old_cap and new_cap and (old_cap == new_cap or cap_sim >= 0.75):
+            # 图注只能辅助判重，不能把“同名但不同内容”的曲线误删。
+            visual_match = (th is not None and thumbs.get(id(old)) is not None
+                            and float(np.abs(th - thumbs[id(old)]).mean()) <= 10.0)
+            if visual_match and old_cap and new_cap and (old_cap == new_cap or cap_sim >= 0.75):
                 dup = j
                 break
-            if same_board and (old_cap == new_cap or cap_sim >= 0.45):
+            if visual_match and same_board and (old_cap == new_cap or cap_sim >= 0.45):
                 dup = j
                 break
             # 同一块板上，一个框包含另一个框 = 同一张图的不同裁法
@@ -344,7 +346,7 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
                     float(np.abs(th - thumbs[id(old)]).mean()) <= 10.0:
                 dup = j
                 break
-            if h is not None and hashes.get(id(old)) is not None:
+            if visual_match and h is not None and hashes.get(id(old)) is not None:
                 if bin(h ^ hashes[id(old)]).count("1") <= DUP_HAMMING:
                     dup = j
                     break

@@ -154,6 +154,16 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             except OSError:
                 pass
     src = tex.read_text(encoding="utf-8")
+    # Repair repeated plain-table column mismatches without deleting any cells.
+    import importlib.util
+    helper = Path(__file__).resolve().parents[1] / "06_json_to_tex" / "table_safety.py"
+    spec = importlib.util.spec_from_file_location("_table_safety", helper)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    repaired = module.repair_tabular_columns(src)
+    if repaired != src:
+        src = repaired
+        tex.write_text(src, encoding="utf-8")
     healed: list[int] = []
     last_out = ""
     # 先只用本地宏包缓存编译：tectonic 默认每次都联网核对宏包索引，经代理时实测在
@@ -176,9 +186,14 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             return 2, None, "启动失败：%s" % exc
         last_out = ((r.stdout or "") + (r.stderr or "")).strip()
         pdf = outdir / (tex.stem + ".pdf")
-        if r.returncode != 0 and not online and not _bad_lines(last_out):
-            online = True          # 不是源码错误 → 多半是缓存里缺宏包/字体
+        resource_error = any(token in last_out.lower() for token in (
+            "not loadable", "tfm", "font not found", "file not found",
+            "failed to download", "could not resolve", "network"))
+        if r.returncode != 0 and not online and (resource_error or not _bad_lines(last_out)):
+            online = True          # 缺字体也带源码行号；先补资源，不可注释正文
             continue
+        if r.returncode != 0 and resource_error:
+            break                  # 资源仍不可用：失败退出，不删内容
         if r.returncode == 0 and pdf.is_file():
             if healed:
                 print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
