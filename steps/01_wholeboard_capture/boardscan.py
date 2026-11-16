@@ -86,6 +86,34 @@ def calibrate(video: str, det, k: int = 12) -> dict:
         if a > 0.02 * H * W:
             rois.append([int(x), int(y), int(x + w), int(y + h)])
     rois.sort()
+    if not rois:
+        # 兜底：板面颜色学到了，但投票块都不到 2%（data/3/2 实测：纯 PPT 录屏课
+        # 检测器只认出录播画面右栏「教室照片」里的小幕布，0.8%×2；左侧 75% 的
+        # PPT 白屏不被当 projection screen）。先按列亮度断崖把右侧静态照片栏裁掉
+        # ——照片样本的 Lab 带宽极宽（实测 mad L=102，任何亮度都算板面），带着它
+        # colp 裁边失效、slot 混入 25% 静态照片，slide 翻页的直方图距离被稀释到
+        # 阈值以下（data/3/2 的 18~56 分钟因此整段没出页）。裁完后板面颜色在新
+        # ROI 内用低纹理像素重算。无断崖（纯板书课检测器失效）才退回整幅。
+        col = np.mean([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames], axis=0).mean(axis=0)
+        bx0, bx1 = int(W * 0.60), int(W * 0.85)
+        best_bx, best_drop = None, -1e9
+        for bx in range(bx0, bx1):
+            drop = float(col[max(0, bx - 5):bx].mean() - col[bx:].mean())
+            if drop > best_drop:
+                best_drop, best_bx = drop, bx
+        if best_drop > 40:
+            rois = [[0, 0, best_bx, H]]
+            sel2 = np.concatenate([
+                cv2.cvtColor(f, cv2.COLOR_BGR2LAB)[:H, :best_bx][
+                    cv2.morphologyEx(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY),
+                                     cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8))[:H, :best_bx] < 12]
+                for f in frames], axis=0)
+            if len(sel2):
+                P2 = sel2[::40].astype(np.float32)
+                med = np.median(P2, 0)
+                mad = np.median(np.abs(P2 - med), 0) * 1.4826
+        else:
+            rois = [[0, 0, W, H]]
     return {"med": med.tolist(), "mad": mad.tolist(), "rois": rois, "size": [W, H],
             "fps": fps, "n_frames": n}
 
@@ -441,7 +469,17 @@ def slide_pages(slot: dict, sc: dict) -> list[dict]:
         hist.append(h / max(1.0, h.sum()))
     dist = np.zeros(n, np.float64)
     for i in range(1, n):
-        dist[i] = 1.0 - np.minimum(hist[i], hist[i - 1]).sum()
+        d_hist = 1.0 - np.minimum(hist[i], hist[i - 1]).sum()
+        # 纯文字白底 PPT 页间灰度直方图几乎不动（data/3/2 的 18~56 分钟整段
+        # dist<0.15，25 次翻页全漏）。补两路「内容网格」信号：翻页的本质是
+        # 旧内容消失（missing，data/3/2 翻页实测 0.5+，动画/书写 ≈0）或整页
+        # 大幅重组（Jaccard≥0.55，覆盖「新页包含旧页」的展开式翻页；阈值卡
+        # 在 data/3/1 动画步进分布之上——0.2~0.5 的小步进不能当翻页，否则
+        # data/3/1 实测 46 板会碎成 79 页）。dark 在粗扫时已剔除遮挡。
+        missing = float((dark[i - 1] & ~dark[i]).sum()) / max(1, int(dark[i - 1].sum()))
+        u = dark[i] | dark[i - 1]
+        d_grid = float((dark[i] ^ dark[i - 1]).sum()) / max(1, int(u.sum()))
+        dist[i] = max(d_hist, missing, d_grid if d_grid >= 0.55 else 0.0)
 
     # 大幅变化后下一帧恢复稳定才算翻页，避免镜头抖动/单帧噪声触发。
     bounds = [0]
@@ -470,6 +508,12 @@ def slide_pages(slot: dict, sc: dict) -> list[dict]:
             changed = float((pa ^ pb).sum()) / max(1, int(pa.sum()), int(pb.sum()))
             missing = float((pa & ~pb).sum()) / max(1, int(pa.sum()))
             if missing <= 0.03 or changed <= SLIDE_MERGE_CHANGE:
+                # 图像取最后状态，但**时间起点保留前一段的**：新页包含旧页全部
+                # 内容时（data/3/2 的 4783-5111s 推导页 → 5112s 展开页），整段
+                # 替换会把旧页几分钟的讲解窗口整个丢掉——⑤ 互证按板窗口对齐
+                # 语音，窗口没了这段板书就全没了。
+                page["i0"] = prev["i0"]
+                page["t0"] = prev["t0"]
                 pages[-1] = page
                 continue
         pages.append(page)
@@ -880,6 +924,24 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
             box = classroom_board_bbox(p, sc, cal, A)
             if box is not None:
                 p["rect"] = box
+            # 空黑板（整段平均墨迹 < MIN_PAGE_CELLS）不是内容。PPT 课里这种段多半
+            # 是老师切了全屏课件或过渡画面（drop≈0 被判教室）：黑板上没有字，但
+            # 课件有——有亮底大块就按 slide 取课件页，否则整页丢弃，别让空板/假板
+            # 流到 OCR 和写稿（data/3/2 实测 4 段假板条墨迹为 0；真板书段 100+ 格，
+            # data/3/1 的教室黑板全部有字，不受影响）。
+            dark_seg = sc.get("dark")
+            if ppt_video and dark_seg is not None:
+                x0, y0, x1, y1 = p["rect"]
+                ink = float((dark_seg[p["i0"]:p["i1"], y0 // GRID:-(-y1 // GRID),
+                                       x0 // GRID:-(-x1 // GRID)] >= INK_STRONG)
+                            .mean(axis=0).sum())
+                if ink < MIN_PAGE_CELLS:
+                    box2 = slide_bbox(p, sc, cal)
+                    if box2 is not None:
+                        p["rect"] = box2
+                        p["mode"] = "ppt"
+                        out.append(p)
+                    continue
             # 全教室录像里亮着的投影幕不是黑板：裁剪区里深色像素太少就丢掉
             gray = sc.get("gray")
             if gray is not None and p["i1"] < len(gray):
