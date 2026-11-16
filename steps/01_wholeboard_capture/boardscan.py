@@ -495,7 +495,17 @@ def slide_pages(slot: dict, sc: dict) -> list[dict]:
         pick = b - 1
         content = int(dark[pick].sum())
         if content < MIN_PAGE_CELLS:
-            continue
+            # 翻页瞬间旧页已撤、新页未显（data/3/4 实测 pick 帧 dark=0，整页
+            # 6 分钟讲解因此丢失）。本页时段里总有内容放完的稳定帧：取 dark
+            # 最多的帧；整段都没内容才算空页。范围必须限在本页对 [a, b) 内，
+            # 否则会选到别的页的帧、产生 i1 < i0 的乱序页。
+            seg = dark[a:b]
+            alt = a + int(np.argmax(seg.sum(axis=(1, 2))) if seg.ndim == 3
+                          else np.argmax(seg.sum(axis=1)))
+            if int(dark[alt].sum()) < MIN_PAGE_CELLS:
+                continue
+            pick = alt
+            content = int(dark[pick].sum())
         sig = dark[pick]
         page = {"roi": slot["roi"], "band": slot["band"], "rect": slot["rect"],
                 "i0": slot["i0"] + a, "i1": slot["i0"] + pick,
@@ -771,9 +781,14 @@ def slide_bbox(page: dict, sc: dict, cal: dict) -> list[int] | None:
             boundary = bx
             break
     x_end = ((boundary + pad) if boundary is not None else (x + w + pad)) * GRID
-    return [int(max(0, (x - pad) * GRID)), int(max(0, (y - pad) * GRID)),
-            int(min(gray.shape[2] * GRID, x_end)),
-            int(min(gray.shape[1] * GRID, (y + h + pad) * GRID))]
+    box = [int(max(0, (x - pad) * GRID)), int(max(0, (y - pad) * GRID)),
+           int(min(gray.shape[2] * GRID, x_end)),
+           int(min(gray.shape[1] * GRID, (y + h + pad) * GRID))]
+    # 深色列搜索可能落到亮块左侧（右侧窄栏帧上实测），框会变成 x1 <= x0——
+    # 这样的框渲染出来是空图，直接报失败让调用方丢页。
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    return box
 
 
 def classroom_board_bbox(page: dict, sc: dict, cal: dict,
@@ -942,12 +957,20 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
                         p["mode"] = "ppt"
                         out.append(p)
                     continue
-            # 全教室录像里亮着的投影幕不是黑板：裁剪区里深色像素太少就丢掉
+            # 全教室录像里亮着的投影幕不是黑板：裁剪区里深色像素太少就丢掉。
+            # PPT 课例外：这多半是老师切了全屏课件（drop≈0 被判教室、课件文字
+            # 多到空板判据不触发，data/3/4 实测一页 10 分钟推导被丢）——
+            # 有亮底大块就按 slide 取课件页，否则才丢。
             gray = sc.get("gray")
             if gray is not None and p["i1"] < len(gray):
                 x0, y0, x1, y1 = p["rect"]
                 sub = gray[p["i1"], y0 // GRID:-(-y1 // GRID), x0 // GRID:-(-x1 // GRID)]
                 if sub.size and float((sub < 150).mean()) < 0.45:
+                    box2 = slide_bbox(p, sc, cal) if ppt_video else None
+                    if box2 is not None:
+                        p["rect"] = box2
+                        p["mode"] = "ppt"
+                        out.append(p)
                     continue
             # 一条窄带（例如只有话筒/桌面）不是整板
             if (p["rect"][2] - p["rect"][0]) < 0.15 * 960 or \
@@ -1330,6 +1353,10 @@ def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
     views = [[i for i in v if i in frames] for v in views]
     ok = [k for k, v in enumerate(views) if v]
     pages, views = [pages[k] for k in ok], [views[k] for k in ok]
+    # rect 无序（x1<=x0 或 y1<=y0）的页渲染是空图，写盘会崩——直接丢
+    okr = [k for k, p in enumerate(pages)
+           if p["rect"][2] > p["rect"][0] and p["rect"][3] > p["rect"][1]]
+    pages, views = [pages[k] for k in okr], [views[k] for k in okr]
     rend = []
     feat = Feat(cal)
     scale = 1.0 / feat.s
