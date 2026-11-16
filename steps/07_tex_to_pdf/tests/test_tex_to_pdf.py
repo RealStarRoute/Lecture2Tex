@@ -57,3 +57,24 @@ class StructLineTest(unittest.TestCase):
         for ln in ("\\end{example}", "  \\begin{theorem}[Cauchy]", "\\end{document}"):
             self.assertTrue(T._STRUCT_LINE.match(ln), ln)
         self.assertFalse(T._STRUCT_LINE.match("设 $x$ \\end{example} 之后还有字"))
+
+
+class RescueDisplayTagsTest(unittest.TestCase):
+    def test_single_line_tag_rescued(self):
+        src = "$$N_1 \\sin \\theta = m_2 a_2. \\tag{1}$$"
+        out = T._rescue_display_tags(src)
+        self.assertEqual(out,
+                         "\\begin{equation}N_1 \\sin \\theta = m_2 a_2.\\tag{1}\\end{equation}")
+
+    def test_autohealed_tag_line_restored(self):
+        src = "% [autoheal] $$a_2 = \\frac{g}{2}. \\tag{3}$$"
+        out = T._rescue_display_tags(src)
+        self.assertEqual(out, "\\begin{equation}a_2 = \\frac{g}{2}.\\tag{3}\\end{equation}")
+
+    def test_plain_display_math_untouched(self):
+        src = "$$x = y.$$\n正常文字 $$z$$ 行内不匹配"
+        self.assertEqual(T._rescue_display_tags(src), src)
+
+    def test_multiline_tag_not_touched(self):
+        src = "$$a \\\\\n b \\tag{2}$$"
+        self.assertEqual(T._rescue_display_tags(src), src)

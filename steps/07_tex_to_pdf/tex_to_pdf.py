@@ -128,6 +128,38 @@ def _drop_empty_lists(src: str) -> str:
     return "\n".join(out)
 
 
+def _rescue_display_tags(src: str) -> str:
+    r"""把单行 ``$$…\tag{…}$$`` 换成 equation 环境。
+
+    amsmath 的 ``\tag`` 只在 equation/align 这类编号环境里合法，直接写在
+    ``$$…$$``（plain TeX 显示数学）里报 Undefined control sequence——autoheal
+    会把整条公式注释掉，一讲里 12 条推导公式就这样没了（data/3/7 实测，
+    data/3/5 丢 2 条）。``\tag`` 在 equation 环境里是合法的，换个定界符就能
+    无损保住全部公式与编号；多行公式不在此列（罕见，交给 autoheal 兜底）。
+    """
+    import re as _re
+
+    pat = _re.compile(r"^\$\$(.*)\\tag\{([^}]*)\}\$\$$")
+    healed_pat = _re.compile(r"^% \[autoheal\] (\$\$(.*)\\tag\{([^}]*)\}\$\$)$")
+    out = []
+    for ln in src.split("\n"):
+        s = ln.strip()
+        m = pat.match(s)
+        if m:
+            out.append("\\begin{equation}%s\\tag{%s}\\end{equation}"
+                       % (m.group(1).strip(), m.group(2).strip()))
+            continue
+        h = healed_pat.match(s)
+        if h:  # autoheal 已经注释掉的同类行：撤销注释并转换（根因已知且可修）
+            m2 = pat.match(h.group(1))
+            if m2:
+                out.append("\\begin{equation}%s\\tag{%s}\\end{equation}"
+                           % (m2.group(1).strip(), m2.group(2).strip()))
+                continue
+        out.append(ln)
+    return "\n".join(out)
+
+
 def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 keep_logs: bool = True, timeout: int = 600,
                 autoheal: bool = True, max_heal: int = 25) -> tuple[int, Path | None, str]:
@@ -164,6 +196,11 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
     if repaired != src:
         src = repaired
         tex.write_text(src, encoding="utf-8")
+    rescued = _rescue_display_tags(src)
+    if rescued != src:
+        src = rescued
+        tex.write_text(src, encoding="utf-8")
+        print("  🔧 $$…\\tag{}$$ → equation 环境（无损保留公式与编号）")
     healed: list[int] = []
     last_out = ""
     # 先只用本地宏包缓存编译：tectonic 默认每次都联网核对宏包索引，经代理时实测在
