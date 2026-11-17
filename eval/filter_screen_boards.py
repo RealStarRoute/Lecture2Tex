@@ -74,11 +74,28 @@ def lecture_has_green_board(lecture: Path) -> bool:
     return False
 
 
+def classify_page(cls_model, path: Path) -> tuple[str, float]:
+    """二分类：blackboard（保留）/ other（幕布、投屏、照片 → 删）。"""
+    r = cls_model.predict(str(path), imgsz=224, verbose=False)
+    probs = r[0].probs
+    return cls_model.names[probs.top1], float(probs.top1conf)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="过滤 boards/ 里的幕布/投屏假板页")
     ap.add_argument("lectures", nargs="+", help="讲目录（含 boards.json）")
     ap.add_argument("--apply", action="store_true", help="真删（默认只报告）")
+    ap.add_argument("--classifier", type=Path, default=None,
+                    help="黑板二分类模型（yolo11n-cls）。给定时，绿板保护跳过的讲次"
+                         "改用分类器逐页判定（blackboard 保留 / other 删）")
+    ap.add_argument("--cls-conf", type=float, default=0.75,
+                    help="分类器判定 other 的最低置信度（低于它保守保留）")
     args = ap.parse_args(argv)
+
+    cls_model = None
+    if args.classifier:
+        from ultralytics import YOLO
+        cls_model = YOLO(str(args.classifier))
 
     total_rm = 0
     for lec in args.lectures:
@@ -89,7 +106,33 @@ def main(argv=None) -> int:
             continue
         d = json.loads(bp.read_text(encoding="utf-8"))
         if not lecture_has_green_board(lecture):
-            print(f"[skip] {lecture}: 未检出 ≥2 页绿板（黑板可能非绿色，保守不删）")
+            if cls_model is None:
+                print(f"[skip] {lecture}: 未检出 ≥2 页绿板（黑板可能非绿色，保守不删）")
+                continue
+            # 黑蓝黑板讲次：颜色不可分，改用二分类器逐页判定
+            keep, rm = [], []
+            for b in d.get("boards", []):
+                if b.get("mode") != "classroom":
+                    keep.append(b)
+                    continue
+                label, conf = classify_page(cls_model, lecture / b["image"])
+                if label == "other" and conf >= args.cls_conf:
+                    rm.append(b)
+                else:
+                    keep.append(b)
+            print(f"[cls]  {lecture}: {len(rm)} 页 -> {[b['stem'] for b in rm]}")
+            if rm and args.apply:
+                for b in rm:
+                    png = lecture / b["image"]
+                    ocr = lecture / "board_ocr" / f"{b['stem']}.board_ocr.json"
+                    if png.is_file():
+                        png.unlink()
+                    if ocr.is_file():
+                        ocr.unlink()
+                d["boards"] = keep
+                bp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+                print(f"       已删除图/OCR 并更新 boards.json（{len(keep)} 板保留）")
+            total_rm += len(rm)
             continue
         keep, rm = [], []
         for b in d.get("boards", []):
