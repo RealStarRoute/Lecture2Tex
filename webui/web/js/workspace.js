@@ -157,6 +157,60 @@ function selectFile(fullpath, el){
 function pickFile(){ if(browseSel){ $('mediaPath').value=browseSel; closeModal('mBrowse'); } }
 function closeModal(id){$(id).classList.remove('open')}
 
+/* ---------------- upload（本机文件 → 服务器） ---------------- */
+const UP_MEDIA_EXTS=['mp4','mkv','ts','flv','avi','mov','wmv','webm','m4v','mpg','mpeg','3gp','rmvb','rm','vob','m2ts','mts','mp3','wav','m4a','aac','flac','ogg','opus','wma'];
+let upXHR=null;
+function upMediaOk(name){const m=name.match(/\.([^.]+)$/);return !!m&&UP_MEDIA_EXTS.includes(m[1].toLowerCase())}
+function pickLocalFile(){ if(!upXHR) $('fileInput').click() }
+function cancelUpload(){ if(upXHR) upXHR.abort() }
+function uploadFile(file){
+  if(upXHR) return toast('已有上传在进行中',false);
+  if(!upMediaOk(file.name)) return toast('不支持的文件类型：'+file.name,false);
+  const x=new XMLHttpRequest(), t0=Date.now();
+  upXHR=x;
+  $('upRow').style.display='block'; $('upBar').style.width='0%';
+  $('upText').textContent=`上传中：${file.name}（${fmtSize(file.size)}）`;
+  x.open('POST','/api/upload');
+  x.responseType='json';
+  x.upload.onprogress=e=>{
+    if(!e.lengthComputable)return;
+    const pct=Math.round(e.loaded/e.total*100), el=(Date.now()-t0)/1000;
+    const sp=el>0?e.loaded/el:0, remain=sp>0?(e.total-e.loaded)/sp:0;
+    $('upBar').style.width=pct+'%';
+    $('upText').textContent=`上传中 ${pct}% · ${fmtSize(e.loaded)}/${fmtSize(e.total)} · ${fmtSize(sp)}/s${remain?' · 剩余约 '+fmtRemain(remain):''}`;
+  };
+  x.onload=()=>{
+    const r=x.response;
+    if(x.status===200&&r&&r.path){
+      $('upBar').style.width='100%';
+      $('upText').textContent=`已上传：${r.name}（${fmtSize(r.size)}），点“开始”建任务`;
+      $('mediaPath').value=r.path;
+      toast('上传完成，可以开始任务');
+    }else{
+      const msg=(r&&r.error)||('HTTP '+x.status);
+      $('upText').textContent='上传失败：'+msg;
+      toast('上传失败：'+msg,false);
+    }
+  };
+  x.onerror=()=>{ $('upText').textContent='上传失败：网络中断'; toast('上传失败：网络中断',false) };
+  x.onabort=()=>{ $('upRow').style.display='none'; toast('已取消上传',false) };
+  x.addEventListener('loadend',()=>{ if(upXHR===x) upXHR=null });
+  const fd=new FormData();
+  fd.append('file',file,file.name);
+  x.send(fd);
+}
+function setupUpload(){
+  const z=$('dropZone'), fi=$('fileInput');
+  z.addEventListener('click',()=>pickLocalFile());
+  fi.addEventListener('change',e=>{ const f=e.target.files[0]; if(f) uploadFile(f); e.target.value=''; });
+  ['dragenter','dragover'].forEach(ev=>z.addEventListener(ev,e=>{e.preventDefault();z.classList.add('drag')}));
+  ['dragleave','drop'].forEach(ev=>z.addEventListener(ev,e=>{e.preventDefault();z.classList.remove('drag')}));
+  z.addEventListener('drop',e=>{ const f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0]; if(f) uploadFile(f) });
+  // 拖拽没对准上传区时，别让浏览器直接打开本地文件
+  ['dragover','drop'].forEach(ev=>window.addEventListener(ev,e=>e.preventDefault()));
+  $('btnUpCancel').addEventListener('click',cancelUpload);
+}
+
 /* ---------------- jobs ---------------- */
 function catColor(name){
   if(!name) return {bg:'#eef0f3',fg:'#7a8494'};
@@ -421,6 +475,7 @@ async function deleteJob(){
 }
 
 /* ---------------- boot ---------------- */
+setupUpload();
 loadSys().catch(()=>{});
 refreshJobs().then(()=>{ if(JOBS.length&&!CUR) selectJob(JOBS[0].id); });
 setInterval(refreshJobs,2500);

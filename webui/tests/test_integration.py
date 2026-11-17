@@ -4,6 +4,8 @@
 """
 import http.client
 import json
+import os
+from unittest.mock import patch
 import sys
 import tempfile
 import threading
@@ -150,6 +152,13 @@ class CrossSiteTest(unittest.TestCase):
         st, _ = self._req("GET", "/api/jobs", headers={
             "Host": host, "Origin": f"http://{host}"})
         self.assertEqual(st, 200)
+
+    def test_public_origin_requires_exact_allowlist(self):
+        with patch.dict(os.environ, {"VIDSUM_PUBLIC_ORIGIN": "https://team.example.com"}):
+            st, _ = self._req("GET", "/api/jobs", headers={"Origin": "https://team.example.com"})
+            self.assertEqual(st, 200)
+            st, _ = self._req("GET", "/api/jobs", headers={"Origin": "https://other.example.com"})
+            self.assertEqual(st, 403)
 
     def test_foreign_origin_rejected(self):
         st, _ = self._req("POST", "/api/config", body=b'{"llm":{"base_url":"http://evil"}}',

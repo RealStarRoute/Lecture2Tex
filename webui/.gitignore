@@ -3,6 +3,7 @@ config.json
 
 # ---- 运行产物（个人音视频与转写数据）----
 outputs/
+uploads/
 
 # ---- Python ----
 __pycache__/

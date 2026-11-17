@@ -38,7 +38,17 @@
   <section>
     <div class="card">
       <h2>新建任务</h2>
-      <label>音视频文件路径</label>
+      <div id="dropZone" class="dropzone" title="点击选择本机的音视频文件">
+        <div>📤 <b>拖拽音视频文件到此处</b>，或点击选择</div>
+        <div class="hint">上传到服务器后自动填入下方路径 · mp4 / mkv / ts / mov / mp3 等</div>
+      </div>
+      <input type="file" id="fileInput" hidden
+             accept=".mp4,.mkv,.ts,.flv,.avi,.mov,.wmv,.webm,.m4v,.mpg,.mpeg,.3gp,.rmvb,.rm,.vob,.m2ts,.mts,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma">
+      <div class="progwrap" id="upRow" style="display:none">
+        <div class="progbar"><i id="upBar"></i></div>
+        <div class="stageinfo"><span id="upText"></span><button id="btnUpCancel" style="padding:1px 10px;font-size:12px">取消</button></div>
+      </div>
+      <label>或使用服务器上的文件路径</label>
       <div class="row">
         <input id="mediaPath" class="grow" placeholder="/home/.../video.mp4 或 .ts" spellcheck="false">
         <button onclick="openBrowser()">浏览</button>

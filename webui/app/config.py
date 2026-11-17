@@ -35,6 +35,11 @@ DEFAULTS = {
         "max_workers": 2,
     },
     "outputs_dir": "outputs",
+    "upload": {
+        "max_gb": 20,            # 上传文件大小上限（GB）
+        "max_bytes": 0,          # 精确字节上限，>0 时优先于 max_gb（测试用）
+        "dir": "uploads",        # 上传落盘目录（相对 webui/）
+    },
 }
 
 
@@ -114,6 +119,21 @@ def default_backend() -> str:
 def outputs_dir(cfg: dict) -> Path:
     p = Path(cfg.get("outputs_dir") or "outputs")
     return p if p.is_absolute() else (ROOT / p)
+
+
+def uploads_dir(cfg: dict) -> Path:
+    p = Path(cfg.get("upload", {}).get("dir") or "uploads")
+    return p if p.is_absolute() else (ROOT / p)
+
+
+def upload_max_bytes(cfg: dict) -> int:
+    up = cfg.get("upload") or {}
+    try:
+        if int(up.get("max_bytes") or 0) > 0:
+            return int(up["max_bytes"])
+        return int(float(up.get("max_gb") or 20) * (1 << 30))
+    except (TypeError, ValueError):
+        return 20 << 30
 
 
 def mask_key(key: str) -> str:

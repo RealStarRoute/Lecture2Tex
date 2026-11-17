@@ -10,7 +10,7 @@
 - 📝 产出：`transcript.srt` 字幕、`transcript.txt` 带时间戳全文、`transcript.json`
 - 🤖 GLM-5.3-Flash 总结：长转写稿自动分块（map）→ 汇总（reduce），支持并发、失败重试
 - ⏸ 断点续传：转写/分块摘要落盘缓存，失败或重启后可"从断点继续"，不重复烧 API
-- 🖥 网页界面：目录浏览选文件、实时进度与日志、结果在线预览（Markdown 渲染）与下载
+- 🖥 网页界面：上传本机音视频或目录浏览选文件、实时进度与日志、结果在线预览（Markdown 渲染）与下载
 
 ## 在 Lecture2Tex 仓库里（2026-11 并入）
 
@@ -30,8 +30,13 @@ VidSum 作为 `webui/` 并入讲义项目（`git subtree`，保留原提交历�
 - **总结可以离线**：⚙ 设置 → 「总结用的大模型」选 **本地 Qwen3-8B**，用仓库约定的
   `~/llm` llama-server（与 `run.sh` 同一套参数，端口 8080）；没在跑会自动拉起、用完关掉，
   不需要 API Key。选「智谱 GLM」时讲稿会发到智谱——**带版权的课程内容请用本地模型**。
+- **上传本机视频**：工作台「新建任务」支持拖拽 / 点击选择本机音视频文件，
+  `POST /api/upload` 流式 multipart 落盘到 `webui/uploads/`（几十 GB 也不占内存），
+  成功后自动填入路径，再点「开始」建任务；上限默认 20 GB（`config.json` 的
+  `upload.max_gb` 可调），扩展名白名单与任务侧一致，断连/超时会清掉半截临时文件。
 - **安全**：只接受本机同源页面的请求（校验 Host / Origin / Sec-Fetch-Site，POST 只收
-  `application/json`），防止别的网页借浏览器改设置、把 API Key 和讲稿转发出去；
+  `application/json`——唯一例外是 `/api/upload` 的 multipart，same-origin 检查照常生效），
+  防止别的网页借浏览器改设置、把 API Key 和讲稿转发出去；
   文件名、模型回复写进页面前转义；公式渲染的 LaTeX 禁 shell-escape、只许读写工作目录。
 - Python 解释器优先用 `~/venvs/scinote`（与主流水线同一个）。`run.sh` 为 whisper 注入的
   CUDA 库路径不会带进主流水线（各步在不同 venv，混用 cuDNN 会让 Qwen3-ASR 报
@@ -206,3 +211,5 @@ webui/
 打开 WebUI 后登录，也可点击“创建账号”注册。用户名为 3–32 位字母、数字或下划线，密码为 8–128 位。页面右上角显示当前账号并可退出。
 
 账号和会话保存在本机 `webui/data/auth.sqlite3`，密码使用 scrypt 哈希，会话有效期为 7 天，退出后立即失效。业务接口、文件下载和诊断页要求登录。当前账号共用现有课程和任务数据。
+
+使用反向代理分享时，可通过环境变量 `VIDSUM_PUBLIC_ORIGIN=https://你的域名` 精确允许该站点来源。代理须将上游 Host 设为本地监听地址。

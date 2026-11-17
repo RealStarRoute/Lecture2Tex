@@ -9,6 +9,7 @@ import argparse
 import ipaddress
 import json
 import mimetypes
+import os
 import re
 import socket
 import sys
@@ -21,6 +22,7 @@ from app import config as cfgmod
 from app import jobs as jobsmod
 from app import auth
 from app import pipeline
+from app import upload as uploadmod
 from app import readonly as readonlymod
 from app import plans as plansmod
 from app import knowledge as knowledgemod
@@ -168,6 +170,7 @@ def _local_host(host: str) -> bool:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "VidSum/1.0"
+    timeout = 120   # socket 空闲超时：卡死的上传/挂死的连接不再永久占用线程（逐次 recv 计时）
 
     # ---------------------------------------------------------- plumbing --
     def log_message(self, fmt, *args):  # 静默默认访问日志
@@ -217,18 +220,28 @@ class Handler(BaseHTTPRequestHandler):
             return False
         origin = self.headers.get("Origin")
         if origin:
+            public_origin = os.environ.get("VIDSUM_PUBLIC_ORIGIN", "").rstrip("/")
+            if public_origin and origin == public_origin:
+                return True
             o = urllib.parse.urlparse(origin)
             return _local_host(o.hostname or "") and \
                 o.port == self.server.server_address[1]
         return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
+
+    def _is_upload(self) -> bool:
+        """POST /api/upload 且 multipart：全站唯一允许的非 JSON 请求体。"""
+        return (self.path.split("?", 1)[0] == "/api/upload"
+                and "multipart/form-data" in (self.headers.get("Content-Type") or "").lower())
 
     def _route(self, method: str):
         try:
             if not self._same_origin():
                 return self._json({"error": "拒绝跨站请求"}, 403)
             if method == "POST" and self.headers.get("Content-Length", "0") not in ("", "0") \
-                    and "application/json" not in (self.headers.get("Content-Type") or ""):
-                # text/plain 的跨站 POST 不触发 CORS 预检，这里一并挡掉
+                    and "application/json" not in (self.headers.get("Content-Type") or "") \
+                    and not self._is_upload():
+                # text/plain 的跨站 POST 不触发 CORS 预检，这里一并挡掉；
+                # /api/upload 的 multipart 是唯一例外（same-origin 已在上面检查过）
                 return self._json({"error": "只接受 application/json"}, 415)
             self._dispatch(method)
         except (BrokenPipeError, ConnectionResetError):
@@ -566,6 +579,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(api_browse(cfg, q.get("path", "")))
                 except Exception as e:
                     return self._json({"error": str(e)}, 400)
+            if path == "/api/upload" and method == "POST":
+                try:
+                    info = uploadmod.save_stream(self, cfgmod.uploads_dir(cfg),
+                                                 cfgmod.upload_max_bytes(cfg))
+                    return self._json(info)
+                except uploadmod.UploadError as e:
+                    # 请求体可能没读完（413/415 提前拒绝），这条连接不能留着复用
+                    self.close_connection = True
+                    return self._json({"error": str(e)}, e.http_status)
             if path == "/api/jobs":
                 if method == "GET":
                     return self._json({"jobs": MGR.list()})
