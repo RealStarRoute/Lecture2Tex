@@ -138,6 +138,11 @@ class LlmClient:
             # llama-server 不需要、也不带 key。
             if self.config.api_key:
                 body["thinking"] = {"type": "disabled"}
+        reasoning_effort = os.environ.get("FUSE_LLM_REASONING_EFFORT")
+        if reasoning_effort:
+            body.pop("chat_template_kwargs", None)
+            body.pop("thinking", None)
+            body["reasoning_effort"] = reasoning_effort
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = "Bearer " + self.config.api_key
@@ -164,6 +169,12 @@ class LlmClient:
                     self.calls.append({"kind": "chat", "attempt": attempt,
                                        "system": system, "user": user,
                                        "response": content, "usage": u})
+                if os.environ.get("LECTURE_API_USAGE_LOG"):
+                    ocr_dir = str(HERE.parent / "03_ocr")
+                    if ocr_dir not in sys.path:
+                        sys.path.insert(0, ocr_dir)
+                    from api_base import record_api_usage
+                    record_api_usage(self.config.base_url, self.config.model, u, "fusion")
                 return content
             except (urllib.error.URLError, urllib.error.HTTPError, KeyError,
                     json.JSONDecodeError, TimeoutError, OSError) as exc:

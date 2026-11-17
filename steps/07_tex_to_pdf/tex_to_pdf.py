@@ -188,7 +188,7 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         pdf = outdir / (tex.stem + ".pdf")
         resource_error = any(token in last_out.lower() for token in (
             "not loadable", "tfm", "font not found", "file not found",
-            "failed to download", "could not resolve", "network"))
+            "failed to download", "could not resolve", "network", ".sty' not found"))
         if r.returncode != 0 and not online and (resource_error or not _bad_lines(last_out)):
             online = True          # 缺字体也带源码行号；先补资源，不可注释正文
             continue
@@ -244,7 +244,7 @@ def main(argv=None) -> int:
     print("  输出：%s" % outdir)
     rc, pdf, info = compile_tex(tex, outdir, args.engine,
                                 keep_logs=not args.no_logs,
-                                timeout=args.timeout)
+                                timeout=args.timeout, autoheal=False)
     if rc != 0:
         print("  ❌ 编译失败（退出码 %d）" % rc, file=sys.stderr)
         if info:

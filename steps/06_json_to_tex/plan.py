@@ -140,11 +140,18 @@ def build_prompt(board: list[dict], speech: list[dict]) -> str:
         sp.append("%s [%s] %s" % (_unit_id(str(b.get("src") or "")),
                                   _fmt_clock(b.get("t")),
                                   str(b.get("text") or "").strip()))
-    return (PLAN_USER.replace("{n_lines}", str(len(board)))
+    prompt = (PLAN_USER.replace("{n_lines}", str(len(board)))
             .replace("{n_boards}", str(len(groups)))
             .replace("{board}", "\n".join(rows))
             .replace("{n_units}", str(len(speech)))
             .replace("{speech}", "\n".join(sp)))
+    if len(board) > 500:
+        prompt += (
+            "\n本次材料较长，每节 lines 只列 1~8 条最具代表性的板书行编号。"
+            "其余板书由代码按时间补齐，不会丢弃。请不要逐行枚举所有编号，"
+            "不要输出 drop 列表。重点给出完整的 lecture_title、sections、title 和 start_unit。"
+        )
+    return prompt
 
 
 def _fingerprint(text: Any) -> str:
@@ -275,7 +282,10 @@ def validate(raw: Any, board: list[dict], speech: list[dict]
     # 擦了一半留下的重复行，丢掉；否则是真漏了，按时间补进讲话覆盖它的那一节
     # （没有时间就跟同板前一行走）。data/1 实测模型漏的 2 行都是重复行，
     # 原先按时间硬塞，结果「等价刻画」进了例题节、「eg④」进了 Cauchy 准则节。
-    kept_fp = [(_fingerprint(board[i].get("text")), i) for i in used]
+    # Large recordings use representative IDs and retain all omitted evidence.
+    kept_fp = [] if len(board) > 500 else [
+        (_fingerprint(board[i].get("text")), i) for i in used
+    ]
     missing: list[int] = []
     dropped: list[dict] = []
     for i in range(len(board)):

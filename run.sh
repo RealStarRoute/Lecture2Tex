@@ -303,20 +303,27 @@ run_ocr() {
 # 有现成 asr.json（whisper 已并行跑完）就直接带上讲话上下文。
 TWO_PASS=0
 [[ "$OCR_BACKEND" == "api" && "$ASR_BACKEND" == "qwen" ]] && ! skip 2 && TWO_PASS=1
+ASR_CTX=()
 asr_ctx() {
+  ASR_CTX=()
   if [[ "$OCR_BACKEND" == "api" && -f "$V/asr.json" && -f "$V/boards.json" ]]; then
-    echo --asr "$V/asr.json" --boards-json "$V/boards.json"
+    ASR_CTX=(--asr "$V/asr.json" --boards-json "$V/boards.json")
   fi
 }
 
 if ! skip 3; then
   if [[ "$TWO_PASS" == "1" ]]; then
     say "3/7 板级 OCR · 首轮（给 ASR 当上下文）"
-    run_ocr "$V/board_ocr_pass1" "$V/ocr.pass1.json"
+    if [[ "${OCR_PASS1_READY:-0}" == "1" && -s "$V/ocr.pass1.json" ]]; then
+      echo "  复用已校验的首轮 OCR"
+    else
+      run_ocr "$V/board_ocr_pass1" "$V/ocr.pass1.json"
+    fi
   else
     say "3/7 板级 OCR"
     # shellcheck disable=SC2046
-    run_ocr "$V/board_ocr" "$V/ocr.json" $(asr_ctx)
+    asr_ctx
+    run_ocr "$V/board_ocr" "$V/ocr.json" "${ASR_CTX[@]}"
   fi
 fi
 
@@ -349,7 +356,8 @@ fi
 if ! skip 3 && [[ "$TWO_PASS" == "1" ]]; then
   say "3/7 板级 OCR · 终稿（讲话上下文）"
   # shellcheck disable=SC2046
-  run_ocr "$V/board_ocr" "$V/ocr.json" $(asr_ctx)
+  asr_ctx
+  run_ocr "$V/board_ocr" "$V/ocr.json" "${ASR_CTX[@]}"
   # ③c 两轮读法在数学记号上不一致的行，看图（不给讲话）仲裁一次：终稿会把
   # 式子往讲话/常理上靠（n=N+2→N+1、上下极限写反），而下游写稿模型照抄。
   # ARBITRATE=0 关闭。
@@ -473,8 +481,11 @@ if ! skip 7; then
   "$PY" -u "$S/06_json_to_tex/json_to_tex.py" "$V" \
       --mark-mode "${MARK_MODE:-copy}" \
       --out "$V/notes.tex" "${TEX_ARGS[@]}" \
-      > "$V/logs/json_to_tex.log" 2>&1 || \
-      echo "⚠️ JSON to TeX 失败，notes.tex 可能不完整；详见 $V/logs/json_to_tex.log"
+      > "$V/logs/json_to_tex.log" 2>&1 || {
+        echo "⚠️ JSON to TeX 失败；详见 $V/logs/json_to_tex.log" >&2
+        tail -n 12 "$V/logs/json_to_tex.log" >&2
+        exit 1
+      }
   tail -6 "$V/logs/json_to_tex.log"
 fi
 
@@ -482,8 +493,11 @@ fi
 if ! skip 8; then
   say "7/7 TeX to PDF（本地编译）"
   "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$V/notes.tex" \
-      --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || \
-      echo "⚠️ PDF 编译失败；notes.tex 已生成，详见 $V/logs/tex_to_pdf.log"
+      --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {
+        echo "⚠️ PDF 编译失败；详见 $V/logs/tex_to_pdf.log" >&2
+        tail -n 12 "$V/logs/tex_to_pdf.log" >&2
+        exit 1
+      }
   tail -5 "$V/logs/tex_to_pdf.log"
 fi
 

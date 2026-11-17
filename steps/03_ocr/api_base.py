@@ -177,6 +177,25 @@ def _content_text(content: Any) -> str:
 _USAGE_LOCK = threading.Lock()
 
 
+
+def record_api_usage(base_url: str, model: str, usage: dict, stage: str) -> None:
+    """Append successful-call token accounting when a ledger is configured."""
+    destination = os.environ.get("LECTURE_API_USAGE_LOG")
+    if not destination:
+        return
+    record = {"time": time.time(), "base_url": base_url, "model": model,
+              "stage": stage, "usage": usage}
+    data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(descriptor, data)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        print("API usage ledger unavailable: %s" % type(exc).__name__)
+
+
 class APIClient:
     """OpenAI 兼容客户端：chat / 视觉 chat / batch 全生命周期。"""
 
@@ -274,6 +293,7 @@ class APIClient:
             self.usage["requests"] += 1
             self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
             self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+        record_api_usage(self.cfg["base_url"], model or self.cfg["model"], usage, "ocr-or-figure")
         return text, usage
 
     def chat_image(

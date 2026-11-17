@@ -234,6 +234,37 @@ _UNICODE_MATH = {"∞": r"\infty ", "×": r"\times ", "≤": r"\leq ", "≥": r"
                  "⇒": r"\Rightarrow ", "∀": r"\forall ", "∃": r"\exists ",
                  "ε": r"\varepsilon ", "δ": r"\delta ", "λ": r"\lambda "}
 
+_UNICODE_MATH.update({
+    "τ": r"\tau ", "σ": r"\sigma ", "Σ": r"\Sigma ",
+    "↔": r"\leftrightarrow ", "⇔": r"\Leftrightarrow ",
+})
+
+_UNICODE_MATH.update({
+    "α": r"\alpha ", "β": r"\beta ", "γ": r"\gamma ",
+    "θ": r"\theta ", "μ": r"\mu ", "ν": r"\nu ", "ξ": r"\xi ",
+    "π": r"\pi ", "ρ": r"\rho ", "φ": r"\varphi ", "ψ": r"\psi ",
+    "ω": r"\omega ", "Δ": r"\Delta ", "Γ": r"\Gamma ", "Π": r"\Pi ",
+    "Φ": r"\Phi ", "Ψ": r"\Psi ", "Ω": r"\Omega ", "Λ": r"\Lambda ",
+    "∮": r"\oint ", "∴": r"\therefore ", "⋯": r"\cdots ", "★": r"\bigstar ",
+    "ℝ": r"\mathbb{R}", "ℂ": r"\mathbb{C}", "ℕ": r"\mathbb{N}",
+    "ℚ": r"\mathbb{Q}", "ℤ": r"\mathbb{Z}",
+})
+
+_UNICODE_MATH["∬"] = r"\iint "
+
+_UNICODE_MATH.update({
+    "⇨": r"\Rightarrow ", "⊂": r"\subset ", "⊃": r"\supset ",
+    "⊆": r"\subseteq ", "⊇": r"\supseteq ", "∉": r"\notin ",
+    "∅": r"\varnothing ", "∩": r"\cap ", "∪": r"\cup ",
+    "∏": r"\prod ", "⋮": r"\vdots ", "⋱": r"\ddots ",
+    "⊕": r"\oplus ", "⊗": r"\otimes ", "⊥": r"\perp ",
+    "∥": r"\parallel ", "≈": r"\approx ", "≡": r"\equiv ",
+    "η": r"\eta ", "ζ": r"\zeta ", "κ": r"\kappa ",
+    "χ": r"\chi ", "ι": r"\iota ", "υ": r"\upsilon ",
+    "≦": r"\leqq ", "≧": r"\geqq ", "≅": r"\cong ", "≊": r"\approxeq ", "⊊": r"\subsetneq ",
+    "∼": r"\sim ", "∘": r"\circ ", "∂": r"\partial ", "∇": r"\nabla ",
+})
+
 # ⚠️ 允许一层嵌套花括号：\text{证：设 \lim\limits_{n\to\infty}a_n} 这种
 #    数学在文字里的段（`_{…}`）必须先能整个匹配到，才谈得上清洗。
 _TEXT_SPAN = re.compile(r"\\text\{((?:[^{}]|\{[^{}]*\})*)\}")
@@ -258,6 +289,7 @@ def sanitize_region_latex(s: str) -> str:
 
     ⚠️ 清洗**不保证**能编译（模型伪影无穷无尽），row_tex 里还有编译验证兜底。
     """
+    s = fix_glyphs(s)
     s = s.replace("\ufffd", "")
     while "$$" in s:
         s = s.replace("$$", "$", 1)
@@ -279,11 +311,23 @@ def sanitize_region_latex(s: str) -> str:
     s = re.sub(r"(\\[dt]?frac\{[^{}]*\})\s*\\\\\s*(?=\{)", r"\1", s)
     s = re.sub(r"\\(?:left|right)\s*\.", "", s)
     s = re.sub(r"\\(?:left|right)(?=[\s\\{}|()\[\].]|$)", "", s)
-    return s
+    # Chinese outside an existing text span needs a text font in math mode.
+    def wrap_cjk(chunk: str) -> str:
+        return re.sub(r"[\u4e00-\u9fff]+",
+                      lambda match: r"\text{" + match.group(0) + "}", chunk)
+
+    parts = []
+    start = 0
+    for match in _TEXT_SPAN.finditer(s):
+        parts.append(wrap_cjk(s[start:match.start()]))
+        parts.append(match.group(0))
+        start = match.end()
+    parts.append(wrap_cjk(s[start:]))
+    return "".join(parts)
 
 
 _MIN_DOC = r"""\documentclass[11pt]{ctexart}
-\usepackage{amsmath,amssymb}
+\usepackage{amsmath,amssymb,mathdots,adjustbox}
 \begin{document}
 %s
 \end{document}
@@ -304,7 +348,9 @@ def _compile_ok(tectonic: str, text: str) -> bool:
                                capture_output=True, timeout=60)
         except Exception:
             return False
-        return p.returncode == 0 and (out / "r.pdf").exists()
+        output = (p.stdout or b"") + (p.stderr or b"")
+        missing_glyph = b"Missing character" in output or b"could not represent character" in output
+        return p.returncode == 0 and (out / "r.pdf").exists() and not missing_glyph
 
 
 _TECTONIC: str | None = None
@@ -454,7 +500,7 @@ def collect_notation(sections: list[dict], top: int = 40) -> list[dict]:
 
 # ⚠️ 用 ASCII 括号：全角括号（U+FF08/FF09）在数学/等宽字体里也没有字形。
 _CIRCLED = str.maketrans({c: "(%d)" % i
-                          for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩", 1)})
+                          for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳", 1)})
 
 # ASR/OCR 偶尔混进韩文、日文假名等——这套字体渲染不了，PDF 里是空白方块。
 _UNSUPPORTED = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f"
@@ -467,7 +513,29 @@ def fix_glyphs(tex: str) -> str:
     实测：``lmroman10`` 不含 U+2460（①②③…），PDF 里会渲染成方框（用户截图里
     的 ``￿``）——板书 OCR 极常用圈号编号，不换就是一片方框。
     """
-    t = (tex or "").translate(_CIRCLED)
+    # JSON strings can decode TeX \\beta and \\frac as control escapes.
+    t = (tex or "").replace(chr(8), r"\b").replace(chr(12), r"\f")
+    t = t.replace(chr(11), r"\v").translate(_CIRCLED)
+    for start, alphabet in ((0x24B6, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+                            (0x24D0, "abcdefghijklmnopqrstuvwxyz")):
+        for offset, letter in enumerate(alphabet):
+            t = t.replace(chr(start + offset), "(" + letter + ")")
+    t = t.translate(str.maketrans({
+        "⎛": "(", "⎜": "|", "⎝": "(", "⎞": ")",
+        "⎟": "|", "⎠": ")", "⎡": "[", "⎢": "|",
+        "⎣": "[", "⎤": "]", "⎥": "|", "⎦": "]",
+    }))
+    t = t.translate(str.maketrans({"（": "(", "）": ")", "；": ";", "採": "采", "☆": r"\ensuremath{\star}", "ℓ": r"\ensuremath{\ell}", "Ṽ": r"\ensuremath{\tilde{V}}", "𝕂": r"\ensuremath{\mathbb{K}}", "↦": r"\ensuremath{\mapsto}", "⊙": r"\ensuremath{\odot}", "∠": r"\ensuremath{\angle}", "⊖": r"\ensuremath{\ominus}", "⇐": r"\ensuremath{\Leftarrow}", "⇑": r"\ensuremath{\Uparrow}", "嘅": "[U+5605]", "㑇": "[U+3447]"}))
+    for glyph, value in zip("ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ",
+                            ("I", "II", "III", "IV", "V", "VI",
+                             "VII", "VIII", "IX", "X", "XI", "XII")):
+        t = t.replace(glyph, value)
+    for glyph, command in _UNICODE_MATH.items():
+        t = t.replace(glyph, r"\ensuremath{" + command.strip() + "}")
+    for glyph, value in zip("₀₁₂₃₄₅₆₇₈₉ₙₖᵢₘ₊₋ₐₑₕⱼₗₒₚᵣₛₜᵤᵥₓ₌₍₎", "0123456789nkim+-aehjloprstuvx=()"):
+        t = t.replace(glyph, r"\ensuremath{{}_{" + value + "}}")
+    for glyph, value in zip("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺⁼ⁿⁱᵀˢᵐ", "0123456789-+=niTsm"):
+        t = t.replace(glyph, r"\ensuremath{{}^{" + value + "}}")
     return _UNSUPPORTED.sub("", t)
 
 
@@ -620,6 +688,7 @@ def fit_width(tex: str) -> str:
     """
     def _box(body: str) -> str:
         body = body.strip()
+        body = re.sub(r"(?:\\\\\s*)+$", "", body)
         # ⚠️ 裸 `\\`（换行）在 $...$ 顶层会报 "There's no line here to end"，
         #    必须待在 array/matrix 之类的环境里。OCR 有些区域的多行体在清洗时
         #    丢了 array 外壳，这里补一层。
@@ -630,7 +699,7 @@ def fit_width(tex: str) -> str:
 
     def _bracket(m):
         body = m.group(1)
-        if "$$" in body or "\\[" in body or "$" in body:
+        if "$$" in body or "\\[" in body or "$" in body or r"\tag" in body:
             # 嵌套定界符、或体内本来就有行内数学（散文夹公式）——再包一层
             # $\displaystyle…$ 会变成嵌套 $，实测报 "Missing $ inserted"。
             return m.group(0)
@@ -638,13 +707,22 @@ def fit_width(tex: str) -> str:
 
     def _dollar(m):
         body = m.group(1)
-        if "\\[" in body or "$$" in body or "$" in body:
+        if "\\[" in body or "$$" in body or "$" in body or r"\tag" in body:
             return m.group(0)
         return _box(body)
 
-    out = re.sub(r"\\\[(.*?)\\\]", _bracket, tex, flags=re.S)
+    out = re.sub(r"(?<!\\)\\\[(.*?)\\\]", _bracket, tex, flags=re.S)
     out = re.sub(r"\$\$(.*?)\$\$", _dollar, out, flags=re.S)
     return out
+
+
+def _verified_ocrmix(text: str, verify: bool) -> str:
+    rendered = fix_glyphs(ocrmix_to_tex(text))
+    engine = _find_tectonic_cached() if verify else None
+    if engine and "\\" in text and not _compile_ok(engine, rendered):
+        return (r"\begin{quote}\small\ttfamily "
+                + fix_glyphs(_esc_flat(text)) + r"\end{quote}")
+    return rendered
 
 
 def _fuse_block_tex(b: dict, asr_mode: str = "quote",
@@ -659,8 +737,11 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     text = str(b.get("text") or "").strip()
     if not text:
         return ""
+    if verify_formulas and re.search(r"\\(?:begin|end)\{", text) and check_tex(text):
+        return (r"\begin{quote}\small\ttfamily "
+                + fix_glyphs(_esc_flat(text)) + r"\end{quote}")
     if kind == "text" and is_inline_mixed(text):
-        rendered = ocrmix_to_tex(text)
+        rendered = _verified_ocrmix(text, verify_formulas)
         env, name = _detect_env(b)
         if env:
             head = "\\begin{%s}" % env + ("[%s]" % _esc_text(name) if name else "")
@@ -697,6 +778,10 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         env, name = _detect_env(b)
         rendered = fit_width(
             split_long_rows(split_long_text_runs(fix_glyphs(rendered))))
+        engine = _find_tectonic_cached() if verify_formulas else None
+        if engine and not _compile_ok(engine, rendered):
+            return (r"\begin{quote}\small\ttfamily "
+                    + fix_glyphs(_esc_flat(text)) + r"\end{quote}")
         if env and rendered and "\\begin{quote}" not in rendered:
             # ⚠️ 环境名进的是【正文】的可选参数，`a_n` 这种下划线会触发
             #    "Missing $ inserted"（实测 notes.tex:250）。必须转义。
@@ -706,7 +791,7 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     if kind == "speech":
         if asr_mode == "comment":
             return "\n".join("% " + line for line in text.splitlines())
-        return r"\begin{quote}\small %s\end{quote}" % _esc_flat(fix_glyphs(text))
+        return r"\begin{quote}\small %s\end{quote}" % fix_glyphs(_esc_flat(text))
     if kind == "example":
         return r"\paragraph{例}\quad %s" % ocrmix_to_tex(text)
     if kind == "figure":
@@ -731,7 +816,7 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
             out += [r"\\[2pt]{\small %s}" % cap]
         out.append(r"\end{center}")
         return "\n".join(out)
-    return ocrmix_to_tex(text)
+    return _verified_ocrmix(text, verify_formulas)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -803,7 +888,7 @@ def tstamp(label: str, detail: str) -> str:
     会整行溢出（实测 data/1 的 20 处 Overfull 全出在「时间锚点：」这一行）。
     detail 里可能带板书原文（①②③），必须先过 fix_glyphs 换掉缺字形。
     """
-    return r"\tstamp{%s}{%s}\allowbreak" % (label, _esc_text(fix_glyphs(detail)))
+    return r"\tstamp{%s}{%s}\allowbreak" % (label, fix_glyphs(_esc_text(detail)))
 
 
 def section_time_line(sec: dict) -> str:

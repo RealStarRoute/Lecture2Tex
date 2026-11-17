@@ -263,6 +263,11 @@ def chat(api: str, model: str, system: str, user: str, *,
     #      不带                 → 97s / reasoning 3164 / 正文被挤短甚至为空 ❌
     #    DeepSeek-V4.1-Flash 的同类参数是 chat_template_kwargs.enable_thinking，
     #    那个网关**不认**（reasoning 照样拉满），所以这里两个都给。
+    reasoning_effort = os.environ.get("TIER2_REASONING_EFFORT")
+    if reasoning_effort:
+        _body.pop("chat_template_kwargs", None)
+        _body.pop("thinking", None)
+        _body["reasoning_effort"] = reasoning_effort
     body = json.dumps(_body).encode("utf-8")
     req = urllib.request.Request(
         api.rstrip("/") + "/chat/completions", data=body, headers=_headers)
@@ -281,6 +286,12 @@ def chat(api: str, model: str, system: str, user: str, *,
             content = d["choices"][0]["message"]["content"]
             if content is None:
                 raise RuntimeError("模型返回的 content 是 null")
+            if os.environ.get("LECTURE_API_USAGE_LOG"):
+                ocr_dir = str(ROOT / "steps" / "03_ocr")
+                if ocr_dir not in sys.path:
+                    sys.path.insert(0, ocr_dir)
+                from api_base import record_api_usage
+                record_api_usage(api, model, d.get("usage", {}), "plan-or-writing")
             return content, d.get("usage", {})
         except urllib.error.HTTPError as e:
             last = e
@@ -645,8 +656,6 @@ def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "copy") -> s
         depth = 0
         for ln, disp in zip(lines, in_display):
             st = ln.strip()
-            opening = st.startswith("\\begin{")
-            closing = st.startswith("\\end{")
             countable = not (disp or depth > 0 or not st or st.startswith("$$")
                              or st.startswith(_LINE_SKIP) or _looks_bare_latex(st))
             if countable:
@@ -656,10 +665,8 @@ def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "copy") -> s
                 out.append(" ".join(_mark(p.strip()) for p in parts))
             else:
                 out.append(ln)
-            if opening:
-                depth += 1
-            elif closing:
-                depth = max(0, depth - 1)
+            for action in re.findall(r"\\(begin|end)\{[^}]+\}", ln):
+                depth = max(0, depth + (1 if action == "begin" else -1))
         return out
 
     # 分母只数会被打标记的句子（原来把公式行、环境内部也数进去，
@@ -897,9 +904,71 @@ def _is_prose_block(raw: str) -> bool:
     return n_text >= 3 or (n_text >= 2 and raw.count("\n") >= 2)
 
 
+
+def wrap_bare_math_environments(text: str) -> str:
+    """Supply display delimiters for standalone matrices emitted outside math."""
+    lines = text.split("\n")
+    displays = display_math_mask(lines)
+    environment_depth = 0
+    wrapping = False
+    output = []
+    nested_math = {"matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix",
+                   "Vmatrix", "smallmatrix", "cases", "aligned", "array"}
+    for line, display in zip(lines, displays):
+        opening = re.match(r"\s*\\begin\{([^}]+)\}", line)
+        if (opening and opening.group(1) in nested_math
+                and environment_depth == 0 and not display):
+            output.append(r"\[")
+            wrapping = True
+        output.append(line)
+        for action, environment in re.findall(r"\\(begin|end)\{([^}]+)\}", line):
+            if environment in _MATH_ENVS:
+                environment_depth = max(
+                    0, environment_depth + (1 if action == "begin" else -1))
+        if wrapping and environment_depth == 0:
+            output.append(r"\]")
+            wrapping = False
+    return "\n".join(output)
+
+def normalize_dollar_displays(text: str) -> str:
+    """Use amsmath display delimiters so equation tags remain valid."""
+    pattern = r"(?ms)^[ \t]*\$\$(.*?)\$\$[ \t]*$"
+    return re.sub(pattern, lambda match: r"\[" + match.group(1) + r"\]", text)
+
+
+def balance_statement_environments(text: str) -> str:
+    """Repair mismatched theorem/proof closings without dropping content."""
+    stack: list[str] = []
+    pattern = re.compile(
+        r"\\(begin|end)\{(proof|example|proposition|theorem|lemma|corollary|definition|remark)\}"
+    )
+
+    def replace(match: re.Match) -> str:
+        action, name = match.groups()
+        if action == "begin":
+            stack.append(name)
+            return match.group(0)
+        if not stack:
+            return ""
+        if name not in stack:
+            return r"\end{" + stack.pop() + "}"
+        closing = []
+        while stack[-1] != name:
+            closing.append(r"\end{" + stack.pop() + "}")
+        stack.pop()
+        return "".join(closing) + match.group(0)
+
+    text = pattern.sub(replace, text)
+    closing = "".join(r"\end{" + name + "}" for name in reversed(stack))
+    if closing and r"\end{document}" in text:
+        return text.replace(r"\end{document}", closing + "\n" + r"\end{document}")
+    return text + closing
+
+
 def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
     """LLM 漏写的板书公式做确定性补录，避免最终笔记静默丢公式。"""
     missing: list[str] = []
+    seen: set[str] = set()
     body = _canon_tex(txt)
     for r in seg.get("lines", []):
         if not r.get("is_latex"):
@@ -908,8 +977,9 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
         if _is_prose_block(raw):
             continue
         core = _canon_tex(raw)
-        if core and core not in body:
+        if core and core not in body and core not in seen:
             missing.append(raw)
+            seen.add(core)
     if not missing:
         return txt, 0
     # 补录放在「本节小结」之前：挂在小结后面读起来像小结的一部分
@@ -1052,7 +1122,8 @@ def insert_figures(txt: str, figs: list[dict], base: Path) -> tuple[str, int]:
 # 组装
 # ═══════════════════════════════════════════════════════════════════════════
 PREAMBLE = r"""\documentclass[11pt]{ctexart}
-\usepackage{amsmath,amssymb,amsthm}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\DeclareMathOperator{\rank}{rank}
 \usepackage{geometry}
 \usepackage{graphicx}
 \usepackage{adjustbox}
@@ -1260,6 +1331,50 @@ def load_segments_fuse(fuse_path):
     return segs, asr, tier1, fuse
 
 
+def section_compiles(text: str, base: Path) -> bool:
+    """Validate a section with the same TeX engine and macros as the final PDF."""
+    import tempfile
+
+    base = base.resolve()
+    compiler_dir = str(ROOT / "steps" / "07_tex_to_pdf")
+    if compiler_dir not in sys.path:
+        sys.path.insert(0, compiler_dir)
+    from tex_to_pdf import compile_tex
+
+    header = PREAMBLE % {
+        "title": "Section validation",
+        "author": "",
+        "provenance": "",
+        "ts_macros": TS_MACROS,
+    }
+    packages = r"\usepackage{mathdots}"
+    if r"\begin{tikzpicture}" in text:
+        packages += "\n" + r"\usepackage{tikz}"
+    header = header.replace(r"\begin{document}",
+                            packages + "\n" + r"\graphicspath{{../}}"
+                            + "\n" + r"\begin{document}", 1)
+    text = normalize_dollar_displays(fix_glyphs(text))
+    text = re.sub(r"(?:- *){100,}", " - - - ", text)
+    with tempfile.TemporaryDirectory(prefix=".tex-check-", dir=base) as temp:
+        directory = Path(temp)
+        target = directory / "section.tex"
+        target.write_text(header + "\n" + text + "\n" + r"\end{document}",
+                          encoding="utf-8")
+        result, _, information = compile_tex(target, directory / "build",
+                                             autoheal=False, timeout=120)
+        log_path = directory / "build" / "section.log"
+        log = log_path.read_text(errors="replace") if log_path.exists() else information
+        valid = result == 0 and "Missing character" not in log
+        if not valid:
+            import hashlib
+            identifier = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+            diagnostics = base / "logs" / "tex-validation"
+            diagnostics.mkdir(parents=True, exist_ok=True)
+            (diagnostics / (identifier + ".log")).write_text(log, encoding="utf-8")
+            (diagnostics / (identifier + ".tex")).write_bytes(target.read_bytes())
+        return valid
+
+
 def _fallback_section_tex(seg: dict, verify: bool = True) -> str:
     """API 失败时的确定性兜底：本节按 fuse 的块原样排出，不丢内容。
 
@@ -1344,6 +1459,8 @@ def main(argv=None) -> int:
         sys.path.insert(0, str(ROOT / "steps" / "03_ocr"))
         from api_base import load_api_config
         _cfg = load_api_config()
+        if _cfg.get("repair_formulas") is False:
+            args.no_repair_formulas = True
         args.api = str(_cfg["base_url"])
         _api_key = args.api_key or str(_cfg.get("api_key") or "")
         args.model = args.model or str(_cfg.get("model") or "")
@@ -1374,7 +1491,9 @@ def main(argv=None) -> int:
                 _pm = args.plan_model or args.model
 
                 def _plan_chat(system: str, user: str) -> str:
-                    txt, _u = chat(args.api, _pm, system, user, max_tokens=8192,
+                    plan_budget = 32768 if os.environ.get("TIER2_REASONING_EFFORT") else 8192
+                    plan_budget = int(os.environ.get("TIER2_PLAN_MAX_TOKENS", plan_budget))
+                    txt, _u = chat(args.api, _pm, system, user, max_tokens=plan_budget,
                                    temperature=0.0, api_key=_api_key)
                     return txt
                 _new, _audit = replan_sections(fuse_doc, _plan_chat)
@@ -1399,7 +1518,7 @@ def main(argv=None) -> int:
     else:
         # 目录名是纯文本：交给 ocrmix_to_tex 会把 "1_off" 当公式（$1_off$ → 下标 o、
         # 17pt 数学字体 cmr17 —— 断网时 tectonic 缓存里正好没有，整本编译失败）
-        title = "高等数学讲义（%s）" % _esc_text(d.name)
+        title = _esc_text(d.name)
     out = Path(args.out) if args.out else (d / "notes.tex")
 
     # --no-llm：完全确定性出稿（不需要 8080）。时间戳同样可点。
@@ -1468,9 +1587,12 @@ def main(argv=None) -> int:
         t0 = time.time()
         log.append("\n片段 %d  t=%.0f--%.0fs  (%d 行板书)"
                    % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])))
+        section_budget = args.max_tokens
+        if os.environ.get("TIER2_REASONING_EFFORT"):
+            section_budget *= 2
         try:
             txt, usage = chat(args.api, args.model, system, prompt,
-                              max_tokens=args.max_tokens,
+                              max_tokens=section_budget,
                               temperature=args.temperature,
                               api_key=_api_key)
         except Exception as exc:                       # noqa: BLE001
@@ -1483,13 +1605,16 @@ def main(argv=None) -> int:
         txt = sanitize_section_titles(txt)
         from table_safety import repair_tabular_columns
         txt = repair_tabular_columns(txt)
+        txt = balance_statement_environments(txt)
+        txt = wrap_bare_math_environments(normalize_dollar_displays(txt))
         # 字形替换 → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
         txt = fix_bare_latex(strip_fillers(
             sanitize_stray_ampersands(fix_glyphs(split_glued_inline_math(txt)))))
-        if not txt.strip():
-            log.append("      ❌ 片段 %d 返回空内容（模型拒答或接口异常），"
+        if not txt.strip() or not re.search(r"\w", txt) or check_tex(txt):
+            log.append("      ❌ 片段 %d 输出为空或结构不完整，"
                        "本节改用确定性兜底" % seg["label"])
             return _fallback_section_tex(seg), log, True
+        txt = fit_width(txt)
         txt, n_fig = insert_figures(txt, seg.get("figures") or [], d)
         if seg.get("figures"):
             log.append("     插图 %d 幅（按模型占位 %d 幅，其余补在节末）"
@@ -1505,14 +1630,25 @@ def main(argv=None) -> int:
                    % (cov["math_hit"], cov["math_tot"], gp,
                       ("   公式漏: " + ", ".join(cov["math_miss"][:6]))
                       if cov["math_miss"] else ""))
+        before_repair = txt
         if not args.no_repair_formulas:
             txt, n_rep = repair_missing_formulas(seg, txt)
             if n_rep:
                 log.append("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
             # 补录附在节末的板书原文也可能是裸 latex → 再过一遍守卫
             txt = fix_bare_latex(txt)
+        if check_tex(txt):
+            log.append("      ⚠️ 公式补录结构不完整，保留已校验的模型正文")
+            txt = before_repair
         # 一句一个时间戳（默认内部超链接；MARK_MODE=copy 则复制到剪贴板）
         txt = add_sentence_marks(txt, seg, fmt_clock, args.mark_mode)
+        if not section_compiles(txt, d):
+            original = add_sentence_marks(before_repair, seg, fmt_clock, args.mark_mode)
+            if section_compiles(original, d):
+                log.append("      ⚠️ 公式补录未通过排版验证，保留模型正文")
+                return original, log, False
+            log.append("      ⚠️ 本节排版验证失败，保留互证素材的确定性排版")
+            return _fallback_section_tex(seg), log, True
         return txt, log, False
 
     # 云端各节并发写（data/1 实测串行 8 节 ~4 分钟）；本地 llama-server 单槽位、
@@ -1523,7 +1659,9 @@ def main(argv=None) -> int:
         for g in seg.get("figures") or []:
             _n_fig += 1
             g["_n"] = _n_fig
-    workers = args.workers if args.workers else (6 if _api_key else 1)
+    workers = args.workers
+    if not workers:
+        workers = int(os.environ.get("TIER2_WORKERS", 6 if _api_key else 1))
     print("写稿   : %d 节，%d 路并发，模型 %s" % (len(segs), workers, args.model),
           flush=True)
     if workers > 1:
@@ -1555,6 +1693,11 @@ def main(argv=None) -> int:
                      "ts_macros": TS_MACROS}]
     if any("\\begin{tikzpicture}" in b for _, b in bodies):
         L[0] = L[0].replace("\\usepackage{graphicx}", "\\usepackage{graphicx}\n\\usepackage{tikz}", 1)
+    if any(r"\iddots" in body for _, body in bodies):
+        L[0] = L[0].replace(
+            r"\usepackage{graphicx}",
+            r"\usepackage{graphicx}" + "\n" + r"\usepackage{mathdots}", 1
+        )
     # 分节按教学逻辑重排后，节标题本身就是一份提纲：放个目录
     if len(bodies) >= 3:
         L.append(r"{\small\tableofcontents}\medskip")
@@ -1579,6 +1722,9 @@ def main(argv=None) -> int:
     L.append(r"\end{document}")
     src = "\n".join(L) + "\n"
     out.parent.mkdir(parents=True, exist_ok=True)
+    # OCR may repeat a dashed separator until it exceeds TeX's dimension limit.
+    src = re.sub(r"(?:- *){100,}", " - - - ", src)
+    src = normalize_dollar_displays(fix_glyphs(src))
     out.write_text(src, encoding="utf-8")
 
     print()
