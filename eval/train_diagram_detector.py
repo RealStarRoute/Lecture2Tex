@@ -95,12 +95,16 @@ def entry_boxes(meta: dict, w: int, h: int) -> list[list[float]]:
 
 
 def group_key(path: str) -> str:
-    """划分用的组：父目录（data/1、data/2、data/test/picture…）。"""
+    """划分用的组：data 下的讲次目录（data/3/2、data/1…）。
+
+    同一条视频的板页绝不能同时出现在训练和验证集里；data/3 下每讲一个
+    子目录，只取两级（data/3）会把 16 讲并成一组、要么全训要么全验。
+    """
     p = Path(path)
     parts = p.parts
     if "data" in parts:
         i = parts.index("data")
-        return "/".join(parts[i:i + 2])
+        return "/".join(parts[i:i + 3])
     return str(p.parent)
 
 
@@ -142,7 +146,8 @@ def build_dataset(labels: dict, root: Path, out: Path, val_frac: float = 0.34,
             continue
         with Image.open(src) as im:
             w, h = im.size
-        dst = out / "images" / split / (src.parent.name + "_" + src.name)
+        dst = out / "images" / split / (Path(img).with_suffix("").as_posix().replace("/", "_")
+                                        + src.suffix)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         lines = []
