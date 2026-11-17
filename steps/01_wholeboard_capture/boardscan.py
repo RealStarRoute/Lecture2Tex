@@ -86,34 +86,54 @@ def calibrate(video: str, det, k: int = 12) -> dict:
         if a > 0.02 * H * W:
             rois.append([int(x), int(y), int(x + w), int(y + h)])
     rois.sort()
+    # 列亮度断崖：PPT 录屏在画面约 75% 处左亮右暗（data/3 系列实测 drop>100）
+    col = np.mean([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames], axis=0).mean(axis=0)
+    bx0, bx1 = int(W * 0.60), int(W * 0.85)
+    best_drop, best_bx = -1e9, None
+    for bx in range(bx0, bx1):
+        drop = float(col[max(0, bx - 5):bx].mean() - col[bx:].mean())
+        if drop > best_drop:
+            best_drop, best_bx = drop, bx
+
+    def _recolour(x_end: int) -> None:
+        """在前 x_end 列内用低纹理像素重算板面颜色。
+
+        照片栏/黑板样本的 Lab 带宽极宽（data/3/2 实测 mad L=102），带着它
+        板面掩码失效、colp 裁边失效、slide 翻页距离被稀释（18~56 分钟整段
+        没出页）。裁完栏必须重算。
+        """
+        nonlocal med, mad
+        sel2 = np.concatenate([
+            cv2.cvtColor(f, cv2.COLOR_BGR2LAB)[:H, :x_end][
+                cv2.morphologyEx(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY),
+                                 cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8))[:H, :x_end] < 12]
+            for f in frames], axis=0)
+        if len(sel2):
+            P2 = sel2[::40].astype(np.float32)
+            med = np.median(P2, 0)
+            mad = np.median(np.abs(P2 - med), 0) * 1.4826
+
     if not rois:
-        # 兜底：板面颜色学到了，但投票块都不到 2%（data/3/2 实测：纯 PPT 录屏课
+        # 兜底一：板面颜色学到了，但投票块都不到 2%（data/3/2 实测：纯 PPT 录屏课
         # 检测器只认出录播画面右栏「教室照片」里的小幕布，0.8%×2；左侧 75% 的
-        # PPT 白屏不被当 projection screen）。先按列亮度断崖把右侧静态照片栏裁掉
-        # ——照片样本的 Lab 带宽极宽（实测 mad L=102，任何亮度都算板面），带着它
-        # colp 裁边失效、slot 混入 25% 静态照片，slide 翻页的直方图距离被稀释到
-        # 阈值以下（data/3/2 的 18~56 分钟因此整段没出页）。裁完后板面颜色在新
-        # ROI 内用低纹理像素重算。无断崖（纯板书课检测器失效）才退回整幅。
-        col = np.mean([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames], axis=0).mean(axis=0)
-        bx0, bx1 = int(W * 0.60), int(W * 0.85)
-        best_bx, best_drop = None, -1e9
-        for bx in range(bx0, bx1):
-            drop = float(col[max(0, bx - 5):bx].mean() - col[bx:].mean())
-            if drop > best_drop:
-                best_drop, best_bx = drop, bx
-        if best_drop > 40:
+        # PPT 白屏不被当 projection screen）。有断崖按断崖裁栏，否则退回整幅。
+        if best_drop > 40 and best_bx:
             rois = [[0, 0, best_bx, H]]
-            sel2 = np.concatenate([
-                cv2.cvtColor(f, cv2.COLOR_BGR2LAB)[:H, :best_bx][
-                    cv2.morphologyEx(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY),
-                                     cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8))[:H, :best_bx] < 12]
-                for f in frames], axis=0)
-            if len(sel2):
-                P2 = sel2[::40].astype(np.float32)
-                med = np.median(P2, 0)
-                mad = np.median(np.abs(P2 - med), 0) * 1.4826
+            _recolour(best_bx)
         else:
             rois = [[0, 0, W, H]]
+    else:
+        # 兜底二：ROI 有，但左侧亮区基本没被覆盖（data/3/15 实测：抽样帧里检出
+        # 的是照片里的小黑板，投票把 ROI 钉在黑板条 [657,1260] 上，左侧整片
+        # PPT 不在任何 ROI 里——整讲只出 1 页）。断崖存在且最左 30% 画面几乎
+        # 没被覆盖时，补一个断崖左侧的全高 ROI；原 ROI 落在断崖右侧的保留，
+        # 落在左侧的丢弃（它们钉在照片栏里，是假板）。
+        lx = int(W * 0.30)
+        covered = sum(max(0, min(r[2], lx) - max(r[0], 0)) for r in rois)
+        if best_drop > 40 and best_bx and covered < 0.5 * lx:
+            kept = [r for r in rois if r[0] >= best_bx]
+            rois = sorted([[0, 0, best_bx, H]] + kept)
+            _recolour(best_bx)
     return {"med": med.tolist(), "mad": mad.tolist(), "rois": rois, "size": [W, H],
             "fps": fps, "n_frames": n}
 
