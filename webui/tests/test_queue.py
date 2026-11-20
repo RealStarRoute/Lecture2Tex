@@ -203,6 +203,47 @@ class QueueServerTest(unittest.TestCase):
         self.assertIn("transcript.txt", out["files"])
 
 
+class StageResumeTest(unittest.TestCase):
+    def test_failure_at_five_resumes_from_refine(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4",
+                                      {"mode": "notes", "backend": "local"})
+            conn.close()
+            skips = []
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None):
+                skips.append(skip)
+                if len(skips) == 1:
+                    for n, label in ((1, "采集"), (2, "ASR"), (3, "OCR"),
+                                     (4, "提图"), (5, "互证")):
+                        on_stage(n, label)
+                    raise RuntimeError("fail at refine")
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF")
+                return pdf
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                   return_value=Path(td) / "outputs"), \
+                    mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                self.assertEqual(worker.main(["--db", str(db), "--once"], ), 0)
+                conn = store.connect(db)
+                try:
+                    self.assertEqual(store.get_job(conn, "alice", jid)["status"], "failed")
+                    self.assertEqual(store.retry(conn, "alice", jid), 2)
+                finally:
+                    conn.close()
+                self.assertEqual(worker.main(["--db", str(db), "--once"]), 0)
+            self.assertEqual(skips, [None, "1,2,3,4"])
+            conn = store.connect(db)
+            try:
+                self.assertEqual(store.get_job(conn, "alice", jid)["status"], "succeeded")
+            finally:
+                conn.close()
+
+
 class CompileRetryTest(unittest.TestCase):
     def test_existing_tex_skips_to_compile(self):
         with tempfile.TemporaryDirectory() as td:
