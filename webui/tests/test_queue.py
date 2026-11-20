@@ -61,6 +61,15 @@ class QueueStoreTest(unittest.TestCase):
                              {"mode": "notes", "backend": "api"},
                              idem_key="same-key")
 
+    def test_expired_lease_is_recovered_as_interrupted(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        claimed = store.claim_next(self.conn, "dead-worker", lease=-1)
+        self.assertEqual(claimed["id"], jid)
+        touched = store.recover_orphans(self.conn, "new-worker")
+        self.assertIn(jid, touched)
+        self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "interrupted")
+        self.assertEqual(store.retry(self.conn, "alice", jid), 2)
+
     def test_event_cursor_is_stable_after_new_events(self):
         jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
         evs1, nxt = store.events_after(self.conn, "alice", jid, 0)
@@ -164,6 +173,9 @@ class QueueServerTest(unittest.TestCase):
         st, out = self._req("GET", f"/api/jobs/{jid}")
         self.assertEqual(st, 200)
         self.assertEqual(out["id"], jid)
+        st, out = self._req("GET", f"/api/jobs/{jid}/events?after=0&limit=10")
+        self.assertEqual(st, 200)
+        self.assertIn("events", out)
         st, out = self._req("POST", f"/api/jobs/{jid}/cancel")
         self.assertEqual(st, 200)
         self.assertTrue(out["ok"])

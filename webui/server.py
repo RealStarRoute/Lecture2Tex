@@ -256,6 +256,12 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
     """处理持久化队列任务的详情/取消/重试/下载。返回 None 表示已响应。"""
     jid, owner = row["id"], row["owner_id"]
     full = _queue_view(row, full=True)
+    if action == "events" and method == "GET":
+        after = int(q.get("after", "0") or 0)
+        limit = min(500, max(1, int(q.get("limit", "200") or 200)))
+        evs, nxt = _queue_events(row, after, limit)
+        handler._json({"events": evs, "next": nxt})
+        return True
     if action == "" and method == "GET":
         after = int(q.get("after", "0") or 0)
         evs, nxt = _queue_events(row, after)

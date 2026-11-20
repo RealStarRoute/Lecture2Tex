@@ -329,7 +329,7 @@ def recover_orphans(conn, worker_id: str) -> list[str]:
     now_t = now()
     touched: list[str] = []
     rows = conn.execute(
-        "SELECT id, attempt, worker_id FROM jobs WHERE status='running'").fetchall()
+        "SELECT id, attempt, worker_id, lease_until FROM jobs WHERE status='running'").fetchall()
     for r in rows:
         lease = r["lease_until"] or 0
         mine = r["worker_id"] == worker_id
