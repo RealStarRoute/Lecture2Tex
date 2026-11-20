@@ -31,6 +31,13 @@ cd webui
 - `WEBUI_QUEUE=0 ./run.sh` 可退回旧的内存任务执行（仅用于兼容/排查）。
 - 第一版限制：一个 Worker、一条 GPU 流水线；Worker 异常退出后任务进入 `interrupted`，需要显式 retry；阶段级产物复用尚未实现。
 
+### 零板书回归（data/3/16 考试课，约 2 小时）
+
+- 0 块板 → audio-only 降级路径
+- PDF **2 页**
+- 总耗时 **10m36s**（采集 7.9m、ASR 2.2m，无 OCR/提图）
+- 任务 `succeeded`，证明 0 板任务不会卡在 OCR/提图
+
 ### 批次 1 实测（data/3/2，约 2 小时课程）
 
 | 阶段 | 用时 |
