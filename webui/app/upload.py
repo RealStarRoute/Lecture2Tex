@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import time
 import socket
 import threading
@@ -78,6 +79,15 @@ def _unique_name(dest_dir: Path, name: str) -> str:
     raise UploadError("同名文件太多，请先清理上传目录", 409)
 
 
+def _ensure_space(dest_dir: Path, need: int) -> None:
+    try:
+        free = shutil.disk_usage(dest_dir.parent).free
+    except OSError:
+        return
+    if free < need + (64 << 20):
+        raise UploadError("服务器磁盘空间不足", 507)
+
+
 def _human(n: int) -> str:
     gb = n / (1 << 30)
     return f"{gb:g} GB" if gb >= 1 else f"{n / (1 << 20):.0f} MB"
@@ -106,6 +116,7 @@ def save_stream(handler, dest_dir: Path, max_bytes: int) -> dict:
         raise UploadError("空请求体", 400)
     if total > max_bytes:
         raise UploadError(f"文件超过上传上限 {_human(max_bytes)}", 413)
+    _ensure_space(dest_dir, total)
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     tmp = dest_dir / f".upload-{os.getpid()}-{threading.get_ident()}.part"
@@ -244,6 +255,7 @@ def save_chunk(handler, dest_dir: Path, max_bytes: int, owner_id: str) -> dict:
         raise UploadError("分块上传缺少合法 Offset/Total/Content-Length", 411)
     if total <= 0 or total > max_bytes:
         raise UploadError(f"文件超过上传上限 {_human(max_bytes)}", 413)
+    _ensure_space(dest_dir, total)
     if length < 0 or offset < 0 or offset + length > total:
         raise UploadError("分块范围非法", 400)
     dest_dir.mkdir(parents=True, exist_ok=True)
