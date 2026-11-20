@@ -429,8 +429,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _is_upload(self) -> bool:
         """POST /api/upload 且 multipart：全站唯一允许的非 JSON 请求体。"""
-        return (self.path.split("?", 1)[0] == "/api/upload"
-                and "multipart/form-data" in (self.headers.get("Content-Type") or "").lower())
+        p = self.path.split("?", 1)[0]
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        return ((p == "/api/upload" and "multipart/form-data" in ctype)
+                or (p == "/api/upload/chunk" and "application/octet-stream" in ctype))
 
     def _route(self, method: str):
         try:
@@ -778,6 +780,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(api_browse(cfg, q.get("path", "")))
                 except Exception as e:
                     return self._json({"error": str(e)}, 400)
+            if path == "/api/upload/chunk" and method == "POST":
+                try:
+                    info = uploadmod.save_chunk(self, cfgmod.uploads_dir(cfg),
+                                                cfgmod.upload_max_bytes(cfg), username)
+                    return self._json(info)
+                except uploadmod.UploadError as e:
+                    self.close_connection = True
+                    body = {"error": str(e)}
+                    if e.offset is not None:
+                        body["offset"] = e.offset
+                    return self._json(body, e.http_status)
             if path == "/api/upload" and method == "POST":
                 try:
                     info = uploadmod.save_stream(self, cfgmod.uploads_dir(cfg),

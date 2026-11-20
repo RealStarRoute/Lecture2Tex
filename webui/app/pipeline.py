@@ -11,6 +11,7 @@ run.sh 要求视频放在工作目录里（`./run.sh <工作目录> <视频文�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -72,6 +73,16 @@ _LLM_PID_RE = re.compile(r"llama-server 就绪（PID (\d+)）")
 
 
 MANIFEST_NAME = ".pipeline_manifest.json"
+#: 每个阶段完成后需要校验的稳定产物（JSON/TeX，不含大目录图片）
+_STAGE_ARTIFACTS = {
+    1: ("boards.json",),
+    2: ("asr.json",),
+    3: ("ocr.json",),
+    4: ("pictures.json",),
+    5: ("fuse.json",),
+    6: ("notes.tex",),
+    7: ("notes.tex", "build/notes.pdf"),
+}
 
 
 def _media_fp(media: Path | str | None) -> dict | None:
@@ -85,8 +96,26 @@ def _media_fp(media: Path | str | None) -> dict | None:
     return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _artifact_hashes(work: Path, completed: int) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for step in range(1, completed + 1):
+        for rel in _STAGE_ARTIFACTS.get(step, ()):
+            p = work / rel
+            if p.is_file():
+                out[rel] = _sha256(p)
+    return out
+
+
 def _manifest_matches(manifest: dict, media: Path | str | None,
-                      params: dict | None) -> bool:
+                      params: dict | None, work: Path | None = None) -> bool:
     if _media_fp(media) != manifest.get("video"):
         return False
     old = manifest.get("params") or {}
@@ -94,6 +123,11 @@ def _manifest_matches(manifest: dict, media: Path | str | None,
     for k in ("mode", "backend"):
         if old.get(k) != p.get(k):
             return False
+    if work is not None and manifest.get("hashes"):
+        for rel, digest in manifest["hashes"].items():
+            f = work / rel
+            if not f.is_file() or _sha256(f) != digest:
+                return False
     return True
 
 
@@ -117,6 +151,7 @@ def record_stage(work: Path, media: Path | str | None, params: dict | None,
             "video": _media_fp(media),
             "params": {k: (params or {}).get(k) for k in ("mode", "backend")},
             "completed_steps": completed,
+            "hashes": _artifact_hashes(work, completed),
             "updated": time.time(),
         }, ensure_ascii=False, indent=1), encoding="utf-8")
     except OSError:
@@ -149,8 +184,10 @@ def reuse_skip(work: Path, media: Path | str | None = None,
             m = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             m = {}
-        if _manifest_matches(m, media, params):
-            return _skip_for_completed(int(m.get("completed_steps") or 0))
+        if m:
+            if _manifest_matches(m, media, params, work):
+                return _skip_for_completed(int(m.get("completed_steps") or 0))
+            return None                    # 指纹/哈希不匹配：整条重跑，不猜
     if (work / "notes.tex").is_file():
         return "1,2,3,4,5,7"
     return None

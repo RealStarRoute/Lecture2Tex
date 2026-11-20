@@ -76,6 +76,27 @@ class QueueStoreTest(unittest.TestCase):
         self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "interrupted")
         self.assertEqual(store.retry(self.conn, "alice", jid), 2)
 
+    def test_two_workers_claim_different_jobs(self):
+        j1, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        j2, _ = store.create_job(self.conn, "alice", "/tmp/b.mp4", {})
+        c2 = store.connect(self.db)
+        got = []
+        barrier = threading.Barrier(2)
+
+        def claim(conn, name):
+            barrier.wait()
+            row = store.claim_next(conn, name)
+            got.append(row["id"] if row else None)
+
+        try:
+            threads = [threading.Thread(target=claim, args=(self.conn, "w1")),
+                       threading.Thread(target=claim, args=(c2, "w2"))]
+            for t in threads: t.start()
+            for t in threads: t.join()
+        finally:
+            c2.close()
+        self.assertEqual(set(got), {j1, j2})
+
     def test_event_cursor_is_stable_after_new_events(self):
         jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
         evs1, nxt = store.events_after(self.conn, "alice", jid, 0)
@@ -106,6 +127,13 @@ class ReuseSkipTest(unittest.TestCase):
             # backend 改变，manifest 失效且没有 notes.tex → 从头跑
             self.assertIsNone(worker.pipeline.reuse_skip(
                 work, media, {"mode": "notes", "backend": "local"}))
+            # 上游产物被改动 → 哈希不匹配，不能按旧阶段复用
+            (work / "fuse.json").write_text("{}", encoding="utf-8")
+            worker.pipeline.record_stage(work, media, params, 5)
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params),
+                             "1,2,3,4,5")
+            (work / "fuse.json").write_text('{"changed":1}', encoding="utf-8")
+            self.assertIsNone(worker.pipeline.reuse_skip(work, media, params))
 
 
 class WorkerOnceTest(unittest.TestCase):
@@ -170,6 +198,13 @@ class QueueServerTest(unittest.TestCase):
         os.environ.clear(); os.environ.update(cls.old_env)
         cls.td.cleanup()
 
+    def _raw(self, path, body, headers, cookie=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        h = {"Cookie": cookie or self.cookie, **headers}
+        c.request("POST", path, body=body, headers=h)
+        r = c.getresponse(); data = r.read(); c.close()
+        return r.status, json.loads(data) if data else {}
+
     def _req(self, method, path, body=None, cookie=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         headers = {"Cookie": cookie or self.cookie}
@@ -214,6 +249,28 @@ class QueueServerTest(unittest.TestCase):
         self.assertFalse(any(j["id"] == jid for j in out["jobs"]))
         st, _ = self._req("GET", f"/api/jobs/{jid}", cookie=self.other_cookie)
         self.assertEqual(st, 404)
+
+    def test_resumable_chunk_upload_and_offset_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            up = Path(td) / "uploads"
+            with mock.patch.object(server.cfgmod, "uploads_dir", return_value=up), \
+                    mock.patch.object(server.cfgmod, "upload_max_bytes", return_value=100):
+                h = {"Content-Type": "application/octet-stream",
+                     "X-Upload-Id": "chunk-test-0001", "X-Upload-Name": "v.mp4",
+                     "X-Upload-Offset": "0", "X-Upload-Total": "10"}
+                st, out = self._raw("/api/upload/chunk", b"12345", h)
+                self.assertEqual(st, 200, out)
+                self.assertFalse(out["complete"])
+                self.assertEqual(out["offset"], 5)
+                bad = dict(h, **{"X-Upload-Offset": "0"})
+                st, out = self._raw("/api/upload/chunk", b"xxxxx", bad)
+                self.assertEqual(st, 409)
+                self.assertEqual(out["offset"], 5)
+                h2 = dict(h, **{"X-Upload-Offset": "5"})
+                st, out = self._raw("/api/upload/chunk", b"67890", h2)
+                self.assertEqual(st, 200, out)
+                self.assertTrue(out["complete"])
+                self.assertEqual(Path(out["path"]).read_bytes(), b"1234567890")
 
     def test_summary_job_uses_queue_and_exposes_transcript_files(self):
         st, out = self._req("POST", "/api/jobs", {

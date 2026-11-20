@@ -8,8 +8,10 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import time
 import socket
 import threading
 import urllib.parse
@@ -31,9 +33,10 @@ _FILENAME_RE = re.compile(
 class UploadError(Exception):
     """带 HTTP 状态码的上传失败；server 直接映射成 JSON 错误响应。"""
 
-    def __init__(self, msg: str, http_status: int = 400):
+    def __init__(self, msg: str, http_status: int = 400, offset: int | None = None):
         super().__init__(msg)
         self.http_status = http_status
+        self.offset = offset
 
 
 def _sanitize_filename(raw: str) -> str:
@@ -211,3 +214,78 @@ def save_stream(handler, dest_dir: Path, max_bytes: int) -> dict:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------- 分块续传 --
+_CHUNK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _chunk_paths(dest_dir: Path, upload_id: str) -> tuple[Path, Path]:
+    return dest_dir / f".chunk-{upload_id}.part", dest_dir / f".chunk-{upload_id}.json"
+
+
+def save_chunk(handler, dest_dir: Path, max_bytes: int, owner_id: str) -> dict:
+    """接收一段原始字节，支持断点续传。
+
+    请求头：X-Upload-Id / X-Upload-Name / X-Upload-Offset / X-Upload-Total。
+    第一段 offset=0 创建临时文件；后续 offset 必须等于服务端当前长度；
+    收满 total 后原子改名为最终文件并返回 path。
+    """
+    uid = (handler.headers.get("X-Upload-Id") or "").strip()
+    if not _CHUNK_ID_RE.fullmatch(uid):
+        raise UploadError("X-Upload-Id 非法", 400)
+    name = _sanitize_filename(urllib.parse.unquote(
+        handler.headers.get("X-Upload-Name") or ""))
+    try:
+        offset = int(handler.headers.get("X-Upload-Offset") or "")
+        total = int(handler.headers.get("X-Upload-Total") or "")
+        length = int(handler.headers.get("Content-Length") or "")
+    except ValueError:
+        raise UploadError("分块上传缺少合法 Offset/Total/Content-Length", 411)
+    if total <= 0 or total > max_bytes:
+        raise UploadError(f"文件超过上传上限 {_human(max_bytes)}", 413)
+    if length < 0 or offset < 0 or offset + length > total:
+        raise UploadError("分块范围非法", 400)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    part, meta_path = _chunk_paths(dest_dir, uid)
+    current = part.stat().st_size if part.exists() else 0
+    if offset != current:
+        raise UploadError(f"offset 不匹配：服务端已有 {current} 字节", 409, current)
+    if offset == 0:
+        meta_path.write_text(json.dumps({
+            "owner": owner_id, "name": name, "total": total,
+            "created": time.time(),
+        }, ensure_ascii=False), encoding="utf-8")
+    else:
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise UploadError("分块会话不存在或已过期", 404)
+        if meta.get("owner") != owner_id:
+            raise UploadError("无权续传该上传", 403)
+        if int(meta.get("total") or -1) != total or meta.get("name") != name:
+            raise UploadError("分块参数与首段不一致", 409, current)
+    try:
+        with part.open("ab") as f:
+            remaining = length
+            while remaining > 0:
+                data = handler.rfile.read(min(CHUNK, remaining))
+                if not data:
+                    raise UploadError("分块上传中断", 400, part.stat().st_size)
+                f.write(data)
+                remaining -= len(data)
+    except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError):
+        raise UploadError("分块上传中断", 400, part.stat().st_size if part.exists() else 0)
+    size = part.stat().st_size
+    if size < total:
+        return {"complete": False, "offset": size, "upload_id": uid}
+    if size != total:
+        raise UploadError("分块总大小超出声明", 400, size)
+    final = dest_dir / _unique_name(dest_dir, name)
+    os.replace(part, final)
+    try:
+        meta_path.unlink()
+    except OSError:
+        pass
+    return {"complete": True, "path": str(final), "name": final.name,
+            "size": total, "upload_id": uid}
