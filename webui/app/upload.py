@@ -19,6 +19,7 @@ import urllib.parse
 from pathlib import Path
 
 from .utils import MEDIA_EXTS
+from .storage import cleanup_stale_uploads
 
 CHUNK = 64 * 1024             # 每次从 rfile 读的字节数
 _HEADERS_MAX = 16 * 1024      # 单个 part 头部的长度上限
@@ -119,6 +120,7 @@ def save_stream(handler, dest_dir: Path, max_bytes: int) -> dict:
     _ensure_space(dest_dir, total)
 
     dest_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_stale_uploads(dest_dir)
     tmp = dest_dir / f".upload-{os.getpid()}-{threading.get_ident()}.part"
     out = None
     part_name = ""          # 当前 part 净化后的文件名；空 = 非文件字段，读完丢弃
@@ -259,6 +261,7 @@ def save_chunk(handler, dest_dir: Path, max_bytes: int, owner_id: str) -> dict:
     if length < 0 or offset < 0 or offset + length > total:
         raise UploadError("分块范围非法", 400)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_stale_uploads(dest_dir)
     part, meta_path = _chunk_paths(dest_dir, uid)
     current = part.stat().st_size if part.exists() else 0
     if offset != current:
