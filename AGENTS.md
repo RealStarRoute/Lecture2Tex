@@ -408,5 +408,5 @@ cd webui
 - Worker：`webui/worker.py`，`claim_next` 短事务 + 30s 租约、5s 心跳；取消写 `cancel_requested`；失败/取消/中断用 `/retry` 开新 attempt。
 - 每次执行目录：`webui/outputs/<job_id>/work/`；PDF 在 `work/build/notes.pdf`。
 - `WEBUI_QUEUE=0 ./run.sh` 可回退旧内存执行。
-- 当前限制：单 Worker/单 GPU；阶段级产物复用尚未实现；Worker 被杀后任务需显式 retry；事件/任务归属已按 owner 隔离，但 summary 旧任务仍未隔离。
+- 当前限制：单 Worker/单 GPU；阶段级复用目前只做「notes.tex 存在 → 只重跑编译」，其它阶段仍需整条重跑；Worker 被杀后任务需显式 retry；事件/任务归属已按 owner 隔离，但 summary 旧任务仍未隔离。
 - 测试：`cd webui && python -m unittest tests.test_queue tests.test_integration`（其余全量测试中 `test_upload.test_over_limit_rejected` 在 Python 3.14 偶发 BrokenPipe，属既有 flaky）。

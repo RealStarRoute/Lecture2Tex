@@ -69,8 +69,23 @@ def _link_video(media: Path, work: Path) -> str:
 _LLM_PID_RE = re.compile(r"llama-server 就绪（PID (\d+)）")
 
 
+def reuse_skip(work: Path) -> str | None:
+    """根据已完成产物决定 run.sh 的 SKIP；None = 从头跑。
+
+    只做“验证过、可安全复用”的粗粒度判断：
+    - notes.tex 已存在 → 只重跑 ⑦ 编译（SKIP 1,2,3,4,5,7）
+    - fuse.json 已存在 → 重跑 ⑥⑦
+    - 其余情况不猜，整条跑；阶段级 manifest 校验留给下一批。
+    """
+    if (work / "notes.tex").is_file():
+        return "1,2,3,4,5,7"
+    if (work / "fuse.json").is_file():
+        return "1,2,3,4,5"
+    return None
+
+
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
-              keep_llm: bool = False) -> Path:
+              keep_llm: bool = False, skip: str | None = None) -> Path:
     """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
@@ -83,6 +98,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     name = _link_video(media, work)
     cmd = ["bash", str(RUN_SH), str(work), name]
     env = dict(os.environ)
+    if skip:
+        env["SKIP"] = skip
     # webui/run.sh 给 whisper 注入的 CUDA 库路径不能带进主流水线：各步跑在不同 venv，
     # 各自的 torch 要用各自的 cuDNN
     if "VIDSUM_ORIG_LD_LIBRARY_PATH" in env:
@@ -98,7 +115,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             # 后面紧接着用本地模型做总结：别让 run.sh 关掉 ⑥ 的 llama-server，省一次
             # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
             env["KEEP_LLM"] = "1"
-    on_log("运行主流水线: " + " ".join(cmd[1:]))
+    on_log("运行主流水线" + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
+           + " ".join(cmd[1:]))
     proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1,
                             start_new_session=True)

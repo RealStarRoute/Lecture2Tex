@@ -166,8 +166,9 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     if pdf.exists():
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:
+        skip = pipeline.reuse_skip(work)
         pdf = pipeline.run_notes(job["media_path"], work, backend,
-                                 ex.cancel_event, ex.log, ex.on_stage)
+                                 ex.cancel_event, ex.log, ex.on_stage, skip=skip)
     ex.beat(stage="done", progress=1.0)
     ex.log(f"讲义已生成：{pdf}")
     return "succeeded", ""

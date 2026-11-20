@@ -194,8 +194,12 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     import time as _t
     cfg = cfgmod.load()
     status = _queue_status(row)
-    stage = status if status in ("queued", "running", "done", "error", "cancelled") else "running"
-    labels = {"queued": "排队中", "running": "运行中", "done": "完成",
+    # 讲义任务统一显示为 pipeline 阶段，前端 weight()/阶段文案才生效
+    if status == "running":
+        stage = "pipeline"
+    else:
+        stage = status if status in ("queued", "done", "error", "cancelled") else "running"
+    labels = {"queued": "排队中", "pipeline": "生成讲义", "done": "完成",
               "error": "出错", "cancelled": "已取消"}
     out = cfgmod.outputs_dir(cfg) / row["id"]
     params = _queue_params(row)

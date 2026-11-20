@@ -71,6 +71,16 @@ class QueueStoreTest(unittest.TestCase):
         self.assertGreater(nxt2, nxt)
 
 
+class ReuseSkipTest(unittest.TestCase):
+    def test_notes_tex_reuses_only_compile(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            self.assertIsNone(worker.pipeline.reuse_skip(work))
+            (work / "notes.tex").write_text("x", encoding="utf-8")
+            self.assertEqual(worker.pipeline.reuse_skip(work),
+                             "1,2,3,4,5,7")
+
+
 class WorkerOnceTest(unittest.TestCase):
     def test_worker_executes_one_notes_job(self):
         with tempfile.TemporaryDirectory() as td:
@@ -82,12 +92,13 @@ class WorkerOnceTest(unittest.TestCase):
                                       upload_id=up)
             conn.close()
 
-            def fake_run(media, work, backend, cancel, on_log, on_stage):
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None):
                 work.mkdir(parents=True, exist_ok=True)
                 pdf = work / "build" / "notes.pdf"
                 pdf.parent.mkdir(parents=True, exist_ok=True)
                 pdf.write_bytes(b"%PDF-1.4 fake")
                 on_stage(7, "TeX to PDF")
+                self.assertIn("skip", locals())
                 return pdf
 
             with mock.patch.object(worker.cfgmod, "outputs_dir",
@@ -156,6 +167,33 @@ class QueueServerTest(unittest.TestCase):
         st, out = self._req("POST", f"/api/jobs/{jid}/cancel")
         self.assertEqual(st, 200)
         self.assertTrue(out["ok"])
+
+
+class CompileRetryTest(unittest.TestCase):
+    def test_existing_tex_skips_to_compile(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4",
+                                      {"mode": "notes", "backend": "local"})
+            conn.close()
+            work = Path(td) / "outputs" / jid / "work"
+            work.mkdir(parents=True)
+            (work / "notes.tex").write_text("x", encoding="utf-8")
+            seen = {}
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None):
+                seen["skip"] = skip
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF")
+                return pdf
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                   return_value=Path(td) / "outputs"), \
+                    mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                self.assertEqual(worker.main(["--db", str(db), "--once"]), 0)
+            self.assertEqual(seen["skip"], "1,2,3,4,5,7")
 
 
 if __name__ == "__main__":
