@@ -23,6 +23,7 @@ from app import jobs as jobsmod
 from app import auth
 from app import pipeline
 from app import upload as uploadmod
+from app import store as storemod
 from app import readonly as readonlymod
 from app import plans as plansmod
 from app import knowledge as knowledgemod
@@ -165,6 +166,166 @@ def _local_host(host: str) -> bool:
     except ValueError:
         return False
     return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+
+
+# ------------------------------------------------------- 持久化任务队列 --
+# 仅当 WEBUI_QUEUE=1 时启用；默认由 webui/run.sh 打开，测试/旧部署保持内存 JobManager。
+def _queue_enabled() -> bool:
+    return os.environ.get("WEBUI_QUEUE", "0").strip() == "1"
+
+
+def _qconn():
+    return storemod.connect()
+
+
+def _queue_params(row: dict) -> dict:
+    return storemod.params_of(row)
+
+
+def _queue_status(row: dict) -> str:
+    """DB 状态 → 前端工作台使用的 status/stage。"""
+    st = row.get("status") or "queued"
+    return {"succeeded": "done", "failed": "error", "interrupted": "error"}.get(st, st)
+
+
+def _queue_view(row: dict, full: bool = False) -> dict:
+    import time as _t
+    cfg = cfgmod.load()
+    status = _queue_status(row)
+    stage = status if status in ("queued", "running", "done", "error", "cancelled") else "running"
+    labels = {"queued": "排队中", "running": "运行中", "done": "完成",
+              "error": "出错", "cancelled": "已取消"}
+    out = cfgmod.outputs_dir(cfg) / row["id"]
+    params = _queue_params(row)
+    d = {
+        "id": row["id"], "title": row.get("title") or params.get("title") or row["id"],
+        "category": params.get("category") or "",
+        "media_path": row.get("media_path") or "",
+        "status": status, "stage": stage, "stage_label": labels.get(stage, stage),
+        "progress": round(float(row.get("progress") or 0), 4),
+        "eta": round(float(row.get("eta") or 0)) if status == "running" else 0,
+        "error": row.get("error") or "",
+        "created": row.get("created_at") or 0,
+        "started": row.get("started_at") or 0,
+        "finished": row.get("finished_at") or 0,
+        "params": {k: v for k, v in params.items() if k != "title"},
+        "out_dir": str(out),
+        "pipeline_step": row.get("pipeline_step") or "",
+        "attempt": row.get("attempt") or 1,
+    }
+    if full:
+        d["files"] = {
+            "notes.pdf": (out / "work" / "build" / "notes.pdf").is_file(),
+            "notes.tex": (out / "work" / "notes.tex").is_file(),
+        }
+    return d
+
+
+def _queue_events(row: dict, after: int = 0, limit: int = 200):
+    conn = _qconn()
+    try:
+        evs, nxt = storemod.events_after(conn, row["owner_id"], row["id"], after, limit)
+    finally:
+        conn.close()
+    out = []
+    for e in evs:
+        payload = {k: v for k, v in e.items() if k not in ("id", "kind", "t")}
+        msg = payload.get("msg") or payload.get("label") or payload.get("status") or e.get("kind")
+        out.append({"t": e.get("t"), "type": payload.get("type") or e.get("kind"),
+                    "msg": str(msg), "id": e.get("id")})
+    return out, nxt
+
+
+def _queue_result(row: dict, name: str):
+    out = cfgmod.outputs_dir(cfgmod.load()) / row["id"]
+    whitelist = {"notes.pdf": out / "work" / "build" / "notes.pdf",
+                 "notes.tex": out / "work" / "notes.tex"}
+    return whitelist.get(name)
+
+
+
+
+
+def _queue_route(handler, row: dict, action: str, method: str, q: dict):
+    """处理持久化队列任务的详情/取消/重试/下载。返回 None 表示已响应。"""
+    jid, owner = row["id"], row["owner_id"]
+    full = _queue_view(row, full=True)
+    if action == "" and method == "GET":
+        after = int(q.get("after", "0") or 0)
+        evs, nxt = _queue_events(row, after)
+        full["events"] = evs
+        full["next"] = nxt
+        conn = _qconn()
+        try:
+            full["stages"] = storemod.stages_of(conn, jid, int(row.get("attempt") or 1))
+        finally:
+            conn.close()
+        handler._json(full)
+        return True
+    if action == "cancel" and method == "POST":
+        conn = _qconn()
+        try:
+            ok = storemod.request_cancel(conn, owner, jid)
+        finally:
+            conn.close()
+        handler._json({"ok": ok})
+        return True
+    if action in ("retry", "resume") and method == "POST":
+        conn = _qconn()
+        try:
+            attempt = storemod.retry(conn, owner, jid)
+        finally:
+            conn.close()
+        handler._json({"ok": attempt is not None, "attempt": attempt})
+        return True
+    if action == "delete" and method == "POST":
+        conn = _qconn()
+        try:
+            ok = storemod.delete_job(conn, owner, jid)
+        finally:
+            conn.close()
+        if ok:
+            import shutil
+            out = cfgmod.outputs_dir(cfgmod.load()) / jid
+            if out.is_dir():
+                shutil.rmtree(out, ignore_errors=True)
+        handler._json({"ok": ok})
+        return True
+    if action == "meta" and method == "POST":
+        body = handler._body()
+        conn = _qconn()
+        try:
+            if body.get("title"):
+                storemod.set_title(conn, owner, jid, str(body["title"]))
+            row2 = storemod.get_job(conn, owner, jid)
+        finally:
+            conn.close()
+        handler._json({"job": _queue_view(row2, full=True) if row2 else None})
+        return True
+    if action == "file" and method == "GET":
+        name = q.get("name", "")
+        f = _queue_result(row, name)
+        if f is None:
+            handler._json({"error": "非法文件名"}, 400)
+            return True
+        if not f.is_file():
+            handler._json({"error": "文件尚未生成"}, 404)
+            return True
+        handler._file(f, download_name=f"{full['title']}_{name}")
+        return True
+    if action == "result" and method == "GET":
+        name = q.get("name", "notes.tex")
+        f = _queue_result(row, name)
+        if f is None or not f.is_file():
+            handler._json({"error": "文件尚未生成"}, 404)
+            return True
+        handler._json({"name": name,
+                       "content": f.read_text(encoding="utf-8", errors="replace")})
+        return True
+    handler._json({"error": "未知任务操作"}, 404)
+    return True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -590,7 +751,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": str(e)}, e.http_status)
             if path == "/api/jobs":
                 if method == "GET":
-                    return self._json({"jobs": MGR.list()})
+                    jobs = MGR.list()
+                    if _queue_enabled():
+                        conn = _qconn()
+                        try:
+                            rows = storemod.list_jobs(conn, username)
+                        finally:
+                            conn.close()
+                        jobs += [_queue_view(r, full=False) for r in rows]
+                        jobs.sort(key=lambda j: j.get("created") or 0, reverse=True)
+                    return self._json({"jobs": jobs})
                 if method == "POST":
                     body = self._body()
                     media = (body.get("path") or "").strip()
@@ -611,19 +781,45 @@ class Handler(BaseHTTPRequestHandler):
                     backend = body.get("backend") or cfgmod.default_backend()
                     if backend not in ("local", "api"):
                         return self._json({"error": f"未知后端: {backend}"}, 400)
-                    job = MGR.create(media, {
+                    params = {
                         "mode": mode,
                         "backend": backend,
                         "summarize": bool(body.get("summarize", mode == "summary")),
                         "language": body.get("language") or "auto",
                         "style": body.get("style") or "course",
                         "title": body.get("title") or Path(media).stem,
+                        "category": (body.get("category") or "").strip(),
                         "extra_request": (body.get("extra_request") or "").strip(),
-                    })
+                    }
+                    if mode == "notes" and _queue_enabled():
+                        conn = _qconn()
+                        try:
+                            up = storemod.register_upload(
+                                conn, username, Path(media).name, media,
+                                Path(media).stat().st_size)
+                            jid, how = storemod.create_job(
+                                conn, username, media, params, upload_id=up,
+                                idem_key=self.headers.get("Idempotency-Key"),
+                                title=params["title"])
+                            row = storemod.get_job(conn, username, jid)
+                        finally:
+                            conn.close()
+                        if how == "exists":
+                            return self._json({"job": _queue_view(row), "idempotent": True})
+                        return self._json({"job": _queue_view(row)}, 202)
+                    job = MGR.create(media, params)
                     return self._json({"job": job.to_dict()})
             m = _match_job(path)
             if m:
                 jid, action = m
+                if _queue_enabled():
+                    conn = _qconn()
+                    try:
+                        qrow = storemod.get_job(conn, username, jid)
+                    finally:
+                        conn.close()
+                    if qrow is not None:
+                        return _queue_route(self, qrow, action, method, q)
                 job = MGR.get(jid)
                 if not job:
                     return self._json({"error": "任务不存在"}, 404)

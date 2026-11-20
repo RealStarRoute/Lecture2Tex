@@ -1,0 +1,162 @@
+# -*- coding: utf-8 -*-
+"""持久化队列 + 独立 Worker 的最小回归（不启动真实视频流水线）。"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import threading
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+from http.server import ThreadingHTTPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app import auth  # noqa: E402
+from app import jobs as jobsmod  # noqa: E402
+from app import store  # noqa: E402
+import server  # noqa: E402
+import worker  # noqa: E402
+
+
+class QueueStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.db = Path(self.td.name) / "queue.sqlite3"
+        self.conn = store.connect(self.db)
+
+    def tearDown(self):
+        self.conn.close()
+        self.td.cleanup()
+
+    def test_claim_cancel_and_retry(self):
+        up = store.register_upload(self.conn, "alice", "a.mp4", "/tmp/a.mp4", 10)
+        jid, how = store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                                    {"mode": "notes"}, upload_id=up)
+        self.assertEqual(how, "created")
+        job = store.claim_next(self.conn, "w1")
+        self.assertEqual(job["id"], jid)
+        self.assertTrue(store.same_execution(job, job["attempt"], "w1"))
+        self.assertTrue(store.request_cancel(self.conn, "alice", jid))
+        self.assertTrue(store.cancel_requested(self.conn, jid, job["attempt"], "w1"))
+        self.assertTrue(store.finish(self.conn, jid, job["attempt"], "w1", "cancelled"))
+        self.assertEqual(store.retry(self.conn, "alice", jid), 2)
+        self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "queued")
+
+    def test_idempotency_returns_same_job_and_rejects_changed_body(self):
+        jid1, how1 = store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                                      {"mode": "notes", "backend": "local"},
+                                      idem_key="same-key")
+        jid2, how2 = store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                                      {"mode": "notes", "backend": "local"},
+                                      idem_key="same-key")
+        self.assertEqual((how1, how2), ("created", "exists"))
+        self.assertEqual(jid1, jid2)
+        with self.assertRaises(ValueError):
+            store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                             {"mode": "notes", "backend": "api"},
+                             idem_key="same-key")
+
+    def test_event_cursor_is_stable_after_new_events(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        evs1, nxt = store.events_after(self.conn, "alice", jid, 0)
+        store.append_event(self.conn, jid, 1, "log", {"msg": "later"})
+        evs2, nxt2 = store.events_after(self.conn, "alice", jid, nxt)
+        self.assertEqual(nxt, evs1[-1]["id"])
+        self.assertEqual(len(evs2), 1)
+        self.assertGreater(nxt2, nxt)
+
+
+class WorkerOnceTest(unittest.TestCase):
+    def test_worker_executes_one_notes_job(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            up = store.register_upload(conn, "alice", "v.mp4", "/tmp/v.mp4", 10)
+            jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4",
+                                      {"mode": "notes", "backend": "local"},
+                                      upload_id=up)
+            conn.close()
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage):
+                work.mkdir(parents=True, exist_ok=True)
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF-1.4 fake")
+                on_stage(7, "TeX to PDF")
+                return pdf
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                   return_value=Path(td) / "outputs"), \
+                    mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                rc = worker.main(["--db", str(db), "--once", "--worker-id", "test-worker"])
+            self.assertEqual(rc, 0)
+            conn = store.connect(db)
+            try:
+                row = store.get_job(conn, "alice", jid)
+                self.assertEqual(row["status"], "succeeded")
+                stages = store.stages_of(conn, jid, 1)
+                self.assertTrue(any(s["stage_key"].startswith("7/7") for s in stages))
+            finally:
+                conn.close()
+
+
+class QueueServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.td = tempfile.TemporaryDirectory()
+        cls.old_auth, cls.old_env = server.auth.DB, dict(os.environ)
+        server.auth.DB = Path(cls.td.name) / "auth.sqlite3"
+        auth.register("queueuser", "QueuePass123!")
+        cls.cookie = "vidsum_session=" + auth.login("queueuser", "QueuePass123!")
+        cls.db = Path(cls.td.name) / "queue.sqlite3"
+        os.environ["WEBUI_QUEUE"] = "1"
+        os.environ["WEBUI_QUEUE_DB"] = str(cls.db)
+        server.MGR = jobsmod.JobManager({"outputs_dir": cls.td.name})
+        cls.media = Path(cls.td.name) / "v.mp4"
+        cls.media.write_bytes(b"not-a-real-video")
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        server.auth.DB = cls.old_auth
+        os.environ.clear(); os.environ.update(cls.old_env)
+        cls.td.cleanup()
+
+    def _req(self, method, path, body=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Cookie": self.cookie}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode()
+        c.request(method, path, body=body, headers=headers)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, json.loads(data) if data else {}
+
+    def test_submit_list_detail_and_cancel(self):
+        st, out = self._req("POST", "/api/jobs", {
+            "path": str(self.media), "mode": "notes", "backend": "local"})
+        self.assertEqual(st, 202, out)
+        jid = out["job"]["id"]
+        self.assertEqual(out["job"]["status"], "queued")
+        st, out = self._req("GET", "/api/jobs")
+        self.assertTrue(any(j["id"] == jid for j in out["jobs"]))
+        st, out = self._req("GET", f"/api/jobs/{jid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(out["id"], jid)
+        st, out = self._req("POST", f"/api/jobs/{jid}/cancel")
+        self.assertEqual(st, 200)
+        self.assertTrue(out["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -389,3 +389,24 @@ f5d0e3c Filter whole-board placeholder OCR output instead of treating [?] as tex
 5. 不手工修 `notes.tex`/`pictures.json`/`boards.json`/PDF；如确需修，改代码并重跑。
 6. 提交前 `git diff --check`；提交信息说明“改了什么/验证了什么/仍有什么限制”。
 7. 大体积/版权数据只留在 `data/`，不提交。
+
+---
+
+## 11. WebUI 服务化（批次 1，2026-11-20）
+
+目标：把 WebUI 的讲义任务从 Server 线程拆成独立 Worker + SQLite 队列；浏览器关闭或 API Server 重启不影响已启动的 Worker。
+
+```bash
+cd webui
+./run.sh            # API Server + 静态前端；run.sh 默认 WEBUI_QUEUE=1
+./run_worker.sh     # 另开终端：单 GPU 流水线 Worker
+```
+
+- 队列 DB：`~/lecture2tex-webui/queue.sqlite3`（Linux FS，WAL；`WEBUI_QUEUE_DB` 覆盖）。
+- 表：`uploads / jobs / job_stages / job_events`；事件自增 ID 游标，`GET /api/jobs/{id}?after=N`。
+- `POST /api/jobs` 的 `mode=notes` 入队并返回 202；summary 仍走旧内存 JobManager。
+- Worker：`webui/worker.py`，`claim_next` 短事务 + 30s 租约、5s 心跳；取消写 `cancel_requested`；失败/取消/中断用 `/retry` 开新 attempt。
+- 每次执行目录：`webui/outputs/<job_id>/work/`；PDF 在 `work/build/notes.pdf`。
+- `WEBUI_QUEUE=0 ./run.sh` 可回退旧内存执行。
+- 当前限制：单 Worker/单 GPU；阶段级产物复用尚未实现；Worker 被杀后任务需显式 retry；事件/任务归属已按 owner 隔离，但 summary 旧任务仍未隔离。
+- 测试：`cd webui && python -m unittest tests.test_queue tests.test_integration`（其余全量测试中 `test_upload.test_over_limit_rejected` 在 Python 3.14 偶发 BrokenPipe，属既有 flaky）。

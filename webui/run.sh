@@ -33,12 +33,15 @@ if [ -n "$SP" ] && [ -d "$SP/nvidia" ]; then
   fi
 fi
 
-# 3) 默认完全离线（模型已在本地）；首次在新机器上下载模型时：
+# 3) 讲义任务走独立 Worker + SQLite 队列；设为 0 可退回旧的内存 JobManager
+export WEBUI_QUEUE="${WEBUI_QUEUE:-1}"
+
+# 4) 默认完全离线（模型已在本地）；首次在新机器上下载模型时：
 #    HF_HUB_OFFLINE=0 ./run.sh
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TOKENIZERS_PARALLELISM=false
 
-# 4) GLM 走国内直连，绕过系统代理（代理软件掉线曾导致请求挂死）
+# 5) GLM 走国内直连，绕过系统代理（代理软件掉线曾导致请求挂死）
 export no_proxy="${no_proxy:+$no_proxy,}llmapi.paratera.com,open.bigmodel.cn,.paratera.com,.bigmodel.cn"
 export NO_PROXY="$no_proxy"
 
