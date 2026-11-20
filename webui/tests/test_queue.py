@@ -33,6 +33,12 @@ class QueueStoreTest(unittest.TestCase):
         self.conn.close()
         self.td.cleanup()
 
+    def test_cancel_queued_job_is_terminal(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        self.assertTrue(store.request_cancel(self.conn, "alice", jid))
+        self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "cancelled")
+        self.assertIsNone(store.claim_next(self.conn, "w1"))
+
     def test_claim_cancel_and_retry(self):
         up = store.register_upload(self.conn, "alice", "a.mp4", "/tmp/a.mp4", 10)
         jid, how = store.create_job(self.conn, "alice", "/tmp/a.mp4",

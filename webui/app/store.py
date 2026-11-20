@@ -248,13 +248,28 @@ def cancel_requested(conn, jid: str, attempt: int, worker_id: str) -> bool:
 
 
 def request_cancel(conn, owner_id: str, jid: str) -> bool:
-    """登记取消请求；只对未终结的任务有效。返回是否登记成功。"""
-    cur = conn.execute(
-        "UPDATE jobs SET cancel_requested=1 WHERE id=? AND owner_id=?"
-        " AND status IN ('queued','running')",
+    """登记取消请求；只对未终结的任务有效。返回是否登记成功。
+
+    queued 任务直接终结为 cancelled（不再让 Worker 领起来启动一次进程）；
+    running 任务只置 cancel_requested，由 Worker 心跳发现后终止进程组。
+    """
+    row = get_job(conn, owner_id, jid)
+    if not row or row["status"] not in ("queued", "running"):
+        return False
+    if row["status"] == "queued":
+        conn.execute(
+            "UPDATE jobs SET status='cancelled', stage='cancelled',"
+            " cancel_requested=1, finished_at=?, lease_until=NULL"
+            " WHERE id=? AND owner_id=?", (now(), jid, owner_id))
+        append_event(conn, jid, int(row["attempt"]), "status",
+                     {"status": "cancelled", "reason": "queued"})
+        conn.commit()
+        return True
+    conn.execute(
+        "UPDATE jobs SET cancel_requested=1 WHERE id=? AND owner_id=?",
         (jid, owner_id))
     conn.commit()
-    return cur.rowcount > 0
+    return True
 
 
 def retry(conn, owner_id: str, jid: str) -> int | None:
