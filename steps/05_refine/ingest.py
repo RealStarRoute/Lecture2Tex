@@ -747,11 +747,52 @@ def group_sections(boards: list[BoardInfo], lines: list[OcrLine], duration: floa
     return sections
 
 
+def _audio_sections(units: list[AsrUnit], duration: float,
+                    max_len: float = 480.0, gap: float = 8.0) -> list[Section]:
+    """无板书（口授课/考试课）时按纯语音切节。
+
+    ⑥ 逐节写稿，一节给一稿；2 小时的语音不能挤成一节（超长会截断），
+    也不能 15 秒一节（稿子碎）。按句间自然停顿 >``gap`` 秒处切，切不动
+    时长度到 ``max_len`` 的 1.25 倍硬切。
+    """
+    sections: list[Section] = []
+    cur: list[AsrUnit] = []
+    cur_len = 0.0
+    for u in units:
+        if cur:
+            gap_len = u.start - cur[-1].end
+            if (cur_len >= max_len and gap_len > 1.0) or cur_len >= max_len * 1.25:
+                sections.append(_audio_section(sections, cur, duration))
+                cur, cur_len = [], 0.0
+            elif gap_len > gap and cur_len > max_len * 0.35:
+                sections.append(_audio_section(sections, cur, duration))
+                cur, cur_len = [], 0.0
+        cur.append(u)
+        cur_len = u.end - cur[0].start
+    if cur:
+        sections.append(_audio_section(sections, cur, duration))
+    return sections
+
+
+def _audio_section(existing: list[Section], units: list[AsrUnit],
+                   duration: float) -> Section:
+    """纯语音节：标题带时间范围，让 ⑥ 的逐节写稿有上下文。"""
+    t0, t1 = float(units[0].start), float(units[-1].end)
+    idx = len(existing) + 1
+    mm0, mm1 = int(t0 // 60), int(t1 // 60)
+    return Section(
+        id=idx, title=f"第 {idx} 部分（{mm0:02d}:{int(t0) % 60:02d}–{mm1:02d}:{int(t1) % 60:02d}）",
+        t_start=round(t0, 3), t_end=round(min(t1, duration), 3),
+        lines=[], boards=[], unknown_time=False, backtrack=0.0,
+    )
+
+
 def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
                 ocr_path: str | Path | None = None,
                 board_ocr_dir: str | Path | None = None,
                 lines_path: str | Path | None = None,
-                lookahead: float = 5.0) -> InputBundle:
+                lookahead: float = 5.0,
+                allow_audio_only: bool = False) -> InputBundle:
     wd = Path(workdir)
     if not wd.is_dir():
         raise InputError(f"workdir not found: {wd}")
@@ -762,6 +803,7 @@ def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
     items, units, gran, duration, warnings, list_path = normalize_asr(raw_asr)
     boards: list[BoardInfo] = []
     lines: list[OcrLine] = []
+    raw_ocr: dict = {"boards": [], "board_ocr": []}
     source_paths = {"asr": str(ap)}
     op = Path(ocr_path) if ocr_path else wd / "ocr.json"
     bp = wd / "boards.json"
@@ -815,10 +857,17 @@ def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
         source_paths["board_ocr"] = str(bod)
         raw_ocr = {"boards": [], "board_ocr": []}
     else:
-        raise InputError(f"OCR input not found: {op} / {bp} / {bod}")
+        if not allow_audio_only:
+            raise InputError(f"OCR input not found: {op} / {bp} / {bod}")
     if not lines:
-        raise InputError("no OCR lines loaded")
-    sections = group_sections(boards, lines, duration, lookahead=lookahead)
+        if not (allow_audio_only and units):
+            raise InputError("no OCR lines loaded")
+        # 无板书（口授课/考试课）：整份讲义只有语音，按纯语音切节。
+        _warn(warnings, "audio_only_lecture",
+              "无板书输入，按纯音频切节生成讲义", count=len(units))
+        sections = _audio_sections(units, duration)
+    else:
+        sections = group_sections(boards, lines, duration, lookahead=lookahead)
     if not sections:
         raise InputError("no sections produced")
     bundle = InputBundle(wd, duration, items, units, gran, boards, lines, sections,

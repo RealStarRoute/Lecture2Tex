@@ -417,8 +417,10 @@ def run(workdir: str | Path, video: str | None = None,
         outdir: str | None = None, apply: bool = False,
         stop_after: str = "fuse", limit_sections: int = 0,
         min_score: float = 0.30, quiet: bool = False,
-        pictures: str | None = None, no_figures: bool = False) -> dict:
-    bundle = load_inputs(workdir, asr_path, ocr_path, board_ocr_dir, lines_path)
+        pictures: str | None = None, no_figures: bool = False,
+        audio_only: bool = False) -> dict:
+    bundle = load_inputs(workdir, asr_path, ocr_path, board_ocr_dir, lines_path,
+                         allow_audio_only=audio_only)
     lex_dir = Path(lexicon_dir) if lexicon_dir else HERE / "lexicon"
     lex, g_report, g_findings = _guard_report(bundle, lex_dir, hotwords)
     warnings = list(bundle.warnings)
@@ -797,8 +799,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--pictures", default=None,
                     help="04 的 pictures.json（默认 <workdir>/pictures.json）")
-    ap.add_argument("--no-figures", action="store_true",
-                    help="不把图片并进 fuse.json（纯文字链路）")
+    ap.add_argument("--audio-only", action="store_true",
+                    help="无板书（口授课/考试课）：跳过 OCR 输入，按纯语音切节出讲义")
+    ap.add_argument("--no-figures", action="store_true",                    help="不把图片并进 fuse.json（纯文字链路）")
     return ap
 
 
@@ -831,7 +834,8 @@ def main(argv: list[str] | None = None) -> int:
                      args.timeout, args.max_tokens, args.enable_thinking or None,
                      args.lexicon_dir, args.hotwords, args.outdir, args.apply,
                      args.stop_after, args.limit_sections, args.min_score, args.quiet,
-                     pictures=args.pictures, no_figures=args.no_figures)
+                     pictures=args.pictures, no_figures=args.no_figures,
+                     audio_only=args.audio_only)
         if args.stop_after != "fuse" and not args.quiet:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

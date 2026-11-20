@@ -303,6 +303,20 @@ run_ocr() {
 # 有现成 asr.json（whisper 已并行跑完）就直接带上讲话上下文。
 TWO_PASS=0
 [[ "$OCR_BACKEND" == "api" && "$ASR_BACKEND" == "qwen" ]] && ! skip 2 && TWO_PASS=1
+# ── 无板书降级：口授课/考试课黑板全程无字，① 会产出 0 板。此时 ③ 没有
+# 输入（0 图会让 board_ocr 报错退出）、④ 无图可提、⑤ 没有 OCR 行
+# （no OCR lines loaded）。自动切纯音频讲义模式：跳 ③④，⑤ 按语音切节，
+# ⑥⑦ 照跑——讲义只剩讲解文字，没有板书。
+N_BOARDS=-1
+if [[ -f "$V/boards.json" ]]; then
+  N_BOARDS=$("$PY" -c "import json,sys; print(len(json.load(open(sys.argv[1], encoding='utf-8')).get('boards', [])))" "$V/boards.json")
+fi
+NO_BOARD=0
+if [[ "$N_BOARDS" == "0" ]]; then
+  NO_BOARD=1
+  TWO_PASS=0
+  echo "  ⚠️ 0 板（口授课/考试课）：自动切纯音频讲义模式（跳过 ③④）"
+fi
 ASR_CTX=()
 asr_ctx() {
   ASR_CTX=()
@@ -311,7 +325,7 @@ asr_ctx() {
   fi
 }
 
-if ! skip 3; then
+if ! skip 3 && [[ "$NO_BOARD" == "0" ]]; then
   if [[ "$TWO_PASS" == "1" ]]; then
     say "3/7 板级 OCR · 首轮（给 ASR 当上下文）"
     if [[ "${OCR_PASS1_READY:-0}" == "1" && -s "$V/ocr.pass1.json" ]]; then
@@ -376,7 +390,7 @@ fi
 # ── ④ 板书手绘图提取：整板图 → pictures/ + pictures.json ──────────────
 # 04 回链（2026-10-17）：整板图虽含手绘图，但独立裁片 + 时间戳是 06 按时间
 # 嵌图的前提。extract 自动发现只认旧 board_state_N 命名，板名要显式传。
-if ! skip 4; then
+if ! skip 4 && [[ "$NO_BOARD" == "0" ]]; then
   say "4/7 板书手绘图提取"
   IMAGES=()
   while read -r rel; do
@@ -436,6 +450,7 @@ if [[ "${REFINE:-1}" == "1" ]] && ! skip 5; then
     mv -f "$V/fuse.audit.json" "$V/fuse.prev.audit.json"
   fi
   REFINE_ARGS=("$V" --profile "$REFINE_PROFILE" --video "$VID")
+  [[ "$NO_BOARD" == "1" ]] && REFINE_ARGS+=("--audio-only")
   if [[ "${REFINE_APPLY:-0}" == "1" ]]; then
     REFINE_ARGS+=(--apply)
   fi
