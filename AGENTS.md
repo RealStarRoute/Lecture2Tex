@@ -410,4 +410,4 @@ cd webui
 - `WEBUI_QUEUE=0 ./run.sh` 可回退旧内存执行。
 - 实测 data/4（8m）3m39s；data/3/2（2h）45.5m/26 页；data/3/16（2h，0 板）10m36s/2 页，audio-only 降级成功。
 - 当前限制：单 Worker/单 GPU；阶段级复用：Worker 在阶段切换写 `work/.pipeline_manifest.json`（已完成步骤/视频指纹/backend+mode/关键产物 SHA-256），重试按 SKIP 从对应阶段续跑；任一哈希或参数不匹配则整条重跑；Worker 被杀后任务需显式 retry；事件/任务归属已按 owner 隔离（队列任务）；`WEBUI_QUEUE=0` 的旧 summary 任务仍未隔离。
-- 测试：`cd webui && python -m unittest tests.test_queue tests.test_integration`（其余全量测试中 `test_upload.test_over_limit_rejected` 在 Python 3.14 偶发 BrokenPipe，属既有 flaky）。
+- 浏览器刷新：`tests.test_browser_queue`（Playwright/Chromium，缺浏览器自动 skip）；测试：`python -m unittest tests.test_queue tests.test_integration tests.test_browser_queue`（其余全量测试中 `test_upload.test_over_limit_rejected` 在 Python 3.14 偶发 BrokenPipe，属既有 flaky）。
