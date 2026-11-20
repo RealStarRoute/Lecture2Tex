@@ -89,6 +89,18 @@ class ReuseSkipTest(unittest.TestCase):
             self.assertEqual(worker.pipeline.reuse_skip(work),
                              "1,2,3,4,5,7")
 
+    def test_manifest_resumes_from_completed_stage(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            media = work / "v.mp4"; media.write_bytes(b"x")
+            params = {"mode": "notes", "backend": "api"}
+            worker.pipeline.record_stage(work, media, params, 4)
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params),
+                             "1,2,3,4")
+            # backend 改变，manifest 失效且没有 notes.tex → 从头跑
+            self.assertIsNone(worker.pipeline.reuse_skip(
+                work, media, {"mode": "notes", "backend": "local"}))
+
 
 class WorkerOnceTest(unittest.TestCase):
     def test_worker_executes_one_notes_job(self):

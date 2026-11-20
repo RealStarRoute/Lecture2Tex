@@ -166,9 +166,14 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     if pdf.exists():
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:
-        skip = pipeline.reuse_skip(work)
+        skip = pipeline.reuse_skip(work, job["media_path"], params)
+        # 进入 N/7 时，1..N-1 已完成；把清单持久化，下一 attempt 可按阶段续跑。
+        def on_stage(step: int, label: str):
+            pipeline.record_stage(work, job["media_path"], params, max(0, step - 1))
+            ex.on_stage(step, label)
         pdf = pipeline.run_notes(job["media_path"], work, backend,
-                                 ex.cancel_event, ex.log, ex.on_stage, skip=skip)
+                                 ex.cancel_event, ex.log, on_stage, skip=skip)
+        pipeline.record_stage(work, job["media_path"], params, 7)
     ex.beat(stage="done", progress=1.0)
     ex.log(f"讲义已生成：{pdf}")
     return "succeeded", ""

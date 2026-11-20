@@ -11,12 +11,14 @@ run.sh 要求视频放在工作目录里（`./run.sh <工作目录> <视频文�
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 #: 仓库根目录（webui/ 的上一级）
@@ -69,19 +71,90 @@ def _link_video(media: Path, work: Path) -> str:
 _LLM_PID_RE = re.compile(r"llama-server 就绪（PID (\d+)）")
 
 
-def reuse_skip(work: Path) -> str | None:
-    """根据已完成产物决定 run.sh 的 SKIP；None = 从头跑。
+MANIFEST_NAME = ".pipeline_manifest.json"
 
-    只做“验证过、可安全复用”的粗粒度判断：
-    - notes.tex 已存在 → 只重跑 ⑦ 编译（SKIP 1,2,3,4,5,7）
-    - fuse.json 已存在 → 重跑 ⑥⑦
-    - 其余情况不猜，整条跑；阶段级 manifest 校验留给下一批。
+
+def _media_fp(media: Path | str | None) -> dict | None:
+    if not media:
+        return None
+    p = Path(media)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _manifest_matches(manifest: dict, media: Path | str | None,
+                      params: dict | None) -> bool:
+    if _media_fp(media) != manifest.get("video"):
+        return False
+    old = manifest.get("params") or {}
+    p = params or {}
+    for k in ("mode", "backend"):
+        if old.get(k) != p.get(k):
+            return False
+    return True
+
+
+def record_stage(work: Path, media: Path | str | None, params: dict | None,
+                 completed_steps: int) -> None:
+    """阶段清单：进入下一步前，把上一步标记为已完成。
+
+    manifest 只在同一视频 + 同一 backend/mode 下复用；参数一变就整条重跑。
     """
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        old = {}
+        path = work / MANIFEST_NAME
+        if path.is_file():
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                old = {}
+        completed = max(int(old.get("completed_steps") or 0), int(completed_steps))
+        path.write_text(json.dumps({
+            "video": _media_fp(media),
+            "params": {k: (params or {}).get(k) for k in ("mode", "backend")},
+            "completed_steps": completed,
+            "updated": time.time(),
+        }, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _skip_for_completed(n: int) -> str | None:
+    # run.sh 的外部 SKIP：1 采集、2 ASR、3 OCR、4 提图、5 互证、7 TeX、8 PDF
+    if n >= 6:
+        return "1,2,3,4,5,7"       # TeX 已完成，只编译
+    if n == 5:
+        return "1,2,3,4,5"         # 互证已完成，只跑 TeX + PDF
+    if n == 4:
+        return "1,2,3,4"           # 提图已完成，只跑互证 + TeX + PDF
+    if n == 3:
+        return "1,2,3"             # OCR 已完成，只跑提图及之后
+    if n == 2:
+        return "1,2"               # ASR 已完成，只跑 OCR 及之后
+    if n >= 1:
+        return "1"                 # 采集已完成，只跑 ASR 及之后
+    return None
+
+
+def reuse_skip(work: Path, media: Path | str | None = None,
+                params: dict | None = None) -> str | None:
+    """按阶段清单决定 SKIP；没有可信清单时只允许「TeX 已存在 → 只编译」。"""
+    path = work / MANIFEST_NAME
+    if path.is_file():
+        try:
+            m = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            m = {}
+        if _manifest_matches(m, media, params):
+            return _skip_for_completed(int(m.get("completed_steps") or 0))
     if (work / "notes.tex").is_file():
         return "1,2,3,4,5,7"
-    if (work / "fuse.json").is_file():
-        return "1,2,3,4,5"
     return None
+
 
 
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
