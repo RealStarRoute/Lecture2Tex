@@ -144,7 +144,9 @@ class QueueServerTest(unittest.TestCase):
         cls.old_auth, cls.old_env = server.auth.DB, dict(os.environ)
         server.auth.DB = Path(cls.td.name) / "auth.sqlite3"
         auth.register("queueuser", "QueuePass123!")
+        auth.register("otheruser", "OtherPass123!")
         cls.cookie = "vidsum_session=" + auth.login("queueuser", "QueuePass123!")
+        cls.other_cookie = "vidsum_session=" + auth.login("otheruser", "OtherPass123!")
         cls.db = Path(cls.td.name) / "queue.sqlite3"
         os.environ["WEBUI_QUEUE"] = "1"
         os.environ["WEBUI_QUEUE_DB"] = str(cls.db)
@@ -162,9 +164,9 @@ class QueueServerTest(unittest.TestCase):
         os.environ.clear(); os.environ.update(cls.old_env)
         cls.td.cleanup()
 
-    def _req(self, method, path, body=None):
+    def _req(self, method, path, body=None, cookie=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        headers = {"Cookie": self.cookie}
+        headers = {"Cookie": cookie or self.cookie}
         if body is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(body).encode()
@@ -191,6 +193,16 @@ class QueueServerTest(unittest.TestCase):
         st, out = self._req("POST", f"/api/jobs/{jid}/cancel")
         self.assertEqual(st, 200)
         self.assertTrue(out["ok"])
+
+    def test_other_user_cannot_see_or_open_job(self):
+        st, out = self._req("POST", "/api/jobs", {
+            "path": str(self.media), "mode": "notes", "backend": "local"})
+        self.assertEqual(st, 202)
+        jid = out["job"]["id"]
+        st, out = self._req("GET", "/api/jobs", cookie=self.other_cookie)
+        self.assertFalse(any(j["id"] == jid for j in out["jobs"]))
+        st, _ = self._req("GET", f"/api/jobs/{jid}", cookie=self.other_cookie)
+        self.assertEqual(st, 404)
 
     def test_summary_job_uses_queue_and_exposes_transcript_files(self):
         st, out = self._req("POST", "/api/jobs", {
