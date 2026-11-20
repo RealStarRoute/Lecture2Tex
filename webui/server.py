@@ -195,12 +195,16 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     cfg = cfgmod.load()
     status = _queue_status(row)
     # 讲义任务统一显示为 pipeline 阶段，前端 weight()/阶段文案才生效
-    if status == "running":
+    mode = _queue_params(row).get("mode") or "summary"
+    if status == "running" and mode == "notes":
         stage = "pipeline"
+    elif status == "running" and row.get("stage") in ("extracting", "transcribing", "summarizing"):
+        stage = row["stage"]
     else:
         stage = status if status in ("queued", "done", "error", "cancelled") else "running"
-    labels = {"queued": "排队中", "pipeline": "生成讲义", "done": "完成",
-              "error": "出错", "cancelled": "已取消"}
+    labels = {"queued": "排队中", "pipeline": "生成讲义", "extracting": "抽取音频",
+              "transcribing": "本地转写", "summarizing": "大模型总结",
+              "done": "完成", "error": "出错", "cancelled": "已取消"}
     out = cfgmod.outputs_dir(cfg) / row["id"]
     params = _queue_params(row)
     d = {
@@ -220,10 +224,18 @@ def _queue_view(row: dict, full: bool = False) -> dict:
         "attempt": row.get("attempt") or 1,
     }
     if full:
-        d["files"] = {
-            "notes.pdf": (out / "work" / "build" / "notes.pdf").is_file(),
-            "notes.tex": (out / "work" / "notes.tex").is_file(),
-        }
+        if mode == "notes":
+            d["files"] = {
+                "notes.pdf": (out / "work" / "build" / "notes.pdf").is_file(),
+                "notes.tex": (out / "work" / "notes.tex").is_file(),
+            }
+        else:
+            d["files"] = {
+                "summary.md": (out / "summary.md").is_file(),
+                "transcript.txt": (out / "transcript.txt").is_file(),
+                "transcript.srt": (out / "transcript.srt").is_file(),
+                "transcript.json": (out / "transcript.json").is_file(),
+            }
     return d
 
 
@@ -244,8 +256,13 @@ def _queue_events(row: dict, after: int = 0, limit: int = 200):
 
 def _queue_result(row: dict, name: str):
     out = cfgmod.outputs_dir(cfgmod.load()) / row["id"]
-    whitelist = {"notes.pdf": out / "work" / "build" / "notes.pdf",
-                 "notes.tex": out / "work" / "notes.tex"}
+    mode = _queue_params(row).get("mode") or "summary"
+    if mode == "notes":
+        whitelist = {"notes.pdf": out / "work" / "build" / "notes.pdf",
+                     "notes.tex": out / "work" / "notes.tex"}
+    else:
+        whitelist = {n: out / n for n in
+                     ("summary.md", "transcript.txt", "transcript.srt", "transcript.json")}
     return whitelist.get(name)
 
 
@@ -324,6 +341,16 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
             handler._json({"error": "文件尚未生成"}, 404)
             return True
         handler._file(f, download_name=f"{full['title']}_{name}")
+        return True
+    if action == "result-html" and method == "GET":
+        name = q.get("name", "summary.md")
+        f = _queue_result(row, name)
+        if f is None or not f.is_file():
+            handler._json({"error": "文件尚未生成"}, 404)
+            return True
+        from app.mdrender import render_md_to_html
+        handler._json({"name": name,
+                       "html": render_md_to_html(f.read_text(encoding="utf-8", errors="replace"))})
         return True
     if action == "result" and method == "GET":
         name = q.get("name", "notes.tex")
@@ -801,7 +828,7 @@ class Handler(BaseHTTPRequestHandler):
                         "category": (body.get("category") or "").strip(),
                         "extra_request": (body.get("extra_request") or "").strip(),
                     }
-                    if mode == "notes" and _queue_enabled():
+                    if _queue_enabled():
                         conn = _qconn()
                         try:
                             up = storemod.register_upload(

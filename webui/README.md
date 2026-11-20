@@ -23,7 +23,7 @@ cd webui
 ```
 
 - 队列数据库默认 `~/lecture2tex-webui/queue.sqlite3`（放 Linux 文件系统，避免 drvfs 上的 WAL 锁问题），可用 `WEBUI_QUEUE_DB` 覆盖。
-- 只有 `mode=notes`（完整讲义）走队列；旧转写/总结任务仍用内存 JobManager，后续批次再迁移。
+- `mode=notes`（完整讲义）和 `mode=summary`（转写/总结）都走同一队列；Worker 直接复用现有 `_exec_notes` / `_exec_summary`。
 - 任务事件用数据库自增 ID 游标，刷新页面后用 `/api/jobs/{id}?after=...` 续读；任务详情包含 `stages`。
 - 重试时如果 `work/notes.tex` 已存在，Worker 只跑 ⑦ 编译（`SKIP=1,2,3,4,5,7`），不会重跑板图/ASR/OCR；其它阶段的 manifest 复用尚未实现。
 - 取消写 `cancel_requested`，Worker 心跳发现后终止整个流水线进程组；重试用 `/api/jobs/{id}/retry`。

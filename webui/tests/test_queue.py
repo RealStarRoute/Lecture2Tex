@@ -180,6 +180,16 @@ class QueueServerTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(out["ok"])
 
+    def test_summary_job_uses_queue_and_exposes_transcript_files(self):
+        st, out = self._req("POST", "/api/jobs", {
+            "path": str(self.media), "mode": "summary", "backend": "api"})
+        self.assertEqual(st, 202, out)
+        jid = out["job"]["id"]
+        st, out = self._req("GET", f"/api/jobs/{jid}")
+        self.assertEqual(st, 200)
+        self.assertIn("summary.md", out["files"])
+        self.assertIn("transcript.txt", out["files"])
+
 
 class CompileRetryTest(unittest.TestCase):
     def test_existing_tex_skips_to_compile(self):
