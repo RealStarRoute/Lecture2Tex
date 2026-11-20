@@ -56,3 +56,12 @@ $PY steps/07_tex_to_pdf/tex_to_pdf.py data/1 --outdir data/1/build --engine ~/bi
 - ⑥ 可以在没有 TeX 的机器上跑（只调 API + 写文本）；
 - ⑦ 可以在不联网的机器上跑（只编译）；
 - 出问题时能一眼分清是「内容/格式生成错了」还是「编译环境坏了」。
+
+## 2026-11-20 追加
+
+- **`$$…\tag{N}$$` 无损修复**：⑥ 偶尔把 `\tag` 写进 `$$…$$`（amsmath 不允许），
+  autoheal 会整条注释公式（data/3/7 一次丢 12 条推导公式）。编译前把单行
+  `$$…\tag{N}$$` 转成 `\begin{equation}…\tag{N}\end{equation}`（公式与编号
+  无损保留）；对 autoheal 已注释的同类行撤销注释并转换。多行公式仍走 autoheal。
+- 资源错误（`tikz.sty not found` 等）联网重试；tectonic 缓存缺宏包时先
+  `--only-cached` 再在线重试一次。

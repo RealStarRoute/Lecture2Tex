@@ -14,6 +14,12 @@
 > figure 块。**时间以 ASR 为主**；没有语音时才退到板的 `t_done`，再退到
 > 图片自身时间，最后进附录。
 > `includegraphics` vs `tikz` 对比结论：**插位图，别用 tikz**（见下方「⭐ 实测对比」）。
+>
+> **2026-11-17 检测器 v3**：PPT 检测器用 label_app 人工标注（16 讲 943 张板图，
+> 426 框 + 623 负样本）以 v2 为底座微调 60 epochs——验证集 P=0.91 / R=1.00 /
+> mAP50=0.976；图少讲次实测检出 4→45 框（抽检裁片全部为真手绘图）。
+> 权重已部署 `models/diagram_ppt_yolo11s.pt`（v2 备份 `*_v2_backup.pt`）；
+> 重训入口 `eval/train_diagram_detector.py`（切分按讲次分组防泄漏）。
 
 > ⚠️ **时间口径**：`t_picked` 仍是行级时代字段、通常为 None；⑤ 不依赖它，
 > 而是用 `source_image` 联结 boards.json 的 `t_start/t_done`，再在该窗口里
