@@ -166,6 +166,7 @@ function cancelUpload(){ if(upXHR) upXHR.abort() }
 function uploadFile(file){
   if(upXHR) return toast('已有上传在进行中',false);
   if(!upMediaOk(file.name)) return toast('不支持的文件类型：'+file.name,false);
+  if(file.size > 8*1024*1024) return uploadFileChunked(file);
   const x=new XMLHttpRequest(), t0=Date.now();
   upXHR=x;
   $('upRow').style.display='block'; $('upBar').style.width='0%';
@@ -199,6 +200,65 @@ function uploadFile(file){
   fd.append('file',file,file.name);
   x.send(fd);
 }
+function uploadFileChunked(file){
+  const chunkSize=16*1024*1024, total=file.size;
+  const uid=('u'+Date.now()+Math.random().toString(16).slice(2)).replace(/[^A-Za-z0-9_-]/g,'').slice(0,40);
+  const t0=Date.now();
+  $('upRow').style.display='block'; $('upBar').style.width='0%';
+  $('upText').textContent=`上传中：${file.name}（${fmtSize(total)}）`;
+  let offset=0, aborted=false;
+  function put(start){
+    return new Promise((resolve,reject)=>{
+      const x=new XMLHttpRequest(); upXHR=x;
+      x.open('POST','/api/upload/chunk');
+      x.responseType='json';
+      x.setRequestHeader('Content-Type','application/octet-stream');
+      x.setRequestHeader('X-Upload-Id',uid);
+      x.setRequestHeader('X-Upload-Name',encodeURIComponent(file.name));
+      x.setRequestHeader('X-Upload-Offset',String(start));
+      x.setRequestHeader('X-Upload-Total',String(total));
+      x.upload.onprogress=e=>{
+        const done=start+(e.loaded||0), pct=Math.round(done/total*100);
+        const el=(Date.now()-t0)/1000, sp=el>0?done/el:0, remain=sp>0?(total-done)/sp:0;
+        $('upBar').style.width=pct+'%';
+        $('upText').textContent=`上传中 ${pct}% · ${fmtSize(done)}/${fmtSize(total)} · ${fmtSize(sp)}/s${remain?' · 剩余约 '+fmtRemain(remain):''}`;
+      };
+      x.onload=()=>{
+        const r=x.response||{};
+        if(x.status===200) resolve(r);
+        else if(x.status===409 && typeof r.offset==='number') resolve({complete:false,offset:r.offset,resync:true});
+        else reject(new Error(r.error||('HTTP '+x.status)));
+      };
+      x.onerror=()=>reject(new Error('网络中断'));
+      x.onabort=()=>{aborted=true; reject(new Error('已取消'))};
+      x.addEventListener('loadend',()=>{ if(upXHR===x) upXHR=null });
+      x.send(file.slice(start, Math.min(total,start+chunkSize)));
+    });
+  }
+  (async()=>{
+    while(offset < total && !aborted){
+      let r=null, err=null;
+      for(let n=0;n<3 && !aborted;n++){
+        try{ r=await put(offset); err=null; break }
+        catch(e){ err=e; if(String(e.message)==='已取消') break; await new Promise(z=>setTimeout(z,800*(n+1))) }
+      }
+      if(aborted) return;
+      if(!r) throw err||new Error('上传失败');
+      if(typeof r.offset==='number') offset=r.offset;
+      if(r.complete){
+        $('upBar').style.width='100%';
+        $('upText').textContent=`已上传：${r.name}（${fmtSize(r.size)}），点“开始”建任务`;
+        $('mediaPath').value=r.path;
+        toast('上传完成，可以开始任务');
+        return;
+      }
+    }
+  })().catch(e=>{
+    if(String(e.message)==='已取消'){ $('upRow').style.display='none'; toast('已取消上传',false); }
+    else { $('upText').textContent='上传失败：'+e.message; toast('上传失败：'+e.message,false); }
+  });
+}
+
 function setupUpload(){
   const z=$('dropZone'), fi=$('fileInput');
   z.addEventListener('click',()=>pickLocalFile());

@@ -25,7 +25,7 @@ cd webui
 - 队列数据库默认 `~/lecture2tex-webui/queue.sqlite3`（放 Linux 文件系统，避免 drvfs 上的 WAL 锁问题），可用 `WEBUI_QUEUE_DB` 覆盖。
 - `mode=notes`（完整讲义）和 `mode=summary`（转写/总结）都走同一队列；Worker 直接复用现有 `_exec_notes` / `_exec_summary`。
 - 任务事件用数据库自增 ID 游标，刷新页面后用 `/api/jobs/{id}?after=...` 续读；任务详情包含 `stages`。
-- 支持原始字节分块续传：`POST /api/upload/chunk`，请求头 `X-Upload-Id / X-Upload-Name / X-Upload-Offset / X-Upload-Total`；offset 不匹配返回 409 和当前 `offset`。
+- 支持原始字节分块续传：`POST /api/upload/chunk`，请求头 `X-Upload-Id / X-Upload-Name / X-Upload-Offset / X-Upload-Total`；offset 不匹配返回 409 和当前 `offset`。前端对大于 8 MB 的文件自动走分块上传，失败按原 offset 重试 3 次。
 - Worker 在每次进入下一步时写 `work/.pipeline_manifest.json`（已完成步骤 + 视频指纹 + backend/mode + 关键产物 SHA-256）；任一哈希不符则整条重跑。重试时按清单选择 SKIP：例如采集后失败从 ASR 续跑、OCR 后失败从提图续跑、TeX 后失败只编译。视频或 backend/mode 改变时清单失效，整条重跑。
 - 取消写 `cancel_requested`，Worker 心跳发现后终止整个流水线进程组；重试用 `/api/jobs/{id}/retry`。
 - `WEBUI_QUEUE=0 ./run.sh` 可退回旧的内存任务执行（仅用于兼容/排查）。
