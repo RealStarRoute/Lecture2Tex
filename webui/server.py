@@ -324,8 +324,9 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         body = handler._body()
         conn = _qconn()
         try:
-            if body.get("title"):
-                storemod.set_title(conn, owner, jid, str(body["title"]))
+            storemod.set_meta(conn, owner, jid,
+                              title=body.get("title"),
+                              category=body.get("category"))
             row2 = storemod.get_job(conn, owner, jid)
         finally:
             conn.close()

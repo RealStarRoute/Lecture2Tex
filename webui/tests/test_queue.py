@@ -187,6 +187,11 @@ class QueueServerTest(unittest.TestCase):
         st, out = self._req("GET", f"/api/jobs/{jid}")
         self.assertEqual(st, 200)
         self.assertEqual(out["id"], jid)
+        st, out = self._req("POST", f"/api/jobs/{jid}/meta",
+                            {"title": "新标题", "category": "测试分类"})
+        self.assertEqual(st, 200)
+        self.assertEqual(out["job"]["title"], "新标题")
+        self.assertEqual(out["job"]["category"], "测试分类")
         st, out = self._req("GET", f"/api/jobs/{jid}/events?after=0&limit=10")
         self.assertEqual(st, 200)
         self.assertIn("events", out)

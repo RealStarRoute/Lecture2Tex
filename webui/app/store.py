@@ -393,8 +393,24 @@ def delete_job(conn, owner_id: str, jid: str) -> bool:
     return True
 
 
-def set_title(conn, owner_id: str, jid: str, title: str) -> bool:
-    cur = conn.execute("UPDATE jobs SET title=? WHERE id=? AND owner_id=?",
-                       (title[:200], jid, owner_id))
+def set_meta(conn, owner_id: str, jid: str, title: str | None = None,
+             category: str | None = None) -> bool:
+    row = get_job(conn, owner_id, jid)
+    if not row:
+        return False
+    params = json.loads(row.get("params_json") or "{}")
+    if title is not None and str(title).strip():
+        title = str(title).strip()[:200]
+        params["title"] = title
+    else:
+        title = row.get("title") or params.get("title") or jid
+    if category is not None:
+        params["category"] = str(category).strip()[:20]
+    conn.execute("UPDATE jobs SET title=?, params_json=? WHERE id=? AND owner_id=?",
+                 (title, json.dumps(params, ensure_ascii=False), jid, owner_id))
     conn.commit()
-    return cur.rowcount > 0
+    return True
+
+
+def set_title(conn, owner_id: str, jid: str, title: str) -> bool:
+    return set_meta(conn, owner_id, jid, title=title)
