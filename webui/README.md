@@ -31,6 +31,24 @@ cd webui
 - `WEBUI_QUEUE=0 ./run.sh` 可退回旧的内存任务执行（仅用于兼容/排查）。
 - 第一版限制：一个 Worker、一条 GPU 流水线；Worker 异常退出后任务进入 `interrupted`，需要显式 retry；阶段级产物复用尚未实现。
 
+### 批次 1 实测（data/4，8 分钟课程）
+
+独立 Worker + SQLite 队列，云端 OCR/写稿、单 GPU：
+
+| 阶段 | 用时 |
+|---|---:|
+| ① 整板采集 | 58.1s |
+| ③ OCR 首轮 | 2.8s |
+| ② Qwen3-ASR | 68.3s |
+| ③ OCR 终稿 | 6.1s |
+| ④ 手绘图 | 39.6s |
+| ⑤ 互证+嵌图 | 9.9s |
+| ⑥ 写稿 | 10.3s |
+| ⑦ 编译 | 8.1s |
+| **合计** | **219s（3m39s）** |
+
+任务状态 `succeeded`，产物在 `webui/outputs/<job_id>/work/`；此数据仅作为当前机器/模型版本基线。
+
 ## 在 Lecture2Tex 仓库里（2026-11 并入）
 
 VidSum 作为 `webui/` 并入讲义项目（`git subtree`，保留原提交历史），多了这些：
