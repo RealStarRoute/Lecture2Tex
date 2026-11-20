@@ -97,6 +97,18 @@ class QueueStoreTest(unittest.TestCase):
             c2.close()
         self.assertEqual(set(got), {j1, j2})
 
+    def test_job_and_cursor_survive_connection_reopen(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        store.append_event(self.conn, jid, 1, "log", {"msg": "before restart"})
+        first, nxt = store.events_after(self.conn, "alice", jid, 0)
+        self.conn.close()
+        self.conn = store.connect(self.db)
+        self.assertIsNotNone(store.get_job(self.conn, "alice", jid))
+        later, nxt2 = store.events_after(self.conn, "alice", jid, nxt)
+        self.assertFalse(later)
+        self.assertEqual(nxt2, nxt)
+        self.assertTrue(first)
+
     def test_event_cursor_is_stable_after_new_events(self):
         jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
         evs1, nxt = store.events_after(self.conn, "alice", jid, 0)
