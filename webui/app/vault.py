@@ -240,7 +240,10 @@ def build_vault_reader_payload(lid: str, root: Path | None = None) -> dict[str, 
     payload["source"] = "vault"
     payload["title"] = f"本地讲义 · {rel}"
     payload["has_video"] = vid is not None
+    payload["video_name"] = vid.name if vid else ""
+    payload["video_ready"] = is_media_cached_or_native(vid) if vid else False
     payload["media_url"] = f"/api/vault/lectures/{lid}/media" if vid else ""
+    payload["prepare_media_url"] = f"/api/vault/lectures/{lid}/prepare-media" if vid else ""
     payload["has_pdf"] = pdf is not None
     payload["pdf_url"] = f"/api/vault/lectures/{lid}/pdf" if pdf else ""
     return payload

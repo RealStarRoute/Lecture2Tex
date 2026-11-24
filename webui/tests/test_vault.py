@@ -76,6 +76,8 @@ class VaultClientTest(unittest.TestCase):
         rd = json.loads(raw2.decode("utf-8"))
         self.assertTrue(rd["has_video"])
         self.assertTrue(rd["has_pdf"])
+        self.assertEqual(rd["media_url"], f"/api/vault/lectures/{lid}/media")
+        self.assertEqual(rd["prepare_media_url"], f"/api/vault/lectures/{lid}/prepare-media")
         self.assertEqual(rd["sections"][0]["title"], "动量定理")
 
         st3, hdr3, raw3 = self._get(f"/api/vault/lectures/{lid}/media", {"Range": "bytes=0-4"})

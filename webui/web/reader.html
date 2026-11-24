@@ -78,6 +78,8 @@
     const vaultSelect = document.getElementById("vaultSelect");
     const tabPdf = document.getElementById("tab-pdf");
     let DATA = null;
+    let currentTab = "tab-notes";
+    let loadSeq = 0;
 
     function seek(sec) {
       if (typeof sec !== "number" || !DATA?.media_url) return;
@@ -100,6 +102,7 @@
     }
 
     function setActiveTab(id) {
+      currentTab = id;
       for (const bid of ["tab-notes", "tab-pdf", "tab-boards"]) {
         document.getElementById(bid).classList.toggle("active", bid === id);
       }
@@ -261,49 +264,71 @@
     tabPdf.onclick = renderPdf;
     document.getElementById("tab-boards").onclick = renderBoards;
 
+    function renderQualityInfo(d, prefix = "") {
+      if (d.quality) {
+        const q = d.quality;
+        qbox.innerHTML = `${prefix}质量评分卡：<strong>${q.healthy ? "✅ OK" : "⚠️ " + (q.alerts || []).join(", ")}</strong> · 板数 ${q.boards?.total ?? 0}（多时段 ${q.boards?.multi_time_span ?? 0}） · 入稿图 ${q.pictures?.placed_in_tex ?? 0} · autoheal ${q.tex_pdf?.autoheal ?? 0}`;
+      } else {
+        qbox.textContent = `${prefix}${d.title || ""}（${d.video_name || "无视频"}）· 已加载 ${d.sections.length} 节讲义、${d.boards.length} 张板图。`;
+      }
+    }
+
     function loadPayload(url) {
+      const seq = ++loadSeq;
+      // 切讲次立刻停掉并清空上一讲视频，防止串台/后台出声
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
       qbox.textContent = "正在加载讲义数据…";
       fetch(url, { credentials: "same-origin" })
         .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
         .then((d) => {
+          if (seq !== loadSeq) return;
           DATA = d;
           document.getElementById("board-count").textContent = String((d.boards || []).length);
           const hasVid = Boolean(d.media_url);
           leftPane.style.display = hasVid ? "" : "none";
           layout.classList.toggle("no-video", !hasVid);
+          tabPdf.style.display = d.pdf_url ? "" : "none";
+
           if (hasVid) {
-            if (d.source === "vault" && vaultId) {
-              player.removeAttribute("src");
-              player.load();
-              qbox.textContent = "正在准备本地视频（首次打开 MPEG-TS 录播需约 10–30 秒无损转封装，之后永久秒开）…";
-              fetch(`/api/vault/lectures/${encodeURIComponent(vaultId)}/prepare-media`, { credentials: "same-origin" })
+            if (d.prepare_media_url && !d.video_ready) {
+              qbox.textContent = `正在首次无损转封装 ${d.title}（${d.video_name}），约需 10–30 秒，完成后自动加载（之后永久秒开）…`;
+              fetch(d.prepare_media_url, { credentials: "same-origin" })
                 .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
                 .then((m) => {
+                  if (seq !== loadSeq) return;
                   if (m.ready && m.media_url) {
                     player.src = m.media_url;
-                    if (d.quality) {
-                      const q = d.quality;
-                      qbox.innerHTML = `质量评分卡：<strong>${q.healthy ? "✅ OK" : "⚠️ " + (q.alerts || []).join(", ")}</strong> · 板数 ${q.boards?.total ?? 0} · 入稿图 ${q.pictures?.placed_in_tex ?? 0} · autoheal ${q.tex_pdf?.autoheal ?? 0}`;
-                    } else {
-                      qbox.textContent = `视频已就绪 · 已加载 ${d.sections.length} 节讲义、${d.boards.length} 张板图。点击 PDF 或讲义中任意时间即可跳转。`;
-                    }
+                    player.load();
+                    renderQualityInfo(d, "视频已就绪 · ");
                   }
                 })
-                .catch((e) => { qbox.textContent = `视频准备失败：${e.message}`; });
+                .catch((e) => {
+                  if (seq !== loadSeq) return;
+                  qbox.textContent = `视频准备失败：${e.message}`;
+                });
             } else {
               player.src = d.media_url;
+              player.load();
+              renderQualityInfo(d);
             }
-          }
-          tabPdf.style.display = d.pdf_url ? "" : "none";
-          if (d.quality) {
-            const q = d.quality;
-            qbox.innerHTML = `质量评分卡：<strong>${q.healthy ? "✅ OK" : "⚠️ " + (q.alerts || []).join(", ")}</strong> · 板数 ${q.boards?.total ?? 0}（多时段 ${q.boards?.multi_time_span ?? 0}） · 入稿图 ${q.pictures?.placed_in_tex ?? 0} · autoheal ${q.tex_pdf?.autoheal ?? 0}`;
           } else {
-            qbox.textContent = `已加载 ${d.sections.length} 节讲义、${d.boards.length} 张板图。点击任意蓝色时间戳即可跳转视频。`;
+            renderQualityInfo(d);
           }
-          renderNotes();
+
+          if (currentTab === "tab-pdf" && d.pdf_url) {
+            renderPdf();
+          } else if (currentTab === "tab-boards") {
+            renderBoards();
+          } else {
+            renderNotes();
+          }
         })
-        .catch((err) => { qbox.textContent = `加载失败：${err.message}`; });
+        .catch((err) => {
+          if (seq !== loadSeq) return;
+          qbox.textContent = `加载失败：${err.message}`;
+        });
     }
 
     async function boot() {
@@ -326,9 +351,9 @@
       if (!vaultId || !list.some((x) => x.id === vaultId)) vaultId = list[0].id;
       vaultSelect.value = vaultId;
       vaultSelect.onchange = () => {
-        const next = vaultSelect.value;
-        history.replaceState(null, "", `?vault=${encodeURIComponent(next)}`);
-        loadPayload(`/api/vault/lectures/${encodeURIComponent(next)}/reader`);
+        vaultId = vaultSelect.value;
+        history.replaceState(null, "", `?vault=${encodeURIComponent(vaultId)}`);
+        loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`);
       };
       loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`);
     }
