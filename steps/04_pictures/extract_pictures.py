@@ -1116,6 +1116,9 @@ def main(argv: list[str] | None = None) -> int:
         crop = image[y1:y2, x1:x2]
         if crop.size == 0:
             continue
+        if image_modes.get(image_path) == "ppt":
+            from ppt_edge_clean import clean_ppt_edge_text
+            crop, _ = clean_ppt_edge_text(crop)
         digest = perceptual_hash(crop)
         if digest in seen_hashes:
             continue

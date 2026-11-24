@@ -441,7 +441,8 @@ async function pollDetail(){
     }
     const sm=$('tab-summary.md'); if(sm) sm.style.display=(j.files&&j.files['summary.md'])?'':'none';
     if(j.status==='done'&&resCache[ck('summary.md',true)]===undefined&&!resCache._loading){showRes('summary.md',$('tab-summary.md'))}
-    $('dlRow').innerHTML=Object.entries(j.files||{}).filter(([n,ok])=>ok&&n!=='transcript.json'&&n!=='audio.wav')
+    const readerBtn=(isNotes&&j.status==='done')?`<a href="/reader.html?job=${encodeURIComponent(j.id)}" target="_blank"><button>🎬 视频-讲义联动</button></a>`:'';
+    $('dlRow').innerHTML=readerBtn+Object.entries(j.files||{}).filter(([n,ok])=>ok&&n!=='transcript.json'&&n!=='audio.wav')
       .map(([n])=>`<a href="/api/jobs/${j.id}/file?name=${n}" download><button>⬇ ${n}</button></a>`).join('');
   }catch(e){}
   pollT=setTimeout(pollDetail,CUR?800:999999);

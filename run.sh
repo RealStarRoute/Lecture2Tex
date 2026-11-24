@@ -167,6 +167,10 @@ say() {
   [ -n "$LAST_STEP" ] && printf '  ⏱ %s 用时 %ds（累计 %ds）\n' "$LAST_STEP" $((now - LAST_T)) $((now - RUN_T0))
   LAST_T=$now; LAST_STEP="$*"
   printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"
+  if [[ -n "${PIPELINE_EVENTS_FILE:-}" ]]; then
+    "$PY" -c 'import json,sys,time; open(sys.argv[1],"a",encoding="utf-8").write(json.dumps({"event":"stage","label":sys.argv[2],"ts":round(time.time(),3)},ensure_ascii=False)+"\n")' \
+      "$PIPELINE_EVENTS_FILE" "$*" 2>/dev/null || true
+  fi
 }
 
 # ── 板页主图清单（按 01 RUNBOOK：只有 {板名}.png 是给下游的主图）──────────

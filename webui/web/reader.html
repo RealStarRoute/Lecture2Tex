@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Lecture2Tex · 视频-讲义联动阅读器</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --fg:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg); }
+    header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; border-bottom:1px solid var(--line); background:#0b1220; }
+    header h1 { margin:0; font-size:16px; font-weight:600; }
+    .tabs { display:flex; gap:8px; }
+    .tabs button { background:var(--card); color:var(--fg); border:1px solid var(--line); padding:6px 12px; border-radius:8px; cursor:pointer; }
+    .tabs button.active { background:var(--accent); color:#0b1220; border-color:var(--accent); font-weight:600; }
+    main { display:grid; grid-template-columns: 44% 56%; height:calc(100vh - 54px); }
+    .left { padding:16px; border-right:1px solid var(--line); display:flex; flex-direction:column; gap:12px; }
+    video { width:100%; max-height:60vh; border-radius:10px; background:#000; }
+    .quality { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; font-size:13px; color:var(--muted); }
+    .right { overflow-y:auto; padding:18px 22px; }
+    .sec { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
+    .sec h2 { margin:0 0 8px; font-size:15px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .ts { display:inline-block; background:rgba(56,189,248,.16); color:var(--accent); border:1px solid rgba(56,189,248,.4); border-radius:6px; padding:1px 7px; font-size:12px; cursor:pointer; text-decoration:none; }
+    .ts:hover { background:var(--accent); color:#0b1220; }
+    .item { padding:6px 0; border-top:1px dashed rgba(148,163,184,.18); font-size:14px; line-height:1.65; }
+    .item.formula { font-family:ui-monospace,Consolas,monospace; color:#fde68a; }
+    .item img, .board-grid img { max-width:100%; border-radius:8px; margin-top:6px; border:1px solid var(--line); }
+    .board-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:12px; }
+    .board-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px; font-size:12px; }
+    .muted { color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 id="title">视频-讲义联动阅读器</h1>
+    <div class="tabs">
+      <button id="tab-notes" class="active">讲义联动</button>
+      <button id="tab-boards">板图墙 (<span id="board-count">0</span>)</button>
+    </div>
+  </header>
+  <main>
+    <section class="left">
+      <video id="player" controls preload="metadata"></video>
+      <div class="quality" id="quality-box">正在加载讲义与时间戳数据…</div>
+    </section>
+    <section class="right" id="content"></section>
+  </main>
+  <script>
+    const fmt = (s) => {
+      if (typeof s !== "number" || Number.isNaN(s)) return "--:--";
+      const t = Math.max(0, Math.floor(s));
+      const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+      return h > 0 ? `${h}:${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}` : `${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}`;
+    };
+    const jobId = new URLSearchParams(location.search).get("job");
+    const player = document.getElementById("player");
+    const content = document.getElementById("content");
+    const qbox = document.getElementById("quality-box");
+    let DATA = null;
+
+    function seek(sec) {
+      if (typeof sec !== "number") return;
+      player.currentTime = Math.max(0, sec);
+      player.play().catch(() => {});
+    }
+
+    function renderNotes() {
+      content.innerHTML = "";
+      if (!DATA || !DATA.sections.length) {
+        content.innerHTML = '<p class="muted">暂无 fuse.json 结构化讲义数据。</p>';
+        return;
+      }
+      for (const sec of DATA.sections) {
+        const el = document.createElement("div");
+        el.className = "sec";
+        const spans = (sec.time_spans && sec.time_spans.length ? sec.time_spans : (sec.t_start != null ? [[sec.t_start, sec.t_end]] : []));
+        const chips = spans.map(([a, b]) => `<span class="ts" data-t="${a}">${fmt(a)}–${fmt(b)}</span>`).join(" ");
+        el.innerHTML = `<h2><span>${sec.title}</span>${chips}</h2>`;
+        for (const it of sec.items) {
+          const row = document.createElement("div");
+          row.className = "item " + (it.kind || "");
+          const tchip = it.t != null ? `<span class="ts" data-t="${it.t}">${fmt(it.t)}</span> ` : "";
+          const img = it.image_url ? `<div><img src="${it.image_url}" loading="lazy" /></div>` : "";
+          row.innerHTML = `${tchip}<span>${(it.text || "").replace(/</g, "&lt;")}</span>${img}`;
+          el.appendChild(row);
+        }
+        content.appendChild(el);
+      }
+    }
+
+    function renderBoards() {
+      content.innerHTML = "";
+      const grid = document.createElement("div");
+      grid.className = "board-grid";
+      for (const b of (DATA?.boards || [])) {
+        const card = document.createElement("div");
+        card.className = "board-card";
+        const t = b.t_start ?? b.t_done;
+        card.innerHTML = `<div><strong>${b.stem}</strong> <span class="muted">${b.mode}</span> ${t != null ? `<span class="ts" data-t="${t}">${fmt(t)}</span>` : ""}</div><img src="${b.image_url}" loading="lazy" />`;
+        grid.appendChild(card);
+      }
+      content.appendChild(grid);
+    }
+
+    content.addEventListener("click", (e) => {
+      const chip = e.target.closest(".ts");
+      if (chip) seek(Number(chip.dataset.t));
+    });
+    document.getElementById("tab-notes").onclick = (e) => {
+      e.target.classList.add("active");
+      document.getElementById("tab-boards").classList.remove("active");
+      renderNotes();
+    };
+    document.getElementById("tab-boards").onclick = (e) => {
+      e.target.classList.add("active");
+      document.getElementById("tab-notes").classList.remove("active");
+      renderBoards();
+    };
+
+    if (!jobId) {
+      qbox.textContent = "缺少 URL 参数 ?job=<job_id>";
+    } else {
+      fetch(`/api/jobs/${encodeURIComponent(jobId)}/reader`, { credentials: "same-origin" })
+        .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
+        .then((d) => {
+          DATA = d;
+          document.getElementById("title").textContent = `联动阅读 · ${d.title || jobId}`;
+          document.getElementById("board-count").textContent = String((d.boards || []).length);
+          player.src = d.media_url;
+          if (d.quality) {
+            const q = d.quality;
+            qbox.innerHTML = `质量评分卡：<strong>${q.healthy ? "✅ OK" : "⚠️ " + (q.alerts || []).join(", ")}</strong> · 板数 ${q.boards?.total ?? 0} · 入稿图 ${q.pictures?.placed_in_tex ?? 0} · autoheal ${q.tex_pdf?.autoheal ?? 0}`;
+          } else {
+            qbox.textContent = `已加载 ${d.sections.length} 节讲义、${d.boards.length} 张板图。点击任意蓝色时间戳即可跳转视频。`;
+          }
+          renderNotes();
+        })
+        .catch((err) => { qbox.textContent = `加载失败：${err.message}`; });
+    }
+  </script>
+</body>
+</html>

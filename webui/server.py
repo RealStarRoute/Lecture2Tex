@@ -171,9 +171,9 @@ def _local_host(host: str) -> bool:
 
 
 # ------------------------------------------------------- 持久化任务队列 --
-# 仅当 WEBUI_QUEUE=1 时启用；默认由 webui/run.sh 打开，测试/旧部署保持内存 JobManager。
+# 默认启用 SQLite 持久化队列 + owner 隔离；仅显式 WEBUI_QUEUE=0 时退回旧内存 JobManager（已废弃）。
 def _queue_enabled() -> bool:
-    return os.environ.get("WEBUI_QUEUE", "0").strip() == "1"
+    return os.environ.get("WEBUI_QUEUE", "1").strip() != "0"
 
 
 def _qconn():
@@ -352,6 +352,30 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         from app.mdrender import render_md_to_html
         handler._json({"name": name,
                        "html": render_md_to_html(f.read_text(encoding="utf-8", errors="replace"))})
+        return True
+    if action == "reader" and method == "GET":
+        from app import reader as readermod
+        work = cfgmod.outputs_dir(cfgmod.load()) / jid / "work"
+        payload = readermod.build_reader_payload(work, jid)
+        payload["title"] = full["title"]
+        handler._json(payload)
+        return True
+    if action == "media" and method == "GET":
+        mp = Path(row.get("media_path") or "")
+        if not mp.is_file():
+            handler._json({"error": "源视频不存在"}, 404)
+            return True
+        _serve_media_range(handler, mp)
+        return True
+    if action.startswith("asset/") and method == "GET":
+        from app import reader as readermod
+        work = cfgmod.outputs_dir(cfgmod.load()) / jid / "work"
+        rel = action[len("asset/"):]
+        target = readermod.safe_asset_path(work, rel)
+        if target is None:
+            handler._json({"error": "资源不存在或路径非法"}, 404)
+            return True
+        handler._file(target)
         return True
     if action == "result" and method == "GET":
         name = q.get("name", "notes.tex")
@@ -871,7 +895,9 @@ class Handler(BaseHTTPRequestHandler):
                         conn.close()
                     if qrow is not None:
                         return _queue_route(self, qrow, action, method, q)
-                job = MGR.get(jid)
+                    if MGR is None:
+                        return self._json({"error": "任务不存在"}, 404)
+                job = MGR.get(jid) if MGR is not None else None
                 if not job:
                     return self._json({"error": "任务不存在"}, 404)
                 if action == "" and method == "GET":
@@ -927,11 +953,56 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"error": "not found"}, 404)
 
 
+def _serve_media_range(handler, path: Path) -> None:
+    """支持 HTTP Range (206 Partial Content) 流式发送音视频，供前端点击时间戳秒级跳转。"""
+    import mimetypes
+    size = path.stat().st_size
+    ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+    rng = (handler.headers.get("Range") or "").strip()
+    start, end, status = 0, size - 1, 200
+    if rng.startswith("bytes="):
+        spec = rng[6:].split(",", 1)[0].strip()
+        a, _, b = spec.partition("-")
+        try:
+            if a:
+                start = int(a)
+                end = int(b) if b else size - 1
+            elif b:
+                start = max(0, size - int(b))
+                end = size - 1
+            if start < 0 or start >= size or end < start:
+                handler.send_response(416)
+                handler.send_header("Content-Range", f"bytes */{size}")
+                handler.end_headers()
+                return
+            end = min(end, size - 1)
+            status = 206
+        except ValueError:
+            start, end, status = 0, size - 1, 200
+    length = max(0, end - start + 1)
+    handler.send_response(status)
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Content-Length", str(length))
+    if status == 206:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+    handler.end_headers()
+    with path.open("rb") as f:
+        f.seek(start)
+        rem = length
+        while rem > 0:
+            chunk = f.read(min(65536, rem))
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+            rem -= len(chunk)
+
+
 def _match_job(path: str):
     parts = [p for p in path.split("/") if p]
     if len(parts) >= 3 and parts[0] == "api" and parts[1] == "jobs":
         jid = parts[2]
-        action = parts[3] if len(parts) > 3 else ""
+        action = "/".join(parts[3:]) if len(parts) > 3 else ""
         return jid, action
     return None
 

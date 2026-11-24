@@ -16,13 +16,16 @@ run_suite() {
   "$PY" -m unittest discover -s "$start" -p 'test_*.py' -t "$top"
 }
 
+echo "=== pipeline_dag ==="
+"$PY" -m unittest test_pipeline_dag
+
 run_suite "01_wholeboard_capture" "steps/01_wholeboard_capture" "steps/01_wholeboard_capture"
 run_suite "04_pictures" "steps/04_pictures" "steps/04_pictures"
 run_suite "05_refine" "steps/05_refine/tests" "steps/05_refine/tests"
 run_suite "06_json_to_tex" "steps/06_json_to_tex" "steps/06_json_to_tex"
 run_suite "07_tex_to_pdf" "steps/07_tex_to_pdf/tests" "steps/07_tex_to_pdf/tests"
 
-echo "=== webui (queue + integration) ==="
-(cd webui && "$PY" -m unittest tests.test_queue tests.test_integration)
+echo "=== webui (queue + integration + reader) ==="
+(cd webui && "$PY" -m unittest tests.test_queue tests.test_integration tests.test_reader)
 
 echo "✅ 全部核心测试套件通过"
