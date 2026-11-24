@@ -22,13 +22,25 @@ REPO = Path(__file__).resolve().parent.parent
 WEBUI = REPO / "webui"
 
 
-def _port_ready(url: str) -> bool:
+def _local_client_ready(base: str) -> bool:
+    """只有当该端口确实跑着 LECTURE_LOCAL_CLIENT=1 的本机服务且返回 200 时才复用。"""
+    import json
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url, timeout=1.5) as r:
-            return r.status in (200, 302)
+        with opener.open(base + "/api/vault/lectures", timeout=1.5) as r:
+            if r.status != 200:
+                return False
+            data = json.loads(r.read().decode("utf-8"))
+            return bool(data.get("local_client"))
     except Exception:
         return False
+
+
+def _port_in_use(port: int) -> bool:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,7 +51,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-window", action="store_true", help="仅启动本地服务，不创建桌面窗口（调试/测试用）")
     args = ap.parse_args(argv)
 
-    base = f"http://127.0.0.1:{args.port}"
+    port = args.port
+    base = f"http://127.0.0.1:{port}"
+    # 若默认端口已被非本地客户端的旧服务占用，自动顺延挑空闲端口，绝不误连旧进程
+    if not _local_client_ready(base) and _port_in_use(port):
+        for cand in range(port + 1, port + 30):
+            if not _port_in_use(cand):
+                port = cand
+                base = f"http://127.0.0.1:{port}"
+                break
     target = base + (args.page if args.page.startswith("/") else "/" + args.page)
 
     env = dict(os.environ)
@@ -49,16 +69,16 @@ def main(argv: list[str] | None = None) -> int:
     env["PYTHONUNBUFFERED"] = "1"
 
     proc = None
-    if not _port_ready(base + "/api/vault/lectures"):
+    if not _local_client_ready(base):
         proc = subprocess.Popen(
             [sys.executable, str(WEBUI / "server.py"),
-             "--host", "127.0.0.1", "--port", str(args.port)],
+             "--host", "127.0.0.1", "--port", str(port)],
             cwd=str(WEBUI),
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         for _ in range(40):
-            if _port_ready(base + "/api/vault/lectures"):
+            if _local_client_ready(base):
                 break
             if proc.poll() is not None:
                 print("[Lecture2TeX Client] 本地服务启动失败", file=sys.stderr)
