@@ -515,8 +515,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True}, cookie="")
         if path == "/login" and method == "GET":
             return self._file(WEB_DIR / "login.html")
+        # Local-First 客户端模式（仅显式设置 LECTURE_LOCAL_CLIENT=1 且仅服务本机回环时免登录）
+        if (not username
+                and os.environ.get("LECTURE_LOCAL_CLIENT", "").strip() == "1"
+                and self.client_address[0] in ("127.0.0.1", "::1")):
+            username = "local"
         if not username and not path.startswith("/assets/"):
-            if path in ("/", "/index.html") and method == "GET":
+            if path in ("/", "/index.html", "/reader.html") and method == "GET":
                 self.send_response(302)
                 self.send_header("Location", "/login")
                 self.send_header("Content-Length", "0")
@@ -526,6 +531,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "GET" and path in ("/", "/index.html"):
             return self._file(WEB_DIR / "index.html")
+        if method == "GET" and path == "/reader.html":
+            return self._file(WEB_DIR / "reader.html")
 
         if method == "GET" and path.startswith("/assets/"):
             rel = path[len("/assets/"):]
@@ -947,6 +954,42 @@ class Handler(BaseHTTPRequestHandler):
                     if not f.exists():
                         return self._json({"error": "文件尚未生成"}, 404)
                     return self._file(f, download_name=f"{job.title}_{name}")
+            if path == "/api/vault/lectures" and method == "GET":
+                from app import vault as vaultmod
+                return self._json({
+                    "vault_dir": str(vaultmod.vault_root()),
+                    "local_client": os.environ.get("LECTURE_LOCAL_CLIENT", "").strip() == "1",
+                    "lectures": vaultmod.list_lectures(),
+                })
+            if path.startswith("/api/vault/lectures/") and method == "GET":
+                from app import reader as readermod, vault as vaultmod
+                parts = [p for p in path.split("/") if p]
+                # /api/vault/lectures/<lid>/<action...>
+                if len(parts) >= 5:
+                    lid = parts[3]
+                    vact = "/".join(parts[4:])
+                    ldir = vaultmod.resolve_lecture_dir(lid)
+                    if ldir is None:
+                        return self._json({"error": "讲次不存在"}, 404)
+                    if vact == "reader":
+                        payload = vaultmod.build_vault_reader_payload(lid)
+                        return self._json(payload or {"available": False, "sections": []})
+                    if vact == "media":
+                        vid = vaultmod._find_video(ldir)
+                        if vid is None:
+                            return self._json({"error": "该讲次未附带本地视频"}, 404)
+                        return _serve_media_range(self, vid)
+                    if vact == "pdf":
+                        pdf = vaultmod._find_pdf(ldir)
+                        if pdf is None:
+                            return self._json({"error": "PDF 尚未生成"}, 404)
+                        return self._file(pdf)
+                    if vact.startswith("asset/"):
+                        rel = vact[len("asset/"):]
+                        target = readermod.safe_asset_path(ldir, rel)
+                        if target is None:
+                            return self._json({"error": "资源不存在或路径非法"}, 404)
+                        return self._file(target)
             return self._json({"error": "未知接口"}, 404)
 
         # 静态资源（无）

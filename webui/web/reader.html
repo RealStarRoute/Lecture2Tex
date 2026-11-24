@@ -3,48 +3,62 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Lecture2TeX · 视频-讲义联动阅读器</title>
+  <title>Lecture2TeX · 本地讲义与视频联动客户端</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
   <style>
     :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --fg:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; }
     * { box-sizing:border-box; }
     body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg); }
-    header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; border-bottom:1px solid var(--line); background:#0b1220; }
-    header h1 { margin:0; font-size:16px; font-weight:600; }
-    .tabs { display:flex; gap:8px; }
-    .tabs button { background:var(--card); color:var(--fg); border:1px solid var(--line); padding:6px 12px; border-radius:8px; cursor:pointer; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 18px; border-bottom:1px solid var(--line); background:#0b1220; flex-wrap:wrap; }
+    .brand { display:flex; align-items:center; gap:10px; }
+    .brand h1 { margin:0; font-size:15px; font-weight:700; }
+    .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:rgba(56,189,248,.16); color:var(--accent); border:1px solid rgba(56,189,248,.35); }
+    select { background:var(--card); color:var(--fg); border:1px solid var(--line); padding:6px 10px; border-radius:8px; font-size:13px; max-width:340px; }
+    .tabs { display:flex; gap:8px; align-items:center; }
+    .tabs button, .tabs a { background:var(--card); color:var(--fg); border:1px solid var(--line); padding:6px 12px; border-radius:8px; cursor:pointer; font-size:13px; text-decoration:none; }
     .tabs button.active { background:var(--accent); color:#0b1220; border-color:var(--accent); font-weight:600; }
     main { display:grid; grid-template-columns: 44% 56%; height:calc(100vh - 54px); }
+    main.no-video { grid-template-columns: 1fr; }
     .left { padding:16px; border-right:1px solid var(--line); display:flex; flex-direction:column; gap:12px; }
     video { width:100%; max-height:60vh; border-radius:10px; background:#000; }
-    .quality { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; font-size:13px; color:var(--muted); }
+    .quality { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; font-size:13px; color:var(--muted); line-height:1.6; }
     .right { overflow-y:auto; padding:18px 22px; }
     .sec { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
     .sec h2 { margin:0 0 8px; font-size:15px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-    .ts { display:inline-block; background:rgba(56,189,248,.16); color:var(--accent); border:1px solid rgba(56,189,248,.4); border-radius:6px; padding:1px 7px; font-size:12px; cursor:pointer; text-decoration:none; }
+    .ts { display:inline-block; background:rgba(56,189,248,.16); color:var(--accent); border:1px solid rgba(56,189,248,.4); border-radius:6px; padding:1px 7px; font-size:12px; cursor:pointer; }
     .ts:hover { background:var(--accent); color:#0b1220; }
-    .item { padding:6px 0; border-top:1px dashed rgba(148,163,184,.18); font-size:14px; line-height:1.65; }
-    .item.formula { font-family:ui-monospace,Consolas,monospace; color:#fde68a; }
-    .item img, .board-grid img { max-width:100%; border-radius:8px; margin-top:6px; border:1px solid var(--line); }
+    .item { padding:7px 0; border-top:1px dashed rgba(148,163,184,.18); font-size:14px; line-height:1.7; }
+    .item.formula { color:#fde68a; }
+    .item img, .board-grid img { max-width:100%; border-radius:8px; margin-top:6px; border:1px solid var(--line); background:#fff; }
     .board-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:12px; }
     .board-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px; font-size:12px; }
+    .pdf-frame { width:100%; height:calc(100vh - 96px); border:1px solid var(--line); border-radius:10px; background:#fff; }
     .muted { color:var(--muted); }
   </style>
 </head>
 <body>
   <header>
-    <h1 id="title">视频-讲义联动阅读器</h1>
+    <div class="brand">
+      <h1 id="title">Lecture2TeX</h1>
+      <span class="badge" id="modeBadge">Local-First</span>
+      <select id="vaultSelect" style="display:none" title="切换本地讲义库讲次"></select>
+    </div>
     <div class="tabs">
-      <button id="tab-notes" class="active">讲义联动</button>
+      <button id="tab-notes" class="active">交互讲义</button>
+      <button id="tab-pdf" style="display:none">成稿 PDF</button>
       <button id="tab-boards">板图墙 (<span id="board-count">0</span>)</button>
+      <a href="/">返回工作台</a>
     </div>
   </header>
-  <main>
-    <section class="left">
+  <main id="layout">
+    <section class="left" id="leftPane">
       <video id="player" controls preload="metadata"></video>
-      <div class="quality" id="quality-box">正在加载讲义与时间戳数据…</div>
+      <div class="quality" id="quality-box">正在加载本地讲义与时间戳数据…</div>
     </section>
     <section class="right" id="content"></section>
   </main>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
   <script>
     const fmt = (s) => {
       if (typeof s !== "number" || Number.isNaN(s)) return "--:--";
@@ -52,22 +66,49 @@
       const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
       return h > 0 ? `${h}:${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}` : `${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}`;
     };
-    const jobId = new URLSearchParams(location.search).get("job");
+    const qs = new URLSearchParams(location.search);
+    const jobId = qs.get("job");
+    let vaultId = qs.get("vault");
     const player = document.getElementById("player");
     const content = document.getElementById("content");
     const qbox = document.getElementById("quality-box");
+    const layout = document.getElementById("layout");
+    const leftPane = document.getElementById("leftPane");
+    const vaultSelect = document.getElementById("vaultSelect");
+    const tabPdf = document.getElementById("tab-pdf");
     let DATA = null;
 
     function seek(sec) {
-      if (typeof sec !== "number") return;
+      if (typeof sec !== "number" || !DATA?.media_url) return;
       player.currentTime = Math.max(0, sec);
       player.play().catch(() => {});
     }
 
+    function renderMathIn(el) {
+      if (typeof window.renderMathInElement === "function") {
+        try {
+          window.renderMathInElement(el, {
+            delimiters: [
+              { left: "$$", right: "$$", display: true },
+              { left: "$", right: "$", display: false },
+            ],
+            throwOnError: false,
+          });
+        } catch (_) {}
+      }
+    }
+
+    function setActiveTab(id) {
+      for (const bid of ["tab-notes", "tab-pdf", "tab-boards"]) {
+        document.getElementById(bid).classList.toggle("active", bid === id);
+      }
+    }
+
     function renderNotes() {
+      setActiveTab("tab-notes");
       content.innerHTML = "";
       if (!DATA || !DATA.sections.length) {
-        content.innerHTML = '<p class="muted">暂无 fuse.json 结构化讲义数据。</p>';
+        content.innerHTML = '<p class="muted">暂无 fuse.json 结构化讲义数据（可切换到「成稿 PDF」或「板图墙」查看）。</p>';
         return;
       }
       for (const sec of DATA.sections) {
@@ -81,14 +122,26 @@
           row.className = "item " + (it.kind || "");
           const tchip = it.t != null ? `<span class="ts" data-t="${it.t}">${fmt(it.t)}</span> ` : "";
           const img = it.image_url ? `<div><img src="${it.image_url}" loading="lazy" /></div>` : "";
-          row.innerHTML = `${tchip}<span>${(it.text || "").replace(/</g, "&lt;")}</span>${img}`;
+          const safeTxt = (it.text || "").replace(/</g, "&lt;");
+          row.innerHTML = `${tchip}<span>${safeTxt}</span>${img}`;
           el.appendChild(row);
         }
         content.appendChild(el);
       }
+      renderMathIn(content);
+    }
+
+    function renderPdf() {
+      setActiveTab("tab-pdf");
+      if (!DATA?.pdf_url) {
+        content.innerHTML = '<p class="muted">该讲次尚未生成 PDF。</p>';
+        return;
+      }
+      content.innerHTML = `<iframe class="pdf-frame" src="${DATA.pdf_url}"></iframe>`;
     }
 
     function renderBoards() {
+      setActiveTab("tab-boards");
       content.innerHTML = "";
       const grid = document.createElement("div");
       grid.className = "board-grid";
@@ -106,30 +159,26 @@
       const chip = e.target.closest(".ts");
       if (chip) seek(Number(chip.dataset.t));
     });
-    document.getElementById("tab-notes").onclick = (e) => {
-      e.target.classList.add("active");
-      document.getElementById("tab-boards").classList.remove("active");
-      renderNotes();
-    };
-    document.getElementById("tab-boards").onclick = (e) => {
-      e.target.classList.add("active");
-      document.getElementById("tab-notes").classList.remove("active");
-      renderBoards();
-    };
+    document.getElementById("tab-notes").onclick = renderNotes;
+    tabPdf.onclick = renderPdf;
+    document.getElementById("tab-boards").onclick = renderBoards;
 
-    if (!jobId) {
-      qbox.textContent = "缺少 URL 参数 ?job=<job_id>";
-    } else {
-      fetch(`/api/jobs/${encodeURIComponent(jobId)}/reader`, { credentials: "same-origin" })
+    function loadPayload(url) {
+      qbox.textContent = "正在加载讲义数据…";
+      fetch(url, { credentials: "same-origin" })
         .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
         .then((d) => {
           DATA = d;
-          document.getElementById("title").textContent = `联动阅读 · ${d.title || jobId}`;
+          document.getElementById("title").textContent = d.title || "Lecture2TeX";
           document.getElementById("board-count").textContent = String((d.boards || []).length);
-          player.src = d.media_url;
+          const hasVid = Boolean(d.media_url);
+          leftPane.style.display = hasVid ? "" : "none";
+          layout.classList.toggle("no-video", !hasVid);
+          if (hasVid) player.src = d.media_url;
+          tabPdf.style.display = d.pdf_url ? "" : "none";
           if (d.quality) {
             const q = d.quality;
-            qbox.innerHTML = `质量评分卡：<strong>${q.healthy ? "✅ OK" : "⚠️ " + (q.alerts || []).join(", ")}</strong> · 板数 ${q.boards?.total ?? 0} · 入稿图 ${q.pictures?.placed_in_tex ?? 0} · autoheal ${q.tex_pdf?.autoheal ?? 0}`;
+            qbox.innerHTML = `质量评分卡：<strong>${q.healthy ? "✅ OK" : "⚠️ " + (q.alerts || []).join(", ")}</strong><br/>板数 ${q.boards?.total ?? 0}（多时段 ${q.boards?.multi_time_span ?? 0}） · 入稿图 ${q.pictures?.placed_in_tex ?? 0} · autoheal ${q.tex_pdf?.autoheal ?? 0}`;
           } else {
             qbox.textContent = `已加载 ${d.sections.length} 节讲义、${d.boards.length} 张板图。点击任意蓝色时间戳即可跳转视频。`;
           }
@@ -137,6 +186,34 @@
         })
         .catch((err) => { qbox.textContent = `加载失败：${err.message}`; });
     }
+
+    async function boot() {
+      if (jobId) {
+        document.getElementById("modeBadge").textContent = "任务产物";
+        loadPayload(`/api/jobs/${encodeURIComponent(jobId)}/reader`);
+        return;
+      }
+      const resp = await fetch("/api/vault/lectures", { credentials: "same-origin" });
+      if (!resp.ok) { qbox.textContent = `无法读取本地讲义库（HTTP ${resp.status}）`; return; }
+      const vdata = await resp.json();
+      document.getElementById("modeBadge").textContent = vdata.local_client ? "本地客户端 · Vault" : "Vault 讲义库";
+      const list = vdata.lectures || [];
+      if (!list.length) {
+        qbox.textContent = `本地讲义目录（${vdata.vault_dir}）暂无已生成讲义。`;
+        return;
+      }
+      vaultSelect.innerHTML = list.map((x) => `<option value="${x.id}">${x.title}${x.has_video ? " 🎬" : ""}${x.has_pdf ? " 📄" : ""}</option>`).join("");
+      vaultSelect.style.display = "";
+      if (!vaultId || !list.some((x) => x.id === vaultId)) vaultId = list[0].id;
+      vaultSelect.value = vaultId;
+      vaultSelect.onchange = () => {
+        const next = vaultSelect.value;
+        history.replaceState(null, "", `?vault=${encodeURIComponent(next)}`);
+        loadPayload(`/api/vault/lectures/${encodeURIComponent(next)}/reader`);
+      };
+      loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`);
+    }
+    boot();
   </script>
 </body>
 </html>

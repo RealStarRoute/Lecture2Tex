@@ -1,0 +1,160 @@
+# -*- coding: utf-8 -*-
+"""Local-First 本地 Vault 课程讲义索引与零复制资源访问层。
+
+直接扫描本地 Vault 目录（默认仓库 `data/`，可用 `LECTURE_VAULT_DIR` 覆盖），
+发现所有包含讲义产物（`fuse.json` / `boards.json` / `notes.pdf`）的讲次目录，
+对外提供与 `/api/jobs/{id}/reader` 完全同构的联动阅读载荷，实现“本地直读零上传、
+云端只放轻数据也能无缝展示”的统一架构。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from app import reader as readermod
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v")
+
+
+def vault_root() -> Path:
+    raw = os.environ.get("LECTURE_VAULT_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (REPO_ROOT / "data").resolve()
+
+
+def _natural_key(s: str) -> list[Any]:
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def _is_lecture_dir(d: Path) -> bool:
+    if not d.is_dir() or d.name in ("test", "__pycache__", ".git"):
+        return False
+    return any((d / name).is_file() for name in (
+        "fuse.json", "boards.json", "notes.tex", "notes.pdf",
+    )) or (d / "build" / "notes.pdf").is_file()
+
+
+def _find_video(d: Path) -> Path | None:
+    for ext in _VIDEO_EXTS:
+        cands = sorted(d.glob(f"*{ext}"))
+        if cands:
+            return cands[0]
+    return None
+
+
+def _find_pdf(d: Path) -> Path | None:
+    for p in (d / "build" / "notes.pdf", d / "notes.pdf"):
+        if p.is_file():
+            return p
+    return None
+
+
+def _encode_id(rel_posix: str) -> str:
+    return rel_posix.replace("/", "__")
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
+    """扫描 Vault 目录下 1–2 层深度的所有讲次目录，返回结构化摘要列表。"""
+    base = (root or vault_root()).resolve()
+    if not base.is_dir():
+        return []
+
+    found: list[Path] = []
+    for child in sorted(base.iterdir(), key=lambda p: _natural_key(p.name)):
+        if not child.is_dir() or child.name.startswith(".") or child.name == "test":
+            continue
+        if _is_lecture_dir(child):
+            found.append(child)
+            continue
+        # 二级课程容器（例如 data/3/1..18）
+        for sub in sorted(child.iterdir(), key=lambda p: _natural_key(p.name)):
+            if _is_lecture_dir(sub):
+                found.append(sub)
+
+    items: list[dict[str, Any]] = []
+    for d in found:
+        rel = d.relative_to(base).as_posix()
+        lid = _encode_id(rel)
+        parts = rel.split("/")
+        course = f"课程 {parts[0]}" if len(parts) > 1 else "单讲目录"
+        label = f"第 {parts[-1]} 讲" if parts[-1].isdigit() else parts[-1]
+        vid = _find_video(d)
+        pdf = _find_pdf(d)
+        qr = _load_json(d / "quality_report.json")
+        boards_doc = _load_json(d / "boards.json")
+        n_boards = len(boards_doc.get("boards") or [])
+        items.append({
+            "id": lid,
+            "rel_path": rel,
+            "course": course,
+            "title": f"{course} · {label}",
+            "has_video": vid is not None,
+            "video_name": vid.name if vid else "",
+            "has_pdf": pdf is not None,
+            "pdf_kb": round(pdf.stat().st_size / 1024, 1) if pdf else 0.0,
+            "has_fuse": (d / "fuse.json").is_file(),
+            "n_boards": n_boards,
+            "healthy": qr.get("healthy") if qr else None,
+            "reader_url": f"/reader.html?vault={lid}",
+        })
+    return items
+
+
+def resolve_lecture_dir(lid: str, root: Path | None = None) -> Path | None:
+    """将 lecture id 安全解析到 Vault 内对应讲次目录，防止目录穿越。"""
+    if not lid or ".." in lid or "/" in lid or "\\" in lid:
+        return None
+    base = (root or vault_root()).resolve()
+    rel = lid.replace("__", "/")
+    target = (base / rel).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return None
+    return target if _is_lecture_dir(target) else None
+
+
+def build_vault_reader_payload(lid: str, root: Path | None = None) -> dict[str, Any] | None:
+    """返回与 /api/jobs/{id}/reader 完全同构的交互式联动载荷。"""
+    d = resolve_lecture_dir(lid, root)
+    if d is None:
+        return None
+    payload = readermod.build_reader_payload(d, lid)
+    # 重写资源前缀为 /api/vault/lectures/{lid}/...
+    prefix_old = f"/api/jobs/{lid}/asset/"
+    prefix_new = f"/api/vault/lectures/{lid}/asset/"
+    for sec in payload.get("sections") or []:
+        for it in sec.get("items") or []:
+            u = it.get("image_url") or ""
+            if u.startswith(prefix_old):
+                it["image_url"] = prefix_new + u[len(prefix_old):]
+    for b in payload.get("boards") or []:
+        u = b.get("image_url") or ""
+        if u.startswith(prefix_old):
+            b["image_url"] = prefix_new + u[len(prefix_old):]
+
+    vid = _find_video(d)
+    pdf = _find_pdf(d)
+    rel = lid.replace("__", "/")
+    payload["source"] = "vault"
+    payload["title"] = f"本地讲义 · {rel}"
+    payload["has_video"] = vid is not None
+    payload["media_url"] = f"/api/vault/lectures/{lid}/media" if vid else ""
+    payload["has_pdf"] = pdf is not None
+    payload["pdf_url"] = f"/api/vault/lectures/{lid}/pdf" if pdf else ""
+    return payload
