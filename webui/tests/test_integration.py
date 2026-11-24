@@ -205,7 +205,9 @@ class DefaultToAPITest(unittest.TestCase):
 
     def test_auto_provider_uses_cloud_when_key_present(self):
         s = cfgmod.llm_settings(self._cfg("auto", "sk-test"))
-        self.assertEqual(s["provider"], "glm")
+        self.assertEqual(s["provider"], "api")
+        # 兼容历史配置里的 provider="glm" 自动归一化为 "api"
+        self.assertEqual(cfgmod.effective_provider({"llm": {"provider": "glm"}}), "api")
         self.assertFalse(pipeline.is_local_url(s["base_url"]))
 
     def test_auto_provider_falls_back_to_local_without_key(self):
