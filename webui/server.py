@@ -25,11 +25,21 @@ from app import pipeline
 from app import upload as uploadmod
 from app import store as storemod
 from app import readonly as readonlymod
-from app import plans as plansmod
+try:
+    from app import plans as plansmod
+except ImportError:
+    plansmod = None
 from app import knowledge as knowledgemod
 from app import generate as generatemod
 from app import practice as practicemod
-from app import grading as gradingmod
+try:
+    from app import grading as gradingmod
+except ImportError:
+    gradingmod = None
+try:
+    from app import exam_extract as examextractmod
+except ImportError:
+    examextractmod = None
 from app.summarize import LLMAuthError, _chat
 from app.utils import is_media_file, find_local_models
 
@@ -452,11 +462,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
 
     def _is_upload(self) -> bool:
-        """POST /api/upload 且 multipart：全站唯一允许的非 JSON 请求体。"""
+        """允许的非 JSON 二进制上传接口（均受 same-origin 保护）。"""
         p = self.path.split("?", 1)[0]
         ctype = (self.headers.get("Content-Type") or "").lower()
         return ((p == "/api/upload" and "multipart/form-data" in ctype)
-                or (p == "/api/upload/chunk" and "application/octet-stream" in ctype))
+                or (p in ("/api/upload/chunk", "/api/exam-points/import")
+                    and "application/octet-stream" in ctype))
 
     def _route(self, method: str):
         try:
@@ -600,11 +611,52 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("mastery") or None,
                     q.get("q") or None,
                 ))
+            if examextractmod is not None and method == "GET" and path == "/api/exam-points/page":
+                try:
+                    page_no = int(q.get("page") or "0")
+                except ValueError:
+                    return self._json({"error": "页码无效"}, 400)
+                img = examextractmod.page_image(
+                    readonlymod.DATA, q.get("course") or "", q.get("doc") or "", page_no,
+                )
+                if not img:
+                    return self._json({"error": "公式预览不存在"}, 404)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(img)))
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                self.wfile.write(img)
+                return
+            if examextractmod is not None and method == "POST" and path == "/api/exam-points/import":
+                course_name = (q.get("course") or "").strip()
+                filename = (q.get("filename") or "").strip()
+                if not course_name or not filename:
+                    return self._json({"error": "缺少课程名称或文件名"}, 400)
+                try:
+                    n = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    return self._json({"error": "Content-Length 无效"}, 400)
+                if n <= 0 or n > examextractmod.MAX_UPLOAD:
+                    self.close_connection = True
+                    return self._json({"error": "文件为空或超过 64 MB 限制"}, 413 if n > examextractmod.MAX_UPLOAD else 400)
+                body = self.rfile.read(n)
+                courses = readonlymod.courses(MGR).get("courses", [])
+                matched = next((c for c in courses if c.get("name") == course_name or c.get("id") == course_name), None)
+                cid = matched["id"] if matched else examextractmod.new_course_id(course_name)
+                cname = matched["name"] if matched else course_name
+                try:
+                    res = examextractmod.import_file(
+                        readonlymod.DATA, filename=filename, body=body, course_id=cid, course=cname,
+                    )
+                    return self._json(res)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
             if method == "GET" and path == "/api/library":
                 return self._json(readonlymod.library(MGR))
             if method == "GET" and path == "/api/search":
                 return self._json(readonlymod.search(q.get("q", ""), MGR))
-            if path == "/api/plans":
+            if plansmod is not None and path == "/api/plans":
                 if method == "GET":
                     return self._json(plansmod.load())
                 if method == "POST":
@@ -614,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as e:
                         return self._json({"error": str(e)}, 400)
                     return self._json({"plan": plansmod.upsert(plan)})
-            if path.startswith("/api/plans/"):
+            if plansmod is not None and path.startswith("/api/plans/"):
                 rest = [x for x in path[len("/api/plans/"):].split("/") if x]
                 if not rest:
                     return self._json({"error": "未知接口"}, 404)
@@ -734,7 +786,7 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST" and len(rest) == 2 and rest[1] == "delete":
                     return self._json({"ok": practicemod.delete_wrong(wid)})
                 return self._json({"error": "未知接口"}, 404)
-            if method == "GET" and path == "/api/grading/export.csv":
+            if gradingmod is not None and method == "GET" and path == "/api/grading/export.csv":
                 aid = q.get("assignment") or None
                 text = gradingmod.export_csv(aid)
                 data = text.encode("utf-8")
@@ -745,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
                 return
-            if method == "GET" and path == "/api/grading/similarity":
+            if gradingmod is not None and method == "GET" and path == "/api/grading/similarity":
                 aid = q.get("assignment") or ""
                 if not aid:
                     return self._json({"error": "缺少 assignment"}, 400)
@@ -753,7 +805,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(gradingmod.similarity(aid, float(q.get("threshold") or 0.6)))
                 except (ValueError, TypeError) as e:
                     return self._json({"error": str(e)}, 400)
-            if path == "/api/grading":
+            if gradingmod is not None and path == "/api/grading":
                 if method == "GET":
                     aid = q.get("assignment") or ""
                     if aid:
@@ -766,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json(gradingmod.batch_grade(body.get("assignment_id") or ""))
                     except ValueError as e:
                         return self._json({"error": str(e)}, 400)
-            if path.startswith("/api/grading/"):
+            if gradingmod is not None and path.startswith("/api/grading/"):
                 rest = [x for x in path[len("/api/grading/"):].split("/") if x]
                 if not rest:
                     return self._json({"error": "未知接口"}, 404)
