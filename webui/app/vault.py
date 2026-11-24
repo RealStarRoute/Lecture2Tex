@@ -56,24 +56,51 @@ def playable_media_path(src: Path) -> Path | None:
         ff = shutil.which("ffmpeg")
         if ff:
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error",
-                   "-i", str(src), "-c", "copy", "-movflags", "+faststart", str(tmp)]
+                   "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                   "-c", "copy", "-movflags", "+faststart", str(tmp)]
+            r = subprocess.run(cmd, capture_output=True, timeout=180,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
+                tmp.replace(cached)
+                return cached
         elif os.name == "nt":
-            cmd = ["wsl", "-e", "/home/lenovo/.local/bin/ffmpeg",
-                   "-y", "-hide_banner", "-loglevel", "error",
-                   "-i", _win_to_wsl(src), "-c", "copy", "-movflags", "+faststart", _win_to_wsl(tmp)]
+            # 在 WSL 原生 Linux /tmp 完成 +faststart 二次写，避免 drvfs 随机写拖慢 5~10 倍
+            wsl_tmp = f"/tmp/l2t_remux_{key}.mp4"
+            wsl_dst = _win_to_wsl(tmp)
+            sh = (
+                f"/home/lenovo/.local/bin/ffmpeg -y -hide_banner -loglevel error "
+                f"-i '{_win_to_wsl(src)}' -map 0:v:0 -map 0:a:0? "
+                f"-c copy -movflags +faststart '{wsl_tmp}' && "
+                f"mv -f '{wsl_tmp}' '{wsl_dst}'"
+            )
+            r = subprocess.run(["wsl", "-e", "bash", "-c", sh], capture_output=True, timeout=180,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
+                tmp.replace(cached)
+                return cached
         else:
             return src
-        r = subprocess.run(cmd, capture_output=True, timeout=180,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
-            tmp.replace(cached)
-            return cached
         if tmp.is_file():
             try:
                 tmp.unlink()
             except OSError:
                 pass
         return src
+
+
+def is_media_cached_or_native(src: Path) -> bool:
+    """快速判断视频是否可直接秒播（原生 ftyp MP4 或已命中 remux 缓存）。"""
+    try:
+        st = src.stat()
+        with src.open("rb") as f:
+            hdr = f.read(16)
+    except OSError:
+        return False
+    if len(hdr) >= 8 and hdr[4:8] == b"ftyp":
+        return True
+    key = hashlib.sha1(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
+    cached = _REMUX_CACHE_DIR / f"{key}.mp4"
+    return cached.is_file() and cached.stat().st_size > 1024
 
 
 def vault_root() -> Path:
