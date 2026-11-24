@@ -51,7 +51,8 @@ def main(argv: list[str] | None = None) -> int:
     proc = None
     if not _port_ready(base + "/api/vault/lectures"):
         proc = subprocess.Popen(
-            [sys.executable, str(WEBUI / "server.py")],
+            [sys.executable, str(WEBUI / "server.py"),
+             "--host", "127.0.0.1", "--port", str(args.port)],
             cwd=str(WEBUI),
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
