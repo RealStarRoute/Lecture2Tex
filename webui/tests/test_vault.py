@@ -20,10 +20,17 @@ class VaultClientTest(unittest.TestCase):
         cls.td = tempfile.TemporaryDirectory()
         cls.old_env = dict(os.environ)
         vault = Path(cls.td.name) / "vault"
+        lec1 = vault / "1"
+        lec1.mkdir(parents=True, exist_ok=True)
+        (lec1 / "1.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42LECTURE1DATA")
+        (lec1 / "fuse.json").write_text(json.dumps({
+            "sections": [{"id": 1, "title": "第一讲导论", "t_start": 0.0, "t_end": 10.0, "blocks": []}]
+        }), encoding="utf-8")
+
         lec = vault / "3" / "8"
         (lec / "boards").mkdir(parents=True, exist_ok=True)
         (lec / "build").mkdir(parents=True, exist_ok=True)
-        (lec / "8.mp4").write_bytes(b"0123456789abcdefghij")
+        (lec / "8.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42LECTURE8DATA")
         (lec / "build" / "notes.pdf").write_bytes(b"%PDF-1.4 demo")
         (lec / "boards" / "b00e00_s00.png").write_bytes(b"\x89PNG\r\n\x1a\n")
         (lec / "boards.json").write_text(json.dumps({
@@ -67,30 +74,47 @@ class VaultClientTest(unittest.TestCase):
         self.assertEqual(st, 200)
         doc = json.loads(raw.decode("utf-8"))
         self.assertTrue(doc["local_client"])
-        self.assertEqual(len(doc["lectures"]), 1)
-        lid = doc["lectures"][0]["id"]
-        self.assertEqual(lid, "3__8")
+        lids = [x["id"] for x in doc["lectures"]]
+        self.assertEqual(lids, ["1", "3__8"])
 
-        st2, _, raw2 = self._get(f"/api/vault/lectures/{lid}/reader")
-        self.assertEqual(st2, 200)
-        rd = json.loads(raw2.decode("utf-8"))
-        self.assertTrue(rd["has_video"])
-        self.assertTrue(rd["has_pdf"])
-        self.assertEqual(rd["media_url"], f"/api/vault/lectures/{lid}/media")
-        self.assertEqual(rd["prepare_media_url"], f"/api/vault/lectures/{lid}/prepare-media")
-        self.assertEqual(rd["sections"][0]["title"], "动量定理")
+        # 验证不同讲次返回各自独立的 media_url / prepare_media_url 与不同视频字节流
+        seen_bytes = set()
+        for lid, expected_vname in (("1", "1.mp4"), ("3__8", "8.mp4")):
+            st2, _, raw2 = self._get(f"/api/vault/lectures/{lid}/reader")
+            self.assertEqual(st2, 200)
+            rd = json.loads(raw2.decode("utf-8"))
+            self.assertTrue(rd["has_video"])
+            self.assertTrue(rd["video_ready"])
+            self.assertEqual(rd["video_name"], expected_vname)
+            self.assertEqual(rd["media_url"], f"/api/vault/lectures/{lid}/media")
+            self.assertEqual(rd["prepare_media_url"], f"/api/vault/lectures/{lid}/prepare-media")
 
-        st3, hdr3, raw3 = self._get(f"/api/vault/lectures/{lid}/media", {"Range": "bytes=0-4"})
-        self.assertEqual(st3, 206)
-        self.assertEqual(raw3, b"01234")
-        self.assertIn("bytes 0-4/20", hdr3.get("Content-Range", ""))
+            st_p, _, raw_p = self._get(rd["prepare_media_url"])
+            self.assertEqual(st_p, 200)
+            pm = json.loads(raw_p.decode("utf-8"))
+            self.assertTrue(pm["ready"])
+            self.assertEqual(pm["media_url"], rd["media_url"])
 
-        st4, _, raw4 = self._get(f"/api/vault/lectures/{lid}/pdf")
+            st3, hdr3, raw3 = self._get(rd["media_url"], {"Range": "bytes=0-23"})
+            self.assertEqual(st3, 206)
+            self.assertIn("bytes 0-23/24", hdr3.get("Content-Range", ""))
+            seen_bytes.add(raw3)
+        self.assertEqual(len(seen_bytes), 2)
+
+        st4, _, raw4 = self._get("/api/vault/lectures/3__8/pdf")
         self.assertEqual(st4, 200)
         self.assertTrue(raw4.startswith(b"%PDF-1.4"))
 
         st5, _, _ = self._get("/api/vault/lectures/..__etc/reader")
         self.assertEqual(st5, 404)
+
+    def test_reader_html_no_stale_vault_id_in_load_payload(self):
+        html = (Path(__file__).resolve().parent.parent / "web" / "reader.html").read_text(encoding="utf-8")
+        self.assertIn("vaultId = vaultSelect.value;", html)
+        start = html.index("function loadPayload(")
+        end = html.index("async function boot()", start)
+        load_body = html[start:end]
+        self.assertNotIn("vaultId", load_body)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from typing import Any
 from app import reader as readermod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+VAULT_API_REV = 2
 _VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v")
 _REMUX_LOCK = threading.Lock()
 _REMUX_CACHE_DIR = Path.home() / ".cache" / "lecture2tex_media"
@@ -53,7 +54,10 @@ def playable_media_path(src: Path) -> Path | None:
         if cached.is_file() and cached.stat().st_size > 1024:
             return cached
         tmp = _REMUX_CACHE_DIR / f"{key}.tmp.mp4"
-        ff = shutil.which("ffmpeg")
+        ff = shutil.which("ffmpeg") or next(
+            (str(p) for p in (Path.home() / ".local" / "bin" / "ffmpeg", Path("/usr/bin/ffmpeg")) if p.is_file()),
+            None,
+        )
         if ff:
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error",
                    "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
@@ -68,7 +72,8 @@ def playable_media_path(src: Path) -> Path | None:
             wsl_tmp = f"/tmp/l2t_remux_{key}.mp4"
             wsl_dst = _win_to_wsl(tmp)
             sh = (
-                f"/home/lenovo/.local/bin/ffmpeg -y -hide_banner -loglevel error "
+                f"FF=$(command -v ffmpeg || echo \"$HOME/.local/bin/ffmpeg\"); "
+                f"\"$FF\" -y -hide_banner -loglevel error "
                 f"-i '{_win_to_wsl(src)}' -map 0:v:0 -map 0:a:0? "
                 f"-c copy -movflags +faststart '{wsl_tmp}' && "
                 f"mv -f '{wsl_tmp}' '{wsl_dst}'"

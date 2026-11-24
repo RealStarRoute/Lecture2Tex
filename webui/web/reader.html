@@ -80,11 +80,27 @@
     let DATA = null;
     let currentTab = "tab-notes";
     let loadSeq = 0;
+    let pdfSeq = 0;
+    let pendingSeek = null;
+
+    player.addEventListener("loadedmetadata", () => {
+      if (pendingSeek !== null) {
+        const target = pendingSeek;
+        pendingSeek = null;
+        player.currentTime = Math.max(0, target);
+        player.play().catch(() => {});
+      }
+    });
 
     function seek(sec) {
       if (typeof sec !== "number" || !DATA?.media_url) return;
-      player.currentTime = Math.max(0, sec);
-      player.play().catch(() => {});
+      if (player.readyState >= 1) {
+        pendingSeek = null;
+        player.currentTime = Math.max(0, sec);
+        player.play().catch(() => {});
+      } else {
+        pendingSeek = Math.max(0, sec);
+      }
     }
 
     function renderMathIn(el) {
@@ -144,6 +160,9 @@
     }
 
     async function renderPdf() {
+      const myLoadSeq = loadSeq;
+      const myPdfSeq = ++pdfSeq;
+      const stale = () => myLoadSeq !== loadSeq || myPdfSeq !== pdfSeq;
       setActiveTab("tab-pdf");
       if (!DATA?.pdf_url) {
         content.innerHTML = '<div class="sec-card">该讲次尚未生成 PDF。</div>';
@@ -166,11 +185,14 @@
           cMapPacked: true,
           standardFontDataUrl: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/standard_fonts/",
         }).promise;
+        if (stale()) return;
         stat.textContent = `共 ${pdf.numPages} 页`;
         const targetW = Math.max(480, Math.min(820, content.clientWidth - 24));
         let totalHits = 0;
         for (let pno = 1; pno <= pdf.numPages; pno++) {
+          if (stale()) return;
           const page = await pdf.getPage(pno);
+          if (stale()) return;
           const baseVp = page.getViewport({ scale: 1 });
           const scale = targetW / baseVp.width;
           const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -190,13 +212,22 @@
           pagesBox.appendChild(wrap);
 
           await page.render({ canvasContext: canvas.getContext("2d"), viewport: renderVp }).promise;
+          if (stale()) return;
 
           if (!DATA?.media_url) continue;
-          const addHit = (x1, y1, x2, y2, sec) => {
+          const placedRects = [];
+          const addHit = (x1, y1, x2, y2, sec, dedup = false) => {
             const left = Math.min(x1, x2), right = Math.max(x1, x2);
             const top = Math.min(y1, y2), bottom = Math.max(y1, y2);
             const w = right - left, h = bottom - top;
             if (w < 6 || h < 6) return;
+            if (dedup) {
+              const cx = (left + right) / 2, cy = (top + bottom) / 2;
+              for (const [rl, rt, rr, rb] of placedRects) {
+                if (cx >= rl - 4 && cx <= rr + 4 && cy >= rt - 4 && cy <= rb + 4) return;
+              }
+            }
+            placedRects.push([left, top, right, bottom]);
             const btn = document.createElement("div");
             btn.className = "pdf-ts-hit";
             btn.style.left = `${(left / vp.width) * 100}%`;
@@ -211,17 +242,17 @@
 
           // 优先使用 PDF 原生 Link 注释（LaTeX 生成的精确矩形，0 像素错位）
           const annots = await page.getAnnotations();
-          let annotHits = 0;
+          if (stale()) return;
           for (const a of annots) {
             const uri = a.url || a.unsafeUrl || "";
             const sec = parseTsSeconds(uri);
             if (sec === null || !a.rect) continue;
             const r = vp.convertToViewportRectangle(a.rect);
-            addHit(r[0], r[1], r[2], r[3], sec);
-            annotHits++;
+            addHit(r[0], r[1], r[2], r[3], sec, false);
           }
-          // 仅对蓝色 [MM:SS] 独立时间戳文本补充热区（用百分比坐标，绝不随缩放偏移）
+          // 仅对未被原生 Link 覆盖的独立 [MM:SS] 文本补充热区（用百分比坐标，不重叠不偏移）
           const tc = await page.getTextContent();
+          if (stale()) return;
           for (const item of tc.items) {
             const s = String(item.str || "").trim();
             if (!/^\[?\d{1,2}:\d{2}(?::\d{2})?\]?$/.test(s)) continue;
@@ -230,13 +261,15 @@
             const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
             const fontH = Math.max(10, Math.abs(tx[3]) || Math.hypot(tx[2], tx[3]) || 12);
             const w = Math.max(22, (item.width || 24) * scale);
-            addHit(tx[4], tx[5] - fontH, tx[4] + w, tx[5] + fontH * 0.15, sec);
+            addHit(tx[4], tx[5] - fontH, tx[4] + w, tx[5] + fontH * 0.15, sec, true);
           }
         }
+        if (stale()) return;
         stat.textContent = DATA?.media_url
           ? `共 ${pdf.numPages} 页 · 已识别 ${totalHits} 处可点击时间戳`
           : `共 ${pdf.numPages} 页`;
       } catch (err) {
+        if (stale()) return;
         content.innerHTML = `<div class="sec-card">PDF.js 渲染失败（${err.message}），已降级为内置预览：</div><iframe class="pdf-frame" src="${DATA.pdf_url}"></iframe>`;
       }
     }
@@ -275,6 +308,7 @@
 
     function loadPayload(url) {
       const seq = ++loadSeq;
+      pendingSeek = null;
       // 切讲次立刻停掉并清空上一讲视频，防止串台/后台出声
       player.pause();
       player.removeAttribute("src");

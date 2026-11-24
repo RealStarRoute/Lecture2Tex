@@ -22,8 +22,11 @@ REPO = Path(__file__).resolve().parent.parent
 WEBUI = REPO / "webui"
 
 
+EXPECTED_API_REV = 2
+
+
 def _local_client_ready(base: str) -> bool:
-    """只有当该端口确实跑着 LECTURE_LOCAL_CLIENT=1 的本机服务且返回 200 时才复用。"""
+    """只有当该端口确实跑着最新版本 LECTURE_LOCAL_CLIENT=1 本机服务且返回 200 时才复用。"""
     import json
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -31,7 +34,7 @@ def _local_client_ready(base: str) -> bool:
             if r.status != 200:
                 return False
             data = json.loads(r.read().decode("utf-8"))
-            return bool(data.get("local_client"))
+            return bool(data.get("local_client")) and data.get("api_rev") == EXPECTED_API_REV
     except Exception:
         return False
 

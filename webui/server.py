@@ -959,6 +959,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({
                     "vault_dir": str(vaultmod.vault_root()),
                     "local_client": os.environ.get("LECTURE_LOCAL_CLIENT", "").strip() == "1",
+                    "api_rev": vaultmod.VAULT_API_REV,
                     "lectures": vaultmod.list_lectures(),
                 })
             if path.startswith("/api/vault/lectures/") and method == "GET":
@@ -966,7 +967,7 @@ class Handler(BaseHTTPRequestHandler):
                 parts = [p for p in path.split("/") if p]
                 # /api/vault/lectures/<lid>/<action...>
                 if len(parts) >= 5:
-                    lid = parts[3]
+                    lid = urllib.parse.unquote(parts[3])
                     vact = "/".join(parts[4:])
                     ldir = vaultmod.resolve_lecture_dir(lid)
                     if ldir is None:
