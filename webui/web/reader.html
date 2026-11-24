@@ -156,7 +156,13 @@
       const pagesBox = document.getElementById("pdfPages");
       const stat = document.getElementById("pdfStat");
       try {
-        const pdf = await window.pdfjsLib.getDocument({ url: DATA.pdf_url, withCredentials: true }).promise;
+        const pdf = await window.pdfjsLib.getDocument({
+          url: DATA.pdf_url,
+          withCredentials: true,
+          cMapUrl: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/",
+          cMapPacked: true,
+          standardFontDataUrl: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/standard_fonts/",
+        }).promise;
         stat.textContent = `共 ${pdf.numPages} 页`;
         const targetW = Math.max(480, Math.min(820, content.clientWidth - 24));
         let totalHits = 0;
@@ -182,28 +188,33 @@
 
           await page.render({ canvasContext: canvas.getContext("2d"), viewport: renderVp }).promise;
 
+          if (!DATA?.media_url) continue;
           const tc = await page.getTextContent();
           for (const item of tc.items) {
-            const sec = parseTsSeconds(item.str);
+            const s = String(item.str || "").trim();
+            if (!s || s.length > 22) continue;
+            const sec = parseTsSeconds(s);
             if (sec === null) continue;
             const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
-            const h = Math.max(12, Math.hypot(tx[2], tx[3]) || (item.height * scale) || 14);
-            const w = Math.max(28, (item.width || 24) * scale);
-            const left = Math.max(0, tx[4] - 2);
-            const top = Math.max(0, tx[5] - h);
+            const fontH = Math.max(11, Math.hypot(tx[2], tx[3]) || (item.height * scale) || 12);
+            const w = Math.max(26, (item.width || 24) * scale);
+            const left = Math.max(0, tx[4] - 1);
+            const top = Math.max(0, tx[5] - fontH * 0.92);
             const btn = document.createElement("div");
             btn.className = "pdf-ts-hit";
             btn.style.left = `${left}px`;
             btn.style.top = `${top}px`;
-            btn.style.width = `${w + 4}px`;
-            btn.style.height = `${h + 4}px`;
+            btn.style.width = `${w + 2}px`;
+            btn.style.height = `${fontH * 1.15}px`;
             btn.title = `▶ 点击跳转到视频 ${fmt(sec)}`;
             btn.onclick = () => seek(sec);
             overlay.appendChild(btn);
             totalHits++;
           }
         }
-        stat.textContent = `共 ${pdf.numPages} 页 · 已识别 ${totalHits} 处可点击时间戳`;
+        stat.textContent = DATA?.media_url
+          ? `共 ${pdf.numPages} 页 · 已识别 ${totalHits} 处可点击时间戳`
+          : `共 ${pdf.numPages} 页`;
       } catch (err) {
         content.innerHTML = `<div class="sec-card">PDF.js 渲染失败（${err.message}），已降级为内置预览：</div><iframe class="pdf-frame" src="${DATA.pdf_url}"></iframe>`;
       }

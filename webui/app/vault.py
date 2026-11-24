@@ -97,9 +97,12 @@ def _is_lecture_dir(d: Path) -> bool:
 
 def _find_video(d: Path) -> Path | None:
     for ext in _VIDEO_EXTS:
-        cands = sorted(d.glob(f"*{ext}"))
-        if cands:
-            return cands[0]
+        for cand in sorted(d.glob(f"*{ext}")):
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand
+            except OSError:
+                continue
     return None
 
 
