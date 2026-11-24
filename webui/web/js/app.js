@@ -52,7 +52,7 @@ async function applyRoute() {
   const { name, params } = currentRoute();
   document.querySelectorAll('.page').forEach(p => { p.hidden = p.id !== PAGE[name]; });
   document.querySelectorAll('.sidenav a').forEach(a => { a.classList.toggle('on', a.dataset.route === name); });
-  document.title = (TITLE[name] || '学习工作台') + ' · VidSum';
+  document.title = (TITLE[name] || '学习工作台') + ' · Lecture2TeX';
   if (name === 'courses') await loadCourses();
   if (name === 'exam') {
     if (params.get('q') !== null) document.getElementById('examSearch').value = params.get('q');

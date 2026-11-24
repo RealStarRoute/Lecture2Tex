@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""VidSum 本地服务：静态页面 + REST API。仅监听 127.0.0.1。
+"""Lecture2TeX WebUI 本地服务：静态页面 + REST API。仅监听 127.0.0.1。
 
 用法: python server.py [--port 8322] [--host 127.0.0.1]
 """
@@ -392,7 +392,7 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "VidSum/1.0"
+    server_version = "Lecture2TeX/1.0"
     timeout = 120   # socket 空闲超时：卡死的上传/挂死的连接不再永久占用线程（逐次 recv 计时）
 
     # ---------------------------------------------------------- plumbing --
