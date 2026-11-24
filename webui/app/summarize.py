@@ -37,14 +37,15 @@ def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = 
     api_key = (cfg_llm.get("api_key") or "").strip()
     local = is_local_url(cfg_llm.get("base_url", ""))
     if not api_key and not local:
-        raise LLMAuthError("未配置 GLM API Key：请打开页面右上角“设置”填入智谱 API Key，"
-                           "或设置环境变量 ZHIPUAI_API_KEY；也可改用本地大模型（离线）。")
-    url = cfg_llm["base_url"].rstrip("/") + "/chat/completions"
+        raise LLMAuthError("未配置大模型 API Key：请打开页面右上角“设置”填入任意 OpenAI 兼容 API Key，"
+                           "或设置环境变量 OPENAI_API_KEY / LLM_API_KEY；也可改用本地模型（离线）。")
+    base = (cfg_llm.get("base_url") or "").rstrip("/")
+    url = base if base.endswith("/chat/completions") else (base + "/chat/completions")
     headers = {"Content-Type": "application/json"}
-    if api_key and not local:            # 本地 llama-server 不要 key，也别把 GLM 的 key 发过去
+    if api_key and not local:
         headers["Authorization"] = f"Bearer {api_key}"
     payload = {
-        "model": cfg_llm.get("model") or "glm-5.3-flash",
+        "model": cfg_llm.get("model") or "gpt-4o-mini",
         "messages": messages,
         "temperature": cfg_llm.get("temperature", 0.6),
         "top_p": cfg_llm.get("top_p", 0.95),
@@ -66,7 +67,7 @@ def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = 
             if r.status_code == 401:
                 raise LLMAuthError(f"API Key 无效 (401)：{r.text[:300]}")
             if r.status_code != 200:
-                raise RuntimeError(f"GLM API HTTP {r.status_code}: {r.text[:500]}")
+                raise RuntimeError(f"大模型 API HTTP {r.status_code}: {r.text[:500]}")
             data = r.json()
             msg = (data.get("choices") or [{}])[0].get("message") or {}
             # Qwen3 等思考模型可能把 <think>…</think> 混在正文里
@@ -82,7 +83,7 @@ def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = 
             last_err = e
             if attempt < retries:
                 time.sleep(5 * attempt)
-    raise RuntimeError(f"GLM API 调用失败（重试 {retries} 次）: {last_err}")
+    raise RuntimeError(f"大模型 API 调用失败（重试 {retries} 次）: {last_err}")
 
 
 # ---------------------------------------------------------------- prompt ---
@@ -217,7 +218,7 @@ def summarize_transcript(
         if cancel is not None and cancel.is_set():
             raise RuntimeError("已取消")
         on_log(f"块 {i + 1}/{len(chunks)}（{fmt_dur(t0)}-{fmt_dur(t1)}，"
-               f"{sum(len(s['text']) for s in chunk)} 字）→ 调用 GLM …")
+               f"{sum(len(s['text']) for s in chunk)} 字）→ 调用大模型 API（{llm_cfg.get('model')}）…")
         text = _chat(llm_cfg, [{"role": "user", "content": prompt}], cancel)
         cache.write_text(text, encoding="utf-8")
         on_log(f"块 {i + 1}/{len(chunks)} 完成（{len(text)} 字）")

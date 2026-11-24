@@ -21,12 +21,12 @@ DEFAULTS = {
         "initial_prompt": "",
     },
     "llm": {
-        # provider: auto（默认：有 api_key 走智谱，否则本地）| glm（智谱云端，需 api_key）
-        #           | local（仓库约定的本地 llama-server，离线）
+        # provider: auto（默认：有 api_key 走云端 API，否则本地）| api（任意 OpenAI 兼容云端 API）
+        #           | local（仓库约定的本地 llama-server，离线）；旧值 glm 自动视同 api
         "provider": "auto",
-        "api_key": "",             # 也可用环境变量 ZHIPUAI_API_KEY / GLM_API_KEY
-        "base_url": "https://open.bigmodel.cn/api/paas/v4",
-        "model": "glm-5.3-flash",
+        "api_key": "",             # 也可用环境变量 OPENAI_API_KEY / LLM_API_KEY / DEEPSEEK_API_KEY 等
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
         "temperature": 0.6,
         "top_p": 0.95,
         "timeout": 600,
@@ -60,11 +60,22 @@ def load() -> dict:
             cfg = _merge(cfg, json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
         except Exception as e:
             print(f"[config] 读取 config.json 失败，使用默认配置: {e}")
-    # 环境变量覆盖 API key
-    for var in ("ZHIPUAI_API_KEY", "GLM_API_KEY", "BIGMODEL_API_KEY"):
+    # 环境变量覆盖 API 配置（兼容任意 OpenAI 格式服务）
+    for var in ("OPENAI_API_KEY", "LLM_API_KEY", "DEEPSEEK_API_KEY",
+                "ZHIPUAI_API_KEY", "GLM_API_KEY", "BIGMODEL_API_KEY"):
         v = os.environ.get(var, "").strip()
         if v:
             cfg["llm"]["api_key"] = v
+            break
+    for var in ("OPENAI_BASE_URL", "LLM_BASE_URL"):
+        v = os.environ.get(var, "").strip()
+        if v:
+            cfg["llm"]["base_url"] = v
+            break
+    for var in ("OPENAI_MODEL", "LLM_MODEL"):
+        v = os.environ.get(var, "").strip()
+        if v:
+            cfg["llm"]["model"] = v
             break
     return cfg
 
@@ -80,10 +91,12 @@ LOCAL_LLM = {"base_url": "http://127.0.0.1:8080/v1", "model": "qwen3-8b",
 
 
 def effective_provider(cfg: dict) -> str:
-    """auto → 能连 API（配了 key）就 glm，否则 local。"""
-    p = cfg["llm"].get("provider") or "auto"
+    """auto → 配了 api_key 走 api，否则 local；旧值 glm 自动归一化为 api。"""
+    p = (cfg["llm"].get("provider") or "auto").strip().lower()
+    if p == "glm":
+        return "api"
     if p == "auto":
-        return "glm" if cfg["llm"].get("api_key") else "local"
+        return "api" if cfg["llm"].get("api_key") else "local"
     return p
 
 

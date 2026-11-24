@@ -411,7 +411,7 @@ def ensure_local_llm(base_url: str, log_dir: Path, on_log):
 def _start_local_llm(base_url: str, log_dir: Path, on_log):
     exe = LLM_HOME / LLM_CMD[0]
     if base_url.rstrip("/") != LOCAL_LLM_URL or not exe.exists():
-        raise PipelineError(f"本地大模型 {base_url} 没有响应；请先启动它（或改用 GLM）")
+        raise PipelineError(f"本地大模型 {base_url} 没有响应；请先启动它（或在设置中改用云端 API）")
     import time
     log_dir.mkdir(parents=True, exist_ok=True)
     on_log("拉起本地 llama-server（Qwen3-8B）…")

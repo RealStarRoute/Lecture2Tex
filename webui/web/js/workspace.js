@@ -42,8 +42,8 @@ async function loadSys(){
 }
 async function openSettings(){
   CFG=await api('/api/config');
-  $('sKey').value=''; $('sKey').placeholder=CFG.llm.api_key?('已配置 '+CFG.llm.api_key):'粘贴智谱 API Key';
-  $('sProvider').value=CFG.llm.provider||'auto';
+  $('sKey').value=''; $('sKey').placeholder=CFG.llm.api_key?('已配置 '+CFG.llm.api_key):'粘贴 API Key（支持任意 OpenAI 兼容接口）';
+  $('sProvider').value=(CFG.llm.provider==='glm'?'api':(CFG.llm.provider||'auto'));
   $('sModel').value=CFG.llm.model; $('sBase').value=CFG.llm.base_url;
   $('sTemp').value=CFG.llm.temperature; $('sChunk').value=CFG.llm.chunk_chars;
   $('sWorkers').value=CFG.llm.max_workers; $('sTimeout').value=CFG.llm.timeout;

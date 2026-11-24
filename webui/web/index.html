@@ -455,19 +455,19 @@
   <div class="mbox">
     <header2><span>设置</span><button onclick="closeModal('mSettings')">✕</button></header2>
     <div class="mbody">
-      <h2 style="color:var(--acc2);font-size:13px">总结用的大模型</h2>
+      <h2 style="color:var(--acc2);font-size:13px">大模型 API 配置</h2>
       <label>来源</label>
       <select id="sProvider">
-        <option value="auto">自动（配了 API Key 用智谱云端，否则本地 Qwen3-8B）</option>
-        <option value="glm">智谱 GLM（云端，需 API Key；讲稿会发给智谱）</option>
-        <option value="local">本地 Qwen3-8B（llama-server，离线；任务开始时自动拉起）</option>
+        <option value="auto">自动（配了 API Key 走云端 API，否则本地模型）</option>
+        <option value="api">云端 API（兼容 OpenAI 格式：DeepSeek / OpenAI / GLM / Qwen / Gemini 等）</option>
+        <option value="local">本地模型（llama-server，离线；任务开始时自动拉起）</option>
       </select>
-      <h2 style="color:var(--acc2);font-size:13px;margin-top:14px">GLM 设置（来源选「智谱」时生效）</h2>
+      <h2 style="color:var(--acc2);font-size:13px;margin-top:14px">API 设置（支持所有 OpenAI 兼容接口）</h2>
       <label>API Key（留空或含 **** 表示不修改）</label>
-      <input id="sKey" type="password" placeholder="粘贴智谱 open.bigmodel.cn 的 API Key">
+      <input id="sKey" type="password" placeholder="粘贴 API Key（sk-... 等）">
       <div class="formgrid">
-        <div><label>模型</label><input id="sModel" placeholder="glm-5.3-flash"></div>
-        <div><label>接口地址</label><input id="sBase" placeholder="https://open.bigmodel.cn/api/paas/v4"></div>
+        <div><label>模型名称</label><input id="sModel" placeholder="deepseek-chat / gpt-4o-mini / glm-5.3-flash"></div>
+        <div><label>接口地址（Base URL）</label><input id="sBase" placeholder="https://api.openai.com/v1"></div>
         <div><label>temperature</label><input id="sTemp" type="number" step="0.1" min="0" max="2"></div>
         <div><label>分块字符数（长视频分块总结）</label><input id="sChunk" type="number" min="1000" step="500"></div>
         <div><label>总结并发数</label><input id="sWorkers" type="number" min="1" max="8"></div>
