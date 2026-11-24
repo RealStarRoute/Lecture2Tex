@@ -8,9 +8,13 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +22,58 @@ from app import reader as readermod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v")
+_REMUX_LOCK = threading.Lock()
+_REMUX_CACHE_DIR = Path.home() / ".cache" / "lecture2tex_media"
+
+
+def _win_to_wsl(p: Path) -> str:
+    s = str(p.resolve())
+    if len(s) >= 2 and s[1] == ":":
+        return f"/mnt/{s[0].lower()}{s[2:].replace(chr(92), '/')}"
+    return s.replace("\\", "/")
+
+
+def playable_media_path(src: Path) -> Path | None:
+    """返回浏览器原生可播的 MP4 路径；若源为 MPEG-TS 伪 .mp4，按需无损 remux 并缓存。"""
+    try:
+        st = src.stat()
+        with src.open("rb") as f:
+            hdr = f.read(16)
+    except OSError:
+        return None
+    if len(hdr) >= 8 and hdr[4:8] == b"ftyp":
+        return src
+    # MPEG-TS (0x47) 或其他非 ISO BMFF 容器：零重编码 -c copy +faststart 转封装到用户缓存目录
+    key = hashlib.sha1(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
+    _REMUX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = _REMUX_CACHE_DIR / f"{key}.mp4"
+    if cached.is_file() and cached.stat().st_size > 1024:
+        return cached
+    with _REMUX_LOCK:
+        if cached.is_file() and cached.stat().st_size > 1024:
+            return cached
+        tmp = _REMUX_CACHE_DIR / f"{key}.tmp.mp4"
+        ff = shutil.which("ffmpeg")
+        if ff:
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error",
+                   "-i", str(src), "-c", "copy", "-movflags", "+faststart", str(tmp)]
+        elif os.name == "nt":
+            cmd = ["wsl", "-e", "/home/lenovo/.local/bin/ffmpeg",
+                   "-y", "-hide_banner", "-loglevel", "error",
+                   "-i", _win_to_wsl(src), "-c", "copy", "-movflags", "+faststart", _win_to_wsl(tmp)]
+        else:
+            return src
+        r = subprocess.run(cmd, capture_output=True, timeout=180,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
+            tmp.replace(cached)
+            return cached
+        if tmp.is_file():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        return src
 
 
 def vault_root() -> Path:

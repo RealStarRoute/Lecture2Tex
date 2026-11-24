@@ -978,7 +978,10 @@ class Handler(BaseHTTPRequestHandler):
                         vid = vaultmod._find_video(ldir)
                         if vid is None:
                             return self._json({"error": "该讲次未附带本地视频"}, 404)
-                        return _serve_media_range(self, vid)
+                        playable = vaultmod.playable_media_path(vid)
+                        if playable is None:
+                            return self._json({"error": "本地视频无法读取（可能是跨系统软链）"}, 404)
+                        return _serve_media_range(self, playable)
                     if vact == "pdf":
                         pdf = vaultmod._find_pdf(ldir)
                         if pdf is None:
@@ -1009,7 +1012,8 @@ def _serve_media_range(handler, path: Path) -> None:
         try:
             if a:
                 start = int(a)
-                end = int(b) if b else size - 1
+                # 未指定结束字节时限制单次分片为 4MB，防止大视频 Range 拖死连接
+                end = int(b) if b else min(start + 4 * 1024 * 1024 - 1, size - 1)
             elif b:
                 start = max(0, size - int(b))
                 end = size - 1
@@ -1030,15 +1034,18 @@ def _serve_media_range(handler, path: Path) -> None:
     if status == 206:
         handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
     handler.end_headers()
-    with path.open("rb") as f:
-        f.seek(start)
-        rem = length
-        while rem > 0:
-            chunk = f.read(min(65536, rem))
-            if not chunk:
-                break
-            handler.wfile.write(chunk)
-            rem -= len(chunk)
+    try:
+        with path.open("rb") as f:
+            f.seek(start)
+            rem = length
+            while rem > 0:
+                chunk = f.read(min(65536, rem))
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                rem -= len(chunk)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+        pass
 
 
 def _match_job(path: str):
