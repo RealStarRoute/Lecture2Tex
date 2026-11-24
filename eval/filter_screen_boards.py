@@ -59,6 +59,25 @@ def is_screen(green: float, bright: float, blue: float, dark_neutral: float) -> 
     return bright >= 50 or blue >= 60
 
 
+def has_main_ppt(boards: list[dict]) -> bool:
+    """本讲是否存在左侧主屏 PPT 页（960 宽坐标系下 x0 < 200 且宽 >= 450）。"""
+    for b in boards:
+        if b.get("mode") != "ppt":
+            continue
+        r = b.get("rect")
+        if isinstance(r, (list, tuple)) and len(r) == 4 and r[0] < 200 and (r[2] - r[0]) >= 450:
+            return True
+    return False
+
+
+def is_side_ppt_screen(board: dict, main_ppt_exists: bool) -> bool:
+    """主屏 PPT 已存在时，右侧照片栏（x0 >= 550 且宽 <= 420）拍到的 ppt 页必为低清翻拍幕布。"""
+    if not main_ppt_exists or board.get("mode") != "ppt":
+        return False
+    r = board.get("rect")
+    return isinstance(r, (list, tuple)) and len(r) == 4 and r[0] >= 550 and (r[2] - r[0]) <= 420
+
+
 def lecture_has_green_board(lecture: Path) -> bool:
     """该讲是否有绿粉笔黑板：classroom 页里绿板占比 ≥40% 的页 ≥2。"""
     d = json.loads((lecture / "boards.json").read_text(encoding="utf-8"))
@@ -105,22 +124,31 @@ def main(argv=None) -> int:
             print(f"[skip] {lecture}: 无 boards.json")
             continue
         d = json.loads(bp.read_text(encoding="utf-8"))
+        boards_all = d.get("boards", [])
+        main_ppt = has_main_ppt(boards_all)
+        side_rm = [b for b in boards_all if is_side_ppt_screen(b, main_ppt)]
+        boards_rest = [b for b in boards_all if not is_side_ppt_screen(b, main_ppt)]
+
         if not lecture_has_green_board(lecture):
             if cls_model is None:
-                print(f"[skip] {lecture}: 未检出 ≥2 页绿板（黑板可能非绿色，保守不删）")
-                continue
-            # 黑蓝黑板讲次：颜色不可分，改用二分类器逐页判定
-            keep, rm = [], []
-            for b in d.get("boards", []):
-                if b.get("mode") != "classroom":
-                    keep.append(b)
+                if not side_rm:
+                    print(f"[skip] {lecture}: 未检出 ≥2 页绿板（黑板可能非绿色，保守不删）")
                     continue
-                label, conf = classify_page(cls_model, lecture / b["image"])
-                if label == "other" and conf >= args.cls_conf:
-                    rm.append(b)
-                else:
-                    keep.append(b)
-            print(f"[cls]  {lecture}: {len(rm)} 页 -> {[b['stem'] for b in rm]}")
+                keep, rm = boards_rest, side_rm
+                print(f"[side] {lecture}: {len(rm)} 页右侧翻拍幕布 -> {[b['stem'] for b in rm]}")
+            else:
+                # 黑蓝黑板讲次：颜色不可分，改用二分类器逐页判定
+                keep, rm = [], list(side_rm)
+                for b in boards_rest:
+                    if b.get("mode") != "classroom":
+                        keep.append(b)
+                        continue
+                    label, conf = classify_page(cls_model, lecture / b["image"])
+                    if label == "other" and conf >= args.cls_conf:
+                        rm.append(b)
+                    else:
+                        keep.append(b)
+                print(f"[cls]  {lecture}: {len(rm)} 页 -> {[b['stem'] for b in rm]}")
             if rm and args.apply:
                 for b in rm:
                     png = lecture / b["image"]
@@ -134,8 +162,8 @@ def main(argv=None) -> int:
                 print(f"       已删除图/OCR 并更新 boards.json（{len(keep)} 板保留）")
             total_rm += len(rm)
             continue
-        keep, rm = [], []
-        for b in d.get("boards", []):
+        keep, rm = [], list(side_rm)
+        for b in boards_rest:
             if b.get("mode") != "classroom":
                 keep.append(b)
                 continue

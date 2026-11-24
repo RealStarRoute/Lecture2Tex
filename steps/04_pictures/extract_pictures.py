@@ -890,6 +890,65 @@ def _contains(a, b, frac: float = 0.75) -> bool:
     return area_b > 0 and inter / area_b >= frac
 
 
+def merge_overlapping_ppt_candidates(
+    candidates: list[Candidate],
+    image_modes: dict[Path, str],
+    colors: dict[Path, np.ndarray],
+) -> list[Candidate]:
+    """同一 PPT 板上严重重叠的局部框（如传送带/火箭被切两三截）迭代合并成完整大图框。"""
+    ppt_groups: dict[Path, list[Candidate]] = {}
+    others: list[Candidate] = []
+    for c in candidates:
+        if c.image_path is not None and image_modes.get(c.image_path) == "ppt":
+            ppt_groups.setdefault(c.image_path, []).append(c)
+        else:
+            others.append(c)
+
+    merged_all: list[Candidate] = list(others)
+    for img_path, group in ppt_groups.items():
+        img = colors.get(img_path)
+        page_area = float(img.shape[0] * img.shape[1]) if img is not None else 0.0
+        cur = list(group)
+        changed = True
+        while changed and len(cur) > 1:
+            changed = False
+            for i in range(len(cur)):
+                for j in range(i + 1, len(cur)):
+                    a, b = cur[i].box, cur[j].box
+                    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+                    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+                    inter = ix * iy
+                    if inter <= 0:
+                        continue
+                    aa = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+                    ab = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+                    iou = inter / (aa + ab - inter)
+                    iomin = inter / min(aa, ab)
+                    if iomin < 0.45 and iou < 0.20:
+                        continue
+                    ux1, uy1 = min(a[0], b[0]), min(a[1], b[1])
+                    ux2, uy2 = max(a[2], b[2]), max(a[3], b[3])
+                    if page_area > 0 and ((ux2 - ux1) * (uy2 - uy1)) / page_area > 0.75:
+                        continue
+                    base = cur[i] if cur[i].score >= cur[j].score else cur[j]
+                    merged = Candidate(
+                        board_state=base.board_state,
+                        box=(ux1, uy1, ux2, uy2),
+                        score=max(cur[i].score, cur[j].score),
+                        source=base.source,
+                        label=base.label,
+                        image_path=base.image_path,
+                    )
+                    cur.pop(j)
+                    cur[i] = merged
+                    changed = True
+                    break
+                if changed:
+                    break
+        merged_all.extend(cur)
+    return merged_all
+
+
 def deduplicate(candidates: list[Candidate]) -> list[Candidate]:
     """同一块板上：大框吞掉完全落在它里面的小框，再按 IoU 去重。
 
@@ -1089,6 +1148,7 @@ def main(argv: list[str] | None = None) -> int:
     # 标准候选挤掉（3.png 的真图框就是被 IoU 去重挤掉的）。取舍交给 filter。
     _std = [c for c in all_candidates if not str(c.source).startswith("window")]
     _win = [c for c in all_candidates if str(c.source).startswith("window")]
+    _std = merge_overlapping_ppt_candidates(_std, image_modes, colors)
     candidates = deduplicate(_std)
     # ⚠️ 只能把**已去重**的 _std 交给 merge：它内部对「没有 window 候选」的图
     # 会把 rest 原样返回；传原始 _std 会把刚删掉的嵌套重复框又塞回来

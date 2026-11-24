@@ -289,27 +289,59 @@ def _dhash(path: Path) -> int | None:
     return out
 
 
+def _corr64(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    if a is None or b is None:
+        return 0.0
+    fa, fb = a.astype(float).ravel(), b.astype(float).ravel()
+    if fa.std() < 1e-6 or fb.std() < 1e-6:
+        return 0.0
+    return float(np.corrcoef(fa, fb)[0, 1])
+
+
+def _orb_desc(path: Path) -> tuple[int, np.ndarray | None]:
+    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if im is None or im.size == 0:
+        return 0, None
+    orb = cv2.ORB_create(500)
+    kps, desc = orb.detectAndCompute(im, None)
+    return len(kps or ()), desc
+
+
+def _orb_match(a: tuple[int, np.ndarray | None] | None,
+               b: tuple[int, np.ndarray | None] | None) -> tuple[int, float]:
+    if not a or not b or a[1] is None or b[1] is None or a[0] == 0 or b[0] == 0:
+        return 0, 0.0
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+    good = sum(1 for m in bf.match(a[1], b[1]) if m.distance < 45)
+    return good, good / max(1, min(a[0], b[0]))
+
+
 def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[dict]]:
     """全局去重：相似或相含的图只保留**最先出现**的一张。
 
     判重（不再限 180s 邻域）：
-    1. 同一来源板 + 图注高度相似（≥0.45）；
-    2. 64-bit dHash 距离 ≤8；
-    3. 同一块板上一张框包住另一张（包含面积 ≥80%）。
-    时间早的优先；后出现的一律丢弃，不因“更大/更清楚”替换先出现的图。
+    1. 同一来源板 + 图注高度相似（≥0.45）且视觉接近；
+    2. 同一块板上重叠包含面积 ≥50%；
+    3. 同一块物理板 64×64 灰度 MAE ≤10；
+    4. dHash ≤8（视觉接近）或 dHash ≤10 + 归一化相关 ≥0.65 + 图注相似 ≥0.45；
+    5. ORB 局部特征交叉匹配（免疫裁剪偏移/缩放/翻拍色差）：
+       good ≥25 且 ratio ≥0.22 且图注相似 ≥0.45，或 good ≥80 且 ratio ≥0.35。
     """
     ordered = sorted(pics, key=lambda x: (_pic_time(x) is None, _pic_time(x) or 0.0))
     kept: list[dict] = []
     dropped: list[dict] = []
     hashes: dict[int, int] = {}
     thumbs: dict[int, np.ndarray] = {}
+    orbs: dict[int, tuple[int, np.ndarray | None]] = {}
     for pic in ordered:
         h = None
         th = None
+        ob = None
         img = workdir / str(pic.get("image") or "")
         if img.is_file():
             h = _dhash(img)
             th = _thumb(img)
+            ob = _orb_desc(img)
         dup = None
         for j, old in enumerate(kept):
             same_board = (_norm_image(old.get("source_image"))
@@ -328,7 +360,7 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
             if visual_match and same_board and (old_cap == new_cap or cap_sim >= 0.45):
                 dup = j
                 break
-            # 同一块板上，一个框包含另一个框 = 同一张图的不同裁法
+            # 同一块板上，一个框与另一个框大幅重叠 = 同一张图的不同裁法
             if same_board:
                 a, b = old.get("bbox_native"), pic.get("bbox_native")
                 if a and b:
@@ -337,7 +369,7 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
                     inter = ix * iy
                     small = min((a[2] - a[0]) * (a[3] - a[1]),
                                 (b[2] - b[0]) * (b[3] - b[1]))
-                    if small > 0 and inter / small >= 0.8:
+                    if small > 0 and inter / small >= 0.5:
                         dup = j
                         break
             # 低对比度黑板上 dHash 会失真；同一块物理板用 64×64 灰度 MAE
@@ -346,16 +378,27 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
                     float(np.abs(th - thumbs[id(old)]).mean()) <= 10.0:
                 dup = j
                 break
-            if visual_match and h is not None and hashes.get(id(old)) is not None:
-                if bin(h ^ hashes[id(old)]).count("1") <= DUP_HAMMING:
+            if h is not None and hashes.get(id(old)) is not None:
+                hdist = bin(h ^ hashes[id(old)]).count("1")
+                if visual_match and hdist <= DUP_HAMMING:
                     dup = j
                     break
+                if hdist <= 10 and cap_sim >= 0.45 and _corr64(th, thumbs.get(id(old))) >= 0.65:
+                    dup = j
+                    break
+            # 跨页动画/翻拍稳健判重：ORB 局部特征交叉匹配
+            og, oratio = _orb_match(ob, orbs.get(id(old)))
+            if (og >= 80 and oratio >= 0.35) or (og >= 25 and oratio >= 0.22 and cap_sim >= 0.45):
+                dup = j
+                break
         if dup is None:
             kept.append(pic)
             if h is not None:
                 hashes[id(pic)] = h
             if th is not None:
                 thumbs[id(pic)] = th
+            if ob is not None:
+                orbs[id(pic)] = ob
         else:
             dropped.append(pic)
     return kept, dropped
