@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Lecture2TeX Local-First 桌面客户端启动器。
+"""Lecture2TeX 本地原生桌面客户端（与云端界面 100% 一致，无浏览器弹窗）。
 
 职责：
-1. 在本机回环地址（127.0.0.1:8322）拉起本地 WebUI 服务，启用 `LECTURE_LOCAL_CLIENT=1`
-   免密本地单人模式，并将所有数据直接指向本地 Vault 目录（默认仓库 `data/`，不上传云端）；
-2. 自动以无地址栏的桌面 App 窗口（Edge/Chrome `--app=...`）打开本地讲义与视频联动客户端；
-3. 预留 `--server-url` 参数（后续可一键切换或同步轻数据至云端 Server）。
+1. 在本机回环地址（127.0.0.1:8322）静默拉起与云端完全一致的 Lecture2TeX WebUI 服务，
+   自动开启 `LECTURE_LOCAL_CLIENT=1` 免密本地模式并直接读写本地 Vault（默认仓库 `data/`）；
+2. 通过 `pywebview`（Windows 原生 WebView2）直接渲染独立桌面窗口，不弹出任何浏览器；
+3. 窗口关闭时自动清理本地后台服务，不留僵尸进程。
 """
 from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 import time
 import urllib.request
-import webbrowser
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -33,29 +31,12 @@ def _port_ready(url: str) -> bool:
         return False
 
 
-def _open_app_window(url: str) -> None:
-    """优先用本机 Edge/Chrome 的 --app 模式弹出独立桌面窗口，否则回退默认浏览器。"""
-    candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        shutil.which("msedge") or "",
-        shutil.which("google-chrome") or "",
-        shutil.which("chromium") or "",
-    ]
-    for exe in candidates:
-        if exe and Path(exe).is_file():
-            subprocess.Popen([exe, f"--app={url}"])
-            return
-    webbrowser.open(url)
-
-
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Lecture2TeX Local-First 桌面客户端启动器")
-    ap.add_argument("--vault", default=str(REPO / "data"), help="本地课程数据目录（默认仓库 data/）")
-    ap.add_argument("--port", type=int, default=8322, help="本地服务端口（默认 8322）")
-    ap.add_argument("--page", default="/reader.html", help="启动打开页面（默认 /reader.html，也可 /）")
-    ap.add_argument("--no-browser", action="store_true", help="仅启动本地服务，不弹窗")
+    ap = argparse.ArgumentParser(description="Lecture2TeX 原生桌面客户端")
+    ap.add_argument("--vault", default=str(REPO / "data"), help="本地数据目录（默认仓库 data/）")
+    ap.add_argument("--port", type=int, default=8322, help="本地回环端口（默认 8322）")
+    ap.add_argument("--page", default="/", help="启动首页（默认 /，与云端完全一致的工作台）")
+    ap.add_argument("--no-window", action="store_true", help="仅启动本地服务，不创建桌面窗口（调试/测试用）")
     args = ap.parse_args(argv)
 
     base = f"http://127.0.0.1:{args.port}"
@@ -69,11 +50,11 @@ def main(argv: list[str] | None = None) -> int:
 
     proc = None
     if not _port_ready(base + "/api/vault/lectures"):
-        print(f"[Lecture2TeX Client] 启动本地引擎：{base}（Vault={env['LECTURE_VAULT_DIR']}）")
         proc = subprocess.Popen(
             [sys.executable, str(WEBUI / "server.py")],
             cwd=str(WEBUI),
             env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         for _ in range(40):
             if _port_ready(base + "/api/vault/lectures"):
@@ -83,18 +64,32 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             time.sleep(0.25)
 
-    if not args.no_browser:
-        print(f"[Lecture2TeX Client] 打开桌面窗口：{target}")
-        _open_app_window(target)
-
-    if proc is not None:
-        print("[Lecture2TeX Client] 运行中（按 Ctrl+C 退出本地客户端）…")
-        try:
-            return proc.wait()
-        except KeyboardInterrupt:
-            proc.terminate()
+    try:
+        if args.no_window:
+            if proc is not None:
+                return proc.wait()
             return 0
-    return 0
+        try:
+            import webview
+        except ImportError:
+            print("缺少 pywebview，请先运行: pip install pywebview", file=sys.stderr)
+            return 2
+        webview.create_window(
+            "Lecture2TeX · 学习工作台",
+            target,
+            width=1360,
+            height=860,
+            min_size=(960, 640),
+        )
+        webview.start()
+        return 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 if __name__ == "__main__":
