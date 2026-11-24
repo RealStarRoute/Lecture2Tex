@@ -234,8 +234,8 @@ def _context_block(seg: dict) -> str:
             rows.append(row)
         parts.append("【插图】本节有 %d 幅老师手绘的图，由程序排版。请在正文里**最合适的位置**"
                      "（一般是它所配的那道例题/那句话之后）单独一行写下占位符，每个恰好一次；"
-                     "正文可以写「如图 N 所示」，但不要自己写 \\includegraphics，"
-                     "也不要凭想象描述图里没说明的细节：\n%s" % (len(figs), "\n".join(rows)))
+                     "正文请写「如下图所示」，不要自编「图 N」编号（程序会自动统一编号），"
+                     "也不要自己写 \\includegraphics 或凭想象描述图里没说明的细节：\n%s" % (len(figs), "\n".join(rows)))
     parts.append("【本节收尾】正文最后另起一段写 `\\paragraph{本节小结}` 加 2~3 句概括，"
                  "讲清本节讲了什么、结论是什么，不要写废话。")
     return ("\n\n" + "\n".join(parts)) if parts else ""
@@ -1725,6 +1725,8 @@ def main(argv=None) -> int:
     # OCR may repeat a dashed separator until it exceeds TeX's dimension limit.
     src = re.sub(r"(?:- *){100,}", " - - - ", src)
     src = normalize_dollar_displays(fix_glyphs(src))
+    from figure_numbering import renumber_and_sync_figures
+    src = renumber_and_sync_figures(src)
     out.write_text(src, encoding="utf-8")
 
     print()

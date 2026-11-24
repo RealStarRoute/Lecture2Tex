@@ -256,9 +256,12 @@ def candidates_for(section: Section, units: list[AsrUnit],
     if section.unknown_time:
         return []
     back = section.backtrack if margin is None else margin
-    lo, hi = section.t_start - back, section.t_end + 2.0
-    return sorted((u for u in units if u.end >= lo and u.start <= hi),
-                  key=lambda u: (u.start, u.end, u.id))
+    spans = section.time_spans or [(section.t_start, section.t_end)]
+    picked = [
+        u for u in units
+        if any(u.end >= s - back and u.start <= e + 2.0 for s, e in spans)
+    ]
+    return sorted(picked, key=lambda u: (u.start, u.end, u.id))
 
 
 def _clamp_phrase(line_tokens: set[str], unit: AsrUnit, item_map: dict[int, AsrItem],

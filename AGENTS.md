@@ -1,6 +1,6 @@
 # AGENTS.md — 讲义生成项目共用上下文
 
-> 最后更新：2026-11-15  
+> 最后更新：2026-11-24
 > 读者：所有在本仓库工作的 agent / 维护者。  
 > 目的：一次读完就知道项目怎么跑、数据在哪、最近改过什么、哪些坑不能再踩。  
 > 本文件是当前操作事实；根目录其他优化记录/报告可能早于本文件。
@@ -250,7 +250,7 @@ logs/               分步日志
 | `models/diagram_v7_yolo11s.pt` | 黑板图检测（第二 detector） |
 | `models/diagram_ppt_yolo11s.pt` | PPT 图检测（**v3**：973 标注微调，P0.91/R1.0/mAP0.976；v2 备份 `*_v2_backup.pt`） |
 | `models/diagram_cls_v2.pt` | `figure/text` 裁片分类器；阈值 0.10 |
-| `runs/cls/blackboard_v1/weights/best.pt` | 黑板/非黑板二分类（黑蓝板讲次幕布过滤用） |
+| `models/blackboard_cls.pt` | 黑板/非黑板二分类（可选，黑蓝板讲次幕布过滤用；原 `runs/cls/blackboard_v1/weights/best.pt` 已不在当前工作区，缺失时自动退回绿板颜色启发式保护） |
 | `steps/01_wholeboard_capture/boardscan.py` | ① 核心 |
 | `steps/03_ocr/collect_board_ocr.py` | ③ 汇总与过滤 |
 | `steps/04_pictures/extract_pictures.py` | ④ 候选生成/模式分流 |
@@ -281,60 +281,6 @@ data/3/2–3/18 十七讲全流程完成（3/16 考试课走无板书降级）�
 
 检测器 v3 验证集：P=0.91 / R=1.00 / mAP50=0.976（72 图，15% 讲次组）
 黑板二分类器验收：data/3/2 四页 4/4 正确
-
----
-
-### ⑥ JSON→TeX：`steps/06_json_to_tex/`
-
-- `table_safety.py`：只修**简单 `tabular`** 的列声明不足：连续多行比声明多列时补 `c` 列，保留所有单元格；复杂表/`multicolumn`/`multirow` 不动，单行异常不猜。
-- `autoheal` 只应在真正源码错误时注释行；**缺字体/宏包属于资源问题，不能删正文**。
-- 图号：正文里的“图 N”来自讲稿原话，和自动编号不一定对应；这是已知限制，不要靠手改编号。
-
-### ⑦ TeX→PDF：`steps/07_tex_to_pdf/`
-
-- `tex_to_pdf.py` 只编译，不改内容。
-- 新增资源错误识别：`not loadable`/`TFM`/`font not found`/网络等 → 联网重试；仍失败则**失败退出**，不再 autoheal 注释正文。
-- 表格修复在编译前执行；验证稿 `autoheal` 注释应保持 0。
-
----
-
-## 5. 模型与关键文件
-
-| 路径 | 用途 |
-|---|---|
-| `models/diagram_pages_yolo11s.pt` | 黑板图检测（页面域） |
-| `models/diagram_v7_yolo11s.pt` | 黑板图检测（第二 detector） |
-| `models/diagram_ppt_yolo11s.pt` | PPT 图检测（9 个标注 + 页面数据微调；30 张标注 7/9 命中，0 误报） |
-| `models/diagram_cls_v2.pt` | `figure/text` 裁片分类器；阈值 0.10 |
-| `steps/01_wholeboard_capture/boardscan.py` | ① 核心 |
-| `steps/03_ocr/collect_board_ocr.py` | ③ 汇总与过滤 |
-| `steps/04_pictures/extract_pictures.py` | ④ 候选生成/模式分流 |
-| `steps/04_pictures/filter_pictures.py` | ④ 筛选 |
-| `steps/04_pictures/refine_figures.py` | ④b 图注/纸面精修 |
-| `steps/04_pictures/beautify.py` | ④c 美化/矢量化 |
-| `steps/05_refine/figures.py` | ⑤ 图去重/嵌入 |
-| `steps/06_json_to_tex/table_safety.py` | ⑥ 表格无损修复 |
-| `steps/07_tex_to_pdf/tex_to_pdf.py` | ⑦ 编译 |
-| `eval/reproduce_data3.sh` | 干净复现入口 |
-| `data/README.md` | data 目录结构 |
-
----
-
-## 6. 当前验证结果（data/3/1）
-
-- 板页：46（32 PPT + 14 教室半板）
-- OCR：46 板 / 37 区域，`[?]` 0
-- 入稿图：7（`placed=7`，`appendix=0`，`deduped=2`）
-- PDF：22 页
-- `notes.tex` 中 `autoheal` 注释：0
-- b01e01_s02：纯色填补已消除；仍有约 0.44% 像素在所有候选帧不可见，保留原帧而非伪造底色
-
-干净复现（`data/3_repro`，复用 ASR、不手工拷贝）：
-
-- 44→46 板、6 张图、22 页（早期版本）
-- 板图逐字节一致；图裁片 5/6 逐字节一致
-- 剩余 1 张差异来自 ④b 的 VLM `is_figure` 抖动，不是手工替换
-- 彻底逐字节复现仍需固定 VLM 判断或缓存其输出
 
 ---
 

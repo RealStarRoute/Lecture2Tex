@@ -5,16 +5,29 @@ Only ids and text cross the model boundary.  Timestamps are assembled in
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen(req_or_url: Any, timeout: float):
+    """本地回环地址绕过系统代理，避免开代理时 llama-server/本地测试返回 502。"""
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return _DIRECT_OPENER.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
 
 HERE = Path(__file__).resolve().parent
 PROFILES = HERE / "profiles.json"
@@ -117,12 +130,45 @@ class LlmClient:
         url = (base if base.endswith("/v1") else base + "/v1")
         url = url[:-3] + "/health" if url.endswith("/v1") else url + "/health"
         try:
-            with urllib.request.urlopen(url, timeout=3) as resp:
+            with _urlopen(url, timeout=3) as resp:
                 return resp.status == 200
         except (urllib.error.URLError, OSError, ValueError):
             return False
 
+    def _cache_path(self, system: str, user: str) -> Path | None:
+        raw = os.environ.get("REFINE_LLM_CACHE_DIR", "").strip()
+        if not raw:
+            return None
+        key_obj = {
+            "model": self.config.model,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+            "system": system,
+            "user": user,
+        }
+        digest = hashlib.sha256(
+            json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        return Path(raw) / f"{digest[:2]}" / f"{digest}.json"
+
     def chat(self, system: str, user: str) -> str | None:
+        cache_file = self._cache_path(system, user)
+        if cache_file is not None and os.environ.get("REFINE_LLM_NO_CACHE") != "1":
+            if cache_file.is_file():
+                try:
+                    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                    content = cached.get("response")
+                    if isinstance(content, str) and content:
+                        with self._lock:
+                            self.calls.append({
+                                "kind": "chat", "attempt": 0, "cached": True,
+                                "system": system, "user": user,
+                                "response": content, "usage": {},
+                            })
+                        return content
+                except (OSError, json.JSONDecodeError):
+                    pass
+
         body = {
             "model": self.config.model,
             "temperature": self.config.temperature,
@@ -152,7 +198,7 @@ class LlmClient:
             req = urllib.request.Request(self._endpoint(), data=data, headers=headers,
                                          method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+                with _urlopen(req, timeout=self.config.timeout) as resp:
                     doc = json.loads(resp.read().decode("utf-8"))
                 msg = doc["choices"][0]["message"]
                 u = doc.get("usage") or {}
@@ -175,6 +221,17 @@ class LlmClient:
                         sys.path.insert(0, ocr_dir)
                     from api_base import record_api_usage
                     record_api_usage(self.config.base_url, self.config.model, u, "fusion")
+                if cache_file is not None and content:
+                    try:
+                        cache_file.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = cache_file.with_suffix(".tmp")
+                        tmp.write_text(json.dumps({
+                            "model": self.config.model,
+                            "response": content,
+                        }, ensure_ascii=False), encoding="utf-8")
+                        tmp.replace(cache_file)
+                    except OSError:
+                        pass
                 return content
             except (urllib.error.URLError, urllib.error.HTTPError, KeyError,
                     json.JSONDecodeError, TimeoutError, OSError) as exc:

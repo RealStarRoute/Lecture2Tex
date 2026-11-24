@@ -31,6 +31,12 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 #: 各步在整条流水线里大致占的时间（data/2 实测量级），用于把「第 N 步」换算成总进度
 _STEP_WEIGHT = {1: 0.30, 2: 0.15, 3: 0.20, 4: 0.08, 5: 0.07, 6: 0.17, 7: 0.03}
+# 两轮 OCR（API + Qwen3-ASR）实际执行序：1 → 3a(首轮) → 2'(ASR) → 3b(终稿) → 4 → 5 → 6 → 7
+_TWOPASS_OFFSET = {
+    "ocr_pass1": (0.30, 0.08),
+    "asr_ctx":   (0.38, 0.15),
+    "ocr_final": (0.53, 0.12),
+}
 
 RESULT_FILES = {
     "notes.pdf": "build/notes.pdf",
@@ -48,9 +54,39 @@ def available() -> tuple[bool, str]:
     return True, str(RUN_SH)
 
 
-def stage_progress(step: int, within: float = 0.0) -> float:
-    done = sum(w for k, w in _STEP_WEIGHT.items() if k < step)
-    return min(1.0, done + _STEP_WEIGHT.get(step, 0.0) * max(0.0, min(within, 1.0)))
+def stage_progress(step: int, within: float = 0.0, label: str = "") -> float:
+    w = max(0.0, min(within, 1.0))
+    if step == 3 and "首轮" in label:
+        base, span = _TWOPASS_OFFSET["ocr_pass1"]
+        return min(1.0, base + span * w)
+    if step == 2 and "板书上下文" in label:
+        base, span = _TWOPASS_OFFSET["asr_ctx"]
+        return min(1.0, base + span * w)
+    if step == 3 and "终稿" in label:
+        base, span = _TWOPASS_OFFSET["ocr_final"]
+        return min(1.0, base + span * w)
+    done = sum(v for k, v in _STEP_WEIGHT.items() if k < step)
+    return min(1.0, done + _STEP_WEIGHT.get(step, 0.0) * w)
+
+
+def completed_before_stage(step: int, label: str = "", work: Path | None = None) -> int:
+    """根据当前进入的 (step, label) 准确推算已完成且可安全复用的连续步骤数。
+
+    两轮 OCR 下 `3/7 首轮` 跑在 `2/7 ASR` 之前，此时仅第 1 步完成，绝不能把
+    completed 记成 2（否则 ASR 中途失败后 retry 会误带 SKIP=1,2 跳过 ASR）。
+    """
+    if step <= 1:
+        return 0
+    if step == 3 and "首轮" in label:
+        return 1
+    if step == 2:
+        return 1
+    prev = step - 1
+    if (work is not None and prev >= 2
+            and (work / "boards.json").is_file()
+            and not (work / "asr.json").is_file()):
+        return 1
+    return prev
 
 
 def _link_video(media: Path, work: Path) -> str:

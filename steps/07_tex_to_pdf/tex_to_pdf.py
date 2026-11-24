@@ -160,6 +160,44 @@ def _rescue_display_tags(src: str) -> str:
     return "\n".join(out)
 
 
+def _sanitize_known_latex(src: str) -> str:
+    r"""无损修复已知的 LLM 生成 LaTeX 常见小缺陷（绝不删正文）：
+    1. 未加载 textcomp 符号：\textcelsius / \textdegree / \textmu → \ensuremath{...}
+    2. 孤立的 \end{cases} <公式>$（前面无未闭合 \begin{cases}）→ 剥离孤立 \end{cases}
+       并保留其中的推导公式（覆盖 data/3/10 实测唯一 autoheal 行）。
+    """
+    import re as _re
+
+    text = src
+    for old, new in (
+        (r"\textcelsius", r"\ensuremath{^{\circ}\mathrm{C}}"),
+        (r"\textdegree", r"\ensuremath{^{\circ}}"),
+        (r"\textmu", r"\ensuremath{\mu}"),
+    ):
+        if old in text:
+            text = _re.sub(_re.escape(old) + r"(?![A-Za-z])", lambda _m, rep=new: rep, text)
+
+    orphan_cases = _re.compile(
+        r"^\s*(?:%\s*\[autoheal\]\s*)?\\end\{cases\}\s*([^$\n]+?)\$\s*$"
+    )
+    depth = 0
+    out: list[str] = []
+    for ln in text.split("\n"):
+        if depth <= 0:
+            m = orphan_cases.match(ln)
+            if m:
+                body = m.group(1).strip()
+                out.append("$$%s$$" % body if body else "% [sanitized empty \\end{cases}]")
+                continue
+        if not ln.lstrip().startswith("%"):
+            depth += len(_re.findall(r"\\begin\{cases\}", ln))
+            depth -= len(_re.findall(r"\\end\{cases\}", ln))
+            if depth < 0:
+                depth = 0
+        out.append(ln)
+    return "\n".join(out)
+
+
 def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 keep_logs: bool = True, timeout: int = 600,
                 autoheal: bool = True, max_heal: int = 25) -> tuple[int, Path | None, str]:
@@ -196,11 +234,26 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
     if repaired != src:
         src = repaired
         tex.write_text(src, encoding="utf-8")
+    fig_helper = Path(__file__).resolve().parents[1] / "06_json_to_tex" / "figure_numbering.py"
+    if fig_helper.is_file():
+        fspec = importlib.util.spec_from_file_location("_figure_numbering", fig_helper)
+        fmod = importlib.util.module_from_spec(fspec)
+        fspec.loader.exec_module(fmod)
+        synced = fmod.renumber_and_sync_figures(src)
+        if synced != src:
+            src = synced
+            tex.write_text(src, encoding="utf-8")
+            print("  🔧 插图全局顺排并同步紧邻图号引用")
     rescued = _rescue_display_tags(src)
     if rescued != src:
         src = rescued
         tex.write_text(src, encoding="utf-8")
         print("  🔧 $$…\\tag{}$$ → equation 环境（无损保留公式与编号）")
+    sanitized = _sanitize_known_latex(src)
+    if sanitized != src:
+        src = sanitized
+        tex.write_text(src, encoding="utf-8")
+        print("  🔧 预检无损修复已知 LaTeX 命令/孤立环境")
     healed: list[int] = []
     last_out = ""
     # 先只用本地宏包缓存编译：tectonic 默认每次都联网核对宏包索引，经代理时实测在

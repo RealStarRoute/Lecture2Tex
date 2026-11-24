@@ -191,11 +191,16 @@ class BoardInfo:
     raw_path: str = ""
     #: 物理面板号（boards.json 的 board_id）：同一面板的先后页才可能「带过来」旧内容
     panel: str | None = None
+    #: 去重归并后的多时段列表 [[t0, t1], ...]；空时退回单一 [t_start, t_done]
+    time_spans: list[tuple[float, float]] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {"key": self.key, "image": self.image,
-                "t_start": self.t_start, "t_done": self.t_done,
-                "n_lines": len(self.lines), "raw_path": self.raw_path}
+        d = {"key": self.key, "image": self.image,
+             "t_start": self.t_start, "t_done": self.t_done,
+             "n_lines": len(self.lines), "raw_path": self.raw_path}
+        if self.time_spans:
+            d["time_spans"] = [[round(a, 3), round(b, 3)] for a, b in self.time_spans]
+        return d
 
 
 @dataclass
@@ -208,13 +213,17 @@ class Section:
     boards: list[str]
     unknown_time: bool = False
     backtrack: float = 2.0
+    time_spans: list[tuple[float, float]] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "title": self.title,
-                "t_start": round(self.t_start, 3),
-                "t_end": round(self.t_end, 3), "boards": self.boards,
-                "unknown_time": self.unknown_time,
-                "backtrack": self.backtrack, "n_lines": len(self.lines)}
+        d = {"id": self.id, "title": self.title,
+             "t_start": round(self.t_start, 3),
+             "t_end": round(self.t_end, 3), "boards": self.boards,
+             "unknown_time": self.unknown_time,
+             "backtrack": self.backtrack, "n_lines": len(self.lines)}
+        if self.time_spans:
+            d["time_spans"] = [[round(a, 3), round(b, 3)] for a, b in self.time_spans]
+        return d
 
 
 @dataclass
@@ -535,9 +544,18 @@ def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
                     t_src = src if t_done is not None else ""
                     if t_done is not None:
                         break
+        raw_spans = b.get("time_spans")
+        spans: list[tuple[float, float]] = []
+        if isinstance(raw_spans, list):
+            for sp in raw_spans:
+                if isinstance(sp, (list, tuple)) and len(sp) >= 2:
+                    a, c = _as_float(sp[0]), _as_float(sp[1])
+                    if a is not None and c is not None and c >= a:
+                        spans.append((a, c))
         board = BoardInfo(f"B{bi+1:03d}", image, t_start, t_done,
                           raw_path=str(workdir / "boards.json"),
-                          panel=None if b.get("board_id") is None else str(b.get("board_id")))
+                          panel=None if b.get("board_id") is None else str(b.get("board_id")),
+                          time_spans=spans)
         oc = _find_board_ocr_file(workdir, image, board_ocr_dir)
         if oc is None:
             _warn(warnings, "board_ocr_missing", f"board {image} has no OCR result", board=image)
@@ -722,6 +740,7 @@ def group_sections(boards: list[BoardInfo], lines: list[OcrLine], duration: floa
             if b.t_done is None:
                 t0 = t1 = duration
                 unknown = True
+                sec_spans: list[tuple[float, float]] = []
             else:
                 # t_start is when writing began on this panel; using the
                 # previous board's t_done truncates long-lived panels badly.
@@ -729,8 +748,14 @@ def group_sections(boards: list[BoardInfo], lines: list[OcrLine], duration: floa
                     prev if prev is not None else 0.0)
                 t1 = max(t0, min(b.t_done + lookahead, duration))
                 unknown = False
+                if b.time_spans:
+                    sec_spans = [(float(a), float(max(a, min(c + lookahead, duration))))
+                                 for a, c in b.time_spans]
+                else:
+                    sec_spans = [(float(t0), float(t1))]
             sections.append(Section(len(sections)+1, _section_title(b.lines, len(sections)+1),
-                                    float(t0), float(t1), list(b.lines), [b.image], unknown))
+                                    float(t0), float(t1), list(b.lines), [b.image], unknown,
+                                    time_spans=sec_spans))
         return sections
     ordered = sorted(lines, key=lambda x: (x.t is None, x.t or 0.0, x.key))
     cur: list[OcrLine] = []

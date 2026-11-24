@@ -46,6 +46,7 @@ class Execution:
         self.worker_id = worker_id or WORKER_ID
         self.attempt = int(job["attempt"])
         self.current_stage: str | None = None
+        self._max_progress: float = 0.0
         # SQLite 连接不是线程安全的；心跳线程单独开一条连接，避免和主线程互相踩。
         self.hb_conn = store.connect(db_path)
         self.cancel_event = threading.Event()
@@ -68,11 +69,12 @@ class Execution:
             self.current_stage = None
         store.begin_stage(self.conn, self.jid, self.attempt, key)
         self.current_stage = key
+        prog = max(self._max_progress, pipeline.stage_progress(step, label=label))
+        self._max_progress = prog
         store.append_event(self.conn, self.jid, self.attempt, "stage",
-                           {"step": step, "label": label, "progress":
-                            pipeline.stage_progress(step)})
+                           {"step": step, "label": label, "progress": prog})
         self.beat(stage=f"pipeline {step}/7",
-                  progress=pipeline.stage_progress(step),
+                  progress=prog,
                   pipeline_step=key)
 
     def beat(self, stage=None, progress=None, eta=None, pipeline_step=None) -> None:
@@ -167,9 +169,10 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:
         skip = pipeline.reuse_skip(work, job["media_path"], params)
-        # 进入 N/7 时，1..N-1 已完成；把清单持久化，下一 attempt 可按阶段续跑。
+        # 根据 (step, label) 准确推算已完成步骤（兼容两轮 OCR: 1→3a→2'→3b）；持久化清单供 retry 续跑。
         def on_stage(step: int, label: str):
-            pipeline.record_stage(work, job["media_path"], params, max(0, step - 1))
+            done = pipeline.completed_before_stage(step, label, work)
+            pipeline.record_stage(work, job["media_path"], params, done)
             ex.on_stage(step, label)
         pdf = pipeline.run_notes(job["media_path"], work, backend,
                                  ex.cancel_event, ex.log, on_stage, skip=skip)

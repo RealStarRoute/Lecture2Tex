@@ -1110,6 +1110,20 @@ def lost_frac(sa: np.ndarray, sb: np.ndarray, dx: int = 0) -> float:
     return 1.0 - got / na
 
 
+def _merge_time_spans(spans: list[tuple[float, float]], gap: float = 2.0) -> list[list[float]]:
+    """排序并合并重叠或相邻（间隔 ≤ gap 秒）的时间段。"""
+    clean = sorted((float(a), float(b)) for a, b in spans if b >= a)
+    if not clean:
+        return []
+    merged = [[round(clean[0][0], 3), round(clean[0][1], 3)]]
+    for a, b in clean[1:]:
+        if a <= merged[-1][1] + gap:
+            merged[-1][1] = round(max(merged[-1][1], b), 3)
+        else:
+            merged.append([round(a, 3), round(b, 3)])
+    return merged
+
+
 def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -> list[int]:
     """空板丢掉；同一 ROI 里页 A ⊆ 页 B（B 更全）→ 丢 A。返回保留页的下标。
 
@@ -1196,7 +1210,24 @@ def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -
                     pages[i]["dup_lost"] = round(lost(i, j), 3)
                     changed = True
                     break
-    return [i for i, k in enumerate(keep) if k]
+    kept = [i for i, k in enumerate(keep) if k]
+    # 合并被去重归并页的时间窗口到最终保留页，避免下游 ⑤ 语音对齐丢失早先讲解时段
+    grouped: dict[int, list[tuple[float, float]]] = {
+        k: [(pages[k]["t0"], pages[k]["t1"])] for k in kept
+    }
+    for i in range(N):
+        if keep[i]:
+            continue
+        cur = pages[i].get("dup_of")
+        seen_chain: set[int] = set()
+        while isinstance(cur, int) and cur >= 0 and not keep[cur] and cur not in seen_chain:
+            seen_chain.add(cur)
+            cur = pages[cur].get("dup_of")
+        if isinstance(cur, int) and cur in grouped:
+            grouped[cur].append((pages[i]["t0"], pages[i]["t1"]))
+    for k in kept:
+        pages[k]["time_spans"] = _merge_time_spans(grouped[k])
+    return kept
 
 
 # ───────────────────────────────────────────────────────────── 4. 精修
@@ -1416,6 +1447,7 @@ def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
         cv2.imwrite(str(out / "boards" / f"{stem}.png"), imgs[k])
         rows.append({"stem": stem, "image": f"boards/{stem}.png", "board_id": p["roi"],
                      "mode": p.get("mode"), "t_start": p["t0"], "t_done": p["t1"],
+                     "time_spans": p.get("time_spans") or [[round(float(p["t0"]), 3), round(float(p["t1"]), 3)]],
                      "t_picked": float(sc["t"][v[0]]),
                      "cause": p["cause"], "cells": p["cells"], "views": len(v),
                      "rect": p["rect"], "keep": True})

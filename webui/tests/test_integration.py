@@ -36,6 +36,21 @@ class PipelineHelpersTest(unittest.TestCase):
         self.assertEqual(pipeline.stage_progress(1), 0.0)
         self.assertLess(ps[-1], 1.0)
 
+    def test_two_pass_ocr_progress_is_strictly_monotonic(self):
+        seq = [
+            (1, "整板采集"),
+            (3, "板级 OCR · 首轮（给 ASR 当上下文）"),
+            (2, "ASR 转写（Qwen3-ASR，板书上下文）"),
+            (3, "板级 OCR · 终稿（讲话上下文）"),
+            (4, "板书手绘图提取"),
+            (5, "OCR × ASR 互证 + 嵌图"),
+            (6, "JSON to TeX"),
+            (7, "TeX to PDF"),
+        ]
+        ps = [pipeline.stage_progress(s, label=lbl) for s, lbl in seq]
+        for a, b in zip(ps, ps[1:]):
+            self.assertLess(a, b, f"两轮 OCR 进度不能倒退：{ps}")
+
     def test_transcript_reuses_pipeline_asr(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)

@@ -147,6 +147,28 @@ class ReuseSkipTest(unittest.TestCase):
             (work / "fuse.json").write_text('{"changed":1}', encoding="utf-8")
             self.assertIsNone(worker.pipeline.reuse_skip(work, media, params))
 
+    def test_two_pass_ocr_crash_in_asr_does_not_skip_asr(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            media = work / "v.mp4"; media.write_bytes(b"x")
+            params = {"mode": "notes", "backend": "api"}
+            (work / "boards.json").write_text('{"boards":[]}', encoding="utf-8")
+            # 两轮模式下先进入 3/7 首轮，再进入 2/7 ASR：此时 asr.json 尚未产出
+            done1 = worker.pipeline.completed_before_stage(3, "板级 OCR · 首轮（给 ASR 当上下文）", work)
+            self.assertEqual(done1, 1)
+            worker.pipeline.record_stage(work, media, params, done1)
+            done2 = worker.pipeline.completed_before_stage(2, "ASR 转写（Qwen3-ASR，板书上下文）", work)
+            self.assertEqual(done2, 1)
+            worker.pipeline.record_stage(work, media, params, done2)
+            # ASR 失败后 retry：只能跳过 1，绝不能跳过 2（ASR）
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1")
+            # ASR 跑完后进入 3/7 终稿：才推进到 2
+            (work / "asr.json").write_text('{"segments":[]}', encoding="utf-8")
+            done3 = worker.pipeline.completed_before_stage(3, "板级 OCR · 终稿（讲话上下文）", work)
+            self.assertEqual(done3, 2)
+            worker.pipeline.record_stage(work, media, params, done3)
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1,2")
+
 
 class WorkerOnceTest(unittest.TestCase):
     def test_worker_executes_one_notes_job(self):
