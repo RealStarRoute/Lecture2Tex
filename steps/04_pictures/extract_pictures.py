@@ -924,7 +924,7 @@ def merge_overlapping_ppt_candidates(
                     ab = max(1, (b[2] - b[0]) * (b[3] - b[1]))
                     iou = inter / (aa + ab - inter)
                     iomin = inter / min(aa, ab)
-                    if iomin < 0.45 and iou < 0.20:
+                    if iomin < 0.25 and iou < 0.20:
                         continue
                     ux1, uy1 = min(a[0], b[0]), min(a[1], b[1])
                     ux2, uy2 = max(a[2], b[2]), max(a[3], b[3])

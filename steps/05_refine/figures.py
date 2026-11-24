@@ -388,7 +388,7 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
                     break
             # 跨页动画/翻拍稳健判重：ORB 局部特征交叉匹配
             og, oratio = _orb_match(ob, orbs.get(id(old)))
-            if (og >= 80 and oratio >= 0.35) or (og >= 25 and oratio >= 0.22 and cap_sim >= 0.45):
+            if (og >= 80 and oratio >= 0.35) or (og >= 25 and oratio >= 0.22 and cap_sim >= 0.38):
                 dup = j
                 break
         if dup is None:
