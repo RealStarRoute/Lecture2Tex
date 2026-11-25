@@ -173,9 +173,21 @@ def _sanitize_known_latex(src: str) -> str:
         (r"\textcelsius", r"\ensuremath{^{\circ}\mathrm{C}}"),
         (r"\textdegree", r"\ensuremath{^{\circ}}"),
         (r"\textmu", r"\ensuremath{\mu}"),
+        (r"\textohm", r"\ensuremath{\Omega}"),
+        (r"\textpm", r"\ensuremath{\pm}"),
+        (r"\texttimes", r"\ensuremath{\times}"),
+        (r"\textdiv", r"\ensuremath{\div}"),
+        (r"\textminus", r"\ensuremath{-}"),
+        (r"\textperthousand", "‰"),
     ):
         if old in text:
             text = _re.sub(_re.escape(old) + r"(?![A-Za-z])", lambda _m, rep=new: rep, text)
+    for uni, rep in (
+        ("℃", r"\ensuremath{^{\circ}\mathrm{C}}"),
+        ("℉", r"\ensuremath{^{\circ}\mathrm{F}}"),
+    ):
+        if uni in text:
+            text = text.replace(uni, rep)
 
     orphan_cases = _re.compile(
         r"^\s*(?:%\s*\[autoheal\]\s*)?\\end\{cases\}\s*([^$\n]+?)\$\s*$"

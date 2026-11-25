@@ -26,6 +26,7 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -227,10 +228,16 @@ class APIClient:
 
         n_retry = int(self.cfg["max_retries"])
         last: Exception | None = None
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+            if host in ("127.0.0.1", "localhost", "::1")
+            else urllib.request.urlopen
+        )
         for attempt in range(n_retry + 1):
             try:
                 req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
-                with urllib.request.urlopen(req, timeout=float(self.cfg["timeout_s"])) as resp:
+                with opener(req, timeout=float(self.cfg["timeout_s"])) as resp:
                     return resp.getcode(), resp.read()
             except urllib.error.HTTPError as exc:
                 detail = exc.read()[:2000].decode("utf-8", "replace")

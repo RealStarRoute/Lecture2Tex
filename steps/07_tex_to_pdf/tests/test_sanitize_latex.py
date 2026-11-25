@@ -15,12 +15,15 @@ import tex_to_pdf
 
 class SanitizeLatexTest(unittest.TestCase):
     def test_replaces_unloaded_textcomp_commands(self):
-        src = r"室温 $25$\textcelsius，夹角 30\textdegree，精度 5\textmu m。"
+        src = r"室温 $25$\textcelsius（或 25℃），夹角 30\textdegree，精度 5\textmu m，电阻 10\textohm，误差 \textpm 1。"
         out = tex_to_pdf._sanitize_known_latex(src)
         self.assertIn(r"\ensuremath{^{\circ}\mathrm{C}}", out)
         self.assertIn(r"\ensuremath{^{\circ}}", out)
         self.assertIn(r"\ensuremath{\mu}", out)
+        self.assertIn(r"\ensuremath{\Omega}", out)
+        self.assertIn(r"\ensuremath{\pm}", out)
         self.assertNotIn(r"\textcelsius", out)
+        self.assertNotIn("℃", out)
 
     def test_rescues_orphan_end_cases_and_keeps_valid_cases(self):
         src = "\n".join([

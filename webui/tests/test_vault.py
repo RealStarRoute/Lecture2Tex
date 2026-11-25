@@ -111,10 +111,56 @@ class VaultClientTest(unittest.TestCase):
     def test_reader_html_no_stale_vault_id_in_load_payload(self):
         html = (Path(__file__).resolve().parent.parent / "web" / "reader.html").read_text(encoding="utf-8")
         self.assertIn("vaultId = vaultSelect.value;", html)
+        self.assertNotIn("cdn.jsdelivr.net", html)
+        self.assertIn("/assets/vendor/pdfjs/pdf.min.js", html)
+        self.assertIn("/assets/vendor/katex/katex.min.css", html)
         start = html.index("function loadPayload(")
         end = html.index("async function boot()", start)
         load_body = html[start:end]
         self.assertNotIn("vaultId", load_body)
+
+    def test_media_cache_lru_prune_and_clear_endpoints(self):
+        import time
+        from app import vault as vaultmod
+
+        cdir = Path(self.td.name) / "media_cache"
+        cdir.mkdir(parents=True, exist_ok=True)
+        old_dir = vaultmod._REMUX_CACHE_DIR
+        vaultmod._REMUX_CACHE_DIR = cdir
+        try:
+            f1 = cdir / "a.mp4"
+            f2 = cdir / "b.mp4"
+            f3 = cdir / "c.mp4"
+            for i, f in enumerate((f1, f2, f3)):
+                f.write_bytes(b"x" * 2048)
+                os.utime(f, (time.time() - (30 - i * 10), time.time() - (30 - i * 10)))
+
+            # 限制为 4500 字节且保护最旧的 f1，应淘汰次旧的 f2
+            pruned = vaultmod.prune_media_cache(keep=f1, max_bytes=4500, cache_dir=cdir)
+            self.assertEqual(pruned["evicted"], 1)
+            self.assertTrue(f1.exists())
+            self.assertFalse(f2.exists())
+            self.assertTrue(f3.exists())
+
+            st, _, raw = self._get("/api/vault/cache")
+            self.assertEqual(st, 200)
+            stats = json.loads(raw.decode("utf-8"))
+            self.assertEqual(stats["count"], 2)
+            self.assertEqual(stats["total_bytes"], 4096)
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/vault/cache/clear",
+                method="POST",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+            )
+            with self.opener.open(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                cleared = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(cleared["removed"], 2)
+            self.assertEqual(cleared["freed_bytes"], 4096)
+        finally:
+            vaultmod._REMUX_CACHE_DIR = old_dir
 
 
 if __name__ == "__main__":

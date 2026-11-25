@@ -6,7 +6,7 @@
   <title>本地讲义 · Lecture2TeX</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/assets/styles.css" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+  <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css" />
   <style>
     .reader-bar { display:flex; align-items:center; gap:10px; flex:1; flex-wrap:wrap; }
     .reader-bar select { width:auto; min-width:220px; max-width:340px; }
@@ -30,6 +30,7 @@
     .pdf-toolbar { display:flex; align-items:center; gap:8px; margin-bottom:10px; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px 12px; position:sticky; top:0; z-index:4; box-shadow:var(--shadow); }
     .pdf-page-wrap { position:relative; margin:0 auto 14px; background:#fff; border:1px solid var(--line); border-radius:8px; box-shadow:var(--shadow); overflow:hidden; }
     .pdf-page-wrap canvas { display:block; width:100%; height:auto; }
+    .pdf-page-placeholder { display:flex; align-items:center; justify-content:center; color:var(--fg2); font-size:13px; background:var(--bg3); width:100%; height:100%; min-height:inherit; }
     .pdf-overlay { position:absolute; inset:0; pointer-events:none; }
     .pdf-ts-hit { position:absolute; pointer-events:auto; cursor:pointer; border-radius:3px; background:transparent; border:1px solid transparent; transition:.12s; }
     .pdf-ts-hit:hover { background:rgba(14,163,107,.18); border-color:var(--acc); }
@@ -47,6 +48,7 @@
       <button id="tab-notes" class="active">交互讲义</button>
       <button id="tab-pdf" style="display:none">成稿 PDF</button>
       <button id="tab-boards">板图墙 (<span id="board-count">0</span>)</button>
+      <button id="btn-cache" style="display:none" title="点击清理视频转封装缓存">缓存</button>
       <button onclick="location.href='/'">返回工作台</button>
     </div>
   </header>
@@ -57,9 +59,9 @@
     </section>
     <section class="reader-right" id="content"></section>
   </main>
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js" crossorigin="anonymous"></script>
+  <script defer src="/assets/vendor/katex/katex.min.js"></script>
+  <script defer src="/assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="/assets/vendor/pdfjs/pdf.min.js"></script>
   <script>
     const fmt = (s) => {
       if (typeof s !== "number" || Number.isNaN(s)) return "--:--";
@@ -81,7 +83,15 @@
     let currentTab = "tab-notes";
     let loadSeq = 0;
     let pdfSeq = 0;
+    let pdfObserver = null;
     let pendingSeek = null;
+
+    function stopPdfObserver() {
+      if (pdfObserver) {
+        pdfObserver.disconnect();
+        pdfObserver = null;
+      }
+    }
 
     player.addEventListener("loadedmetadata", () => {
       if (pendingSeek !== null) {
@@ -118,6 +128,7 @@
     }
 
     function setActiveTab(id) {
+      if (id !== "tab-pdf") stopPdfObserver();
       currentTab = id;
       for (const bid of ["tab-notes", "tab-pdf", "tab-boards"]) {
         document.getElementById(bid).classList.toggle("active", bid === id);
@@ -163,6 +174,7 @@
       const myLoadSeq = loadSeq;
       const myPdfSeq = ++pdfSeq;
       const stale = () => myLoadSeq !== loadSeq || myPdfSeq !== pdfSeq;
+      stopPdfObserver();
       setActiveTab("tab-pdf");
       if (!DATA?.pdf_url) {
         content.innerHTML = '<div class="sec-card">该讲次尚未生成 PDF。</div>';
@@ -173,7 +185,7 @@
         return;
       }
       window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-        "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+        "/assets/vendor/pdfjs/pdf.worker.min.js";
       content.innerHTML = `<div class="pdf-toolbar"><span class="badge ok">点击 PDF 中任意蓝色时间戳可跳转左侧视频</span><span id="pdfStat" style="font-size:12px;color:var(--fg2)">正在加载 PDF…</span><a href="${DATA.pdf_url}" target="_blank" style="margin-left:auto;font-size:12px">下载/新窗打开 PDF</a></div><div id="pdfPages"></div>`;
       const pagesBox = document.getElementById("pdfPages");
       const stat = document.getElementById("pdfStat");
@@ -181,93 +193,151 @@
         const pdf = await window.pdfjsLib.getDocument({
           url: DATA.pdf_url,
           withCredentials: true,
-          cMapUrl: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/",
+          cMapUrl: "/assets/vendor/pdfjs/cmaps/",
           cMapPacked: true,
-          standardFontDataUrl: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/standard_fonts/",
+          standardFontDataUrl: "/assets/vendor/pdfjs/standard_fonts/",
         }).promise;
         if (stale()) return;
-        stat.textContent = `共 ${pdf.numPages} 页`;
-        const targetW = Math.max(480, Math.min(820, content.clientWidth - 24));
-        let totalHits = 0;
-        for (let pno = 1; pno <= pdf.numPages; pno++) {
-          if (stale()) return;
-          const page = await pdf.getPage(pno);
-          if (stale()) return;
-          const baseVp = page.getViewport({ scale: 1 });
-          const scale = targetW / baseVp.width;
-          const dpr = Math.min(2, window.devicePixelRatio || 1);
-          const vp = page.getViewport({ scale });
-          const renderVp = page.getViewport({ scale: scale * dpr });
 
+        const targetW = Math.max(480, Math.min(820, content.clientWidth - 24));
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const firstPage = await pdf.getPage(1);
+        if (stale()) return;
+        const firstScale = targetW / firstPage.getViewport({ scale: 1 }).width;
+        const firstVp = firstPage.getViewport({ scale: firstScale });
+        const estW = Math.round(firstVp.width);
+        const estH = Math.round(firstVp.height);
+
+        let renderedPages = 0;
+        let totalHits = 0;
+        const updateStat = () => {
+          if (stale()) return;
+          stat.textContent = DATA?.media_url
+            ? `共 ${pdf.numPages} 页 · 已渲染 ${renderedPages}/${pdf.numPages} 页 · 已识别 ${totalHits} 处可点击时间戳`
+            : `共 ${pdf.numPages} 页 · 已渲染 ${renderedPages}/${pdf.numPages} 页`;
+        };
+        updateStat();
+
+        const wraps = [];
+        for (let pno = 1; pno <= pdf.numPages; pno++) {
           const wrap = document.createElement("div");
           wrap.className = "pdf-page-wrap";
-          wrap.style.width = `${Math.round(vp.width)}px`;
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.round(renderVp.width);
-          canvas.height = Math.round(renderVp.height);
-          const overlay = document.createElement("div");
-          overlay.className = "pdf-overlay";
-          wrap.appendChild(canvas);
-          wrap.appendChild(overlay);
+          wrap.dataset.pno = String(pno);
+          wrap.style.width = `${estW}px`;
+          wrap.style.minHeight = `${estH}px`;
+          wrap.innerHTML = `<div class="pdf-page-placeholder">第 ${pno} / ${pdf.numPages} 页（滚动到此处自动渲染）</div>`;
           pagesBox.appendChild(wrap);
+          wraps.push(wrap);
+        }
 
-          await page.render({ canvasContext: canvas.getContext("2d"), viewport: renderVp }).promise;
-          if (stale()) return;
+        const renderSinglePage = async (pno, wrap) => {
+          if (stale() || wrap.dataset.state === "rendering" || wrap.dataset.state === "done") return;
+          wrap.dataset.state = "rendering";
+          try {
+            const page = pno === 1 ? firstPage : await pdf.getPage(pno);
+            if (stale()) return;
+            const baseVp = page.getViewport({ scale: 1 });
+            const scale = targetW / baseVp.width;
+            const vp = page.getViewport({ scale });
+            const renderVp = page.getViewport({ scale: scale * dpr });
 
-          if (!DATA?.media_url) continue;
-          const placedRects = [];
-          const addHit = (x1, y1, x2, y2, sec, dedup = false) => {
-            const left = Math.min(x1, x2), right = Math.max(x1, x2);
-            const top = Math.min(y1, y2), bottom = Math.max(y1, y2);
-            const w = right - left, h = bottom - top;
-            if (w < 6 || h < 6) return;
-            if (dedup) {
-              const cx = (left + right) / 2, cy = (top + bottom) / 2;
-              for (const [rl, rt, rr, rb] of placedRects) {
-                if (cx >= rl - 4 && cx <= rr + 4 && cy >= rt - 4 && cy <= rb + 4) return;
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.round(renderVp.width);
+            canvas.height = Math.round(renderVp.height);
+            const overlay = document.createElement("div");
+            overlay.className = "pdf-overlay";
+
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport: renderVp }).promise;
+            if (stale()) return;
+
+            wrap.style.width = `${Math.round(vp.width)}px`;
+            wrap.style.minHeight = "";
+            wrap.innerHTML = "";
+            wrap.appendChild(canvas);
+            wrap.appendChild(overlay);
+            wrap.dataset.state = "done";
+            renderedPages++;
+
+            if (DATA?.media_url) {
+              const placedRects = [];
+              const addHit = (x1, y1, x2, y2, sec, dedup = false) => {
+                const left = Math.min(x1, x2), right = Math.max(x1, x2);
+                const top = Math.min(y1, y2), bottom = Math.max(y1, y2);
+                const w = right - left, h = bottom - top;
+                if (w < 6 || h < 6) return;
+                if (dedup) {
+                  const cx = (left + right) / 2, cy = (top + bottom) / 2;
+                  for (const [rl, rt, rr, rb] of placedRects) {
+                    if (cx >= rl - 4 && cx <= rr + 4 && cy >= rt - 4 && cy <= rb + 4) return;
+                  }
+                }
+                placedRects.push([left, top, right, bottom]);
+                const btn = document.createElement("div");
+                btn.className = "pdf-ts-hit";
+                btn.style.left = `${(left / vp.width) * 100}%`;
+                btn.style.top = `${(top / vp.height) * 100}%`;
+                btn.style.width = `${(w / vp.width) * 100}%`;
+                btn.style.height = `${(h / vp.height) * 100}%`;
+                btn.title = `▶ 点击跳转到视频 ${fmt(sec)}`;
+                btn.onclick = () => seek(sec);
+                overlay.appendChild(btn);
+                totalHits++;
+              };
+
+              // 优先使用 PDF 原生 Link 注释（LaTeX 生成的精确矩形，0 像素错位）
+              const annots = await page.getAnnotations();
+              if (stale()) return;
+              for (const a of annots) {
+                const uri = a.url || a.unsafeUrl || "";
+                const sec = parseTsSeconds(uri);
+                if (sec === null || !a.rect) continue;
+                const r = vp.convertToViewportRectangle(a.rect);
+                addHit(r[0], r[1], r[2], r[3], sec, false);
+              }
+              // 仅对未被原生 Link 覆盖的独立 [MM:SS] 文本补充热区
+              const tc = await page.getTextContent();
+              if (stale()) return;
+              for (const item of tc.items) {
+                const s = String(item.str || "").trim();
+                if (!/^\[?\d{1,2}:\d{2}(?::\d{2})?\]?$/.test(s)) continue;
+                const sec = parseTsSeconds(s);
+                if (sec === null) continue;
+                const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
+                const fontH = Math.max(10, Math.abs(tx[3]) || Math.hypot(tx[2], tx[3]) || 12);
+                const w = Math.max(22, (item.width || 24) * scale);
+                addHit(tx[4], tx[5] - fontH, tx[4] + w, tx[5] + fontH * 0.15, sec, true);
               }
             }
-            placedRects.push([left, top, right, bottom]);
-            const btn = document.createElement("div");
-            btn.className = "pdf-ts-hit";
-            btn.style.left = `${(left / vp.width) * 100}%`;
-            btn.style.top = `${(top / vp.height) * 100}%`;
-            btn.style.width = `${(w / vp.width) * 100}%`;
-            btn.style.height = `${(h / vp.height) * 100}%`;
-            btn.title = `▶ 点击跳转到视频 ${fmt(sec)}`;
-            btn.onclick = () => seek(sec);
-            overlay.appendChild(btn);
-            totalHits++;
-          };
-
-          // 优先使用 PDF 原生 Link 注释（LaTeX 生成的精确矩形，0 像素错位）
-          const annots = await page.getAnnotations();
-          if (stale()) return;
-          for (const a of annots) {
-            const uri = a.url || a.unsafeUrl || "";
-            const sec = parseTsSeconds(uri);
-            if (sec === null || !a.rect) continue;
-            const r = vp.convertToViewportRectangle(a.rect);
-            addHit(r[0], r[1], r[2], r[3], sec, false);
+            updateStat();
+          } catch (_) {
+            if (!stale()) wrap.dataset.state = "";
           }
-          // 仅对未被原生 Link 覆盖的独立 [MM:SS] 文本补充热区（用百分比坐标，不重叠不偏移）
-          const tc = await page.getTextContent();
+        };
+
+        // 首屏先渲染前 2 页，其余页通过 IntersectionObserver 懒渲染（视口前后 900px 预加载）
+        for (let i = 0; i < Math.min(2, wraps.length); i++) {
+          await renderSinglePage(i + 1, wraps[i]);
           if (stale()) return;
-          for (const item of tc.items) {
-            const s = String(item.str || "").trim();
-            if (!/^\[?\d{1,2}:\d{2}(?::\d{2})?\]?$/.test(s)) continue;
-            const sec = parseTsSeconds(s);
-            if (sec === null) continue;
-            const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
-            const fontH = Math.max(10, Math.abs(tx[3]) || Math.hypot(tx[2], tx[3]) || 12);
-            const w = Math.max(22, (item.width || 24) * scale);
-            addHit(tx[4], tx[5] - fontH, tx[4] + w, tx[5] + fontH * 0.15, sec, true);
+        }
+        if ("IntersectionObserver" in window) {
+          pdfObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const wrap = entry.target;
+              const pno = Number(wrap.dataset.pno);
+              if (pdfObserver) pdfObserver.unobserve(wrap);
+              renderSinglePage(pno, wrap);
+            }
+          }, { root: content, rootMargin: "900px 0px" });
+          for (let i = 2; i < wraps.length; i++) {
+            pdfObserver.observe(wraps[i]);
+          }
+        } else {
+          for (let i = 2; i < wraps.length; i++) {
+            await renderSinglePage(i + 1, wraps[i]);
+            if (stale()) return;
           }
         }
-        if (stale()) return;
-        stat.textContent = DATA?.media_url
-          ? `共 ${pdf.numPages} 页 · 已识别 ${totalHits} 处可点击时间戳`
-          : `共 ${pdf.numPages} 页`;
       } catch (err) {
         if (stale()) return;
         content.innerHTML = `<div class="sec-card">PDF.js 渲染失败（${err.message}），已降级为内置预览：</div><iframe class="pdf-frame" src="${DATA.pdf_url}"></iframe>`;
@@ -308,6 +378,7 @@
 
     function loadPayload(url) {
       const seq = ++loadSeq;
+      stopPdfObserver();
       pendingSeek = null;
       // 切讲次立刻停掉并清空上一讲视频，防止串台/后台出声
       player.pause();
@@ -389,6 +460,29 @@
         history.replaceState(null, "", `?vault=${encodeURIComponent(vaultId)}`);
         loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`);
       };
+      const btnCache = document.getElementById("btn-cache");
+      const refreshCacheBadge = () => {
+        fetch("/api/vault/cache", { credentials: "same-origin" })
+          .then((r) => r.ok ? r.json() : null)
+          .then((c) => {
+            if (!c) return;
+            btnCache.style.display = "";
+            btnCache.textContent = c.count ? `缓存 ${c.total_gb}GB` : "缓存 0GB";
+            btnCache.title = `视频转封装缓存：${c.count} 个文件 / ${c.total_gb} GB（上限 ${c.max_gb} GB），点击清理`;
+          })
+          .catch(() => {});
+      };
+      btnCache.onclick = () => {
+        if (!confirm("确定清理视频转封装缓存？（不会影响原始课程视频，下次播放 MPEG-TS 课程会重新无损转封装）")) return;
+        fetch("/api/vault/cache/clear", { method: "POST", credentials: "same-origin" })
+          .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
+          .then((res) => {
+            refreshCacheBadge();
+            qbox.textContent = `已清理 ${res.removed || 0} 个缓存文件，释放 ${res.freed_gb || 0} GB。`;
+          })
+          .catch((e) => { qbox.textContent = `清理缓存失败：${e.message}`; });
+      };
+      refreshCacheBadge();
       loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`);
     }
     boot();

@@ -21,10 +21,11 @@ from typing import Any
 from app import reader as readermod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-VAULT_API_REV = 2
+VAULT_API_REV = 3
 _VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v")
 _REMUX_LOCK = threading.Lock()
 _REMUX_CACHE_DIR = Path.home() / ".cache" / "lecture2tex_media"
+_DEFAULT_CACHE_MAX_GB = 8.0
 
 
 def _win_to_wsl(p: Path) -> str:
@@ -32,6 +33,123 @@ def _win_to_wsl(p: Path) -> str:
     if len(s) >= 2 and s[1] == ":":
         return f"/mnt/{s[0].lower()}{s[2:].replace(chr(92), '/')}"
     return s.replace("\\", "/")
+
+
+def _find_ffmpeg() -> str | None:
+    """按优先级定位本机 ffmpeg：环境变量 → 客户端便携版 → 系统 PATH → ~/.local/bin。"""
+    explicit = os.environ.get("LECTURE_FFMPEG", "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+    portable_names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg",)
+    for name in portable_names:
+        for base in (REPO_ROOT / "client" / "bin", REPO_ROOT / "bin"):
+            cand = base / name
+            if cand.is_file():
+                return str(cand)
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for p in (Path.home() / ".local" / "bin" / "ffmpeg", Path("/usr/bin/ffmpeg")):
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def media_cache_max_bytes() -> int:
+    raw = os.environ.get("LECTURE_MEDIA_CACHE_GB", "").strip()
+    try:
+        gb = float(raw) if raw else _DEFAULT_CACHE_MAX_GB
+    except ValueError:
+        gb = _DEFAULT_CACHE_MAX_GB
+    return max(0, int(gb * 1024 * 1024 * 1024))
+
+
+def media_cache_stats(cache_dir: Path | None = None) -> dict[str, Any]:
+    cdir = cache_dir or _REMUX_CACHE_DIR
+    files = []
+    total = 0
+    if cdir.is_dir():
+        for p in cdir.glob("*.mp4"):
+            try:
+                st = p.stat()
+                total += st.st_size
+                files.append(p)
+            except OSError:
+                continue
+    max_b = media_cache_max_bytes()
+    return {
+        "cache_dir": str(cdir),
+        "count": len(files),
+        "total_bytes": total,
+        "total_gb": round(total / (1024 ** 3), 2),
+        "max_bytes": max_b,
+        "max_gb": round(max_b / (1024 ** 3), 2),
+    }
+
+
+def prune_media_cache(
+    keep: Path | None = None,
+    max_bytes: int | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """按 LRU（最久未访问/修改时间）淘汰超出上限的转封装缓存文件。"""
+    cdir = cache_dir or _REMUX_CACHE_DIR
+    limit = media_cache_max_bytes() if max_bytes is None else max_bytes
+    if limit <= 0 or not cdir.is_dir():
+        return {"evicted": 0, "freed_bytes": 0}
+    keep_res = keep.resolve() if keep else None
+    entries: list[tuple[float, int, Path]] = []
+    total = 0
+    for p in cdir.glob("*.mp4"):
+        try:
+            st = p.stat()
+            total += st.st_size
+            entries.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            continue
+    if total <= limit:
+        return {"evicted": 0, "freed_bytes": 0}
+    entries.sort(key=lambda x: x[0])
+    evicted = 0
+    freed = 0
+    for _, sz, p in entries:
+        if total <= limit:
+            break
+        if keep_res is not None:
+            try:
+                if p.resolve() == keep_res:
+                    continue
+            except OSError:
+                pass
+        try:
+            p.unlink()
+            total -= sz
+            freed += sz
+            evicted += 1
+        except OSError:
+            continue
+    return {"evicted": evicted, "freed_bytes": freed}
+
+
+def clear_media_cache(cache_dir: Path | None = None) -> dict[str, Any]:
+    """手动清理全部转封装缓存（不影响任何原始视频文件）。"""
+    cdir = cache_dir or _REMUX_CACHE_DIR
+    removed = 0
+    freed = 0
+    if cdir.is_dir():
+        for p in cdir.glob("*.mp4"):
+            try:
+                sz = p.stat().st_size
+                p.unlink()
+                removed += 1
+                freed += sz
+            except OSError:
+                continue
+    return {
+        "removed": removed,
+        "freed_bytes": freed,
+        "freed_gb": round(freed / (1024 ** 3), 2),
+    }
 
 
 def playable_media_path(src: Path) -> Path | None:
@@ -49,15 +167,20 @@ def playable_media_path(src: Path) -> Path | None:
     _REMUX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = _REMUX_CACHE_DIR / f"{key}.mp4"
     if cached.is_file() and cached.stat().st_size > 1024:
+        try:
+            os.utime(cached, None)
+        except OSError:
+            pass
         return cached
     with _REMUX_LOCK:
         if cached.is_file() and cached.stat().st_size > 1024:
+            try:
+                os.utime(cached, None)
+            except OSError:
+                pass
             return cached
         tmp = _REMUX_CACHE_DIR / f"{key}.tmp.mp4"
-        ff = shutil.which("ffmpeg") or next(
-            (str(p) for p in (Path.home() / ".local" / "bin" / "ffmpeg", Path("/usr/bin/ffmpeg")) if p.is_file()),
-            None,
-        )
+        ff = _find_ffmpeg()
         if ff:
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error",
                    "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
@@ -66,9 +189,10 @@ def playable_media_path(src: Path) -> Path | None:
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
                 tmp.replace(cached)
+                prune_media_cache(keep=cached)
                 return cached
         elif os.name == "nt":
-            # 在 WSL 原生 Linux /tmp 完成 +faststart 二次写，避免 drvfs 随机写拖慢 5~10 倍
+            # 未安装本机 ffmpeg.exe 时回退 WSL 原生 Linux /tmp 完成 +faststart 二次写
             wsl_tmp = f"/tmp/l2t_remux_{key}.mp4"
             wsl_dst = _win_to_wsl(tmp)
             sh = (
@@ -82,6 +206,7 @@ def playable_media_path(src: Path) -> Path | None:
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
                 tmp.replace(cached)
+                prune_media_cache(keep=cached)
                 return cached
         else:
             return src

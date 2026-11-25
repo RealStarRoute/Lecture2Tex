@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parent.parent
 WEBUI = REPO / "webui"
 
 
-EXPECTED_API_REV = 2
+EXPECTED_API_REV = 3
 
 
 def _local_client_ready(base: str) -> bool:

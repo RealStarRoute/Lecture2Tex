@@ -420,13 +420,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _file(self, path: Path, download_name: str | None = None):
+    def _file(self, path: Path, download_name: str | None = None, cache_control: str = "no-store"):
         data = path.read_bytes()
-        ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        ext = path.suffix.lower()
+        ctype = {
+            ".js": "application/javascript; charset=utf-8",
+            ".mjs": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".woff2": "font/woff2",
+            ".ttf": "font/ttf",
+            ".bcmap": "application/octet-stream",
+            ".pfb": "application/octet-stream",
+        }.get(ext) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         if download_name:
             q = urllib.parse.quote(download_name)
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{q}")
@@ -553,7 +562,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "非法路径"}, 403)
             if not f.is_file():
                 return self._json({"error": "not found"}, 404)
-            return self._file(f)
+            cc = "public, max-age=86400" if rel.startswith("vendor/") else "no-store"
+            return self._file(f, cache_control=cc)
 
         # 临时诊断：绕过前端 JS，直接看服务端渲染产物是否正常
         if method == "GET" and path == "/diag":
@@ -1006,6 +1016,12 @@ class Handler(BaseHTTPRequestHandler):
                     if not f.exists():
                         return self._json({"error": "文件尚未生成"}, 404)
                     return self._file(f, download_name=f"{job.title}_{name}")
+            if path == "/api/vault/cache" and method == "GET":
+                from app import vault as vaultmod
+                return self._json(vaultmod.media_cache_stats())
+            if path == "/api/vault/cache/clear" and method == "POST":
+                from app import vault as vaultmod
+                return self._json(vaultmod.clear_media_cache())
             if path == "/api/vault/lectures" and method == "GET":
                 from app import vault as vaultmod
                 return self._json({

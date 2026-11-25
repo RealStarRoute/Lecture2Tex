@@ -20,6 +20,7 @@ echo "=== pipeline_dag ==="
 "$PY" -m unittest test_pipeline_dag
 
 run_suite "01_wholeboard_capture" "steps/01_wholeboard_capture" "steps/01_wholeboard_capture"
+run_suite "03_ocr" "steps/03_ocr" "steps/03_ocr"
 run_suite "04_pictures" "steps/04_pictures" "steps/04_pictures"
 run_suite "05_refine" "steps/05_refine/tests" "steps/05_refine/tests"
 run_suite "06_json_to_tex" "steps/06_json_to_tex" "steps/06_json_to_tex"
