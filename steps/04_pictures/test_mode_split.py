@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -64,7 +65,17 @@ class PptNoBeautifyTest(unittest.TestCase):
             self.assertNotIn("bbox_beautified", pic)
             self.assertEqual(pic.get("figure_mode"), "ppt-direct")
 
-            self.assertEqual(refine_figures.main([str(d)]), 0)
+            class _FakeClient:
+                def __init__(self, _cfg):
+                    self.usage = {"requests": 1}
+
+                def vision_chat(self, *args, **kwargs):
+                    return ('{"is_figure": true, "caption": "测试示意图", "anchor": "图1"}', {})
+
+            import api_base
+            with patch.object(api_base, "load_api_config", return_value={"api_key": "dummy", "model": "dummy"}), \
+                 patch.object(api_base, "APIClient", _FakeClient):
+                self.assertEqual(refine_figures.main([str(d)]), 0)
             doc = json.loads((d / "pictures.json").read_text(encoding="utf-8"))
             pic = doc["pictures"][0]
             self.assertNotIn("image_clean", pic)
