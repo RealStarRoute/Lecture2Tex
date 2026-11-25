@@ -1,0 +1,390 @@
+# -*- coding: utf-8 -*-
+"""持久化队列 + 独立 Worker 的最小回归（不启动真实视频流水线）。"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import threading
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+from http.server import ThreadingHTTPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app import auth  # noqa: E402
+from app import jobs as jobsmod  # noqa: E402
+from app import store  # noqa: E402
+import server  # noqa: E402
+import worker  # noqa: E402
+
+
+class QueueStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.db = Path(self.td.name) / "queue.sqlite3"
+        self.conn = store.connect(self.db)
+
+    def tearDown(self):
+        self.conn.close()
+        self.td.cleanup()
+
+    def test_cancel_queued_job_is_terminal(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        self.assertTrue(store.request_cancel(self.conn, "alice", jid))
+        self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "cancelled")
+        self.assertIsNone(store.claim_next(self.conn, "w1"))
+
+    def test_claim_cancel_and_retry(self):
+        up = store.register_upload(self.conn, "alice", "a.mp4", "/tmp/a.mp4", 10)
+        jid, how = store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                                    {"mode": "notes"}, upload_id=up)
+        self.assertEqual(how, "created")
+        job = store.claim_next(self.conn, "w1")
+        self.assertEqual(job["id"], jid)
+        self.assertTrue(store.same_execution(job, job["attempt"], "w1"))
+        self.assertTrue(store.request_cancel(self.conn, "alice", jid))
+        self.assertTrue(store.cancel_requested(self.conn, jid, job["attempt"], "w1"))
+        self.assertTrue(store.finish(self.conn, jid, job["attempt"], "w1", "cancelled"))
+        self.assertEqual(store.retry(self.conn, "alice", jid), 2)
+        self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "queued")
+
+    def test_idempotency_returns_same_job_and_rejects_changed_body(self):
+        jid1, how1 = store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                                      {"mode": "notes", "backend": "local"},
+                                      idem_key="same-key")
+        jid2, how2 = store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                                      {"mode": "notes", "backend": "local"},
+                                      idem_key="same-key")
+        self.assertEqual((how1, how2), ("created", "exists"))
+        self.assertEqual(jid1, jid2)
+        with self.assertRaises(ValueError):
+            store.create_job(self.conn, "alice", "/tmp/a.mp4",
+                             {"mode": "notes", "backend": "api"},
+                             idem_key="same-key")
+
+    def test_expired_lease_is_recovered_as_interrupted(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        claimed = store.claim_next(self.conn, "dead-worker", lease=-1)
+        self.assertEqual(claimed["id"], jid)
+        touched = store.recover_orphans(self.conn, "new-worker")
+        self.assertIn(jid, touched)
+        self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "interrupted")
+        self.assertEqual(store.retry(self.conn, "alice", jid), 2)
+
+    def test_two_workers_claim_different_jobs(self):
+        j1, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        j2, _ = store.create_job(self.conn, "alice", "/tmp/b.mp4", {})
+        c2 = store.connect(self.db)
+        got = []
+        barrier = threading.Barrier(2)
+
+        def claim(conn, name):
+            barrier.wait()
+            row = store.claim_next(conn, name)
+            got.append(row["id"] if row else None)
+
+        try:
+            threads = [threading.Thread(target=claim, args=(self.conn, "w1")),
+                       threading.Thread(target=claim, args=(c2, "w2"))]
+            for t in threads: t.start()
+            for t in threads: t.join()
+        finally:
+            c2.close()
+        self.assertEqual(set(got), {j1, j2})
+
+    def test_job_and_cursor_survive_connection_reopen(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        store.append_event(self.conn, jid, 1, "log", {"msg": "before restart"})
+        first, nxt = store.events_after(self.conn, "alice", jid, 0)
+        self.conn.close()
+        self.conn = store.connect(self.db)
+        self.assertIsNotNone(store.get_job(self.conn, "alice", jid))
+        later, nxt2 = store.events_after(self.conn, "alice", jid, nxt)
+        self.assertFalse(later)
+        self.assertEqual(nxt2, nxt)
+        self.assertTrue(first)
+
+    def test_event_cursor_is_stable_after_new_events(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        evs1, nxt = store.events_after(self.conn, "alice", jid, 0)
+        store.append_event(self.conn, jid, 1, "log", {"msg": "later"})
+        evs2, nxt2 = store.events_after(self.conn, "alice", jid, nxt)
+        self.assertEqual(nxt, evs1[-1]["id"])
+        self.assertEqual(len(evs2), 1)
+        self.assertGreater(nxt2, nxt)
+
+
+class ReuseSkipTest(unittest.TestCase):
+    def test_notes_tex_reuses_only_compile(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            self.assertIsNone(worker.pipeline.reuse_skip(work))
+            (work / "notes.tex").write_text("x", encoding="utf-8")
+            self.assertEqual(worker.pipeline.reuse_skip(work),
+                             "1,2,3,4,5,7")
+
+    def test_manifest_resumes_from_completed_stage(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            media = work / "v.mp4"; media.write_bytes(b"x")
+            params = {"mode": "notes", "backend": "api"}
+            worker.pipeline.record_stage(work, media, params, 4)
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params),
+                             "1,2,3,4")
+            # backend 改变，manifest 失效且没有 notes.tex → 从头跑
+            self.assertIsNone(worker.pipeline.reuse_skip(
+                work, media, {"mode": "notes", "backend": "local"}))
+            # 上游产物被改动 → 哈希不匹配，不能按旧阶段复用
+            (work / "fuse.json").write_text("{}", encoding="utf-8")
+            worker.pipeline.record_stage(work, media, params, 5)
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params),
+                             "1,2,3,4,5")
+            (work / "fuse.json").write_text('{"changed":1}', encoding="utf-8")
+            self.assertIsNone(worker.pipeline.reuse_skip(work, media, params))
+
+    def test_two_pass_ocr_crash_in_asr_does_not_skip_asr(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            media = work / "v.mp4"; media.write_bytes(b"x")
+            params = {"mode": "notes", "backend": "api"}
+            (work / "boards.json").write_text('{"boards":[]}', encoding="utf-8")
+            # 两轮模式下先进入 3/7 首轮，再进入 2/7 ASR：此时 asr.json 尚未产出
+            done1 = worker.pipeline.completed_before_stage(3, "板级 OCR · 首轮（给 ASR 当上下文）", work)
+            self.assertEqual(done1, 1)
+            worker.pipeline.record_stage(work, media, params, done1)
+            done2 = worker.pipeline.completed_before_stage(2, "ASR 转写（Qwen3-ASR，板书上下文）", work)
+            self.assertEqual(done2, 1)
+            worker.pipeline.record_stage(work, media, params, done2)
+            # ASR 失败后 retry：只能跳过 1，绝不能跳过 2（ASR）
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1")
+            # ASR 跑完后进入 3/7 终稿：才推进到 2
+            (work / "asr.json").write_text('{"segments":[]}', encoding="utf-8")
+            done3 = worker.pipeline.completed_before_stage(3, "板级 OCR · 终稿（讲话上下文）", work)
+            self.assertEqual(done3, 2)
+            worker.pipeline.record_stage(work, media, params, done3)
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1,2")
+
+
+class WorkerOnceTest(unittest.TestCase):
+    def test_worker_executes_one_notes_job(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            up = store.register_upload(conn, "alice", "v.mp4", "/tmp/v.mp4", 10)
+            jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4",
+                                      {"mode": "notes", "backend": "local"},
+                                      upload_id=up)
+            conn.close()
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None):
+                work.mkdir(parents=True, exist_ok=True)
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF-1.4 fake")
+                on_stage(7, "TeX to PDF")
+                self.assertIn("skip", locals())
+                return pdf
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                   return_value=Path(td) / "outputs"), \
+                    mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                rc = worker.main(["--db", str(db), "--once", "--worker-id", "test-worker"])
+            self.assertEqual(rc, 0)
+            conn = store.connect(db)
+            try:
+                row = store.get_job(conn, "alice", jid)
+                self.assertEqual(row["status"], "succeeded")
+                stages = store.stages_of(conn, jid, 1)
+                self.assertTrue(any(s["stage_key"].startswith("7/7") for s in stages))
+            finally:
+                conn.close()
+
+
+class QueueServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.td = tempfile.TemporaryDirectory()
+        cls.old_auth, cls.old_env = server.auth.DB, dict(os.environ)
+        server.auth.DB = Path(cls.td.name) / "auth.sqlite3"
+        auth.register("queueuser", "QueuePass123!")
+        auth.register("otheruser", "OtherPass123!")
+        cls.cookie = "vidsum_session=" + auth.login("queueuser", "QueuePass123!")
+        cls.other_cookie = "vidsum_session=" + auth.login("otheruser", "OtherPass123!")
+        cls.db = Path(cls.td.name) / "queue.sqlite3"
+        os.environ["WEBUI_QUEUE"] = "1"
+        os.environ["WEBUI_QUEUE_DB"] = str(cls.db)
+        server.MGR = jobsmod.JobManager({"outputs_dir": cls.td.name})
+        cls.media = Path(cls.td.name) / "v.mp4"
+        cls.media.write_bytes(b"not-a-real-video")
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        server.auth.DB = cls.old_auth
+        os.environ.clear(); os.environ.update(cls.old_env)
+        cls.td.cleanup()
+
+    def _raw(self, path, body, headers, cookie=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        h = {"Cookie": cookie or self.cookie, **headers}
+        c.request("POST", path, body=body, headers=h)
+        r = c.getresponse(); data = r.read(); c.close()
+        return r.status, json.loads(data) if data else {}
+
+    def _req(self, method, path, body=None, cookie=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Cookie": cookie or self.cookie}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode()
+        c.request(method, path, body=body, headers=headers)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, json.loads(data) if data else {}
+
+    def test_submit_list_detail_and_cancel(self):
+        st, out = self._req("POST", "/api/jobs", {
+            "path": str(self.media), "mode": "notes", "backend": "local"})
+        self.assertEqual(st, 202, out)
+        jid = out["job"]["id"]
+        self.assertEqual(out["job"]["status"], "queued")
+        st, out = self._req("GET", "/api/jobs")
+        self.assertTrue(any(j["id"] == jid for j in out["jobs"]))
+        st, out = self._req("GET", f"/api/jobs/{jid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(out["id"], jid)
+        st, out = self._req("POST", f"/api/jobs/{jid}/meta",
+                            {"title": "新标题", "category": "测试分类"})
+        self.assertEqual(st, 200)
+        self.assertEqual(out["job"]["title"], "新标题")
+        self.assertEqual(out["job"]["category"], "测试分类")
+        st, out = self._req("GET", f"/api/jobs/{jid}/events?after=0&limit=10")
+        self.assertEqual(st, 200)
+        self.assertIn("events", out)
+        st, out = self._req("POST", f"/api/jobs/{jid}/cancel")
+        self.assertEqual(st, 200)
+        self.assertTrue(out["ok"])
+
+    def test_other_user_cannot_see_or_open_job(self):
+        st, out = self._req("POST", "/api/jobs", {
+            "path": str(self.media), "mode": "notes", "backend": "local"})
+        self.assertEqual(st, 202)
+        jid = out["job"]["id"]
+        st, out = self._req("GET", "/api/jobs", cookie=self.other_cookie)
+        self.assertFalse(any(j["id"] == jid for j in out["jobs"]))
+        st, _ = self._req("GET", f"/api/jobs/{jid}", cookie=self.other_cookie)
+        self.assertEqual(st, 404)
+
+    def test_resumable_chunk_upload_and_offset_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            up = Path(td) / "uploads"
+            with mock.patch.object(server.cfgmod, "uploads_dir", return_value=up), \
+                    mock.patch.object(server.cfgmod, "upload_max_bytes", return_value=100):
+                h = {"Content-Type": "application/octet-stream",
+                     "X-Upload-Id": "chunk-test-0001", "X-Upload-Name": "v.mp4",
+                     "X-Upload-Offset": "0", "X-Upload-Total": "10"}
+                st, out = self._raw("/api/upload/chunk", b"12345", h)
+                self.assertEqual(st, 200, out)
+                self.assertFalse(out["complete"])
+                self.assertEqual(out["offset"], 5)
+                bad = dict(h, **{"X-Upload-Offset": "0"})
+                st, out = self._raw("/api/upload/chunk", b"xxxxx", bad)
+                self.assertEqual(st, 409)
+                self.assertEqual(out["offset"], 5)
+                h2 = dict(h, **{"X-Upload-Offset": "5"})
+                st, out = self._raw("/api/upload/chunk", b"67890", h2)
+                self.assertEqual(st, 200, out)
+                self.assertTrue(out["complete"])
+                self.assertEqual(Path(out["path"]).read_bytes(), b"1234567890")
+
+    def test_summary_job_uses_queue_and_exposes_transcript_files(self):
+        st, out = self._req("POST", "/api/jobs", {
+            "path": str(self.media), "mode": "summary", "backend": "api"})
+        self.assertEqual(st, 202, out)
+        jid = out["job"]["id"]
+        st, out = self._req("GET", f"/api/jobs/{jid}")
+        self.assertEqual(st, 200)
+        self.assertIn("summary.md", out["files"])
+        self.assertIn("transcript.txt", out["files"])
+        self.assertEqual(out["params"]["input_source"], "audio")
+
+
+class StageResumeTest(unittest.TestCase):
+    def test_failure_at_five_resumes_from_refine(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4",
+                                      {"mode": "notes", "backend": "local"})
+            conn.close()
+            skips = []
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None):
+                skips.append(skip)
+                if len(skips) == 1:
+                    for n, label in ((1, "采集"), (2, "ASR"), (3, "OCR"),
+                                     (4, "提图"), (5, "互证")):
+                        on_stage(n, label)
+                    raise RuntimeError("fail at refine")
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF")
+                return pdf
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                   return_value=Path(td) / "outputs"), \
+                    mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                self.assertEqual(worker.main(["--db", str(db), "--once"], ), 0)
+                conn = store.connect(db)
+                try:
+                    self.assertEqual(store.get_job(conn, "alice", jid)["status"], "failed")
+                    self.assertEqual(store.retry(conn, "alice", jid), 2)
+                finally:
+                    conn.close()
+                self.assertEqual(worker.main(["--db", str(db), "--once"]), 0)
+            self.assertEqual(skips, [None, "1,2,3,4"])
+            conn = store.connect(db)
+            try:
+                self.assertEqual(store.get_job(conn, "alice", jid)["status"], "succeeded")
+            finally:
+                conn.close()
+
+
+class CompileRetryTest(unittest.TestCase):
+    def test_existing_tex_skips_to_compile(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4",
+                                      {"mode": "notes", "backend": "local"})
+            conn.close()
+            work = Path(td) / "outputs" / jid / "work"
+            work.mkdir(parents=True)
+            (work / "notes.tex").write_text("x", encoding="utf-8")
+            seen = {}
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None):
+                seen["skip"] = skip
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF")
+                return pdf
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                   return_value=Path(td) / "outputs"), \
+                    mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                self.assertEqual(worker.main(["--db", str(db), "--once"]), 0)
+            self.assertEqual(seen["skip"], "1,2,3,4,5,7")
+
+
+if __name__ == "__main__":
+    unittest.main()

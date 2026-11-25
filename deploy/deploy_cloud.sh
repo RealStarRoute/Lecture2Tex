@@ -28,6 +28,15 @@ if [[ "$ALLOW_DIRTY" -ne 1 ]] && [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
+# 旧单元不会随 Git 更新；检查旧路径后再拉取代码。
+for unit in "$SERVICE" lecture2tex-worker; do
+  paths="$(systemctl show "$unit" -p WorkingDirectory -p ExecStart --value 2>/dev/null || true)"
+  if [[ "$paths" == *"$ROOT/webui/"* || "$paths" == "$ROOT/webui"$'\n'* || "$paths" == "$ROOT/webui" ]]; then
+    echo "服务 $unit 仍引用旧目录，请先按 client/SERVICE.md 迁移配置。" >&2
+    exit 1
+  fi
+done
+
 PREV_REV="$(git rev-parse HEAD)"
 echo ">>> 当前版本: $PREV_REV"
 
@@ -53,10 +62,10 @@ NEW_REV="$(git rev-parse HEAD)"
 echo ">>> 目标版本: $NEW_REV"
 
 echo ">>> 1/3 导入自检 ..."
-(cd webui && "$PY" -c "import server; from app import vault, reader, store; print('import ok, vault_rev=', vault.VAULT_API_REV)") || rollback
+(cd client && "$PY" -c "import server; from app import vault, reader, store; print('import ok, vault_rev=', vault.VAULT_API_REV)") || rollback
 
 echo ">>> 2/3 核心单测 ..."
-(cd webui && "$PY" -m unittest tests.test_reader tests.test_vault tests.test_queue) || rollback
+(cd client && "$PY" -m unittest tests.test_reader tests.test_vault tests.test_queue) || rollback
 
 echo ">>> 3/3 重启 $SERVICE 并探活 $HEALTH_URL ..."
 sudo systemctl restart "$SERVICE"

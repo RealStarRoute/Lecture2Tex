@@ -1,0 +1,13 @@
+# Lecture2TeX Windows 客户端
+
+解压到可写的 Windows 目录，用普通用户运行 setup_client.bat，然后打开 Lecture2TeX.bat。先安装 Python 3.12 或 3.13，以及系统的 Microsoft Edge WebView2 Runtime。安装脚本把 Python 依赖放到当前用户的 LOCALAPPDATA。使用纯语音总结时再运行 setup_client.bat --audio，安装转写依赖。
+
+工作台、学习功能和本地任务服务都由桌面启动器统一启动。
+
+工作台的「本地讲义」支持打开已有讲义库，也可关联本机 PDF 和配套视频。关联只记录路径，移除关联时保留原文件。通过「切换讲义库」可另开窗口，也可以用 Lecture2TeX.bat --vault 目录 从命令行指定。续播位置、书签和笔记写入当前库的 .lecture2tex 目录。
+
+生成纯语音总结需要 FFmpeg、已下载的 faster-whisper 模型，以及可用的总结模型配置。在设置中填写 ASR 模型目录。考点提取需要 Poppler 的 pdftotext 和 pdftoppm。Windows 提取工具缺失中文字符映射时，会尝试使用 WSL 中的 Poppler。已生成的讲义和视频可以离线阅读。
+
+便携包提供阅读、考点导入和纯语音总结。完整讲义生成还需要完整仓库及对应的 Bash、模型和流水线运行环境。维护者可运行 python client/build_package.py 输出路径 生成 ZIP；课程数据、配置和密钥不会打包。更新时解压新版本并继续使用原讲义库目录。
+
+服务器部署和旧版运行数据迁移见 [服务说明](SERVICE.md)。

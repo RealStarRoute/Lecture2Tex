@@ -26,7 +26,7 @@ run_suite "05_refine" "steps/05_refine/tests" "steps/05_refine/tests"
 run_suite "06_json_to_tex" "steps/06_json_to_tex" "steps/06_json_to_tex"
 run_suite "07_tex_to_pdf" "steps/07_tex_to_pdf/tests" "steps/07_tex_to_pdf/tests"
 
-echo "=== webui (queue + integration + reader + vault) ==="
-(cd webui && "$PY" -m unittest tests.test_queue tests.test_integration tests.test_reader tests.test_vault)
+echo "=== client (queue + integration + reader + vault) ==="
+(cd client && "$PY" -m unittest tests.test_queue tests.test_integration tests.test_reader tests.test_vault)
 
 echo "✅ 全部核心测试套件通过"

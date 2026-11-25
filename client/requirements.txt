@@ -1,0 +1,4 @@
+faster-whisper>=1.0
+# faster-whisper 1.2 使用 av.open(..., metadata_errors=...)。
+av>=11,<17
+requests>=2.28

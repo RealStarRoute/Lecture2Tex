@@ -161,7 +161,7 @@ skip() { [[ "$SKIP" == *",$1,"* ]]; }
 RUN_T0=$(date +%s)
 LAST_T=$RUN_T0
 LAST_STEP=""
-# 每进入一步打印上一步耗时；webui 按「═══ N/7 … ═══」解析进度，计时行另起一行
+# 每进入一步打印上一步耗时；客户端按「═══ N/7 … ═══」解析进度，计时行另起一行
 say() {
   local now; now=$(date +%s)
   [ -n "$LAST_STEP" ] && printf '  ⏱ %s 用时 %ds（累计 %ds）\n' "$LAST_STEP" $((now - LAST_T)) $((now - RUN_T0))

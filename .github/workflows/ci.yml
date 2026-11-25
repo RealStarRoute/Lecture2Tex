@@ -37,7 +37,7 @@ jobs:
           python -m unittest discover -s steps/05_refine/tests -p 'test_*.py' -t steps/05_refine/tests
           python -m unittest discover -s steps/06_json_to_tex -p 'test_*.py' -t steps/06_json_to_tex
           python -m unittest discover -s steps/07_tex_to_pdf/tests -p 'test_*.py' -t steps/07_tex_to_pdf/tests
-          cd webui && python -m unittest tests.test_queue tests.test_integration tests.test_reader tests.test_vault
+          cd client && python -m unittest tests.test_queue tests.test_integration tests.test_reader tests.test_vault
 
       - name: Run step 01 & 04 unit tests
         run: |

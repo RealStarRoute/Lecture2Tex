@@ -343,7 +343,7 @@ f5d0e3c Filter whole-board placeholder OCR output instead of treating [?] as tex
 目标：把 WebUI 的讲义任务从 Server 线程拆成独立 Worker + SQLite 队列；浏览器关闭或 API Server 重启不影响已启动的 Worker。
 
 ```bash
-cd webui
+cd client
 ./run.sh            # API Server + 静态前端；run.sh 默认 WEBUI_QUEUE=1
 ./run_worker.sh     # 另开终端：单 GPU 流水线 Worker
 ```
@@ -351,8 +351,8 @@ cd webui
 - 队列 DB：`~/lecture2tex-webui/queue.sqlite3`（Linux FS，WAL；`WEBUI_QUEUE_DB` 覆盖）。
 - 表：`uploads / jobs / job_stages / job_events`；事件自增 ID 游标，`GET /api/jobs/{id}?after=N`。
 - `POST /api/jobs` 的 notes/summary 都入队并返回 202；`WEBUI_QUEUE=0` 时 summary 才走旧内存 JobManager。
-- Worker：`webui/worker.py`，`claim_next` 短事务 + 30s 租约、5s 心跳；取消写 `cancel_requested`；失败/取消/中断用 `/retry` 开新 attempt。
-- 每次执行目录：`webui/outputs/<job_id>/work/`；PDF 在 `work/build/notes.pdf`。
+- Worker：`client/worker.py`，`claim_next` 短事务 + 30s 租约、5s 心跳；取消写 `cancel_requested`；失败/取消/中断用 `/retry` 开新 attempt。
+- 每次执行目录：`client/outputs/<job_id>/work/`；PDF 在 `work/build/notes.pdf`。
 - `WEBUI_QUEUE=0 ./run.sh` 可回退旧内存执行。
 - 实测 data/4（8m）3m39s；data/3/2（2h）45.5m/26 页；data/3/16（2h，0 板）10m36s/2 页，audio-only 降级成功。
 - 当前限制：单 Worker/单 GPU；阶段级复用：Worker 在阶段切换写 `work/.pipeline_manifest.json`（已完成步骤/视频指纹/backend+mode/关键产物 SHA-256），重试按 SKIP 从对应阶段续跑；任一哈希或参数不匹配则整条重跑；Worker 被杀后任务需显式 retry；事件/任务归属已按 owner 隔离（队列任务）；`WEBUI_QUEUE=0` 的旧 summary 任务仍未隔离。

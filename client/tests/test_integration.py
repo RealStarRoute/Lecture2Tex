@@ -1,0 +1,293 @@
+"""webui ↔ Lecture2Tex 流水线的接缝：阶段解析、转写复用、结果白名单、跨站防护。
+
+    cd client && python -m unittest discover -s tests
+"""
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import wave
+from unittest.mock import patch
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import server  # noqa: E402
+from app import config as cfgmod  # noqa: E402
+from app import jobs as jobsmod  # noqa: E402
+from app import pipeline, summarize, transcribe  # noqa: E402
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg 未安装")
+class AudioOnlyTest(unittest.TestCase):
+    def make_video(self, path, with_audio):
+        args = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "color=c=blue:s=32x32:r=5:d=1"]
+        if with_audio:
+            args += ["-f", "lavfi", "-i", "sine=f=600:sample_rate=44100:d=1", "-c:a", "aac"]
+        subprocess.run([*args, "-c:v", "mpeg4", str(path)], check=True, capture_output=True)
+
+    def test_video_extracts_only_pcm_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "video.mp4"
+            audio = Path(tmp) / "audio.wav"
+            self.make_video(video, with_audio=True)
+            transcribe.extract_audio(str(video), audio)
+            with wave.open(str(audio), "rb") as wav:
+                self.assertEqual((wav.getnchannels(), wav.getframerate(), wav.getsampwidth()), (1, 16000, 2))
+                self.assertGreater(wav.getnframes(), 0)
+
+    def test_video_without_audio_leaves_no_cached_wav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "video.mp4"
+            audio = Path(tmp) / "audio.wav"
+            self.make_video(video, with_audio=False)
+            with self.assertRaisesRegex(RuntimeError, "没有音轨"):
+                transcribe.extract_audio(str(video), audio)
+            self.assertFalse(audio.exists())
+
+    def test_transcript_requires_speech(self):
+        with self.assertRaisesRegex(RuntimeError, "未识别到语音"):
+            transcribe.require_speech({"segments": [{"text": " "}]})
+        transcribe.require_speech({"segments": [{"text": "示例语音"}]})
+
+
+class PipelineHelpersTest(unittest.TestCase):
+    def test_stage_line_from_run_sh(self):
+        # run.sh 的 say()：printf '\n\033[1m═══ %s ═══\033[0m\n'
+        line = pipeline._ANSI_RE.sub("", "\x1b[1m═══ 3/7 板级 OCR · 首轮（给 ASR 当上下文） ═══\x1b[0m")
+        m = pipeline._STAGE_RE.search(line)
+        self.assertEqual(m.group(1), "3")
+        self.assertTrue(m.group(2).startswith("板级 OCR"))
+
+    def test_stage_progress_is_monotonic(self):
+        ps = [pipeline.stage_progress(k) for k in range(1, 8)]
+        self.assertEqual(ps, sorted(ps))
+        self.assertEqual(pipeline.stage_progress(1), 0.0)
+        self.assertLess(ps[-1], 1.0)
+
+    def test_two_pass_ocr_progress_is_strictly_monotonic(self):
+        seq = [
+            (1, "整板采集"),
+            (3, "板级 OCR · 首轮（给 ASR 当上下文）"),
+            (2, "ASR 转写（Qwen3-ASR，板书上下文）"),
+            (3, "板级 OCR · 终稿（讲话上下文）"),
+            (4, "板书手绘图提取"),
+            (5, "OCR × ASR 互证 + 嵌图"),
+            (6, "JSON to TeX"),
+            (7, "TeX to PDF"),
+        ]
+        ps = [pipeline.stage_progress(s, label=lbl) for s, lbl in seq]
+        for a, b in zip(ps, ps[1:]):
+            self.assertLess(a, b, f"两轮 OCR 进度不能倒退：{ps}")
+
+    def test_transcript_reuses_pipeline_asr(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "asr.json").write_text(json.dumps({
+                "language": "zh", "duration": 12.0,
+                "segments": [{"start": 0.0, "end": 3.5, "text": " 今天讲紧集 ", "avg_logprob": -0.2},
+                             {"start": 3.5, "end": 4.0, "text": "  "}]}), encoding="utf-8")
+            t = pipeline.transcript_from_asr(work)
+        self.assertEqual(t["segments"], [{"start": 0.0, "end": 3.5, "text": "今天讲紧集"}])
+        self.assertEqual(t["duration"], 12.0)
+
+    def test_local_url(self):
+        self.assertTrue(pipeline.is_local_url("http://127.0.0.1:8080/v1"))
+        self.assertFalse(pipeline.is_local_url("https://open.bigmodel.cn/api/paas/v4"))
+
+
+class LocalLLMShareTest(unittest.TestCase):
+    def test_server_started_once_and_stopped_after_last_user(self):
+        stops = []
+        orig = (pipeline._llm_healthy, pipeline._start_local_llm)
+        pipeline._llm_healthy = lambda url: False
+        pipeline._start_local_llm = lambda url, d, log: (lambda: stops.append(1))
+        try:
+            r1 = pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)
+            pipeline._start_local_llm = lambda *a: self.fail("不该再拉起第二个")
+            r2 = pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)
+            r1()
+            self.assertEqual(stops, [])          # 还有人在用
+            r2()
+            self.assertEqual(stops, [1])
+        finally:
+            pipeline._llm_healthy, pipeline._start_local_llm = orig
+
+    def test_someone_elses_server_is_never_stopped(self):
+        orig = pipeline._llm_healthy
+        pipeline._llm_healthy = lambda url: True
+        try:
+            pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)()
+            self.assertIsNone(pipeline._llm_stop)
+        finally:
+            pipeline._llm_healthy = orig
+
+
+class AdoptedLLMTest(unittest.TestCase):
+    def test_adopted_server_stopped_once_idle(self):
+        killed = []
+        orig = pipeline._kill_pid
+        pipeline._kill_pid = killed.append
+        try:
+            pipeline.adopt_llm(4242)
+            orig_h = pipeline._llm_healthy
+            pipeline._llm_healthy = lambda url: True
+            try:
+                release = pipeline.ensure_local_llm(pipeline.LOCAL_LLM_URL, Path("/tmp"), print)
+                pipeline.release_idle()          # 还在用：不关
+                self.assertEqual(killed, [])
+                release()                        # 最后一个用户结束 → 关
+                self.assertEqual(killed, [4242])
+                pipeline.release_idle()          # 幂等
+                self.assertEqual(killed, [4242])
+            finally:
+                pipeline._llm_healthy = orig_h
+        finally:
+            pipeline._kill_pid = orig
+
+    def test_run_sh_pid_line(self):
+        m = pipeline._LLM_PID_RE.search("  等 llama-server 就绪（PID 5163）…")
+        self.assertEqual(int(m.group(1)), 5163)
+
+
+class ResultPathTest(unittest.TestCase):
+    def test_whitelist(self):
+        j = jobsmod.Job("x", "/v.mp4", {"mode": "notes"}, Path("/out/x"))
+        self.assertEqual(j.result_path("notes.pdf"), Path("/out/x/work/build/notes.pdf"))
+        self.assertEqual(j.result_path("summary.md"), Path("/out/x/summary.md"))
+        self.assertIsNone(j.result_path("../../etc/passwd"))
+        self.assertIsNone(j.result_path("work/asr.json"))
+
+
+class CrossSiteTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.original_auth_db = server.auth.DB
+        server.auth.DB = Path(cls.tmp.name) / "auth.sqlite3"
+        server.auth.register("integration", "Integration123!")
+        cls.cookie = "vidsum_session=" + server.auth.login("integration", "Integration123!")
+        server.MGR = jobsmod.JobManager({"outputs_dir": cls.tmp.name})
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        server.auth.DB = cls.original_auth_db
+        cls.tmp.cleanup()
+
+    def _req(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request(method, path, body=body, headers={"Cookie": self.cookie, **(headers or {})})
+        r = c.getresponse()
+        try:
+            return r.status, r.read()
+        finally:
+            c.close()
+
+    def test_same_origin_get_ok(self):
+        st, _ = self._req("GET", "/api/jobs", headers={"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(st, 200)
+
+    def test_private_ip_host_and_origin_ok(self):
+        host = f"192.168.1.10:{self.port}"
+        st, _ = self._req("GET", "/api/jobs", headers={
+            "Host": host, "Origin": f"http://{host}"})
+        self.assertEqual(st, 200)
+
+    def test_public_origin_requires_exact_allowlist(self):
+        with patch.dict(os.environ, {"VIDSUM_PUBLIC_ORIGIN": "https://team.example.com"}):
+            st, _ = self._req("GET", "/api/jobs", headers={"Origin": "https://team.example.com"})
+            self.assertEqual(st, 200)
+            st, _ = self._req("GET", "/api/jobs", headers={"Origin": "https://other.example.com"})
+            self.assertEqual(st, 403)
+
+    def test_foreign_origin_rejected(self):
+        st, _ = self._req("POST", "/api/config", body=b'{"llm":{"base_url":"http://evil"}}',
+                          headers={"Origin": "http://evil.example",
+                                   "Content-Type": "application/json"})
+        self.assertEqual(st, 403)
+
+    def test_text_plain_post_rejected(self):
+        st, _ = self._req("POST", "/api/config", body=b'{"llm":{}}',
+                          headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+
+    def test_dns_rebinding_host_rejected(self):
+        st, _ = self._req("GET", "/api/jobs", headers={"Host": "evil.example"})
+        self.assertEqual(st, 403)
+
+    def test_cross_site_fetch_without_origin_rejected(self):
+        st, _ = self._req("GET", "/api/config", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st, 403)
+
+
+class DefaultToAPITest(unittest.TestCase):
+    def test_invalid_http_api_key_gets_friendly_error(self):
+        settings = {"base_url": "https://provider.invalid/v1", "api_key": "这里填写密钥"}
+        with patch.object(summarize, "requests") as requests:
+            with self.assertRaisesRegex(summarize.LLMAuthError, "API Key 格式无效"):
+                summarize._chat(settings, [])
+            requests.post.assert_not_called()
+
+    """能连 API 就默认走 API。"""
+
+    def _cfg(self, provider, key):
+        cfg = cfgmod.load()
+        cfg["llm"] = dict(cfg["llm"], provider=provider, api_key=key)
+        return cfg
+
+    def test_auto_provider_uses_cloud_when_key_present(self):
+        s = cfgmod.llm_settings(self._cfg("auto", "sk-test"))
+        self.assertEqual(s["provider"], "api")
+        # 兼容历史配置里的 provider="glm" 自动归一化为 "api"
+        self.assertEqual(cfgmod.effective_provider({"llm": {"provider": "glm"}}), "api")
+        self.assertFalse(pipeline.is_local_url(s["base_url"]))
+
+    def test_auto_provider_falls_back_to_local_without_key(self):
+        s = cfgmod.llm_settings(self._cfg("auto", ""))
+        self.assertEqual(s["provider"], "local")
+        self.assertTrue(pipeline.is_local_url(s["base_url"]))
+
+    def test_explicit_choice_is_respected(self):
+        self.assertEqual(cfgmod.llm_settings(self._cfg("local", "sk-test"))["provider"], "local")
+
+    def test_default_is_auto(self):
+        self.assertEqual(cfgmod.DEFAULTS["llm"]["provider"], "auto")
+
+    def test_notes_backend_follows_api_config(self):
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "api_config.json"
+            with mock.patch.object(cfgmod, "NOTES_API_CONFIG", p), \
+                    mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+                self.assertEqual(cfgmod.default_backend(), "local")      # 文件不存在
+                p.write_text(json.dumps({"api_key": ""}), encoding="utf-8")
+                self.assertEqual(cfgmod.default_backend(), "local")      # 空 key
+                p.write_text(json.dumps({"api_key": "k"}), encoding="utf-8")
+                self.assertEqual(cfgmod.default_backend(), "api")
+            with mock.patch.object(cfgmod, "NOTES_API_CONFIG", Path(td) / "none.json"), \
+                    mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}):
+                self.assertEqual(cfgmod.default_backend(), "api")        # 环境变量也算
+
+    def test_system_info_never_leaks_notes_key(self):
+        info = server.api_system(cfgmod.load()) if hasattr(server, "api_system") else None
+        if info is None:
+            self.skipTest("api_system 不可直接调用")
+        self.assertIn("notes_api", info)
+        self.assertNotIn("api_key", json.dumps(info))
+
+
+if __name__ == "__main__":
+    unittest.main()

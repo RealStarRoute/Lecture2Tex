@@ -1,8 +1,10 @@
 @echo off
-cd /d "%~dp0.."
-where pythonw >nul 2>&1
-if %errorlevel%==0 (
-  start "" pythonw "%~dp0launch_client.py" %*
-) else (
-  python "%~dp0launch_client.py" %*
+setlocal
+if not defined LOCALAPPDATA set "LOCALAPPDATA=%USERPROFILE%\AppData\Local"
+set "CLIENT_PY=%LOCALAPPDATA%\Lecture2TeX\venv\Scripts\python.exe"
+if not exist "%CLIENT_PY%" (
+  echo Lecture2TeX setup is required. Run setup_client.bat.
+  exit /b 1
 )
+"%CLIENT_PY%" "%~dp0launch_client.py" %*
+exit /b %errorlevel%
