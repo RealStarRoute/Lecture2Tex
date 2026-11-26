@@ -65,9 +65,6 @@
       <button id="open-import" hidden>关联 PDF / 视频</button>
       <button id="unlink-lecture" hidden>移除关联</button>
       <button id="open-marks" disabled>书签与笔记</button>
-      <button id="btn-extract-exam" style="display:none" title="从本讲 PDF 提取考点并加入知识中心">🎯 提取考点</button>
-      <button id="btn-ask-ai" style="display:none" title="针对本讲向 AI 助教提问">🤖 问 AI</button>
-      <button id="btn-practice" style="display:none" title="基于本讲内容生成练习题与闪卡">📝 刷题</button>
       <button id="btn-cache" style="display:none" title="点击清理视频转封装缓存">缓存</button>
       <button onclick="location.href='/#/courses'">返回工作台</button>
     </div>
@@ -76,6 +73,12 @@
     <section class="reader-left" id="leftPane">
       <video id="player" controls preload="metadata"></video>
       <div class="q-card" id="quality-box">正在加载讲义数据…</div>
+      <div class="q-card" id="link-bar" style="display:none;gap:8px;flex-wrap:wrap;align-items:center">
+        <span class="sub" style="margin-right:auto">本讲联动：</span>
+        <button id="btn-extract-exam" style="display:none" title="从本讲 PDF 提取考点并加入知识中心">🎯 提取考点</button>
+        <button id="btn-ask-ai" style="display:none" title="针对本讲向 AI 助教提问">🤖 问 AI</button>
+        <button id="btn-practice" style="display:none" title="基于本讲内容生成练习题与闪卡">📝 刷题</button>
+      </div>
     </section>
     <section class="reader-right" id="content"></section>
   </main>
@@ -784,11 +787,13 @@
           })
           .catch((e) => { qbox.textContent = `清理缓存失败：${e.message}`; });
       };
+      const linkBar = document.getElementById("link-bar");
       const btnExtract = document.getElementById("btn-extract-exam");
       const btnAskAi = document.getElementById("btn-ask-ai");
       const btnPractice = document.getElementById("btn-practice");
       const syncLinkButtons = () => {
         const cur = list.find(x => x.id === vaultId);
+        if (linkBar) linkBar.style.display = "flex";
         if (btnExtract) btnExtract.style.display = cur?.has_pdf ? "" : "none";
         if (btnAskAi) btnAskAi.style.display = "";
         if (btnPractice) btnPractice.style.display = "";

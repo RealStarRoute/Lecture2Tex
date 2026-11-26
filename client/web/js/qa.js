@@ -12,6 +12,19 @@ const qaState = {
   sending: false,
 };
 
+function safeSnippet(text, maxLen = 110) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (s.length <= maxLen) return s;
+  let cut = s.slice(0, maxLen);
+  // 避免在 $...$ 公式中间腰斩，导致页面裸露半截 LaTeX
+  const dollars = (cut.match(/\$/g) || []).length;
+  if (dollars % 2 === 1) {
+    const lastDollar = cut.lastIndexOf('$');
+    if (lastDollar > 12) cut = cut.slice(0, lastDollar).trim();
+  }
+  return cut.replace(/\\[a-zA-Z]*$/, '').trim() + '…';
+}
+
 function renderMarkdownLite(md) {
   const safe = esc(md || '');
   return safe
@@ -56,7 +69,7 @@ function renderHistory() {
         <span class="qa-cite-idx">[${idx + 1}]</span>
         <div class="qa-cite-main">
           <strong>${esc(loc)}</strong>
-          <div class="sub">${esc((c.snippet || '').slice(0, 110))}</div>
+          <div class="sub">${esc(safeSnippet(c.snippet || '', 110))}</div>
         </div>
         ${c.reader_url ? `<a class="btn-link btn-sm primary" href="${esc(c.reader_url)}">🎬 定位视频/PDF</a>` : ''}
       </div>`;

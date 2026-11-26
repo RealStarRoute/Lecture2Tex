@@ -66,7 +66,12 @@ def courses(mgr) -> dict:
             if imported_course.get("name"):
                 by_name[imported_course["name"]] = imported_course
         else:
-            current.setdefault("lectures", []).extend(imported_course["lectures"])
+            existing_ids = {l.get("id") for l in current.get("lectures", [])}
+            for imp_lec in imported_course["lectures"]:
+                vid = imp_lec.get("vault_id")
+                if vid and vid in existing_ids:
+                    continue
+                current.setdefault("lectures", []).append(imp_lec)
     return out
 
 

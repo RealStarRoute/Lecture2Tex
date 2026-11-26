@@ -203,15 +203,27 @@ def _pdf_text(blob):
             ["pdftotext", "-layout", "-enc", "UTF-8", "-l", str(MAX_PAGES + 1), "-", "-"],
             blob,
         )
+        text = result.stdout.decode("utf-8", errors="replace")
+        if b"Missing language pack" in result.stderr and not re.search(r"[㐀-鿿]", text):
+            raise ValueError("Poppler 缺少中文字符映射。MiKTeX 请安装 poppler 编码数据包。")
     except FileNotFoundError as exc:
-        raise RuntimeError("服务器缺少 pdftotext，请安装 poppler-utils") from exc
+        try:
+            import pymupdf
+        except ImportError:
+            raise RuntimeError("服务器缺少 pdftotext 且未安装 pymupdf，请安装 pymupdf 或 poppler-utils") from exc
+        try:
+            with pymupdf.open(stream=blob, filetype="pdf") as doc:
+                if len(doc) > MAX_PAGES:
+                    raise ValueError("单份 PDF 不得超过 200 页")
+                text = "\f".join(page.get_text("text") for page in doc)
+        except ValueError:
+            raise
+        except Exception as err:
+            raise ValueError("无法读取 PDF 文本，文件可能已加密或损坏") from err
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
         raise ValueError("无法读取 PDF 文本，文件可能已加密、损坏或转换超时") from exc
-    text = result.stdout.decode("utf-8", errors="replace")
     if text.count("\f") > MAX_PAGES:
         raise ValueError("单份 PDF 不得超过 200 页")
-    if b"Missing language pack" in result.stderr and not re.search(r"[㐀-鿿]", text):
-        raise ValueError("Poppler 缺少中文字符映射。MiKTeX 请安装 poppler 编码数据包。")
     if not text.strip():
         raise ValueError("PDF 没有可读文本层，请先做 OCR")
     return text
@@ -224,11 +236,20 @@ def _page_jpeg(blob, page):
              "-singlefile", "-jpeg", "-"],
             blob,
         )
-    except FileNotFoundError as exc:
-        raise RuntimeError("服务器缺少 pdftoppm，请安装 poppler-utils") from exc
+        return result.stdout if result.stdout.startswith(b"\xff\xd8") else None
+    except FileNotFoundError:
+        try:
+            import pymupdf
+            with pymupdf.open(stream=blob, filetype="pdf") as doc:
+                if not 1 <= page <= len(doc):
+                    return None
+                pix = doc[page - 1].get_pixmap(dpi=150)
+                data = pix.tobytes("jpeg")
+                return data if data.startswith(b"\xff\xd8") else None
+        except Exception:
+            return None
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
         return None
-    return result.stdout if result.stdout.startswith(b"\xff\xd8") else None
 
 
 def _versions(path, course_id):
@@ -440,6 +461,7 @@ def imported(directory):
         doc = json.loads(payload)
         c = courses.setdefault(course_id, {"id": course_id, "name": course, "lectures": []})
         c["lectures"].append({"id": doc["id"], "title": doc["title"], "no": doc["no"],
+                              "vault_id": doc.get("vault_id") or "",
                               "status": "done", "exam_point_count": len(doc["points"])})
         available_pages = set(doc.get("image_pages", []))
         for point in doc["points"]:
