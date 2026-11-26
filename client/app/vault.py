@@ -23,7 +23,7 @@ from urllib.parse import quote
 from app import reader as readermod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-VAULT_API_REV = 4
+VAULT_API_REV = 5
 _VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v")
 _REMUX_LOCK = threading.Lock()
 _REMUX_CACHE_DIR = Path.home() / ".cache" / "lecture2tex_media"
@@ -394,7 +394,12 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
         rel = d.relative_to(base).as_posix()
         lid = _encode_id(rel)
         parts = rel.split("/")
-        course = (parts[0] if parts[0] == _LINK_GROUP else f"课程 {parts[0]}") if len(parts) > 1 else "单讲目录"
+        if len(parts) > 1:
+            course = parts[0] if parts[0] == _LINK_GROUP else f"课程 {parts[0]}"
+            course_id = "vault-linked" if parts[0] == _LINK_GROUP else f"vault-{parts[0]}"
+        else:
+            course = "单讲目录"
+            course_id = "vault-single"
         label = f"第 {parts[-1]} 讲" if parts[-1].isdigit() else parts[-1]
         linked = _load_json(d / _LINK_FILE)
         vid = _find_video(d)
@@ -405,7 +410,9 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
         items.append({
             "id": lid,
             "rel_path": rel,
+            "course_id": course_id,
             "course": course,
+            "no": int(parts[-1]) if parts[-1].isdigit() else None,
             "title": linked.get("title") or f"{course} · {label}",
             "linked": bool(linked),
             "has_video": vid is not None,
@@ -418,6 +425,149 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
             "reader_url": f"/reader.html?vault={quote(lid)}",
         })
     return items
+
+
+def list_courses(root: Path | None = None) -> list[dict[str, Any]]:
+    """按课程聚合本地 Vault 讲次，供课程讲义、知识中心、有问必答与刷题统一调用。"""
+    groups: dict[str, dict[str, Any]] = {}
+    for lec in list_lectures(root):
+        cid = lec["course_id"]
+        g = groups.setdefault(cid, {
+            "id": cid,
+            "name": lec["course"],
+            "source": "vault",
+            "lectures": [],
+        })
+        g["lectures"].append(lec)
+    return list(groups.values())
+
+
+def extract_course_knowledge(
+    course_id: str | None = None,
+    vault_id: str | None = None,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """从同一门课的本地讲义 fuse.json 自动归纳章节脉络与公式集合，每条带视频跳转链接。"""
+    lectures_out: list[dict[str, Any]] = []
+    formulas: list[dict[str, Any]] = []
+    seen_formulas: set[str] = set()
+    total_sections = 0
+    pdf_count = 0
+    video_count = 0
+
+    for lec in list_lectures(root):
+        lid = lec["id"]
+        if vault_id and lid != vault_id:
+            continue
+        if course_id and not vault_id and lec["course_id"] != course_id and lec["course"] != course_id:
+            continue
+        if lec["has_pdf"]:
+            pdf_count += 1
+        if lec["has_video"]:
+            video_count += 1
+        ldir = resolve_lecture_dir(lid, root)
+        fuse = _load_json(ldir / "fuse.json") if ldir else {}
+        secs_summary: list[dict[str, Any]] = []
+        for sec in fuse.get("sections") or []:
+            stitle = str(sec.get("title") or "").strip()
+            t_start = sec.get("t_start")
+            t_end = sec.get("t_end")
+            blocks = sec.get("blocks") or []
+            if t_start is None and blocks:
+                t_start = blocks[0].get("t")
+            rurl = f"/reader.html?vault={quote(lid)}&tab=pdf" + (f"&t={int(t_start)}" if t_start is not None else "")
+            if stitle:
+                secs_summary.append({
+                    "title": stitle,
+                    "t_start": t_start,
+                    "t_end": t_end,
+                    "reader_url": rurl,
+                })
+                total_sections += 1
+            for blk in blocks:
+                txt = str(blk.get("text") or "").strip()
+                if not txt:
+                    continue
+                is_formula = (blk.get("kind") == "formula") or ("$$" in txt) or (txt.count("$") >= 2 and len(txt) <= 220)
+                if is_formula:
+                    norm = re.sub(r"\s+", "", txt)
+                    if norm not in seen_formulas and len(formulas) < 120:
+                        seen_formulas.add(norm)
+                        bt = blk.get("t") if blk.get("t") is not None else t_start
+                        burl = f"/reader.html?vault={quote(lid)}&tab=pdf" + (f"&t={int(bt)}" if bt is not None else "")
+                        formulas.append({
+                            "text": txt[:260],
+                            "vault_id": lid,
+                            "lecture_title": lec["title"],
+                            "section": stitle or lec["title"],
+                            "t": bt,
+                            "reader_url": burl,
+                        })
+        lectures_out.append({
+            **lec,
+            "sections": secs_summary,
+        })
+
+    return {
+        "stats": {
+            "lecture_count": len(lectures_out),
+            "pdf_count": pdf_count,
+            "video_count": video_count,
+            "section_count": total_sections,
+            "formula_count": len(formulas),
+        },
+        "lectures": lectures_out,
+        "formulas": formulas,
+    }
+
+
+def search_vault(q: str, course_id: str | None = None, limit: int = 30, root: Path | None = None) -> list[dict[str, Any]]:
+    """跨本地 Vault 讲义全文搜索（节标题、讲义正文、公式），命中直接附 reader_url。"""
+    needle = (q or "").strip().lower()
+    if not needle:
+        return []
+    hits: list[dict[str, Any]] = []
+    for lec in list_lectures(root):
+        if course_id and lec["course_id"] != course_id and lec["course"] != course_id:
+            continue
+        lid = lec["id"]
+        ldir = resolve_lecture_dir(lid, root)
+        if not ldir:
+            continue
+        fuse = _load_json(ldir / "fuse.json")
+        for sec in fuse.get("sections") or []:
+            stitle = str(sec.get("title") or "")
+            t0 = sec.get("t_start")
+            if needle in stitle.lower():
+                hits.append({
+                    "kind": "section",
+                    "vault_id": lid,
+                    "course_id": lec["course_id"],
+                    "title": lec["title"],
+                    "section": stitle,
+                    "t": t0,
+                    "snippet": stitle,
+                    "reader_url": f"/reader.html?vault={quote(lid)}&tab=pdf" + (f"&t={int(t0)}" if t0 is not None else ""),
+                })
+                if len(hits) >= limit:
+                    return hits
+            for blk in sec.get("blocks") or []:
+                txt = str(blk.get("text") or "").strip()
+                if txt and needle in txt.lower():
+                    bt = blk.get("t") if blk.get("t") is not None else t0
+                    hits.append({
+                        "kind": blk.get("kind") or "text",
+                        "vault_id": lid,
+                        "course_id": lec["course_id"],
+                        "title": lec["title"],
+                        "section": stitle or lec["title"],
+                        "t": bt,
+                        "snippet": txt[:200],
+                        "reader_url": f"/reader.html?vault={quote(lid)}&tab=pdf" + (f"&t={int(bt)}" if bt is not None else ""),
+                    })
+                    if len(hits) >= limit:
+                        return hits
+    return hits
 
 
 def resolve_lecture_dir(lid: str, root: Path | None = None) -> Path | None:

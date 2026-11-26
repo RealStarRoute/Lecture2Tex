@@ -65,8 +65,11 @@
       <button id="open-import" hidden>关联 PDF / 视频</button>
       <button id="unlink-lecture" hidden>移除关联</button>
       <button id="open-marks" disabled>书签与笔记</button>
+      <button id="btn-extract-exam" style="display:none" title="从本讲 PDF 提取考点并加入知识中心">🎯 提取考点</button>
+      <button id="btn-ask-ai" style="display:none" title="针对本讲向 AI 助教提问">🤖 问 AI</button>
+      <button id="btn-practice" style="display:none" title="基于本讲内容生成练习题与闪卡">📝 刷题</button>
       <button id="btn-cache" style="display:none" title="点击清理视频转封装缓存">缓存</button>
-      <button onclick="location.href='/'">返回工作台</button>
+      <button onclick="location.href='/#/courses'">返回工作台</button>
     </div>
   </header>
   <main class="reader-main" id="layout">
@@ -117,8 +120,10 @@
     const leftPane = document.getElementById("leftPane");
     const vaultSelect = document.getElementById("vaultSelect");
     const tabPdf = document.getElementById("tab-pdf");
+    const initTabParam = (qs.get("tab") || "").toLowerCase();
+    const initSeekParam = qs.get("t") !== null && qs.get("t") !== "" ? Number(qs.get("t")) : null;
     let DATA = null;
-    let currentTab = "tab-notes";
+    let currentTab = initTabParam === "pdf" ? "tab-pdf" : (initTabParam === "boards" ? "tab-boards" : "tab-notes");
     let loadSeq = 0;
     let pdfSeq = 0;
     let pdfObserver = null;
@@ -587,13 +592,13 @@
       }
     }
 
-    function loadPayload(url) {
+    function loadPayload(url, initSec = null) {
       saveVideoPosition(true);
       const seq = ++loadSeq;
       readingKey = "";
       document.getElementById("open-marks").disabled = true;
       stopPdfObserver();
-      pendingSeek = null;
+      pendingSeek = (typeof initSec === "number" && !Number.isNaN(initSec) && initSec >= 0) ? initSec : null;
       // 切讲次立刻停掉并清空上一讲视频，防止串台/后台出声
       player.pause();
       player.removeAttribute("src");
@@ -779,8 +784,60 @@
           })
           .catch((e) => { qbox.textContent = `清理缓存失败：${e.message}`; });
       };
+      const btnExtract = document.getElementById("btn-extract-exam");
+      const btnAskAi = document.getElementById("btn-ask-ai");
+      const btnPractice = document.getElementById("btn-practice");
+      const syncLinkButtons = () => {
+        const cur = list.find(x => x.id === vaultId);
+        if (btnExtract) btnExtract.style.display = cur?.has_pdf ? "" : "none";
+        if (btnAskAi) btnAskAi.style.display = "";
+        if (btnPractice) btnPractice.style.display = "";
+      };
+      syncLinkButtons();
+      if (btnExtract) {
+        btnExtract.onclick = async () => {
+          const old = btnExtract.textContent;
+          btnExtract.disabled = true;
+          btnExtract.textContent = "提取中…";
+          try {
+            const r = await fetch(`/api/vault/lectures/${encodeURIComponent(vaultId)}/extract-exam`, {
+              method: "POST", credentials: "same-origin",
+              headers: { "Content-Type": "application/json" }, body: "{}",
+            });
+            const res = await r.json();
+            if (!r.ok) throw new Error(res.error || `HTTP ${r.status}`);
+            qbox.innerHTML = `已将本讲考点归入「${res.course_name}」（归纳 ${res.selected || 0} 条）· <a href="/#/knowledge?course=${encodeURIComponent(res.course_id)}">前往知识中心查看 →</a>`;
+          } catch (e) {
+            qbox.textContent = `提取考点失败：${e.message}`;
+          } finally {
+            btnExtract.disabled = false;
+            btnExtract.textContent = old;
+          }
+        };
+      }
+      if (btnAskAi) {
+        btnAskAi.onclick = () => {
+          const cur = list.find(x => x.id === vaultId);
+          const u = new URLSearchParams({ vault: vaultId });
+          if (cur?.course_id) u.set("course", cur.course_id);
+          location.href = "/#/qa?" + u.toString();
+        };
+      }
+      if (btnPractice) {
+        btnPractice.onclick = () => {
+          const cur = list.find(x => x.id === vaultId);
+          const u = new URLSearchParams({ vault: vaultId, tab: "generate" });
+          if (cur?.course_id) u.set("course", cur.course_id);
+          location.href = "/#/practice?" + u.toString();
+        };
+      }
+      const oldOnchange = vaultSelect.onchange;
+      vaultSelect.onchange = () => {
+        oldOnchange();
+        syncLinkButtons();
+      };
       refreshCacheBadge();
-      loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`);
+      loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`, initSeekParam);
     }
     boot();
   </script>

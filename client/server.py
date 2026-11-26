@@ -755,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json({"error": str(e)}, 400)
                 return self._json({"error": "未知接口"}, 404)
             if method == "GET" and path == "/api/flashcards":
-                return self._json(practicemod.flashcards(q.get("course") or None))
+                return self._json(practicemod.flashcards(q.get("course") or None, vault_id=q.get("vault") or None))
             if path.startswith("/api/flashcards/"):
                 rest = [x for x in path[len("/api/flashcards/"):].split("/") if x]
                 if method == "POST" and len(rest) == 2 and rest[1] == "review":
@@ -1033,6 +1033,123 @@ class Handler(BaseHTTPRequestHandler):
                         if target is None:
                             return self._json({"error": "资源不存在或路径非法"}, 404)
                         return self._file(target)
+            if method == "GET" and path == "/api/knowledge-hub":
+                return self._json(readonlymod.knowledge_hub(q.get("course") or None, MGR))
+            if method == "POST" and path == "/api/knowledge-hub/export":
+                body = self._body()
+                return self._json(readonlymod.export_course_brief(
+                    body.get("course_id") or None, MGR, use_llm=bool(body.get("use_llm")),
+                ))
+            if path == "/api/qa/status" and method == "GET":
+                from app import qa as qamod
+                return self._json(qamod.status())
+            if path == "/api/qa/history" and method == "GET":
+                from app import qa as qamod
+                return self._json(qamod.get_history())
+            if path == "/api/qa/clear" and method == "POST":
+                from app import qa as qamod
+                return self._json(qamod.clear_history())
+            if path == "/api/qa/ask" and method == "POST":
+                from app import qa as qamod
+                body = self._body()
+                try:
+                    res = qamod.ask(
+                        body.get("question") or "",
+                        course_id=str(body.get("course_id") or "").strip(),
+                        vault_id=str(body.get("vault_id") or "").strip(),
+                        point_id=str(body.get("point_id") or "").strip(),
+                        history=body.get("history") if isinstance(body.get("history"), list) else None,
+                    )
+                    return self._json(res)
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 400)
+            if path == "/api/qa/to-flashcard" and method == "POST":
+                body = self._body()
+                try:
+                    card = practicemod.add_custom_flashcard(
+                        body.get("front") or "",
+                        body.get("back") or "",
+                        course_id=str(body.get("course_id") or ""),
+                        vault_id=str(body.get("vault_id") or ""),
+                        point_id=str(body.get("point_id") or ""),
+                        reader_url=str(body.get("reader_url") or ""),
+                    )
+                    return self._json({"card": card}, 201)
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 400)
+            if path.startswith("/api/vault/lectures/") and path.endswith("/extract-exam") and method == "POST":
+                from app import exam_extract as exammod, vault as vaultmod
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 5:
+                    lid = urllib.parse.unquote(parts[3])
+                    ldir = vaultmod.resolve_lecture_dir(lid)
+                    if ldir is None:
+                        return self._json({"error": "讲次不存在"}, 404)
+                    pdf = vaultmod._find_pdf(ldir)
+                    if pdf is None:
+                        return self._json({"error": "该讲次没有可提取考点的 PDF"}, 400)
+                    lecs = [x for x in vaultmod.list_lectures() if x["id"] == lid]
+                    meta = lecs[0] if lecs else {"course_id": "vault-single", "course": "单讲目录", "title": lid}
+                    cid = meta["course_id"]
+                    cname = meta["course"]
+                    fname = f"{meta.get('no') or lid}.pdf"
+                    try:
+                        res = exammod.import_file(
+                            readonlymod.DATA,
+                            filename=fname,
+                            body=pdf.read_bytes(),
+                            course_id=cid,
+                            course=cname,
+                            vault_id=lid,
+                        )
+                        return self._json({**res, "vault_id": lid, "course_name": cname})
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+            if path.startswith("/api/vault/courses/") and path.endswith("/extract-exam") and method == "POST":
+                from app import exam_extract as exammod, vault as vaultmod
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 5:
+                    cid = urllib.parse.unquote(parts[3])
+                    lecs = [x for x in vaultmod.list_lectures()
+                            if (x["course_id"] == cid or x["course"] == cid) and x["has_pdf"]]
+                    if not lecs:
+                        return self._json({"error": "该课程下没有可提取的本地 PDF 讲义"}, 404)
+                    cname = lecs[0]["course"]
+                    target_cid = lecs[0]["course_id"]
+                    total_imp = total_upd = total_dup = total_sel = 0
+                    skipped = []
+                    for lec in lecs:
+                        ldir = vaultmod.resolve_lecture_dir(lec["id"])
+                        pdf = vaultmod._find_pdf(ldir) if ldir else None
+                        if pdf is None:
+                            continue
+                        fname = f"{lec.get('no') or lec['id']}.pdf"
+                        try:
+                            r = exammod.import_file(
+                                readonlymod.DATA,
+                                filename=fname,
+                                body=pdf.read_bytes(),
+                                course_id=target_cid,
+                                course=cname,
+                                vault_id=lec["id"],
+                            )
+                            total_imp += r.get("imported", 0)
+                            total_upd += r.get("updated", 0)
+                            total_dup += r.get("duplicates", 0)
+                            total_sel += r.get("selected", 0)
+                            skipped.extend(r.get("skipped") or [])
+                        except ValueError as exc:
+                            skipped.append({"file": fname, "reason": str(exc)})
+                    return self._json({
+                        "course_id": target_cid,
+                        "course_name": cname,
+                        "lectures_scanned": len(lecs),
+                        "imported": total_imp,
+                        "updated": total_upd,
+                        "duplicates": total_dup,
+                        "selected": total_sel,
+                        "skipped": skipped,
+                    })
             if method == "POST":
                 self.close_connection = True  # 请求体尚未读取。
             return self._json({"error": "未知接口"}, 404)

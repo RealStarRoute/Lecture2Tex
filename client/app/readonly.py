@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import exam_extract
+from . import exam_extract, vault
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -36,14 +36,35 @@ def _job_map(mgr):
 
 def courses(mgr) -> dict:
     out = _courses(mgr)
-    imported_courses, _ = exam_extract.imported(DATA)
-    if imported_courses and out["source"] in ("empty", "demo"):
-        out["source"] = "mixed" if out["courses"] else "pdf"
     by_id = {course["id"]: course for course in out["courses"]}
+    by_name = {course.get("name"): course for course in out["courses"] if course.get("name")}
+
+    # 先合入本地 Vault 课程（保持已有 courses[0] 与末尾新导入 PDF 课程的顺序兼容）
+    vault_courses = vault.list_courses()
+    for vc in vault_courses:
+        current = by_id.get(vc["id"]) or by_name.get(vc["name"])
+        if current is None:
+            out["courses"].append(vc)
+            by_id[vc["id"]] = vc
+            by_name[vc["name"]] = vc
+        else:
+            existing_vids = {l.get("vault_id") or l.get("id") for l in current.get("lectures", [])}
+            for vl in vc["lectures"]:
+                if vl["id"] not in existing_vids:
+                    current.setdefault("lectures", []).append(vl)
+    if vault_courses and out["source"] == "empty":
+        out["source"] = "vault"
+
+    imported_courses, _ = exam_extract.imported(DATA)
+    if imported_courses and out["source"] in ("empty", "demo", "vault"):
+        out["source"] = "mixed" if out["courses"] else "pdf"
     for imported_course in imported_courses:
-        current = by_id.get(imported_course["id"])
+        current = by_id.get(imported_course["id"]) or by_name.get(imported_course.get("name"))
         if current is None:
             out["courses"].append(imported_course)
+            by_id[imported_course["id"]] = imported_course
+            if imported_course.get("name"):
+                by_name[imported_course["name"]] = imported_course
         else:
             current.setdefault("lectures", []).extend(imported_course["lectures"])
     return out
@@ -116,6 +137,23 @@ def exam_points(course=None, importance=None, mastery=None, q=None) -> dict:
 
     out = [p for p in pts if keep(p)]
     out.sort(key=lambda p: (-float(p.get("importance") or 0), -int(p.get("frequency") or 0)))
+    from urllib.parse import quote as _quote
+    for p in out:
+        vid = p.get("vault_id") or ""
+        if not vid:
+            for s in p.get("sources") or []:
+                if s.get("vault_id"):
+                    vid = s["vault_id"]
+                    break
+        if vid:
+            p["vault_id"] = vid
+            t0 = p.get("start")
+            p["reader_url"] = f"/reader.html?vault={_quote(vid)}&tab=pdf" + (f"&t={int(t0)}" if t0 is not None else "")
+            for s in p.get("sources") or []:
+                svid = s.get("vault_id") or vid
+                st0 = s.get("start")
+                s["vault_id"] = svid
+                s["reader_url"] = f"/reader.html?vault={_quote(svid)}&tab=pdf" + (f"&t={int(st0)}" if st0 is not None else "")
     return {"source": source, "total": len(pts), "points": out}
 
 
@@ -205,8 +243,104 @@ def search(q: str, mgr) -> dict:
                         break
     except Exception:
         pass
+    # 合入本地 Vault 讲义全文命中（带直接视频/PDF 跳转）
+    try:
+        for vh in vault.search_vault(q, limit=25):
+            content.append({
+                "vault_id": vh["vault_id"],
+                "title": vh["title"],
+                "section": vh["section"],
+                "kind": f"vault-{vh['kind']}",
+                "start": vh.get("t"),
+                "snippet": vh["snippet"],
+                "reader_url": vh["reader_url"],
+            })
+    except Exception:
+        pass
     return {"q": q, "courses": matched_courses[:10], "points": points[:20],
             "lectures": lectures[:20], "content": content[:40]}
+
+
+def knowledge_hub(course_id: str | None = None, mgr=None) -> dict:
+    """知识中心单页聚合：把同一门课的本地讲义、考点、公式与章节脉络自然归拢在一起。"""
+    all_courses = courses(mgr).get("courses", [])
+    selected_course = None
+    if course_id:
+        selected_course = next((c for c in all_courses if c.get("id") == course_id or c.get("name") == course_id), None)
+    elif all_courses:
+        # 默认优先选中讲次最多的课程（例如课程 3）
+        selected_course = max(all_courses, key=lambda c: len(c.get("lectures") or []))
+    cid = selected_course["id"] if selected_course else (course_id or "")
+    cname = selected_course["name"] if selected_course else (course_id or "全部课程")
+
+    # 考点筛选：既匹配 course_id 也按课程名兼容 pdf-course-* 与 vault-* 的关联
+    all_pts = exam_points().get("points", [])
+    pts = [p for p in all_pts if not cid or p.get("course_id") == cid or p.get("course") == cname]
+
+    vk = vault.extract_course_knowledge(course_id=cid or None)
+    if cid and not vk["lectures"] and cname:
+        vk = vault.extract_course_knowledge(course_id=cname)
+
+    stats = {
+        **vk["stats"],
+        "point_count": len(pts),
+    }
+    return {
+        "course_id": cid,
+        "course_name": cname,
+        "courses": [{"id": c["id"], "name": c["name"], "lecture_count": len(c.get("lectures") or [])} for c in all_courses],
+        "stats": stats,
+        "points": pts,
+        "lectures": vk["lectures"],
+        "formulas": vk["formulas"],
+    }
+
+
+def export_course_brief(course_id: str | None = None, mgr=None, use_llm: bool = False) -> dict:
+    """把同一门课的考点、核心公式与章节脉络导出为一份结构化 Markdown 复习速览。"""
+    hub = knowledge_hub(course_id=course_id, mgr=mgr)
+    cname = hub["course_name"]
+    lines = [
+        f"# {cname} · 课程知识汇总与考前速览",
+        "",
+        f"> 覆盖 {hub['stats']['lecture_count']} 讲 · {hub['stats']['point_count']} 条考点 · "
+        f"{hub['stats']['formula_count']} 条公式 · {hub['stats']['section_count']} 个章节",
+        "",
+    ]
+    if hub["points"]:
+        lines.append("## 一、核心考点汇总")
+        for i, p in enumerate(hub["points"][:40], 1):
+            imp = int(round(float(p.get("importance") or 0) * 100))
+            summary = p.get("summary") or p.get("source_text") or ""
+            lines.append(f"{i}. **{p.get('title')}**（重要度 {imp}% · {p.get('lecture_title') or p.get('document') or ''}）")
+            if summary:
+                lines.append(f"   - {summary}")
+        lines.append("")
+    if hub["formulas"]:
+        lines.append("## 二、核心公式速查")
+        for f in hub["formulas"][:50]:
+            lines.append(f"- **{f['lecture_title']} · {f['section']}**：{f['text']}")
+        lines.append("")
+    if hub["lectures"]:
+        lines.append("## 三、各讲章节脉络")
+        for lec in hub["lectures"]:
+            secs = " / ".join(s["title"] for s in lec.get("sections", [])[:12])
+            lines.append(f"- **{lec['title']}**：{secs or '（待生成结构化节目录）'}")
+    md = "\n".join(lines)
+    mode = "offline"
+    if use_llm:
+        from . import qa as qamod
+        cfg = qamod.resolve_llm_config()
+        if cfg["ready"]:
+            try:
+                md = qamod.chat_completion([
+                    {"role": "system", "content": "请把以下课程讲义与考点汇总整理为逻辑清晰、重点突出的考前复习速览（Markdown + LaTeX 公式），保留出处信息，不编造公式。"},
+                    {"role": "user", "content": md[:12000]},
+                ], cfg=cfg)
+                mode = "llm"
+            except Exception:
+                pass
+    return {"course_id": hub["course_id"], "course_name": cname, "mode": mode, "markdown": md}
 
 
 def health(mgr) -> dict:

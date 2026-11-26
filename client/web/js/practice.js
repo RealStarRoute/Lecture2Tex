@@ -1,8 +1,9 @@
 import { apiGet, apiPost, esc, showToast } from './api.js';
+import { goKnowledge, goQa } from './hub.js';
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  courses: [], points: [], course: '', tab: 'bank', questions: [], quizzes: [],
+  courses: [], points: [], course: '', vault: '', prePoint: '', tab: 'bank', questions: [], quizzes: [],
   flashcards: [], wrong: [], report: null, quiz: null, result: null,
   flashIndex: 0, flashFlipped: false,
 };
@@ -33,12 +34,14 @@ function qualityBadge(q) {
 }
 
 function renderBank() {
-  if (!state.questions.length) return '<div class="ro-empty">题库为空。切到“生成题目”，选考点生成一组题。</div>';
+  if (!state.questions.length) return '<div class="ro-empty">题库为空。切到“生成题目”，可基于本地讲义或考点一键出题。</div>';
   return state.questions.map(q => `
     <div class="question-card" data-qid="${esc(q.id)}">
       <div class="question-head"><span class="ro-badge">${esc(q.type_label || TYPE_LABEL[q.type] || q.type)}</span>
         <span class="ro-badge">${esc(q.difficulty_label || q.difficulty)}</span>${qualityBadge(q)}
         <span class="hint">L${q.lecture_no || '?'} · ${esc(q.point_title || '')}</span>
+        ${q.reader_url ? `<a class="btn-link btn-sm" href="${esc(q.reader_url)}">🎬 看原视频</a>` : ''}
+        <button type="button" class="btn-sm" data-q-ask="${esc(q.id)}">🤖 问 AI</button>
         <button class="danger q-del" data-del="${esc(q.id)}" type="button">删除</button></div>
       <div class="question-stem">${esc(q.stem)}</div>
       ${(q.options || []).length ? `<ol class="exam-options">${q.options.map(o => `<li>${esc(o)}</li>`).join('')}</ol>` : ''}
@@ -51,7 +54,9 @@ function renderBank() {
 }
 
 function renderGenerate() {
-  return `<div class="card"><h3>从考点生成题目</h3>
+  const scopeNote = state.vault ? `<div class="badge ok" style="margin-bottom:10px">已锁定本地讲义：${esc(state.vault)}（可直接基于本讲内容出题）</div>` : '';
+  return `<div class="card"><h3>从本地讲义 / 考点生成题目</h3>
+    ${scopeNote}
     <div class="formgrid">
       <div><label>数量</label><input id="qCount" type="number" min="1" max="60" value="10"></div>
       <div><label>难度校准目标</label><select id="qDifficulty"><option value="easy">易</option><option value="medium" selected>中</option><option value="hard">难</option></select></div>
@@ -63,8 +68,8 @@ function renderGenerate() {
       <label class="check"><input type="checkbox" value="short" data-qtype checked> 简答</label>
       <label class="check"><input type="checkbox" value="proof" data-qtype> 证明</label>
     </div>
-    <label>限定考点（不选=全部）</label>
-    <div class="point-picker">${pointOptions() || '<span class="hint">暂无考点</span>'}</div>
+    <label>限定考点（不选=自动使用当前课程考点或本地讲义）</label>
+    <div class="point-picker">${pointOptions() || '<span class="hint">当前课程尚未提取考点，将自动从本地讲义 fuse.json 出题</span>'}</div>
     <button class="primary" id="qGenerate" type="button" style="margin-top:12px">生成题目</button>
   </div>`;
 }
@@ -105,22 +110,32 @@ function renderQuizRunner() {
 }
 
 function renderFlash() {
-  if (!state.flashcards.length) return '<div class="ro-empty">暂无闪卡。先在考点汇总里准备考点。</div>';
+  if (!state.flashcards.length) return '<div class="ro-empty">暂无闪卡。可在「知识中心」提取考点或「有问必答」存为闪卡。</div>';
   const idx = state.flashIndex % state.flashcards.length;
   const c = state.flashcards[idx];
   return `<div class="flash-wrap"><div class="flash-card ${state.flashFlipped ? 'flipped' : ''}" id="flashCard">
-      <div class="flash-front"><span class="ro-badge">考点卡 ${idx + 1}/${state.flashcards.length}</span><h3>${esc(c.front)}</h3><p class="sub">点击卡片翻面</p></div>
+      <div class="flash-front"><span class="ro-badge">闪卡 ${idx + 1}/${state.flashcards.length}</span><h3>${esc(c.front)}</h3><p class="sub">点击卡片翻面</p></div>
       <div class="flash-back"><p>${esc(c.back)}</p><div class="sub">${(c.tags || []).map(t => `<span class="ro-badge">${esc(t)}</span>`).join(' ')}</div></div>
     </div>
-    <div class="flash-actions"><button data-grade="again">重来</button><button data-grade="hard">困难</button><button data-grade="good">一般</button><button data-grade="easy">简单</button></div>
+    <div class="flash-actions">
+      <button data-grade="again">重来</button><button data-grade="hard">困难</button><button data-grade="good">一般</button><button data-grade="easy">简单</button>
+      ${c.reader_url ? `<a class="btn-link" href="${esc(c.reader_url)}">🎬 看原视频</a>` : ''}
+      <button type="button" id="flashAskAi">🤖 问 AI</button>
+    </div>
     <div class="hint">今天到期 ${state.flashcards.filter(x => x.due_now).length} 张 · 已复习 ${c.reviews || 0} 次</div></div>`;
 }
 
 function renderWrong() {
-  if (!state.wrong.length) return '<div class="ro-empty">错题本是空的。做完测验或练习后，错题会自动沉淀到这里。</div>';
+  if (!state.wrong.length) return '<div class="ro-empty">错题本是空的。做完测验或练习后，错题会自动沉淀到这里，支持一键回跳原视频与让 AI 讲错因。</div>';
   return state.wrong.map(w => `<div class="card wrong-item"><div class="course-top"><h3>${esc(w.point_title || w.stem || '错题')}</h3><span class="ro-badge">${w.resolved ? '已解决' : '待复习'}</span></div>
     <p>${esc(w.stem || '')}</p><div class="sub">你的答案：${esc(w.user_answer || '未作答')}　参考答案：${esc(w.answer || '')}</div>
-    <div class="row" style="margin-top:8px"><button type="button" data-resolve="${esc(w.id)}">${w.resolved ? '重新打开' : '标记已解决'}</button><button class="danger" type="button" data-wdel="${esc(w.id)}">删除</button></div></div>`).join('');
+    <div class="row" style="margin-top:8px;flex-wrap:wrap">
+      ${w.reader_url ? `<a class="btn-link primary" href="${esc(w.reader_url)}">🎬 回看原讲视频</a>` : ''}
+      ${w.point_title ? `<button type="button" data-w-know="${esc(w.id)}">🎯 看对应考点</button>` : ''}
+      <button type="button" data-w-ask="${esc(w.id)}">🤖 让 AI 讲错因</button>
+      <button type="button" data-resolve="${esc(w.id)}">${w.resolved ? '重新打开' : '标记已解决'}</button>
+      <button class="danger" type="button" data-wdel="${esc(w.id)}">删除</button>
+    </div></div>`).join('');
 }
 
 function render() {
@@ -136,6 +151,11 @@ function bindDynamic() {
     try { await apiPost(`/api/questions/${encodeURIComponent(b.dataset.del)}/delete`, {}); showToast('已删除'); await reload('bank'); }
     catch (e) { showToast(e.message, false); }
   });
+  document.querySelectorAll('button[data-q-ask]').forEach(b => b.onclick = () => {
+    const q = state.questions.find(x => x.id === b.dataset.qAsk);
+    if (!q) return;
+    goQa({ course: q.course_id || state.course, vault: q.vault_id || state.vault, point: q.point_id || '', q: `请详细解析这道题并说明涉及的讲义知识点：\n题目：${q.stem}\n参考答案：${q.answer_text || q.answer || ''}` });
+  });
   const gen = $('qGenerate');
   if (gen) gen.onclick = async () => {
     const points = [...document.querySelectorAll('input[data-point]:checked')].map(x => x.value);
@@ -143,7 +163,14 @@ function bindDynamic() {
     if (!types.length) { showToast('至少选一种题型', false); return; }
     gen.disabled = true;
     try {
-      const res = await apiPost('/api/questions', { course_id: state.course, point_ids: points, types, count: Number($('qCount').value) || 10, difficulty: $('qDifficulty').value });
+      const res = await apiPost('/api/questions', {
+        course_id: state.course,
+        vault_id: state.vault,
+        point_ids: points,
+        types,
+        count: Number($('qCount').value) || 10,
+        difficulty: $('qDifficulty').value,
+      });
       showToast(`已生成 ${res.total} 道题`);
       state.tab = 'bank';
       await reload('bank');
@@ -200,6 +227,18 @@ function bindDynamic() {
       await reload('flash');
     } catch (e) { showToast(e.message, false); }
   });
+  $('flashAskAi')?.addEventListener('click', () => {
+    const c = state.flashcards[state.flashIndex % state.flashcards.length];
+    if (c) goQa({ course: c.course_id || state.course, vault: c.vault_id || state.vault, point: c.point_id || '', q: `请帮我深入理解这张闪卡：${c.front}` });
+  });
+  document.querySelectorAll('[data-w-know]').forEach(b => b.onclick = () => {
+    const w = state.wrong.find(x => x.id === b.dataset.wKnow);
+    if (w) goKnowledge({ course: w.course_id || state.course, q: w.point_title || '' });
+  });
+  document.querySelectorAll('[data-w-ask]').forEach(b => b.onclick = () => {
+    const w = state.wrong.find(x => x.id === b.dataset.wAsk);
+    if (w) goQa({ course: w.course_id || state.course, vault: w.vault_id || state.vault, point: w.point_id || '', q: `这道题我做错了，请结合讲义分析错因并给出正确思路：\n题目：${w.stem}\n我的答案：${w.user_answer || '未作答'}\n参考答案：${w.answer || ''}` });
+  });
   document.querySelectorAll('[data-resolve]').forEach(b => b.onclick = async () => {
     try { await apiPost(`/api/wrongbook/${encodeURIComponent(b.dataset.resolve)}/resolve`, {}); await reload('wrong'); }
     catch (e) { showToast(e.message, false); }
@@ -235,8 +274,10 @@ async function reload(tab) {
 
 export async function loadPractice(params) {
   try {
-    state.course = params?.get('course') || state.course || '';
-    state.tab = params?.get('tab') || state.tab || 'bank';
+    state.course = params?.get('course') ?? state.course ?? '';
+    state.vault = params?.get('vault') || '';
+    state.prePoint = params?.get('point') || '';
+    state.tab = params?.get('tab') || (state.vault || state.prePoint ? 'generate' : (state.tab || 'bank'));
     const [courses, points] = await Promise.all([apiGet('/api/courses'), apiGet('/api/exam-points' + (state.course ? '?course=' + encodeURIComponent(state.course) : ''))]);
     state.courses = courses.courses || [];
     state.points = points.points || [];
@@ -244,6 +285,10 @@ export async function loadPractice(params) {
     sel.innerHTML = '<option value="">全部课程</option>' + state.courses.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
     sel.value = state.course;
     await reload(state.tab);
+    if (state.prePoint) {
+      const cb = document.querySelector(`input[data-point][value="${CSS.escape(state.prePoint)}"]`);
+      if (cb) cb.checked = true;
+    }
   } catch (e) {
     $('practiceBody').innerHTML = `<div class="ro-error">${esc(e.message)}</div>`;
   }

@@ -14,7 +14,9 @@ import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import readonly
+from urllib.parse import quote as _quote
+
+from . import readonly, vault
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -43,8 +45,56 @@ def _write(path: Path, doc) -> None:
     tmp.replace(path)
 
 
-def _points(course_id: str | None) -> list[dict]:
-    return readonly.exam_points(course=course_id or None).get("points", [])
+def _vault_points(course_id: str | None = None, vault_id: str | None = None) -> list[dict]:
+    """从本地 Vault 讲义（fuse.json）提炼可出题/可制卡的知识点，全部自带视频与 PDF 跳转链接。"""
+    vk = vault.extract_course_knowledge(course_id=course_id or None, vault_id=vault_id or None)
+    pts: list[dict] = []
+    for lec in vk.get("lectures") or []:
+        lid = lec["id"]
+        ldir = vault.resolve_lecture_dir(lid)
+        fuse = vault._load_json(ldir / "fuse.json") if ldir else {}
+        for idx, sec in enumerate(fuse.get("sections") or []):
+            title = str(sec.get("title") or "").strip()
+            blocks = sec.get("blocks") or []
+            texts = [str(b.get("text") or "").strip() for b in blocks if str(b.get("text") or "").strip()]
+            if not title or not texts:
+                continue
+            summary = " ".join(texts)[:220]
+            t0 = sec.get("t_start")
+            if t0 is None and blocks:
+                t0 = blocks[0].get("t")
+            rurl = f"/reader.html?vault={_quote(lid)}&tab=pdf" + (f"&t={int(t0)}" if t0 is not None else "")
+            pts.append({
+                "id": f"vpt_{lid}_{idx}",
+                "course_id": lec.get("course_id") or "",
+                "course": lec.get("course") or "",
+                "title": title,
+                "summary": summary,
+                "source_text": "\n".join(texts[:4])[:480],
+                "importance": 0.72,
+                "frequency": 1,
+                "lecture_no": lec.get("no"),
+                "lecture_title": lec.get("title"),
+                "vault_id": lid,
+                "start": t0,
+                "reader_url": rurl,
+                "tags": [lec.get("course") or "本地讲义"],
+            })
+            if len(pts) >= 40:
+                return pts
+    return pts
+
+
+def _points(course_id: str | None, vault_id: str | None = None) -> list[dict]:
+    pts = readonly.exam_points(course=course_id or None).get("points", [])
+    if vault_id:
+        matched = [p for p in pts if p.get("vault_id") == vault_id]
+        if matched:
+            return matched
+        return _vault_points(course_id=course_id, vault_id=vault_id)
+    if pts:
+        return pts
+    return _vault_points(course_id=course_id)
 
 
 def _clamp(value, lo, hi):
@@ -140,12 +190,13 @@ def generate_questions(payload: dict, save: bool = True) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("请求体必须是 JSON 对象")
     course_id = str(payload.get("course_id") or "").strip()
-    points = _points(course_id)
+    vault_id = str(payload.get("vault_id") or "").strip()
+    points = _points(course_id, vault_id=vault_id or None)
     wanted = [str(x) for x in payload.get("point_ids") or [] if x]
     if wanted:
         points = [p for p in points if p.get("id") in wanted]
     if not points:
-        raise ValueError("没有可选考点，请先导入考点数据")
+        raise ValueError("没有可选考点或本地讲义，请先在「课程讲义」或「知识中心」准备数据")
     count = _clamp(int(payload.get("count") or 10), 1, 60)
     types = [t for t in (payload.get("types") or ["choice", "fill", "short"])
              if t in TYPES] or ["choice"]
@@ -168,9 +219,12 @@ def generate_questions(payload: dict, save: bool = True) -> dict:
         imp = float(point.get("importance") or 0)
         diff = "hard" if imp >= 0.8 else ("medium" if imp >= 0.5 else "easy")
         q = {
-            "id": "q_" + uuid.uuid4().hex[:10], "course_id": course_id,
+            "id": "q_" + uuid.uuid4().hex[:10], "course_id": course_id or point.get("course_id") or "",
             "course": point.get("course") or "", "point_id": point.get("id"),
             "point_title": point.get("title"), "lecture_no": point.get("lecture_no"),
+            "vault_id": point.get("vault_id") or vault_id,
+            "t_start": point.get("start"),
+            "reader_url": point.get("reader_url") or "",
             "type": kind, "type_label": TYPES[kind], "difficulty": diff,
             "difficulty_label": DIFFICULTY[diff], "score": 10 if kind in ("choice", "fill") else 15,
             "created": now, **body,
@@ -334,10 +388,14 @@ def submit_quiz(quiz_id: str, answers: dict) -> dict:
         else:
             add_wrong({"course_id": q.get("course_id"), "point_id": q.get("point_id"),
                        "point_title": q.get("point_title"), "question_id": q.get("id"),
+                       "vault_id": q.get("vault_id") or "", "t_start": q.get("t_start"),
+                       "reader_url": q.get("reader_url") or "",
                        "stem": q.get("stem"), "user_answer": got or "",
                        "answer": q.get("answer_text") or q.get("answer") or "",
                        "explanation": q.get("answer_text") or q.get("answer") or ""})
         rows.append({"question_id": q.get("id"), "stem": q.get("stem"), "type": q.get("type"),
+                     "point_id": q.get("point_id"), "vault_id": q.get("vault_id") or "",
+                     "reader_url": q.get("reader_url") or "",
                      "user_answer": got or "", "correct": ok,
                      "answer": q.get("answer_text") or q.get("answer") or "",
                      "score": int(q.get("score") or 10) if ok else 0})
@@ -352,16 +410,31 @@ def submit_quiz(quiz_id: str, answers: dict) -> dict:
     return result
 
 
-def flashcards(course: str | None = None) -> dict:
-    points = _points(course)
-    states = _read(FLASHCARDS_FILE, {"source": "file", "cards": {}}).get("cards", {})
+def flashcards(course: str | None = None, vault_id: str | None = None) -> dict:
+    points = _points(course, vault_id=vault_id or None)
+    doc = _read(FLASHCARDS_FILE, {"source": "file", "cards": {}, "custom": []})
+    states = doc.get("cards", {})
     today = date.today().isoformat()
     cards = []
+    for c in doc.get("custom", []):
+        if course and c.get("course_id") and c.get("course_id") != course:
+            continue
+        if vault_id and c.get("vault_id") and c.get("vault_id") != vault_id:
+            continue
+        st = states.get(c["id"], {})
+        cards.append({
+            **c,
+            "ease": st.get("ease", 2.5), "interval": st.get("interval", 0),
+            "reviews": st.get("reviews", 0), "due": st.get("due", today),
+            "due_now": st.get("due", today) <= today,
+        })
     for p in points:
         cid = "fc_" + str(p.get("id"))
         st = states.get(cid, {})
         cards.append({
             "id": cid, "course_id": p.get("course_id"), "point_id": p.get("id"),
+            "vault_id": p.get("vault_id") or "", "t_start": p.get("start"),
+            "reader_url": p.get("reader_url") or "",
             "front": p.get("title"), "back": p.get("summary") or p.get("source_text") or "",
             "tags": p.get("tags") or [], "importance": p.get("importance"),
             "ease": st.get("ease", 2.5), "interval": st.get("interval", 0),
@@ -371,6 +444,29 @@ def flashcards(course: str | None = None) -> dict:
     cards.sort(key=lambda c: (not c["due_now"], c["due"]))
     return {"source": "generated", "total": len(cards),
             "due": sum(1 for c in cards if c["due_now"]), "cards": cards}
+
+
+def add_custom_flashcard(front: str, back: str, *, course_id: str = "", vault_id: str = "",
+                         point_id: str = "", reader_url: str = "") -> dict:
+    f = (front or "").strip()
+    b = (back or "").strip()
+    if not f or not b:
+        raise ValueError("卡片正面与背面均不能为空")
+    doc = _read(FLASHCARDS_FILE, {"source": "file", "cards": {}, "custom": []})
+    card = {
+        "id": "fc_qa_" + uuid.uuid4().hex[:8],
+        "course_id": course_id,
+        "point_id": point_id,
+        "vault_id": vault_id,
+        "reader_url": reader_url,
+        "front": f[:240],
+        "back": b[:1200],
+        "tags": ["有问必答"],
+        "importance": 0.8,
+    }
+    doc.setdefault("custom", []).append(card)
+    _write(FLASHCARDS_FILE, doc)
+    return card
 
 
 def review_card(card_id: str, grade: str) -> dict:

@@ -359,7 +359,7 @@ def _ai_selection(documents, course, settings):
         doc["points"] = retained[digest]
 
 
-def import_file(directory, *, filename, body, course_id, course, ai_config=None):
+def import_file(directory, *, filename, body, course_id, course, ai_config=None, vault_id=None):
     path = directory / "exam_imports.sqlite3"
     versions = _versions(path, course_id)
     documents, skipped, seen = {}, [], set()
@@ -382,6 +382,7 @@ def import_file(directory, *, filename, body, course_id, course, ai_config=None)
         stem = PurePosixPath(name).stem
         doc = {"id": "pdf-" + digest[:24], "file": name, "title": title or stem,
                "no": int(stem) if re.fullmatch(r"\d{1,6}", stem) else None,
+               "vault_id": vault_id or "",
                "version": version, "image_pages": [], "points": points}
         candidate_count += len(points)
         documents[digest] = (doc, {})
@@ -453,13 +454,14 @@ def imported(directory):
             groups.setdefault((course_id, title), []).append({
                 **point, "course_id": course_id, "course": course, "document": doc["file"], "digest": digest,
                 "lecture_id": doc["id"], "lecture_no": doc["no"], "lecture_title": doc["title"],
+                "vault_id": doc.get("vault_id") or "",
             })
     points = []
     for (course_id, title), matches in groups.items():
         matches.sort(key=lambda point: -point["importance"])
         best = matches[0]
         fields = ("document", "page", "evidence_page", "evidence_end_page", "start", "end",
-                  "source_text", "lecture_title", "digest", "formula_pages", "image_pages")
+                  "source_text", "lecture_title", "digest", "formula_pages", "image_pages", "vault_id")
         sources = [{k: point[k] for k in fields} for point in matches]
         unique_sources = list({(s["document"], s["page"], s["start"], s["source_text"]): s for s in sources}.values())
         points.append({**best, "id": "pdf-ep-" + _hash(f"{course_id}\n{title}".encode())[:24],

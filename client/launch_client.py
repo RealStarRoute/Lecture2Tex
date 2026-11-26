@@ -17,7 +17,7 @@ from urllib.request import ProxyHandler, build_opener
 
 CLIENT = Path(__file__).resolve().parent
 REPO = CLIENT.parent
-EXPECTED_API_REV = 4
+EXPECTED_API_REV = 5
 OPENER = build_opener(ProxyHandler({}))
 
 

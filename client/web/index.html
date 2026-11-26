@@ -6,11 +6,17 @@
 <title>Lecture2TeX · 学习工作台</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/styles.css">
+<link rel="stylesheet" href="/assets/vendor/katex/katex.min.css">
 </head>
 <body>
 <header class="workbench-header">
   <h1>Lecture2<em>TeX</em><span class="workbench-name"> · 学习工作台</span></h1>
-  <div class="sysline" id="sysline"></div>
+  <div class="gsearch-wrap">
+    <input id="globalSearchInput" type="search" placeholder="跨讲搜索讲义、公式、考点… (按 / 聚焦)" aria-label="全局跨讲搜索">
+    <button type="button" id="globalSearchBtn">搜索</button>
+    <div id="globalSearchPop" class="gsearch-pop" hidden></div>
+  </div>
+  <div class="sysline" id="sysline" hidden></div>
   <label class="course-pick">课程 <select id="courseSelect"><option value="">全部课程</option></select></label>
   <div class="workbench-actions">
     <span id="accountName"></span><button id="logoutButton">退出登录</button>
@@ -20,17 +26,13 @@
 
 <div class="app-shell">
   <nav class="sidenav" id="sidenav">
-    <a href="#/workspace" data-route="workspace">工作台</a>
-    <a href="#/courses" data-route="courses">我的课程</a>
-    <a href="#/exam" data-route="exam">考点汇总</a>
-    <a href="#/knowledge" data-route="knowledge">知识库</a>
-    <a href="#/practice" data-route="practice">练习测验</a>
-    <a href="#/library" data-route="library">资料库</a>
-    <a href="/reader.html">本地讲义</a>
-    <a href="#/generate" data-route="generate">资料生成</a>
-    <a href="#/search" data-route="search">跨讲搜索</a>
-    <a href="#/jobs" data-route="jobs">任务中心</a>
-    <a href="#/settings" data-route="settings">设置</a>
+    <a href="#/courses" data-route="courses">📚 课程讲义</a>
+    <a href="#/knowledge" data-route="knowledge">🧠 知识中心</a>
+    <a href="#/qa" data-route="qa">🤖 有问必答</a>
+    <a href="#/practice" data-route="practice">📝 刷题复盘</a>
+    <a href="#/workspace" data-route="workspace">🎬 视频加工</a>
+    <hr style="border:none;border-top:1px solid var(--line);margin:8px 4px">
+    <a href="/reader.html">📖 独立阅读器</a>
   </nav>
   <main id="page-root">
     <section class="page" id="page-workspace" data-page="workspace">
@@ -139,23 +141,33 @@
       </div>
     </section>
 
-    <section class="page" id="page-courses" data-page="courses" hidden>
+    <section class="page" id="page-courses" data-page="courses">
       <div class="page-head">
-        <div><h2>我的课程</h2><p class="sub">按课程看讲次、进度和已生成的资料；当前为只读汇总。</p></div>
-        <span class="ro-badge" id="coursesSource"></span>
+        <div>
+          <h2>课程讲义</h2>
+          <p class="sub">统一管理本地讲义库与视频加工产物，每讲均可一键联动阅读、提取考点、向 AI 提问或刷题。</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="ro-badge" id="coursesSource"></span>
+          <a class="btn-link primary" href="/reader.html">📖 打开独立阅读器</a>
+        </div>
       </div>
-      <div id="courseList" class="course-grid"><div class="ro-loading">加载中…</div></div>
+      <div id="courseList" class="hub-courses-wrap"><div class="ro-loading">加载中…</div></div>
     </section>
 
-    <section class="page" id="page-exam" data-page="exam" hidden>
+    <section class="page" id="page-knowledge" data-page="knowledge" hidden>
       <div class="page-head exam-head">
         <div>
-          <h2>考点汇总</h2>
-          <p class="sub">按课程复习考点，查看讲义出处。</p>
+          <h2>知识中心</h2>
+          <p class="sub">把同一门课的全部讲义自然积累并归纳为一页：核心考点、公式速查、章节脉络全部直通视频与 AI。</p>
         </div>
-        <button type="button" class="primary" id="examImportToggle" aria-controls="examImportPanel" aria-expanded="false">导入讲义</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="primary" id="hubExtractCourse">⚡ 从本课本地讲义一键归纳考点</button>
+          <button type="button" id="examImportToggle" aria-controls="examImportPanel" aria-expanded="false">📤 导入外部 PDF/ZIP</button>
+          <button type="button" id="hubExportBrief">📄 导出考前速览</button>
+        </div>
       </div>
-      <section class="card exam-import" id="examImportPanel" aria-label="从讲义提取考点" hidden>
+      <section class="card exam-import" id="examImportPanel" aria-label="从外部讲义提取考点" hidden>
         <form id="examImportForm">
           <label class="exam-import-field">
             <span>课程名称</span>
@@ -168,77 +180,54 @@
             <span id="examFileHint">带文本层的 PDF 或 ZIP · 最大 64 MB</span>
           </label>
           <label class="exam-ai-option">
-            <input id="examImportAi" type="checkbox" checked>
-            <span><strong>DeepSeek 精简</strong><span class="sub">只发送候选片段，每批最多保留 16 条。</span></span>
+            <input id="examImportAi" type="checkbox">
+            <span><strong>AI 精简</strong><span class="sub">仅发送候选片段，每批最多保留 16 条（不勾选则本地秒级全量提取）。</span></span>
           </label>
           <div class="exam-import-actions">
-            <span class="sub">提取结果会加入共享课程。</span>
+            <span class="sub">提取结果会归入对应课程的知识中心。</span>
             <button type="submit" class="primary">提取考点</button>
           </div>
         </form>
         <p id="examImportStatus" role="status"></p>
         <ul id="examImportSkipped" hidden></ul>
       </section>
-      <div class="exam-results">
-        <div class="exam-controls">
-          <div class="exam-results-head">
-            <h3 id="examListHeading" tabindex="-1">考点列表 <span class="ro-badge" id="examSource" hidden></span></h3>
-            <div class="exam-list-actions">
-              <select id="examScope" aria-label="考点范围">
-                <option value="core">核心考点</option>
-                <option value="all">全部考点</option>
-              </select>
-              <button type="button" id="examExport" title="导出当前考点范围和筛选结果" disabled>导出 CSV</button>
-            </div>
-          </div>
-          <div class="exam-filters">
-            <input id="examSearch" type="search" aria-label="搜索考点" placeholder="搜索考点、标签、讲次">
-            <select id="examCourse" aria-label="按课程筛选"><option value="">全部课程</option></select>
-            <button type="button" id="examClear" disabled>清除筛选</button>
-          </div>
-        </div>
-        <div class="exam-table-wrap">
-          <table class="ro-table" aria-label="考点列表">
-            <thead><tr><th scope="col">考点</th><th scope="col">来源</th><th scope="col">标签</th></tr></thead>
-            <tbody id="examRows"><tr><td colspan="3" class="ro-loading">加载中…</td></tr></tbody>
-          </table>
-        </div>
-        <div class="exam-pagination" id="examPagination">
-          <p id="examResultCount" role="status"></p>
-          <div id="examPageControls" role="group" aria-label="考点分页" hidden>
-            <button type="button" id="examPrev" disabled>上一页</button>
-            <button type="button" id="examNext" disabled>下一页</button>
-          </div>
-        </div>
+      <div class="toolbar" style="margin-bottom:12px">
+        <select id="hubCourse" aria-label="选择课程"><option value="">加载中…</option></select>
+        <select id="hubScope" aria-label="考点范围">
+          <option value="core">核心考点优先</option>
+          <option value="all">显示全部考点</option>
+        </select>
+        <input id="hubSearch" type="search" placeholder="在本课考点、公式、章节中快速筛选…">
       </div>
+      <div id="hubBody"><div class="ro-loading">加载中…</div></div>
     </section>
 
-    <section class="page" id="page-knowledge" data-page="knowledge" hidden>
+    <section class="page" id="page-qa" data-page="qa" hidden>
       <div class="page-head">
-        <div><h2>知识库</h2><p class="sub">知识点、术语、公式、真题、导图、对比与大纲对齐；全部由考点与讲义确定性汇总。</p></div>
-        <span class="ro-badge" id="knowledgeSource"></span>
+        <div>
+          <h2>有问必答</h2>
+          <p class="sub">基于本地讲义与考点库的 AI 课程助教，每条回答自动附可点击的视频/PDF 溯源出处。</p>
+        </div>
+        <span class="badge" id="qaStatusBadge">检测模型配置中…</span>
       </div>
-      <div class="toolbar">
-        <select id="knowledgeCourse"><option value="">全部课程</option></select>
-        <input id="knowledgeSearch" type="search" placeholder="搜索知识点、术语、公式...">
-        <button id="knowledgeExport">导出当前视图 CSV</button>
+      <div class="toolbar" style="margin-bottom:12px">
+        <select id="qaCourse" aria-label="限定课程"><option value="">全部课程</option></select>
+        <select id="qaVault" aria-label="限定讲次"><option value="">不限具体讲次</option></select>
+        <button type="button" id="qaClear" style="margin-left:auto">清空历史</button>
       </div>
-      <div class="tabs" id="knowledgeTabs">
-        <button data-ktab="points" class="active">知识点</button>
-        <button data-ktab="terms">术语表</button>
-        <button data-ktab="formulas">公式库</button>
-        <button data-ktab="exams">历年真题</button>
-        <button data-ktab="mindmap">思维导图</button>
-        <button data-ktab="compare">对比表</button>
-        <button data-ktab="timeline">时间线</button>
-        <button data-ktab="syllabus">大纲对齐</button>
+      <div id="qaList" class="qa-list"></div>
+      <div class="card qa-composer">
+        <textarea id="qaInput" rows="3" placeholder="输入你的课程问题（例如：质心运动定理的适用条件是什么？为什么这里角动量守恒？按 Ctrl+Enter 发送）"></textarea>
+        <div class="qa-composer-foot">
+          <span class="sub">自动检索本地讲义与考点作为依据 · 支持 LaTeX 公式</span>
+          <button type="button" class="primary" id="qaSend">发送提问</button>
+        </div>
       </div>
-      <div id="knowledgeBody" class="knowledge-body"><div class="ro-loading">加载中…</div></div>
     </section>
 
     <section class="page" id="page-practice" data-page="practice" hidden>
       <div class="page-head">
-        <div><h2>练习与测验</h2><p class="sub">从考点自动出题，做六项质量检测，组卷、闪卡与错题本形成复习闭环。</p></div>
+        <div><h2>刷题复盘</h2><p class="sub">直接基于本地讲义或考点出题、组卷、闪卡与错题本；错题可一键回跳原视频与让 AI 讲错因。</p></div>
         <label class="inline-label">课程 <select id="practiceCourse"></select></label>
       </div>
       <div class="tabs" id="practiceTabs">
@@ -250,129 +239,6 @@
         <button data-ptab="wrong">错题本</button>
       </div>
       <div id="practiceBody" class="practice-body"><div class="ro-loading">加载中…</div></div>
-    </section>
-
-    <section class="page" id="page-generate" data-page="generate" hidden>
-      <div class="page-head">
-        <div><h2>资料生成</h2><p class="sub">多讲义合并、分层/专题/双语、考前速查、导图与对比表；输出 Markdown / TeX / JSON / CSV。</p></div>
-        <span class="ro-badge" id="generateSource"></span>
-      </div>
-      <div class="generate-layout">
-        <aside class="card gen-form">
-          <h2>新建资料</h2>
-          <form id="genForm">
-            <label for="genKind">资料类型</label>
-            <select id="genKind">
-              <option value="merge">多讲义合并</option>
-              <option value="layered">分层讲义</option>
-              <option value="topic">专题讲义</option>
-              <option value="bilingual">双语讲义</option>
-              <option value="quickref">考前速查 / 一张纸</option>
-              <option value="mindmap">思维导图</option>
-              <option value="compare">对比表</option>
-            </select>
-            <label for="genCourse">课程</label>
-            <select id="genCourse"><option value="">全部课程</option></select>
-            <label for="genTitle">标题（可选）</label>
-            <input id="genTitle" placeholder="留空自动命名">
-            <div id="genJobsBox">
-              <label for="genJobs">选择讲义任务（可多选，留空则用课程考点）</label>
-              <select id="genJobs" multiple size="6"></select>
-            </div>
-            <div id="genLevelBox" hidden>
-              <label for="genLevel">分层范围</label>
-              <select id="genLevel">
-                <option value="all">基础 + 提高 + 挑战</option>
-                <option value="basic">只要基础层</option>
-                <option value="advanced">只要提高层</option>
-                <option value="challenge">只要挑战层</option>
-              </select>
-            </div>
-            <div id="genTopicBox" hidden>
-              <label for="genTopic">专题标签</label>
-              <input id="genTopic" placeholder="例如：图论、最短路、树">
-            </div>
-            <p class="hint" style="margin-top:10px">不调用大模型；没有真实讲义时用考点示例生成，结果可下载。</p>
-            <button class="primary" id="genSubmit" type="submit" style="margin-top:12px;width:100%">生成资料</button>
-          </form>
-        </aside>
-        <div class="gen-main">
-          <div class="card">
-            <div class="panel-heading"><div><h3>已生成资料</h3><span class="sub" id="genCount"></span></div><button id="genRefresh" type="button">刷新</button></div>
-            <div id="genList" class="gen-list"><div class="ro-loading">加载中…</div></div>
-          </div>
-          <div class="card" id="genPreviewCard" hidden>
-            <div class="panel-heading"><div><h3 id="genPreviewTitle"></h3><span class="sub" id="genPreviewMeta"></span></div><button id="genPreviewClose" type="button">关闭</button></div>
-            <div id="genPreview" class="md-preview"></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="page" id="page-library" data-page="library" hidden>
-      <div class="page-head">
-        <div><h2>资料库</h2><p class="sub">已生成的讲义、总结和转写；只读，可预览和下载。</p></div>
-      </div>
-      <div class="toolbar">
-        <input id="libSearch" type="search" placeholder="搜索资料...">
-        <select id="libKind">
-          <option value="">全部类型</option>
-          <option value="notes">讲义</option>
-          <option value="summary">总结</option>
-          <option value="transcript">转写</option>
-        </select>
-      </div>
-      <div id="libList" class="course-grid"><div class="ro-loading">加载中…</div></div>
-    </section>
-
-    <section class="page" id="page-search" data-page="search" hidden>
-      <div class="page-head">
-        <div><h2>跨讲搜索</h2><p class="sub">搜考点、课程、讲次；结果带来源讲次与时间戳。</p></div>
-      </div>
-      <div class="search-box">
-        <input id="searchInput" type="search" placeholder="例如：Dijkstra、红黑树、最小生成树...">
-        <button class="primary" id="searchBtn">搜索</button>
-      </div>
-      <div id="searchResults"></div>
-    </section>
-
-    <section class="page" id="page-jobs" data-page="jobs" hidden>
-      <div class="page-head">
-        <div><h2>任务中心</h2><p class="sub">转写、讲义任务的进度和结果；新建任务仍在工作台。</p></div>
-      </div>
-      <div class="toolbar">
-        <select id="jobsKind">
-          <option value="">全部类型</option>
-          <option value="summary">视频总结（仅语音）</option>
-          <option value="notes">完整讲义</option>
-        </select>
-        <select id="jobsStatus">
-          <option value="">全部状态</option>
-          <option value="done">完成</option>
-          <option value="running">运行中</option>
-          <option value="queued">排队中</option>
-          <option value="error">出错</option>
-          <option value="cancelled">已取消</option>
-        </select>
-        <select id="jobsCourse"><option value="">全部分类</option></select>
-        <input id="jobsSearch" type="search" placeholder="搜索任务名、ID、分类...">
-      </div>
-      <div class="table-wrap">
-        <table class="ro-table">
-          <thead><tr><th>任务</th><th>课程 / 分类</th><th>状态</th><th>进度</th><th>操作</th></tr></thead>
-          <tbody id="jobsRows"><tr><td colspan="5" class="ro-loading">加载中…</td></tr></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="page" id="page-settings" data-page="settings" hidden>
-      <div class="page-head">
-        <div><h2>设置</h2><p class="sub">模型、路径和系统状态；第一批只读，不在这里改配置。</p></div>
-      </div>
-      <div class="card">
-        <div id="settingsSystem" class="ro-loading">加载中…</div>
-        <div style="margin-top:12px"><button class="primary" id="settingsOpen">打开完整设置</button></div>
-      </div>
     </section>
 
   </main>
@@ -481,6 +347,8 @@
 
 <div id="catMenu"></div>
 
+<script defer src="/assets/vendor/katex/katex.min.js"></script>
+<script defer src="/assets/vendor/katex/auto-render.min.js"></script>
 <script src="/assets/js/session.js"></script>
 <script src="/assets/js/workspace.js"></script>
 <script type="module" src="/assets/js/app.js"></script>

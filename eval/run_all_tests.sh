@@ -27,6 +27,6 @@ run_suite "06_json_to_tex" "steps/06_json_to_tex" "steps/06_json_to_tex"
 run_suite "07_tex_to_pdf" "steps/07_tex_to_pdf/tests" "steps/07_tex_to_pdf/tests"
 
 echo "=== client (queue + integration + reader + vault) ==="
-(cd client && "$PY" -m unittest tests.test_queue tests.test_integration tests.test_reader tests.test_vault)
+(cd client && "$PY" -m unittest tests.test_queue tests.test_integration tests.test_reader tests.test_vault tests.test_qa_and_hub)
 
 echo "✅ 全部核心测试套件通过"
