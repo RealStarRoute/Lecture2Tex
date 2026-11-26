@@ -524,3 +524,29 @@ label.check.mini{font-size:12.5px;border:1px solid var(--line);border-radius:7px
 .qa-cite-main { flex:1; min-width:0; }
 .qa-composer textarea { width:100%; resize:vertical; }
 .qa-composer-foot { display:flex; justify-content:space-between; align-items:center; margin-top:8px; }
+
+/* ---- 用量看板 ---- */
+.usage-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:14px;align-items:start;margin-bottom:14px}
+.usage-grid .card{margin-bottom:0}
+.key-row{display:grid;grid-template-columns:76px minmax(0,1fr);gap:10px;align-items:center;margin:9px 0;font-size:13px}
+.key-row>span{color:var(--fg2)}
+.key-row .row{margin:0}
+.key-prefix{font-family:var(--mono);font-size:12.5px;background:var(--bg3);border:1px solid var(--line);border-radius:6px;padding:2px 8px}
+.newkey{margin-top:10px;border:1px solid #bfe8d6;background:var(--acc-soft);border-radius:9px;padding:10px 12px;font-size:13px}
+.newkey code{font-family:var(--mono);font-size:12.5px;word-break:break-all;display:block;margin:6px 0}
+.quota-bar{height:6px;border-radius:4px;background:var(--bg3);border:1px solid var(--line);margin-top:6px;overflow:hidden;max-width:320px}
+.quota-bar i{display:block;height:100%;background:var(--acc);border-radius:4px}
+.chart-bars{display:flex;align-items:flex-end;gap:3px;height:160px;padding:6px 2px 0}
+.cbar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;min-width:5px}
+.cbar i{display:block;width:100%;max-width:26px;background:var(--acc2);border-radius:3px 3px 0 0;min-height:2px}
+.cbar span{font-size:9.5px;color:var(--fg3);margin-top:4px;white-space:nowrap}
+.cbar:hover i{background:var(--acc)}
+.sbar{display:grid;grid-template-columns:minmax(90px,150px) minmax(0,1fr) auto;gap:10px;align-items:center;margin:7px 0;font-size:12.5px}
+.sbar .track{height:12px;background:var(--bg3);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.sbar .track i{display:block;height:100%;background:var(--acc2)}
+.sbar .val{font-family:var(--mono);font-size:12px;color:var(--fg2);white-space:nowrap}
+.key-models{min-width:0;margin-top:12px}
+.key-models th,.key-models td{padding:6px 8px;font-size:12px}
+.grant-cell .row{min-width:190px}
+.grant-cell input{max-width:92px}
+@media(max-width:1000px){.usage-grid{grid-template-columns:1fr}}

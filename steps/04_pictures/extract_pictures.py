@@ -400,6 +400,12 @@ def _vl_ask(image: np.ndarray, prompt: str, base: str, key: str, model: str,
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
+    if os.environ.get("LECTURE_API_JOB") or os.environ.get("LECTURE_API_STAGE"):
+        ocr_dir = str(Path(__file__).resolve().parents[1] / "03_ocr")
+        if ocr_dir not in sys.path:
+            sys.path.insert(0, ocr_dir)
+        from api_base import relay_headers
+        headers.update(relay_headers())         # 统一 API 中转：按视频/阶段记账
     req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
                                  headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:

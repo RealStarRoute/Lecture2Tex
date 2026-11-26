@@ -129,6 +129,11 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 S="$ROOT/steps"
 cd "$ROOT"
 
+# 统一 API 记账标签：视频名默认取文件名（去扩展名），阶段在每一步开始时由 say() 写入。
+# 只有把 base_url 指到网页版的 /v1 中转时，这两个标签才会被用来按视频/阶段记费用；
+# 直连服务商、本地 llama-server 不受影响。
+export LECTURE_API_JOB="${LECTURE_API_JOB:-${NAME%.*}}"
+
 [[ -f "$VID" ]] || { echo "找不到视频: $VID" >&2; exit 1; }
 
 CONDA_ENV=${CONDA_ENV:-20260930}
@@ -166,6 +171,7 @@ say() {
   local now; now=$(date +%s)
   [ -n "$LAST_STEP" ] && printf '  ⏱ %s 用时 %ds（累计 %ds）\n' "$LAST_STEP" $((now - LAST_T)) $((now - RUN_T0))
   LAST_T=$now; LAST_STEP="$*"
+  export LECTURE_API_STAGE="$*"      # 之后启动的子进程都继承：经统一 API 中转时按阶段记账
   printf '\n\033[1m═══ %s ═══\033[0m\n' "$*"
   if [[ -n "${PIPELINE_EVENTS_FILE:-}" ]]; then
     "$PY" -c 'import json,sys,time; open(sys.argv[1],"a",encoding="utf-8").write(json.dumps({"event":"stage","label":sys.argv[2],"ts":round(time.time(),3)},ensure_ascii=False)+"\n")' \

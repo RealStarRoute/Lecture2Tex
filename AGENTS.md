@@ -357,3 +357,13 @@ cd client
 - 实测 data/4（8m）3m39s；data/3/2（2h）45.5m/26 页；data/3/16（2h，0 板）10m36s/2 页，audio-only 降级成功。
 - 当前限制：单 Worker/单 GPU；阶段级复用：Worker 在阶段切换写 `work/.pipeline_manifest.json`（已完成步骤/视频指纹/backend+mode/关键产物 SHA-256），重试按 SKIP 从对应阶段续跑；任一哈希或参数不匹配则整条重跑；Worker 被杀后任务需显式 retry；事件/任务归属已按 owner 隔离（队列任务）；`WEBUI_QUEUE=0` 的旧 summary 任务仍未隔离。
 - 浏览器刷新：`tests.test_browser_queue`（Playwright/Chromium，缺浏览器自动 skip）；测试：`python -m unittest tests.test_queue tests.test_integration tests.test_browser_queue`（其余全量测试中 `test_upload.test_over_limit_rejected` 在 Python 3.14 偶发 BrokenPipe，属既有 flaky）。
+
+## 12. 统一 API 中转与用量看板（2026-11-26）
+
+模型 Key 只留在 Server；客户端把 base_url 指到 `<server>/v1`、用网页「用量看板」发的 `l2t_` 中转 Key。
+
+- 实现：`client/app/relay.py`（`server.py` 挂载：`/v1/chat/completions`、`/v1/models`、`/api/relay/*`、`/api/usage/*`）。OpenAI 兼容转发到上游（`steps/03_ocr/api_config.json` 或 `config.json` 的 `relay.upstream_*`）；余额用完 402 不转发，非开放模型 403，不支持 stream。
+- 计费：内置 DeepSeek 官方挂牌价（北京时间工作日 9–12、14–18 高峰，其余半价），`config.json` 的 `relay.prices` 可覆盖；1 积分 = ¥0.01（`relay.credit_unit_cny`）。用量库 `~/lecture2tex-webui/relay.sqlite3`（`WEBUI_RELAY_DB` 覆盖）。
+- 按视频/阶段记账：`run.sh` 自动导出 `LECTURE_API_JOB`（视频名）和 `LECTURE_API_STAGE`（say() 当前步），四个 API 调用点（api_base / 05 llm / 06 json_to_tex / 04 extract_pictures）经 `api_base.relay_headers()` 带上 `X-Lecture-*` 头（中文按 UTF-8 百分号编码，中转端 unquote 解回；直连服务商时无害）。
+- 管理员：`config.json` 的 `relay.admins` 或环境变量 `LECTURE_ADMINS`；新账号首把 Key 自动 2000 积分。前端入口：侧边栏「用量看板」（`web/js/usage.js`）。
+- 测试：`python -m unittest tests.test_relay`（假上游端到端与新版看板入口回归）。

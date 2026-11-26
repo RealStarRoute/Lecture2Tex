@@ -29,6 +29,7 @@ from app import readonly as readonlymod
 from app import knowledge as knowledgemod
 from app import generate as generatemod
 from app import practice as practicemod
+from app import relay as relaymod
 from app.summarize import LLMAuthError, _chat
 from app.utils import is_media_file, find_local_models
 
@@ -472,6 +473,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str):
         try:
+            if relaymod.is_relay_path(self.path):
+                return relaymod.handle_relay(self)
             if not self._same_origin():
                 return self._json({"error": "拒绝跨站请求"}, 403)
             if method == "POST" and self.headers.get("Content-Length", "0") not in ("", "0") \
@@ -537,6 +540,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             return self._json({"error": "请先登录"}, 401)
+
+        # Key/quota and usage APIs retain the normal session and same-origin checks.
+        if path.startswith(("/api/relay/", "/api/usage/")):
+            return relaymod.dispatch_api(self, method, path, q, username)
 
         if method == "GET" and path in ("/", "/index.html"):
             return self._file(WEB_DIR / "index.html")

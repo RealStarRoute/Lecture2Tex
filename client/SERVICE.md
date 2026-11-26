@@ -176,6 +176,27 @@ python server.py --host 0.0.0.0 --port 8399 # WSL2 本机预览；不需要局�
 
 静态资源通过 `/assets/*` 提供（`server.py`），前端拆分为 `web/styles.css` + `web/js/*`。
 
+## 统一 API 中转与用量看板（2026-11-26）
+
+模型 Key 只留在 Server，按账号发中转 Key 和积分额度；客户端（桌面版，有 GPU）不再自己配模型 Key。
+工作台侧边栏「用量看板」展示费用与积分：按天、按流水线阶段、按视频，含 API Key 管理与管理员发放额度。
+
+- **接入**：登录网页版 → 用量看板 → 「生成 API Key」得到 `l2t_...`；客户端把 OCR/写稿的
+  `base_url` 指到 `<server>/v1`、API Key 换成中转 Key。`GET /v1/models` 列出开放模型。
+- **转发**：`POST /v1/chat/completions` 按 OpenAI 兼容协议转发给上游（`steps/03_ocr/api_config.json`
+  或 `config.json` 的 `relay.upstream_*`）；余额用完返回 402，不转发；非开放模型返回 403；
+  暂不支持 `stream`。
+- **记账**：按 DeepSeek 官方挂牌价（北京时间工作日 9–12 点、14–18 点高峰，其余半价）把上游
+  `usage` 折算成费用与积分（默认 1 积分 = ¥0.01），记录归属账号与「视频 / 阶段」——流水线经
+  `run.sh` 启动时自动带上 `X-Lecture-Job` / `X-Lecture-Stage` 标签（直连服务商时无害）。
+  供应商实际结算价可在 `config.json` 的 `relay.prices` 覆盖。
+- **额度**：新账号第一次领 Key 自动得 2000 积分；管理员（`config.json` 的 `relay.admins` 或
+  环境变量 `LECTURE_ADMINS`）在用量看板给任意账号发放/设定额度。
+- **存储**：Key 哈希、额度与用量记录在 `~/lecture2tex-webui/relay.sqlite3`（与队列库同目录，
+  `WEBUI_RELAY_DB` 可覆盖）；完整中转 Key 只在生成时显示一次。
+- **测试**：`cd client && python -m unittest tests.test_relay`（假上游端到端：鉴权、转发、402/403、
+  看板取数与 CSV 导出）。
+
 ## 快速开始
 
 ```bash

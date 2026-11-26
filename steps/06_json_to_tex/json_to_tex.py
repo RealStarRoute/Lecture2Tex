@@ -257,6 +257,12 @@ def chat(api: str, model: str, system: str, user: str, *,
         # 云端 OpenAI 兼容端点要 Bearer；本地 llama-server 不校验，给了也无害
         _headers["Authorization"] = "Bearer " + api_key
         _body["thinking"] = {"type": "disabled"}
+    if os.environ.get("LECTURE_API_JOB") or os.environ.get("LECTURE_API_STAGE"):
+        ocr_dir = str(ROOT / "steps" / "03_ocr")
+        if ocr_dir not in sys.path:
+            sys.path.insert(0, ocr_dir)
+        from api_base import relay_headers
+        _headers.update(relay_headers())        # 统一 API 中转：按视频/阶段记账
     # ⚠️ 云端推理模型必须关思考，否则 completion 预算全烧在思维链上、正文为空：
     #    实测 GLM-4.6（本文件 7293 字符的 prompt，max_tokens=8192）
     #      带 thinking=disabled → 21s / reasoning 0 / 正文 1083 字 ✅

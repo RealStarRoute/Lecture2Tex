@@ -192,6 +192,12 @@ class LlmClient:
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = "Bearer " + self.config.api_key
+        if os.environ.get("LECTURE_API_JOB") or os.environ.get("LECTURE_API_STAGE"):
+            ocr_dir = str(HERE.parent / "03_ocr")
+            if ocr_dir not in sys.path:
+                sys.path.insert(0, ocr_dir)
+            from api_base import relay_headers
+            headers.update(relay_headers())     # 统一 API 中转：按视频/阶段记账
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         last = ""
         for attempt in range(self.config.retries + 1):

@@ -1,3 +1,4 @@
+import { loadUsage, bindUsage } from './usage.js';
 import { apiGet, esc } from './api.js';
 import {
   loadCoursesHub, bindCoursesHub,
@@ -13,6 +14,7 @@ const PAGE = {
   qa: 'page-qa',
   practice: 'page-practice',
   workspace: 'page-workspace',
+  usage: 'page-usage',
 };
 
 const ALIAS = {
@@ -30,6 +32,7 @@ const TITLE = {
   qa: '有问必答',
   practice: '刷题复盘',
   workspace: '视频加工',
+  usage: '用量看板',
 };
 
 function currentRoute() {
@@ -61,6 +64,7 @@ async function applyRoute() {
   });
   document.title = (TITLE[name] || '学习工作台') + ' · Lecture2TeX';
 
+  if (name === 'usage') await loadUsage();
   if (name === 'courses') await loadCoursesHub();
   if (name === 'knowledge') await loadKnowledgeHub(params);
   if (name === 'qa') await loadQa(params);
@@ -68,6 +72,7 @@ async function applyRoute() {
 }
 
 function bind() {
+  bindUsage();
   bindCoursesHub();
   bindKnowledgeHub();
   bindQa();

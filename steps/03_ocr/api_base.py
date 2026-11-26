@@ -197,6 +197,22 @@ def record_api_usage(base_url: str, model: str, usage: dict, stage: str) -> None
         print("API usage ledger unavailable: %s" % type(exc).__name__)
 
 
+def relay_headers() -> dict[str, str]:
+    """统一 API 中转的归属标签：视频取 LECTURE_API_JOB，阶段取 LECTURE_API_STAGE。
+
+    run.sh 在每一步开始时导出这两个变量。请求头只在网页版的中转服务端用来按
+    视频/阶段记账；直连服务商、本地 llama-server 时这些头无害。没设就返回空 dict。
+    HTTP 头只允许 ASCII，而视频名几乎都是中文，这里按 UTF-8 百分号编码；
+    中转端（client/app/relay.py）会用 unquote 解回来。
+    """
+    out: dict[str, str] = {}
+    for name, env in (("X-Lecture-Job", "LECTURE_API_JOB"), ("X-Lecture-Stage", "LECTURE_API_STAGE")):
+        val = os.environ.get(env, "").strip()
+        if val:
+            out[name] = urllib.parse.quote(val[:120], safe="")
+    return out
+
+
 class APIClient:
     """OpenAI 兼容客户端：chat / 视觉 chat / batch 全生命周期。"""
 
@@ -219,6 +235,7 @@ class APIClient:
     ) -> tuple[int, bytes]:
         url = self.cfg["base_url"].rstrip("/") + path
         hdrs = {"Authorization": f"Bearer {self.cfg['api_key']}"}
+        hdrs.update(relay_headers())
         if headers:
             hdrs.update(headers)
         body = raw_body

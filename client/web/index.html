@@ -30,6 +30,7 @@
     <a href="#/knowledge" data-route="knowledge">🧠 知识中心</a>
     <a href="#/qa" data-route="qa">🤖 有问必答</a>
     <a href="#/practice" data-route="practice">📝 刷题复盘</a>
+    <a href="#/usage" data-route="usage">用量看板</a>
     <a href="#/workspace" data-route="workspace">🎬 视频加工</a>
     <hr style="border:none;border-top:1px solid var(--line);margin:8px 4px">
     <a href="/reader.html">📖 独立阅读器</a>
@@ -239,6 +240,73 @@
         <button data-ptab="wrong">错题本</button>
       </div>
       <div id="practiceBody" class="practice-body"><div class="ro-loading">加载中…</div></div>
+    </section>
+
+    <section class="page" id="page-usage" data-page="usage" hidden>
+      <div class="page-head">
+        <div><h2>用量看板</h2><p class="sub">统一 API 的费用与积分：按天、按阶段、按视频出账；中转 Key 管理与额度发放。</p></div>
+        <span class="ro-badge" id="usageSource">统一 API</span>
+      </div>
+      <div class="toolbar">
+        <label class="inline-label">范围
+          <select id="usageDays">
+            <option value="7">最近 7 天</option>
+            <option value="30" selected>最近 30 天</option>
+            <option value="90">最近 90 天</option>
+            <option value="all">全部</option>
+          </select>
+        </label>
+        <label class="inline-label" id="usageAllBox" hidden><input type="checkbox" id="usageAll" style="width:auto"> 全部账号（管理员）</label>
+        <button id="usageRefresh" type="button">刷新</button>
+        <button id="usageExport" type="button">导出按视频 CSV</button>
+      </div>
+      <div class="stat-row" id="usageStats"><div class="ro-loading">加载中…</div></div>
+
+      <div class="usage-grid">
+        <div class="card">
+          <h2>统一 API · 接入信息</h2>
+          <div id="keyBody"><div class="ro-loading">加载中…</div></div>
+        </div>
+        <div class="card">
+          <h2>每天的费用（元）</h2>
+          <div id="usageDaily" class="chart-bars"><div class="ro-loading">加载中…</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>各阶段费用</h2>
+        <div id="usageStages" class="sbar-list"><div class="ro-loading">加载中…</div></div>
+      </div>
+
+      <div class="card">
+        <div class="panel-heading"><div><h3>按视频</h3><span class="sub" id="usageVideosMeta"></span></div></div>
+        <div class="table-wrap">
+          <table class="ro-table">
+            <thead><tr><th>视频 / 任务</th><th>请求数</th><th>输入 token</th><th>输出 token</th><th>费用（元）</th><th>积分</th><th>最近调用</th></tr></thead>
+            <tbody id="usageVideos"><tr><td colspan="7" class="ro-loading">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="panel-heading"><div><h3>最近调用</h3><span class="sub" id="usageRecentMeta"></span></div></div>
+        <div class="table-wrap">
+          <table class="ro-table">
+            <thead><tr><th>时间</th><th>视频 / 任务</th><th>阶段</th><th>模型</th><th>输入</th><th>输出</th><th>费用（元）</th><th>状态</th></tr></thead>
+            <tbody id="usageRecent"><tr><td colspan="8" class="ro-loading">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="usageAdminCard" hidden>
+        <div class="panel-heading"><div><h3>额度管理（管理员）</h3><span class="sub">给账号发放积分；默认累加，勾选「设为」则把总额度改成该值。</span></div></div>
+        <div class="table-wrap">
+          <table class="ro-table">
+            <thead><tr><th>账号</th><th>总额度</th><th>已用</th><th>余额</th><th>成功请求</th><th>Key</th><th>发放积分</th></tr></thead>
+            <tbody id="usageAdminUsers"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
   </main>
