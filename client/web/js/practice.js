@@ -35,22 +35,33 @@ function qualityBadge(q) {
 
 function renderBank() {
   if (!state.questions.length) return '<div class="ro-empty">题库为空。切到“生成题目”，可基于本地讲义或考点一键出题。</div>';
-  return state.questions.map(q => `
+  return state.questions.map(q => {
+    const ansDisp = q.type === 'choice'
+      ? `${q.answer || ''}. ${q.answer_text || ''}`
+      : (q.answer_text || q.answer || '');
+    const expHtml = q.explanation && q.explanation !== (q.answer_text || q.answer)
+      ? `<div style="margin-top:6px"><b>解析：</b>${esc(q.explanation)}</div>`
+      : '';
+    return `
     <div class="question-card" data-qid="${esc(q.id)}">
       <div class="question-head"><span class="ro-badge">${esc(q.type_label || TYPE_LABEL[q.type] || q.type)}</span>
-        <span class="ro-badge">${esc(q.difficulty_label || q.difficulty)}</span>${qualityBadge(q)}
+        <span class="ro-badge">${esc(q.difficulty_label || q.difficulty)}</span>
+        ${q.generated_by === 'llm' ? '<span class="badge ok">🤖 AI 命题</span>' : ''}
+        ${qualityBadge(q)}
         <span class="hint">L${q.lecture_no || '?'} · ${esc(q.point_title || '')}</span>
         ${q.reader_url ? `<a class="btn-link btn-sm" href="${esc(q.reader_url)}">🎬 看原视频</a>` : ''}
         <button type="button" class="btn-sm" data-q-ask="${esc(q.id)}">🤖 问 AI</button>
         <button class="danger q-del" data-del="${esc(q.id)}" type="button">删除</button></div>
       <div class="question-stem">${esc(q.stem)}</div>
-      ${(q.options || []).length ? `<ol class="exam-options">${q.options.map(o => `<li>${esc(o)}</li>`).join('')}</ol>` : ''}
-      <details class="question-answer"><summary>答案与质量</summary>
-        <div><b>答案：</b>${esc(q.answer_text || q.answer || '')}</div>
+      ${(q.options || []).length ? `<ol class="exam-options" type="A">${q.options.map(o => `<li>${esc(o)}</li>`).join('')}</ol>` : ''}
+      <details class="question-answer"><summary>答案、解析与质量</summary>
+        <div><b>答案：</b>${esc(ansDisp)}</div>
+        ${expHtml}
         <div class="quality-grid">${Object.entries(q.quality || {}).filter(([k]) => !['passed', 'overall'].includes(k)).map(([k, v]) =>
           `<span><b>${esc(k)}</b> ${Math.round(Number(v) * 100)}</span>`).join('')}</div>
       </details>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 
 function renderGenerate() {
@@ -58,7 +69,7 @@ function renderGenerate() {
   return `<div class="card"><h3>从本地讲义 / 考点生成题目</h3>
     ${scopeNote}
     <div class="formgrid">
-      <div><label>数量</label><input id="qCount" type="number" min="1" max="60" value="10"></div>
+      <div><label>数量</label><input id="qCount" type="number" min="1" max="60" value="6"></div>
       <div><label>难度校准目标</label><select id="qDifficulty"><option value="easy">易</option><option value="medium" selected>中</option><option value="hard">难</option></select></div>
     </div>
     <label>题型</label>
@@ -68,6 +79,7 @@ function renderGenerate() {
       <label class="check"><input type="checkbox" value="short" data-qtype checked> 简答</label>
       <label class="check"><input type="checkbox" value="proof" data-qtype> 证明</label>
     </div>
+    <label class="check" style="margin:10px 0 6px"><input type="checkbox" id="qUseLlm" checked> <b>🤖 AI 深度命题</b>（结合本地讲义原文与公式命制考试级真题与解析，推荐）</label>
     <label>限定考点（不选=自动使用当前课程考点或本地讲义）</label>
     <div class="point-picker">${pointOptions() || '<span class="hint">当前课程尚未提取考点，将自动从本地讲义 fuse.json 出题</span>'}</div>
     <button class="primary" id="qGenerate" type="button" style="margin-top:12px">生成题目</button>
@@ -99,7 +111,7 @@ function renderQuizRunner() {
     const r = state.result;
     return `<div class="card"><div class="course-top"><h3>${esc(quiz.title)} · 结果</h3><span class="ro-badge">${r.score}/${r.total_score}</span></div>
       <div class="stat-row">${[['得分', r.score], ['正确', r.correct], ['总题数', r.total]].map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
-      ${r.rows.map(x => `<div class="quiz-row ${x.correct ? 'ok' : 'bad'}"><div><b>${x.correct ? '✓' : '✗'}</b> ${esc(x.stem)}</div><div class="sub">你的答案：${esc(x.user_answer || '未作答')}　参考答案：${esc(x.answer)}</div></div>`).join('')}
+      ${r.rows.map(x => `<div class="quiz-row ${x.correct ? 'ok' : 'bad'}"><div><b>${x.correct ? '✓' : '✗'}</b> ${esc(x.stem)}</div><div class="sub">你的答案：${esc(x.user_answer || '未作答')}　参考答案：${esc(x.answer)}</div>${x.explanation && x.explanation !== x.answer ? `<div class="sub" style="margin-top:4px"><b>解析：</b>${esc(x.explanation)}</div>` : ''}</div>`).join('')}
       <button id="quizAgain" type="button">返回试卷列表</button></div>`;
   }
   return `<div class="card"><div class="course-top"><h3>${esc(quiz.title)}</h3><span class="ro-badge">${quiz.total_score} 分 · ${quiz.time_limit} 分钟</span></div>
@@ -129,6 +141,7 @@ function renderWrong() {
   if (!state.wrong.length) return '<div class="ro-empty">错题本是空的。做完测验或练习后，错题会自动沉淀到这里，支持一键回跳原视频与让 AI 讲错因。</div>';
   return state.wrong.map(w => `<div class="card wrong-item"><div class="course-top"><h3>${esc(w.point_title || w.stem || '错题')}</h3><span class="ro-badge">${w.resolved ? '已解决' : '待复习'}</span></div>
     <p>${esc(w.stem || '')}</p><div class="sub">你的答案：${esc(w.user_answer || '未作答')}　参考答案：${esc(w.answer || '')}</div>
+    ${w.explanation && w.explanation !== w.answer ? `<div class="sub" style="margin-top:4px"><b>解析：</b>${esc(w.explanation)}</div>` : ''}
     <div class="row" style="margin-top:8px;flex-wrap:wrap">
       ${w.reader_url ? `<a class="btn-link primary" href="${esc(w.reader_url)}">🎬 回看原讲视频</a>` : ''}
       ${w.point_title ? `<button type="button" data-w-know="${esc(w.id)}">🎯 看对应考点</button>` : ''}
@@ -138,12 +151,28 @@ function renderWrong() {
     </div></div>`).join('');
 }
 
+function renderMath(el) {
+  if (!el || typeof window.renderMathInElement !== 'function') return;
+  try {
+    window.renderMathInElement(el, {
+      delimiters: [
+        { left: '$$', right: '$$', display: true },
+        { left: '$', right: '$', display: false },
+        { left: '\\(', right: '\\)', display: false },
+        { left: '\\[', right: '\\]', display: true },
+      ],
+      throwOnError: false,
+    });
+  } catch (_) {}
+}
+
 function render() {
   const box = $('practiceBody');
   const map = { bank: renderBank, generate: renderGenerate, check: renderCheck, quiz: renderQuiz, flash: renderFlash, wrong: renderWrong };
   box.innerHTML = (map[state.tab] || renderBank)();
   document.querySelectorAll('#practiceTabs button').forEach(b => b.classList.toggle('active', b.dataset.ptab === state.tab));
   bindDynamic();
+  renderMath(box);
 }
 
 function bindDynamic() {
@@ -161,21 +190,31 @@ function bindDynamic() {
     const points = [...document.querySelectorAll('input[data-point]:checked')].map(x => x.value);
     const types = [...document.querySelectorAll('input[data-qtype]:checked')].map(x => x.value);
     if (!types.length) { showToast('至少选一种题型', false); return; }
+    const useLlm = Boolean($('qUseLlm')?.checked);
+    const oldText = gen.textContent;
     gen.disabled = true;
+    gen.textContent = useLlm ? '🤖 AI 正在阅读讲义并命题…' : '正在生成…';
     try {
       const res = await apiPost('/api/questions', {
         course_id: state.course,
         vault_id: state.vault,
         point_ids: points,
         types,
-        count: Number($('qCount').value) || 10,
+        count: Number($('qCount').value) || 6,
         difficulty: $('qDifficulty').value,
+        use_llm: useLlm,
       });
-      showToast(`已生成 ${res.total} 道题`);
+      if (res.generation_mode === 'llm') {
+        showToast(`🤖 AI 已深度命制 ${res.total} 道题`);
+      } else if (res.generation_mode === 'offline_fallback') {
+        showToast(`AI 暂不可用，已用离线规则生成 ${res.total} 道题`);
+      } else {
+        showToast(`已生成 ${res.total} 道题`);
+      }
       state.tab = 'bank';
       await reload('bank');
     } catch (e) { showToast(e.message, false); }
-    finally { gen.disabled = false; }
+    finally { gen.disabled = false; gen.textContent = oldText; }
   };
   const check = $('qCheck');
   if (check) check.onclick = async () => {

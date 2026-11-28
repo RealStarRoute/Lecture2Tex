@@ -147,16 +147,72 @@ class HubAndQaIntegrationTest(unittest.TestCase):
         self.assertEqual(st_list, 200)
         self.assertTrue(any(c["id"] == res_fc["card"]["id"] for c in fc_doc["cards"]))
 
-        # 直接基于本地讲义出题，验证题目带视频/PDF 溯源链接
+        # 直接基于本地讲义出题，验证题目带视频/PDF 溯源链接且无低质占位选项
         st_q, qdoc = self._req("/api/questions", {
             "course_id": "vault-3",
             "vault_id": "3__8",
-            "types": ["choice", "short"],
-            "count": 2,
+            "types": ["choice", "fill", "short"],
+            "count": 3,
+            "use_llm": False,
         })
         self.assertEqual(st_q, 200)
-        self.assertEqual(qdoc["total"], 2)
-        self.assertTrue(all("/reader.html?vault=3__8" in q.get("reader_url", "") for q in qdoc["questions"]))
+        self.assertEqual(qdoc["total"], 3)
+        self.assertEqual(qdoc["generation_mode"], "offline")
+        for q in qdoc["questions"]:
+            self.assertIn("/reader.html?vault=3__8", q.get("reader_url", ""))
+            self.assertNotIn("以上说法都不完整", " ".join(q.get("options") or []))
+            if q["type"] == "fill":
+                self.assertLessEqual(len(q["answer"]), 48)
+
+    def test_llm_question_generation_with_latex_repair(self):
+        fake_llm_reply = """```json
+[
+  {
+    "point_index": 0,
+    "type": "choice",
+    "difficulty": "medium",
+    "stem": "某孤立质点系仅受内力作用且初始静止，若系统内部发生爆炸分裂成两块，下列判断正确的是（考虑质心运动）？",
+    "options": [
+      "系统质心速度保持为零，位置不随时间改变",
+      "系统质心沿较轻碎片方向加速运动",
+      "由于内力做正功，质心加速度由内力合力决定",
+      "系统总动能不变，因此质心做匀速直线运动"
+    ],
+    "answer": "A",
+    "explanation": "由质心运动定理 $M\\vec{a}_c = \\sum \\vec{F}_{ext} = 0$，内力成对抵消不影响质心加速度，故质心保持静止。"
+  },
+  {
+    "point_index": 0,
+    "type": "fill",
+    "difficulty": "medium",
+    "stem": "对于质量为 $M$ 的质点系，质心运动定理的微分形式为 ______，表明只有外力合力才能改变质心加速度。",
+    "answer": "$M\\frac{d^2\\vec{r}_c}{dt^2} = \\vec{F}_{ext}$",
+    "explanation": "内力满足牛顿第三定律，求和为零，仅剩合外力决定质心加速度。"
+  }
+]
+```"""
+        with patch.object(qamod, "resolve_llm_config", return_value={
+            "ready": True, "source": "test", "source_label": "测试模型",
+            "base_url": "http://127.0.0.1:9999/v1", "model": "mock-llm", "api_key": "k",
+        }), patch.object(qamod, "chat_completion", return_value=fake_llm_reply):
+            st, res = self._req("/api/questions", {
+                "course_id": "vault-3",
+                "vault_id": "3__8",
+                "types": ["choice", "fill"],
+                "count": 2,
+                "use_llm": True,
+            })
+        self.assertEqual(st, 200)
+        self.assertEqual(res["generation_mode"], "llm")
+        self.assertEqual(res["total"], 2)
+        q0, q1 = res["questions"]
+        self.assertEqual(q0["generated_by"], "llm")
+        self.assertEqual(q0["answer"], "A")
+        self.assertIn("质心运动定理", q0["explanation"])
+        self.assertIn("/reader.html?vault=3__8", q0["reader_url"])
+        self.assertTrue(q0["quality"]["passed"])
+        self.assertIn("\\frac", q1["answer"])
+        self.assertTrue(q1["quality"]["passed"])
 
 
 if __name__ == "__main__":

@@ -43,22 +43,31 @@ def _is_valid_key(key: str) -> bool:
     return True
 
 
-def resolve_llm_config() -> dict[str, Any]:
-    """解析可用 LLM 配置：设置页 > 仓库 steps/03_ocr/api_config.json > none。"""
+def resolve_llm_candidates() -> list[dict[str, Any]]:
+    """按优先级返回所有可用的 LLM 配置候选：设置页 > 仓库 steps/03_ocr/api_config.json。"""
+    cands: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(item: dict[str, Any]) -> None:
+        sig = (item["base_url"], item["model"], item["api_key"])
+        if sig not in seen:
+            seen.add(sig)
+            cands.append(item)
+
     cfg = cfgmod.load()
     llm = cfg.get("llm") or {}
     key = str(llm.get("api_key") or "").strip()
     base = str(llm.get("base_url") or "").strip()
     model = str(llm.get("model") or "").strip()
     if _is_valid_key(key) and base and model:
-        return {
+        _add({
             "ready": True,
             "source": "settings",
             "source_label": "客户端设置",
             "base_url": base.rstrip("/"),
             "model": model,
             "api_key": key,
-        }
+        })
 
     # 自动兜底复用仓库 steps/03_ocr/api_config.json（仅服务端读取，绝不回传给前端）
     repo_cfg_path = REPO_ROOT / "steps" / "03_ocr" / "api_config.json"
@@ -69,17 +78,29 @@ def resolve_llm_config() -> dict[str, Any]:
             r_base = str(raw.get("base_url") or "").strip()
             r_model = str(raw.get("text_model") or raw.get("model") or "").strip()
             if _is_valid_key(r_key) and r_base and r_model:
-                return {
+                _add({
                     "ready": True,
                     "source": "repo_api_config",
                     "source_label": "仓库默认文本模型",
                     "base_url": r_base.rstrip("/"),
                     "model": r_model,
                     "api_key": r_key,
-                }
+                })
         except Exception:
             pass
 
+    return cands
+
+
+def resolve_llm_config() -> dict[str, Any]:
+    """解析首选可用 LLM 配置：设置页 > 仓库 steps/03_ocr/api_config.json > none。"""
+    cands = resolve_llm_candidates()
+    if cands:
+        return cands[0]
+    cfg = cfgmod.load()
+    llm = cfg.get("llm") or {}
+    base = str(llm.get("base_url") or "").strip()
+    model = str(llm.get("model") or "").strip()
     return {
         "ready": False,
         "source": "none",
@@ -242,42 +263,84 @@ def retrieve_context(
     return out
 
 
-def chat_completion(messages: list[dict[str, str]], *, cfg: dict[str, Any] | None = None, timeout: float = 90.0) -> str:
-    """通用 OpenAI 兼容文本对话调用（直连本机回环绕过代理，绝不打印密钥）。"""
-    c = cfg or resolve_llm_config()
-    if not c.get("ready"):
+def chat_completion(
+    messages: list[dict[str, str]],
+    *,
+    cfg: dict[str, Any] | None = None,
+    timeout: float = 90.0,
+    temperature: float = 0.3,
+    max_tokens: int | None = None,
+    disable_thinking: bool = False,
+) -> str:
+    """通用 OpenAI 兼容文本对话调用（直连本机回环绕过代理，首选失败时自动切换备用配置，绝不打印密钥）。"""
+    cands = [cfg] if (cfg and cfg.get("ready")) else []
+    for extra in resolve_llm_candidates():
+        if not any(
+            x.get("base_url") == extra.get("base_url")
+            and x.get("model") == extra.get("model")
+            and x.get("api_key") == extra.get("api_key")
+            for x in cands
+        ):
+            cands.append(extra)
+    if not cands:
         raise RuntimeError("未配置可用的 LLM API Key")
-    url = c["base_url"].rstrip("/") + "/chat/completions"
-    payload = json.dumps({
-        "model": c["model"],
-        "messages": messages,
-        "temperature": 0.3,
-    }, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {c['api_key']}",
-        },
-    )
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-        if host in ("127.0.0.1", "localhost", "::1")
-        else urllib.request.urlopen
-    )
-    with opener(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError("模型未返回有效回答")
-    msg = choices[0].get("message") or {}
-    content = str(msg.get("content") or "").strip()
-    if not content:
-        raise RuntimeError("模型返回空内容")
-    return content
+
+    last_err: Exception | None = None
+    for c in cands:
+        url = c["base_url"].rstrip("/") + "/chat/completions"
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+            if host in ("127.0.0.1", "localhost", "::1")
+            else urllib.request.urlopen
+        )
+
+        def _call(use_no_think: bool) -> dict[str, Any]:
+            body: dict[str, Any] = {
+                "model": c["model"],
+                "messages": messages,
+                "temperature": temperature,
+            }
+            if max_tokens is not None:
+                body["max_tokens"] = int(max_tokens)
+            if use_no_think:
+                body["thinking"] = {"type": "disabled"}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {c['api_key']}",
+                },
+            )
+            with opener(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            try:
+                data = _call(disable_thinking)
+            except urllib.error.HTTPError as exc:
+                if disable_thinking and exc.code in (400, 422):
+                    data = _call(False)
+                else:
+                    raise
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError("模型未返回有效回答")
+            msg = choices[0].get("message") or {}
+            content = str(msg.get("content") or "").strip()
+            if not content:
+                raise RuntimeError("模型返回空内容")
+            if cfg is not None:
+                cfg["model"] = c["model"]
+                cfg["source"] = c.get("source", cfg.get("source", ""))
+            return content
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise last_err or RuntimeError("所有 LLM 配置均调用失败")
 
 
 def _load_history() -> list[dict[str, Any]]:
