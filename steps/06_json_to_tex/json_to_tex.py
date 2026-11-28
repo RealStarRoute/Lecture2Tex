@@ -1709,22 +1709,16 @@ def main(argv=None) -> int:
         L.append(r"{\small\tableofcontents}\medskip")
         L.append("")
     L.append(r"\noindent\colorbox{yellow!20}{\parbox{\dimexpr\linewidth-2\fboxsep}{"
-             r"\small\textbf{时间戳用法：}蓝色时间标签点一下，会在原处展开"
-             r"精确秒数、来源 id 与时间质量；再点一下收起。}}")
+             r"\small\textbf{时间戳用法：}点击正文句子或句末蓝色时间戳 "
+             r"\textcolor{blue!55!black}{\scriptsize[mm:ss]}，即可精准跳转至对应视频时刻。}}")
     L.append("")
     for seg, body in bodies:
         sec = seg.get("_section") or {}
-        _chip = section_time_line(sec) if sec else ""
-        if _chip:
-            # 时间条放在模型写的 \section{…} **下面**：放在前面时，它排在上一节
-            # 末尾，读起来像上一节的时间（data/1 旧稿每节都这样）。
-            body = place_after_heading(body, _chip)
+        if sec and sec.get("id") is not None:
+            # 保留不可见 hypertarget，供 --mark-mode=link 内部跳转；不再在节首/节末输出蓝框时间戳
+            body = place_after_heading(body, r"\hypertarget{tsline-%s}{}" % sec.get("id"))
         L.append(body)
         L.append("")
-        _anchors = block_anchor_line(sec) if sec else ""
-        if _anchors:
-            L.append(_anchors)
-            L.append("")
     L.append(r"\end{document}")
     src = "\n".join(L) + "\n"
     out.parent.mkdir(parents=True, exist_ok=True)

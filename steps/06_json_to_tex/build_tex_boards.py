@@ -791,7 +791,11 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     if kind == "speech":
         if asr_mode == "comment":
             return "\n".join("% " + line for line in text.splitlines())
-        return r"\begin{quote}\small %s\end{quote}" % fix_glyphs(_esc_flat(text))
+        inner = fix_glyphs(_esc_flat(text))
+        _st = b.get("t")
+        if isinstance(_st, (int, float)):
+            inner = r"\tsmarkcopy{%s}{%s}" % (fmt_clock(_st), inner)
+        return r"\begin{quote}\small %s\end{quote}" % inner
     if kind == "example":
         return r"\paragraph{例}\quad %s" % ocrmix_to_tex(text)
     if kind == "figure":
@@ -804,11 +808,7 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
         cap = ocrmix_to_tex(text) if text else ""
         _ft = b.get("t")
         if isinstance(_ft, (int, float)):
-            _span = b.get("t_span") or [_ft, _ft]
-            cap = (cap + " " + tstamp(
-                fmt_clock(_ft),
-                "图 · %s · %s" % (fmt_span(_span[0], _span[1]),
-                                 b.get("t_source") or b.get("time_quality") or "?")))
+            cap = r"\tsmarkcopy{%s}{%s}" % (fmt_clock(_ft), cap or "图")
         out = [r"\begin{center}",
                r"\includegraphics[width=.78\linewidth,height=.42\textheight,"
                r"keepaspectratio]{%s}" % img]
@@ -992,9 +992,7 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
         L.append(r"\section*{%s.\quad %s\quad\small\normalfont t=%.0f--%.0fs}"
                  % (_esc_text(str(sid)), ocrmix_to_tex(fix_glyphs(str(sec.get("title") or ""))),
                     t0, t1))
-        _time_line = section_time_line(sec)
-        if _time_line:
-            L.append(_time_line)
+        L.append(r"\hypertarget{tsline-%s}{}" % sid)
         blocks = sec.get("blocks") or []
         if not blocks:
             L.append(r"\textit{\small\color{gray}（本节无互证块）}")
@@ -1012,11 +1010,11 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
             bt = b.get("t")
             stamp = "?" if bt is None else "%.1f" % float(bt)
             L.append("%% src=%s t=%s quality=%s" % (src, stamp, q))
+            if (isinstance(bt, (int, float))
+                    and str(b.get("kind") or "") in ("text", "speech")
+                    and not body.lstrip().startswith(("\\", "%"))):
+                body = r"\tsmarkcopy{%s}{%s}" % (fmt_clock(bt), body)
             L.append(body)
-            L.append("")
-        _anchors = block_anchor_line(sec)
-        if _anchors:
-            L.append(_anchors)
             L.append("")
     # 记号速查：同一份笔记里记号混用（lim / limsup、Cauchy 大小写）是
     # 「每节独立生成、看不到全局」造成的，素材稿先把它列出来供核对。

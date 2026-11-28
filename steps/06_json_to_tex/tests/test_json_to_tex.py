@@ -77,11 +77,13 @@ class FuseInputTest(unittest.TestCase):
                 rc = J.main([str(root), "--no-llm"])
             self.assertEqual(rc, 0)
             tex = (root / "notes.tex").read_text(encoding="utf-8")
-            self.assertIn(r"\usepackage{ocgx2}", tex)
-            self.assertIn(r"\tstamp", tex)
-            self.assertIn("映射的定义", tex)
-            self.assertIn("pictures/fig_0007.png", tex)
-            self.assertIn("时间锚点", tex)
+            body = tex.split(r"\begin{document}", 1)[1]
+            self.assertIn(r"\tsmarkcopy{", body)
+            self.assertIn("映射的定义", body)
+            self.assertIn("pictures/fig_0007.png", body)
+            # 节末蓝框时间锚点已移除，只保留句末可点击时间戳
+            self.assertNotIn("时间锚点", body)
+            self.assertNotIn(r"\tstamp{", body)
 
     def test_show_prompt_from_fuse(self):
         with tempfile.TemporaryDirectory() as td:
