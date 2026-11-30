@@ -283,7 +283,7 @@ def retry(conn, owner_id: str, jid: str) -> int | None:
     conn.execute(
         "UPDATE jobs SET status='queued', stage='queued', progress=0, eta=0,"
         " pipeline_step='', attempt=?, worker_id=NULL, lease_until=NULL,"
-        " cancel_requested=0, error_code='', error='', finished_at=NULL"
+        " cancel_requested=0, error_code='', error='', started_at=NULL, finished_at=NULL"
         " WHERE id=?", (new_attempt, jid))
     append_event(conn, jid, new_attempt, "status",
                  {"status": "queued", "retry_of": row["attempt"]})

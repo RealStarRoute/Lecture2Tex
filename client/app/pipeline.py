@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+
+from . import config as cfgmod
 
 #: 仓库根目录（client/ 的上一级）
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -50,7 +53,9 @@ class PipelineError(RuntimeError):
 
 def available() -> tuple[bool, str]:
     if not RUN_SH.is_file():
-        return False, f"找不到主流水线 {RUN_SH}（webui 需放在 Lecture2Tex 仓库里）"
+        return False, f"找不到主流水线 {RUN_SH}，请从完整 Lecture2TeX 仓库启动客户端"
+    if os.name == "nt" and not shutil.which("wsl.exe"):
+        return False, "完整讲义需要 WSL Linux 环境，当前找不到 wsl.exe"
     return True, str(RUN_SH)
 
 
@@ -150,20 +155,38 @@ def _artifact_hashes(work: Path, completed: int) -> dict[str, str]:
     return out
 
 
+def _required_artifacts(work: Path, step: int) -> tuple[str, ...]:
+    if step in (3, 4):
+        try:
+            boards = json.loads((work / "boards.json").read_text(encoding="utf-8"))
+            if boards.get("boards") == []:
+                return ()
+        except (OSError, ValueError, AttributeError):
+            pass
+    return _STAGE_ARTIFACTS[step]
+
+
 def _manifest_matches(manifest: dict, media: Path | str | None,
                       params: dict | None, work: Path | None = None) -> bool:
-    if _media_fp(media) != manifest.get("video"):
+    if not isinstance(manifest, dict) or _media_fp(media) != manifest.get("video"):
         return False
     old = manifest.get("params") or {}
     p = params or {}
     for k in ("mode", "backend"):
         if old.get(k) != p.get(k):
             return False
-    if work is not None and manifest.get("hashes"):
-        for rel, digest in manifest["hashes"].items():
-            f = work / rel
-            if not f.is_file() or _sha256(f) != digest:
+    if work is not None:
+        try:
+            completed = int(manifest.get("completed_steps") or 0)
+            hashes = manifest.get("hashes")
+            if not 0 <= completed <= len(_STAGE_ARTIFACTS) or not isinstance(hashes, dict):
                 return False
+            for step in range(1, completed + 1):
+                for rel in _required_artifacts(work, step):
+                    if rel not in hashes or _sha256(work / rel) != hashes[rel]:
+                        return False
+        except (OSError, TypeError, ValueError):
+            return False
     return True
 
 
@@ -182,14 +205,22 @@ def record_stage(work: Path, media: Path | str | None, params: dict | None,
                 old = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 old = {}
-        completed = max(int(old.get("completed_steps") or 0), int(completed_steps))
-        path.write_text(json.dumps({
+        previous = int(old.get("completed_steps") or 0) if _manifest_matches(old, media, params, work) else 0
+        target = min(max(previous, completed_steps), len(_STAGE_ARTIFACTS))
+        completed = 0
+        for step in range(1, target + 1):
+            if any(not (work / rel).is_file() for rel in _required_artifacts(work, step)):
+                break
+            completed = step
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps({
             "video": _media_fp(media),
             "params": {k: (params or {}).get(k) for k in ("mode", "backend")},
             "completed_steps": completed,
             "hashes": _artifact_hashes(work, completed),
             "updated": time.time(),
         }, ensure_ascii=False, indent=1), encoding="utf-8")
+        temp.replace(path)
     except OSError:
         pass
 
@@ -230,6 +261,56 @@ def reuse_skip(work: Path, media: Path | str | None = None,
 
 
 
+def _wsl_unc(path: str) -> tuple[str, str] | None:
+    drive, tail = ntpath.splitdrive(path)
+    parts = drive.replace("\\", "/").strip("/").split("/")
+    if len(parts) == 2 and parts[0].lower() in ("wsl.localhost", "wsl$"):
+        return parts[1], tail.replace("\\", "/") or "/"
+    return None
+
+
+def _wsl_prefix(repo: Path) -> list[str]:
+    repo_unc = _wsl_unc(str(repo))
+    distro = repo_unc[0] if repo_unc else os.environ.get("LECTURE_PIPELINE_WSL_DISTRO", "").strip()
+    return ["wsl.exe", *(["-d", distro] if distro else []), "--exec"]
+
+
+def _wsl_path(path: Path, prefix: list[str]) -> str:
+    unc = _wsl_unc(str(path))
+    if unc:
+        if "-d" not in prefix or prefix[2].casefold() != unc[0].casefold():
+            raise PipelineError("讲义仓库、输入视频和输出目录必须能由同一个 WSL 发行版访问")
+        return unc[1]
+    try:
+        result = subprocess.run([*prefix, "wslpath", "-a", "-u", str(path)],
+                                capture_output=True, timeout=15, check=True)
+        return result.stdout.decode("utf-8").rstrip("\r\n")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise PipelineError(f"无法在 WSL 中访问路径：{path}") from exc
+
+
+def _wsl_unavailable(prefix: list[str]) -> bool:
+    try:
+        probe = subprocess.run([*prefix, "/bin/true"], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=4,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return probe.returncode != 0
+
+
+def _wsl_environment(env: dict[str, str]) -> None:
+    # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
+    names = ("SKIP", "START_LLM", "SERIAL_CAPTURE_ASR", "ASR_CHUNK_SECONDS",
+             "ASR_BACKEND", "ASR_DEVICE", "ASR_MODEL",
+             "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL")
+    entries = [entry for entry in env.get("WSLENV", "").split(":")
+               if entry and entry.split("/")[0] not in names]
+    entries.extend(name + "/u" for name in names if name in env)
+    env["WSLENV"] = ":".join(entries)
+
+
+
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
               keep_llm: bool = False, skip: str | None = None) -> Path:
     """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
@@ -241,8 +322,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if not ok:
         raise PipelineError(why)
     media = Path(media_path).resolve()
-    name = _link_video(media, work)
-    cmd = ["bash", str(RUN_SH), str(work), name]
     env = dict(os.environ)
     if skip:
         env["SKIP"] = skip
@@ -254,18 +333,65 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             env["LD_LIBRARY_PATH"] = orig
         else:
             env.pop("LD_LIBRARY_PATH", None)
+    windows = os.name == "nt"
+    if windows or env.get("WSL_DISTRO_NAME"):
+        env.setdefault("SERIAL_CAPTURE_ASR", "1")
+        env.setdefault("ASR_CHUNK_SECONDS", "300")
+    if backend == "api":
+        cfg = cfgmod.load()
+        source = cfgmod.notes_api_source(cfg)
+        if source is None:
+            raise PipelineError("请在客户端设置中填写 API 地址、模型和密钥，然后重试讲义任务")
+        if source == "settings":
+            llm = cfgmod.llm_settings(cfg)
+            env.update(DEEPSEEK_API_KEY=llm["api_key"].strip(),
+                       DEEPSEEK_BASE_URL=llm["base_url"].strip(),
+                       DEEPSEEK_MODEL=llm["model"].strip())
+    if windows:
+        prefix = _wsl_prefix(REPO)
+        launcher = REPO / "client" / "scripts" / "run_notes_wsl.sh"
+        cmd = [*prefix, "setsid", "--wait", "bash", _wsl_path(launcher, prefix),
+               _wsl_path(RUN_SH, prefix), _wsl_path(work.resolve(), prefix),
+               _wsl_path(media, prefix)]
+    else:
+        name = _link_video(media, work)
+        cmd = ["bash", str(RUN_SH), str(work), name]
+    cmd.append("--OCRlocal" if backend == "local" else "--OCRapi")
     if backend == "local":
-        cmd.append("--OCRlocal")          # ③ 本地 OCR，⑥ 跟着用本地 llama-server
         env.setdefault("START_LLM", "1")
-        if keep_llm:
+        if keep_llm and not windows:
             # 后面紧接着用本地模型做总结：别让 run.sh 关掉 ⑥ 的 llama-server，省一次
             # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
             env["KEEP_LLM"] = "1"
-    on_log("运行主流水线" + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
+    if windows:
+        _wsl_environment(env)
+    on_log(("通过 WSL 运行主流水线" if windows else "运行主流水线") + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
            + " ".join(cmd[1:]))
-    proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1,
-                            start_new_session=True)
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                encoding="utf-8", errors="replace",
+                                start_new_session=not windows,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        raise PipelineError(f"无法启动讲义流水线：{exc}") from exc
+    wsl_pid = None
+
+    def stop_group(sig):
+        if windows:
+            if wsl_pid is None:
+                return
+            try:
+                subprocess.run([*prefix, "kill", f"-{int(sig)}", "--", f"-{wsl_pid}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+            except (OSError, subprocess.TimeoutExpired):
+                on_log("无法向 WSL 流水线发送取消信号")
+        else:
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
 
     def watch():
         # 流水线一步可以几分钟不出声（日志写进 work/logs/），不能等下一行输出才看取消
@@ -273,22 +399,35 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             if cancel.wait(1.0):
                 if proc.poll() is None:
                     on_log("取消：通知流水线退出（会关掉它拉起的 llama-server）…")
-                    os.killpg(proc.pid, signal.SIGINT)
+                    if windows and wsl_pid is None:
+                        time.sleep(0.1)
+                        continue
+                    stop_group(signal.SIGINT)
                     try:
                         proc.wait(timeout=60)
                     except subprocess.TimeoutExpired:
-                        os.killpg(proc.pid, signal.SIGKILL)
+                        stop_group(9)
                 return
 
     llm_pid = 0
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
+    wsl_connection_lost = False
+    last_stage = ""
     for raw in proc.stdout:
-        line = _ANSI_RE.sub("", raw.rstrip("\n"))
+        # wsl.exe 的宿主错误可能使用 UTF-16，去掉空字符以识别错误码。
+        line = _ANSI_RE.sub("", raw.replace("\0", "").rstrip("\n"))
+        if windows and "Wsl/Service/" in line:
+            wsl_connection_lost = True
         if not line.strip():
+            continue
+        match = re.fullmatch(r"LECTURE_WSL_PID=(\d+)", line)
+        if windows and match:
+            wsl_pid = int(match.group(1))
             continue
         m = _STAGE_RE.search(line)
         if m:
+            last_stage = f"{m.group(1)}/7 {m.group(2)}"
             on_stage(int(m.group(1)), m.group(2))
         m = _LLM_PID_RE.search(line)
         if m:
@@ -296,7 +435,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         on_log(line)
     rc = proc.wait()
     watcher.join(timeout=5)
-    if llm_pid and env.get("KEEP_LLM") == "1":
+    if not windows and llm_pid and env.get("KEEP_LLM") == "1":
         if cancel.is_set() or rc != 0:
             _kill_pid(llm_pid)
         else:
@@ -305,8 +444,18 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         from .transcribe import CancelledError
         raise CancelledError("已取消")
     pdf = work / RESULT_FILES["notes.pdf"]
+    if rc in (-signal.SIGTERM, 128 + signal.SIGTERM) or (windows and rc == signal.SIGTERM):
+        raise PipelineError(f"讲义流水线被系统终止（SIGTERM），可从已完成阶段继续。日志：{work}/logs/")
+    if rc in (-9, 137) or (windows and rc == 9):
+        raise PipelineError(f"讲义流水线进程被强制停止（SIGKILL），请检查内存用量后重试。日志：{work}/logs/")
+    if windows and rc and (wsl_connection_lost or (rc == 1 and _wsl_unavailable(prefix))):
+        stage = f"（{last_stage}）" if last_stage else ""
+        raise PipelineError(f"Windows 与 WSL 的连接中断{stage}。WSL 恢复后可重试原任务。")
+    if rc == 127 and windows and wsl_pid is None:
+        raise PipelineError("WSL 无法启动讲义流水线，请确认发行版已安装 bash 和 util-linux，且能读取仓库、视频及输出目录")
     if rc != 0:
-        raise PipelineError(f"主流水线退出码 {rc}，详见上方日志与 {work}/logs/")
+        stage = f"（{last_stage}）" if last_stage else ""
+        raise PipelineError(f"主流水线退出码 {rc}{stage}，日志目录：{work}/logs/")
     if not pdf.exists():
         raise PipelineError(f"流水线跑完但没有生成 PDF，详见 {work}/logs/tex_to_pdf.log")
     return pdf

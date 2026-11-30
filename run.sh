@@ -213,6 +213,22 @@ PY_SNIPPET
 mkdir -p "$V/logs"
 echo "环境: PY=$PY"
 
+_wait_parallel_step() {
+  local label="$1" pid="$2" log="$3" tail_lines="$4" rc=0
+  if [ -n "$pid" ]; then
+    if wait "$pid"; then
+      echo "  $label 完成"
+    else
+      rc=$?
+      echo "  $label 失败（退出码 $rc），日志：$log" >&2
+      tail -8 "$log" >&2 || true
+      return "$rc"
+    fi
+    tail -n "$tail_lines" "$log"
+  fi
+  return 0
+}
+
 # ── ① 整板采集：视频 → boards/ + boards.json ──────────────────────────
 if ! skip 1; then
   say "1/7 整板采集"
@@ -231,6 +247,10 @@ if ! skip 1; then
         > "$V/logs/wholeboard_capture.log" 2>&1 &
   fi
   CAPTURE_PID=$!
+  if [[ "${SERIAL_CAPTURE_ASR:-0}" == "1" ]]; then
+    _wait_parallel_step "整板采集" "$CAPTURE_PID" "$V/logs/wholeboard_capture.log" 8 || exit $?
+    unset CAPTURE_PID
+  fi
 fi
 
 # ── ② ASR 转写 ────────────────────────────────────────────────────────
@@ -239,30 +259,14 @@ if ! skip 2 && [[ "$ASR_BACKEND" == "whisper" ]]; then
   say "2/7 ASR 转写"
   "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
       --language zh --model "$ASR_MODEL" --beam-size 5 "${VAD_ARG[@]}" \
+      --chunk-seconds "${ASR_CHUNK_SECONDS:-0}" \
       --hotwords "$HOTWORDS" \
       --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
       > "$V/logs/asr.log" 2>&1 &
   ASR_PID=$!
 fi
 
-# 整板采集和 ASR 只依赖输入视频，因此并行运行；在进入 OCR 前统一等待。
-# 两个 wait 都放在条件分支中，避免 set -e 让第一个失败直接跳过另一个任务。
-_wait_parallel_step() {
-  local label="$1" pid="$2" log="$3" tail_lines="$4" rc=0
-  if [ -n "$pid" ]; then
-    if wait "$pid"; then
-      echo "  $label 完成"
-    else
-      rc=$?
-      echo "  $label 失败（退出码 $rc），日志：$log" >&2
-      tail -8 "$log" >&2 || true
-      return "$rc"
-    fi
-    tail -n "$tail_lines" "$log"
-  fi
-  return 0
-}
-
+# 默认并行时先收齐两个子进程的退出状态，再决定是否进入 OCR。
 _capture_rc=0
 _wait_parallel_step "整板采集" "${CAPTURE_PID:-}" "$V/logs/wholeboard_capture.log" 8 || _capture_rc=$?
 _asr_rc=0

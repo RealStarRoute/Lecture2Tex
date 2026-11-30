@@ -65,6 +65,7 @@ class BrowserRefreshTest(unittest.TestCase):
         page.fill("#password", "BrowserPass123!")
         page.click("#submit")
         page.wait_for_url(base + "/", timeout=5000)
+        page.goto(base + "/#/workspace")
         r = page.request.post(base + "/api/jobs", data={
             "path": str(self.media), "mode": "notes",
             "backend": "local", "title": "browser-queue-job"})

@@ -157,7 +157,6 @@ def execute(conn, job: dict, worker_id: str | None = None,
 # ---------------------------------------------------------------- 讲义流水线 --
 def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     cfg = cfgmod.load()
-    llm_cfg = cfgmod.llm_settings(cfg)
     work = (cfgmod.outputs_dir(cfg) / job["id"] / "work")
     work.mkdir(parents=True, exist_ok=True)
     backend = params.get("backend") or "local"
@@ -177,13 +176,21 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
         pdf = pipeline.run_notes(job["media_path"], work, backend,
                                  ex.cancel_event, ex.log, on_stage, skip=skip)
         pipeline.record_stage(work, job["media_path"], params, 7)
-    ex.beat(stage="done", progress=1.0)
     ex.log(f"讲义已生成：{pdf}")
+    if params.get("summarize"):
+        transcript = pipeline.transcript_from_asr(work)
+        if transcript is not None:
+            ex.log("复用讲义流水线转写生成总结")
+        else:
+            ex.log("流水线没有可用的 asr.json，改用本地 whisper 转写", "warn")
+        return _exec_summary(ex, job, params, transcript=transcript)
+    ex.beat(stage="done", progress=1.0)
     return "succeeded", ""
 
 
 # ------------------------------------------------------------ 转写 + 总结 --
-def _exec_summary(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
+def _exec_summary(ex: Execution, job: dict, params: dict,
+                  transcript: dict | None = None) -> tuple[str, str]:
     cfg = cfgmod.load()
     asr_cfg = cfg["asr"]
     llm_cfg = cfgmod.llm_settings(cfg)
@@ -196,27 +203,17 @@ def _exec_summary(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
 
     wav = out / "audio.wav"
     tj = out / "transcript.json"
-    # 1) 抽音频（断点续传：已有 audio.wav 就跳过）
-    if not (wav.exists() and wav.stat().st_size > 44):
-        ex.stage("extracting")
-        transcribe.extract_audio(job["media_path"], wav, on_log=ex.log)
-    ex.beat(stage="extracting", progress=1.0)
-    # 2) 本地转写
-    if tj.exists() and tj.stat().st_size > 2:
+    if transcript is not None:
+        tj.write_text(json.dumps(transcript, ensure_ascii=False, indent=1), "utf-8")
+    elif tj.exists() and tj.stat().st_size > 2:
         ex.log("transcript.json 已存在，跳过转写（断点续传）")
         transcript = json.loads(tj.read_text(encoding="utf-8"))
     else:
+        if not (wav.exists() and wav.stat().st_size > 44):
+            ex.stage("extracting")
+            transcribe.extract_audio(job["media_path"], wav, on_log=ex.log)
+        ex.beat(stage="extracting", progress=1.0)
         ex.stage("transcribing", 0.0)
-        last = {"p": 0.0, "t": time.time()}
-
-        def on_prog(p):
-            ex.beat(progress=max(0, min(p, 1.0)) * 0.95)
-            now_t = time.time()
-            if p - last["p"] >= 0.02:
-                rate = (p - last["p"]) / max(now_t - last["t"], 1e-6)
-                ex.beat(eta=(1 - p) / max(rate, 1e-9))
-                last["p"], last["t"] = p, now_t
-
         try:
             transcript = transcribe.transcribe(wav, asr_cfg, lang,
                                                cancel=ex.cancel_event,

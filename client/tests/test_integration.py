@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -60,6 +60,33 @@ class AudioOnlyTest(unittest.TestCase):
 
 
 class PipelineHelpersTest(unittest.TestCase):
+    def test_wsl_unc_paths_preserve_distro_and_unicode_filename(self):
+        repo = PureWindowsPath("//wsl.localhost/Ubuntu/home/test/Lecture2TeX")
+        prefix = pipeline._wsl_prefix(repo)
+        self.assertEqual(prefix, ["wsl.exe", "-d", "Ubuntu", "--exec"])
+        media = PureWindowsPath("//wsl$/ubuntu/home/test/讲课 视频 (2).ts")
+        self.assertEqual(pipeline._wsl_path(media, prefix), "/home/test/讲课 视频 (2).ts")
+        other_distro = PureWindowsPath("//wsl.localhost/Debian/home/test/video.ts")
+        with self.assertRaisesRegex(pipeline.PipelineError, "同一个 WSL"):
+            pipeline._wsl_path(other_distro, prefix)
+
+    def test_wsl_connection_probe_detects_host_failure(self):
+        prefix = ["wsl.exe", "-d", "Ubuntu", "--exec"]
+        with patch.object(pipeline.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            self.assertTrue(pipeline._wsl_unavailable(prefix))
+            self.assertEqual(run.call_args.args[0], [*prefix, "/bin/true"])
+            run.return_value.returncode = 0
+            self.assertFalse(pipeline._wsl_unavailable(prefix))
+            run.side_effect = pipeline.subprocess.TimeoutExpired(prefix, 4)
+            self.assertTrue(pipeline._wsl_unavailable(prefix))
+
+    def test_wsl_environment_exports_retry_and_model_options(self):
+        env = {"WSLENV": "X/p:SKIP/w", "SKIP": "1,2", "SERIAL_CAPTURE_ASR": "1",
+               "ASR_CHUNK_SECONDS": "300", "DEEPSEEK_MODEL": "fixture"}
+        pipeline._wsl_environment(env)
+        self.assertEqual(env["WSLENV"], "X/p:SKIP/u:SERIAL_CAPTURE_ASR/u:ASR_CHUNK_SECONDS/u:DEEPSEEK_MODEL/u")
+
     def test_stage_line_from_run_sh(self):
         # run.sh 的 say()：printf '\n\033[1m═══ %s ═══\033[0m\n'
         line = pipeline._ANSI_RE.sub("", "\x1b[1m═══ 3/7 板级 OCR · 首轮（给 ASR 当上下文） ═══\x1b[0m")
@@ -265,21 +292,22 @@ class DefaultToAPITest(unittest.TestCase):
     def test_default_is_auto(self):
         self.assertEqual(cfgmod.DEFAULTS["llm"]["provider"], "auto")
 
-    def test_notes_backend_follows_api_config(self):
-        import os
-        from unittest import mock
+    def test_notes_api_prefers_dedicated_config_then_client_settings(self):
+        cfg = self._cfg("api", "fixture-key")
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "api_config.json"
-            with mock.patch.object(cfgmod, "NOTES_API_CONFIG", p), \
-                    mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
-                self.assertEqual(cfgmod.default_backend(), "local")      # 文件不存在
+            with patch.object(cfgmod, "NOTES_API_CONFIG", p), \
+                    patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+                self.assertEqual(cfgmod.notes_api_source(cfg), "settings")
+                self.assertEqual(cfgmod.default_backend(cfg), "api")
+                self.assertIsNone(cfgmod.notes_api_source(self._cfg("local", "fixture-key")))
+                self.assertIsNone(cfgmod.notes_api_source(self._cfg("auto", "")))
                 p.write_text(json.dumps({"api_key": ""}), encoding="utf-8")
-                self.assertEqual(cfgmod.default_backend(), "local")      # 空 key
-                p.write_text(json.dumps({"api_key": "k"}), encoding="utf-8")
-                self.assertEqual(cfgmod.default_backend(), "api")
-            with mock.patch.object(cfgmod, "NOTES_API_CONFIG", Path(td) / "none.json"), \
-                    mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}):
-                self.assertEqual(cfgmod.default_backend(), "api")        # 环境变量也算
+                self.assertEqual(cfgmod.notes_api_source(cfg), "settings")
+                p.write_text(json.dumps({"api_key": "dedicated-key"}), encoding="utf-8")
+                self.assertEqual(cfgmod.notes_api_source(cfg), "pipeline")
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "dedicated-key"}):
+                self.assertEqual(cfgmod.notes_api_source(cfg), "pipeline")
 
     def test_system_info_never_leaks_notes_key(self):
         info = server.api_system(cfgmod.load()) if hasattr(server, "api_system") else None

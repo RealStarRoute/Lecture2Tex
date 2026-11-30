@@ -2,8 +2,11 @@
 
     cd steps/01_wholeboard_capture && python -m unittest test_boardscan
 """
+import json
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -17,6 +20,29 @@ def edge_track(n, lines, H=240, val=60):
         for y in lines(i):
             e[i, max(0, y - 1):y + 2] = val
     return e
+
+
+class CalibrationTest(unittest.TestCase):
+    def test_video_without_boards_produces_empty_manifest(self):
+        cap = Mock()
+        cap.get.side_effect = lambda prop: 30 if prop == B.cv2.CAP_PROP_FRAME_COUNT else 10
+        cap.read.return_value = (True, np.zeros((32, 48, 3), np.uint8))
+        detector = Mock()
+        detector.detect.return_value = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("boardloc.load_detector", return_value=detector), \
+                patch.object(B.cv2, "VideoCapture", return_value=cap):
+            self.assertEqual(B.main(["oral.mp4", "--outdir", tmp]), 0)
+            manifest = json.loads((Path(tmp) / "boards.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest, {"video": "oral.mp4", "boards": []})
+
+    def test_unreadable_video_fails_calibration(self):
+        cap = Mock()
+        cap.get.return_value = 0
+        cap.read.return_value = (False, None)
+        with patch.object(B.cv2, "VideoCapture", return_value=cap):
+            with self.assertRaisesRegex(SystemExit, "无法读取视频帧"):
+                B.calibrate("broken.mp4", Mock())
 
 
 class LayoutTest(unittest.TestCase):

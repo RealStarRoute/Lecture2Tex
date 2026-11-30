@@ -8,6 +8,6 @@
 
 生成纯语音总结需要 FFmpeg、已下载的 faster-whisper 模型，以及可用的总结模型配置。在设置中填写 ASR 模型目录。考点提取需要 Poppler 的 pdftotext 和 pdftoppm。Windows 提取工具缺失中文字符映射时，会尝试使用 WSL 中的 Poppler。已生成的讲义和视频可以离线阅读。
 
-便携包提供阅读、考点导入和纯语音总结。完整讲义生成还需要完整仓库及对应的 Bash、模型和流水线运行环境。维护者可运行 python client/build_package.py 输出路径 生成 ZIP；课程数据、配置和密钥不会打包。更新时解压新版本并继续使用原讲义库目录。
+便携包提供阅读、考点导入和纯语音总结。完整讲义生成需要完整仓库。Windows 客户端通过 WSL 运行讲义流水线，依赖和本地模型须在对应的 WSL 环境中就绪。完整讲义优先使用现有流水线 API 配置，其次使用客户端设置中保存的 API 地址、模型和密钥。板书识别需要所选模型支持图片输入。从 Windows 盘上的仓库启动时，默认使用系统默认的 WSL 发行版，可用 `LECTURE_PIPELINE_WSL_DISTRO` 指定。维护者可运行 python client/build_package.py 输出路径 生成 ZIP；课程数据、配置和密钥不会打包。更新时解压新版本并继续使用原讲义库目录。
 
 服务器部署和旧版运行数据迁移见 [服务说明](SERVICE.md)。

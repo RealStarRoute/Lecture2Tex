@@ -113,20 +113,27 @@ def llm_settings(cfg: dict) -> dict:
 NOTES_API_CONFIG = ROOT.parent / "steps" / "03_ocr" / "api_config.json"
 
 
-def notes_api_available() -> bool:
-    """讲义流水线能不能走云端：api_config.json 或 DEEPSEEK_API_KEY 里有 key。只答有没有，不读出 key。"""
+def notes_api_source(cfg: dict) -> str | None:
+    """按优先级查找讲义 API 配置来源。"""
     if os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        return True
+        return "pipeline"
     try:
-        return bool(str(json.loads(NOTES_API_CONFIG.read_text(encoding="utf-8"))
-                        .get("api_key") or "").strip())
+        dedicated = json.loads(NOTES_API_CONFIG.read_text(encoding="utf-8"))
+        if str(dedicated.get("api_key") or "").strip():
+            return "pipeline"
     except (OSError, ValueError, AttributeError):
-        return False
+        pass
+
+    llm = llm_settings(cfg)
+    if llm["provider"] == "api" and all(
+        str(llm.get(field) or "").strip() for field in ("api_key", "base_url", "model")
+    ):
+        return "settings"
+    return None
 
 
-def default_backend() -> str:
-    """讲义流水线默认后端：能连 API 就 api，否则 local。"""
-    return "api" if notes_api_available() else "local"
+def default_backend(cfg: dict) -> str:
+    return "api" if notes_api_source(cfg) else "local"
 
 
 def outputs_dir(cfg: dict) -> Path:

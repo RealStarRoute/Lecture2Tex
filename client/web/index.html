@@ -66,10 +66,10 @@
           </select>
         </div>
         <div id="backendBox" style="display:none">
-          <label>讲义识别/写稿</label>
-          <select id="backend">
-            <option value="api">云端 API（steps/03_ocr/api_config.json）</option>
-            <option value="local">本地模型（全离线）</option>
+          <label for="backend">讲义处理方式</label>
+          <select id="backend" aria-describedby="notesBackendStatus" onchange="syncNotesBackend(true)">
+            <option value="api">云端 API</option>
+            <option value="local">本地模型</option>
           </select>
         </div>
         <div>
@@ -90,6 +90,10 @@
             <option value="lecture_tech">技术讲座</option>
           </select>
         </div>
+      </div>
+      <div class="notes-backend-status" id="notesBackendInfo" hidden>
+        <span id="notesBackendStatus" aria-live="polite"></span>
+        <button id="notesApiSettings" type="button" onclick="openSettings()">API 设置</button>
       </div>
       <p class="sub" id="summaryInputHint">只提取音轨并总结语音转写，不分析画面、字幕轨或板书。</p>
       <label id="sumBox" style="display:none"><input type="checkbox" id="alsoSum" style="width:auto;margin-right:6px" onchange="syncMode()">讲义完成后再生成一份总结（用流水线的转写，不重复识别）</label>

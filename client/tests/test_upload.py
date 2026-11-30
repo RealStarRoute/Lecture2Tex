@@ -119,9 +119,10 @@ class UploadTest(unittest.TestCase):
         self.assertIn("音视频", r.get("error", ""))
 
     def test_over_limit_rejected(self):
-        payload = b"A" * 600_000                  # 超过 500 KB 上限
-        st, r = self._req("POST", "/api/upload", body=_multipart([("file", "big.mp4", payload)]))
+        # 服务端仅凭请求头就能拒绝。只发请求头，避免发送正文时与服务端关闭连接竞争。
+        st, r = self._req("POST", "/api/upload", headers={"Content-Length": "600000"})
         self.assertEqual(st, 413)
+        self.assertIn("超过上传上限", r["error"])
 
     def test_no_part_files_left_behind(self):
         # 前面无论成败，上传目录里都不该留半截 .part / 隐藏临时文件

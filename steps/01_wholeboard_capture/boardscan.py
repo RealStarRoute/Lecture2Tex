@@ -43,7 +43,7 @@ EDGE_SEGS = 8
 
 
 # ───────────────────────────────────────────────────────────── 1. 校准
-def calibrate(video: str, det, k: int = 12) -> dict:
+def calibrate(video: str, det, k: int = 12) -> dict | None:
     """检测器在 k 帧上投票 → 板面颜色（Lab 中位数/MAD）+ ROI 矩形（原图坐标）。"""
     cap = cv2.VideoCapture(video)
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -55,6 +55,8 @@ def calibrate(video: str, det, k: int = 12) -> dict:
         if ok:
             frames.append(f)
     cap.release()
+    if not frames:
+        raise SystemExit("校准失败：无法读取视频帧")
     H, W = frames[0].shape[:2]
     votes = np.zeros((H, W), np.int32)
     pix = []
@@ -75,7 +77,9 @@ def calibrate(video: str, det, k: int = 12) -> dict:
         if len(sel):
             pix.append(sel[::40])
     if not pix:
-        raise SystemExit("校准失败：抽样帧里没检出板面")
+        if not votes.any():
+            return None
+        raise SystemExit("校准失败：检出板面但没有可用的颜色样本")
     P = np.concatenate(pix).astype(np.float32)
     med = np.median(P, 0)
     mad = np.median(np.abs(P - med), 0) * 1.4826
@@ -1370,6 +1374,10 @@ def main(argv=None) -> int:
         deliver(args.video, cal, sc, out, det)
         return 0
     cal = calibrate(args.video, det)
+    if cal is None:
+        write_board_manifest(out, args.video, [])
+        print("[校准] 抽样帧未检出板面，交由流水线生成纯语音讲义", flush=True)
+        return 0
     t1 = time.time()
     print(f"[校准] {t1 - t0:.1f}s  ROI {cal['rois']}  Lab {np.round(cal['med'])}", flush=True)
     sc = scan(args.video, cal, args.sample_s, args.workers, det)
@@ -1451,10 +1459,14 @@ def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
                      "t_picked": float(sc["t"][v[0]]),
                      "cause": p["cause"], "cells": p["cells"], "views": len(v),
                      "rect": p["rect"], "keep": True})
-    (out / "boards.json").write_text(json.dumps(
-        {"video": video, "boards": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_board_manifest(out, video, rows)
     print(f"[分页+精修] {time.time() - t0:.1f}s  {len(rows)} 页", flush=True)
     return rows
+
+
+def write_board_manifest(out: Path, video: str, rows: list[dict]) -> None:
+    (out / "boards.json").write_text(json.dumps(
+        {"video": video, "boards": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 if __name__ == "__main__":

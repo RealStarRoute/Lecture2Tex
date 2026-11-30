@@ -44,8 +44,9 @@ import argparse
 import re
 import gc
 import os
+import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -894,6 +895,35 @@ def _audio_stream_count(path: Path) -> int | None:
         return None
 
 
+def transcribe_stream(asr: WhisperASR, path: Path, chunk_seconds: int, **options) -> Transcript:
+    """按固定时长读取解码音频，复用模型并把时间戳换回原视频时间。"""
+    import numpy as np
+
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
+               "-map", "0:a:0", "-ac", "1", "-ar", str(_SAMPLE_RATE),
+               "-f", "s16le", "pipe:1"]
+    result = Transcript(text="")
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
+        while raw := decoder.stdout.read(chunk_seconds * _SAMPLE_RATE * 2):
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
+            offset = result.duration
+            if offset:
+                print(f"[Whisper] 转写音频分段，起点 {offset:.0f}s")
+            part = asr.transcribe(samples, **options)
+            result.duration += len(samples) / _SAMPLE_RATE
+            result.segments.extend(replace(seg, start=seg.start + offset, end=seg.end + offset)
+                                   for seg in part.segments)
+            if not result.language or part.language_probability > result.language_probability:
+                result.language = part.language
+                result.language_probability = part.language_probability
+        if decoder.wait():
+            raise RuntimeError("FFmpeg 音频解码失败")
+    if not result.duration:
+        raise RuntimeError("没有可转写的音频")
+    result.text = "".join(seg.text for seg in result.segments).strip()
+    return result
+
+
 # ------------------------------------------------------------------ CLI
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
@@ -933,7 +963,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="关闭响度归一（默认开启；音频本身已经录得够响时可以关）",
     )
     ap.add_argument("--quiet", action="store_true", help="只输出纯文本")
+    ap.add_argument("--chunk-seconds", type=int, default=0,
+                    help="用 FFmpeg 流式读取音频块，限制长视频转写内存；0 表示关闭")
     args = ap.parse_args(argv)
+    if args.chunk_seconds < 0:
+        ap.error("--chunk-seconds 必须非负")
 
     path = Path(args.audio)
     if not path.exists():
@@ -949,15 +983,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     language = None if args.language.lower() == "auto" else args.language
 
+    options = dict(language=language, vad_filter=args.vad, initial_prompt=args.prompt,
+                   hotwords=args.hotwords, normalize=not args.no_normalize)
     with WhisperASR(model_size=args.model, beam_size=args.beam_size) as asr:
-        t = asr.transcribe(
-            path,
-            language=language,
-            vad_filter=args.vad,
-            initial_prompt=args.prompt,
-            hotwords=args.hotwords,
-            normalize=not args.no_normalize,
-        )
+        if args.chunk_seconds:
+            t = transcribe_stream(asr, path, args.chunk_seconds, **options)
+        else:
+            t = asr.transcribe(path, **options)
 
     if args.quiet:
         print(t.to_plain_text())

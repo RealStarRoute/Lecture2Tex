@@ -51,7 +51,12 @@ class QueueStoreTest(unittest.TestCase):
         self.assertTrue(store.cancel_requested(self.conn, jid, job["attempt"], "w1"))
         self.assertTrue(store.finish(self.conn, jid, job["attempt"], "w1", "cancelled"))
         self.assertEqual(store.retry(self.conn, "alice", jid), 2)
-        self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "queued")
+        queued = store.get_job(self.conn, "alice", jid)
+        self.assertEqual(queued["status"], "queued")
+        self.assertIsNone(queued["started_at"])
+        with mock.patch.object(store, "now", return_value=job["started_at"] + 120):
+            retried = store.claim_next(self.conn, "w2")
+        self.assertEqual(retried["started_at"], job["started_at"] + 120)
 
     def test_idempotency_returns_same_job_and_rejects_changed_body(self):
         jid1, how1 = store.create_job(self.conn, "alice", "/tmp/a.mp4",
@@ -128,11 +133,26 @@ class ReuseSkipTest(unittest.TestCase):
             self.assertEqual(worker.pipeline.reuse_skip(work),
                              "1,2,3,4,5,7")
 
+    def test_legacy_checkpoint_without_board_artifact_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            media = work / "v.mp4"
+            media.write_bytes(b"x")
+            params = {"mode": "notes", "backend": "api"}
+            path = work / worker.pipeline.MANIFEST_NAME
+            path.write_text(json.dumps({"video": worker.pipeline._media_fp(media),
+                                        "params": params, "completed_steps": 1, "hashes": {}}))
+            self.assertIsNone(worker.pipeline.reuse_skip(work, media, params))
+            worker.pipeline.record_stage(work, media, params, 1)
+            self.assertEqual(json.loads(path.read_text())["completed_steps"], 0)
+
     def test_manifest_resumes_from_completed_stage(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             media = work / "v.mp4"; media.write_bytes(b"x")
             params = {"mode": "notes", "backend": "api"}
+            for name in ("boards.json", "asr.json", "ocr.json", "pictures.json"):
+                (work / name).write_text("{}", encoding="utf-8")
             worker.pipeline.record_stage(work, media, params, 4)
             self.assertEqual(worker.pipeline.reuse_skip(work, media, params),
                              "1,2,3,4")
@@ -316,9 +336,61 @@ class QueueServerTest(unittest.TestCase):
         self.assertIn("summary.md", out["files"])
         self.assertIn("transcript.txt", out["files"])
         self.assertEqual(out["params"]["input_source"], "audio")
+        live = {"pct": 50, "speed": 1.2, "remain": 3, "text": "课堂原话"}
+        conn = store.connect(self.db)
+        try:
+            store.append_event(conn, jid, 1, "live", live)
+            conn.commit()
+        finally:
+            conn.close()
+        st, out = self._req("GET", f"/api/jobs/{jid}")
+        self.assertEqual(st, 200)
+        event = next(e for e in out["events"] if e["type"] == "live")
+        self.assertEqual({key: event[key] for key in live}, live)
 
 
 class StageResumeTest(unittest.TestCase):
+    def test_notes_summary_reuses_asr_and_exposes_both_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            self.addCleanup(conn.close)
+            jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4", {
+                "mode": "notes", "backend": "api", "summarize": True,
+                "style": "course", "extra_request": "重点整理公式",
+            })
+            outputs = Path(td) / "outputs"
+            work = outputs / jid / "work"
+            pdf = work / "build" / "notes.pdf"
+            pdf.parent.mkdir(parents=True)
+            (work / "asr.json").write_text(json.dumps({"duration": 3, "segments": [
+                {"start": 0, "end": 3, "text": "课堂原话"}
+            ]}), encoding="utf-8")
+
+            def finish_pipeline(*args, **kwargs):
+                pdf.write_bytes(b"%PDF")
+                return pdf
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir", return_value=outputs), \
+                    mock.patch.object(worker.cfgmod, "llm_settings", return_value={}), \
+                    mock.patch.object(worker.pipeline, "run_notes", side_effect=finish_pipeline), \
+                    mock.patch.object(worker.transcribe, "extract_audio") as extract, \
+                    mock.patch.object(worker.summarize, "summarize_transcript",
+                                      return_value=("课堂总结", [])) as summarize:
+                worker.main(["--db", str(db), "--once"])
+                row = store.get_job(conn, "alice", jid)
+                self.assertEqual(row["status"], "succeeded")
+                files = server._queue_view(row, full=True)["files"]
+                self.assertTrue(files["notes.pdf"])
+                self.assertTrue(files["summary.md"])
+                self.assertTrue(files["transcript.txt"])
+                result = server._queue_result(row, "summary.md")
+                self.assertEqual(result.read_text(encoding="utf-8"), "课堂总结")
+                self.assertIsNone(server._queue_result(row, "../config.json"))
+            extract.assert_not_called()
+            self.assertEqual(summarize.call_args.args[0][0]["text"], "课堂原话")
+            self.assertEqual(summarize.call_args.kwargs["extra_request"], "重点整理公式")
+
     def test_failure_at_five_resumes_from_refine(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "q.sqlite3"
@@ -334,6 +406,9 @@ class StageResumeTest(unittest.TestCase):
                     for n, label in ((1, "采集"), (2, "ASR"), (3, "OCR"),
                                      (4, "提图"), (5, "互证")):
                         on_stage(n, label)
+                        if n <= 4:
+                            artifact = worker.pipeline._STAGE_ARTIFACTS[n][0]
+                            (work / artifact).write_text("{}", encoding="utf-8")
                     raise RuntimeError("fail at refine")
                 pdf = work / "build" / "notes.pdf"
                 pdf.parent.mkdir(parents=True, exist_ok=True)

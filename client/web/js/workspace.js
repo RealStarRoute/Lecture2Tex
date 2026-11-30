@@ -19,25 +19,36 @@ function fmtDur(s){s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 
 /* ---------------- system & config ---------------- */
-let SYS_BACKEND_SET=false;  // 只在首次加载时设默认，之后不覆盖用户的手动选择
+let notesBackendChosen=false;
 async function loadSys(){
   SYS=await api('/api/system');
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
     `<span class="badge">ASR: ${SYS.asr_model||'-'}</span>`,
     `<span class="badge">LLM: ${SYS.llm_model||'-'}${SYS.llm_provider_effective==='local'?'（本地）':'（云端）'}</span>`,
-    `<span class="badge ${SYS.notes_api?'ok':''}">讲义: ${SYS.notes_api?'云端 API':'本地（未配 api_config.json）'}</span>`,
+    `<span class="badge ${SYS.notes_api?'ok':''}">讲义: ${SYS.notes_api?'云端 API':'本地模型'}</span>`,
     `<span class="badge ${SYS.has_key?'ok':'bad'}">${SYS.has_key?('🔑 '+SYS.key_masked):'⚠ 未配置 API Key'}</span>`,
   ].join('');
   $('sysline').innerHTML=badges;
   $('modelList').innerHTML=(SYS.models||[]).map(m=>`<option value="${esc(m)}">`).join('');
-  // 能连 API 就默认走 API（api_config.json 里没有 key 时退回本地并标注）
-  const be=$('backend');
-  if(be){
-    const apiOpt=be.querySelector('option[value="api"]');
-    if(apiOpt) apiOpt.textContent=SYS.notes_api
-      ?'云端 API（steps/03_ocr/api_config.json）':'云端 API（未配置 steps/03_ocr/api_config.json）';
-    if(!SYS_BACKEND_SET){be.value=SYS.default_backend||'local'; SYS_BACKEND_SET=true}
+  if(!notesBackendChosen) $('backend').value=SYS.default_backend||'local';
+  syncNotesBackend();
+}
+function syncNotesBackend(chosen=false){
+  if(chosen) notesBackendChosen=true;
+  const isNotes=$('mode').value==='notes';
+  const useApi=$('backend').value==='api';
+  $('notesBackendInfo').hidden=!isNotes;
+  $('notesApiSettings').hidden=SYS?.notes_api_source==='pipeline' && useApi;
+  const status=$('notesBackendStatus');
+  if(!useApi){
+    status.textContent='使用本地模型识别和写稿。';
+  }else if(SYS?.notes_api_source==='settings'){
+    status.textContent='自动使用设置中的 API。板书识别需要模型支持图片输入。';
+  }else if(SYS?.notes_api_source==='pipeline'){
+    status.textContent='使用已配置的讲义 API。';
+  }else{
+    status.textContent='请在设置中填写 API 地址、模型和密钥。';
   }
 }
 async function openSettings(){
@@ -317,6 +328,11 @@ async function startJob(){
   if(!p) return toast('请先选择音视频文件',false);
   $('btnStart').disabled=true;
   try{
+    if($('mode').value==='notes' && $('backend').value==='api' && SYS && !SYS.notes_api){
+      toast('请先配置讲义 API',false);
+      await openSettings();
+      return;
+    }
     const r=await api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({path:p,mode:$('mode').value,backend:$('backend').value,
                            summarize:$('mode').value==='summary'||$('alsoSum').checked,
@@ -332,6 +348,7 @@ function syncMode(){
   $('backendBox').style.display=notes?'':'none';
   $('sumBox').style.display=notes?'block':'none';
   $('summaryInputHint').hidden=notes;
+  syncNotesBackend();
   $('btnStart').textContent=notes?($('alsoSum').checked?'▶ 生成讲义并总结':'▶ 生成讲义 PDF'):'▶ 开始语音总结';
 }
 function weight(st,p,j){ // 各阶段 -> 总进度
@@ -400,8 +417,10 @@ function selectJob(id){
 async function pollDetail(){
   if(!CUR) return;
   clearTimeout(pollT);
+  const jobId=CUR;
   try{
-    const j=await api(`/api/jobs/${CUR}?after=${evNext}`);
+    const j=await api(`/api/jobs/${jobId}?after=${evNext}`);
+    if(CUR!==jobId) return;
     for(const ev of j.events||[]){
       if(ev.type!=='live') continue;  // 运行日志不再展示，仅处理 ASR 实时状态
       const box=$('asrLive');
@@ -442,12 +461,17 @@ async function pollDetail(){
       const b=$('tab-'+n); if(b){ b.disabled=!ok; if(n==='notes.pdf'||n==='notes.tex') b.style.display=isNotes?'':'none'; }
     }
     const sm=$('tab-summary.md'); if(sm) sm.style.display=(j.files&&j.files['summary.md'])?'':'none';
-    if(j.status==='done'&&resCache[ck('summary.md',true)]===undefined&&!resCache._loading){showRes('summary.md',$('tab-summary.md'))}
-    const readerBtn=(isNotes&&j.status==='done')?`<a href="/reader.html?job=${encodeURIComponent(j.id)}" target="_blank"><button>🎬 视频-讲义联动</button></a>`:'';
+    if(j.status==='done' && j.files?.['summary.md'] && curRes==='summary.md' &&
+       !resCache._loading && resCache[ck('summary.md',resView==='render')]===undefined){
+      showRes('summary.md',sm);
+    }else if(j.status==='done' && isNotes && !j.files?.['summary.md'] && curRes==='summary.md'){
+      $('resBox').textContent='可打开讲义 PDF，或选择讲义 TeX 查看源码。';
+    }
+    const readerBtn=(isNotes&&j.files?.['notes.pdf'])?`<a href="/reader.html?job=${encodeURIComponent(j.id)}" target="_blank"><button>🎬 视频-讲义联动</button></a>`:'';
     $('dlRow').innerHTML=readerBtn+Object.entries(j.files||{}).filter(([n,ok])=>ok&&n!=='transcript.json'&&n!=='audio.wav')
       .map(([n])=>`<a href="/api/jobs/${j.id}/file?name=${n}" download><button>⬇ ${n}</button></a>`).join('');
   }catch(e){}
-  pollT=setTimeout(pollDetail,CUR?800:999999);
+  if(CUR===jobId) pollT=setTimeout(pollDetail,800);
 }
 function openResultFile(name){
   if(!CUR) return;

@@ -49,6 +49,7 @@ def api_system(cfg: dict) -> dict:
         gpu = f"未知({e})"
     import sys
     notes_ok, notes_why = pipeline.available()
+    notes_api_source = cfgmod.notes_api_source(cfg)
     return {
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
@@ -58,12 +59,13 @@ def api_system(cfg: dict) -> dict:
         "asr_model": cfg["asr"].get("model"),
         "llm_provider": cfg["llm"].get("provider", "auto"),
         "llm_provider_effective": cfgmod.effective_provider(cfg),
-        "notes_api": cfgmod.notes_api_available(),
-        "default_backend": cfgmod.default_backend(),
+        "notes_api": notes_api_source is not None,
+        "notes_api_source": notes_api_source,
+        "default_backend": "api" if notes_api_source else "local",
         "llm_model": cfgmod.llm_settings(cfg).get("model"),
         "llm_base_url": cfgmod.llm_settings(cfg).get("base_url"),
-        "has_key": bool(cfgmod.load()["llm"].get("api_key")),
-        "key_masked": cfgmod.mask_key(cfgmod.load()["llm"].get("api_key", "")),
+        "has_key": bool(cfg["llm"].get("api_key")),
+        "key_masked": cfgmod.mask_key(cfg["llm"].get("api_key", "")),
     }
 
 
@@ -224,18 +226,8 @@ def _queue_view(row: dict, full: bool = False) -> dict:
         "attempt": row.get("attempt") or 1,
     }
     if full:
-        if mode == "notes":
-            d["files"] = {
-                "notes.pdf": (out / "work" / "build" / "notes.pdf").is_file(),
-                "notes.tex": (out / "work" / "notes.tex").is_file(),
-            }
-        else:
-            d["files"] = {
-                "summary.md": (out / "summary.md").is_file(),
-                "transcript.txt": (out / "transcript.txt").is_file(),
-                "transcript.srt": (out / "transcript.srt").is_file(),
-                "transcript.json": (out / "transcript.json").is_file(),
-            }
+        d["files"] = {name: path.is_file()
+                      for name, path in _queue_result_paths(out, mode).items()}
     return d
 
 
@@ -249,24 +241,27 @@ def _queue_events(row: dict, after: int = 0, limit: int = 200):
     for e in evs:
         payload = {k: v for k, v in e.items() if k not in ("id", "kind", "t")}
         msg = payload.get("msg") or payload.get("label") or payload.get("status") or e.get("kind")
-        out.append({"t": e.get("t"), "type": payload.get("type") or e.get("kind"),
-                    "msg": str(msg), "id": e.get("id")})
+        event = {"t": e.get("t"), "type": payload.get("type") or e.get("kind"),
+                 "msg": str(msg), "id": e.get("id")}
+        if e.get("kind") == "live":
+            event.update({key: payload[key] for key in ("pct", "speed", "remain", "text")
+                          if key in payload})
+        out.append(event)
     return out, nxt
+
+
+def _queue_result_paths(out: Path, mode: str) -> dict[str, Path]:
+    files = {name: out / name for name in
+             ("summary.md", "transcript.txt", "transcript.srt", "transcript.json")}
+    if mode == "notes":
+        files.update({name: out / "work" / rel for name, rel in pipeline.RESULT_FILES.items()})
+    return files
 
 
 def _queue_result(row: dict, name: str):
     out = cfgmod.outputs_dir(cfgmod.load()) / row["id"]
     mode = _queue_params(row).get("mode") or "summary"
-    if mode == "notes":
-        whitelist = {"notes.pdf": out / "work" / "build" / "notes.pdf",
-                     "notes.tex": out / "work" / "notes.tex"}
-    else:
-        whitelist = {n: out / n for n in
-                     ("summary.md", "transcript.txt", "transcript.srt", "transcript.json")}
-    return whitelist.get(name)
-
-
-
+    return _queue_result_paths(out, mode).get(name)
 
 
 def _queue_route(handler, row: dict, action: str, method: str, q: dict):
@@ -854,7 +849,7 @@ class Handler(BaseHTTPRequestHandler):
                         ok, why = pipeline.available()
                         if not ok:
                             return self._json({"error": why}, 400)
-                    backend = body.get("backend") or cfgmod.default_backend()
+                    backend = body.get("backend") or cfgmod.default_backend(cfg)
                     if backend not in ("local", "api"):
                         return self._json({"error": f"未知后端: {backend}"}, 400)
                     params = {
