@@ -947,6 +947,7 @@ def build_document_fuse(fuse: dict, title: str, asr_mode: str = "quote",
     L: list[str] = []
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
+    L.append(r"\setcounter{MaxMatrixCols}{32}")
     L.append(r"\usepackage{graphicx}")
     L.append(r"\usepackage{adjustbox}")
     L.append(r"\setlength{\emergencystretch}{3em}")
@@ -1167,6 +1168,7 @@ def build_document_boards(segments: list[dict], asr: list[dict], meta: dict,
     L: list[str] = []
     L.append(r"\documentclass[11pt]{ctexart}")
     L.append(r"\usepackage{amsmath,amssymb,amsthm}")
+    L.append(r"\setcounter{MaxMatrixCols}{32}")
     L.append(r"\usepackage{graphicx}")
     L.append(r"\usepackage{adjustbox}")
     L.append(r"\setlength{\emergencystretch}{3em}")

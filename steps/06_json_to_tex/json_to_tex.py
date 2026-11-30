@@ -764,6 +764,143 @@ def sanitize_stray_ampersands(t: str) -> str:
     return "".join(out)
 
 
+_TEXT_CMD_IN_MATH = frozenset({
+    "text", "textrm", "textbf", "textit", "textsf", "texttt", "textup",
+    "mbox", "hbox", "operatorname", "tag", "intertext", "shortintertext",
+})
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_CJK_RUN_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
+
+
+def wrap_cjk_in_math(t: str) -> str:
+    r"""把数学模式里裸露的中文字符自动包进 ``\text{...}``。
+
+    实测（data/10/1 第 10 节「纠错码」）：模型偶尔写出 ``$\{信息\}$`` 或
+    ``\{信息\} \xrightarrow{\ \text{编码}\ } \{码字\}``，XeLaTeX 在数学字体
+    ``lmroman10-regular`` 下找不到汉字字形（``Missing character: There is no 信``），
+    导致整节排版验证失败退回冗长兜底。已有 ``\text{...}`` / ``\mbox{...}``
+    包裹的中文原样不动。
+    """
+    if not t or not _CJK_CHAR_RE.search(t):
+        return t
+    out: list[str] = []
+    # 栈元素：("text", None) | ("text_brace", brace_depth) | ("math", closer)
+    stack: list[list] = [["text", None]]
+    i, n = 0, len(t)
+    while i < n:
+        mode, param = stack[-1]
+        ch = t[i]
+
+        # 注释行原样跳过（不破坏 % 后内容）
+        if ch == "%":
+            nl = t.find("\n", i)
+            if nl < 0:
+                out.append(t[i:])
+                break
+            out.append(t[i:nl + 1])
+            i = nl + 1
+            continue
+
+        if mode in ("text", "text_brace"):
+            if ch == "\\" and i + 1 < n:
+                nxt = t[i + 1]
+                if nxt == "[":
+                    stack.append(["math", r"\]"])
+                    out.append(r"\[")
+                    i += 2
+                    continue
+                if t.startswith("\\begin{", i):
+                    j = t.find("}", i + 7)
+                    if j > 0:
+                        env = t[i + 7:j]
+                        if env in _MATH_ENVS:
+                            stack.append(["math", f"\\end{{{env}}}"])
+                        out.append(t[i:j + 1])
+                        i = j + 1
+                        continue
+                out.append(t[i:i + 2])
+                i += 2
+                continue
+            if mode == "text_brace":
+                if ch == "{":
+                    stack[-1][1] += 1
+                    out.append(ch)
+                    i += 1
+                    continue
+                if ch == "}":
+                    stack[-1][1] -= 1
+                    out.append(ch)
+                    if stack[-1][1] <= 0:
+                        stack.pop()
+                    i += 1
+                    continue
+            if t.startswith("$$", i):
+                stack.append(["math", "$$"])
+                out.append("$$")
+                i += 2
+                continue
+            if ch == "$":
+                stack.append(["math", "$"])
+                out.append("$")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        # mode == "math"
+        if param == "$$" and t.startswith("$$", i):
+            stack.pop()
+            out.append("$$")
+            i += 2
+            continue
+        if param == "$" and ch == "$":
+            stack.pop()
+            out.append("$")
+            i += 1
+            continue
+        if isinstance(param, str) and param.startswith("\\") and t.startswith(param, i):
+            stack.pop()
+            out.append(param)
+            i += len(param)
+            continue
+        if ch == "\\" and i + 1 < n:
+            m_cmd = re.match(r"\\([A-Za-z]+)(\*?)\s*\{", t[i:])
+            if m_cmd and m_cmd.group(1) in _TEXT_CMD_IN_MATH:
+                tok = m_cmd.group(0)
+                out.append(tok)
+                stack.append(["text_brace", 1])
+                i += len(tok)
+                continue
+            if t.startswith("\\begin{", i):
+                j = t.find("}", i + 7)
+                if j > 0:
+                    env = t[i + 7:j]
+                    if env in _MATH_ENVS:
+                        stack.append(["math", f"\\end{{{env}}}"])
+                    out.append(t[i:j + 1])
+                    i = j + 1
+                    continue
+            out.append(t[i:i + 2])
+            i += 2
+            continue
+        if _CJK_CHAR_RE.match(ch):
+            j = i + 1
+            while j < n and (_CJK_RUN_CHAR_RE.match(t[j]) or (t[j] == " " and j + 1 < n and _CJK_CHAR_RE.match(t[j + 1]))):
+                j += 1
+            run = t[i:j]
+            prev = out[-1][-1] if out and out[-1] else ""
+            if prev in ("_", "^"):
+                out.append("{\\text{" + run + "}}")
+            else:
+                out.append("\\text{" + run + "}")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def sanitize_section_titles(t: str) -> str:
     r"""转义 ``\section{...}`` 里会炸编译的字符。
 
@@ -838,7 +975,8 @@ mathbb mathbf mathrm mathsf mathit mathcal mathfrak mathscr mathop mathrel
 mathbin mathord text textbf textit textrm operatorname
 hat widehat bar overline underline vec dot ddot tilde widetilde
 langle rangle lfloor rfloor lceil rceil vert Vert lvert rvert lVert rVert
-left right big Big bigg Bigg quad qquad hspace vspace
+left right big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr bigm Bigm biggm Biggm quad qquad hspace vspace
+pmod bmod mod pod
 limits nolimits displaystyle textstyle scriptstyle
 begin end item label ref eqref cite section subsection subsubsection
 paragraph chapter title author date maketitle tableofcontents newpage
@@ -971,86 +1109,312 @@ def balance_statement_environments(text: str) -> str:
     return text + closing
 
 
+_PREFIX_STRIP_RE = re.compile(
+    r"^\s*(?:(?:\([ivxIVX0-9]+\)|（[0-9一二三四五六七八九十]+）|[①-⑩]|[0-9]+[\.、])\s*|"
+    r"\\(?:long)?(?:right|left)arrow\s*|\\Rightarrow\s*|(?:s\.?\s*t\.?\s+))+",
+    re.I,
+)
+_SUFFIX_STRIP_RE = re.compile(r"(?:\s*\\(?:long)?(?:left|right)arrow|\s*\\Leftarrow)+\s*$")
+_MATH_TOKEN_RE = re.compile(
+    r"\\mathbb\{[A-Za-z]\}(?:_\{[^}]+\}|_[A-Za-z0-9])?|"
+    r"\\[A-Za-z]+|[A-Za-z]_\{[^}]+\}|[A-Za-z]_[A-Za-z0-9]|[A-Za-z0-9]+|[\u4e00-\u9fff]{2,}|[=<>+\-*/]"
+)
+_NOISE_CMD_SET = {
+    "\\quad", "\\qquad", "\\left", "\\right", "\\,", "\\;", "\\:", "\\!",
+    "\\displaystyle", "\\text", "\\mathrm", "\\mathbf", "\\mathbb",
+    "\\overline", "\\underline", "\\boxed", "\\big", "\\Big", "\\bigg", "\\Bigg",
+    "\\leftarrow", "\\longleftarrow",
+}
+_TOK_NORM = {
+    "\\supseteq": "\\subset",
+    "\\supset": "\\subset",
+    "\\subseteq": "\\subset",
+    "\\longrightarrow": "\\to",
+    "\\rightarrow": "\\to",
+    "\\longmapsto": "\\mapsto",
+    "\\leq": "\\le",
+    "\\geqslant": "\\ge",
+    "\\leqslant": "\\le",
+    "\\geq": "\\ge",
+}
+_ST_ABBR_RE = re.compile(r"(?<![A-Za-z\\])s\.\s*t\.?(?![A-Za-z])", re.I)
+
+
+def _formula_tokens(s: str) -> set[str]:
+    cleaned = _SUFFIX_STRIP_RE.sub("", _PREFIX_STRIP_RE.sub("", str(s or "").strip()))
+    cleaned = _ST_ABBR_RE.sub(" ", cleaned)
+    out: set[str] = set()
+    for t in _MATH_TOKEN_RE.findall(cleaned):
+        if t in _NOISE_CMD_SET:
+            continue
+        tl = t.lower()
+        out.add(_TOK_NORM.get(tl, tl))
+    return out
+
+
+_RELATION_RE = re.compile(
+    r"(?:=|\\neq|\\ne|\\equiv|\\approx|\\sim|\\le|\\leq|\\ge|\\geq|\\to|\\rightarrow|"
+    r"\\xrightarrow|\\mapsto|\\iff|\\Rightarrow|\\Leftarrow|\\in|\\notin|\\subset|"
+    r"\\subseteq|\\supset|\\supseteq|\\begin\{)"
+)
+_FRAC_ARG = r"(?:[^{}]|\{[^{}]*\})*"
+_FRAC_REL = r"(?:=|\\neq|\\ne|\\to|\\rightarrow|\\xrightarrow|\\mapsto|\\longmapsto|\\iff)"
+_FRAC_DIVIDER_OCR_RE = re.compile(
+    rf"\\(?:d|t)?frac\{{{_FRAC_ARG}{_FRAC_REL}{_FRAC_ARG}\}}"
+    rf"|\\(?:d|t)?frac\{{{_FRAC_ARG}\}}\{{{_FRAC_ARG}{_FRAC_REL}{_FRAC_ARG}\}}"
+)
+
+
+def _is_meaningful_formula(raw: str) -> bool:
+    """过滤 OCR 噪声碎片、残缺表格行、纯标注记号与裸运算符，避免把垃圾塞进正文。"""
+    s = str(raw or "").strip()
+    if not s:
+        return False
+    # 脱离表格/矩阵环境的裸表格碎片（如 `+ & 0 & 1 \\`、`\hline`）
+    if r"\hline" in s:
+        return False
+    if "&" in s and r"\begin{" not in s:
+        return False
+    # OCR 把黑板横线分隔符误识别成 \frac{等式/映射}{等式/映射}
+    if _FRAC_DIVIDER_OCR_RE.search(s):
+        return False
+    # OCR 明显语法残损（如 `|=`/`\mid=` 乱码、连续无运算符并排的两个 \mathbb 集合如 `\mathbb{Z}_p$ $\mathbb{Z}`）
+    if re.search(r"(?:\||\\mid)\s*=", s):
+        return False
+    if re.search(r"\\mathbb\{[A-Z]\}(?:_\{?[A-Za-z0-9]+\}?)?[\s$]+\\mathbb\{[A-Z]\}", s):
+        return False
+    stripped = _SUFFIX_STRIP_RE.sub("", _PREFIX_STRIP_RE.sub("", s))
+    body = re.sub(r"[\$\s\{\}\(\)\[\]\\.,;:，。；：]", "", stripped)
+    if len(body) < 3:
+        return False
+    # 必须包含实际数学关系/等式/映射/环境，剔除 `(1)`、`F_2` 等纯黑板旁注
+    if not _RELATION_RE.search(stripped):
+        return False
+    # 末尾悬空等号或悬空属于号（如 `$0=$`、`$n=m=0$ $1\in$`）
+    tail_clean = stripped.rstrip("$ ").rstrip()
+    if tail_clean.endswith(("=", r"\in", r"\subset", r"\subseteq", "+", "-", r"\to")):
+        return False
+    # 明显重复自等 OCR 错认（如 `m = m = 0`、`m = m |= 0`）
+    if re.search(r"(?<![A-Za-z])([a-zA-Z])\s*=\s*\1(?:\s*=|\s*\|=)", stripped):
+        return False
+    # 过短的纯属于声明碎片（如 `m \in \mathbb{Z}^{>0}` / `a \in \mathbb{R}`），正文已用文字表述
+    if re.fullmatch(r"\$?\s*[a-zA-Z]\s*\\in\s*\\mathbb\{[A-Z]\}(?:\^\{?[^}\s]+\}?)?\s*\$?", stripped):
+        return False
+    # 纯单个命令/符号（如 `\deg`、`\cdot`、`\downarrow f`）
+    toks = _formula_tokens(stripped)
+    if len(toks) < 2:
+        return False
+    return True
+
+
+def _alpha_skeleton(s: str) -> str:
+    """将公式中独立单字母变量按首次出现顺序归一为 v0,v1,...，用于识别哑元换名（如 b(c+d)=bc+bd vs b(c+f)=bc+bf）。"""
+    cleaned = _SUFFIX_STRIP_RE.sub("", _PREFIX_STRIP_RE.sub("", str(s or "").strip()))
+    cleaned = _CANON_DROP.sub("", cleaned)
+    for a, b in _CANON_SYN:
+        cleaned = re.sub(re.escape(a) + r"(?![A-Za-z])", b.replace("\\", "\\\\"), cleaned)
+    mapping: dict[str, str] = {}
+
+    def _sub(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok.startswith("\\"):
+            return tok
+        if tok not in mapping:
+            mapping[tok] = f"v{len(mapping)}"
+        return mapping[tok]
+
+    renamed = re.sub(r"\\[A-Za-z]+|[a-zA-Z]", _sub, cleaned)
+    return _canon_tex(renamed)
+
+
+_ENV_BLOCK_RE = re.compile(
+    r"\\begin\{(definition|theorem|lemma|proposition|corollary|example|proof|remark)\}.*?\\end\{\1\}",
+    re.S,
+)
+_INLINE_OR_DISP_MATH_RE = re.compile(r"\$\$(.+?)\$\$|\$([^$]+)\$", re.S)
+
+
+def _formula_already_covered(raw: str, txt: str, canon_body: str) -> bool:
+    """判断一条板书公式是否已被模型正文覆盖（含前缀/箭头归一化、哑元换名等价与定义块/段落符号重叠去重）。"""
+    stripped = _SUFFIX_STRIP_RE.sub("", _PREFIX_STRIP_RE.sub("", str(raw or "").strip()))
+    core = _canon_tex(stripped)
+    if not core or core in canon_body:
+        return True
+    # 去掉外层 `k=` / `R=` 等单字母命名再比对（模型统一记号后右半部完全一致）
+    m_eq = re.match(r"^[a-zA-Z]=(.{6,})$", core)
+    if m_eq and m_eq.group(1) in canon_body:
+        return True
+    # 哑元换名等价检查（如 `b(c+d)=bc+bd` 与 `b(c+f)=bc+bf`）
+    skel = _alpha_skeleton(stripped)
+    if len(skel) >= 8:
+        for m in _INLINE_OR_DISP_MATH_RE.finditer(txt):
+            piece = m.group(1) or m.group(2) or ""
+            if skel == _alpha_skeleton(piece):
+                return True
+    ftoks = _formula_tokens(stripped)
+    if not ftoks:
+        return True
+    # 若正文任意单段或完整定理/定义环境块覆盖 >=75% 有效符号（且至少 2 个），视为已覆盖
+    blocks = [b for b in re.split(r"\n\s*\n", txt) if b.strip()]
+    blocks.extend(m.group(0) for m in _ENV_BLOCK_RE.finditer(txt))
+    for blk in blocks:
+        bt = _formula_tokens(blk)
+        hit = len(ftoks & bt)
+        if hit >= 2 and hit / len(ftoks) >= 0.75:
+            return True
+    return False
+
+
+def _find_safe_insertion_slots(txt: str) -> list[tuple[int, str]]:
+    """找出正文中所有安全的段间插入点（不在环境/行间公式内部，且在「本节小结」之前）。"""
+    lines = txt.split("\n")
+    in_disp = display_math_mask(lines)
+    summary_idx = len(lines)
+    for idx, ln in enumerate(lines):
+        if re.match(r"^\s*\\paragraph\{本节小结\}", ln):
+            summary_idx = idx
+            break
+    slots: list[tuple[int, str]] = []
+    depth = 0
+    buf: list[str] = []
+    for idx in range(summary_idx):
+        ln = lines[idx]
+        disp = in_disp[idx]
+        for action in re.findall(r"\\(begin|end)\{[^}]+\}", ln):
+            depth = max(0, depth + (1 if action == "begin" else -1))
+        buf.append(ln)
+        is_blank = not ln.strip()
+        is_last = idx == summary_idx - 1
+        if depth == 0 and not disp and (is_blank or is_last):
+            para = "\n".join(buf).strip()
+            if para and not re.fullmatch(r"\\section\*?\{[^}]*\}", para):
+                slots.append((idx, para))
+            buf = []
+    return slots
+
+
+def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str]], seg: dict) -> str:
+    """将确有遗漏的公式按「符号语义匹配 + 时间轴位置」精准插回对应段落，绝不在节末堆放。"""
+    if not items:
+        return txt
+    slots = _find_safe_insertion_slots(txt)
+    if not slots:
+        # 极端情况（正文没有普通段落）：插在「本节小结」之前
+        m = re.search(r"\n?\\paragraph\{本节小结\}", txt)
+        block = "\n\n".join(rend for _, _, rend in items)
+        if m:
+            return txt[:m.start()].rstrip() + "\n\n" + block + "\n\n" + txt[m.start():].lstrip("\n"), len(items)
+        return txt.rstrip() + "\n\n" + block + "\n", len(items)
+
+    t0 = float(seg.get("t_start") or 0.0)
+    t1 = float(seg.get("t_end") or t0)
+    span = max(1.0, t1 - t0)
+    slot_toks = [_formula_tokens(para) for _, para in slots]
+    all_sec_toks = _formula_tokens(txt)
+    n_slots = len(slots)
+
+    insertions: dict[int, list[str]] = {}
+    inserted_n = 0
+    for raw, r_t, rendered in items:
+        ftoks = _formula_tokens(raw)
+        # 仅保留字母/标识符类符号用于判断跨节残留（排除纯运算符如 =, +, -）
+        id_toks = {t for t in ftoks if re.search(r"[a-z0-9\u4e00-\u9fff]", t)}
+        # 短公式中若含整节正文从未出现过的带下标专用符号（如 `\mathbb{q}_0` / `q_0`），
+        # 多为相邻节残留在黑板上的旧记号，跳过不硬插。
+        sub_toks = {t for t in id_toks if "_" in t}
+        if n_slots >= 2 and len(ftoks) <= 5 and sub_toks and not (sub_toks & all_sec_toks):
+            continue
+        rel_t = ((float(r_t) - t0) / span) if isinstance(r_t, (int, float)) else 0.5
+        rel_t = max(0.0, min(1.0, rel_t))
+        best_pos = n_slots - 1
+        best_sc = -1e9
+        best_id_hit = 0
+        for s_i, (line_idx, _para) in enumerate(slots):
+            id_hit = len(id_toks & slot_toks[s_i])
+            overlap = len(ftoks & slot_toks[s_i]) / max(1, len(ftoks))
+            rel_s = (s_i + 0.5) / max(1, n_slots)
+            time_prox = 1.0 - abs(rel_t - rel_s)
+            sc = 2.5 * overlap + 0.8 * time_prox
+            if sc > best_sc:
+                best_sc = sc
+                best_pos = line_idx
+                best_id_hit = id_hit
+        # 跨节残留防护：正文有 >=2 段时，若公式里核心标识符在整节所有段落中一个都没出现过，
+        # 说明是上一节/下一节残留在同一块黑板上的旧公式，跳过不硬插。
+        if n_slots >= 2 and len(id_toks) >= 2 and best_id_hit == 0:
+            continue
+        insertions.setdefault(best_pos, []).append(rendered)
+        inserted_n += 1
+
+    if not insertions:
+        return txt, 0
+    lines = txt.split("\n")
+    out_lines: list[str] = []
+    for idx, ln in enumerate(lines):
+        out_lines.append(ln)
+        if idx in insertions:
+            for rend in insertions[idx]:
+                out_lines.append("")
+                out_lines.append(rend.strip())
+                out_lines.append("")
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip() + "\n", inserted_n
+
+
 def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
-    """LLM 漏写的板书公式做确定性补录，避免最终笔记静默丢公式。"""
-    missing: list[str] = []
+    """过滤噪声与重复后，将 LLM 确有遗漏的板书公式按语义+时间轴就地插回对应段落，不再堆在节末。"""
+    missing: list[tuple[str, float | None]] = []
     seen: set[str] = set()
     body = _canon_tex(txt)
     for r in seg.get("lines", []):
         if not r.get("is_latex"):
             continue
         raw = str(r.get("text") or "").strip()
-        if _is_prose_block(raw):
+        if _is_prose_block(raw) or not _is_meaningful_formula(raw):
             continue
-        core = _canon_tex(raw)
-        if core and core not in body and core not in seen:
-            missing.append(raw)
-            seen.add(core)
+        core = _canon_tex(_PREFIX_STRIP_RE.sub("", raw))
+        if not core or core in seen:
+            continue
+        if _formula_already_covered(raw, txt, body):
+            continue
+        missing.append((raw, r.get("t_first") if r.get("t_first") is not None else r.get("t")))
+        seen.add(core)
     if not missing:
         return txt, 0
-    # 补录放在「本节小结」之前：挂在小结后面读起来像小结的一部分
-    tail = ""
-    m = re.search(r"\n?\\paragraph\{本节小结\}", txt)
-    if m:
-        txt, tail = txt[:m.start()], txt[m.start():]
-    out = txt.rstrip() + "\n\n% [档2 公式补录：模型输出缺失以下板书公式]\n"
+
+    ready_items: list[tuple[str, float | None, str]] = []
     skipped = 0
-    for raw in missing:
-        # ⚠️ 补录要过 row_tex 三级兜底（raw→sanitize→转义引用，逐条 tectonic
-        # 验证）：原始 OCR latex 常把数学命令包在 \text{} 里（实测 2026-10-18：
-        # 「\text{证：设 \lim\limits_{...}}」→ Missing $ inserted 整篇挂）。
-        # 裸公式（如 D_f=X）没有定界符时先包 \[ \]（同档1 _fuse_block_tex
-        # 的公式分支），包完能编译就原文进，编不过再降级转义引用——内容不丢
-        # 且成稿必能编译。
+    for raw, r_t in missing:
         try:
-            # 只认**行间**定界符：只有行内 `$…$` 的块原样输出会在正文里执行
-            # \text{}（实测 notes_polished.tex:223 "Missing $ inserted"）。
-            # 只有行内 `$…$`、没有行间定界符的，是「散文夹公式」，按散文输出：
-            # 包成 \[…\] 会嵌套 $（实测 notes_polished.tex:201 Missing $ inserted）。
-            # 板书 latex 的主体是 `\text{…}`/多行排版，不是散文：包成 array 行间
-            # 公式再走「验证 → 收宽 → 断行」。原来这里一律按散文原样塞进正文，
-            # 结果 PDF 里出现 `(2) \text{任意收敛的数列都是} Cauchy \text{列}` 这种
-            # 半源码半文字的东西（实测 data/1 每节末尾都有一坨）。
             if "$" in raw and not any(x in raw for x in (r"\[", "$$")):
                 rows = [ln.rstrip().rstrip("\\\\").rstrip()
                         for ln in raw.splitlines() if ln.strip()]
                 if len(rows) > 1 or "\\text{" in raw or "\\begin{" in raw:
-                    # 板书行里的 `$…$` 是**行内数学定界符**，包进 \[…\] 之后就变成
-                    # 嵌套数学 → "Missing $ inserted"，15 条补录全被跳过。
-                    # 进 array 前把它们去掉（内容本身已经是数学）。
                     rows = [re.sub(r"(?<!\\)\$", "", r) for r in rows]
-                    raw = "\\[\n\\begin{array}{l}\n%s\n\\end{array}\n\\]" % (
+                    raw_wrap = "\\[\n\\begin{array}{l}\n%s\n\\end{array}\n\\]" % (
                         " \\\\\n".join(rows))
                 else:
-                    # 裸 latex 碎片直接丢（包装成公式/引用都会和收宽盒子冲突）
                     if not _looks_bare_latex(raw):
-                        out += fix_glyphs(raw) + "\n\n"
+                        ready_items.append((raw, r_t, fix_glyphs(raw)))
                     continue
-                    continue
-            complete = any(x in raw for x in (r"\[", "$$")) or bool(
-                re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw))
-            body = raw if complete else "\\[\n%s\n\\]" % raw
-            # 不再二次 split：包成 array 后每行已经是独立行，再插 \ 会落在
-            # `\end{array}` 之后（实测 "There's no line here to end"）。
+            else:
+                raw_wrap = raw
+            complete = any(x in raw_wrap for x in (r"\[", "$$")) or bool(
+                re.search(r"\\begin\{(equation|align|gather|multline|displaymath)\*?\}", raw_wrap))
+            body_tex = raw_wrap if complete else "\\[\n%s\n\\]" % raw_wrap
             rendered = fit_width(fix_glyphs(
-                row_tex({"text": body, "is_latex": True}, verify=True)))
+                row_tex({"text": body_tex, "is_latex": True}, verify=True)))
         except Exception:                                    # noqa: BLE001
             rendered = ""
-        # ⚠️ row_tex 验证不过时会**降级成转义引用块**（`\begin{quote}\texttt{…}}`
-        # 加 "原码编译不过"）。那在档1 素材稿里是对的（保内容、保编译），但档2 是
-        # 给人读的成品——塞一堆 latex 源码只会更难读（实测 8 个块全变成代码块）。
-        # 所以成品里编不过就**跳过**，只留一行不显示的注释，到素材稿里查原文。
         if not rendered or "原码编译不过" in rendered or "\\begin{quote}" in rendered:
-            out += ("% [档2 公式补录跳过：该区域原文无法编译，"
-                    "请对照 notes.tex / board_ocr 查看]\n")
             skipped += 1
             continue
-        out += rendered + "\n"
+        ready_items.append((raw, r_t, rendered))
     if skipped:
         print(f"  ℹ️ 补录时跳过 {skipped} 个无法编译的板书公式（成品不塞 latex 源码）")
-    if tail:
-        out = out.rstrip() + "\n\n" + tail.lstrip("\n")
-    return out, len(missing) - skipped
+    if not ready_items:
+        return txt, 0
+    out, inserted_n = _insert_formulas_in_place(txt, ready_items, seg)
+    return out, inserted_n
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1129,6 +1493,7 @@ def insert_figures(txt: str, figs: list[dict], base: Path) -> tuple[str, int]:
 # ═══════════════════════════════════════════════════════════════════════════
 PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \usepackage{amsmath,amssymb,amsthm,mathtools}
+\setcounter{MaxMatrixCols}{32}
 \DeclareMathOperator{\rank}{rank}
 \usepackage{geometry}
 \usepackage{graphicx}
@@ -1337,8 +1702,8 @@ def load_segments_fuse(fuse_path):
     return segs, asr, tier1, fuse
 
 
-def section_compiles(text: str, base: Path) -> bool:
-    """Validate a section with the same TeX engine and macros as the final PDF."""
+def section_compile_error(text: str, base: Path) -> str | None:
+    """Validate a section with tectonic; return None if valid, else first TeX error message."""
     import tempfile
 
     base = base.resolve()
@@ -1378,21 +1743,30 @@ def section_compiles(text: str, base: Path) -> bool:
             diagnostics.mkdir(parents=True, exist_ok=True)
             (diagnostics / (identifier + ".log")).write_text(log, encoding="utf-8")
             (diagnostics / (identifier + ".tex")).write_bytes(target.read_bytes())
-        return valid
+            errs = [ln.strip() for ln in log.splitlines()
+                    if ln.startswith("!") or "Missing character" in ln]
+            return "; ".join(errs[:3]) or (information or "tectonic compile failed")[:200]
+        return None
+
+
+def section_compiles(text: str, base: Path) -> bool:
+    """Validate a section with the same TeX engine and macros as the final PDF."""
+    return section_compile_error(text, base) is None
 
 
 def _fallback_section_tex(seg: dict, verify: bool = True) -> str:
-    """API 失败时的确定性兜底：本节按 fuse 的块原样排出，不丢内容。
-
-    ``verify=True`` 会让每个公式块先用 tectonic 试编译；过不了的降级成
-    转义源码。兜底路径本来就不追求排版，**整篇能编译**更重要。
-    """
+    """API 失败时的确定性兜底：本节按 fuse 的块原样排出，并对纯语音做口语清理。"""
     sec = seg.get("_section") or {}
     title = str(sec.get("title") or ("第 %s 节" % seg.get("label")))
     parts = [r"\section{%s}" % ocrmix_to_tex(fix_glyphs(title))]
     for b in sec.get("blocks") or []:
         if not isinstance(b, dict):
             continue
+        if b.get("kind") == "speech":
+            cleaned = strip_fillers(str(b.get("text") or "").strip())
+            if len(cleaned) < 4:
+                continue
+            b = {**b, "text": cleaned}
         body = _fuse_block_tex(b, verify_formulas=verify)
         if body:
             parts.append(body)
@@ -1584,6 +1958,24 @@ def main(argv=None) -> int:
                       % (len(prompt), raw_dir / ("seg_%02d.prompt.txt" % seg["label"])))
         return 0
 
+    def _postprocess_section(raw_txt: str, seg: dict) -> tuple[str, int]:
+        """对 LLM 产出的单节文本执行统一清理与防溢出排版。"""
+        s = strip_fences(raw_txt)
+        s = sanitize_llm_commands(s)
+        s = sanitize_section_titles(s)
+        from table_safety import repair_tabular_columns
+        s = repair_tabular_columns(s)
+        s = balance_statement_environments(s)
+        s = wrap_bare_math_environments(normalize_dollar_displays(s))
+        # 字形替换 → 数学模式裸中文包 \text{} → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
+        s = fix_bare_latex(strip_fillers(
+            sanitize_stray_ampersands(wrap_cjk_in_math(fix_glyphs(split_glued_inline_math(s))))))
+        if not s.strip() or not re.search(r"\w", s) or check_tex(s):
+            return "", 0
+        s = fit_width(s)
+        s, n_fig = insert_figures(s, seg.get("figures") or [], d)
+        return s, n_fig
+
     def _write_one(seg: dict) -> tuple[str, list[str], bool]:
         """写一节：返回 (正文, 日志行, 是否空输出)。日志攒起来按节序打印。"""
         log: list[str] = []
@@ -1606,22 +1998,11 @@ def main(argv=None) -> int:
             return _fallback_section_tex(seg), log, False
         # 模型裸输出另存一份：seg_XX.tex 是后处理之后的，守卫删错东西时没法对照
         (raw_dir / ("seg_%02d.raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
-        txt = strip_fences(txt)
-        txt = sanitize_llm_commands(txt)
-        txt = sanitize_section_titles(txt)
-        from table_safety import repair_tabular_columns
-        txt = repair_tabular_columns(txt)
-        txt = balance_statement_environments(txt)
-        txt = wrap_bare_math_environments(normalize_dollar_displays(txt))
-        # 字形替换 → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
-        txt = fix_bare_latex(strip_fillers(
-            sanitize_stray_ampersands(fix_glyphs(split_glued_inline_math(txt)))))
-        if not txt.strip() or not re.search(r"\w", txt) or check_tex(txt):
+        txt, n_fig = _postprocess_section(txt, seg)
+        if not txt:
             log.append("      ❌ 片段 %d 输出为空或结构不完整，"
                        "本节改用确定性兜底" % seg["label"])
             return _fallback_section_tex(seg), log, True
-        txt = fit_width(txt)
-        txt, n_fig = insert_figures(txt, seg.get("figures") or [], d)
         if seg.get("figures"):
             log.append("     插图 %d 幅（按模型占位 %d 幅，其余补在节末）"
                        % (len(seg["figures"]), n_fig))
@@ -1641,19 +2022,43 @@ def main(argv=None) -> int:
             txt, n_rep = repair_missing_formulas(seg, txt)
             if n_rep:
                 log.append("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
-            # 补录附在节末的板书原文也可能是裸 latex → 再过一遍守卫
-            txt = fix_bare_latex(txt)
+            # 补录插回的板书原文也可能有裸中文或裸 latex → 再过一遍守卫
+            txt = fix_bare_latex(wrap_cjk_in_math(txt))
         if check_tex(txt):
             log.append("      ⚠️ 公式补录结构不完整，保留已校验的模型正文")
             txt = before_repair
         # 一句一个时间戳（默认内部超链接；MARK_MODE=copy 则复制到剪贴板）
         txt = add_sentence_marks(txt, seg, fmt_clock, args.mark_mode)
-        if not section_compiles(txt, d):
+        err_msg = section_compile_error(txt, d)
+        if err_msg is not None:
             original = add_sentence_marks(before_repair, seg, fmt_clock, args.mark_mode)
-            if section_compiles(original, d):
+            err_orig = section_compile_error(original, d)
+            if err_orig is None:
                 log.append("      ⚠️ 公式补录未通过排版验证，保留模型正文")
                 return original, log, False
-            log.append("      ⚠️ 本节排版验证失败，保留互证素材的确定性排版")
+            # 1 次定向 LaTeX 语法自修，避免因单处矩阵/符号小错就整节退回冗长口语稿
+            if args.api:
+                try:
+                    fix_sys = "你是 LaTeX 排版修复专家。只修复编译错误，保留原有数学内容与段落，不要 markdown 代码围栏或额外说明。"
+                    fix_usr = (
+                        f"下面这一节 XeLaTeX 正文编译报错：\n{err_orig}\n\n"
+                        "请仅修复导致报错的 LaTeX 语法/环境/字符问题（如数学模式中的中文用 \\text{} 包裹、配平括号与环境），"
+                        "保持原内容与公式完整，直接输出修复后的本节 LaTeX 正文：\n\n"
+                        + before_repair
+                    )
+                    repaired_raw, _ = chat(
+                        args.api, args.model, fix_sys, fix_usr,
+                        max_tokens=section_budget, temperature=0.0,
+                        api_key=_api_key)
+                    repaired, _ = _postprocess_section(repaired_raw, seg)
+                    if repaired:
+                        repaired_marked = add_sentence_marks(repaired, seg, fmt_clock, args.mark_mode)
+                        if section_compile_error(repaired_marked, d) is None:
+                            log.append("      ✅ 本节首次排版报错已自动修复（%s）" % err_orig[:80])
+                            return repaired_marked, log, False
+                except Exception as exc:               # noqa: BLE001
+                    log.append("      ⚠️ 自动修复调用异常：%s" % exc)
+            log.append("      ⚠️ 本节排版验证失败（%s），保留互证素材的确定性排版" % err_orig[:80])
             return _fallback_section_tex(seg), log, True
         return txt, log, False
 

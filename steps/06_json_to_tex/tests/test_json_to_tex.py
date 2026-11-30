@@ -310,5 +310,73 @@ class GluedInlineMathTest(unittest.TestCase):
             self.assertEqual(J.split_glued_inline_math(t), t)
 
 
+class InPlaceFormulaRepairAndWideMatrixTest(unittest.TestCase):
+    def test_preamble_raises_max_matrix_cols(self):
+        self.assertIn(r"\setcounter{MaxMatrixCols}{32}", J.PREAMBLE)
+
+    def test_repair_filters_noise_and_inserts_at_matching_paragraph(self):
+        body = (
+            "\\section{域同构}\n\n"
+            "第一段讨论群与二元运算中的单位元 $e$ 与逆元 $a^{-1}$。\n\n"
+            "第二段定义域同构：要求保持加法与乘法 $f(a\\cdot b)=f(a)f(b)$。\n\n"
+            "第三段介绍素域与特征。\n\n"
+            "\\paragraph{本节小结}\n总结本节。\n"
+        )
+        seg = {
+            "t_start": 0.0,
+            "t_end": 100.0,
+            "lines": [
+                {"text": "$0=$", "is_latex": True, "t_first": 10.0},
+                {"text": r"\hline", "is_latex": True, "t_first": 15.0},
+                {"text": r"+ & 0 & 1 \\", "is_latex": True, "t_first": 16.0},
+                {"text": "$m = m = 0$", "is_latex": True, "t_first": 18.0},
+                {"text": r"$m = m \mid= 0 \cdot 1 = 0$", "is_latex": True, "t_first": 18.5},
+                {"text": r"$\frac{\Omega \times \Omega \xrightarrow{f} \Omega}{(a,b) \mapsto f(ab)}$", "is_latex": True, "t_first": 19.0},
+                {"text": r"$\mathbb{Z}_p$ $\mathbb{Z} \subset \mathbb{Q}_0$", "is_latex": True, "t_first": 84.0},
+                # 跨节残留专用下标符号 \mathbb{Q}_0（整节正文未出现）不应硬插
+                {"text": r"$\mathbb{Z} \subset \mathbb{Q}_0$", "is_latex": True, "t_first": 85.0},
+                # 已在第二段出现（仅多前缀 (ii)），不应重复补录
+                {"text": r"(ii) $f(a\cdot b)=f(a)f(b)$", "is_latex": True, "t_first": 50.0},
+                # 哑元换名等价（g(x\cdot y)=g(x)g(y) 与 f(a\cdot b)=f(a)f(b) 结构完全一致），不应重复补录
+                {"text": r"$g(x\cdot y)=g(x)g(y)$", "is_latex": True, "t_first": 52.0},
+                # 真正遗漏且匹配第一段的公式，应就地插到第一段之后、第二段之前
+                {"text": r"a \cdot a^{-1} = e", "is_latex": True, "t_first": 20.0},
+            ],
+        }
+        out, n = J.repair_missing_formulas(seg, body)
+        self.assertEqual(n, 1)
+        self.assertNotIn("档2 公式补录", out)
+        self.assertNotIn("$0=$", out)
+        self.assertNotIn(r"\hline", out)
+        self.assertNotIn("m = m = 0", out)
+        # 应插在第一段与第二段之间，而非堆在节末
+        p1 = out.index("第一段讨论群")
+        pf = out.index(r"a \cdot a^{-1} = e")
+        p2 = out.index("第二段定义域同构")
+        self.assertLess(p1, pf)
+        self.assertLess(pf, p2)
+
+    def test_wrap_cjk_in_math_preserves_text_commands(self):
+        src = (
+            "设 $\\{信息\\}$ 是集合。\n"
+            "\\begin{center}\n"
+            "\\adjustbox{max width=\\linewidth}{$\\displaystyle\n"
+            "\\{信息\\} \\xrightarrow{\\ \\text{编码}\\ } \\{码字\\} \\subset \\text{纠错码}\n"
+            "$}\n"
+            "\\end{center}\n"
+            "下标 $a_信息 = 1$ 与注释 % $裸中文$\n"
+        )
+        out = J.wrap_cjk_in_math(src)
+        self.assertIn(r"$\{\text{信息}\}$", out)
+        self.assertIn(r"\{\text{信息}\} \xrightarrow{\ \text{编码}\ } \{\text{码字}\} \subset \text{纠错码}", out)
+        self.assertNotIn(r"\text{\text{", out)
+        self.assertIn(r"$a_{\text{信息}} = 1$", out)
+        self.assertIn("% $裸中文$", out)
+
+    def test_sanitize_llm_commands_preserves_bigl_and_pmod(self):
+        src = r"$f\bigl(f(a,b), c\bigr) = f\bigl(a, f(b,c)\bigr)$ 且 $a+b \equiv c\pmod{p}$"
+        self.assertEqual(J.sanitize_llm_commands(src), src)
+
+
 if __name__ == "__main__":
     unittest.main()

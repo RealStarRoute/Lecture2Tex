@@ -55,16 +55,19 @@ _LATEX_WORDS = {
     "sec": "正割", "csc": "余割", "arcsin": "反正弦", "arccos": "反余弦",
     "arctan": "反正切", "max": "最大", "min": "最小", "sup": "上确界",
     "inf": "下确界", "det": "行列式", "dim": "维数", "ker": "核",
+    "rank": "秩", "pmod": "模", "bmod": "模", "char": "特征",
+    "pmatrix": "矩阵", "bmatrix": "矩阵", "vmatrix": "行列式",
     "gcd": "最大公约数", "quad": " ", "qquad": " ", "limits": " ",
-    "nolimits": " ",
+    "nolimits": " ", "boxed": " ", "overline": " ", "underline": " ",
 }
 _EXTRA_ALIASES = {
-    "to": ("到",), "rightarrow": ("到",),
-    "subset": ("子集",), "subseteq": ("子集",),
-    "supset": ("超集",), "supseteq": ("超集",),
-    "forall": ("对于任意",), "exists": ("存在唯一",),
+    "to": ("到", "映射"), "rightarrow": ("到", "映射"), "xrightarrow": ("到", "映射"),
+    "subset": ("子集", "包含于"), "subseteq": ("子集", "包含于"),
+    "supset": ("超集", "包含"), "supseteq": ("超集", "包含"),
+    "forall": ("对于任意", "任意"), "exists": ("存在唯一", "存在"),
     "infty": ("无穷大",), "partial": ("偏导数",),
     "lim": ("极限",), "sum": ("求和",),
+    "equiv": ("同余", "等价"), "pmod": ("余数", "同余"),
 }
 _STOP = set("的了是我我们你们他们这个那个那么所以就是可以一个这里对吧啊呢吧好看这那和与及或在中上下来去把被给都很也还又就才而但如果因为所以然后现在知道")
 _TERM_ALIASES = {
@@ -75,6 +78,7 @@ _TERM_ALIASES = {
     "cantor": "康托尔", "bolzano": "波尔查诺", "dedekind": "戴德金",
     "abel": "阿贝尔", "dirichlet": "狄利克雷", "heine": "海涅",
     "borel": "波莱尔", "lebesgue": "勒贝格",
+    "characteristic": "特征", "char": "特征", "simple": "单域",
     # OCR confusions seen in board captures of this lecture.
     "coudy": "柯西", "coudny": "柯西", "cachy": "柯西", "cauch": "柯西",
 }
@@ -474,6 +478,46 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             if a.time_quality == "unknown":
                 a.time_quality = "board_only"
 
+    # ── 跨窗语义重锚：同块黑板跨多节时，局部窗未对上的公式在前后 ±300s 语音里找精确讲解时刻 ──
+    # 这样能把「留在旧黑板右下角、实际在几分钟前/后讲过」的公式重标回真正讲解它的句子旁，
+    # 避免被 positional_prior 统一挤到本节末尾。
+    if not section.unknown_time and units:
+        wide_lo = max(0.0, section.t_start - 300.0)
+        wide_hi = section.t_end + 300.0
+        local_ids = {u.id for u in cands}
+        wide_units = [u for u in units
+                      if u.id not in local_ids and u.end >= wide_lo and u.start <= wide_hi]
+        if wide_units:
+            wide_toks = {u.id: tokens(u.match_text or u.text) for u in wide_units}
+            reanchor_thresh = max(min_score + 0.14, 0.48)
+            for a in aligned:
+                if a.time_quality not in ("board_only", "unknown"):
+                    continue
+                lt = line_tokens.get(a.line.key) or set()
+                if len(lt) < 2:
+                    continue
+                best_sc, best_u = 0.0, None
+                for u in wide_units:
+                    if len(lt & wide_toks[u.id]) < 2:
+                        continue
+                    sc_u = score(lt, wide_toks[u.id], idf, formula=a.line.is_formula)
+                    if sc_u > best_sc:
+                        best_sc, best_u = sc_u, u
+                if best_u is not None and best_sc >= reanchor_thresh:
+                    s, e, q, ev = _clamp_phrase(lt, best_u, item_map, idf,
+                                                formula=a.line.is_formula)
+                    a.t = round(s, 3)
+                    a.t_span = [round(s, 3), round(e, 3)]
+                    a.raw_t_span = [round(s, 3), round(e, 3)]
+                    a.unit_ids = [best_u.id]
+                    a.score = best_sc
+                    a.time_quality = q
+                    a.evidence = list(ev) + ["semantic_reanchor"]
+                    a.warnings.append({
+                        "level": "info", "code": "semantic_reanchor",
+                        "detail": f"{a.line.key}: 局部窗未匹配，跨窗语音语义重标到 "
+                                  f"{best_u.id} ({s:.1f}s, score={best_sc:.2f})"})
+
     # ── 位置先验：词面没对上的行，按阅读顺序在节窗内定位 ──────────────
     # 真实课上板书行与讲稿的**同音误拼**（OCR「Couchy」/ASR「客系列」vs 真值
     # Cauchy）让词面匹配大面积失配，2026-10-18 实测只有 10/23 行拿到 unit 级，
@@ -528,7 +572,8 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
                     a.time_quality = "unit"
                 prev_t = a.t
                 continue
-        if not section.unknown_time and a.t > section.t_end:
+        if (not section.unknown_time and a.t > section.t_end
+                and "semantic_reanchor" not in (a.evidence or [])):
             a.warnings.append({"level": "warn", "code": "line_time_past_section",
                                "detail": f"{a.line.key} t={a.t:.2f} > section end {section.t_end:.2f}; clamped"})
             a.t = section.t_end
