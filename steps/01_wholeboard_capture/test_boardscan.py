@@ -424,6 +424,57 @@ class ClassroomFusionTest(unittest.TestCase):
         self.assertTrue(valid[20, 20])  # former dilation halo is observed
         self.assertFalse(valid[36, 46])  # actual person remains unresolved
 
+    def test_regular_blackboard_also_avoids_solid_paint_and_matches_exposure(self):
+        class FakeFeat:
+            def __init__(self, cal):
+                pass
+            s = 1.0
+            med = np.array([50, 128, 128])
+            def masks(self, frame):
+                z = np.zeros(frame.shape[:2], np.uint8)
+                return frame, z, z, z, z, z
+        # 1) 单帧时普通黑板（mode=None）也不得涂抹纯色人影块
+        f0 = np.full((120, 160, 3), 80, np.uint8)
+        f0[40:80, 60:100] = 200
+        m0 = np.zeros((120, 160), bool)
+        m0[40:80, 60:100] = True
+        page = {"rect": [10, 10, 150, 110], "mode": None}
+        with patch.object(B, "Feat", FakeFeat):
+            out1, valid1 = B.render_page(page, [0], {0: f0}, {}, {0: m0})
+        self.assertFalse(valid1[55, 75])
+        # 保留观测原像素，而不是填成 feat.med 底色（~50）
+        self.assertEqual(int(out1[55, 75, 0]), 200)
+
+        # 2) 多帧补洞时，若补洞帧整体偏暗（自动曝光波动），融合后亮度应对齐底帧
+        f1 = np.full((120, 160, 3), 60, np.uint8)
+        m1 = np.zeros((120, 160), bool)
+        with patch.object(B, "Feat", FakeFeat):
+            out2, valid2 = B.render_page(page, [0, 1], {0: f0, 1: f1}, {}, {0: m0, 1: m1})
+        self.assertTrue(valid2[55, 75])
+        # 补洞区亮度已匹配底帧（80），不应停留在未对齐的 60
+        self.assertGreaterEqual(int(out2[55, 75, 0]), 72)
+
+    def test_pick_views_prefers_clean_recent_base_and_borrows_neighbor(self):
+        # 构造 40 帧粗扫：第 30 帧（i1）有大块遮挡，第 25 帧字迹相同且几乎无遮挡
+        n, gh, gw = 40, 20, 30
+        ink = np.zeros((n, gh, gw), np.uint8)
+        ink[:, 4:16, 4:26] = B.INK_STRONG
+        occ = np.zeros((n, gh, gw), np.uint8)
+        occ[30, 4:16, 12:22] = B.OCC_ON
+        nb = np.zeros((n, gh, gw), np.uint8)
+        nb[:, :2, :] = B.STATIC_NB  # 顶部静态白墙
+        sc = {"t": np.arange(n, dtype=float), "ink": ink, "occ": occ, "nb": nb}
+        page = {"rect": [0, 0, gw * B.GRID, gh * B.GRID], "i0": 10, "i1": 30}
+        views = B.pick_views(page, sc)
+        # 应优先挑选更干净的近期帧作为底帧，而非被大块遮挡的 30
+        self.assertNotEqual(views[0], 30)
+        self.assertEqual(int((occ[views[0], 4:16, 12:22] >= B.OCC_ON).sum()), 0)
+
+        # 单帧页（i0==i1）被遮挡时，应能向紧邻未擦除帧借景补洞
+        page_short = {"rect": [0, 0, gw * B.GRID, gh * B.GRID], "i0": 30, "i1": 30}
+        views_short = B.pick_views(page_short, sc)
+        self.assertGreaterEqual(len(views_short), 2)
+
 
 class ClassroomSplitTest(unittest.TestCase):
     """data/3 的教室黑板是上下两块：拆成两个板页，各自独立 OCR/提图。"""

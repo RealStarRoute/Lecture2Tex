@@ -681,18 +681,30 @@ def board_pages(slot: dict, sc: dict) -> list[dict]:
         peak = int(cur[last:i + 1].max())
         quiet = max(ERASE_MIN_CELLS // 3, ERASE_QUIET * peak)  # 低于它 = 只是噪声在闪
         if rem[i] >= max(ERASE_MIN_CELLS, ERASE_PART * peak):
-            # 这次擦除从哪开始：往回找窗口累计还在噪声水平的最后时刻
+            # 这次擦除从哪开始：往回找窗口累计还在噪声水平的最后时刻。
+            # rem[s0] 刚越过 quiet，说明第一批真正被擦的字就在 s0 附近（最多往前退 CONFIRM 步），
+            # 不再盲目减整个 ERASE_WINDOW（原写法会丢掉擦前最后 19 秒，且导致与上次擦除的
+            # last 重叠而产生 i0==i1 的单帧死页）。
             s0 = i
             while s0 > last and s0 > i - 2 * w and rem[s0 - 1] > quiet:
                 s0 -= 1
-            lo, hi = last, max(last + 1, s0 - w + 1)
+            pre = s0
+            while pre > last and pre > s0 - CONFIRM and removed[pre - 1] > 0:
+                pre -= 1
+            lo, hi = last, max(last + 1, pre)
             j = lo + int(np.argmax(cur[lo:hi]))                 # 擦之前字最多的那一刻
             snap(j, last, "erase")
-            # 等这次擦除结束（窗口累计回到噪声水平）再开始找下一次
+            # 等这次擦除结束（窗口累计回到噪声水平）再继续检测下一次，
+            # 但下一页的起始帧 last 锚定在实际最后一次擦除发生处（而非 20 秒后的卷积尾巴），
+            # 避免把擦完后 20 秒的干净帧全部吞掉导致下一页只剩 1 帧。
             k = i
+            last_rm = i
+            rm_floor = max(2, int(quiet // max(1, w)))
             while k < n and rem[k] > quiet:
+                if removed[k] > rm_floor:
+                    last_rm = k
                 k += 1
-            last = min(k, n - 1)
+            last = min(max(j + 1, last_rm + 1), n - 1)
             i = k
         else:
             i += 1
@@ -1242,22 +1254,133 @@ MAX_VIEWS = 16      # 一页最多取几帧原图来补被挡住的地方
 
 
 def pick_views(page: dict, sc: dict) -> list[int]:
-    """从截止时刻往回贪心选帧：每格取最晚一次没被挡住的画面。返回采样下标（新→旧）。"""
+    """智能多帧选帧：优先选最新且遮挡最少的干净底帧，再选人物移开最远的帧补齐遮挡区。
+
+    改进要点：
+    1. 排除板框/白墙等永久非板面网格（static_grid），避免把白墙误当成永远补不齐的遮挡；
+    2. 截止时刻 i1 往往正好是老师走上前准备擦板或学生经过的瞬间；在擦前近邻窗口内
+       若存在几乎相同字迹但动态遮挡明显更少的帧，优先以其为底帧（同时保留 i1 补新字）；
+    3. 补洞时按「与待补区域距离最远（减少人物阴影/手臂边缘侵入）」贪心挑选，不再只退 2 秒；
+    4. 若本页时间窗极短且仍有大块遮挡，允许向紧邻前后未擦除帧借景补洞。
+    """
     x0, y0, x1, y1 = page["rect"]
     gx0, gy0, gx1, gy1 = x0 // GRID, y0 // GRID, -(-x1 // GRID), -(-y1 // GRID)
+    n_total = len(sc["t"])
+    i0 = max(0, min(int(page["i0"]), n_total - 1))
+    i1 = max(i0, min(int(page["i1"]), n_total - 1))
     k3 = np.ones((3, 3), np.uint8)
-    need = np.ones((gy1 - gy0, gx1 - gx0), bool)
-    views = []
-    i = page["i1"]
-    while i >= page["i0"] and need.any() and len(views) < MAX_VIEWS:
-        occ = cv2.dilate((sc["occ"][i, gy0:gy1, gx0:gx1] >= OCC_ON).astype(np.uint8), k3) > 0
-        gain = need & ~occ
-        if not views or gain.sum() >= max(4, 0.005 * need.size):
-            views.append(i)
-            need &= occ
-            i -= 2
-        else:
-            i -= 1
+    k5 = np.ones((5, 5), np.uint8)
+
+    # 识别本页时间段内的静态非板面区域（板框、白墙、横梁），不纳入待补遮挡
+    nb_slice = sc.get("nb")
+    if nb_slice is not None and len(nb_slice) > i1:
+        nb_seg = nb_slice[i0:i1 + 1, gy0:gy1, gx0:gx1]
+        static_grid = np.median(nb_seg, axis=0) >= STATIC_NB
+    else:
+        static_grid = np.zeros((gy1 - gy0, gx1 - gx0), bool)
+    board_area = ~static_grid
+    if int(board_area.sum()) < 8:
+        board_area = np.ones((gy1 - gy0, gx1 - gx0), bool)
+    board_cells = int(board_area.sum())
+
+    occ_arr = sc["occ"][:, gy0:gy1, gx0:gx1] >= OCC_ON
+    ink_arr = sc["ink"][:, gy0:gy1, gx0:gx1] >= INK_STRONG
+
+    def _occ(idx: int) -> np.ndarray:
+        return (cv2.dilate(occ_arr[idx].astype(np.uint8), k3) > 0) & board_area
+
+    def _occ_wide(idx: int) -> np.ndarray:
+        return (cv2.dilate(occ_arr[idx].astype(np.uint8), k5) > 0) & board_area
+
+    # 1. 在近邻完成态窗口内挑选最干净的底帧（避免拿正在擦板/人挡正中的 i1 当唯一底帧）
+    base = i1
+    occ_i1 = _occ(i1)
+    occ_i1_cnt = int(occ_i1.sum())
+    if occ_i1_cnt > max(4, int(0.02 * board_cells)) and i1 > i0:
+        near_lo = max(i0, i1 - 25)
+        best_idx = i1
+        best_occ = occ_i1_cnt
+        ink_i1 = ink_arr[i1]
+        for k in range(i1 - 1, near_lo - 1, -1):
+            ok_occ = _occ(k)
+            cnt = int(ok_occ.sum())
+            if cnt >= best_occ:
+                continue
+            # 校验 k 帧在双方都可见的区域上几乎包含了 i1 的全部字迹
+            vis_both = board_area & ~occ_i1 & ~ok_occ
+            ref_ink = ink_i1 & vis_both
+            ref_n = int(ref_ink.sum())
+            if ref_n >= 10:
+                missing = int((ref_ink & ~ink_arr[k]).sum())
+                if missing > max(6, int(0.05 * ref_n)):
+                    continue
+            best_occ = cnt
+            best_idx = k
+        if best_occ < int(0.8 * occ_i1_cnt):
+            base = best_idx
+
+    views: list[int] = [base]
+    need = board_area & _occ(base)
+    # 若换了更早的干净底帧，但 i1 上可能多写了局部新字，把 i1 放进次优先视图以补齐新字
+    if base != i1 and (need & ~occ_i1).sum() >= 4:
+        views.append(i1)
+        need &= occ_i1
+
+    # 2. 在 [i0, i1] 内按「净增益最大 + 尽量远离人物边缘（k5 无遮挡）」贪心选补洞帧
+    min_gain = max(4, int(0.005 * board_cells))
+    used = set(views)
+    # 采样候选池（过长段落按步长抽样，保证速度且覆盖全段）
+    span = i1 - i0 + 1
+    step = 1 if span <= 180 else max(1, span // 180)
+    cand_pool = list(range(i1, i0 - 1, -step))
+    if i0 not in cand_pool:
+        cand_pool.append(i0)
+
+    while need.any() and len(views) < MAX_VIEWS:
+        best_k = None
+        best_score = (0, 0, -10**9)
+        for k in cand_pool:
+            if k in used:
+                continue
+            ok_occ = _occ(k)
+            gain = int((need & ~ok_occ).sum())
+            if gain < min_gain:
+                continue
+            # 优先人物离待补区更远（k5 也不沾边，阴影更少）且时间离 base 更近的帧
+            clean_gain = int((need & ~_occ_wide(k)).sum())
+            recency = -abs(k - base)
+            score = (clean_gain, gain, recency)
+            if score > best_score:
+                best_score = score
+                best_k = k
+        if best_k is None:
+            break
+        views.append(best_k)
+        used.add(best_k)
+        need &= _occ(best_k)
+
+    # 3. 兜底：若本页窗口很短且仍有较多未覆盖板面，从紧邻前后未擦除帧借景补洞
+    if int(need.sum()) >= max(8, int(0.02 * board_cells)) and len(views) < MAX_VIEWS:
+        ref_ink_base = ink_arr[base]
+        occ_base = _occ(base)
+        extra_cands = list(range(max(0, i0 - 1), max(-1, i0 - 31), -2))
+        extra_cands += list(range(min(n_total - 1, i1 + 1), min(n_total, i1 + 21), 2))
+        for k in extra_cands:
+            if k in used or not need.any() or len(views) >= MAX_VIEWS:
+                break
+            ok_occ = _occ(k)
+            gain = int((need & ~ok_occ).sum())
+            if gain < min_gain:
+                continue
+            vis_both = board_area & ~occ_base & ~ok_occ
+            ref_n = int((ref_ink_base & vis_both).sum())
+            if ref_n >= 15:
+                lost = int((ref_ink_base & vis_both & ~ink_arr[k]).sum()) / ref_n
+                if lost > 0.12:
+                    continue
+            views.append(k)
+            used.add(k)
+            need &= ok_occ
     return views
 
 
@@ -1278,13 +1401,55 @@ def static_mask(page: dict, sc: dict, shape: tuple[int, int], crop: tuple[int, i
     return cv2.dilate(out, np.ones((2 * GRID + 1, 2 * GRID + 1), np.uint8))[y0:y1, x0:x1] > 0
 
 
+def _match_exposure(src: np.ndarray, dst: np.ndarray, ref_mask: np.ndarray) -> np.ndarray:
+    """将补洞源帧 src 的亮度/色偏对齐到底帧 dst，消除自动曝光波动导致的拼缝残影。"""
+    if int(ref_mask.sum()) < 400:
+        return src
+    s_px = src[ref_mask].astype(np.float32)
+    d_px = dst[ref_mask].astype(np.float32)
+    s_med = np.median(s_px, axis=0)
+    d_med = np.median(d_px, axis=0)
+    gain = np.clip((d_med + 8.0) / (s_med + 8.0), 0.84, 1.20)
+    # 轻微偏置补偿暗部漂移
+    adj = src.astype(np.float32) * gain
+    return np.clip(adj, 0, 255).astype(np.uint8)
+
+
+def _blend_patch(out: np.ndarray, src: np.ndarray, take: np.ndarray, feather: int = 9) -> None:
+    """将 src[take] 羽化融合进 out：内部 100% 保持清晰笔画，仅边界数像素平滑过渡去拼缝。"""
+    if not take.any():
+        return
+    if feather <= 1:
+        out[take] = src[take]
+        return
+    # 仅在 take 区域的外接框内做小半径羽化，兼顾速度与画质
+    ys, xs = np.where(take)
+    h, w = take.shape
+    r = feather
+    y0, y1 = max(0, int(ys.min()) - r), min(h, int(ys.max()) + r + 1)
+    x0, x1 = max(0, int(xs.min()) - r), min(w, int(xs.max()) + r + 1)
+    sub_mask = take[y0:y1, x0:x1].astype(np.float32)
+    # 先对 mask 略微扩张 2px 使过渡带落在已填充/待填充交界处，再高斯羽化
+    k = 2 * (r // 2) + 1
+    alpha = cv2.GaussianBlur(sub_mask, (k, k), 0)
+    # 保证核心区域严格为 1.0，不让底帧里的人影渗出来
+    eroded = cv2.erode(sub_mask, np.ones((3, 3), np.uint8), iterations=1)
+    alpha = np.where(eroded > 0.5, 1.0, np.where(sub_mask > 0.5, np.maximum(alpha, 0.5), alpha * 0.5))
+    a3 = alpha[..., None]
+    blended = out[y0:y1, x0:x1].astype(np.float32) * (1.0 - a3) + src[y0:y1, x0:x1].astype(np.float32) * a3
+    out[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
+
+
 def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal: dict,
                 person: dict[int, np.ndarray] | None = None,
                 sc: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """原分辨率合成：新帧优先，被挡的像素用更早的帧补。
+    """原分辨率无痕合成：干净底帧优先，被挡区域经曝光对齐+羽化融合由其他帧补齐。
 
-    教室模式用未外扩的人形掩码二次恢复安全边；仍不可见的区域保留原帧，
-    不填纯色。普通板书模式保留历史处理。返回 (图, 看清过的像素掩码)。
+    1. 第一轮用外扩人形+颜色掩码（含人影/手臂安全边）补齐主区域，并在粘贴前匹配曝光
+       与边界羽化，消除硬拼缝和半透明暗影；
+    2. 第二轮用未外扩人形掩码 + 5px 边界保护从真实帧恢复安全边像素；
+    3. 全部帧均不可见的像素保留观测原图，绝不涂抹纯色人影块。
+    返回 (图, 看清过的像素掩码)。
     """
     feat = Feat(cal)
     s = 1.0 / feat.s
@@ -1292,10 +1457,13 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
     x0, y0, x1, y1 = [int(round(v * s)) for v in page["rect"]]
     y0, y1 = max(0, y0 + INSET), min(H, y1 - INSET)
     x0, x1 = max(0, x0 + INSET), min(W, x1 - INSET)
-    pad = max(15, int(round(OCC_PAD * W)))
+    pad = max(18, int(round(max(OCC_PAD, 0.018) * W)))
+    pad_per = max(24, int(round(0.026 * W)))
     kpad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+    kpad_per = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad_per + 1, 2 * pad_per + 1))
     static = (static_mask(page, sc, (H, W), (x0, y0, x1, y1), feat.s)
               if sc is not None else np.zeros((y1 - y0, x1 - x0), bool))
+
     out = None
     filled = None
     for i in views:
@@ -1306,40 +1474,35 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
         occ[y0:y1, x0:x1][static] = 0
         per = (person[i].astype(np.uint8) if person is not None and i in person
                else np.zeros((H, W), np.uint8))
-        # 在整帧上外扩再裁：人在裁框外、手伸进来的情况也包进去
-        per = cv2.dilate(per, kpad)[y0:y1, x0:x1] > 0
+        # 在整帧上外扩再裁：人在裁框外、手伸进来以及身体旁边的投射阴影也包进去
+        per = cv2.dilate(per, kpad_per)[y0:y1, x0:x1] > 0
         occ = (cv2.dilate(occ, kpad)[y0:y1, x0:x1] > 0) | per
         if out is None:
-            out, filled, unseen = crop.copy(), ~occ, per.copy()
+            out, filled = crop.copy(), ~occ
         else:
             take = ~filled & ~occ
-            out[take] = crop[take]
-            filled |= take
-            unseen &= per
-    if page.get("mode") == "classroom" and person:
-        # Dilated masks are conservative first-pass exclusion zones, not proof
-        # that their entire halo is occluded. Recover halo pixels from real
-        # frames using the unexpanded person mask plus a small boundary guard.
+            if take.any():
+                ref = filled & ~occ & ~static
+                crop_adj = _match_exposure(crop, out, ref)
+                _blend_patch(out, crop_adj, take, feather=9)
+                filled |= take
+
+    # 第二轮：用未外扩人形掩码 + 5px 安全边从真实帧恢复第一轮过度外扩掉的清晰字迹
+    if person:
         guard = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         for i in views:
             if i not in person:
-                continue                 # absent detector output is not evidence
+                continue
             raw = cv2.dilate(person[i].astype(np.uint8), guard)[y0:y1, x0:x1] > 0
             take = ~filled & ~raw
-            out[take] = frames[i][y0:y1, x0:x1][take]
-            filled |= take
-        # Unknown content must remain an observed pixel, never invented board
-        # colour. filled=False still records that it was not recovered.
-        return out, filled
+            if take.any():
+                crop = frames[i][y0:y1, x0:x1]
+                ref = filled & ~raw & ~static
+                crop_adj = _match_exposure(crop, out, ref)
+                _blend_patch(out, crop_adj, take, feather=5)
+                filled |= take
 
-    # 所有帧里都被**人**挡着的像素填板面底色（字本来就看不见，留人影只会干扰 OCR）。
-    # 只按人形掩码填：颜色判出来的「遮挡」可能是板框阴影/粗粉笔，填了会抹掉字
-    unseen &= ~filled
-    if unseen.any():
-        ref = filled & ~unseen
-        bg = (np.median(out[ref].reshape(-1, 3), axis=0) if ref.any()
-              else cv2.cvtColor(np.uint8([[feat.med]]), cv2.COLOR_LAB2BGR)[0, 0])
-        out[unseen] = np.asarray(bg, np.uint8)
+    # 所有帧仍不可见的像素保留观测原图，绝不涂抹纯色块；filled=False 仍如实记录给 dedup
     return out, filled
 
 
