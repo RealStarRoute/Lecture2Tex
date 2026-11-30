@@ -192,12 +192,23 @@ def _queue_status(row: dict) -> str:
     return {"succeeded": "done", "failed": "error", "interrupted": "error"}.get(st, st)
 
 
+def _job_dirs(cfg: dict, jid: str, params: dict) -> tuple[Path, Path]:
+    """返回任务的 (out_dir, work_dir)；若指定了 data/<课程>/<讲次> 则两者合一原地落盘。"""
+    wd = (params.get("work_dir") or "").strip()
+    if wd:
+        p = Path(wd)
+        return p, p
+    base = cfgmod.outputs_dir(cfg) / jid
+    return base, base / "work"
+
+
 def _queue_view(row: dict, full: bool = False) -> dict:
     import time as _t
     cfg = cfgmod.load()
     status = _queue_status(row)
+    params = _queue_params(row)
     # 讲义任务统一显示为 pipeline 阶段，前端 weight()/阶段文案才生效
-    mode = _queue_params(row).get("mode") or "summary"
+    mode = params.get("mode") or "summary"
     if status == "running" and mode == "notes":
         stage = "pipeline"
     elif status == "running" and row.get("stage") in ("extracting", "transcribing", "summarizing"):
@@ -207,8 +218,7 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     labels = {"queued": "排队中", "pipeline": "生成讲义", "extracting": "抽取音频",
               "transcribing": "本地转写", "summarizing": "大模型总结",
               "done": "完成", "error": "出错", "cancelled": "已取消"}
-    out = cfgmod.outputs_dir(cfg) / row["id"]
-    params = _queue_params(row)
+    out, work = _job_dirs(cfg, row["id"], params)
     d = {
         "id": row["id"], "title": row.get("title") or params.get("title") or row["id"],
         "category": params.get("category") or "",
@@ -222,12 +232,13 @@ def _queue_view(row: dict, full: bool = False) -> dict:
         "finished": row.get("finished_at") or 0,
         "params": {k: v for k, v in params.items() if k != "title"},
         "out_dir": str(out),
+        "work_dir": str(work),
         "pipeline_step": row.get("pipeline_step") or "",
         "attempt": row.get("attempt") or 1,
     }
     if full:
         d["files"] = {name: path.is_file()
-                      for name, path in _queue_result_paths(out, mode).items()}
+                      for name, path in _queue_result_paths(out, work, mode).items()}
     return d
 
 
@@ -250,18 +261,19 @@ def _queue_events(row: dict, after: int = 0, limit: int = 200):
     return out, nxt
 
 
-def _queue_result_paths(out: Path, mode: str) -> dict[str, Path]:
+def _queue_result_paths(out: Path, work: Path, mode: str) -> dict[str, Path]:
     files = {name: out / name for name in
              ("summary.md", "transcript.txt", "transcript.srt", "transcript.json")}
     if mode == "notes":
-        files.update({name: out / "work" / rel for name, rel in pipeline.RESULT_FILES.items()})
+        files.update({name: work / rel for name, rel in pipeline.RESULT_FILES.items()})
     return files
 
 
 def _queue_result(row: dict, name: str):
-    out = cfgmod.outputs_dir(cfgmod.load()) / row["id"]
-    mode = _queue_params(row).get("mode") or "summary"
-    return _queue_result_paths(out, mode).get(name)
+    params = _queue_params(row)
+    out, work = _job_dirs(cfgmod.load(), row["id"], params)
+    mode = params.get("mode") or "summary"
+    return _queue_result_paths(out, work, mode).get(name)
 
 
 def _queue_route(handler, row: dict, action: str, method: str, q: dict):
@@ -310,9 +322,11 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
             conn.close()
         if ok:
             import shutil
-            out = cfgmod.outputs_dir(cfgmod.load()) / jid
-            if out.is_dir():
-                shutil.rmtree(out, ignore_errors=True)
+            params = _queue_params(row)
+            if not (params.get("work_dir") or "").strip():
+                out = cfgmod.outputs_dir(cfgmod.load()) / jid
+                if out.is_dir():
+                    shutil.rmtree(out, ignore_errors=True)
         handler._json({"ok": ok})
         return True
     if action == "meta" and method == "POST":
@@ -350,7 +364,7 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         return True
     if action == "reader" and method == "GET":
         from app import reader as readermod
-        work = cfgmod.outputs_dir(cfgmod.load()) / jid / "work"
+        _, work = _job_dirs(cfgmod.load(), jid, _queue_params(row))
         payload = readermod.build_reader_payload(work, jid)
         payload["title"] = full["title"]
         handler._json(payload)
@@ -364,7 +378,7 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         return True
     if action.startswith("asset/") and method == "GET":
         from app import reader as readermod
-        work = cfgmod.outputs_dir(cfgmod.load()) / jid / "work"
+        _, work = _job_dirs(cfgmod.load(), jid, _queue_params(row))
         rel = action[len("asset/"):]
         target = readermod.safe_asset_path(work, rel)
         if target is None:
@@ -802,9 +816,28 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": str(e)}, 400)
             if path == "/api/upload/chunk" and method == "POST":
                 try:
+                    raw_course = urllib.parse.unquote(
+                        self.headers.get("X-Upload-Course") or q.get("course") or ""
+                    ).strip()
+                    allocator = None
+                    if raw_course:
+                        from app import vault as vaultmod
+                        vaultmod.sanitize_course_name(raw_course)
+
+                        def _alloc_chunk(orig_name: str):
+                            ldir, cname, no = vaultmod.allocate_lecture_dir(raw_course)
+                            ext = Path(orig_name).suffix.lower() or ".mp4"
+                            return ldir / f"{no}{ext}", {
+                                "course": cname, "lecture_no": no, "work_dir": str(ldir),
+                            }
+                        allocator = _alloc_chunk
                     info = uploadmod.save_chunk(self, cfgmod.uploads_dir(cfg),
-                                                cfgmod.upload_max_bytes(cfg), username)
+                                                cfgmod.upload_max_bytes(cfg), username,
+                                                final_allocator=allocator)
                     return self._json(info)
+                except ValueError as e:
+                    self.close_connection = True
+                    return self._json({"error": str(e)}, 400)
                 except uploadmod.UploadError as e:
                     self.close_connection = True
                     body = {"error": str(e)}
@@ -813,9 +846,28 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(body, e.http_status)
             if path == "/api/upload" and method == "POST":
                 try:
+                    raw_course = urllib.parse.unquote(
+                        self.headers.get("X-Upload-Course") or q.get("course") or ""
+                    ).strip()
+                    allocator = None
+                    if raw_course:
+                        from app import vault as vaultmod
+                        vaultmod.sanitize_course_name(raw_course)
+
+                        def _alloc_stream(orig_name: str):
+                            ldir, cname, no = vaultmod.allocate_lecture_dir(raw_course)
+                            ext = Path(orig_name).suffix.lower() or ".mp4"
+                            return ldir / f"{no}{ext}", {
+                                "course": cname, "lecture_no": no, "work_dir": str(ldir),
+                            }
+                        allocator = _alloc_stream
                     info = uploadmod.save_stream(self, cfgmod.uploads_dir(cfg),
-                                                 cfgmod.upload_max_bytes(cfg))
+                                                 cfgmod.upload_max_bytes(cfg),
+                                                 final_allocator=allocator)
                     return self._json(info)
+                except ValueError as e:
+                    self.close_connection = True
+                    return self._json({"error": str(e)}, 400)
                 except uploadmod.UploadError as e:
                     # 请求体可能没读完（413/415 提前拒绝），这条连接不能留着复用
                     self.close_connection = True
@@ -852,14 +904,37 @@ class Handler(BaseHTTPRequestHandler):
                     backend = body.get("backend") or cfgmod.default_backend(cfg)
                     if backend not in ("local", "api"):
                         return self._json({"error": f"未知后端: {backend}"}, 400)
+                    from app import vault as vaultmod
+                    req_course = (body.get("course") or "").strip()
+                    work_dir = ""
+                    detected = vaultmod.detect_vault_lecture_dir(Path(media))
+                    if detected is not None:
+                        vdir, vcname, _vno = detected
+                        work_dir = str(vdir)
+                        if not req_course:
+                            req_course = vcname
+                    elif req_course:
+                        try:
+                            import shutil
+                            ldir, cname, no = vaultmod.allocate_lecture_dir(req_course)
+                            ext = Path(media).suffix.lower() or ".mp4"
+                            dest_media = ldir / f"{no}{ext}"
+                            shutil.copy2(media, dest_media)
+                            media = str(dest_media)
+                            work_dir = str(ldir)
+                            req_course = cname
+                        except (OSError, ValueError) as e:
+                            return self._json({"error": f"分配课程目录失败: {e}"}, 400)
                     params = {
                         "mode": mode,
                         "backend": backend,
                         "summarize": bool(body.get("summarize", mode == "summary")),
                         "language": body.get("language") or "auto",
                         "style": body.get("style") or "course",
-                        "title": body.get("title") or Path(media).stem,
-                        "category": (body.get("category") or "").strip(),
+                        "title": body.get("title") or (f"{req_course} · 第 {Path(work_dir).name} 讲" if work_dir and Path(work_dir).name.isdigit() and req_course else Path(media).stem),
+                        "category": (body.get("category") or req_course).strip(),
+                        "course": req_course,
+                        "work_dir": work_dir,
                         "extra_request": (body.get("extra_request") or "").strip(),
                     }
                     if mode == "summary":
@@ -984,6 +1059,30 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/vault/cache/clear" and method == "POST":
                 from app import vault as vaultmod
                 return self._json(vaultmod.clear_media_cache())
+            if path == "/api/vault/course-dirs" and method == "GET":
+                from app import vault as vaultmod
+                return self._json({
+                    "vault_dir": str(vaultmod.vault_root()),
+                    "courses": vaultmod.list_course_dirs(),
+                })
+            if path == "/api/vault/course-dirs" and method == "POST":
+                from app import vault as vaultmod
+                body = self._body()
+                try:
+                    info = vaultmod.create_course_dir(body.get("name") or "")
+                    return self._json({"course": info}, 201)
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 400)
+            if path == "/api/vault/course-dirs/merge" and method == "POST":
+                from app import vault as vaultmod
+                body = self._body()
+                try:
+                    res = vaultmod.merge_course_dirs(
+                        body.get("source") or "", body.get("target") or "",
+                    )
+                    return self._json(res)
+                except (OSError, ValueError) as exc:
+                    return self._json({"error": str(exc)}, 400)
             if path == "/api/vault/lectures" and method == "GET":
                 from app import vault as vaultmod
                 return self._json({

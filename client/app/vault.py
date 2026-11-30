@@ -335,6 +335,151 @@ def _is_lecture_dir(d: Path) -> bool:
     )) or (d / "build" / "notes.pdf").is_file()
 
 
+_INVALID_COURSE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_DIRS = {"test", "__pycache__", ".git", ".lecture2tex", _LINK_GROUP}
+
+
+def sanitize_course_name(raw: str) -> str:
+    """净化自定义课程目录名（支持中文/英文/空格/短横线，禁止路径穿越与非法字符）。"""
+    name = re.sub(r"\s+", " ", str(raw or "").strip())
+    if not name or name in (".", "..") or name.startswith("."):
+        raise ValueError("请输入有效的课程名称（支持中文或英文）")
+    if _INVALID_COURSE_RE.search(name) or ".." in name:
+        raise ValueError("课程名称不能包含路径分隔符或特殊非法字符")
+    if name in _RESERVED_DIRS or name.endswith("_check"):
+        raise ValueError(f"课程名称不能使用保留目录名：{name}")
+    if len(name) > 60:
+        raise ValueError("课程名称不能超过 60 个字符")
+    return name
+
+
+def _next_lecture_no(course_dir: Path) -> int:
+    hi = 0
+    if course_dir.is_dir():
+        for p in course_dir.iterdir():
+            if p.is_dir() and p.name.isdigit():
+                hi = max(hi, int(p.name))
+    return hi + 1
+
+
+def list_course_dirs(root: Path | None = None) -> list[dict[str, Any]]:
+    """列出 data/ 下可用于归档讲次的课程目录（排除单讲平铺目录、test 与临时验证目录）。"""
+    base = (root or vault_root()).resolve()
+    if not base.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for child in sorted(base.iterdir(), key=lambda p: _natural_key(p.name)):
+        if not child.is_dir() or child.name.startswith(".") or child.name in _RESERVED_DIRS:
+            continue
+        if child.name.endswith("_check"):
+            continue
+        # 顶层本身就是单讲目录（例如旧数据 data/1..data/9）且下面没有数字讲次子目录的，不作为课程容器
+        sub_nums = [int(p.name) for p in child.iterdir() if p.is_dir() and p.name.isdigit()]
+        if _is_lecture_dir(child) and not sub_nums:
+            continue
+        next_no = (max(sub_nums) + 1) if sub_nums else 1
+        out.append({
+            "name": child.name,
+            "label": f"课程 {child.name}" if child.name.isdigit() else child.name,
+            "lecture_count": len(sub_nums),
+            "next_no": next_no,
+            "path": str(child),
+        })
+    return out
+
+
+def create_course_dir(course_name: str, root: Path | None = None) -> dict[str, Any]:
+    """在 data/ 下新建自定义课程目录（已存在则直接返回信息）。"""
+    safe = sanitize_course_name(course_name)
+    base = (root or vault_root()).resolve()
+    cdir = base / safe
+    cdir.mkdir(parents=True, exist_ok=True)
+    sub_nums = [int(p.name) for p in cdir.iterdir() if p.is_dir() and p.name.isdigit()]
+    return {
+        "name": safe,
+        "label": f"课程 {safe}" if safe.isdigit() else safe,
+        "lecture_count": len(sub_nums),
+        "next_no": (max(sub_nums) + 1) if sub_nums else 1,
+        "path": str(cdir),
+    }
+
+
+def allocate_lecture_dir(course_name: str, root: Path | None = None) -> tuple[Path, str, int]:
+    """在 data/<课程名>/ 下按顺序分配下一个数字讲次子目录（1, 2, 3...），返回 (目录, 课程名, 讲次号)。"""
+    safe = sanitize_course_name(course_name)
+    base = (root or vault_root()).resolve()
+    cdir = base / safe
+    cdir.mkdir(parents=True, exist_ok=True)
+    no = _next_lecture_no(cdir)
+    while True:
+        target = cdir / str(no)
+        try:
+            target.mkdir(parents=False, exist_ok=False)
+            return target, safe, no
+        except FileExistsError:
+            no += 1
+
+
+def merge_course_dirs(source_name: str, target_name: str, root: Path | None = None) -> dict[str, Any]:
+    """将 data/<source_name>/ 下的所有讲次子目录按顺序合并迁移到 data/<target_name>/。"""
+    src_safe = sanitize_course_name(source_name)
+    dst_safe = sanitize_course_name(target_name)
+    if src_safe == dst_safe:
+        raise ValueError("源课程与目标课程不能相同")
+    base = (root or vault_root()).resolve()
+    src_dir = base / src_safe
+    if not src_dir.is_dir():
+        raise ValueError(f"源课程目录不存在：{src_safe}")
+    dst_dir = base / dst_safe
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    subs = [p for p in sorted(src_dir.iterdir(), key=lambda p: _natural_key(p.name))
+            if p.is_dir() and not p.name.startswith(".")]
+    moved: list[dict[str, Any]] = []
+    if not subs and _is_lecture_dir(src_dir):
+        # 源目录本身是单讲目录，直接整目录移为目标课程的下一个讲次
+        target, _, no = allocate_lecture_dir(dst_safe, root=base)
+        target.rmdir()
+        shutil.move(str(src_dir), str(target))
+        moved.append({"from": src_safe, "to": f"{dst_safe}/{no}", "lecture_no": no})
+    else:
+        for sub in subs:
+            target, _, no = allocate_lecture_dir(dst_safe, root=base)
+            target.rmdir()
+            shutil.move(str(sub), str(target))
+            moved.append({"from": f"{src_safe}/{sub.name}", "to": f"{dst_safe}/{no}", "lecture_no": no})
+        # 若源目录已空，移除空壳目录
+        try:
+            if src_dir.is_dir() and not any(src_dir.iterdir()):
+                src_dir.rmdir()
+        except OSError:
+            pass
+    return {
+        "source": src_safe,
+        "target": dst_safe,
+        "moved_count": len(moved),
+        "moved": moved,
+        "next_no": _next_lecture_no(dst_dir),
+    }
+
+
+def detect_vault_lecture_dir(media_path: Path, root: Path | None = None) -> tuple[Path, str, int | None] | None:
+    """若媒体文件已位于 data/<课程>/<讲次>/ 内，返回 (讲次目录, 课程名, 讲次号) 以原地运行。"""
+    try:
+        base = (root or vault_root()).resolve()
+        mp = media_path.expanduser().resolve()
+        rel = mp.parent.relative_to(base)
+    except (OSError, ValueError):
+        return None
+    parts = rel.parts
+    if len(parts) == 2 and parts[0] not in _RESERVED_DIRS and not parts[0].startswith("."):
+        no = int(parts[1]) if parts[1].isdigit() else None
+        return mp.parent, parts[0], no
+    if len(parts) == 1 and parts[0] not in _RESERVED_DIRS and not parts[0].startswith("."):
+        return mp.parent, parts[0], None
+    return None
+
+
 def _find_video(d: Path) -> Path | None:
     if (d / _LINK_FILE).is_file():
         return _source(_load_json(d / _LINK_FILE).get("video"), _VIDEO_EXTS)
@@ -395,8 +540,12 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
         lid = _encode_id(rel)
         parts = rel.split("/")
         if len(parts) > 1:
-            course = parts[0] if parts[0] == _LINK_GROUP else f"课程 {parts[0]}"
-            course_id = "vault-linked" if parts[0] == _LINK_GROUP else f"vault-{parts[0]}"
+            if parts[0] == _LINK_GROUP:
+                course = parts[0]
+                course_id = "vault-linked"
+            else:
+                course = f"课程 {parts[0]}" if parts[0].isdigit() else parts[0]
+                course_id = f"vault-{parts[0]}"
         else:
             course = "单讲目录"
             course_id = "vault-single"

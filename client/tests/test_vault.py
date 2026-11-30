@@ -194,6 +194,107 @@ class VaultClientTest(unittest.TestCase):
         finally:
             vaultmod._REMUX_CACHE_DIR = old_dir
 
+    def test_custom_course_upload_sequential_numbering_inplace_and_merge(self):
+        # 1. 新建自定义中文课程目录并顺序上传两讲（分块上传 + 流式上传）
+        import shutil
+        from urllib.parse import quote
+        from app import vault as vaultmod
+
+        vroot = vaultmod.vault_root()
+        try:
+            req_mk = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/vault/course-dirs",
+                method="POST",
+                data=json.dumps({"name": "高等代数"}, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with self.opener.open(req_mk, timeout=5) as r:
+                self.assertEqual(r.status, 201)
+                mk = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(mk["course"]["name"], "高等代数")
+            self.assertEqual(mk["course"]["next_no"], 1)
+
+            # 2. 分块上传第 1 讲 → 落盘 data/高等代数/1/1.mp4
+            payload1 = b"FAKE-MP4-LEC1" * 16
+            req_up1 = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/upload/chunk",
+                method="POST",
+                data=payload1,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Upload-Id": "testupload_0001",
+                    "X-Upload-Name": quote("第一讲.mp4"),
+                    "X-Upload-Offset": "0",
+                    "X-Upload-Total": str(len(payload1)),
+                    "X-Upload-Course": quote("高等代数"),
+                },
+            )
+            with self.opener.open(req_up1, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                up1 = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(up1["complete"])
+            self.assertEqual(up1["course"], "高等代数")
+            self.assertEqual(up1["lecture_no"], 1)
+            p1 = Path(up1["path"])
+            self.assertTrue(p1.is_file())
+            self.assertEqual(p1.parent.name, "1")
+            self.assertEqual(p1.parent.parent.name, "高等代数")
+            self.assertEqual(p1.name, "1.mp4")
+
+            # 3. 再上传第 2 讲 → 自动递增编号为 data/高等代数/2/2.mp4
+            req_up2 = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/upload/chunk",
+                method="POST",
+                data=payload1,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Upload-Id": "testupload_0002",
+                    "X-Upload-Name": quote("第二讲.mp4"),
+                    "X-Upload-Offset": "0",
+                    "X-Upload-Total": str(len(payload1)),
+                    "X-Upload-Course": quote("高等代数"),
+                },
+            )
+            with self.opener.open(req_up2, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                up2 = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(up2["lecture_no"], 2)
+            self.assertEqual(Path(up2["path"]).parent.name, "2")
+
+            # 4. 检测已在 data/ 内的视频：原地运行不重复拷贝
+            det = vaultmod.detect_vault_lecture_dir(p1)
+            self.assertIsNotNone(det)
+            self.assertEqual(det[0], p1.parent.resolve())
+            self.assertEqual(det[1], "高等代数")
+            self.assertEqual(det[2], 1)
+
+            # 5. 写入 fuse.json 后，Vault 索引应直接显示自定义课程名「高等代数」而非「课程 高等代数」
+            (p1.parent / "fuse.json").write_text(json.dumps({"sections": []}, ensure_ascii=False), encoding="utf-8")
+            lecs = vaultmod.list_lectures()
+            ga = [x for x in lecs if x["course"] == "高等代数"]
+            self.assertEqual(len(ga), 1)
+            self.assertEqual(ga[0]["no"], 1)
+
+            # 6. 合并课程：把临时课程「LinearAlgebra」合并进「高等代数」，自动顺延为 #3
+            ldir_tmp, _, _ = vaultmod.allocate_lecture_dir("LinearAlgebra")
+            (ldir_tmp / "1.mp4").write_bytes(b"FAKE-MP4-LA")
+            req_mg = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/vault/course-dirs/merge",
+                method="POST",
+                data=json.dumps({"source": "LinearAlgebra", "target": "高等代数"}, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with self.opener.open(req_mg, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                mg = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(mg["moved_count"], 1)
+            self.assertEqual(mg["moved"][0]["to"], "高等代数/3")
+            self.assertTrue((vroot / "高等代数" / "3" / "1.mp4").is_file())
+            self.assertFalse((vroot / "LinearAlgebra").exists())
+        finally:
+            shutil.rmtree(vroot / "高等代数", ignore_errors=True)
+            shutil.rmtree(vroot / "LinearAlgebra", ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

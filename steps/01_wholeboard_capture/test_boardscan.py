@@ -475,6 +475,21 @@ class ClassroomFusionTest(unittest.TestCase):
         views_short = B.pick_views(page_short, sc)
         self.assertGreaterEqual(len(views_short), 2)
 
+    def test_slots_of_keeps_dual_side_by_side_blackboards(self):
+        # 左右两块并排黑板中间有墙缝，slots_of 应同时保留左板和右板
+        n, w, h = 40, 200, 60
+        colp = np.zeros((n, w), np.float32)
+        colp[:, 96:104] = 0.95  # 中间墙缝
+        rowp = np.zeros((n, h), np.float32)
+        edge = np.zeros((n, h), np.float32)
+        cal = {"rois": [[0, 0, w, h]], "size": [w, h], "med": [80, 128, 128], "mad": [10, 5, 5]}
+        sc = {"t": np.arange(n, dtype=float), "colp": [colp], "rowp": [rowp], "edge": [edge]}
+        slots = B.slots_of(cal, sc)
+        self.assertEqual(len(slots), 2)
+        self.assertEqual(slots[0]["band"], 0)
+        self.assertEqual(slots[1]["band"], 1)
+        self.assertLessEqual(slots[0]["rect"][2], slots[1]["rect"][0])
+
 
 class ClassroomSplitTest(unittest.TestCase):
     """data/3 的教室黑板是上下两块：拆成两个板页，各自独立 OCR/提图。"""

@@ -42,6 +42,17 @@
   <section>
     <div class="card">
       <h2>新建任务</h2>
+      <div style="margin-bottom:10px">
+        <label for="targetCourse">保存到课程目录（<code>data/&lt;课程名&gt;/&lt;讲次编号&gt;/</code>）</label>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <select id="targetCourse" class="grow" onchange="onTargetCourseChange()">
+            <option value="__new__">＋ 新建课程…</option>
+          </select>
+          <input id="newCourseName" class="grow" placeholder="输入自定义课程名（中/英文，如：高等代数）" oninput="updateCourseHint()" style="min-width:190px">
+          <button type="button" onclick="openMergeCourse()" title="把一个课程目录的讲次顺序合并到另一个课程">🔀 合并课程</button>
+        </div>
+        <div class="hint" id="courseSaveHint" style="margin-top:4px">上传后视频、中间产物与 PDF 将统一保存到 data/&lt;课程名&gt;/1/，讲次自动递增编号；浏览选择已在 data/ 内的视频将原地运行不重复拷贝。</div>
+      </div>
       <div id="dropZone" class="dropzone" title="点击选择本机的音视频文件">
         <div>📤 <b>拖拽音视频文件到此处</b>，或点击选择</div>
         <div class="hint">上传到服务器后自动填入下方路径 · mp4 / mkv / ts / mov / mp3 等</div>

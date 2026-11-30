@@ -432,13 +432,16 @@ def slots_of(cal: dict, sc: dict) -> list[dict]:
     out = []
     for r, (x0, y0, x1, y1) in enumerate(feat.rois):
         for e in layout_epochs(sc["edge"][r], sc["rowp"][r], sc["t"]):
-            # 左右边框：段内非板面比例高的列裁掉
+            # 左右边框：段内非板面比例高的列裁掉；若教室有左右并排两块独立黑板，全部保留
             cm = np.median(sc["colp"][r][e["i0"]:e["i1"]], axis=0)
             runs = [(a, b) for a, b in _runs(cm < 0.6) if b - a >= 0.3 * len(cm)]
-            ca, cb = max(runs, key=lambda ab: ab[1] - ab[0]) if runs else (0, len(cm))
-            for k, (a, b) in enumerate(e["bands"]):
-                out.append({"roi": r, "band": k, "i0": e["i0"], "i1": e["i1"],
-                            "rect": [x0 + ca, y0 + a, x0 + cb, y0 + b]})     # 960 坐标
+            col_runs = runs if runs else [(0, len(cm))]
+            band_id = 0
+            for ca, cb in col_runs:
+                for a, b in e["bands"]:
+                    out.append({"roi": r, "band": band_id, "i0": e["i0"], "i1": e["i1"],
+                                "rect": [x0 + ca, y0 + a, x0 + cb, y0 + b]})     # 960 坐标
+                    band_id += 1
     return out
 
 
@@ -1218,6 +1221,10 @@ def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -
                     continue
                 if pages[i].get("mode") != pages[j].get("mode"):
                     continue                      # PPT 页与全教室页互不去重
+                # 左右并排独立黑板（水平区间完全不重叠）互不去重
+                if (pages[i]["rect"][2] <= pages[j]["rect"][0]
+                        or pages[j]["rect"][2] <= pages[i]["rect"][0]):
+                    continue
                 if n[j] < 0.7 * n[i]:
                     continue
                 if better(j, i):

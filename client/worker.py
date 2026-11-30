@@ -157,7 +157,7 @@ def execute(conn, job: dict, worker_id: str | None = None,
 # ---------------------------------------------------------------- 讲义流水线 --
 def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     cfg = cfgmod.load()
-    work = (cfgmod.outputs_dir(cfg) / job["id"] / "work")
+    work = Path(params["work_dir"]) if params.get("work_dir") else (cfgmod.outputs_dir(cfg) / job["id"] / "work")
     work.mkdir(parents=True, exist_ok=True)
     backend = params.get("backend") or "local"
     ex.stage("pipeline", 0.0)
@@ -194,7 +194,8 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
     cfg = cfgmod.load()
     asr_cfg = cfg["asr"]
     llm_cfg = cfgmod.llm_settings(cfg)
-    out = Path(cfgmod.outputs_dir(cfg)) / job["id"]
+    out = Path(params["work_dir"]) if params.get("work_dir") else (Path(cfgmod.outputs_dir(cfg)) / job["id"])
+    out.mkdir(parents=True, exist_ok=True)
     lang = params.get("language") or "auto"
     style = params.get("style") or "course"
     extra = (params.get("extra_request") or "").strip()

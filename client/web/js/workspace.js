@@ -168,6 +168,71 @@ function selectFile(fullpath, el){
 function pickFile(){ if(browseSel){ $('mediaPath').value=browseSel; closeModal('mBrowse'); } }
 function closeModal(id){$(id).classList.remove('open')}
 
+/* ---------------- course dirs（data/<课程名>/<讲次编号>/） ---------------- */
+let COURSE_DIRS=[];
+async function loadCourseDirs(preferName=''){
+  try{
+    const r=await api('/api/vault/course-dirs');
+    COURSE_DIRS=r.courses||[];
+    const sel=$('targetCourse');
+    if(!sel) return;
+    const prev=preferName||sel.value;
+    sel.innerHTML=COURSE_DIRS.map(c=>`<option value="${esc(c.name)}">${esc(c.label)}（已有 ${c.lecture_count} 讲 · 下一讲 #${c.next_no}）</option>`).join('')
+      +'<option value="__new__">＋ 新建自定义课程…</option>';
+    if(prev && COURSE_DIRS.some(c=>c.name===prev)){
+      sel.value=prev;
+    }else if(COURSE_DIRS.length && prev!=='__new__'){
+      sel.value=COURSE_DIRS[COURSE_DIRS.length-1].name;
+    }else{
+      sel.value='__new__';
+    }
+    onTargetCourseChange();
+  }catch(_){}
+}
+function selectedCourseName(){
+  const sel=$('targetCourse');
+  if(!sel) return '';
+  if(sel.value==='__new__') return ($('newCourseName')?.value||'').trim();
+  return sel.value||'';
+}
+function onTargetCourseChange(){
+  const sel=$('targetCourse'), inp=$('newCourseName');
+  if(!sel||!inp) return;
+  const isNew=sel.value==='__new__';
+  inp.style.display=isNew?'':'none';
+  if(isNew) inp.focus();
+  updateCourseHint();
+}
+function updateCourseHint(){
+  const hint=$('courseSaveHint');
+  if(!hint) return;
+  const name=selectedCourseName();
+  if(!name){
+    hint.textContent='请先选择已有课程或输入自定义课程名（中/英文，如：高等代数）；若通过“浏览”选已在 data/ 内的视频则原地运行。';
+    return;
+  }
+  const hit=COURSE_DIRS.find(c=>c.name===name);
+  const nextNo=hit?hit.next_no:1;
+  hint.textContent=`上传后将自动保存到 data/${name}/${nextNo}/（视频与后续中间文件、PDF 全部保存在此）；再上传自动顺延为 #${nextNo+1}。`;
+}
+async function openMergeCourse(){
+  await loadCourseDirs();
+  if(COURSE_DIRS.length<1) return toast('当前 data/ 下暂无可合并的课程目录',false);
+  const names=COURSE_DIRS.map(c=>c.name).join('、');
+  const src=prompt(`请输入要被合并（迁出）的源课程目录名：\n可选：${names}`);
+  if(!src||!src.trim()) return;
+  const dst=prompt(`请输入合并到的目标课程目录名（可填已有课程，或输入新中/英文课程名）：\n已有：${names}`);
+  if(!dst||!dst.trim()) return;
+  try{
+    const r=await api('/api/vault/course-dirs/merge',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({source:src.trim(),target:dst.trim()}),
+    });
+    toast(`已将「${r.source}」的 ${r.moved_count} 讲按顺序合并到 data/${r.target}/`);
+    await loadCourseDirs(r.target);
+  }catch(e){ toast('合并失败: '+e.message,false); }
+}
+
 /* ---------------- upload（本机文件 → 服务器） ---------------- */
 const UP_MEDIA_EXTS=['mp4','mkv','ts','flv','avi','mov','wmv','webm','m4v','mpg','mpeg','3gp','rmvb','rm','vob','m2ts','mts','mp3','wav','m4a','aac','flac','ogg','opus','wma'];
 let upXHR=null;
@@ -177,12 +242,19 @@ function cancelUpload(){ if(upXHR) upXHR.abort() }
 function uploadFile(file){
   if(upXHR) return toast('已有上传在进行中',false);
   if(!upMediaOk(file.name)) return toast('不支持的文件类型：'+file.name,false);
-  if(file.size > 8*1024*1024) return uploadFileChunked(file);
+  const course=selectedCourseName();
+  if(!course){
+    toast('请先选择已有课程，或输入要新建的课程名（中/英文）',false);
+    $('newCourseName')?.focus();
+    return;
+  }
+  if(file.size > 8*1024*1024) return uploadFileChunked(file, course);
   const x=new XMLHttpRequest(), t0=Date.now();
   upXHR=x;
   $('upRow').style.display='block'; $('upBar').style.width='0%';
-  $('upText').textContent=`上传中：${file.name}（${fmtSize(file.size)}）`;
-  x.open('POST','/api/upload');
+  $('upText').textContent=`上传中：${file.name} → data/${course}/（${fmtSize(file.size)}）`;
+  x.open('POST','/api/upload?course='+encodeURIComponent(course));
+  x.setRequestHeader('X-Upload-Course',encodeURIComponent(course));
   x.responseType='json';
   x.upload.onprogress=e=>{
     if(!e.lengthComputable)return;
@@ -195,9 +267,11 @@ function uploadFile(file){
     const r=x.response;
     if(x.status===200&&r&&r.path){
       $('upBar').style.width='100%';
-      $('upText').textContent=`已上传：${r.name}（${fmtSize(r.size)}），点“开始”建任务`;
+      const destNote=r.course&&r.lecture_no?`data/${r.course}/${r.lecture_no}/${r.saved_name||r.name}`:r.name;
+      $('upText').textContent=`已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
       $('mediaPath').value=r.path;
-      toast('上传完成，可以开始任务');
+      loadCourseDirs(r.course||course);
+      toast(`已保存到 data/${r.course||course}/${r.lecture_no||''}`);
     }else{
       const msg=(r&&r.error)||('HTTP '+x.status);
       $('upText').textContent='上传失败：'+msg;
@@ -211,12 +285,12 @@ function uploadFile(file){
   fd.append('file',file,file.name);
   x.send(fd);
 }
-function uploadFileChunked(file){
+function uploadFileChunked(file, course=''){
   const chunkSize=16*1024*1024, total=file.size;
   const uid=('u'+Date.now()+Math.random().toString(16).slice(2)).replace(/[^A-Za-z0-9_-]/g,'').slice(0,40);
   const t0=Date.now();
   $('upRow').style.display='block'; $('upBar').style.width='0%';
-  $('upText').textContent=`上传中：${file.name}（${fmtSize(total)}）`;
+  $('upText').textContent=`上传中：${file.name}${course?' → data/'+course+'/':''}（${fmtSize(total)}）`;
   let offset=0, aborted=false;
   function put(start){
     return new Promise((resolve,reject)=>{
@@ -228,6 +302,7 @@ function uploadFileChunked(file){
       x.setRequestHeader('X-Upload-Name',encodeURIComponent(file.name));
       x.setRequestHeader('X-Upload-Offset',String(start));
       x.setRequestHeader('X-Upload-Total',String(total));
+      if(course) x.setRequestHeader('X-Upload-Course',encodeURIComponent(course));
       x.upload.onprogress=e=>{
         const done=start+(e.loaded||0), pct=Math.round(done/total*100);
         const el=(Date.now()-t0)/1000, sp=el>0?done/el:0, remain=sp>0?(total-done)/sp:0;
@@ -258,9 +333,11 @@ function uploadFileChunked(file){
       if(typeof r.offset==='number') offset=r.offset;
       if(r.complete){
         $('upBar').style.width='100%';
-        $('upText').textContent=`已上传：${r.name}（${fmtSize(r.size)}），点“开始”建任务`;
+        const destNote=r.course&&r.lecture_no?`data/${r.course}/${r.lecture_no}/${r.saved_name||r.name}`:r.name;
+        $('upText').textContent=`已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
         $('mediaPath').value=r.path;
-        toast('上传完成，可以开始任务');
+        loadCourseDirs(r.course||course);
+        toast(`已保存到 data/${r.course||course}/${r.lecture_no||''}`);
         return;
       }
     }
@@ -335,10 +412,12 @@ async function startJob(){
     }
     const r=await api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({path:p,mode:$('mode').value,backend:$('backend').value,
+                           course:selectedCourseName(),
                            summarize:$('mode').value==='summary'||$('alsoSum').checked,
                            language:$('lang').value,style:$('style').value,
                            extra_request:$('extraReq').value.trim()})});
     toast('任务已创建'); $('mediaPath').value=''; $('extraReq').value='';
+    loadCourseDirs();
     await refreshJobs(); selectJob(r.job.id);
   }catch(e){toast('创建失败: '+e.message,false)}
   finally{$('btnStart').disabled=false}
@@ -563,6 +642,7 @@ async function deleteJob(){
 
 /* ---------------- boot ---------------- */
 setupUpload();
+loadCourseDirs().catch(()=>{});
 loadSys().catch(()=>{});
 refreshJobs().then(()=>{ if(JOBS.length&&!CUR) selectJob(JOBS[0].id); });
 setInterval(refreshJobs,2500);

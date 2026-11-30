@@ -94,7 +94,7 @@ def _human(n: int) -> str:
     return f"{gb:g} GB" if gb >= 1 else f"{n / (1 << 20):.0f} MB"
 
 
-def save_stream(handler, dest_dir: Path, max_bytes: int) -> dict:
+def save_stream(handler, dest_dir: Path, max_bytes: int, final_allocator=None) -> dict:
     """解析 handler 上的一次 multipart 上传，把文件字段写进 dest_dir。
 
     返回 {"path", "name", "size"}；失败抛 UploadError，半截临时文件一律删除。
@@ -214,9 +214,16 @@ def save_stream(handler, dest_dir: Path, max_bytes: int) -> dict:
             raise UploadError("上传中断：请求体不完整", 400)
         if saved is None:
             raise UploadError("没有收到文件（表单字段名需为 file）", 400)
-        final = dest_dir / _unique_name(dest_dir, saved[0])
-        os.replace(tmp, final)
-        return {"path": str(final), "name": final.name, "size": saved[1]}
+        extra: dict = {}
+        if final_allocator is not None:
+            final, extra = final_allocator(saved[0])
+            final.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp), str(final))
+        else:
+            final = dest_dir / _unique_name(dest_dir, saved[0])
+            os.replace(tmp, final)
+        return {"path": str(final), "name": final.name, "saved_name": final.name,
+                "orig_name": saved[0], "size": saved[1], **extra}
     except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError):
         raise UploadError("上传中断：连接超时或断开", 400)
     finally:
@@ -237,7 +244,7 @@ def _chunk_paths(dest_dir: Path, upload_id: str) -> tuple[Path, Path]:
     return dest_dir / f".chunk-{upload_id}.part", dest_dir / f".chunk-{upload_id}.json"
 
 
-def save_chunk(handler, dest_dir: Path, max_bytes: int, owner_id: str) -> dict:
+def save_chunk(handler, dest_dir: Path, max_bytes: int, owner_id: str, final_allocator=None) -> dict:
     """接收一段原始字节，支持断点续传。
 
     请求头：X-Upload-Id / X-Upload-Name / X-Upload-Offset / X-Upload-Total。
@@ -296,11 +303,17 @@ def save_chunk(handler, dest_dir: Path, max_bytes: int, owner_id: str) -> dict:
         return {"complete": False, "offset": size, "upload_id": uid}
     if size != total:
         raise UploadError("分块总大小超出声明", 400, size)
-    final = dest_dir / _unique_name(dest_dir, name)
-    os.replace(part, final)
+    extra: dict = {}
+    if final_allocator is not None:
+        final, extra = final_allocator(name)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(part), str(final))
+    else:
+        final = dest_dir / _unique_name(dest_dir, name)
+        os.replace(part, final)
     try:
         meta_path.unlink()
     except OSError:
         pass
-    return {"complete": True, "path": str(final), "name": final.name,
-            "size": total, "upload_id": uid}
+    return {"complete": True, "path": str(final), "name": final.name, "saved_name": final.name,
+            "orig_name": name, "size": total, "upload_id": uid, **extra}
