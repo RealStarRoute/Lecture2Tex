@@ -55,6 +55,15 @@ from typing import Any, Callable, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from asr_common import Segment, Transcript, _normalize_loudness  # noqa: E402
+from asr_audio import (  # noqa: E402
+    SILERO_VAD_PATH,
+    VadOptions,
+    decode_audio as _pyav_decode_audio,
+    get_speech_timestamps as _bundled_speech_timestamps,
+    sanitize_no_proxy,
+)
+
+sanitize_no_proxy()
 
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -76,10 +85,37 @@ VAD_PAD_MS = 300
 #: 上下文最多多少字。实测几百字已足够引导术语，过长只会拖慢 prefill。
 CONTEXT_MAX_CHARS = 1500
 
-_SENT_END = re.compile(r"(?<=[。！？；!?;])")
+_SENT_END = re.compile(r"(?<=[。！？；!?;])|(?<=\.)\s+")
 _SOFT_BREAK = re.compile(r"(?<=[，,、：:])")
 #: 超过这个长度的句子再按逗号切——⑤ 按句对齐板书，句子太长对齐就粗。
 SENT_MAX_CHARS = 40
+
+_LANG_TO_CODE = {
+    "chinese": "zh",
+    "english": "en",
+    "japanese": "ja",
+    "korean": "ko",
+}
+
+_CODE_TO_LANG = {
+    "zh": "Chinese",
+    "zh-cn": "Chinese",
+    "chinese": "Chinese",
+    "en": "English",
+    "english": "English",
+    "ja": "Japanese",
+    "japanese": "Japanese",
+    "ko": "Korean",
+    "korean": "Korean",
+}
+
+
+def _normalize_req_language(language: str | None) -> str | None:
+    """将 CLI/WebUI 语种参数归一化为 Qwen3-ASR 语种名；auto/空串返回 None（自动检测）。"""
+    raw = (language or "").strip()
+    if not raw or raw.lower() == "auto":
+        return None
+    return _CODE_TO_LANG.get(raw.lower(), raw)
 
 
 # ------------------------------------------------------------------ 上下文
@@ -292,25 +328,31 @@ class Chunk:
         return self.end - self.start
 
 
-@lru_cache(maxsize=1)
-def _vad_model():
-    from silero_vad import load_silero_vad
-
-    return load_silero_vad(onnx=True)
-
-
 def _speech_spans(audio: Any, *, pad_ms: int = VAD_PAD_MS, silence_ms: int = 500) -> list[dict]:
-    from silero_vad import get_speech_timestamps
+    if SILERO_VAD_PATH.is_file():
+        return _bundled_speech_timestamps(
+            audio,
+            VadOptions(speech_pad_ms=pad_ms, min_silence_duration_ms=silence_ms),
+            sampling_rate=SR,
+        )
+    from silero_vad import get_speech_timestamps, load_silero_vad
 
-    return get_speech_timestamps(audio, _vad_model(), sampling_rate=SR,
+    return get_speech_timestamps(audio, load_silero_vad(onnx=True), sampling_rate=SR,
                                  min_speech_duration_ms=0, min_silence_duration_ms=silence_ms,
                                  speech_pad_ms=pad_ms)
 
 
 def _decode_audio(path: Path | str):
+    """优先使用 PyAV 解码（自带 FFmpeg 库），不可用时退回系统 ffmpeg。"""
+    try:
+        return _pyav_decode_audio(str(path), sampling_rate=SR)
+    except Exception:
+        pass
+    import shutil
     import numpy as np
 
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
+    ffmpeg = shutil.which("ffmpeg") or str(Path.home() / ".local" / "bin" / "ffmpeg")
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
            "-ac", "1", "-ar", str(SR), "-f", "f32le", "pipe:1"]
     result = subprocess.run(cmd, capture_output=True)
     if result.returncode or not result.stdout:
@@ -498,8 +540,9 @@ class QwenASR:
         self.unload()
 
     def transcribe(self, path: str | Path, context: "str | Callable[[Chunk], str]" = "",
-                   language: str = "Chinese", normalize: bool = True) -> Transcript:
+                   language: str | None = "auto", normalize: bool = True) -> Transcript:
         """``context`` 可以是一段固定文字，也可以是「块 → 文字」的函数（按时间给局部板书）。"""
+        req_lang = _normalize_req_language(language)
         # 模型加载（读盘 + 上卡，2h 课冷启动 ~60s）与音频解码/响度归一/VAD（CPU，~80s）
         # 互不依赖：并行做。
         import threading
@@ -530,7 +573,7 @@ class QwenASR:
         ctxs = [context(c) for c in chunks] if callable(context) else [context] * len(chunks)
         avg = sum(map(len, ctxs)) / max(1, len(ctxs))
         print(f"[Qwen3-ASR] 时长 {duration:.0f}s，语音 {speech:.0f}s，{len(chunks)} 块；"
-              f"上下文平均 {avg:.0f} 字")
+              f"上下文平均 {avg:.0f} 字（语言={req_lang or '自动检测'}）")
         self.last_context_chars = avg
 
         wavs = [(audio[int(c.start * SR):int(c.end * SR)], SR) for c in chunks]
@@ -539,24 +582,30 @@ class QwenASR:
         # 会让同批的 1s 块也能跑满）。结果按原顺序放回。
         order = sorted(range(len(chunks)), key=lambda i: chunks[i].dur)
         texts: list[str] = [""] * len(chunks)
+        langs: list[str] = [req_lang or "Chinese"] * len(chunks)
 
-        def transcribe_batch(b: list[int], ctx_of: Callable[[int], str]) -> list[str]:
+        def transcribe_batch(b: list[int], ctx_of: Callable[[int], str]) -> list[tuple[str, str]]:
             m.max_new_tokens = token_budget(max(chunks[i].dur for i in b))
             res = m.transcribe(audio=[wavs[i] for i in b],
-                               context=[ctx_of(i) for i in b], language=language)
+                               context=[ctx_of(i) for i in b], language=req_lang)
             if os.environ.get("ASR_MEMLOG"):
                 import torch
                 print(f"    mem {torch.cuda.max_memory_allocated() / 2**30:.2f}G "
                       f"dur≤{max(chunks[i].dur for i in b):.1f}s "
                       f"ctx≤{max(len(ctx_of(i)) for i in b)}", flush=True)
                 torch.cuda.reset_peak_memory_stats()
-            return [r.text for r in res]
+            out_pairs: list[tuple[str, str]] = []
+            for r in res:
+                det = (getattr(r, "language", None) or req_lang or "Chinese").split(",")[0].strip()
+                out_pairs.append((r.text, det or "Chinese"))
+            return out_pairs
 
         def run(idx: list[int], ctx_of: Callable[[int], str]) -> None:
             for k in range(0, len(idx), self.batch_size):
                 b = idx[k:k + self.batch_size]
-                for i, t in zip(b, transcribe_batch(b, ctx_of)):
+                for i, (t, det_lang) in zip(b, transcribe_batch(b, ctx_of)):
                     texts[i] = t
+                    langs[i] = det_lang
                 print(f"  转写 {min(k + self.batch_size, len(idx))}/{len(idx)} 块", flush=True)
 
         run(order, lambda i: ctxs[i])
@@ -578,13 +627,15 @@ class QwenASR:
             todo = [i for i, t in enumerate(texts) if t.strip()]
             for j in range(0, len(todo), self.batch_size):
                 idx = todo[j:j + self.batch_size]
+                batch_langs = [langs[i] for i in idx]
                 aligned = m.forced_aligner.align(
                     audio=[wavs[i] for i in idx], text=[texts[i] for i in idx],
-                    language=language)
+                    language=batch_langs)
                 for i, al in zip(idx, aligned):
+                    chunk_lang = langs[i]
                     segments.extend(sentences_with_times(
                         texts[i], al.items,
-                        lambda s: tok.encode_timestamp(s, language)[0],
+                        lambda s, _lg=chunk_lang: tok.encode_timestamp(s, _lg)[0],
                         chunks[i].start, chunks[i]))
         else:
             for c, t in zip(chunks, texts):
@@ -593,7 +644,15 @@ class QwenASR:
         print(f"[Qwen3-ASR] 转写 {t_asr:.0f}s，对齐 {time.time() - t0 - t_asr:.0f}s，"
               f"{len(segments)} 句")
 
-        return Transcript(text="".join(texts), segments=segments, language="zh",
+        lang_counts: dict[str, int] = {}
+        for i, t in enumerate(texts):
+            if t.strip():
+                lang_counts[langs[i]] = lang_counts.get(langs[i], 0) + len(t)
+        dom_lang = max(lang_counts, key=lang_counts.get) if lang_counts else (req_lang or "Chinese")
+        lang_code = _LANG_TO_CODE.get(dom_lang.lower(), dom_lang.lower())
+        joiner = " " if lang_code == "en" else ""
+        return Transcript(text=joiner.join(t.strip() for t in texts if t.strip()),
+                          segments=segments, language=lang_code,
                           language_probability=1.0, duration=duration)
 
 
@@ -618,7 +677,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--aligner", default=DEFAULT_ALIGNER,
                     help="强制对齐模型；传 none 只出块级时间戳（快，但对齐粗）")
-    ap.add_argument("--language", default="Chinese")
+    ap.add_argument("--language", default="auto",
+                    help="语种（auto 自动检测中/英/日/韩，或显式传 Chinese / English 等）")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--hotwords-file", help="术语表（一行一个或逗号分隔，自动去重）")
     ap.add_argument("--hotwords", help="逗号分隔的术语（与 run.sh 的 HOTWORDS 兼容）")

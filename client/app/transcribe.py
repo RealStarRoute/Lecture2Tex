@@ -31,7 +31,7 @@ _QWEN_LANG_MAP = {
     "japanese": "Japanese",
     "ko": "Korean",
     "korean": "Korean",
-    "auto": "Chinese",
+    "auto": "auto",
 }
 
 # ---------------------------------------------------------------- ffmpeg ---
@@ -180,9 +180,10 @@ def _qwen_wsl_command(prefix: list[str], args: list[str]) -> list[str]:
 def qwen_asr_available() -> bool:
     if not ASR_QWEN_SCRIPT.is_file():
         return False
-    probe = ["-c", "from importlib.util import find_spec; "
-             "raise SystemExit(any(find_spec(p) is None for p in "
-             "('qwen_asr', 'silero_vad', 'onnxruntime')))"]
+    has_bundled_vad = (REPO_ROOT / "steps" / "02_asr" / "assets" / "silero_vad_v6.onnx").is_file()
+    req_pkgs = "('qwen_asr', 'onnxruntime')" if has_bundled_vad else "('qwen_asr', 'silero_vad', 'onnxruntime')"
+    probe = ["-c", f"from importlib.util import find_spec; "
+             f"raise SystemExit(any(find_spec(p) is None for p in {req_pkgs}))"]
     python = _find_qwen_asr_python()
     if python:
         command = [python, *probe]
@@ -201,7 +202,7 @@ def qwen_asr_available() -> bool:
 
 def _qwen_language(language: str) -> str:
     key = (language or "auto").strip().lower()
-    return _QWEN_LANG_MAP.get(key, "Chinese")
+    return _QWEN_LANG_MAP.get(key, "auto")
 
 
 def _clean_subproc_env() -> dict[str, str]:

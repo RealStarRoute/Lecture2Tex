@@ -33,6 +33,8 @@ eval/results/
 *.safetensors
 *.gguf
 *.onnx
+# Silero VAD 轻量权重（1.2 MB，离线 VAD 随仓库分发，无需 faster-whisper / silero-vad 包）
+!steps/02_asr/assets/silero_vad_v6.onnx
 # ultralytics 的 set_classes() 会往仓库根目录丢一个 242 MB 的 TorchScript
 # 文本编码器（mobileclip2）。它不匹配上面的 *.pt，得单独堵。
 *.ts

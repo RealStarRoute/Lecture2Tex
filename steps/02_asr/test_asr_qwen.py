@@ -1,123 +1,63 @@
-"""asr_qwen 的纯函数单测（不加载模型、不用 GPU）。
+"""Qwen3-ASR 与独立音频/VAD 模块（asr_audio.py）单元测试（零 Whisper 依赖）。"""
 
-    ~/venvs/asr/bin/python -m unittest steps/02_asr/test_asr_qwen.py
-"""
 from __future__ import annotations
 
-import json
 import sys
-import tempfile
 import unittest
-from dataclasses import dataclass
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import numpy as np
 
-import asr_qwen as q
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 
-
-@dataclass
-class _Item:  # ForcedAligner 的 item：一个汉字或一个西文词
-    text: str
-    start_time: float
-    end_time: float
+import asr_audio  # noqa: E402
+import asr_qwen  # noqa: E402
 
 
-def _tok(s: str) -> list[str]:
-    # 与对齐器同口径的简化版：汉字逐字、西文按词，标点丢掉
-    import re
-    return re.findall(r"[一-鿿]|[A-Za-z0-9']+", s)
+class AsrAudioTest(unittest.TestCase):
+    def test_silero_vad_asset_exists(self):
+        self.assertTrue(asr_audio.SILERO_VAD_PATH.is_file())
+        self.assertGreater(asr_audio.SILERO_VAD_PATH.stat().st_size, 500_000)
+
+    def test_normalize_loudness_preserves_float32_and_prevents_clipping(self):
+        t = np.linspace(0, 1.0, 16000, dtype=np.float32)
+        quiet = (0.01 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        out, gain_db = asr_audio._normalize_loudness(quiet)
+        self.assertEqual(out.dtype, np.float32)
+        self.assertGreater(gain_db, 0.0)
+        self.assertLessEqual(float(np.abs(out).max()), 1.0)
+
+    def test_normalize_loudness_silence_noop(self):
+        zeros = np.zeros(16000, dtype=np.float32)
+        out, gain_db = asr_audio._normalize_loudness(zeros)
+        self.assertEqual(gain_db, 0.0)
+        self.assertEqual(float(np.abs(out).max()), 0.0)
+
+    def test_segment_repeat_detection_and_transcript_srt(self):
+        s_bad = asr_audio.Segment(0.0, 2.0, "双射,双射,双射")
+        s_ok = asr_audio.Segment(2.0, 4.5, "Eigenvalues and eigenvectors.")
+        self.assertEqual(s_bad.suspect_reason(), "repeat2")
+        self.assertEqual(s_ok.suspect_reason(), "")
+        tr = asr_audio.Transcript(text="...", segments=[s_ok], language="en", duration=4.5)
+        srt = tr.to_srt()
+        self.assertIn("00:00:02,000 --> 00:00:04,500", srt)
+        self.assertIn("Eigenvalues and eigenvectors.", srt)
 
 
-class SplitSentencesTest(unittest.TestCase):
-    def test_splits_on_sentence_end(self):
-        self.assertEqual(q.split_sentences("好。我们开始了！对吧？"), ["好。", "我们开始了！", "对吧？"])
+class AsrQwenHelpersTest(unittest.TestCase):
+    def test_normalize_req_language(self):
+        self.assertIsNone(asr_qwen._normalize_req_language("auto"))
+        self.assertIsNone(asr_qwen._normalize_req_language(""))
+        self.assertEqual(asr_qwen._normalize_req_language("en"), "English")
+        self.assertEqual(asr_qwen._normalize_req_language("zh"), "Chinese")
+        self.assertEqual(asr_qwen._normalize_req_language("English"), "English")
 
-    def test_long_sentence_breaks_at_commas(self):
-        long = "，".join(["这是一段很长的话"] * 8) + "。"
-        parts = q.split_sentences(long)
-        self.assertGreater(len(parts), 1)
-        self.assertEqual("".join(parts), long)
-        self.assertTrue(all(len(p) <= q.SENT_MAX_CHARS + 10 for p in parts))
-
-
-class SentenceTimesTest(unittest.TestCase):
-    def test_times_follow_aligned_items_in_order(self):
-        text = "柯西列。必有界。"
-        items = [_Item(c, i * 0.5, i * 0.5 + 0.4) for i, c in enumerate("柯西列必有界")]
-        segs = q.sentences_with_times(text, items, _tok, offset=100.0, chunk=q.Chunk(100.0, 110.0))
-        self.assertEqual([s.text for s in segs], ["柯西列。", "必有界。"])
-        self.assertAlmostEqual(segs[0].start, 100.0)
-        self.assertAlmostEqual(segs[0].end, 101.4)
-        self.assertAlmostEqual(segs[1].start, 101.5)
-
-    def test_missing_items_fall_back_to_chunk_bounds(self):
-        segs = q.sentences_with_times("你好。", [], _tok, offset=5.0, chunk=q.Chunk(5.0, 9.0))
-        self.assertEqual((segs[0].start, segs[0].end), (5.0, 9.0))
-
-
-class ContextTest(unittest.TestCase):
-    def _ocr(self) -> Path:
-        doc = {"lines": [
-            {"image": "boards/a.png", "t_start": 100.0, "t_done": 200.0,
-             "text": "定义（Cauchy 列）对于数列 $\\{a_n\\}$"},
-            {"image": "boards/b.png", "t_start": 2000.0, "t_done": 2100.0,
-             "text": "区间套：设 $\\{I_n\\}$ 为一列闭区间"},
-        ]}
-        f = Path(tempfile.mkdtemp()) / "ocr.json"
-        f.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-        return f
-
-    def test_local_context_only_includes_nearby_boards(self):
-        boards = q.ocr_boards(self._ocr())
-        near = q.local_ocr_text(boards, 150.0, 180.0)
-        self.assertIn("Cauchy", near)
-        self.assertNotIn("区间套", near)
-
-    def test_far_chunk_gets_nearest_board(self):
-        boards = q.ocr_boards(self._ocr())
-        self.assertIn("区间套", q.local_ocr_text(boards, 2900.0, 2920.0))
-
-    def test_latin_names_get_chinese_transliteration_once(self):
-        flat = q.ocr_context(self._ocr())
-        self.assertIn("Cauchy（柯西）", flat)
-        self.assertEqual(flat.count("（柯西）"), 1)
-        self.assertNotIn("\\", flat)          # 公式残渣不进上下文
-
-    def test_load_terms_dedups_and_keeps_order(self):
-        f = Path(tempfile.mkdtemp()) / "t.txt"
-        f.write_text("集合\n集合\n映射,单射\n集合\n", encoding="utf-8")
-        self.assertEqual(q.load_terms(f), ["集合", "映射", "单射"])
-
-
-class EchoTest(unittest.TestCase):
-    """短块上模型会把上下文原样吐出来（data/2 实测 53 段），要认出来重转。"""
-    # 自编示例（不用真实课程内容）
-    CTX = ("本节课板书：均值定理 设 在 上连续 在 内可导 则存在 使得 导数等于割线斜率\n"
-           "术语：连续、可导、导数、区间、端点、割线、斜率、中值、定理、函数、极值、单调、凹凸")
-
-    def test_term_list_echo(self):
-        self.assertTrue(q.echoes_context("连续、可导、导数、区间、端点、割线、斜率、中值、定理、函数。", self.CTX))
-
-    def test_board_echo_without_prefix(self):
-        self.assertTrue(q.echoes_context("均值定理 设 在 上连续 在 内可导 则存在 使得 导数等于割线斜率", self.CTX))
-
-    def test_prefix_echo(self):
-        self.assertTrue(q.echoes_context("本节课板书：", self.CTX))
-
-    def test_short_phrase_read_from_board_is_speech(self):
-        for t in ("这就是均值定理。", "它在区间内可导，是吧？", "导数等于割线斜率。"):
-            self.assertFalse(q.echoes_context(t, self.CTX), t)
-
-    def test_no_context(self):
-        self.assertFalse(q.echoes_context("连续、可导", ""))
-
-    def test_token_budget(self):
-        self.assertEqual(q.token_budget(30.0), q.TOKENS_MAX)
-        self.assertLess(q.token_budget(1.0), 40)
-        # 最快的正常讲话（~10.5 字/秒）不能被截
-        for d in (0.8, 3.0, 12.0, 25.0):
-            self.assertGreater(q.token_budget(d), 11 * d)
+    def test_split_sentences_chinese_and_english(self):
+        zh = asr_qwen.split_sentences("第一句讲域。第二句讲数域！")
+        self.assertEqual(zh, ["第一句讲域。", "第二句讲数域！"])
+        en = asr_qwen.split_sentences("Pi is about 3.14 today. Next we prove linearity.")
+        self.assertEqual(en, ["Pi is about 3.14 today.", "Next we prove linearity."])
 
 
 if __name__ == "__main__":

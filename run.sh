@@ -147,7 +147,7 @@ PY=${PY:-$(command -v python3)}
 SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
 ASR_PY=${ASR_PY:-$HOME/venvs/asr/bin/python}
-if ! skip 2 && ! "$ASR_PY" -c "import qwen_asr, onnxruntime, silero_vad" >/dev/null 2>&1; then
+if ! skip 2 && ! "$ASR_PY" -c "import qwen_asr, onnxruntime" >/dev/null 2>&1; then
   echo "Qwen3-ASR 环境不可用：请按 steps/02_asr/README.md 配置 $ASR_PY" >&2
   exit 3
 fi
