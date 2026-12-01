@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -32,11 +33,35 @@ _LINK_FILE = "lecture-link.json"
 _LINK_GROUP = "已导入"
 
 
+_WSL_UNC_RE = re.compile(r"^[\\/]{2}(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)(?:[\\/](.*))?$", re.I)
+
+
+def _wsl_distro_and_path(p: Path) -> tuple[str | None, str]:
+    """将 Windows 盘符路径或 WSL UNC 路径（\\wsl.localhost\\Ubuntu\\...）转为 (distro, linux_path)。"""
+    raw = str(p)
+    m = _WSL_UNC_RE.match(raw)
+    if m:
+        distro = m.group(1)
+        rest = (m.group(2) or "").replace("\\", "/").lstrip("/")
+        return distro, "/" + rest
+    if len(raw) >= 2 and raw[1] == ":":
+        return None, f"/mnt/{raw[0].lower()}{raw[2:].replace(chr(92), '/')}"
+    try:
+        raw_res = str(p.resolve())
+    except OSError:
+        raw_res = raw
+    m = _WSL_UNC_RE.match(raw_res)
+    if m:
+        distro = m.group(1)
+        rest = (m.group(2) or "").replace("\\", "/").lstrip("/")
+        return distro, "/" + rest
+    if len(raw_res) >= 2 and raw_res[1] == ":":
+        return None, f"/mnt/{raw_res[0].lower()}{raw_res[2:].replace(chr(92), '/')}"
+    return None, raw_res.replace("\\", "/")
+
+
 def _win_to_wsl(p: Path) -> str:
-    s = str(p.resolve())
-    if len(s) >= 2 and s[1] == ":":
-        return f"/mnt/{s[0].lower()}{s[2:].replace(chr(92), '/')}"
-    return s.replace("\\", "/")
+    return _wsl_distro_and_path(p)[1]
 
 
 def _find_ffmpeg() -> str | None:
@@ -156,70 +181,147 @@ def clear_media_cache(cache_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
-def playable_media_path(src: Path) -> Path | None:
-    """返回浏览器原生可播的 MP4 路径；若源为 MPEG-TS 伪 .mp4，按需无损 remux 并缓存。"""
+_REMUX_TIMEOUT_S = 600
+
+
+def prepare_media(src: Path) -> tuple[Path | None, str | None]:
+    """准备浏览器原生可播的 MP4 路径，返回 (playable_path, error_msg)。
+
+    永不抛未捕获异常导致 HTTP 500：
+    - 原生 ISO BMFF (`ftyp`) 直接秒返 `(src, None)`；
+    - MPEG-TS 等非原生封装使用 FFmpeg `-c copy +faststart` 无损转封装并缓存；
+    - Windows 下若源视频位于 WSL UNC 路径（`\\wsl.localhost\\<distro>\\...`），
+      优先在对应 WSL 发行版内直接读取 Linux 路径转封装，避开 9P 跨盘慢速 I/O。
+    """
     try:
         st = src.stat()
         with src.open("rb") as f:
             hdr = f.read(16)
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, f"本地视频不可读：{exc}"
     if len(hdr) >= 8 and hdr[4:8] == b"ftyp":
-        return src
-    # MPEG-TS (0x47) 或其他非 ISO BMFF 容器：零重编码 -c copy +faststart 转封装到用户缓存目录
-    key = hashlib.sha1(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
-    _REMUX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return src, None
+    try:
+        resolved = str(src.resolve())
+    except OSError:
+        resolved = str(src)
+    key = hashlib.sha1(f"{resolved}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
+    try:
+        _REMUX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return None, f"无法创建转封装缓存目录：{exc}"
     cached = _REMUX_CACHE_DIR / f"{key}.mp4"
     if cached.is_file() and cached.stat().st_size > 1024:
         try:
             os.utime(cached, None)
         except OSError:
             pass
-        return cached
+        return cached, None
+
+    errors: list[str] = []
     with _REMUX_LOCK:
         if cached.is_file() and cached.stat().st_size > 1024:
             try:
                 os.utime(cached, None)
             except OSError:
                 pass
-            return cached
+            return cached, None
         tmp = _REMUX_CACHE_DIR / f"{key}.tmp.mp4"
         ff = _find_ffmpeg()
-        if ff:
+        distro, wsl_src = _wsl_distro_and_path(src)
+        creation = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+        def _try_native_ffmpeg() -> Path | None:
+            if not ff:
+                return None
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error",
                    "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
                    "-c", "copy", "-movflags", "+faststart", str(tmp)]
-            r = subprocess.run(cmd, capture_output=True, timeout=180,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=_REMUX_TIMEOUT_S,
+                                   creationflags=creation)
+            except subprocess.TimeoutExpired:
+                errors.append(f"FFmpeg 转封装超时（>{_REMUX_TIMEOUT_S}s）")
+                return None
+            except OSError as exc:
+                errors.append(f"启动 FFmpeg 失败：{exc}")
+                return None
             if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
-                tmp.replace(cached)
-                prune_media_cache(keep=cached)
-                return cached
-        elif os.name == "nt":
-            # 未安装本机 ffmpeg.exe 时回退 WSL 原生 Linux /tmp 完成 +faststart 二次写
+                try:
+                    tmp.replace(cached)
+                    prune_media_cache(keep=cached)
+                    return cached
+                except OSError as exc:
+                    errors.append(f"写入转封装缓存失败：{exc}")
+                    return None
+            err_tail = (r.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+            errors.append(f"FFmpeg 退出码 {r.returncode}" + (f"：{err_tail[-1]}" if err_tail else ""))
+            return None
+
+        def _try_wsl_ffmpeg() -> Path | None:
+            if os.name != "nt":
+                return None
             wsl_tmp = f"/tmp/l2t_remux_{key}.mp4"
             wsl_dst = _win_to_wsl(tmp)
             sh = (
-                f"FF=$(command -v ffmpeg || echo \"$HOME/.local/bin/ffmpeg\"); "
+                "FF=$(command -v ffmpeg || { [ -x \"$HOME/.local/bin/ffmpeg\" ] && echo \"$HOME/.local/bin/ffmpeg\"; }); "
+                "[ -n \"$FF\" ] || { echo 'WSL 未安装 ffmpeg' >&2; exit 127; }; "
                 f"\"$FF\" -y -hide_banner -loglevel error "
-                f"-i '{_win_to_wsl(src)}' -map 0:v:0 -map 0:a:0? "
-                f"-c copy -movflags +faststart '{wsl_tmp}' && "
-                f"mv -f '{wsl_tmp}' '{wsl_dst}'"
+                f"-i {shlex.quote(wsl_src)} -map 0:v:0 -map 0:a:0? "
+                f"-c copy -movflags +faststart {shlex.quote(wsl_tmp)} && "
+                f"mv -f {shlex.quote(wsl_tmp)} {shlex.quote(wsl_dst)} || "
+                f"{{ rc=$?; rm -f {shlex.quote(wsl_tmp)}; exit $rc; }}"
             )
-            r = subprocess.run(["wsl", "-e", "bash", "-c", sh], capture_output=True, timeout=180,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
-                tmp.replace(cached)
-                prune_media_cache(keep=cached)
-                return cached
-        else:
-            return src
-        if tmp.is_file():
+            wcmd = ["wsl"]
+            if distro:
+                wcmd += ["-d", distro]
+            wcmd += ["-e", "bash", "-c", sh]
             try:
-                tmp.unlink()
-            except OSError:
-                pass
-        return src
+                r = subprocess.run(wcmd, capture_output=True, timeout=_REMUX_TIMEOUT_S,
+                                   creationflags=creation)
+            except subprocess.TimeoutExpired:
+                errors.append(f"WSL FFmpeg 转封装超时（>{_REMUX_TIMEOUT_S}s）")
+                return None
+            except OSError as exc:
+                errors.append(f"调用 WSL FFmpeg 失败：{exc}")
+                return None
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
+                try:
+                    tmp.replace(cached)
+                    prune_media_cache(keep=cached)
+                    return cached
+                except OSError as exc:
+                    errors.append(f"写入转封装缓存失败：{exc}")
+                    return None
+            err_tail = (r.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+            errors.append(f"WSL FFmpeg 退出码 {r.returncode}" + (f"：{err_tail[-1]}" if err_tail else ""))
+            return None
+
+        # Windows 访问 \\wsl.localhost\... 时优先在 WSL 内原生转封装，避免 9P 跨盘慢速拷贝
+        attempts = (_try_wsl_ffmpeg, _try_native_ffmpeg) if (os.name == "nt" and distro) else (_try_native_ffmpeg, _try_wsl_ffmpeg)
+        for fn in attempts:
+            res = fn()
+            if res is not None:
+                return res, None
+            if tmp.is_file():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+        if not ff and os.name != "nt":
+            errors.append("未找到 ffmpeg（请安装 ffmpeg 或放入 client/bin/）")
+        elif not ff and not errors:
+            errors.append("本机与 WSL 均未找到 ffmpeg（请安装 ffmpeg 或放入 client/bin/ffmpeg.exe）")
+        return None, "；".join(errors) if errors else "视频转封装失败"
+
+
+def playable_media_path(src: Path) -> Path | None:
+    """返回浏览器原生可播的 MP4 路径；若转封装失败则保守回退原文件，不抛未捕获异常。"""
+    if not src.is_file():
+        return None
+    playable, _ = prepare_media(src)
+    return playable if playable is not None else src
 
 
 def is_media_cached_or_native(src: Path) -> bool:

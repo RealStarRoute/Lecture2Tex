@@ -295,6 +295,70 @@ class VaultClientTest(unittest.TestCase):
             shutil.rmtree(vroot / "高等代数", ignore_errors=True)
             shutil.rmtree(vroot / "LinearAlgebra", ignore_errors=True)
 
+    def test_wsl_unc_path_chinese_parens_and_safe_prepare_media(self):
+        import shutil
+        from unittest import mock
+        from urllib.parse import quote
+        from app import vault as vaultmod
+
+        # 1. WSL UNC 路径与盘符路径转换（含中文、空格、括号）
+        distro, lpath = vaultmod._wsl_distro_and_path(
+            Path(r"\\wsl.localhost\Ubuntu\home\tichec\ai\Lecture2Tex\data\高等代数 (1)\1\1.mp4")
+        )
+        self.assertEqual(distro, "Ubuntu")
+        self.assertEqual(lpath, "/home/tichec/ai/Lecture2Tex/data/高等代数 (1)/1/1.mp4")
+
+        distro2, lpath2 = vaultmod._wsl_distro_and_path(Path(r"\\wsl$\Debian\tmp\a b.mp4"))
+        self.assertEqual(distro2, "Debian")
+        self.assertEqual(lpath2, "/tmp/a b.mp4")
+
+        distro3, lpath3 = vaultmod._wsl_distro_and_path(Path(r"D:\CS230\my-project\data\1.mp4"))
+        self.assertIsNone(distro3)
+        self.assertEqual(lpath3, "/mnt/d/CS230/my-project/data/1.mp4")
+
+        # 2. 含中文+空格+括号的课程目录：prepare-media 返回的 media_url 必须正确 URL 编码且可 206 播放
+        vroot = vaultmod.vault_root()
+        cdir = vroot / "高等代数 (1)"
+        try:
+            l1 = cdir / "1"
+            l1.mkdir(parents=True, exist_ok=True)
+            (l1 / "1.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42ALGEBRA1")
+            (l1 / "fuse.json").write_text(json.dumps({"sections": []}), encoding="utf-8")
+
+            lid1 = "高等代数 (1)__1"
+            qlid1 = quote(lid1)
+            st_r, _, raw_r = self._get(f"/api/vault/lectures/{qlid1}/reader")
+            self.assertEqual(st_r, 200)
+            rd = json.loads(raw_r.decode("utf-8"))
+            self.assertEqual(rd["media_url"], f"/api/vault/lectures/{qlid1}/media")
+
+            st_p, _, raw_p = self._get(rd["prepare_media_url"])
+            self.assertEqual(st_p, 200)
+            pm = json.loads(raw_p.decode("utf-8"))
+            self.assertTrue(pm["ready"])
+            self.assertEqual(pm["media_url"], f"/api/vault/lectures/{qlid1}/media")
+
+            st_m, _, raw_m = self._get(pm["media_url"], {"Range": "bytes=0-15"})
+            self.assertEqual(st_m, 206)
+            self.assertTrue(raw_m.startswith(b"\x00\x00\x00\x18ftyp"))
+
+            # 3. MPEG-TS 视频在转封装超时或缺少 ffmpeg 时不抛出 HTTP 500，而返回明确错误 JSON
+            l2 = cdir / "2"
+            l2.mkdir(parents=True, exist_ok=True)
+            (l2 / "2.mp4").write_bytes(b"G@\x11\x10" + b"\x00" * 2048)
+            (l2 / "fuse.json").write_text(json.dumps({"sections": []}), encoding="utf-8")
+            qlid2 = quote("高等代数 (1)__2")
+            import subprocess as _sp
+            with mock.patch.object(vaultmod, "_find_ffmpeg", return_value="fake-ffmpeg"), \
+                 mock.patch.object(vaultmod.subprocess, "run", side_effect=_sp.TimeoutExpired("ffmpeg", 600)):
+                st_ts, _, raw_ts = self._get(f"/api/vault/lectures/{qlid2}/prepare-media")
+            self.assertEqual(st_ts, 502)
+            err_doc = json.loads(raw_ts.decode("utf-8"))
+            self.assertFalse(err_doc["ready"])
+            self.assertIn("超时", err_doc["error"])
+        finally:
+            shutil.rmtree(cdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1108,12 +1108,12 @@ class Handler(BaseHTTPRequestHandler):
                         vid = vaultmod._find_video(ldir)
                         if vid is None:
                             return self._json({"ready": False, "error": "该讲次无本地视频"}, 404)
-                        playable = vaultmod.playable_media_path(vid)
+                        playable, err = vaultmod.prepare_media(vid)
                         if playable is None:
-                            return self._json({"ready": False, "error": "本地视频不可读"}, 404)
+                            return self._json({"ready": False, "error": err or "本地视频不可读"}, 502)
                         return self._json({
                             "ready": True,
-                            "media_url": f"/api/vault/lectures/{lid}/media",
+                            "media_url": f"/api/vault/lectures/{urllib.parse.quote(lid)}/media",
                         })
                     if vact == "media":
                         vid = vaultmod._find_video(ldir)
