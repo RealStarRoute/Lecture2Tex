@@ -392,13 +392,13 @@
       </div>
       <div style="margin-top:10px"><button onclick="testLLM()">🔍 测试大模型连接（先保存设置）</button><div class="testout" id="testOut"></div></div>
 
-      <h2 style="color:var(--acc2);font-size:13px;margin-top:22px">本地 ASR（faster-whisper）</h2>
+      <h2 style="color:var(--acc2);font-size:13px;margin-top:22px">本地 ASR（默认 Qwen3-ASR，兼容 faster-whisper）</h2>
       <div class="formgrid">
-        <div><label>模型（本地已缓存）</label><input id="sAsrModel" list="modelList"><datalist id="modelList"></datalist></div>
+        <div><label>语音识别引擎 / 模型</label><input id="sAsrModel" list="modelList" placeholder="qwen3-asr"><datalist id="modelList"></datalist></div>
         <div><label>计算设备</label><select id="sDevice"><option value="auto">自动（GPU 优先）</option><option value="cuda">CUDA GPU</option><option value="cpu">CPU</option></select></div>
-        <div><label>采样束宽 beam_size</label><input id="sBeam" type="number" min="1" max="10"></div>
-        <div><label>VAD 静音过滤</label><select id="sVad"><option value="1">开启（更快）</option><option value="0">关闭</option></select></div>
-        <div style="grid-column:1/-1"><label>initial_prompt（可选，提示热词/术语，帮助识别专有名词）</label><input id="sPrompt" placeholder="例如：电影史、蒙太奇、法国新浪潮…"></div>
+        <div><label>采样束宽 beam_size（仅 Whisper）</label><input id="sBeam" type="number" min="1" max="10"></div>
+        <div><label>VAD 静音过滤（Qwen3-ASR 默认内置）</label><select id="sVad"><option value="1">开启（更快）</option><option value="0">关闭</option></select></div>
+        <div style="grid-column:1/-1"><label>提示词 / 术语上下文（可选，传给 Qwen3-ASR / Whisper 辅助识别专有名词）</label><input id="sPrompt" placeholder="例如：高等代数、域、同构、纠错码…"></div>
       </div>
       <p class="hint" style="margin-top:10px">修改后立即保存到 config.json；ASR 模型修改对下一个任务生效。</p>
     </div>

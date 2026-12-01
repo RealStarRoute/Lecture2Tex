@@ -261,6 +261,7 @@ def transcribe_qwen(
     cancel: threading.Event | None = None,
     on_log: Callable[[str], None] = lambda m: None,
     on_live: Callable[[dict], None] | None = None,
+    context: str = "",
 ) -> dict:
     """调用仓库 steps/02_asr/asr_qwen.py（Qwen3-ASR）转写音频。"""
     if not ASR_QWEN_SCRIPT.is_file():
@@ -293,6 +294,9 @@ def transcribe_qwen(
             if ASR_HOTWORDS.is_file():
                 w_hw = pipelinemod._wsl_path(ASR_HOTWORDS, prefix)
                 parts[-1] += f' --hotwords-file "{w_hw}"'
+            if (context or "").strip():
+                safe_ctx = context.strip().replace('"', '\\"')
+                parts[-1] += f' --context "{safe_ctx}"'
             cmd = [*prefix, "bash", "-lc", " ".join(parts)]
         else:
             cmd = [
@@ -303,6 +307,8 @@ def transcribe_qwen(
             ]
             if ASR_HOTWORDS.is_file():
                 cmd += ["--hotwords-file", str(ASR_HOTWORDS)]
+            if (context or "").strip():
+                cmd += ["--context", context.strip()]
 
         pop_kw: dict = dict(
             stdout=subprocess.PIPE,
@@ -402,9 +408,11 @@ def transcribe(
     """转写 wav -> {"language", "duration", "segments":[{"start","end","text"}]}
     language: "auto" / "zh" / "en" ...
     on_live: 每约 2% 进度回调一次，参数 {"pct","speed","remain","text"} 供界面实时展示。"""
-    model_ref = str((asr_cfg or {}).get("model") or "faster-whisper-large-v3").strip()
+    model_ref = str((asr_cfg or {}).get("model") or "qwen3-asr").strip()
+    prompt_ctx = str((asr_cfg or {}).get("initial_prompt") or "").strip()
     if model_ref.lower().startswith("qwen"):
-        return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log, on_live=on_live)
+        return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
+                               on_live=on_live, context=prompt_ctx)
 
     try:
         model, device = load_model(asr_cfg, on_log)
@@ -415,7 +423,8 @@ def transcribe(
             model, device = load_model(dict(asr_cfg, model=local_whispers[0]), on_log)
         elif qwen_asr_available():
             on_log(f"本地未找到 Whisper 模型 {model_ref}，自动切换为仓库 Qwen3-ASR …")
-            return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log, on_live=on_live)
+            return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
+                                   on_live=on_live, context=prompt_ctx)
         else:
             raise
     kwargs = dict(

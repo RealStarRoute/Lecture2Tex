@@ -52,8 +52,8 @@ def api_system(cfg: dict) -> dict:
     notes_ok, notes_why = pipeline.available()
     notes_api_source = cfgmod.notes_api_source(cfg)
     models = list(find_local_models())
-    if transcribemod.qwen_asr_available() and "qwen3-asr" not in models:
-        models.append("qwen3-asr")
+    if transcribemod.qwen_asr_available():
+        models = ["qwen3-asr"] + [m for m in models if m != "qwen3-asr"]
     return {
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
@@ -843,6 +843,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/config":
                 safe = json.loads(json.dumps(cfg, ensure_ascii=False))
                 safe["llm"]["api_key"] = cfgmod.mask_key(safe["llm"].get("api_key", ""))
+                asr_m = str((safe.get("asr") or {}).get("model") or "").strip()
+                if asr_m == "faster-whisper-large-v3" and transcribemod.qwen_asr_available():
+                    if asr_m not in find_local_models():
+                        safe["asr"]["model"] = "qwen3-asr"
                 return self._json(safe)
             if method == "POST" and path == "/api/config":
                 body = self._body()
