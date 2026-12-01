@@ -163,13 +163,12 @@ class Step:
 
 class Ctx:
     def __init__(self, workdir: Path, video: Path | None, name: str, py: str,
-                 tectonic: str, hotwords: str):
+                 tectonic: str):
         self.workdir = Path(workdir)
         self.video = video
         self.name = name
         self.py = py
         self.tectonic = tectonic
-        self.hotwords = hotwords
         self._vhash: str | None = None
 
     def resolve(self, rel: str) -> Path:
@@ -251,43 +250,6 @@ def build_steps() -> list[Step]:
                               str(c.video), "--outdir", str(c.workdir)], {})],
         ))
 
-    asr_whisper = Step(
-        sid="2", name="ASR 转写",
-        code=["steps/02_asr/asr_whisper.py"],
-        # 热词表改了就重转：它的内容直接决定这次转写的输出
-        inputs=["@steps/02_asr/hotwords-default.txt"],
-        # 参数依赖上下文：HOTWORDS 环境变量给的值不在任何文件里，必须进指纹，
-        # 否则覆盖热词后第②步会被判成「没变」而跳过。
-        params=lambda c: {"language": "zh", "model": "large-v3-turbo", "beam_size": 5,
-                          "hotwords": c.hotwords},
-        outputs=["asr.json", f"{name_srt_placeholder}"],
-        cmds=lambda c: [([c.py, "-u", str(S / "02_asr/asr_whisper.py"), str(c.video),
-                          "--language", "zh", "--model", "large-v3-turbo", "--beam-size", "5",
-                          "--hotwords", c.hotwords,
-                          "--batch-size", os.environ.get("ASR_BATCH", "16"),
-                          "--json", str(c.workdir / "asr.json"),
-                          "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
-    )
-    # Qwen3-ASR（默认）：板书 OCR 当上下文 → 输入含 ocr.json，自动依赖第③步，
-    # 所以必须排在第③步**之后**（步骤按列表顺序执行）。与 run.sh 一致。
-    asr_qwen = Step(
-        sid="2", name="ASR 转写（Qwen3-ASR）",
-        code=["steps/02_asr/asr_qwen.py", "steps/02_asr/asr_whisper.py"],
-        inputs=["@steps/02_asr/hotwords-default.txt", "ocr.json"],
-        params={"backend": "qwen3-asr", "model": "Qwen/Qwen3-ASR-1.7B",
-                "aligner": "Qwen/Qwen3-ForcedAligner-0.6B"},
-        outputs=["asr.json", f"{name_srt_placeholder}"],
-        cmds=lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"), str(c.video),
-                          "--hotwords-file", str(S / "02_asr/hotwords-default.txt"),
-                          "--ocr", str(c.workdir / "ocr.json"),
-                          "--batch-size", os.environ.get("ASR_BATCH", "16"),
-                          "--json", str(c.workdir / "asr.json"),
-                          "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
-    )
-    use_qwen = asr_backend() == "qwen"
-    if not use_qwen:
-        steps.append(asr_whisper)
-
     ocr_code = ["steps/03_ocr/board_ocr.py",
                 "steps/03_ocr/board_regions.py",
                 "steps/03_ocr/board_structure.py",
@@ -310,44 +272,43 @@ def build_steps() -> list[Step]:
             ]
         return make
 
-    # 与 run.sh 一致：qwen 时 OCR⇄ASR 排成 ③a → ② → ③（终稿带讲话上下文），
-    # 产物分开（board_ocr_pass1/ocr.pass1.json vs board_ocr/ocr.json），依赖无环。
-    if use_qwen:
-        steps.append(Step(
-            sid="3a", name="板级 OCR · 首轮（给 ASR 当上下文）",
-            code=ocr_code, inputs=["boards.json", "boards"], from_steps=["1"],
-            params=ocr_params, outputs=["board_ocr_pass1", "ocr.pass1.json"], slow=True,
-            cmds=ocr_cmds("board_ocr_pass1", "ocr.pass1.json", asr_ctx=False)))
-        # 有板书时不带通用术语表：data/1 实测它只把上下文从 ~300 字撑到 1500 字、
-        # 转写慢 3~4 倍，准确率不升（见 ASR_换模型评测.md）。
-        asr_qwen.inputs = ["ocr.pass1.json"]
-        asr_qwen.cmds = lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"),
-                                     str(c.video),
-                                     "--ocr", str(c.workdir / "ocr.pass1.json"),
-                                     "--batch-size", os.environ.get("ASR_BATCH", "16"),
-                                     "--json", str(c.workdir / "asr.json"),
-                                     "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))],
-                                    {})]
-        steps.append(asr_qwen)
-    final_cmds = ocr_cmds("board_ocr", "ocr.json", asr_ctx=True)
-    if use_qwen:
-        # ③c 与 run.sh 一致：两轮在数学记号上不一致的行看图仲裁，再重新汇总 ocr.json
-        def final_cmds(c, _base=final_cmds):
-            return _base(c) + [
-                ([c.py, "-u", str(S / "03_ocr/arbitrate.py"),
-                  str(c.workdir / "board_ocr_pass1"), str(c.workdir / "board_ocr"),
-                  "--images", str(c.workdir / "boards")], {}),
-                ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"), str(c.workdir),
-                  "--ocr-dir", str(c.workdir / "board_ocr"),
-                  "--out", str(c.workdir / "ocr.json")], {}),
-            ]
+    # OCR 首轮辅助 Qwen 转写，终稿再用语音校对板书。
+    steps.append(Step(
+        sid="3a", name="板级 OCR · 首轮（给 ASR 当上下文）",
+        code=ocr_code, inputs=["boards.json", "boards"], from_steps=["1"],
+        params=ocr_params, outputs=["board_ocr_pass1", "ocr.pass1.json"], slow=True,
+        cmds=ocr_cmds("board_ocr_pass1", "ocr.pass1.json", asr_ctx=False)))
+    steps.append(Step(
+        sid="2", name="ASR 转写（Qwen3-ASR）",
+        code=["steps/02_asr/asr_qwen.py", "steps/02_asr/asr_common.py"],
+        inputs=["ocr.pass1.json"],
+        params={"backend": "qwen3-asr", "model": "Qwen/Qwen3-ASR-1.7B",
+                "aligner": "Qwen/Qwen3-ForcedAligner-0.6B"},
+        outputs=["asr.json", name_srt_placeholder],
+        cmds=lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"),
+                          str(c.video), "--ocr", str(c.workdir / "ocr.pass1.json"),
+                          "--batch-size", os.environ.get("ASR_BATCH", "16"),
+                          "--json", str(c.workdir / "asr.json"),
+                          "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
+    ))
+    final_ocr = ocr_cmds("board_ocr", "ocr.json", asr_ctx=True)
+
+    def final_cmds(c):
+        return final_ocr(c) + [
+            ([c.py, "-u", str(S / "03_ocr/arbitrate.py"),
+              str(c.workdir / "board_ocr_pass1"), str(c.workdir / "board_ocr"),
+              "--images", str(c.workdir / "boards")], {}),
+            ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"), str(c.workdir),
+              "--ocr-dir", str(c.workdir / "board_ocr"),
+              "--out", str(c.workdir / "ocr.json")], {}),
+        ]
+
     steps.append(Step(
         sid="3", name="板级 OCR · 终稿（讲话上下文）",
-        code=ocr_code + (["steps/03_ocr/arbitrate.py"] if use_qwen else []),
-        inputs=["boards.json", "boards", "asr.json"]
-               + (["board_ocr_pass1"] if use_qwen else []),
+        code=ocr_code + ["steps/03_ocr/arbitrate.py"],
+        inputs=["boards.json", "boards", "asr.json", "board_ocr_pass1"],
         from_steps=["1"],
-        params={**ocr_params, "asr_context": True, "arbitrate": use_qwen},
+        params={**ocr_params, "asr_context": True, "arbitrate": True},
         outputs=["board_ocr", "ocr.json"], slow=True,
         cmds=final_cmds))
 
@@ -608,19 +569,6 @@ def asr_python() -> str:
     return os.environ.get("ASR_PY") or str(Path.home() / "venvs/asr/bin/python")
 
 
-def asr_backend() -> str:
-    """与 run.sh 一致：默认 qwen；venv 里没有 qwen_asr 时退回 whisper。"""
-    want = os.environ.get("ASR_BACKEND", "qwen")
-    if want != "qwen":
-        return want
-    py = asr_python()
-    ok = Path(py).exists() and subprocess.run(
-        [py, "-c", "import qwen_asr"], capture_output=True).returncode == 0
-    if not ok:
-        print(f"⚠️ ASR_BACKEND=qwen 但 {py} 里没有 qwen_asr，退回 whisper", file=sys.stderr)
-    return "qwen" if ok else "whisper"
-
-
 def pick_tectonic() -> str:
     for c in (os.environ.get("TECTONIC"), str(Path.home() / "bin/tectonic"), "/tmp/tectonic"):
         if c and Path(c).exists():
@@ -646,12 +594,7 @@ def main() -> int:
         print(f"❌ 没有这个目录: {workdir}", file=sys.stderr)
         return 1
     video = workdir / args.video
-    hotword_file = S / "02_asr/hotwords-default.txt"
-    hotwords = os.environ.get("HOTWORDS") or (
-        ",".join(x.strip() for x in hotword_file.read_text(encoding="utf-8").splitlines()
-                 if x.strip()) if hotword_file.exists() else "")
-
-    ctx = Ctx(workdir, video, args.video, pick_py(), pick_tectonic(), hotwords)
+    ctx = Ctx(workdir, video, args.video, pick_py(), pick_tectonic())
     steps = build_steps()
     # 视频文件名要塞进第②步的 srt 产物名
     for st in steps:

@@ -32,7 +32,7 @@ from app import practice as practicemod
 from app import relay as relaymod
 from app.summarize import LLMAuthError, _chat, resolve_summary_llm
 from app import transcribe as transcribemod
-from app.utils import is_media_file, find_local_models
+from app.utils import is_media_file
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIR = ROOT / "web"
@@ -51,16 +51,13 @@ def api_system(cfg: dict) -> dict:
     import sys
     notes_ok, notes_why = pipeline.available()
     notes_api_source = cfgmod.notes_api_source(cfg)
-    models = list(find_local_models())
-    if transcribemod.qwen_asr_available():
-        models = ["qwen3-asr"] + [m for m in models if m != "qwen3-asr"]
     return {
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
         "python": sys.version.split()[0],
         "device": gpu,
-        "models": models,
-        "asr_model": cfg["asr"].get("model"),
+        "asr_model": "Qwen3-ASR",
+        "asr_available": transcribemod.qwen_asr_available(),
         "llm_provider": cfg["llm"].get("provider", "auto"),
         "llm_provider_effective": cfgmod.effective_provider(cfg),
         "notes_api": notes_api_source is not None,
@@ -843,10 +840,6 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/config":
                 safe = json.loads(json.dumps(cfg, ensure_ascii=False))
                 safe["llm"]["api_key"] = cfgmod.mask_key(safe["llm"].get("api_key", ""))
-                asr_m = str((safe.get("asr") or {}).get("model") or "").strip()
-                if asr_m == "faster-whisper-large-v3" and transcribemod.qwen_asr_available():
-                    if asr_m not in find_local_models():
-                        safe["asr"]["model"] = "qwen3-asr"
                 return self._json(safe)
             if method == "POST" and path == "/api/config":
                 body = self._body()

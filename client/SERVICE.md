@@ -8,7 +8,7 @@
 
 云端已有 systemd 单元时，部署新版本前，把 Web 服务和 Worker 的 WorkingDirectory 改为仓库的 client/。ExecStart 中的 server.py、worker.py 或脚本路径也改到 client/，继续沿用原 Python 环境和环境变量。更新后运行 systemctl daemon-reload，再使用仓库的 deploy/deploy_cloud.sh。服务探活 URL 和反向代理端口沿用现有配置。
 
-一个纯本地运行的工具：用本地已缓存的 **faster-whisper** 模型识别视频/音频中的语音（GPU 加速），
+一个纯本地运行的工具：用本地已缓存的 **Qwen3-ASR** 模型识别视频/音频中的语音（GPU 加速），
 再调用智谱 **GLM-5.3-Flash** 生成分块总结，提供本地网页界面管理任务。
 
 ## 功能
@@ -16,7 +16,7 @@
 「仅语音讲义 PDF」通过主流水线按 0 块板处理，跳过画面采集、板级 OCR 和提图，使用语音转写分节生成讲义 PDF、TeX、转写全文和 SRT。要处理板书和课件时选择「完整讲义 PDF」。
 
 - 🎬 支持常见音视频格式（mp4 / mkv / ts / flv / mp3 …），自动用 ffmpeg 抽取 16kHz 单声道音频
-- 🎧 本地 ASR：faster-whisper（默认 large-v3，float16，GPU 优先；CUDA 环境异常时自动回退 CPU）
+- 🎧 本地 ASR：Qwen3-ASR 1.7B + ForcedAligner（独立 ASR 环境）
 - 📝 产出：`transcript.srt` 字幕、`transcript.txt` 带时间戳全文、`transcript.json`
 - 🤖 GLM-5.3-Flash 总结：长转写稿自动分块（map）→ 汇总（reduce），支持并发、失败重试
 - ⏸ 断点续传：转写/分块摘要落盘缓存，失败或重启后可"从断点继续"，不重复烧 API
@@ -94,7 +94,7 @@ VidSum 作为 `client/` 并入讲义项目（`git subtree`，保留原提交历�
     `DEEPSEEK_API_KEY`）；没配 key 时默认退回 **本地模型** = `run.sh --OCRlocal`，全程离线。
     语音转写（②）始终在本地，不上传。
   - 勾选「讲义完成后再生成一份总结」时，总结直接用流水线的转写（Qwen3-ASR + 板书上下文），
-    不再用 whisper 识别一遍；已出过讲义的任务「重新总结」不会重跑流水线。
+    复用现有转写；已出过讲义的任务「重新总结」不会重跑流水线。
   - 取消任务会给整个流水线进程组发 SIGINT，`run.sh` 的 trap 会关掉它自己拉起的 llama-server。
 - **总结默认「自动」**：配了智谱 API Key 就用智谱云端，没配就用本地 Qwen3-8B。
 - **总结可以离线**：⚙ 设置 → 「总结用的大模型」选 **本地 Qwen3-8B**，用仓库约定的
@@ -108,9 +108,7 @@ VidSum 作为 `client/` 并入讲义项目（`git subtree`，保留原提交历�
   `application/json`——唯一例外是 `/api/upload` 的 multipart，same-origin 检查照常生效），
   防止别的网页借浏览器改设置、把 API Key 和讲稿转发出去；
   文件名、模型回复写进页面前转义；公式渲染的 LaTeX 禁 shell-escape、只许读写工作目录。
-- Python 解释器优先用 `~/venvs/scinote`（与主流水线同一个）。`run.sh` 为 whisper 注入的
-  CUDA 库路径不会带进主流水线（各步在不同 venv，混用 cuDNN 会让 Qwen3-ASR 报
-  `CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`）。
+- 主流水线优先使用 `~/venvs/scinote`。Qwen3-ASR 通过独立环境 `~/venvs/asr` 启动。
 - 实测（data/4，8 分钟）：网页提交「完整讲义 + 本地总结」→ 13 分 33 秒出 3 页 PDF + summary.md，
   结束后没有遗留 llama-server；中途取消会连同流水线进程组一起退出。
 - 网页里的公式渲染需要 `latex` + `dvisvgm`（见上文系统依赖）；没装时显示公式源码，PDF 讲义不受影响。
@@ -229,7 +227,7 @@ pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
 ```bash
 HF_HUB_OFFLINE=0 ./run.sh
 # 或手动预下载：
-python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-large-v3')"
+python -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-ASR-1.7B'); snapshot_download('Qwen/Qwen3-ForcedAligner-0.6B')"
 ```
 
 **4) 配置 API Key**：
@@ -251,9 +249,6 @@ cp config.example.json config.json   # 编辑 api_key（智谱 open.bigmodel.cn 
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `asr.model` | faster-whisper-large-v3 | 本地 HF 缓存中的模型名或模型目录（相对于仓库根目录） |
-| `asr.device` | auto | auto / cuda / cpu |
-| `asr.vad_filter` | true | VAD 静音过滤（长视频明显提速） |
 | `asr.initial_prompt` | "" | 热词提示，帮助识别专有名词 |
 | `llm.provider` | auto | auto（有 key 用智谱，否则本地）/ glm / local |
 | `llm.model` | glm-5.3-flash | 智谱模型 code |
@@ -268,7 +263,7 @@ client/
 ├── run.sh              启动脚本（自动设置 CUDA 库路径）
 ├── server.py           HTTP 服务和业务接口
 ├── app/
-│   ├── transcribe.py   ffmpeg 抽音频 + faster-whisper 转写
+│   ├── transcribe.py   FFmpeg 抽音频 + Qwen3-ASR 转写
 │   ├── summarize.py    GLM 调用 + 分块 map-reduce 总结
 │   ├── jobs.py         任务线程、进度事件、断点续传
 │   ├── pipeline.py     完整讲义流水线（7 步）
@@ -289,8 +284,7 @@ client/
 
 ## 常见问题
 
-- **未找到模型**：模型需在 `~/.cache/huggingface/hub` 中（如 `models--Systran--faster-whisper-large-v3`），
-  或在设置里填模型目录相对于仓库根目录的路径。
+- **未找到模型**：在 Qwen3-ASR 环境中缓存识别和对齐模型。见 [语音转写说明](../steps/02_asr/README.md)。
 - **GPU 转写失败自动回退 CPU**：`run.sh` 已自动注入 pip `nvidia-*` 包的库路径；
   若仍失败（如驱动问题），任务会继续用 CPU 完成但速度慢很多。
 - **GLM 401**：API Key 错误；在设置里重新粘贴并测试。

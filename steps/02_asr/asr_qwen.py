@@ -16,7 +16,7 @@ Qwen3-ASR 的上下文是**任意文本**（进 system prompt），没有 223 to
 
 流水线
 ------
-    解码 16k → 响度归一（复用 asr_whisper）→ silero VAD 切语音段
+    解码 16k → 响度归一（共享响度归一）→ silero VAD 切语音段
     → 合并成 ≤30s 的块（只在静音处切）→ Qwen3-ASR 批量转写（带上下文）
     → Qwen3-ForcedAligner 逐字时间戳 → 按标点切句，每句一个 segment
 
@@ -45,14 +45,16 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from asr_whisper import Segment, Transcript, _normalize_loudness  # noqa: E402
+from asr_common import Segment, Transcript, _normalize_loudness  # noqa: E402
 
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -290,13 +292,36 @@ class Chunk:
         return self.end - self.start
 
 
+@lru_cache(maxsize=1)
+def _vad_model():
+    from silero_vad import load_silero_vad
+
+    return load_silero_vad(onnx=True)
+
+
+def _speech_spans(audio: Any, *, pad_ms: int = VAD_PAD_MS, silence_ms: int = 500) -> list[dict]:
+    from silero_vad import get_speech_timestamps
+
+    return get_speech_timestamps(audio, _vad_model(), sampling_rate=SR,
+                                 min_speech_duration_ms=0, min_silence_duration_ms=silence_ms,
+                                 speech_pad_ms=pad_ms)
+
+
+def _decode_audio(path: Path | str):
+    import numpy as np
+
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
+           "-ac", "1", "-ar", str(SR), "-f", "f32le", "pipe:1"]
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode or not result.stdout:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"无法解码语音音轨：{detail or path}")
+    return np.frombuffer(result.stdout, dtype="<f4").copy()
+
+
 def speech_chunks(audio: Any) -> list[Chunk]:
     """VAD 找语音段，再合并成 ≤CHUNK_MAX_S 的块；超长的单段在最静处硬切。"""
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
-
-    spans = get_speech_timestamps(
-        audio, VadOptions(speech_pad_ms=VAD_PAD_MS, min_silence_duration_ms=500)
-    )
+    spans = _speech_spans(audio)
     segs = [Chunk(s["start"] / SR, s["end"] / SR) for s in spans]
 
     # 超长段先切开（连续讲话不停顿时会出现）
@@ -475,8 +500,6 @@ class QwenASR:
     def transcribe(self, path: str | Path, context: "str | Callable[[Chunk], str]" = "",
                    language: str = "Chinese", normalize: bool = True) -> Transcript:
         """``context`` 可以是一段固定文字，也可以是「块 → 文字」的函数（按时间给局部板书）。"""
-        from faster_whisper.audio import decode_audio
-
         # 模型加载（读盘 + 上卡，2h 课冷启动 ~60s）与音频解码/响度归一/VAD（CPU，~80s）
         # 互不依赖：并行做。
         import threading
@@ -491,10 +514,11 @@ class QwenASR:
         loader = threading.Thread(target=_load, name="asr-load")
         loader.start()
         try:
-            audio = decode_audio(str(path), sampling_rate=SR)
+            audio = _decode_audio(path)
             duration = len(audio) / SR
             if normalize:
-                audio, gain = _normalize_loudness(audio)
+                spans = _speech_spans(audio, pad_ms=400, silence_ms=2000)
+                audio, gain = _normalize_loudness(audio, speech_spans=spans)
                 print(f"[Qwen3-ASR] 响度归一 {gain:+.1f} dB")
             chunks = speech_chunks(audio)
         finally:

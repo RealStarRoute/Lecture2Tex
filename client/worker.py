@@ -191,7 +191,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
         if transcript is not None:
             ex.log("复用讲义流水线转写生成总结")
         else:
-            ex.log("流水线没有可用的 asr.json，改用本地 whisper 转写", "warn")
+            ex.log("流水线没有可用的 asr.json，改用 Qwen3-ASR 转写", "warn")
         return _exec_summary(ex, job, params, transcript=transcript)
     ex.beat(stage="done", progress=1.0)
     return "succeeded", ""
@@ -240,23 +240,8 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
             transcribe.extract_audio(str(cfgmod.project_path(job["media_path"])), wav, on_log=ex.log)
         ex.beat(stage="extracting", progress=1.0)
         ex.stage("transcribing", 0.0)
-        try:
-            transcript = transcribe.transcribe(wav, asr_cfg, lang,
-                                               cancel=ex.cancel_event,
-                                               on_log=ex.log, on_live=ex.live)
-        except transcribe.CancelledError:
-            raise
-        except Exception as e:
-            if (asr_cfg.get("device", "auto") != "cpu"
-                    and ("cuda" in str(e).lower() or "cublas" in str(e).lower()
-                         or "cudnn" in str(e).lower())):
-                ex.log(f"GPU 转写失败（{e}），自动回退 CPU …")
-                cpu_cfg = dict(asr_cfg, device="cpu", compute_type="int8")
-                transcript = transcribe.transcribe(wav, cpu_cfg, lang,
-                                                   cancel=ex.cancel_event,
-                                                   on_log=ex.log, on_live=ex.live)
-            else:
-                raise
+        transcript = transcribe.transcribe(wav, asr_cfg, lang, cancel=ex.cancel_event,
+                                           on_log=ex.log, on_live=ex.live)
         tj.write_text(json.dumps(transcript, ensure_ascii=False, indent=1), "utf-8")
     (out / "transcript.srt").write_text(build_srt(transcript["segments"]), "utf-8")
     (out / "transcript.txt").write_text(build_txt(transcript["segments"]), "utf-8")

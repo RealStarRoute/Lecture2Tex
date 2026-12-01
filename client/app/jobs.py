@@ -353,10 +353,10 @@ class JobManager:
                     j.finished = time.time()
                     j.log(f"任务完成，总耗时 {fmt_dur(j.finished - j.started)}", "done")
                     return
-                # 总结直接用流水线的转写（Qwen3-ASR + 板书上下文），不再跑一遍 whisper
+                # 总结直接用流水线的转写（Qwen3-ASR + 板书上下文）
                 transcript = pipeline.transcript_from_asr(j.out_dir / "work")
                 if transcript is None:
-                    j.log("流水线没有可用的 asr.json，改用本地 whisper 转写", "warn")
+                    j.log("流水线没有可用的 asr.json，改用 Qwen3-ASR 转写", "warn")
 
             # 1) 抽音频 ------------------------------------------------------
             wav = j.out_dir / "audio.wav"
@@ -386,26 +386,8 @@ class JobManager:
             else:
                 set_stage("transcribing", 0.0)
 
-                def on_prog(p):
-                    j.progress = max(0, min(p, 1.0)) * 0.95
-
-                try:
-                    transcript = transcribe.transcribe(
-                        wav, asr_cfg, lang, cancel=j.cancel_event,
-                        on_log=j.log, on_live=j.live)
-                except transcribe.CancelledError:
-                    raise
-                except Exception as e:
-                    if (asr_cfg.get("device", "auto") != "cpu"
-                            and ("cuda" in str(e).lower() or "cublas" in str(e).lower()
-                                 or "cudnn" in str(e).lower())):
-                        j.log(f"GPU 转写失败（{e}），自动回退 CPU …")
-                        cpu_cfg = dict(asr_cfg, device="cpu", compute_type="int8")
-                        transcript = transcribe.transcribe(
-                            wav, cpu_cfg, lang, cancel=j.cancel_event,
-                            on_log=j.log, on_live=j.live)
-                    else:
-                        raise
+                transcript = transcribe.transcribe(
+                    wav, asr_cfg, lang, cancel=j.cancel_event, on_log=j.log, on_live=j.live)
                 tj.write_text(json.dumps(transcript, ensure_ascii=False, indent=1), "utf-8")
 
             # 副产物：srt / txt

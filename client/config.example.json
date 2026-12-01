@@ -4,11 +4,6 @@
     "port": 8322
   },
   "asr": {
-    "model": "faster-whisper-large-v3",
-    "device": "auto",
-    "compute_type": "auto",
-    "vad_filter": true,
-    "beam_size": 5,
     "initial_prompt": ""
   },
   "llm": {

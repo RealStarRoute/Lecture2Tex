@@ -39,14 +39,6 @@
     .reader-tools input[type=number] { width:76px; }
     .reader-tools select { width:auto; }
     #pdfFindStatus { color:var(--fg2); font-size:12px; }
-    .reader-dialog { position:fixed; inset:0; margin:auto; width:min(520px,92vw); max-height:82vh; overflow:auto;
-      border:1px solid var(--line); border-radius:12px; padding:18px; background:var(--card); color:var(--fg); }
-    .reader-dialog::backdrop { background:rgba(16,24,40,.32); }
-    .reader-dialog .row { margin-top:8px; flex-wrap:wrap; }
-    .reader-dialog input { flex:1; min-width:120px; }
-    #savedMarks { margin-top:10px; }
-    #savedMarks .row { align-items:center; }
-    #savedMarks .row > :first-child { flex:1; text-align:left; overflow-wrap:anywhere; }
     .q-card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:12px 14px; font-size:13px; color:var(--fg2); box-shadow:var(--shadow); }
   </style>
 </head>
@@ -61,10 +53,7 @@
       <button id="tab-notes" class="active">交互讲义</button>
       <button id="tab-pdf" style="display:none">成稿 PDF</button>
       <button id="tab-boards">板图墙 (<span id="board-count">0</span>)</button>
-      <button id="open-library" hidden>切换讲义库</button>
-      <button id="open-import" hidden>关联 PDF / 视频</button>
       <button id="unlink-lecture" hidden>移除关联</button>
-      <button id="open-marks" disabled>书签与笔记</button>
       <button id="btn-cache" style="display:none" title="点击清理视频转封装缓存">缓存</button>
       <button onclick="location.href='/#/courses'">返回工作台</button>
     </div>
@@ -82,27 +71,6 @@
     </section>
     <section class="reader-right" id="content"></section>
   </main>
-  <dialog class="reader-dialog" id="import-dialog" aria-labelledby="import-title">
-    <h2 id="import-title">关联本地讲义</h2>
-    <form id="lecture-import">
-      <label for="lecture-title">讲次名称</label><input id="lecture-title" maxlength="120" placeholder="默认使用 PDF 文件名">
-      <label for="lecture-pdf">PDF 文件</label>
-      <div class="row"><input id="lecture-pdf" required placeholder="相对于仓库根目录的路径"><button type="button" id="pick-pdf" hidden>选择 PDF</button></div>
-      <label for="lecture-video">配套视频（可选）</label>
-      <div class="row"><input id="lecture-video" placeholder="相对于仓库根目录的路径"><button type="button" id="pick-video" hidden>选择视频</button></div>
-      <p id="lecture-import-status" class="sub" role="status"></p>
-      <div class="row"><button type="submit" class="primary">添加</button><button type="button" id="close-import">取消</button></div>
-    </form>
-  </dialog>
-  <dialog class="reader-dialog" id="marks-dialog" aria-labelledby="marks-title">
-    <h2 id="marks-title">书签与笔记</h2>
-    <form id="mark-form">
-      <label for="mark-text">当前位置笔记（可选）</label>
-      <textarea id="mark-text" rows="3" maxlength="500"></textarea>
-      <div class="row"><button class="primary">保存当前位置</button><button type="button" id="close-marks">关闭</button></div>
-    </form>
-    <div id="savedMarks"></div>
-  </dialog>
   <script defer src="/assets/vendor/katex/katex.min.js"></script>
   <script defer src="/assets/vendor/katex/auto-render.min.js"></script>
   <script defer src="/assets/vendor/pdfjs/pdf.min.js"></script>
@@ -180,66 +148,6 @@
       const wrap = content.querySelector(`.pdf-page-wrap[data-pno="${Number(page)}"]`);
       if (wrap) content.scrollTop += wrap.getBoundingClientRect().top - content.getBoundingClientRect().top - 48;
     }
-
-    function noteTarget() {
-      const sec = DATA?.media_url ? Math.floor(player.currentTime || 0) : null;
-      const page = currentTab === "tab-pdf" ? currentPdfPage() : null;
-      return { sec, page };
-    }
-
-    function renderMarks() {
-      const root = document.getElementById("savedMarks");
-      root.replaceChildren();
-      const marks = reading.marks || [];
-      if (!marks.length) root.textContent = "还没有书签。";
-      marks.forEach((mark, index) => {
-        const row = document.createElement("div");
-        row.className = "row";
-        const open = document.createElement("button");
-        open.type = "button";
-        open.textContent = [mark.page ? "第 " + mark.page + " 页" : "", mark.sec != null ? fmt(mark.sec) : "", mark.text]
-          .filter(Boolean).join(" · ") || "讲义书签";
-        open.onclick = async () => {
-          document.getElementById("marks-dialog").close();
-          if (mark.sec != null) seek(mark.sec);
-          if (mark.page && DATA?.pdf_url) {
-            if (currentTab !== "tab-pdf") await renderPdf();
-            jumpPdfPage(mark.page);
-          }
-        };
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.textContent = "删除";
-        remove.onclick = () => {
-          marks.splice(index, 1);
-          document.getElementById("mark-text").setCustomValidity("");
-          saveProgress();
-          renderMarks();
-        };
-        row.append(open, remove);
-        root.append(row);
-      });
-    }
-
-    document.getElementById("open-marks").onclick = () => {
-      renderMarks();
-      document.getElementById("marks-dialog").showModal();
-    };
-    document.getElementById("close-marks").onclick = () => document.getElementById("marks-dialog").close();
-    document.getElementById("mark-form").onsubmit = event => {
-      event.preventDefault();
-      const text = document.getElementById("mark-text");
-      const marks = reading.marks ||= [];
-      if (marks.length >= 200) {
-        text.setCustomValidity("已达到 200 条书签上限，请移除旧书签。");
-        text.reportValidity();
-        return;
-      }
-      marks.push({ ...noteTarget(), text: text.value.trim() });
-      saveProgress();
-      text.value = "";
-      renderMarks();
-    };
 
     function stopPdfObserver() {
       if (pdfObserver) {
@@ -599,7 +507,6 @@
       saveVideoPosition(true);
       const seq = ++loadSeq;
       readingKey = "";
-      document.getElementById("open-marks").disabled = true;
       stopPdfObserver();
       pendingSeek = (typeof initSec === "number" && !Number.isNaN(initSec) && initSec >= 0) ? initSec : null;
       // 切讲次立刻停掉并清空上一讲视频，防止串台/后台出声
@@ -628,7 +535,6 @@
           readingKey = key;
           reading = previous;
           lastSavedTime = reading.seconds || 0;
-          document.getElementById("open-marks").disabled = false;
           document.getElementById("board-count").textContent = String((d.boards || []).length);
           const hasVid = Boolean(d.media_url);
           leftPane.style.display = hasVid ? "" : "none";
@@ -692,37 +598,13 @@
       document.getElementById("modeBadge").textContent = vdata.local_client ? "本地客户端" : "Vault 讲义库";
       const list = vdata.lectures || [];
       if (vdata.local_client) {
-        const dialog = document.getElementById("import-dialog");
-        const open = document.getElementById("open-import");
-        const unlink = document.getElementById("unlink-lecture");
-        open.hidden = false;
-        open.onclick = () => dialog.showModal();
-        document.getElementById("close-import").onclick = () => dialog.close();
         const post = async (route, body) => {
           const response = await fetch(route, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
           const result = await response.json();
           if (!response.ok) throw new Error(result.error || "操作失败");
           return result;
         };
-        document.getElementById("lecture-import").onsubmit = async event => {
-          event.preventDefault();
-          const button = event.currentTarget.querySelector('button[type="submit"]');
-          const status = document.getElementById("lecture-import-status");
-          button.disabled = true;
-          try {
-            const result = await post("/api/vault/import", {
-              title:document.getElementById("lecture-title").value,
-              pdf:document.getElementById("lecture-pdf").value,
-              video:document.getElementById("lecture-video").value,
-            });
-            location.search = "?vault=" + encodeURIComponent(result.id);
-          } catch (err) {
-            status.textContent = err.message;
-          } finally {
-            button.disabled = false;
-          }
-        };
-        unlink.onclick = async () => {
+        document.getElementById("unlink-lecture").onclick = async () => {
           if (!confirm("移除此讲义关联？原 PDF 和视频文件会保留。")) return;
           try {
             await post("/api/vault/unlink", { id: vaultSelect.value });
@@ -731,23 +613,6 @@
             qbox.textContent = err.message;
           }
         };
-        const enableDesktop = () => {
-          const api = window.pywebview?.api;
-          if (!api) return;
-          const button = document.getElementById("open-library");
-          button.hidden = false;
-          button.onclick = () => api.open_vault();
-          for (const kind of ["pdf","video"]) {
-            const file = document.getElementById("pick-" + kind);
-            file.hidden = false;
-            file.onclick = async () => {
-              const path = await api.choose_file();
-              if (path) document.getElementById("lecture-" + kind).value = path;
-            };
-          }
-        };
-        window.addEventListener("pywebviewready", enableDesktop, { once: true });
-        enableDesktop();
       }
       if (!list.length) {
         qbox.textContent = `本地目录（${vdata.vault_dir}）暂无已生成讲义。`;

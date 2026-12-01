@@ -1,10 +1,10 @@
 # Lecture2TeX Windows 客户端
 
-解压到可写的 Windows 目录，用普通用户运行 setup_client.bat，然后打开 Lecture2TeX.bat。先安装 Python 3.12 或 3.13，以及系统的 Microsoft Edge WebView2 Runtime。安装脚本把 Python 依赖放到当前用户的 LOCALAPPDATA。需要在 Windows 本机生成完整讲义的附加总结时，可运行 setup_client.bat --audio 安装转写依赖。
+解压到可写的 Windows 目录，用普通用户运行 setup_client.bat，然后打开 Lecture2TeX.bat。先安装 Python 3.12 或 3.13，以及系统的 Microsoft Edge WebView2 Runtime。安装脚本把 Python 依赖放到当前用户的 LOCALAPPDATA。在 WSL 中按 [语音转写说明](../steps/02_asr/README.md) 配置 Qwen3-ASR。
 
 工作台、学习功能和本地任务服务都由桌面启动器统一启动。
 
-工作台的「本地讲义」支持打开已有讲义库，也可关联本机 PDF 和配套视频。关联只记录路径，移除关联时保留原文件。通过「切换讲义库」可另开窗口，也可以用 Lecture2TeX.bat --vault 目录 从命令行指定。续播位置、书签和笔记写入当前库的 .lecture2tex 目录。
+工作台的「本地讲义」默认读取项目的讲义库。使用 `Lecture2TeX.bat --vault 目录` 可以从命令行指定讲义库。续播位置写入当前库的 `.lecture2tex` 目录。
 
 仓库内的任务视频、讲次目录和本地关联使用以仓库根目录为基准的相对路径，例如 `data/世界电影史/1/1.ts`。旧版绝对路径仍可读取，仓库外的文件保留其实际位置。
 

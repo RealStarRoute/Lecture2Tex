@@ -15,6 +15,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -61,7 +62,6 @@ class AudioOnlyTest(unittest.TestCase):
 
 class MediaToolFallbackTest(unittest.TestCase):
     def test_windows_retries_linux_binary_format_error_through_wsl(self):
-        from types import SimpleNamespace
 
         error = OSError("invalid executable format")
         error.winerror = 193
@@ -105,10 +105,9 @@ class PipelineHelpersTest(unittest.TestCase):
             self.assertTrue(pipeline._wsl_unavailable(prefix))
 
     def test_wsl_environment_exports_retry_and_model_options(self):
-        env = {"WSLENV": "X/p:SKIP/w", "SKIP": "1,2", "SERIAL_CAPTURE_ASR": "1",
-               "ASR_CHUNK_SECONDS": "300", "DEEPSEEK_MODEL": "fixture"}
+        env = {"WSLENV": "X/p:SKIP/w", "SKIP": "1,2", "ASR_BATCH": "8", "DEEPSEEK_MODEL": "fixture"}
         pipeline._wsl_environment(env)
-        self.assertEqual(env["WSLENV"], "X/p:SKIP/u:SERIAL_CAPTURE_ASR/u:ASR_CHUNK_SECONDS/u:DEEPSEEK_MODEL/u")
+        self.assertEqual(env["WSLENV"], "X/p:SKIP/u:ASR_BATCH/u:DEEPSEEK_MODEL/u")
 
     def test_stage_line_from_run_sh(self):
         # run.sh 的 say()：printf '\n\033[1m═══ %s ═══\033[0m\n'
@@ -341,45 +340,30 @@ class DefaultToAPITest(unittest.TestCase):
 
 
 class PureAudioSummaryFallbackTest(unittest.TestCase):
-    def test_transcribe_falls_back_to_qwen_when_whisper_missing(self):
-        expected = {"language": "Chinese", "duration": 5.0,
-                    "segments": [{"start": 0.0, "end": 5.0, "text": "测试转写"}]}
-        with patch.object(transcribe, "load_model", side_effect=FileNotFoundError("no whisper")), \
-                patch.object(transcribe, "find_local_models", return_value=[]), \
-                patch.object(transcribe, "qwen_asr_available", return_value=True), \
-                patch.object(transcribe, "transcribe_qwen", return_value=expected) as mock_qwen:
-            got = transcribe.transcribe(Path("/tmp/a.wav"), {"model": "faster-whisper-large-v3"}, "zh")
-        self.assertEqual(got, expected)
-        mock_qwen.assert_called_once()
-
-    def test_transcribe_routes_explicit_qwen_model_directly(self):
+    def test_transcribe_uses_qwen_even_with_an_old_saved_model(self):
         expected = {"language": "Chinese", "duration": 3.0,
                     "segments": [{"start": 0.0, "end": 3.0, "text": "直连千问"}]}
         with patch.object(transcribe, "qwen_asr_available", return_value=True), \
-                patch.object(transcribe, "load_model") as mock_load, \
-                patch.object(transcribe, "transcribe_qwen", return_value=expected) as mock_qwen:
-            got = transcribe.transcribe(Path("/tmp/a.wav"), {"model": "qwen3-asr"}, "auto")
+                patch.object(transcribe, "transcribe_qwen", return_value=expected) as qwen:
+            config = {"model": "faster-whisper-large-v3", "initial_prompt": "同构"}
+            got = transcribe.transcribe(Path("/tmp/a.wav"), config, "auto")
         self.assertEqual(got, expected)
-        mock_load.assert_not_called()
-        mock_qwen.assert_called_once()
+        self.assertEqual(qwen.call_args.kwargs["context"], "同构")
 
-    def test_transcribe_falls_back_to_local_whisper_when_qwen_unavailable(self):
-        class FakeSeg:
-            start, end, text = 0.0, 2.0, "本地微调"
-
-        class FakeInfo:
-            language, duration = "zh", 2.0
-
-        class FakeModel:
-            def transcribe(self, *a, **kw):
-                return [FakeSeg()], FakeInfo()
-
+    def test_transcribe_requires_qwen_runtime(self):
         with patch.object(transcribe, "qwen_asr_available", return_value=False), \
-                patch.object(transcribe, "find_local_models", return_value=["faster-whisper-large-v3"]), \
-                patch.object(transcribe, "load_model", return_value=(FakeModel(), "cpu")) as mock_load:
-            got = transcribe.transcribe(Path("/tmp/a.wav"), {"model": "qwen3-asr"}, "zh")
-        self.assertEqual(got["segments"][0]["text"], "本地微调")
-        self.assertEqual(mock_load.call_args.args[0]["model"], "faster-whisper-large-v3")
+                patch.object(transcribe, "transcribe_qwen") as qwen:
+            with self.assertRaisesRegex(FileNotFoundError, "Qwen3-ASR 环境不可用"):
+                transcribe.transcribe(Path("/tmp/a.wav"), {}, "zh")
+        qwen.assert_not_called()
+
+    def test_wsl_qwen_keeps_prompt_in_a_positional_argument(self):
+        prompt = '--context=欢迎 "$HOME" 使用讲义'
+        prefix = ["wsl.exe", "-d", "Ubuntu", "--exec"]
+        command = transcribe._qwen_wsl_command(prefix, ["/tmp/audio file.wav", prompt])
+        self.assertTrue(command[6].endswith('"$@"'))
+        self.assertNotIn(prompt, command[6])
+        self.assertEqual(command[-2:], ["/tmp/audio file.wav", prompt])
 
     def test_chat_fails_over_to_repo_api_config_on_401(self):
         class FakeResp:

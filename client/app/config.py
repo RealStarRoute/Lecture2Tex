@@ -15,11 +15,6 @@ CONFIG_PATH = ROOT / "config.json"
 DEFAULTS = {
     "server": {"host": "127.0.0.1", "port": 8322},
     "asr": {
-        "model": "qwen3-asr",
-        "device": "auto",          # auto | cuda | cpu
-        "compute_type": "auto",    # auto | float16 | int8 ...
-        "vad_filter": True,
-        "beam_size": 5,
         "initial_prompt": "",
     },
     "llm": {

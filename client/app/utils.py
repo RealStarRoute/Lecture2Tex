@@ -1,13 +1,9 @@
 # -*- coding: utf-8 -*-
-"""通用工具：时间格式化、SRT 生成、模型路径解析、媒体文件探测。"""
+"""通用工具：时间格式化、SRT 生成、媒体文件探测。"""
 from __future__ import annotations
 
-import os
-import re
 from pathlib import Path
 from typing import Iterable
-
-from .config import project_path
 
 MEDIA_EXTS = {
     ".mp4", ".mkv", ".ts", ".flv", ".avi", ".mov", ".wmv", ".webm", ".m4v",
@@ -63,52 +59,6 @@ def build_txt(segments: Iterable[dict]) -> str:
         if t:
             lines.append(f"[{fmt_clock(seg['start'])}] {t}")
     return "\n".join(lines) + "\n"
-
-
-def resolve_model_path(name_or_path: str) -> str:
-    """把模型名解析为本地路径；本地缓存不存在则抛错（默认完全离线）。"""
-    local = project_path(name_or_path)
-    if local.is_dir():
-        return str(local)
-    p = Path(name_or_path).expanduser()
-    if not p.is_absolute() and p.is_dir():
-        return str(p)
-    # 在常见 HF 缓存目录中查找 models--*--<name>
-    candidates = []
-    hf_home = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
-    candidates.append(Path(hf_home) / "hub")
-    candidates.append(Path(os.environ.get("HF_HUB_CACHE", "")) if os.environ.get("HF_HUB_CACHE") else None)
-    needle = name_or_path.replace("/", "--").lower()
-    seen = set()
-    for base in candidates:
-        if not base or not base.is_dir() or str(base) in seen:
-            continue
-        seen.add(str(base))
-        for d in sorted(base.iterdir()):
-            if d.is_dir() and d.name.lower().startswith("models--") and needle in d.name.lower():
-                snaps = sorted((d / "snapshots").glob("*"))
-                snaps = [s for s in snaps if s.is_dir()]
-                if snaps:
-                    return str(snaps[-1])
-    raise FileNotFoundError(
-        f"本地未找到模型 {name_or_path!r}（已搜索 {hf_home}/hub）。"
-        f"可在设置中填入模型目录相对于仓库根目录的路径。"
-    )
-
-
-def find_local_models() -> list[str]:
-    """扫描 HF 缓存，列出本地已有的 whisper(ct2) 模型名。"""
-    found = []
-    hf_home = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
-    hub = Path(hf_home) / "hub"
-    if hub.is_dir():
-        for d in sorted(hub.iterdir()):
-            n = d.name
-            if d.is_dir() and n.startswith("models--") and "whisper" in n.lower():
-                if list((d / "snapshots").glob("*")):
-                    m = re.match(r"models--[^-]+--(.+)", n)
-                    found.append(m.group(1) if m else n)
-    return found
 
 
 def human_size(n: float) -> str:

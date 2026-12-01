@@ -14,12 +14,8 @@
 #   REFINE_APPLY=1 另写 asr.guard.json / ocr.guard.json（原文件仍不改）
 # 旧的按行切下游（lines.json）已从正式入口移除；独立 06 已并入 ⑤。
 #
-# ASR_BACKEND=qwen（默认，2026-10-28 起）| whisper
-#   qwen：Qwen3-ASR-1.7B + ForcedAligner，跑在独立 venv（ASR_PY，默认 ~/venvs/asr）。
-#         **挪到 ③ 之后串行跑**：一是拿本讲板书 OCR 当上下文（术语召回 37%→9x%，
-#         见 steps/02_asr/ASR_换模型评测.md），二是峰值 7.7GB 显存不能和 ① 并行。
-#         venv 不可用时自动退回 whisper。
-#   whisper：旧路径，与 ① 并行。
+# ASR 使用独立 venv 的 Qwen3-ASR + ForcedAligner。启用 API OCR 时，
+# 先用板书辅助转写，再用转写完善板书识别。
 set -euo pipefail
 
 # ─────────────────────────────────────────────── llama-server 生命周期
@@ -148,23 +144,13 @@ if [[ -z "$PY" || ! -x "$PY" ]]; then
   done
 fi
 PY=${PY:-$(command -v python3)}
-HOTWORDS=${HOTWORDS:-$(paste -sd, "$S/02_asr/hotwords-default.txt")}
-# 默认 large-v3-turbo（2026-10-18 换）：本机缓存的是 deepdml 的 CT2 转换版；
-#   faster-whisper 的别名 large-v3-turbo 指向 mobiuslabsgmbh 那个（本机没缓存、
-#   会联网下），所以这里直接写 repo id。50 分钟全片实测 5~8 分钟（large-v3 要 33 分钟）。
-#   要回退：ASR_MODEL=large-v3 ./run.sh ...
-ASR_MODEL=${ASR_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
-ASR_VAD=${ASR_VAD:-0}   # 1=开 VAD；实测能显著减少长段幻觉
-ASR_BACKEND=${ASR_BACKEND:-qwen}
-ASR_PY=${ASR_PY:-$HOME/venvs/asr/bin/python}
-if [[ "$ASR_BACKEND" == "qwen" ]] && ! "$ASR_PY" -c "import qwen_asr" >/dev/null 2>&1; then
-  echo "⚠️ ASR_BACKEND=qwen 但 $ASR_PY 里没有 qwen_asr（见 steps/02_asr/README.md 安装），退回 whisper" >&2
-  ASR_BACKEND=whisper
-fi
-VAD_ARG=()
-[[ "$ASR_VAD" == "1" ]] && VAD_ARG=(--vad)
 SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
+ASR_PY=${ASR_PY:-$HOME/venvs/asr/bin/python}
+if ! skip 2 && ! "$ASR_PY" -c "import qwen_asr, onnxruntime, silero_vad" >/dev/null 2>&1; then
+  echo "Qwen3-ASR 环境不可用：请按 steps/02_asr/README.md 配置 $ASR_PY" >&2
+  exit 3
+fi
 RUN_T0=$(date +%s)
 LAST_T=$RUN_T0
 LAST_STEP=""
@@ -270,33 +256,7 @@ elif ! skip 1; then
         > "$V/logs/wholeboard_capture.log" 2>&1 &
   fi
   CAPTURE_PID=$!
-  if [[ "${SERIAL_CAPTURE_ASR:-0}" == "1" ]]; then
-    _wait_parallel_step "整板采集" "$CAPTURE_PID" "$V/logs/wholeboard_capture.log" 8 || exit $?
-    unset CAPTURE_PID
-  fi
-fi
-
-# ── ② ASR 转写 ────────────────────────────────────────────────────────
-# qwen 后端不在这里跑：推迟到 ③ 之后（要板书当上下文，且不能和 ① 抢显存）。
-if ! skip 2 && [[ "$ASR_BACKEND" == "whisper" ]]; then
-  say "2/7 ASR 转写"
-  "$PY" -u "$S/02_asr/asr_whisper.py" "$VID" \
-      --language zh --model "$ASR_MODEL" --beam-size 5 "${VAD_ARG[@]}" \
-      --chunk-seconds "${ASR_CHUNK_SECONDS:-0}" \
-      --hotwords "$HOTWORDS" \
-      --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
-      > "$V/logs/asr.log" 2>&1 &
-  ASR_PID=$!
-fi
-
-# 默认并行时先收齐两个子进程的退出状态，再决定是否进入 OCR。
-_capture_rc=0
-_wait_parallel_step "整板采集" "${CAPTURE_PID:-}" "$V/logs/wholeboard_capture.log" 8 || _capture_rc=$?
-_asr_rc=0
-_wait_parallel_step "ASR" "${ASR_PID:-}" "$V/logs/asr.log" 3 || _asr_rc=$?
-if [ "$_capture_rc" -ne 0 ] || [ "$_asr_rc" -ne 0 ]; then
-  [ "$_capture_rc" -ne 0 ] && exit "$_capture_rc"
-  exit "$_asr_rc"
+  _wait_parallel_step "整板采集" "$CAPTURE_PID" "$V/logs/wholeboard_capture.log" 8 || exit $?
 fi
 
 # ── ①b 幕布假板过滤（默认开启；FILTER_SCREEN_BOARDS=0 关闭）─────────────
@@ -356,10 +316,9 @@ run_ocr() {
 }
 # OCR ⇄ ASR 互为上下文，排成无环的三步：
 #   ③a OCR 首轮（无语音）→ ②' ASR（用 ③a 的板书）→ ③b OCR 终稿（用 ② 的讲话）
-# 只有 API + qwen 时才分两轮（API 关思考后一轮 ~1 分钟）；其余情况单轮，
-# 有现成 asr.json（whisper 已并行跑完）就直接带上讲话上下文。
+# 云端识别且需要重新转写时分两轮。已有 asr.json 时可直接带上讲话上下文。
 TWO_PASS=0
-[[ "$OCR_BACKEND" == "api" && "$ASR_BACKEND" == "qwen" ]] && ! skip 2 && TWO_PASS=1
+[[ "$OCR_BACKEND" == "api" ]] && ! skip 2 && TWO_PASS=1
 # ── 无板书降级：口授课/考试课黑板全程无字，① 会产出 0 板。此时 ③ 没有
 # 输入（0 图会让 board_ocr 报错退出）、④ 无图可提、⑤ 没有 OCR 行
 # （no OCR lines loaded）。自动切纯音频讲义模式：跳 ③④，⑤ 按语音切节，
@@ -399,7 +358,7 @@ if ! skip 3 && [[ "$NO_BOARD" == "0" ]]; then
 fi
 
 # ── ②' Qwen3-ASR（③a 之后串行）：时间局部板书当上下文 ─────────────────
-if ! skip 2 && [[ "$ASR_BACKEND" == "qwen" ]]; then
+if ! skip 2; then
   say "2/7 ASR 转写（Qwen3-ASR，板书上下文）"
   OCR_CTX=()
   if [[ "$TWO_PASS" == "1" && -f "$V/ocr.pass1.json" ]]; then

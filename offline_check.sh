@@ -53,13 +53,12 @@ check_hub() {
     bad "HF 缓存缺 $repo —— 断网会失败"
   fi
 }
-check_hub "deepdml/faster-whisper-large-v3-turbo-ct2" "model.bin"
 check_hub "PaddlePaddle/PaddleOCR-VL-1.6"   "config.json"
 # ② 的默认后端（2026-10-28 起）：Qwen3-ASR + 对齐器，跑在独立 venv
 ASR_PY=${ASR_PY:-$HOME/venvs/asr/bin/python}
 check_hub "Qwen/Qwen3-ASR-1.7B"             "config.json"
 check_hub "Qwen/Qwen3-ForcedAligner-0.6B"   "config.json"
-"$ASR_PY" -c "import qwen_asr" >/dev/null 2>&1 && ok "ASR 环境 $ASR_PY（qwen_asr）" \
+"$ASR_PY" -c "import qwen_asr, onnxruntime, silero_vad" >/dev/null 2>&1 && ok "ASR 环境 $ASR_PY（qwen_asr）" \
   || bad "缺 ASR 环境 $ASR_PY（见 steps/02_asr/README.md）"
 
 # YOLOE 权重：两个都要，缺一个就有模块会去联网
@@ -205,13 +204,9 @@ echo "     标"已归档"的三项在 archive/ 下，只做回归验证，不属
 echo
 echo "  ── 语音与文字识别 ──"
 
-# asr_whisper：确认走的是本地快照而不是仓库名
-[ -f "$CLIP" ] && run_t "asr_whisper（faster-whisper local）" 1200 "$TMP/asr.log" \
-  "$PY" $S/02_asr/asr_whisper.py "$CLIP" --json "$TMP/asr.json" --quiet
-
 # asr_qwen：② 的默认后端；确认模型从本地快照加载、断网能转写
 [ -f "$CLIP" ] && run_t "asr_qwen（Qwen3-ASR + ForcedAligner local）" 1200 "$TMP/asr_qwen.log" \
-  "$ASR_PY" $S/02_asr/asr_qwen.py "$CLIP" --json "$TMP/asr_qwen.json" --quiet
+  "$ASR_PY" $S/02_asr/asr_qwen.py "$CLIP" --json "$TMP/asr.json" --quiet
 
 # extract_frames 需要 asr.json
 if [ -f "$TMP/asr.json" ]; then

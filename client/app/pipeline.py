@@ -302,8 +302,7 @@ def _wsl_unavailable(prefix: list[str]) -> bool:
 
 def _wsl_environment(env: dict[str, str]) -> None:
     # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
-    names = ("SKIP", "START_LLM", "SERIAL_CAPTURE_ASR", "ASR_CHUNK_SECONDS",
-             "ASR_BACKEND", "ASR_DEVICE", "ASR_MODEL",
+    names = ("SKIP", "START_LLM", "ASR_BATCH",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL")
     entries = [entry for entry in env.get("WSLENV", "").split(":")
                if entry and entry.split("/")[0] not in names]
@@ -326,8 +325,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     env = dict(os.environ)
     if skip:
         env["SKIP"] = skip
-    # client/run.sh 给 whisper 注入的 CUDA 库路径不能带进主流水线：各步跑在不同 venv，
-    # 各自的 torch 要用各自的 cuDNN
+    # 兼容旧客户端启动器留下的 CUDA 路径，防止与独立 ASR 环境冲突。
     if "VIDSUM_ORIG_LD_LIBRARY_PATH" in env:
         orig = env.pop("VIDSUM_ORIG_LD_LIBRARY_PATH")
         if orig:
@@ -335,9 +333,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         else:
             env.pop("LD_LIBRARY_PATH", None)
     windows = os.name == "nt"
-    if windows or env.get("WSL_DISTRO_NAME"):
-        env.setdefault("SERIAL_CAPTURE_ASR", "1")
-        env.setdefault("ASR_CHUNK_SECONDS", "300")
     if backend == "api":
         cfg = cfgmod.load()
         source = cfgmod.notes_api_source(cfg)

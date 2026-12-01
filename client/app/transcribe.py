@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""音频抽取（ffmpeg）+ 本地语音转写（优先 faster-whisper，缺失时自动回退仓库 Qwen3-ASR）。"""
+"""用 FFmpeg 抽取音频，由 Qwen3-ASR 本地转写。"""
 from __future__ import annotations
 
 import json
@@ -10,14 +10,12 @@ import signal
 import subprocess
 import threading
 import time
-import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import wave
 from typing import Callable
 
 from .config import ROOT, project_path
-from .utils import find_local_models, resolve_model_path
 
 REPO_ROOT = ROOT.parent
 ASR_QWEN_SCRIPT = REPO_ROOT / "steps" / "02_asr" / "asr_qwen.py"
@@ -149,48 +147,6 @@ def require_speech(transcript: dict) -> None:
         raise RuntimeError("音轨中未识别到语音，无法生成纯语音总结")
 
 
-# ------------------------------------------------------------- whisper ---
-
-_model_cache: dict[tuple, object] = {}
-_model_lock = threading.Lock()
-
-
-def _resolve_device_compute(asr_cfg: dict, on_log) -> tuple[str, str]:
-    device = (asr_cfg.get("device") or "auto").lower()
-    compute = (asr_cfg.get("compute_type") or "auto").lower()
-    if device == "auto":
-        try:
-            import ctranslate2
-            device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
-        except Exception:
-            device = "cpu"
-    if compute == "auto":
-        compute = "float16" if device == "cuda" else "int8"
-    on_log(f"ASR 设备: {device} ({compute})")
-    return device, compute
-
-
-def load_model(asr_cfg: dict, on_log=lambda m: None):
-    """加载（或复用）faster-whisper 模型。返回 (model, device)。"""
-    model_ref = asr_cfg.get("model") or "faster-whisper-large-v3"
-    device, compute = _resolve_device_compute(asr_cfg, on_log)
-    path = resolve_model_path(model_ref)
-    key = (path, device, compute)
-    with _model_lock:
-        if key in _model_cache:
-            on_log(f"复用已加载模型: {Path(path).name} [{device}]")
-            return _model_cache[key], device
-        warnings.filterwarnings("ignore")
-        from faster_whisper import WhisperModel
-        on_log(f"加载模型 {Path(path).name} → {device}({compute})，首次需十几秒 …")
-        import time
-        t0 = time.time()
-        m = WhisperModel(path, device=device, compute_type=compute)
-        on_log(f"模型加载完成（{time.time()-t0:.1f}s）")
-        _model_cache[key] = m
-        return m, device
-
-
 class CancelledError(RuntimeError):
     pass
 
@@ -213,14 +169,34 @@ def _find_qwen_asr_python() -> str | None:
     return None
 
 
+def _qwen_wsl_command(prefix: list[str], args: list[str]) -> list[str]:
+    # 文件名和提示词作为位置参数传递。
+    return [*prefix, "bash", "-lc",
+            'export PATH="$HOME/.local/bin:$PATH"; '
+            'exec "${ASR_PY:-$HOME/venvs/asr/bin/python}" "$@"',
+            "lecture2tex-asr", *args]
+
+
 def qwen_asr_available() -> bool:
     if not ASR_QWEN_SCRIPT.is_file():
         return False
-    if _find_qwen_asr_python():
-        return True
-    if os.name == "nt" and shutil.which("wsl.exe"):
-        return True
-    return False
+    probe = ["-c", "from importlib.util import find_spec; "
+             "raise SystemExit(any(find_spec(p) is None for p in "
+             "('qwen_asr', 'silero_vad', 'onnxruntime')))"]
+    python = _find_qwen_asr_python()
+    if python:
+        command = [python, *probe]
+    elif os.name == "nt" and shutil.which("wsl.exe"):
+        from .pipeline import _wsl_prefix
+        command = _qwen_wsl_command(_wsl_prefix(REPO_ROOT), probe)
+    else:
+        return False
+    try:
+        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
 def _qwen_language(language: str) -> str:
@@ -229,7 +205,7 @@ def _qwen_language(language: str) -> str:
 
 
 def _clean_subproc_env() -> dict[str, str]:
-    """还原 client/run.sh 给 whisper 注入的 CUDA 库路径，并把 ffmpeg 所在目录加入 PATH。"""
+    """还原旧客户端设置过的 CUDA 库路径，并把 FFmpeg 所在目录加入 PATH。"""
     env = dict(os.environ)
     if "VIDSUM_ORIG_LD_LIBRARY_PATH" in env:
         orig = env.pop("VIDSUM_ORIG_LD_LIBRARY_PATH")
@@ -286,18 +262,12 @@ def transcribe_qwen(
             w_script = pipelinemod._wsl_path(ASR_QWEN_SCRIPT, prefix)
             w_wav = pipelinemod._wsl_path(wav_abs, prefix)
             w_out = pipelinemod._wsl_path(out_json, prefix)
-            parts = [
-                'export PATH="$HOME/.local/bin:$PATH";',
-                'PY="${ASR_PY:-$HOME/venvs/asr/bin/python}";',
-                f'"$PY" "{w_script}" "{w_wav}" --language "{q_lang}" --batch-size 16 --json "{w_out}"',
-            ]
+            args = [w_script, w_wav, "--language", q_lang, "--batch-size", "16", "--json", w_out]
             if ASR_HOTWORDS.is_file():
-                w_hw = pipelinemod._wsl_path(ASR_HOTWORDS, prefix)
-                parts[-1] += f' --hotwords-file "{w_hw}"'
-            if (context or "").strip():
-                safe_ctx = context.strip().replace('"', '\\"')
-                parts[-1] += f' --context "{safe_ctx}"'
-            cmd = [*prefix, "bash", "-lc", " ".join(parts)]
+                args += ["--hotwords-file", pipelinemod._wsl_path(ASR_HOTWORDS, prefix)]
+            if context.strip():
+                args.append("--context=" + context.strip())
+            cmd = _qwen_wsl_command(prefix, args)
         else:
             cmd = [
                 py_exe, str(ASR_QWEN_SCRIPT), str(wav_abs),
@@ -307,8 +277,8 @@ def transcribe_qwen(
             ]
             if ASR_HOTWORDS.is_file():
                 cmd += ["--hotwords-file", str(ASR_HOTWORDS)]
-            if (context or "").strip():
-                cmd += ["--context", context.strip()]
+            if context.strip():
+                cmd.append("--context=" + context.strip())
 
         pop_kw: dict = dict(
             stdout=subprocess.PIPE,
@@ -405,75 +375,9 @@ def transcribe(
     on_log: Callable[[str], None] = lambda m: None,
     on_live: Callable[[dict], None] | None = None,
 ) -> dict:
-    """转写 wav -> {"language", "duration", "segments":[{"start","end","text"}]}
-    language: "auto" / "zh" / "en" ...
-    on_live: 每约 2% 进度回调一次，参数 {"pct","speed","remain","text"} 供界面实时展示。"""
-    model_ref = str((asr_cfg or {}).get("model") or "qwen3-asr").strip()
-    prompt_ctx = str((asr_cfg or {}).get("initial_prompt") or "").strip()
-    if model_ref.lower().startswith("qwen"):
-        if qwen_asr_available():
-            return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
-                                   on_live=on_live, context=prompt_ctx)
-        local_whispers = [m for m in find_local_models() if not m.lower().startswith("qwen")]
-        if local_whispers:
-            on_log(f"未检测到 Qwen3-ASR 环境，自动回退到本地 Whisper 模型 {local_whispers[0]} …")
-            asr_cfg = dict(asr_cfg or {}, model=local_whispers[0])
-            model_ref = local_whispers[0]
-        else:
-            return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
-                                   on_live=on_live, context=prompt_ctx)
-
-    try:
-        model, device = load_model(asr_cfg, on_log)
-    except FileNotFoundError:
-        local_whispers = [m for m in find_local_models() if not m.lower().startswith("qwen")]
-        if local_whispers and local_whispers[0] != model_ref:
-            on_log(f"本地未找到 {model_ref}，改用已有本地模型 {local_whispers[0]} …")
-            model, device = load_model(dict(asr_cfg, model=local_whispers[0]), on_log)
-        elif qwen_asr_available():
-            on_log(f"本地未找到 Whisper 模型 {model_ref}，自动切换为仓库 Qwen3-ASR …")
-            return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
-                                   on_live=on_live, context=prompt_ctx)
-        else:
-            raise
-    kwargs = dict(
-        beam_size=int(asr_cfg.get("beam_size", 5)),
-        vad_filter=bool(asr_cfg.get("vad_filter", True)),
-        vad_parameters={"min_silence_duration_ms": 700},
-    )
-    if language and language != "auto":
-        kwargs["language"] = language
-    prompt = (asr_cfg.get("initial_prompt") or "").strip()
-    if prompt:
-        kwargs["initial_prompt"] = prompt
-
-    on_log(f"开始转写（vad={kwargs['vad_filter']}, beam={kwargs['beam_size']}, "
-           f"lang={kwargs.get('language', '自动检测')}）…")
-    segs_iter, info = model.transcribe(str(wav_path), **kwargs)
-
-    segments = []
-    total = info.duration or 0.0
-    last_pct = -1
-    t0 = time.time()
-    for seg in segs_iter:
-        if cancel is not None and cancel.is_set():
-            raise CancelledError("已取消")
-        text = seg.text.strip()
-        if text:
-            segments.append({"start": round(seg.start, 3), "end": round(seg.end, 3), "text": text})
-        if total > 0:
-            pct = int(seg.end / total * 100)
-            if pct != last_pct and pct % 2 == 0:
-                last_pct = pct
-                elapsed = max(time.time() - t0, 1e-6)
-                speed = seg.end / elapsed
-                remain = (total - seg.end) / max(speed, 1e-6)
-                on_log(f"转写进度 {pct}%  ({int(seg.end)}s/{int(total)}s, {speed:.1f}x 实时)")
-                if on_live:
-                    on_live({"pct": pct, "speed": round(speed, 1),
-                             "remain": int(remain), "text": text})
-    if not segments:
-        raise RuntimeError("未识别到任何语音内容（音轨可能是静音或纯音乐）")
-    on_log(f"转写完成：{len(segments)} 段，语言 {info.language}，"
-           f"耗时 {time.time()-t0:.0f}s（音频 {total:.0f}s）")
-    return {"language": info.language, "duration": info.duration, "segments": segments}
+    """使用 Qwen3-ASR 返回含时间戳的转写段。"""
+    if not qwen_asr_available():
+        raise FileNotFoundError("Qwen3-ASR 环境不可用，请按 steps/02_asr/README.md 配置 ~/venvs/asr。")
+    context = str((asr_cfg or {}).get("initial_prompt") or "").strip()
+    return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
+                           on_live=on_live, context=context)

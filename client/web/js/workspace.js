@@ -24,13 +24,12 @@ async function loadSys(){
   SYS=await api('/api/system');
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
-    `<span class="badge">ASR: ${SYS.asr_model||'-'}</span>`,
+    `<span class="badge ${SYS.asr_available?'ok':'bad'}">ASR: ${SYS.asr_model||'-'}${SYS.asr_available===false?'（环境未就绪）':''}</span>`,
     `<span class="badge">LLM: ${SYS.llm_model||'-'}${SYS.llm_provider_effective==='local'?'（本地）':'（云端）'}</span>`,
     `<span class="badge ${SYS.notes_api?'ok':''}">讲义: ${SYS.notes_api?'云端 API':'本地模型'}</span>`,
     `<span class="badge ${SYS.has_key?'ok':'bad'}">${SYS.has_key?('🔑 '+SYS.key_masked):'⚠ 未配置 API Key'}</span>`,
   ].join('');
   $('sysline').innerHTML=badges;
-  $('modelList').innerHTML=(SYS.models||[]).map(m=>`<option value="${esc(m)}">`).join('');
   if(!notesBackendChosen) $('backend').value=SYS.default_backend||'local';
   syncNotesBackend();
 }
@@ -58,8 +57,6 @@ async function openSettings(){
   $('sModel').value=CFG.llm.model; $('sBase').value=CFG.llm.base_url;
   $('sTemp').value=CFG.llm.temperature; $('sChunk').value=CFG.llm.chunk_chars;
   $('sWorkers').value=CFG.llm.max_workers; $('sTimeout').value=CFG.llm.timeout;
-  $('sAsrModel').value=CFG.asr.model; $('sDevice').value=CFG.asr.device;
-  $('sBeam').value=CFG.asr.beam_size; $('sVad').value=CFG.asr.vad_filter?'1':'0';
   $('sPrompt').value=CFG.asr.initial_prompt||'';
   $('mSettings').classList.add('open');
 }
@@ -68,9 +65,7 @@ async function saveSettings(){
     const body={llm:{provider:$('sProvider').value,model:$('sModel').value.trim(),base_url:$('sBase').value.trim(),
       temperature:parseFloat($('sTemp').value)||0.6, chunk_chars:parseInt($('sChunk').value)||6000,
       max_workers:parseInt($('sWorkers').value)||2, timeout:parseInt($('sTimeout').value)||600},
-      asr:{model:$('sAsrModel').value.trim(),device:$('sDevice').value,
-      beam_size:parseInt($('sBeam').value)||5, vad_filter:$('sVad').value==='1',
-      initial_prompt:$('sPrompt').value.trim()}};
+      asr:{initial_prompt:$('sPrompt').value.trim()}};
     const k=$('sKey').value.trim(); if(k) body.llm.api_key=k;
     await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     toast('设置已保存'); closeModal('mSettings'); loadSys();
