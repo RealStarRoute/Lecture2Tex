@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from . import config as cfgmod
-from . import pipeline, summarize, transcribe
+from . import pipeline, summarize, summary_pdf, transcribe
 from .utils import build_srt, build_txt, fmt_dur
 
 STAGES = ["queued", "extracting", "transcribing", "pipeline", "summarizing", "done"]
@@ -21,7 +21,8 @@ STAGE_LABEL = {
 }
 
 # 断点续传判断依赖的中间产物
-_F = ["audio.wav", "transcript.json", "transcript.srt", "transcript.txt", "summary.md"]
+_F = ["audio.wav", "transcript.json", "transcript.srt", "transcript.txt",
+      "summary.md", "summary.tex", "summary.pdf"]
 #: mode=notes（完整讲义）任务额外的产物：名字 → work/ 下的相对路径
 NOTES_FILES = pipeline.RESULT_FILES
 
@@ -430,6 +431,17 @@ class JobManager:
                 stop_llm()
             (j.out_dir / "summary.md").write_text(summary, "utf-8")
             j.log("总结已写入 summary.md")
+            style_names = {"course": "课程笔记", "meeting": "会议纪要",
+                           "general": "内容总结", "lecture_tech": "技术讲座"}
+            summary_pdf.build_summary_pdf(
+                summary,
+                j.out_dir,
+                title=j.title or "课堂纯语音总结",
+                model=str(llm_cfg.get("_resolved_model") or llm_cfg.get("model") or ""),
+                duration_text=fmt_dur(transcript.get("duration") or 0.0),
+                style_label=style_names.get(style, ""),
+                on_log=j.log,
+            )
 
             # 4) 完成 --------------------------------------------------------
             j.status, j.stage, j.progress = "done", "done", 1.0

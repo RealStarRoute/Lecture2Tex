@@ -93,6 +93,16 @@ def resolve_summary_llm(cfg: dict) -> dict:
     return llm_cfg
 
 
+_DIRECT_HOSTS = (".paratera.com", "llmapi.paratera.com", ".bigmodel.cn", "open.bigmodel.cn",
+                 ".deepseek.com", "api.deepseek.com")
+
+
+def _needs_direct(url: str) -> bool:
+    from urllib.parse import urlparse
+    host = (urlparse(url or "").hostname or "").lower()
+    return any(host == h or host.endswith(h) for h in _DIRECT_HOSTS)
+
+
 def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = None) -> str:
     """单端点调用 OpenAI 兼容 Chat Completion，带瞬态错误重试；返回正文文本。"""
     if requests is None:
@@ -130,7 +140,10 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
         if cancel is not None and cancel.is_set():
             raise RuntimeError("已取消")
         try:
-            r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            req_kw = {"headers": headers, "json": payload, "timeout": timeout}
+            if local or _needs_direct(url):
+                req_kw["proxies"] = {"http": None, "https": None}
+            r = requests.post(url, **req_kw)
             if r.status_code in (429, 500, 502, 503, 504) and attempt < retries:
                 wait = 5 * attempt
                 last_err = RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
@@ -179,7 +192,9 @@ def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = 
         fb_sig = (fb["base_url"].rstrip("/"), fb["model"], fb["api_key"])
         if fb_sig == cur_sig:
             raise
-        return _chat_once(fb, messages, cancel)
+        out = _chat_once(fb, messages, cancel)
+        cfg_llm["_resolved_model"] = fb["model"]
+        return out
 
 
 # ---------------------------------------------------------------- prompt ---
@@ -208,11 +223,11 @@ MAP_PROMPT = """你是一名专业的中文内容整理专家。下面是视频�
 REDUCE_PROMPT = """下面是视频《{title}》（时长 {duration}，共 {n} 段）各段语音的摘要，按时间顺序排列。
 请将其整合成一份完整的{style}，Markdown 格式，要求：
 1. 使用简体中文；
-2. 结构固定为：
-   ## 一句话总结
-   ## 内容脉络（按主题分节，每节给出要点，尽量保留时间戳引用）
-   ## 关键要点
-   ## 值得记住的话（摘录原话中的金句/重要结论，没有可省略此节）
+2. 结构固定为以下四个二级标题（标题文字保持简洁，不要把括号里的说明写进标题）：
+   - `## 一句话总结`
+   - `## 内容脉络`（按主题分节，每节给出要点，尽量保留时间戳引用）
+   - `## 关键要点`
+   - `## 值得记住的话`（摘录原话中的金句/重要结论，没有可省略此节）
 3. 允许为连贯性做合理衔接，但不得虚构具体事实、数据、人名；
 4. 数学公式与符号表达式的写法（重要）：行内公式一律用 $...$ 包裹（如 $f(x)=x^2$、$A\\cup B$、$2^E$），独立成行的公式用 $$...$$ 包裹；禁止使用 \\( \\) 或 \\[ \\] 定界；零散的单个符号（如 ∈、∀、∅、ℵ₀）可保留 Unicode 写法；公式内不得出现中文汉字——需要中文说明时写在公式后面的括号里，且不要用 \\text 包裹中文；
 5. 直接输出 Markdown 正文，不要额外解释、不要用代码块包裹全文。{extra}
@@ -224,11 +239,11 @@ REDUCE_PROMPT = """下面是视频《{title}》（时长 {duration}，共 {n} �
 DIRECT_PROMPT = """下面是视频《{title}》（时长 {duration}）的完整语音转写稿（每行以 [时间] 开头）。
 请将其整理成{style}，Markdown 格式，要求：
 1. 使用简体中文；
-2. 结构固定为：
-   ## 一句话总结
-   ## 内容脉络（按主题分节，每节给出要点，尽量保留时间戳引用）
-   ## 关键要点
-   ## 值得记住的话（摘录原话中的金句/重要结论，没有可省略此节）
+2. 结构固定为以下四个二级标题（标题文字保持简洁，不要把括号里的说明写进标题）：
+   - `## 一句话总结`
+   - `## 内容脉络`（按主题分节，每节给出要点，尽量保留时间戳引用）
+   - `## 关键要点`
+   - `## 值得记住的话`（摘录原话中的金句/重要结论，没有可省略此节）
 3. 只依据转写稿内容，不得虚构事实、数据、人名；剔除口语冗余；
 4. 数学公式与符号表达式的写法（重要）：行内公式一律用 $...$ 包裹（如 $f(x)=x^2$、$A\\cup B$、$2^E$），独立成行的公式用 $$...$$ 包裹；禁止使用 \\( \\) 或 \\[ \\] 定界；零散的单个符号（如 ∈、∀、∅、ℵ₀）可保留 Unicode 写法；公式内不得出现中文汉字——需要中文说明时写在公式后面的括号里，且不要用 \\text 包裹中文；
 5. 直接输出 Markdown 正文，不要额外解释、不要用代码块包裹全文。{extra}

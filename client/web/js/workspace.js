@@ -537,7 +537,12 @@ async function pollDetail(){
     $('btnResume').textContent=(j.status==='done')?'↻ 重新总结（可调整要求）':'↻ 从断点继续';
     const isNotes=(j.params&&j.params.mode==='notes');
     for(const [n,ok] of Object.entries(j.files||{})){
-      const b=$('tab-'+n); if(b){ b.disabled=!ok; if(n==='notes.pdf'||n==='notes.tex') b.style.display=isNotes?'':'none'; }
+      const b=$('tab-'+n);
+      if(b){
+        b.disabled=!ok;
+        if(n==='notes.pdf'||n==='notes.tex') b.style.display=isNotes?'':'none';
+        if(n==='summary.pdf'||n==='summary.tex') b.style.display=ok?'':'none';
+      }
     }
     const sm=$('tab-summary.md'); if(sm) sm.style.display=(j.files&&j.files['summary.md'])?'':'none';
     if(j.status==='done' && j.files?.['summary.md'] && curRes==='summary.md' &&

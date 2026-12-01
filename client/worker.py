@@ -25,7 +25,7 @@ if __package__ in (None, ""):
 
 from app import config as cfgmod
 from app import pipeline, store, transcribe
-from app import summarize
+from app import summarize, summary_pdf
 from app.utils import build_srt, build_txt, fmt_dur
 
 WORKER_ID = f"worker-{time.strftime('%m%d-%H%M%S')}-{time.time_ns() % 100000:05d}"
@@ -47,7 +47,8 @@ class Execution:
         self.attempt = int(job["attempt"])
         self.current_stage: str | None = None
         self._max_progress: float = 0.0
-        # SQLite 连接不是线程安全的；心跳线程单独开一条连接，避免和主线程互相踩。
+        # SQLite 连接不是线程安全的；心跳线程单独开一条连接，主线程与分块并发线程共用锁。
+        self._db_lock = threading.Lock()
         self.hb_conn = store.connect(db_path)
         self.cancel_event = threading.Event()
         self.dead = threading.Event()      # 心跳失败：本次执行已不属于我
@@ -55,37 +56,41 @@ class Execution:
 
     # ---- 回调，供 pipeline / transcribe / summarize 使用 -------------------
     def log(self, msg: str, type_: str = "log"):
-        store.append_event(self.conn, self.jid, self.attempt, "log",
-                           {"type": type_, "msg": str(msg)})
+        with self._db_lock:
+            store.append_event(self.conn, self.jid, self.attempt, "log",
+                               {"type": type_, "msg": str(msg)})
         print(f"[{self.jid[:6]}] {msg}", flush=True)
 
     def live(self, data: dict):
-        store.append_event(self.conn, self.jid, self.attempt, "live", data)
+        with self._db_lock:
+            store.append_event(self.conn, self.jid, self.attempt, "live", data)
 
     def on_stage(self, step: int, label: str):
         key = f"{step}/7 {label}"
-        if self.current_stage and self.current_stage != key:
-            store.end_stage(self.conn, self.jid, self.attempt, self.current_stage)
-            self.current_stage = None
-        store.begin_stage(self.conn, self.jid, self.attempt, key)
-        self.current_stage = key
-        prog = max(self._max_progress, pipeline.stage_progress(step, label=label))
-        self._max_progress = prog
-        store.append_event(self.conn, self.jid, self.attempt, "stage",
-                           {"step": step, "label": label, "progress": prog})
+        with self._db_lock:
+            if self.current_stage and self.current_stage != key:
+                store.end_stage(self.conn, self.jid, self.attempt, self.current_stage)
+                self.current_stage = None
+            store.begin_stage(self.conn, self.jid, self.attempt, key)
+            self.current_stage = key
+            prog = max(self._max_progress, pipeline.stage_progress(step, label=label))
+            self._max_progress = prog
+            store.append_event(self.conn, self.jid, self.attempt, "stage",
+                               {"step": step, "label": label, "progress": prog})
         self.beat(stage=f"pipeline {step}/7",
                   progress=prog,
                   pipeline_step=key)
 
     def beat(self, stage=None, progress=None, eta=None, pipeline_step=None) -> None:
         """续租 + 刷新进度；发现执行已不属于本次 attempt 就 raise Cancelled。"""
-        ok = store.heartbeat(self.conn, self.jid, self.attempt, self.worker_id,
-                             stage=stage, progress=progress, eta=eta,
-                             pipeline_step=pipeline_step)
-        if not ok:
-            self.dead.set()
-        if store.cancel_requested(self.conn, self.jid, self.attempt, self.worker_id):
-            self.cancel_event.set()
+        with self._db_lock:
+            ok = store.heartbeat(self.conn, self.jid, self.attempt, self.worker_id,
+                                 stage=stage, progress=progress, eta=eta,
+                                 pipeline_step=pipeline_step)
+            if not ok:
+                self.dead.set()
+            if store.cancel_requested(self.conn, self.jid, self.attempt, self.worker_id):
+                self.cancel_event.set()
         if self.dead.is_set():
             raise Cancelled("执行已移交或被标记中断")
 
@@ -282,6 +287,17 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
         stop_llm()
     (out / "summary.md").write_text(summary, "utf-8")
     ex.log("总结已写入 summary.md")
+    style_names = {"course": "课程笔记", "meeting": "会议纪要",
+                   "general": "内容总结", "lecture_tech": "技术讲座"}
+    summary_pdf.build_summary_pdf(
+        summary,
+        out,
+        title=params.get("title") or "课堂纯语音总结",
+        model=str(llm_cfg.get("_resolved_model") or llm_cfg.get("model") or ""),
+        duration_text=fmt_dur(transcript.get("duration") or 0.0),
+        style_label=style_names.get(style, ""),
+        on_log=ex.log,
+    )
     ex.beat(stage="done", progress=1.0)
     return "succeeded", ""
 

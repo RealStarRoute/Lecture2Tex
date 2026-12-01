@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 import server  # noqa: E402
 from app import config as cfgmod  # noqa: E402
 from app import jobs as jobsmod  # noqa: E402
-from app import pipeline, summarize, transcribe  # noqa: E402
+from app import pipeline, summarize, summary_pdf, transcribe  # noqa: E402
 
 
 @unittest.skipUnless(Path(transcribe._find_ffmpeg()).is_file() or shutil.which("ffmpeg"), "FFmpeg 未安装")
@@ -395,6 +395,52 @@ class PureAudioSummaryFallbackTest(unittest.TestCase):
                 # 显式选择 local 时不覆盖
                 cfg_local = dict(cfg, llm=dict(cfg["llm"], provider="local"))
                 self.assertEqual(summarize.resolve_summary_llm(cfg_local)["provider"], "local")
+
+    def test_markdown_to_lecture_tex_preserves_style_math_and_timestamps(self):
+        md = (
+            "## 一句话总结\n"
+            "本讲系统引入域与数域概念，并讨论有理数域 $\\mathbb{Q}$ 的最小性。\n\n"
+            "## 内容脉络\n"
+            "### 1. 域的定义（05:30-12:10）\n"
+            "- 加法与乘法满足交换律与结合律（06:47-09:21）。\n"
+            "- [10:43] 分配律 $a(b+c)=ab+ac$ 且 ∀a∈F 存在负元。\n\n"
+            "$$\n"
+            "\\mathbb{Q} \\subseteq F \\subseteq \\mathbb{C}\n"
+            "$$\n\n"
+            "## 关键要点\n"
+            "1. 任何数域都包含有理数域 $\\mathbb{Q}$（41:10）。\n\n"
+            "## 值得记住的话\n"
+            "- “数域对加减乘除封闭，且至少含一个非零元。”（35:20）\n"
+        )
+        tex = summary_pdf.markdown_to_lecture_tex(
+            md, title="高等代数 · 第 1 讲", model="DeepSeek-V4.1-Flash",
+            duration_text="1小时32分", style_label="课程笔记",
+        )
+        self.assertIn(r"\documentclass[11pt]{ctexart}", tex)
+        self.assertIn(r"\newcommand{\tsmarkcopy}[2]", tex)
+        self.assertIn(r"\tableofcontents", tex)
+        self.assertIn(r"\subsection{域的定义\texorpdfstring{\tsbadge{05:30-12:10}}{ [05:30-12:10]}}", tex)
+        self.assertIn(r"\tsmarkcopy{06:47-09:21}{加法与乘法满足交换律与结合律。}", tex)
+        self.assertIn(r"\tsmarkcopy{10:43}{分配律 $a(b+c)=ab+ac$ 且 $\forall$a$\in$F 存在负元。}", tex)
+        self.assertIn(r"\adjustbox{max width=\linewidth}{$\displaystyle", tex)
+        self.assertIn(r"\section{值得记住的话}", tex)
+        self.assertIn("DeepSeek-V4.1-Flash", tex)
+
+    @unittest.skipUnless(summary_pdf._find_tectonic(), "tectonic 未安装")
+    def test_build_summary_pdf_compiles_real_pdf(self):
+        md = (
+            "## 一句话总结\n本讲讲解域与数域的基本公理。\n\n"
+            "## 内容脉络\n### 1. 域公理（00:10-05:00）\n"
+            "- 满足 $a+b=b+a$（01:20）。\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tex_p, pdf_p = summary_pdf.build_summary_pdf(
+                md, Path(td), title="单元测试讲义", model="DeepSeek-V4.1-Flash"
+            )
+            self.assertTrue(tex_p.is_file())
+            self.assertIsNotNone(pdf_p)
+            self.assertTrue(pdf_p.is_file())
+            self.assertGreater(pdf_p.stat().st_size, 5000)
 
 
 if __name__ == "__main__":

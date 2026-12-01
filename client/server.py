@@ -148,7 +148,8 @@ def api_test_llm(cfg: dict) -> dict:
         return {"ok": False, "error": f"{e}"}
 
 
-SAFE_RESULT_FILES = {"summary.md", "transcript.txt", "transcript.srt", "transcript.json", "notes.tex"}
+SAFE_RESULT_FILES = {"summary.md", "summary.tex", "summary.pdf",
+                     "transcript.txt", "transcript.srt", "transcript.json", "notes.tex"}
 
 
 def _lan_ip() -> str:
@@ -267,7 +268,8 @@ def _queue_events(row: dict, after: int = 0, limit: int = 200):
 
 def _queue_result_paths(out: Path, work: Path, mode: str) -> dict[str, Path]:
     files = {name: out / name for name in
-             ("summary.md", "transcript.txt", "transcript.srt", "transcript.json")}
+             ("summary.md", "summary.tex", "summary.pdf",
+              "transcript.txt", "transcript.srt", "transcript.json")}
     if mode == "notes":
         files.update({name: work / rel for name, rel in pipeline.RESULT_FILES.items()})
     return files
@@ -321,12 +323,13 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
             blk_dir = out_dir / "blocks"
             if blk_dir.is_dir():
                 shutil.rmtree(blk_dir, ignore_errors=True)
-            sm = out_dir / "summary.md"
-            if sm.is_file():
-                try:
-                    sm.unlink()
-                except OSError:
-                    pass
+            for old_name in ("summary.md", "summary.tex", "summary.pdf"):
+                sm = out_dir / old_name
+                if sm.is_file():
+                    try:
+                        sm.unlink()
+                    except OSError:
+                        pass
         conn = _qconn()
         try:
             attempt = storemod.retry(conn, owner, jid,
