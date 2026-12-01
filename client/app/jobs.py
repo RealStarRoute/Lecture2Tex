@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import traceback
@@ -339,9 +340,17 @@ class JobManager:
                         options = {"keep_llm": keep}
                         if audio_only:
                             options["audio_only"] = True
-                        pdf = pipeline.run_notes(j.media_path, work,
-                                                 j.params.get("backend") or "local",
-                                                 j.cancel_event, j.log, on_stage, **options)
+                        prev_job_env = os.environ.get("LECTURE_API_JOB")
+                        os.environ["LECTURE_API_JOB"] = str(j.title or Path(j.media_path).stem).strip()[:120]
+                        try:
+                            pdf = pipeline.run_notes(j.media_path, work,
+                                                     j.params.get("backend") or "local",
+                                                     j.cancel_event, j.log, on_stage, **options)
+                        finally:
+                            if prev_job_env is None:
+                                os.environ.pop("LECTURE_API_JOB", None)
+                            else:
+                                os.environ["LECTURE_API_JOB"] = prev_job_env
                     finally:
                         _PIPELINE_LOCK.release()
                     j.log(f"讲义已生成：{pdf}")

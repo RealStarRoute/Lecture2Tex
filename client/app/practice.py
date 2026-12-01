@@ -259,6 +259,7 @@ def _generate_questions_llm(
         + ("\n\n=== 本地讲义原文（命题核心依据） ===\n" + lecture_ctx if lecture_ctx else "")
     )
 
+    p_scope = vault_id or course_id or (sampled_points[0].get("course") if sampled_points else "")
     raw = qa.chat_completion(
         [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
         cfg=cfg,
@@ -266,6 +267,8 @@ def _generate_questions_llm(
         temperature=0.4,
         max_tokens=min(4096, max(1800, count * 420)),
         disable_thinking=True,
+        usage_job=f"刷题 · {p_scope}" if p_scope else "刷题出题",
+        usage_stage="刷题出题",
     )
     items = _parse_json_array(raw)
 

@@ -29,7 +29,7 @@ from app import readonly as readonlymod
 from app import knowledge as knowledgemod
 from app import generate as generatemod
 from app import practice as practicemod
-from app import relay as relaymod
+from app import usage as usagemod
 from app.summarize import LLMAuthError, _chat, resolve_summary_llm
 from app import transcribe as transcribemod
 from app.utils import is_media_file
@@ -137,9 +137,12 @@ def api_test_llm(cfg: dict) -> dict:
     if pipeline.is_local_url(llm.get("base_url", "")) and not pipeline._llm_healthy(llm["base_url"]):
         return {"ok": False, "error": "本地 llama-server 未运行（任务开始时会自动拉起，测试不拉起）"}
     try:
-        out = _chat(llm, [{"role": "user",
-                           "content": "回复两个字：正常"}], None)
-        return {"ok": True, "reply": out[:50], "model": llm.get("model")}
+        call_cfg = dict(llm)
+        call_cfg["_usage_job"] = "连接测试"
+        call_cfg["_usage_stage"] = "连接测试"
+        out = _chat(call_cfg, [{"role": "user",
+                                "content": "回复两个字：正常"}], None)
+        return {"ok": True, "reply": out[:50], "model": call_cfg.get("_resolved_model") or llm.get("model")}
     except LLMAuthError as e:
         return {"ok": False, "error": str(e)}
     except Exception as e:
@@ -515,8 +518,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str):
         try:
-            if relaymod.is_relay_path(self.path):
-                return relaymod.handle_relay(self)
             if not self._same_origin():
                 return self._json({"error": "拒绝跨站请求"}, 403)
             if method == "POST" and self.headers.get("Content-Length", "0") not in ("", "0") \
@@ -583,9 +584,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self._json({"error": "请先登录"}, 401)
 
-        # Key/quota and usage APIs retain the normal session and same-origin checks.
-        if path.startswith(("/api/relay/", "/api/usage/")):
-            return relaymod.dispatch_api(self, method, path, q, username)
+        # 用量看板取数保留常规会话与同源校验
+        if path.startswith("/api/usage/"):
+            return usagemod.dispatch_api(self, method, path, q)
 
         if method == "GET" and path in ("/", "/index.html"):
             return self._file(WEB_DIR / "index.html")
@@ -851,6 +852,16 @@ class Handler(BaseHTTPRequestHandler):
                                 # 空串/掩码值表示不修改
                                 if v and "****" not in v:
                                     cur[section][k] = v.strip()
+                                continue
+                            if section == "llm" and k in ("price_prompt", "price_completion", "price_cached_prompt"):
+                                if v is None or v == "":
+                                    cur[section][k] = None
+                                else:
+                                    try:
+                                        fv = float(v)
+                                        cur[section][k] = fv if fv >= 0 else None
+                                    except (TypeError, ValueError):
+                                        cur[section][k] = None
                                 continue
                             cur[section][k] = v
                 cfgmod.save(cur)

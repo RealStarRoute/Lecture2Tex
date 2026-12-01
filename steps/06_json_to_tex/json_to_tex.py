@@ -257,12 +257,6 @@ def chat(api: str, model: str, system: str, user: str, *,
         # 云端 OpenAI 兼容端点要 Bearer；本地 llama-server 不校验，给了也无害
         _headers["Authorization"] = "Bearer " + api_key
         _body["thinking"] = {"type": "disabled"}
-    if os.environ.get("LECTURE_API_JOB") or os.environ.get("LECTURE_API_STAGE"):
-        ocr_dir = str(ROOT / "steps" / "03_ocr")
-        if ocr_dir not in sys.path:
-            sys.path.insert(0, ocr_dir)
-        from api_base import relay_headers
-        _headers.update(relay_headers())        # 统一 API 中转：按视频/阶段记账
     # ⚠️ 云端推理模型必须关思考，否则 completion 预算全烧在思维链上、正文为空：
     #    实测 GLM-4.6（本文件 7293 字符的 prompt，max_tokens=8192）
     #      带 thinking=disabled → 21s / reasoning 0 / 正文 1083 字 ✅
@@ -286,22 +280,41 @@ def chat(api: str, model: str, system: str, user: str, *,
     #    顺带把连接被拒也一起重试 —— 服务还没起来的场景是同一回事。
     last = None
     for attempt in range(1, 61):          # 最多等 ~5 分钟
+        t0 = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode("utf-8"))
+            latency_ms = int((time.monotonic() - t0) * 1000)
             content = d["choices"][0]["message"]["content"]
             if content is None:
                 raise RuntimeError("模型返回的 content 是 null")
-            if os.environ.get("LECTURE_API_USAGE_LOG"):
+            try:
                 ocr_dir = str(ROOT / "steps" / "03_ocr")
                 if ocr_dir not in sys.path:
                     sys.path.insert(0, ocr_dir)
                 from api_base import record_api_usage
-                record_api_usage(api, model, d.get("usage", {}), "plan-or-writing")
+                record_api_usage(
+                    api, model, d.get("usage") or {}, "6/7 JSON→TeX",
+                    latency_ms=latency_ms,
+                )
+            except Exception:
+                pass
             return content, d.get("usage", {})
         except urllib.error.HTTPError as e:
             last = e
             if e.code not in (503, 502, 504, 429):
+                try:
+                    ocr_dir = str(ROOT / "steps" / "03_ocr")
+                    if ocr_dir not in sys.path:
+                        sys.path.insert(0, ocr_dir)
+                    from api_base import record_api_usage
+                    record_api_usage(
+                        api, model, {}, "6/7 JSON→TeX",
+                        latency_ms=int((time.monotonic() - t0) * 1000),
+                        status="error", http_status=e.code, error=str(e)[:300],
+                    )
+                except Exception:
+                    pass
                 raise
             if attempt == 1:
                 print("      ⏳ 服务端 %d（多半在加载模型），等待中就绪…" % e.code)

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import traceback
@@ -180,8 +181,16 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
         options = {"skip": skip}
         if audio_only:
             options["audio_only"] = True
-        pdf = pipeline.run_notes(media, work, backend,
-                                 ex.cancel_event, ex.log, on_stage, **options)
+        prev_job_env = os.environ.get("LECTURE_API_JOB")
+        os.environ["LECTURE_API_JOB"] = str(params.get("title") or job.get("title") or Path(media).stem).strip()[:120]
+        try:
+            pdf = pipeline.run_notes(media, work, backend,
+                                     ex.cancel_event, ex.log, on_stage, **options)
+        finally:
+            if prev_job_env is None:
+                os.environ.pop("LECTURE_API_JOB", None)
+            else:
+                os.environ["LECTURE_API_JOB"] = prev_job_env
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
     if audio_only:

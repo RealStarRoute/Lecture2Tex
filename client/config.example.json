@@ -16,31 +16,14 @@
     "timeout": 600,
     "max_retries": 3,
     "chunk_chars": 6000,
-    "max_workers": 2
+    "max_workers": 2,
+    "price_prompt": null,
+    "price_completion": null
   },
   "outputs_dir": "outputs",
   "upload": {
     "max_gb": 20,
     "max_bytes": 0,
     "dir": "uploads"
-  },
-  "relay": {
-    "_说明": "统一 API 中转。上游不填时用 steps/03_ocr/api_config.json（或 DEEPSEEK_* 环境变量）；全部字段都有内置默认，不配也能用",
-    "upstream_base_url": "",
-    "upstream_api_key": "",
-    "upstream_model": "",
-    "credit_unit_cny": 0.01,
-    "default_credits": 2000,
-    "timeout_s": 900,
-    "max_body_mb": 32,
-    "public_base_url": "https://你的域名或IP:8322",
-    "admins": [],
-    "_价目说明": "元/百万 token；不写 prices 用 DeepSeek 官方挂牌价（分高峰/闲时），可按供应商实际结算价覆盖或追加模型",
-    "prices": {
-      "DeepSeek-V4.1-Flash": {
-        "peak": {"prompt": 2.0, "cached_prompt": 0.04, "completion": 8.0},
-        "offpeak": {"prompt": 1.0, "cached_prompt": 0.02, "completion": 4.0}
-      }
-    }
   }
 }

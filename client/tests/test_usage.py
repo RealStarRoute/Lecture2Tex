@@ -1,0 +1,320 @@
+# -*- coding: utf-8 -*-
+"""本地 API 实际开销记账与用量看板单测。
+
+运行：
+    cd client && python -m unittest tests.test_usage
+"""
+from __future__ import annotations
+
+import calendar
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import server  # noqa: E402
+from app import auth, config as cfgmod, usage  # noqa: E402
+
+
+def _mktime(y, m, d, h=0, mi=0):
+    """UTC 时间戳（北京时间 = UTC + 8h）。"""
+    return float(calendar.timegm((y, m, d, h, mi, 0, 0, 0, 0)))
+
+
+SAMPLE_USAGE = {
+    "prompt_tokens": 1_000_000,
+    "completion_tokens": 500_000,
+    "prompt_cache_hit_tokens": 400_000,
+}
+
+
+class PricingTest(unittest.TestCase):
+    def test_peak_hours_beijing(self):
+        self.assertTrue(usage.is_peak(_mktime(2026, 11, 26, 2, 0)))     # 周四 10:00 北京
+        self.assertTrue(usage.is_peak(_mktime(2026, 11, 26, 7, 59)))    # 15:59 北京
+        self.assertFalse(usage.is_peak(_mktime(2026, 11, 26, 10, 0)))   # 18:00 北京
+        self.assertFalse(usage.is_peak(_mktime(2026, 11, 26, 4, 0)))    # 12:00 北京
+        self.assertFalse(usage.is_peak(_mktime(2026, 11, 28, 2, 0)))    # 周六
+
+    def test_provider_reported_cost_wins(self):
+        est = usage.estimate(
+            "DeepSeek-V4.1-Flash",
+            {"prompt_tokens": 1000, "completion_tokens": 500, "cost_cny": 0.1234},
+            _mktime(2026, 11, 26, 2, 0),
+            cfg={"llm": {"model": "DeepSeek-V4.1-Flash", "price_prompt": 99.0, "price_completion": 99.0}},
+        )
+        self.assertEqual(est["price_source"], "api")
+        self.assertAlmostEqual(est["cost_cny"], 0.1234, places=6)
+
+    def test_custom_settings_price_overrides_active_model(self):
+        cfg = {"llm": {"model": "glm-5.3-flash", "price_prompt": 1.5, "price_completion": 6.0}}
+        est = usage.estimate(
+            "glm-5.3-flash",
+            {"prompt_tokens": 1_000_000, "completion_tokens": 500_000},
+            cfg=cfg,
+        )
+        self.assertEqual(est["price_source"], "custom")
+        self.assertAlmostEqual(est["cost_cny"], 1.5 + 3.0, places=6)
+
+    def test_builtin_pricing_for_deepseek_and_vision(self):
+        peak = usage.estimate("DeepSeek-V4.1-Flash", SAMPLE_USAGE, _mktime(2026, 11, 26, 2, 0), cfg={})
+        off = usage.estimate("deepseek-flash", SAMPLE_USAGE, _mktime(2026, 11, 26, 12, 0), cfg={})
+        self.assertEqual(peak["tier"], "peak")
+        self.assertEqual(off["tier"], "offpeak")
+        self.assertAlmostEqual(peak["cost_cny"], 0.6 * 2.0 + 0.4 * 0.04 + 0.5 * 8.0, places=6)
+        self.assertAlmostEqual(off["cost_cny"], peak["cost_cny"] / 2, places=6)
+
+        vlm = usage.estimate("GLM-4.6V", {"prompt_tokens": 500_000, "completion_tokens": 100_000}, cfg={})
+        self.assertEqual(vlm["price_source"], "builtin")
+        self.assertAlmostEqual(vlm["cost_cny"], 0.5 * 2.0 + 0.1 * 6.0, places=6)
+
+    def test_unknown_model_without_custom_price(self):
+        est = usage.estimate("my-private-model", {"prompt_tokens": 2000, "completion_tokens": 500}, cfg={})
+        self.assertEqual(est["price_source"], "unknown")
+        self.assertIsNone(est["cost_cny"])
+        self.assertEqual(est["prompt_tokens"], 2000)
+
+    def test_unknown_model_falls_back_to_custom_price(self):
+        cfg = {"llm": {"model": "other-model", "price_prompt": 2.0, "price_completion": 4.0}}
+        est = usage.estimate("my-private-model", {"prompt_tokens": 500_000, "completion_tokens": 250_000}, cfg=cfg)
+        self.assertEqual(est["price_source"], "custom")
+        self.assertAlmostEqual(est["cost_cny"], 2.0, places=6)
+
+    def test_tokens_extraction_variants(self):
+        self.assertEqual(
+            usage.tokens_of({"prompt_tokens": 100, "completion_tokens": 20, "prompt_cache_hit_tokens": 30}),
+            (100, 20, 30),
+        )
+        self.assertEqual(
+            usage.tokens_of({"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 40}}),
+            (100, 20, 40),
+        )
+        self.assertEqual(usage.tokens_of({"prompt_tokens": 100, "prompt_cache_hit_tokens": 500}), (100, 0, 100))
+        self.assertEqual(usage.tokens_of(None), (0, 0, 0))
+
+
+class AggregationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "usage.sqlite3"
+        self.patcher = mock.patch.object(usage, "db_path", lambda: self.db)
+        self.patcher.start()
+
+    def tearDown(self):
+        self.patcher.stop()
+        self.tmp.cleanup()
+
+    def test_local_url_skipped_by_default(self):
+        res = usage.record(
+            base_url="http://127.0.0.1:8080/v1",
+            model="qwen3-8b",
+            usage={"prompt_tokens": 1000, "completion_tokens": 200},
+            job="本地任务",
+            stage="本地",
+        )
+        self.assertIsNone(res)
+        self.assertEqual(usage.overview()["totals"]["requests"], 0)
+
+    def test_daily_weekly_monthly_and_cards(self):
+        # 基准时间：2026-12-01 15:00 北京（周二，W49；周一 11-30，周日 12-06）
+        now_ts = _mktime(2026, 12, 1, 7, 0)
+        # 1) 上月：2026-11-15 10:00 北京
+        usage.record(
+            base_url="https://llmapi.paratera.com/v1",
+            model="GLM-4.6V",
+            usage={"prompt_tokens": 1_000_000, "completion_tokens": 0},  # ¥2.00
+            job="高等代数 · 第 1 讲",
+            stage="3/7 板级 OCR · 首轮（给 ASR 当上下文）",
+            created_at=_mktime(2026, 11, 15, 2, 0),
+        )
+        # 2) 本周跨月（周一 2026-11-30 10:00 北京，属于 W49 但不属于 12 月）
+        usage.record(
+            base_url="https://llmapi.paratera.com/v1",
+            model="GLM-4.6V",
+            usage={"prompt_tokens": 500_000, "completion_tokens": 0},  # ¥1.00
+            job="高等代数 · 第 1 讲",
+            stage="3/7 板级 OCR · 终稿",
+            created_at=_mktime(2026, 11, 30, 2, 0),
+        )
+        # 3) 今日（2026-12-01 10:00 北京）
+        usage.record(
+            base_url="https://llmapi.paratera.com/v1",
+            model="GLM-5.3-Flash",
+            usage={"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000},  # ¥2.50
+            job="高等代数 · 第 2 讲",
+            stage="纯语音总结 · 分块摘要",
+            created_at=_mktime(2026, 12, 1, 2, 0),
+        )
+        # 4) 失败调用不计入金额但进入最近调用
+        usage.record(
+            base_url="https://llmapi.paratera.com/v1",
+            model="GLM-5.3-Flash",
+            job="问答 · 高等代数",
+            stage="有问必答",
+            status="error",
+            http_status=429,
+            error="rate limited",
+            created_at=_mktime(2026, 12, 1, 3, 0),
+        )
+
+        ov = usage.overview(days="all", now_ts=now_ts)
+        self.assertAlmostEqual(ov["totals"]["cost_cny"], 5.5, places=4)
+        self.assertEqual(ov["totals"]["ok"], 3)
+        self.assertEqual(ov["totals"]["errors"], 1)
+
+        # 汇总卡：累计 5.5、本月 2.5、本周 3.5（含 11-30 + 12-01）、今日 2.5
+        cards = ov["summary_cards"]
+        self.assertAlmostEqual(cards["all_time"]["cost_cny"], 5.5, places=4)
+        self.assertAlmostEqual(cards["month"]["cost_cny"], 2.5, places=4)
+        self.assertAlmostEqual(cards["week"]["cost_cny"], 3.5, places=4)
+        self.assertAlmostEqual(cards["today"]["cost_cny"], 2.5, places=4)
+
+        # 每天 / 每周 / 每月
+        self.assertEqual([d["key"] for d in ov["by_day"]], ["2026-11-15", "2026-11-30", "2026-12-01"])
+        self.assertEqual([w["key"] for w in ov["by_week"]], ["2026-W46", "2026-W49"])
+        self.assertAlmostEqual(ov["by_week"][1]["cost_cny"], 3.5, places=4)
+        self.assertEqual([m["key"] for m in ov["by_month"]], ["2026-11", "2026-12"])
+        self.assertAlmostEqual(ov["by_month"][0]["cost_cny"], 3.0, places=4)
+        self.assertAlmostEqual(ov["by_month"][1]["cost_cny"], 2.5, places=4)
+
+        # 各阶段归并
+        stages = {s["stage"]: s for s in ov["by_stage"]}
+        self.assertIn("3/7 板级 OCR", stages)
+        self.assertAlmostEqual(stages["3/7 板级 OCR"]["cost_cny"], 3.0, places=4)
+        self.assertIn("纯语音总结", stages)
+        self.assertAlmostEqual(stages["纯语音总结"]["cost_cny"], 2.5, places=4)
+
+        # 各视频
+        videos = {v["job"]: v for v in ov["videos"]}
+        self.assertAlmostEqual(videos["高等代数 · 第 1 讲"]["cost_cny"], 3.0, places=4)
+        self.assertAlmostEqual(videos["高等代数 · 第 2 讲"]["cost_cny"], 2.5, places=4)
+
+        # 最近调用（含失败条）
+        self.assertEqual(len(ov["recent"]), 4)
+        self.assertEqual(ov["recent"][0]["status"], "error")
+        self.assertEqual(ov["recent"][0]["http_status"], 429)
+
+
+class UsageHttpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db = Path(cls.tmp.name) / "usage.sqlite3"
+        cls.cfg_path = Path(cls.tmp.name) / "config.json"
+        cls.cfg_path.write_text(json.dumps(cfgmod.DEFAULTS, ensure_ascii=False), encoding="utf-8")
+        cls.patches = [
+            mock.patch.object(usage, "db_path", lambda: cls.db),
+            mock.patch.object(usage, "_CONFIG_PATH", cls.cfg_path),
+            mock.patch.object(cfgmod, "CONFIG_PATH", cls.cfg_path),
+            mock.patch.object(auth, "DB", Path(cls.tmp.name) / "auth.sqlite3"),
+        ]
+        for p in cls.patches:
+            p.start()
+        auth.register("tester", "secret123")
+        cls.cookie = f"vidsum_session={auth.login('tester', 'secret123')}"
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        for p in cls.patches:
+            p.stop()
+        cls.tmp.cleanup()
+
+    def _req(self, method: str, path: str, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = dict(headers or {})
+        raw = None
+        if body is not None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp.status, data
+
+    def test_usage_endpoints_and_no_relay_routes(self):
+        usage.record(
+            base_url="https://llmapi.paratera.com/v1",
+            model="DeepSeek-V4.1-Flash",
+            usage={"prompt_tokens": 100_000, "completion_tokens": 50_000},
+            job="信物 · 第 1 讲",
+            stage="6/7 JSON→TeX",
+        )
+        # 未登录 401
+        st, _ = self._req("GET", "/api/usage/overview")
+        self.assertEqual(st, 401)
+
+        # 看板接口
+        st, raw = self._req("GET", "/api/usage/overview?days=30", headers={"Cookie": self.cookie})
+        self.assertEqual(st, 200)
+        doc = json.loads(raw.decode("utf-8"))
+        self.assertEqual(doc["source"], "direct")
+        self.assertIn("summary_cards", doc)
+        self.assertIn("by_day", doc)
+        self.assertIn("by_week", doc)
+        self.assertIn("by_month", doc)
+        self.assertEqual(len(doc["videos"]), 1)
+        self.assertEqual(doc["videos"][0]["job"], "信物 · 第 1 讲")
+
+        # CSV 导出不含积分列
+        st, raw = self._req("GET", "/api/usage/export.csv?days=30", headers={"Cookie": self.cookie})
+        self.assertEqual(st, 200)
+        text = raw.decode("utf-8-sig")
+        self.assertIn("信物 · 第 1 讲", text)
+        self.assertNotIn("积分", text)
+
+        # 旧中转路由已移除
+        st, _ = self._req("GET", "/api/relay/key", headers={"Cookie": self.cookie})
+        self.assertEqual(st, 404)
+        st, _ = self._req("POST", "/v1/chat/completions", {"model": "x", "messages": []}, headers={"Cookie": self.cookie})
+        self.assertEqual(st, 404)
+
+    def test_settings_custom_price_save_and_clear(self):
+        st, _ = self._req(
+            "POST",
+            "/api/config",
+            {"llm": {"price_prompt": 1.25, "price_completion": 5.5}},
+            headers={"Cookie": self.cookie},
+        )
+        self.assertEqual(st, 200)
+        cfg = cfgmod.load()
+        self.assertAlmostEqual(cfg["llm"]["price_prompt"], 1.25)
+        self.assertAlmostEqual(cfg["llm"]["price_completion"], 5.5)
+
+        st, _ = self._req(
+            "POST",
+            "/api/config",
+            {"llm": {"price_prompt": None, "price_completion": ""}},
+            headers={"Cookie": self.cookie},
+        )
+        self.assertEqual(st, 200)
+        cfg = cfgmod.load()
+        self.assertIsNone(cfg["llm"]["price_prompt"])
+        self.assertIsNone(cfg["llm"]["price_completion"])
+
+    def test_frontend_usage_js_clean(self):
+        code = (ROOT / "web" / "js" / "usage.js").read_text(encoding="utf-8")
+        self.assertNotIn("/api/relay/", code)
+        self.assertIn("/api/usage/overview", code)
+        self.assertIn("by_week", code)
+        self.assertIn("by_month", code)
+
+
+if __name__ == "__main__":
+    unittest.main()

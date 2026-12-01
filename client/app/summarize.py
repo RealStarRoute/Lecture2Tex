@@ -108,8 +108,11 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
     if requests is None:
         raise RuntimeError("缺少 requests 依赖：请先 pip install -r requirements.txt")
     from .pipeline import is_local_url
+    from . import usage as usagemod
     api_key = (cfg_llm.get("api_key") or "").strip()
     local = is_local_url(cfg_llm.get("base_url", ""))
+    usage_job = str(cfg_llm.get("_usage_job") or "").strip()
+    usage_stage = str(cfg_llm.get("_usage_stage") or "纯语音总结").strip()
     if not api_key and not local:
         raise LLMAuthError("未配置大模型 API Key：请打开页面右上角“设置”填入任意 OpenAI 兼容 API Key，"
                            "或设置环境变量 OPENAI_API_KEY / LLM_API_KEY；也可改用本地模型（离线）。")
@@ -136,22 +139,34 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
     timeout = int(cfg_llm.get("timeout", 600))
     retries = int(cfg_llm.get("max_retries", 3))
     last_err: Exception | None = None
+    last_status: int | None = None
     for attempt in range(1, retries + 1):
         if cancel is not None and cancel.is_set():
             raise RuntimeError("已取消")
+        t0 = time.monotonic()
         try:
             req_kw = {"headers": headers, "json": payload, "timeout": timeout}
             if local or _needs_direct(url):
                 req_kw["proxies"] = {"http": None, "https": None}
             r = requests.post(url, **req_kw)
+            latency_ms = int((time.monotonic() - t0) * 1000)
             if r.status_code in (429, 500, 502, 503, 504) and attempt < retries:
                 wait = 5 * attempt
+                last_status = r.status_code
                 last_err = RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
                 time.sleep(wait)
                 continue
             if r.status_code == 401:
+                usagemod.record(
+                    base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
+                    latency_ms=latency_ms, status="error", http_status=401, error=r.text[:300],
+                )
                 raise LLMAuthError(f"API Key 无效 (401)：{r.text[:300]}")
             if r.status_code != 200:
+                usagemod.record(
+                    base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
+                    latency_ms=latency_ms, status="error", http_status=r.status_code, error=r.text[:300],
+                )
                 raise RuntimeError(f"大模型 API HTTP {r.status_code}: {r.text[:500]}")
             data = r.json()
             msg = (data.get("choices") or [{}])[0].get("message") or {}
@@ -161,6 +176,16 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
                 text = (msg.get("reasoning_content") or "").strip()
             if not text:
                 raise RuntimeError(f"大模型返回空内容: {str(data)[:400]}")
+            usagemod.record(
+                base_url=base,
+                model=str(data.get("model") or payload["model"]),
+                usage=data.get("usage"),
+                job=usage_job,
+                stage=usage_stage,
+                latency_ms=latency_ms,
+                status="ok",
+                http_status=200,
+            )
             return text
         except LLMAuthError:
             raise
@@ -168,6 +193,10 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
             last_err = e
             if attempt < retries:
                 time.sleep(5 * attempt)
+    usagemod.record(
+        base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
+        status="error", http_status=last_status, error=str(last_err or "")[:300],
+    )
     raise RuntimeError(f"大模型 API 调用失败（重试 {retries} 次）: {last_err}")
 
 
@@ -321,6 +350,16 @@ def summarize_transcript(
     on_log(f"转写稿共 {len(segments)} 段 / {sum(len(s['text']) for s in segments)} 字，"
            f"按 {chunk_chars} 字切分为 {len(chunks)} 块")
 
+    def _stage_cfg(stage_label: str) -> dict:
+        c = dict(llm_cfg)
+        c["_usage_job"] = title
+        c["_usage_stage"] = stage_label
+        return c
+
+    def _sync_resolved(c: dict) -> None:
+        if c.get("_resolved_model"):
+            llm_cfg["_resolved_model"] = c["_resolved_model"]
+
     def do_block(i: int, chunk: list[dict]) -> str:
         cache = blocks_dir / f"blk_{i:03d}.md"
         if cache.exists() and cache.stat().st_size > 0:
@@ -335,7 +374,9 @@ def summarize_transcript(
             raise RuntimeError("已取消")
         on_log(f"块 {i + 1}/{len(chunks)}（{fmt_dur(t0)}-{fmt_dur(t1)}，"
                f"{sum(len(s['text']) for s in chunk)} 字）→ 调用大模型 API（{llm_cfg.get('model')}）…")
-        text = _chat(llm_cfg, [{"role": "user", "content": prompt}], cancel)
+        c = _stage_cfg("纯语音总结 · 分块摘要")
+        text = _chat(c, [{"role": "user", "content": prompt}], cancel)
+        _sync_resolved(c)
         cache.write_text(text, encoding="utf-8")
         on_log(f"块 {i + 1}/{len(chunks)} 完成（{len(text)} 字）")
         return text
@@ -346,7 +387,9 @@ def summarize_transcript(
         prompt = _fmt(DIRECT_PROMPT, title=title, duration=fmt_dur(duration),
                                       style=style, chunk=_chunk_text(title, segments),
                                       extra=extra_block)
-        summary = _chat(llm_cfg, [{"role": "user", "content": prompt}], cancel)
+        c = _stage_cfg("纯语音总结")
+        summary = _chat(c, [{"role": "user", "content": prompt}], cancel)
+        _sync_resolved(c)
         on_progress(1.0)
         return summary, []
 
@@ -373,6 +416,8 @@ def summarize_transcript(
     prompt = _fmt(REDUCE_PROMPT, title=title, duration=fmt_dur(duration),
                                   n=len(chunks), style=style, joined=joined,
                                   extra=extra_block)
-    final = _chat(llm_cfg, [{"role": "user", "content": prompt}], cancel)
+    c_red = _stage_cfg("纯语音总结 · 汇总成稿")
+    final = _chat(c_red, [{"role": "user", "content": prompt}], cancel)
+    _sync_resolved(c_red)
     on_progress(1.0)
     return final, [s or "" for s in summaries]

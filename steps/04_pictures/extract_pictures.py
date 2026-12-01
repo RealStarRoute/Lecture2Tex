@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -400,16 +401,22 @@ def _vl_ask(image: np.ndarray, prompt: str, base: str, key: str, model: str,
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
-    if os.environ.get("LECTURE_API_JOB") or os.environ.get("LECTURE_API_STAGE"):
+    req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
+                                 headers=headers)
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        doc = json.loads(resp.read().decode("utf-8"))
+    try:
         ocr_dir = str(Path(__file__).resolve().parents[1] / "03_ocr")
         if ocr_dir not in sys.path:
             sys.path.insert(0, ocr_dir)
-        from api_base import relay_headers
-        headers.update(relay_headers())         # 统一 API 中转：按视频/阶段记账
-    req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
-                                 headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        doc = json.loads(resp.read().decode("utf-8"))
+        from api_base import record_api_usage
+        record_api_usage(
+            base, model, doc.get("usage") or {}, "4/7 手绘图提取",
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+    except Exception:
+        pass
     return (doc["choices"][0]["message"].get("content") or "").strip()
 
 

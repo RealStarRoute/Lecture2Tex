@@ -271,8 +271,12 @@ def chat_completion(
     temperature: float = 0.3,
     max_tokens: int | None = None,
     disable_thinking: bool = False,
+    usage_job: str = "",
+    usage_stage: str = "有问必答",
 ) -> str:
     """通用 OpenAI 兼容文本对话调用（直连本机回环绕过代理，首选失败时自动切换备用配置，绝不打印密钥）。"""
+    from . import usage as usagemod
+
     cands = [cfg] if (cfg and cfg.get("ready")) else []
     for extra in resolve_llm_candidates():
         if not any(
@@ -286,7 +290,9 @@ def chat_completion(
         raise RuntimeError("未配置可用的 LLM API Key")
 
     last_err: Exception | None = None
+    last_cand: dict[str, Any] | None = None
     for c in cands:
+        last_cand = c
         url = c["base_url"].rstrip("/") + "/chat/completions"
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         opener = (
@@ -317,6 +323,7 @@ def chat_completion(
             with opener(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
+        t0 = time.monotonic()
         try:
             try:
                 data = _call(disable_thinking)
@@ -325,6 +332,7 @@ def chat_completion(
                     data = _call(False)
                 else:
                     raise
+            latency_ms = int((time.monotonic() - t0) * 1000)
             choices = data.get("choices") or []
             if not choices:
                 raise RuntimeError("模型未返回有效回答")
@@ -335,11 +343,31 @@ def chat_completion(
             if cfg is not None:
                 cfg["model"] = c["model"]
                 cfg["source"] = c.get("source", cfg.get("source", ""))
+            usagemod.record(
+                base_url=c["base_url"],
+                model=str(data.get("model") or c["model"]),
+                usage=data.get("usage"),
+                job=usage_job,
+                stage=usage_stage,
+                latency_ms=latency_ms,
+                status="ok",
+                http_status=200,
+            )
             return content
         except Exception as exc:
             last_err = exc
             continue
 
+    if last_cand is not None:
+        usagemod.record(
+            base_url=last_cand.get("base_url", ""),
+            model=last_cand.get("model", ""),
+            job=usage_job,
+            stage=usage_stage,
+            status="error",
+            http_status=getattr(last_err, "code", None),
+            error=str(last_err or "")[:300],
+        )
     raise last_err or RuntimeError("所有 LLM 配置均调用失败")
 
 
@@ -419,7 +447,13 @@ def ask(
             "content": f"【参考讲义与考点摘录】\n{ctx_text}\n\n【学生问题】\n{q}",
         })
         try:
-            answer = chat_completion(msgs, cfg=llm_cfg)
+            qa_scope = vault_id or course_id or (citations[0]["title"] if citations else "")
+            answer = chat_completion(
+                msgs,
+                cfg=llm_cfg,
+                usage_job=f"问答 · {qa_scope}" if qa_scope else "有问必答",
+                usage_stage="有问必答",
+            )
         except Exception as exc:
             mode = "offline_fallback"
             fallback_reason = f"AI 接口暂不可用（{exc}），已降级为本地讲义检索摘录"

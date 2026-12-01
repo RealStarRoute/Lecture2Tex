@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -192,20 +193,17 @@ class LlmClient:
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = "Bearer " + self.config.api_key
-        if os.environ.get("LECTURE_API_JOB") or os.environ.get("LECTURE_API_STAGE"):
-            ocr_dir = str(HERE.parent / "03_ocr")
-            if ocr_dir not in sys.path:
-                sys.path.insert(0, ocr_dir)
-            from api_base import relay_headers
-            headers.update(relay_headers())     # 统一 API 中转：按视频/阶段记账
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         last = ""
+        last_status: int | None = None
         for attempt in range(self.config.retries + 1):
             req = urllib.request.Request(self._endpoint(), data=data, headers=headers,
                                          method="POST")
+            t0 = time.monotonic()
             try:
                 with _urlopen(req, timeout=self.config.timeout) as resp:
                     doc = json.loads(resp.read().decode("utf-8"))
+                latency_ms = int((time.monotonic() - t0) * 1000)
                 msg = doc["choices"][0]["message"]
                 u = doc.get("usage") or {}
                 content = (msg.get("content") or "").strip()
@@ -221,12 +219,17 @@ class LlmClient:
                     self.calls.append({"kind": "chat", "attempt": attempt,
                                        "system": system, "user": user,
                                        "response": content, "usage": u})
-                if os.environ.get("LECTURE_API_USAGE_LOG"):
+                try:
                     ocr_dir = str(HERE.parent / "03_ocr")
                     if ocr_dir not in sys.path:
                         sys.path.insert(0, ocr_dir)
                     from api_base import record_api_usage
-                    record_api_usage(self.config.base_url, self.config.model, u, "fusion")
+                    record_api_usage(
+                        self.config.base_url, self.config.model, u, "5/7 互证融合",
+                        latency_ms=latency_ms,
+                    )
+                except Exception:
+                    pass
                 if cache_file is not None and content:
                     try:
                         cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -242,10 +245,22 @@ class LlmClient:
             except (urllib.error.URLError, urllib.error.HTTPError, KeyError,
                     json.JSONDecodeError, TimeoutError, OSError) as exc:
                 last = f"{type(exc).__name__}: {exc}"
+                last_status = getattr(exc, "code", None)
                 with self._lock:
                     self.calls.append({"kind": "chat", "attempt": attempt,
                                        "system": system, "user": user,
                                        "error": last})
+        try:
+            ocr_dir = str(HERE.parent / "03_ocr")
+            if ocr_dir not in sys.path:
+                sys.path.insert(0, ocr_dir)
+            from api_base import record_api_usage
+            record_api_usage(
+                self.config.base_url, self.config.model, {}, "5/7 互证融合",
+                status="error", http_status=last_status, error=last[:300],
+            )
+        except Exception:
+            pass
         return None
 
     def _ask_json(self, prompt_name: str, values: dict[str, str]) -> Any:

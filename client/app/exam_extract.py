@@ -342,7 +342,10 @@ def _ai_selection(documents, course, settings):
             {"course": course, "max_points": limit, "candidates": deck}, ensure_ascii=False)},
     ]
     try:
-        response = json.loads(_chat(settings, messages))
+        call_cfg = dict(settings)
+        call_cfg["_usage_job"] = f"考点提取 · {course}" if course else "考点提取"
+        call_cfg["_usage_stage"] = "AI 考点提取"
+        response = json.loads(_chat(call_cfg, messages))
         chosen = response["points"]
     except (TypeError, KeyError, json.JSONDecodeError) as exc:
         raise RuntimeError("DeepSeek 返回的考点格式无效，未保存导入结果。") from exc

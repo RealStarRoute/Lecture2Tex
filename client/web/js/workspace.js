@@ -57,14 +57,20 @@ async function openSettings(){
   $('sModel').value=CFG.llm.model; $('sBase').value=CFG.llm.base_url;
   $('sTemp').value=CFG.llm.temperature; $('sChunk').value=CFG.llm.chunk_chars;
   $('sWorkers').value=CFG.llm.max_workers; $('sTimeout').value=CFG.llm.timeout;
+  if($('sPriceIn')) $('sPriceIn').value=(CFG.llm.price_prompt!=null && CFG.llm.price_prompt!=='')?CFG.llm.price_prompt:'';
+  if($('sPriceOut')) $('sPriceOut').value=(CFG.llm.price_completion!=null && CFG.llm.price_completion!=='')?CFG.llm.price_completion:'';
   $('sPrompt').value=CFG.asr.initial_prompt||'';
   $('mSettings').classList.add('open');
 }
 async function saveSettings(){
   try{
+    const pinRaw=$('sPriceIn')?$('sPriceIn').value.trim():'';
+    const poutRaw=$('sPriceOut')?$('sPriceOut').value.trim():'';
     const body={llm:{provider:$('sProvider').value,model:$('sModel').value.trim(),base_url:$('sBase').value.trim(),
       temperature:parseFloat($('sTemp').value)||0.6, chunk_chars:parseInt($('sChunk').value)||6000,
-      max_workers:parseInt($('sWorkers').value)||2, timeout:parseInt($('sTimeout').value)||600},
+      max_workers:parseInt($('sWorkers').value)||2, timeout:parseInt($('sTimeout').value)||600,
+      price_prompt:pinRaw===''?null:parseFloat(pinRaw),
+      price_completion:poutRaw===''?null:parseFloat(poutRaw)},
       asr:{initial_prompt:$('sPrompt').value.trim()}};
     const k=$('sKey').value.trim(); if(k) body.llm.api_key=k;
     await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

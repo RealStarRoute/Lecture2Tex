@@ -344,7 +344,7 @@ def export_course_brief(course_id: str | None = None, mgr=None, use_llm: bool = 
                 md = qamod.chat_completion([
                     {"role": "system", "content": "请把以下课程讲义与考点汇总整理为逻辑清晰、重点突出的考前复习速览（Markdown + LaTeX 公式），保留出处信息，不编造公式。"},
                     {"role": "user", "content": md[:12000]},
-                ], cfg=cfg)
+                ], cfg=cfg, usage_job=f"考前速览 · {cname}" if cname else "考前速览", usage_stage="考前速览")
                 mode = "llm"
             except Exception:
                 pass

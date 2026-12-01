@@ -30,6 +30,8 @@ DEFAULTS = {
         "max_retries": 3,
         "chunk_chars": 6000,
         "max_workers": 2,
+        "price_prompt": None,      # 可选：自定义输入单价（元 / 百万 token），留空则走内置价目表
+        "price_completion": None,  # 可选：自定义输出单价（元 / 百万 token），留空则走内置价目表
     },
     "outputs_dir": "outputs",
     "upload": {

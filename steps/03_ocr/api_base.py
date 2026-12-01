@@ -176,16 +176,65 @@ def _content_text(content: Any) -> str:
 
 
 _USAGE_LOCK = threading.Lock()
+_USAGE_MOD: Any = False
 
 
+def _load_usage_module():
+    """延迟加载 client/app/usage.py（纯标准库），便于 steps/ 任意子进程直接写用量 SQLite。"""
+    global _USAGE_MOD
+    if _USAGE_MOD is not False:
+        return _USAGE_MOD
+    try:
+        import importlib.util
 
-def record_api_usage(base_url: str, model: str, usage: dict, stage: str) -> None:
-    """Append successful-call token accounting when a ledger is configured."""
+        usage_path = HERE.parents[1] / "client" / "app" / "usage.py"
+        if usage_path.is_file():
+            spec = importlib.util.spec_from_file_location("_l2t_local_usage", str(usage_path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _USAGE_MOD = mod
+                return mod
+    except Exception:
+        pass
+    _USAGE_MOD = None
+    return None
+
+
+def record_api_usage(
+    base_url: str,
+    model: str,
+    usage: dict | None,
+    stage: str,
+    *,
+    job: str = "",
+    latency_ms: int | None = None,
+    status: str = "ok",
+    http_status: int | None = 200,
+    error: str = "",
+) -> None:
+    """将云端 API 调用写入本地用量数据库（并兼容可选的 LECTURE_API_USAGE_LOG JSONL）。"""
+    mod = _load_usage_module()
+    if mod is not None:
+        try:
+            mod.record(
+                base_url=base_url,
+                model=model,
+                usage=usage or {},
+                job=job or os.environ.get("LECTURE_API_JOB", ""),
+                stage=os.environ.get("LECTURE_API_STAGE", "").strip() or stage,
+                latency_ms=latency_ms,
+                status=status,
+                http_status=http_status,
+                error=error,
+            )
+        except Exception:
+            pass
     destination = os.environ.get("LECTURE_API_USAGE_LOG")
-    if not destination:
+    if not destination or status != "ok":
         return
     record = {"time": time.time(), "base_url": base_url, "model": model,
-              "stage": stage, "usage": usage}
+              "stage": stage, "usage": usage or {}}
     data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -195,22 +244,6 @@ def record_api_usage(base_url: str, model: str, usage: dict, stage: str) -> None
             os.close(descriptor)
     except OSError as exc:
         print("API usage ledger unavailable: %s" % type(exc).__name__)
-
-
-def relay_headers() -> dict[str, str]:
-    """统一 API 中转的归属标签：视频取 LECTURE_API_JOB，阶段取 LECTURE_API_STAGE。
-
-    run.sh 在每一步开始时导出这两个变量。请求头只在网页版的中转服务端用来按
-    视频/阶段记账；直连服务商、本地 llama-server 时这些头无害。没设就返回空 dict。
-    HTTP 头只允许 ASCII，而视频名几乎都是中文，这里按 UTF-8 百分号编码；
-    中转端（client/app/relay.py）会用 unquote 解回来。
-    """
-    out: dict[str, str] = {}
-    for name, env in (("X-Lecture-Job", "LECTURE_API_JOB"), ("X-Lecture-Stage", "LECTURE_API_STAGE")):
-        val = os.environ.get(env, "").strip()
-        if val:
-            out[name] = urllib.parse.quote(val[:120], safe="")
-    return out
 
 
 class APIClient:
@@ -235,7 +268,6 @@ class APIClient:
     ) -> tuple[int, bytes]:
         url = self.cfg["base_url"].rstrip("/") + path
         hdrs = {"Authorization": f"Bearer {self.cfg['api_key']}"}
-        hdrs.update(relay_headers())
         if headers:
             hdrs.update(headers)
         body = raw_body
@@ -306,7 +338,18 @@ class APIClient:
         # 实测 DeepSeek-V4.1-Flash 读一块板：思考模式 68s / 7.5k token（7.3k 是思考），
         # 关掉思考 5s / 0.2k token，输出几乎一样；且思考会把 max_tokens 吃光、回空串。
         body.update(self.cfg.get("extra_body") or {})
-        data = self._json("POST", self.endpoints["chat"], payload=body)
+        use_model = model or self.cfg["model"]
+        t0 = time.monotonic()
+        try:
+            data = self._json("POST", self.endpoints["chat"], payload=body)
+        except APIError as exc:
+            record_api_usage(
+                self.cfg["base_url"], use_model, {}, "3/7 板级 OCR",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                status="error", http_status=exc.status, error=str(exc)[:300],
+            )
+            raise
+        latency_ms = int((time.monotonic() - t0) * 1000)
         try:
             choices = data["choices"]
             text = _content_text(choices[0]["message"]["content"])
@@ -317,7 +360,10 @@ class APIClient:
             self.usage["requests"] += 1
             self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
             self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
-        record_api_usage(self.cfg["base_url"], model or self.cfg["model"], usage, "ocr-or-figure")
+        record_api_usage(
+            self.cfg["base_url"], use_model, usage, "3/7 板级 OCR",
+            latency_ms=latency_ms,
+        )
         return text, usage
 
     def chat_image(

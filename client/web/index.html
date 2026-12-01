@@ -265,46 +265,50 @@
 
     <section class="page" id="page-usage" data-page="usage" hidden>
       <div class="page-head">
-        <div><h2>用量看板</h2><p class="sub">统一 API 的费用与积分：按天、按阶段、按视频出账；中转 Key 管理与额度发放。</p></div>
-        <span class="ro-badge" id="usageSource">统一 API</span>
+        <div><h2>用量看板</h2><p class="sub">根据「设置」里配置的 API 实际调用开销自动统计：合计费用、每天/每周/每月费用、各阶段费用、各视频费用与最近调用。</p></div>
+        <span class="ro-badge" id="usageSource">本地直连记账</span>
       </div>
       <div class="toolbar">
-        <label class="inline-label">范围
+        <label class="inline-label">统计范围
           <select id="usageDays">
             <option value="7">最近 7 天</option>
             <option value="30" selected>最近 30 天</option>
             <option value="90">最近 90 天</option>
+            <option value="365">最近 1 年</option>
             <option value="all">全部</option>
           </select>
         </label>
-        <label class="inline-label" id="usageAllBox" hidden><input type="checkbox" id="usageAll" style="width:auto"> 全部账号（管理员）</label>
         <button id="usageRefresh" type="button">刷新</button>
         <button id="usageExport" type="button">导出按视频 CSV</button>
       </div>
       <div class="stat-row" id="usageStats"><div class="ro-loading">加载中…</div></div>
 
-      <div class="usage-grid">
-        <div class="card">
-          <h2>统一 API · 接入信息</h2>
-          <div id="keyBody"><div class="ro-loading">加载中…</div></div>
+      <div class="card">
+        <div class="panel-heading">
+          <div>
+            <h3 id="usageTrendTitle">每天费用（元）</h3>
+            <span class="sub" id="usageTrendMeta"></span>
+          </div>
+          <div class="usage-period-tabs" id="usagePeriodTabs" role="tablist" aria-label="费用周期切换">
+            <button type="button" class="active" data-period="day">按天</button>
+            <button type="button" data-period="week">按周</button>
+            <button type="button" data-period="month">按月</button>
+          </div>
         </div>
-        <div class="card">
-          <h2>每天的费用（元）</h2>
-          <div id="usageDaily" class="chart-bars"><div class="ro-loading">加载中…</div></div>
-        </div>
+        <div id="usageTrend" class="chart-bars"><div class="ro-loading">加载中…</div></div>
       </div>
 
       <div class="card">
-        <h2>各阶段费用</h2>
+        <div class="panel-heading"><div><h3>各阶段费用</h3><span class="sub" id="usageStagesMeta"></span></div></div>
         <div id="usageStages" class="sbar-list"><div class="ro-loading">加载中…</div></div>
       </div>
 
       <div class="card">
-        <div class="panel-heading"><div><h3>按视频</h3><span class="sub" id="usageVideosMeta"></span></div></div>
+        <div class="panel-heading"><div><h3>各视频费用</h3><span class="sub" id="usageVideosMeta"></span></div></div>
         <div class="table-wrap">
           <table class="ro-table">
-            <thead><tr><th>视频 / 任务</th><th>请求数</th><th>输入 token</th><th>输出 token</th><th>费用（元）</th><th>积分</th><th>最近调用</th></tr></thead>
-            <tbody id="usageVideos"><tr><td colspan="7" class="ro-loading">加载中…</td></tr></tbody>
+            <thead><tr><th>视频 / 任务</th><th>请求数</th><th>输入 token</th><th>输出 token</th><th>费用（元）</th><th>最近调用</th></tr></thead>
+            <tbody id="usageVideos"><tr><td colspan="6" class="ro-loading">加载中…</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -319,15 +323,7 @@
         </div>
       </div>
 
-      <div class="card" id="usageAdminCard" hidden>
-        <div class="panel-heading"><div><h3>额度管理（管理员）</h3><span class="sub">给账号发放积分；默认累加，勾选「设为」则把总额度改成该值。</span></div></div>
-        <div class="table-wrap">
-          <table class="ro-table">
-            <thead><tr><th>账号</th><th>总额度</th><th>已用</th><th>余额</th><th>成功请求</th><th>Key</th><th>发放积分</th></tr></thead>
-            <tbody id="usageAdminUsers"></tbody>
-          </table>
-        </div>
-      </div>
+      <p class="hint" id="usagePriceNote" style="margin-top:4px"></p>
     </section>
 
   </main>
@@ -389,6 +385,8 @@
         <div><label>分块字符数（长视频分块总结）</label><input id="sChunk" type="number" min="1000" step="500"></div>
         <div><label>总结并发数</label><input id="sWorkers" type="number" min="1" max="8"></div>
         <div><label>单次请求超时（秒）</label><input id="sTimeout" type="number" min="60"></div>
+        <div><label>输入单价（元 / 百万 token，可选）</label><input id="sPriceIn" type="number" step="0.01" min="0" placeholder="留空按内置价目表"></div>
+        <div><label>输出单价（元 / 百万 token，可选）</label><input id="sPriceOut" type="number" step="0.01" min="0" placeholder="留空按内置价目表"></div>
       </div>
       <div style="margin-top:10px"><button onclick="testLLM()">🔍 测试大模型连接（先保存设置）</button><div class="testout" id="testOut"></div></div>
 

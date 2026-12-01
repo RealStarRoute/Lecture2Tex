@@ -303,6 +303,7 @@ def _wsl_unavailable(prefix: list[str]) -> bool:
 def _wsl_environment(env: dict[str, str]) -> None:
     # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
     names = ("SKIP", "START_LLM", "ASR_BATCH",
+             "LECTURE_API_JOB", "LECTURE_USAGE_DB",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL")
     entries = [entry for entry in env.get("WSLENV", "").split(":")
                if entry and entry.split("/")[0] not in names]
@@ -312,7 +313,8 @@ def _wsl_environment(env: dict[str, str]) -> None:
 
 
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
-              keep_llm: bool = False, skip: str | None = None, *, audio_only: bool = False) -> Path:
+              keep_llm: bool = False, skip: str | None = None, *, audio_only: bool = False,
+              job_name: str | None = None) -> Path:
     """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
@@ -323,6 +325,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         raise PipelineError(why)
     media = Path(media_path).resolve()
     env = dict(os.environ)
+    if job_name and str(job_name).strip():
+        env["LECTURE_API_JOB"] = str(job_name).strip()[:120]
     if skip:
         env["SKIP"] = skip
     # 兼容旧客户端启动器留下的 CUDA 路径，防止与独立 ASR 环境冲突。
