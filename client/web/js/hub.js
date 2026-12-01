@@ -74,14 +74,18 @@ export async function loadCoursesHub() {
 
     const parts = [];
     for (const g of groups.values()) {
-      const pdfCount = g.lectures.filter(x => x.has_pdf).length;
+      const pdfCount = g.lectures.reduce((count, l) =>
+        count + (l.has_pdf ? 1 : 0) + (l.has_full_pdf && l.has_audio_pdf ? 1 : 0), 0);
       const vidCount = g.lectures.filter(x => x.has_video).length;
       const cards = g.lectures.map(l => {
         const readUrl = `/reader.html?vault=${encodeURIComponent(l.id)}&tab=${l.has_pdf ? 'pdf' : 'notes'}`;
+        const audioUrl = readUrl + '&variant=audio';
+        const mainUrl = l.has_audio_pdf && !l.has_full_pdf ? audioUrl : readUrl;
         const badges = [
           l.has_video ? `<span class="badge ok">视频</span>` : '',
           l.has_pdf ? `<span class="badge ok">PDF ${l.pdf_kb}KB</span>` : '',
           l.n_boards ? `<span class="badge">${l.n_boards} 板</span>` : '',
+          l.has_audio_pdf && !l.has_full_pdf ? '<span class="badge">仅语音</span>' : '',
           l.healthy === true ? `<span class="badge ok">质量 OK</span>` : '',
         ].filter(Boolean).join(' ');
         return `<article class="lec-card">
@@ -90,7 +94,8 @@ export async function loadCoursesHub() {
             <div class="lec-badges">${badges}</div>
           </div>
           <div class="lec-actions">
-            <a class="btn-link primary" href="${esc(readUrl)}">📖 联动阅读</a>
+            <a class="btn-link primary" href="${esc(mainUrl)}">📖 联动阅读</a>
+            ${l.has_audio_pdf && l.has_full_pdf ? `<a class="btn-link" href="${esc(audioUrl)}">仅语音讲义</a>` : ''}
             ${l.has_pdf ? `<button type="button" class="btn-sm" data-extract-lec="${esc(l.id)}">🎯 提取考点</button>` : ''}
             <button type="button" class="btn-sm" data-qa-lec="${esc(l.id)}" data-qa-course="${esc(g.id)}">🤖 问 AI</button>
             <button type="button" class="btn-sm" data-prac-lec="${esc(l.id)}" data-prac-course="${esc(g.id)}">📝 刷题</button>

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .config import project_path, project_reference
+from .config import AUDIO_NOTES_DIR, project_path, project_reference
 
 from app import reader as readermod
 
@@ -438,7 +438,7 @@ def _is_lecture_dir(d: Path) -> bool:
         return False
     return any((d / name).is_file() for name in (
         "fuse.json", "boards.json", "notes.tex", "notes.pdf", _LINK_FILE,
-    )) or (d / "build" / "notes.pdf").is_file()
+    )) or _find_pdf(d) is not None
 
 
 _INVALID_COURSE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -599,13 +599,31 @@ def _find_video(d: Path) -> Path | None:
     return None
 
 
-def _find_pdf(d: Path) -> Path | None:
+def _full_notes_pdf(d: Path) -> Path | None:
     if (d / _LINK_FILE).is_file():
         return _source(_load_json(d / _LINK_FILE).get("pdf"), (".pdf",))
     for p in (d / "build" / "notes.pdf", d / "notes.pdf"):
         if p.is_file():
             return p
     return None
+
+
+def _audio_notes_pdf(d: Path) -> Path | None:
+    pdf = d / AUDIO_NOTES_DIR / "build" / "notes.pdf"
+    if pdf.is_file() and pdf.resolve().is_relative_to(d.resolve()):
+        return pdf
+    return None
+
+
+def _find_pdf(d: Path, *, audio_only: bool = False) -> Path | None:
+    return _audio_notes_pdf(d) if audio_only else _full_notes_pdf(d) or _audio_notes_pdf(d)
+
+
+def lecture_content_dir(d: Path, *, audio_only: bool = False) -> Path:
+    """优先使用完整讲义。仅语音是唯一成稿时，用它的结构化内容。"""
+    if audio_only or (_full_notes_pdf(d) is None and _audio_notes_pdf(d) is not None):
+        return d / AUDIO_NOTES_DIR
+    return d
 
 
 def _encode_id(rel_posix: str) -> str:
@@ -658,9 +676,12 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
         label = f"第 {parts[-1]} 讲" if parts[-1].isdigit() else parts[-1]
         linked = _load_json(d / _LINK_FILE)
         vid = _find_video(d)
-        pdf = _find_pdf(d)
-        qr = _load_json(d / "quality_report.json")
-        boards_doc = _load_json(d / "boards.json")
+        full_pdf = _full_notes_pdf(d)
+        audio_pdf = _audio_notes_pdf(d)
+        pdf = full_pdf or audio_pdf
+        content = d / AUDIO_NOTES_DIR if audio_pdf and not full_pdf else d
+        qr = _load_json(content / "quality_report.json")
+        boards_doc = _load_json(content / "boards.json")
         n_boards = len(boards_doc.get("boards") or [])
         items.append({
             "id": lid,
@@ -673,8 +694,10 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
             "has_video": vid is not None,
             "video_name": vid.name if vid else "",
             "has_pdf": pdf is not None,
+            "has_full_pdf": full_pdf is not None,
+            "has_audio_pdf": audio_pdf is not None,
             "pdf_kb": round(pdf.stat().st_size / 1024, 1) if pdf else 0.0,
-            "has_fuse": (d / "fuse.json").is_file(),
+            "has_fuse": (content / "fuse.json").is_file(),
             "n_boards": n_boards,
             "healthy": qr.get("healthy") if qr else None,
             "reader_url": f"/reader.html?vault={quote(lid)}",
@@ -721,7 +744,7 @@ def extract_course_knowledge(
         if lec["has_video"]:
             video_count += 1
         ldir = resolve_lecture_dir(lid, root)
-        fuse = _load_json(ldir / "fuse.json") if ldir else {}
+        fuse = _load_json(lecture_content_dir(ldir) / "fuse.json") if ldir else {}
         secs_summary: list[dict[str, Any]] = []
         for sec in fuse.get("sections") or []:
             stitle = str(sec.get("title") or "").strip()
@@ -789,7 +812,7 @@ def search_vault(q: str, course_id: str | None = None, limit: int = 30, root: Pa
         ldir = resolve_lecture_dir(lid, root)
         if not ldir:
             continue
-        fuse = _load_json(ldir / "fuse.json")
+        fuse = _load_json(lecture_content_dir(ldir) / "fuse.json")
         for sec in fuse.get("sections") or []:
             stitle = str(sec.get("title") or "")
             t0 = sec.get("t_start")
@@ -839,12 +862,15 @@ def resolve_lecture_dir(lid: str, root: Path | None = None) -> Path | None:
     return target if _is_lecture_dir(target) else None
 
 
-def build_vault_reader_payload(lid: str, root: Path | None = None) -> dict[str, Any] | None:
+def build_vault_reader_payload(lid: str, root: Path | None = None, *,
+                               audio_only: bool = False) -> dict[str, Any] | None:
     """返回与 /api/jobs/{id}/reader 完全同构的交互式联动载荷。"""
     d = resolve_lecture_dir(lid, root)
-    if d is None:
+    if d is None or (audio_only and _audio_notes_pdf(d) is None):
         return None
-    payload = readermod.build_reader_payload(d, lid)
+    content = lecture_content_dir(d, audio_only=audio_only)
+    payload = readermod.build_reader_payload(content, lid)
+    variant = "?variant=audio" if audio_only else ""
     # 重写资源前缀为 /api/vault/lectures/{lid}/...
     prefix_old = f"/api/jobs/{lid}/asset/"
     prefix_new = f"/api/vault/lectures/{quote(lid)}/asset/"
@@ -852,14 +878,14 @@ def build_vault_reader_payload(lid: str, root: Path | None = None) -> dict[str, 
         for it in sec.get("items") or []:
             u = it.get("image_url") or ""
             if u.startswith(prefix_old):
-                it["image_url"] = prefix_new + u[len(prefix_old):]
+                it["image_url"] = prefix_new + u[len(prefix_old):] + variant
     for b in payload.get("boards") or []:
         u = b.get("image_url") or ""
         if u.startswith(prefix_old):
-            b["image_url"] = prefix_new + u[len(prefix_old):]
+            b["image_url"] = prefix_new + u[len(prefix_old):] + variant
 
     vid = _find_video(d)
-    pdf = _find_pdf(d)
+    pdf = _find_pdf(d, audio_only=audio_only)
     rel = lid.replace("__", "/")
     payload["source"] = "vault"
     payload["title"] = _load_json(d / _LINK_FILE).get("title") or f"本地讲义 · {rel}"
@@ -869,5 +895,7 @@ def build_vault_reader_payload(lid: str, root: Path | None = None) -> dict[str, 
     payload["media_url"] = f"/api/vault/lectures/{quote(lid)}/media" if vid else ""
     payload["prepare_media_url"] = f"/api/vault/lectures/{quote(lid)}/prepare-media" if vid else ""
     payload["has_pdf"] = pdf is not None
-    payload["pdf_url"] = f"/api/vault/lectures/{quote(lid)}/pdf" if pdf else ""
+    if content != d:
+        payload["title"] += "（仅语音讲义）"
+    payload["pdf_url"] = f"/api/vault/lectures/{quote(lid)}/pdf{variant}" if pdf else ""
     return payload

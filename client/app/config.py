@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = ROOT.parent
+AUDIO_NOTES_DIR = "audio-only"
 CONFIG_PATH = ROOT / "config.json"
 
 DEFAULTS = {

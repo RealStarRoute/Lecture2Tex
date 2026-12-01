@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from . import config as cfgmod
+from .utils import build_srt, build_txt
 
 #: 仓库根目录（client/ 的上一级）
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -172,7 +173,7 @@ def _manifest_matches(manifest: dict, media: Path | str | None,
         return False
     old = manifest.get("params") or {}
     p = params or {}
-    for k in ("mode", "backend"):
+    for k in ("mode", "backend", "input_source"):
         if old.get(k) != p.get(k):
             return False
     if work is not None:
@@ -215,7 +216,7 @@ def record_stage(work: Path, media: Path | str | None, params: dict | None,
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps({
             "video": _media_fp(media),
-            "params": {k: (params or {}).get(k) for k in ("mode", "backend")},
+            "params": {k: (params or {}).get(k) for k in ("mode", "backend", "input_source")},
             "completed_steps": completed,
             "hashes": _artifact_hashes(work, completed),
             "updated": time.time(),
@@ -312,7 +313,7 @@ def _wsl_environment(env: dict[str, str]) -> None:
 
 
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
-              keep_llm: bool = False, skip: str | None = None) -> Path:
+              keep_llm: bool = False, skip: str | None = None, *, audio_only: bool = False) -> Path:
     """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
@@ -357,6 +358,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         name = _link_video(media, work)
         cmd = ["bash", str(RUN_SH), str(work), name]
     cmd.append("--OCRlocal" if backend == "local" else "--OCRapi")
+    if audio_only:
+        cmd.append("--audio-only")
     if backend == "local":
         env.setdefault("START_LLM", "1")
         if keep_llm and not windows:
@@ -475,6 +478,15 @@ def transcript_from_asr(work: Path) -> dict | None:
         return None
     return {"language": d.get("language") or "zh",
             "duration": d.get("duration") or segs[-1]["end"], "segments": segs}
+
+
+def export_transcript(work: Path) -> None:
+    """把主流程已有转写导出为工作台的文本和字幕。"""
+    transcript = transcript_from_asr(work)
+    if transcript is not None:
+        segments = transcript["segments"]
+        (work / "transcript.txt").write_text(build_txt(segments), encoding="utf-8")
+        (work / "transcript.srt").write_text(build_srt(segments), encoding="utf-8")
 
 
 # ───────────────────────────────────────────── 本地大模型（总结离线跑）

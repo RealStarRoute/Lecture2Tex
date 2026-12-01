@@ -846,7 +846,8 @@
         syncLinkButtons();
       };
       refreshCacheBadge();
-      loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`, initSeekParam);
+      const variant = qs.get("vault") === vaultId && qs.get("variant") === "audio" ? "?variant=audio" : "";
+      loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader${variant}`, initSeekParam);
     }
     boot();
   </script>

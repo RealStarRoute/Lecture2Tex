@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 当前正式入口：整板采集 → ASR → 板级 OCR → 手绘图提取 → ⑤ 互证(含嵌图)
 #                 → ⑥ JSON to TeX（API）→ ⑦ Text to PDF（本地编译）。
-# 用法：./run.sh <工作目录> <视频文件名>
+# 用法：./run.sh <工作目录> <视频文件名> [--audio-only]
 # 例子：./run.sh data/1 1.mp4
 #
 # SKIP 逗号分隔跳步（1-8，其中 6 已并入 5），例如 SKIP=1,3；
@@ -104,6 +104,7 @@ NAME=${2:?用法: ./run.sh <工作目录> <视频文件名>}
 #    "$V/logs/llama-server.log" 重定向日志——相对路径会写到 ~/llm 下
 #    不存在的目录，重定向失败 → 服务起不来 → 档2 白等 5 分钟（实测踩过）。
 OCR_BACKEND=api
+AUDIO_ONLY=0
 # ⑥ 写稿后端：默认跟 OCR 走——OCR 用 API 时写稿也用同一个网关（与 ⑤ 互证一致），
 # --OCRlocal 时用本地 llama-server（离线可跑）。--TEXapi / --TEXlocal 显式指定。
 TEX_BACKEND=${TEX_BACKEND:-}
@@ -113,8 +114,9 @@ for arg in "${@:3}"; do
     --OCRlocal) OCR_BACKEND=local ;;
     --TEXapi) TEX_BACKEND=api ;;
     --TEXlocal) TEX_BACKEND=local ;;
+    --audio-only) AUDIO_ONLY=1 ;;
     *)
-      echo "usage: ./run.sh <workdir> <video> [--OCRapi|--OCRlocal] [--TEXapi|--TEXlocal]" >&2
+      echo "usage: ./run.sh <workdir> <video> [--OCRapi|--OCRlocal] [--TEXapi|--TEXlocal] [--audio-only]" >&2
       exit 2 ;;
   esac
 done
@@ -230,7 +232,28 @@ _wait_parallel_step() {
 }
 
 # ── ① 整板采集：视频 → boards/ + boards.json ──────────────────────────
-if ! skip 1; then
+if [[ "$AUDIO_ONLY" == "1" ]]; then
+  # 下游与实际采集到 0 块板的讲义走同一条路径。
+  "$PY" - "$V/boards.json" "$NAME" <<'PY_SNIPPET'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+manifest = {"video": sys.argv[2], "boards": []}
+if path.is_file():
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    if previous.get("boards") != []:
+        sys.exit("仅语音讲义请使用独立工作目录，此目录已包含板书。")
+else:
+    previous = None
+if previous != manifest:
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    temp.replace(path)
+PY_SNIPPET
+  echo "  仅语音讲义：按 0 板处理"
+elif ! skip 1; then
   say "1/7 整板采集"
   # 收尾的轨迹重绘 + 换位检测、每板诊断曲线图是纯诊断（2 小时视频约 6 分钟；曲线图里的
   # 中文标注 matplotlib 排字很慢，每板 ~10 秒），默认跳过；CAPTURE_DIAG=1 打开
@@ -278,7 +301,7 @@ fi
 
 # ── ①b 幕布假板过滤（默认开启；FILTER_SCREEN_BOARDS=0 关闭）─────────────
 # 过滤照片栏拍到的投影幕布/投屏桌面/讲台照；有二分类权重时同时覆盖黑蓝板讲次。
-if ! skip 1 && [[ "${FILTER_SCREEN_BOARDS:-1}" == "1" ]] && [[ -f "$V/boards.json" ]]; then
+if [[ "$AUDIO_ONLY" == "0" ]] && ! skip 1 && [[ "${FILTER_SCREEN_BOARDS:-1}" == "1" ]] && [[ -f "$V/boards.json" ]]; then
   FSB_ARGS=("$V" --apply)
   for _cls_cand in "${SCREEN_CLS_MODEL:-}" \
                    "$ROOT/models/blackboard_cls.pt" \
@@ -465,7 +488,11 @@ fi
 # 图片不再是独立一步：pictures.json 在这里作为第三路输入，按「板窗口内的 ASR
 # 证据」定位，图片自带时间只作兜底。
 if [[ "${REFINE:-1}" == "1" ]] && ! skip 5; then
-  say "5/7 OCR × ASR 互证 + 嵌图"
+  if [[ "$NO_BOARD" == "1" ]]; then
+    say "5/7 语音分节"
+  else
+    say "5/7 OCR × ASR 互证 + 嵌图"
+  fi
   # --OCRapi selects the same shared API configuration for cross-validation.
   # Keep the historical offline stub as the default for --OCRlocal; users can
   # explicitly request the local llama-server with REFINE_PROFILE=local.
@@ -564,9 +591,11 @@ tot = time.time() - t0
 ratio = f"，占视频时长 {tot / dur * 100:.0f}%" if dur > 0 else ""
 print(f"总耗时 {tot / 60:.1f} 分钟（视频 {dur / 60:.1f} 分钟{ratio}）")
 PY_SNIPPET
-echo "整板图：$V/boards/"
+if [[ "$NO_BOARD" == "0" ]]; then
+  echo "整板图：$V/boards/"
+  echo "板书 LaTeX：$V/board_ocr/"
+fi
 echo "板表：  $V/boards.json"
-echo "板书 LaTeX：$V/board_ocr/"
 echo "语音：  $V/asr.json"
 echo "TeX：   $V/notes.tex（⑥ JSON to TeX，含可点击时间戳）"
 echo "结构化：$V/tier1.json（调试/评测快照）"

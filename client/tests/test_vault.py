@@ -108,6 +108,54 @@ class VaultClientTest(unittest.TestCase):
         st5, _, _ = self._get("/api/vault/lectures/..__etc/reader")
         self.assertEqual(st5, 404)
 
+    def test_audio_notes_appear_in_course_and_can_coexist_with_full_notes(self):
+        from app import vault
+        from urllib.parse import quote
+
+        with tempfile.TemporaryDirectory(dir=vault.vault_root(), prefix="audio-check-") as directory:
+            course = Path(directory)
+            lecture = course / "1"
+            lecture.mkdir()
+            video = lecture / "1.mp4"
+            video.write_bytes(b"\x00\x00\x00\x18ftypmp42TEST")
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/jobs",
+                data=json.dumps({"path": str(video), "mode": "notes", "input_source": "audio",
+                                 "backend": "local"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with self.opener.open(request, timeout=5) as result:
+                self.assertEqual(result.status, 202)
+                job = json.load(result)["job"]
+            work = Path(job["work_dir"])
+            self.assertEqual(work, lecture / "audio-only")
+            (work / "build").mkdir(parents=True)
+            (work / "build" / "notes.pdf").write_bytes(b"%PDF audio")
+            (work / "fuse.json").write_text(json.dumps({"sections": [{"title": "语音分节"}]}),
+                                            encoding="utf-8")
+
+            lid = course.name + "__1"
+            base = "/api/vault/lectures/" + quote(lid)
+            index = json.loads(self._get("/api/vault/lectures")[2])
+            entry = next(item for item in index["lectures"] if item["id"] == lid)
+            self.assertEqual(entry["course"], course.name)
+            self.assertTrue(entry["has_pdf"] and entry["has_audio_pdf"] and entry["has_fuse"])
+            self.assertFalse(entry["has_full_pdf"])
+            reader = json.loads(self._get(base + "/reader")[2])
+            self.assertEqual(reader["sections"][0]["title"], "语音分节")
+            self.assertEqual(reader["video_name"], "1.mp4")
+            self.assertEqual(self._get(reader["pdf_url"])[2], b"%PDF audio")
+
+            (lecture / "build").mkdir()
+            (lecture / "build" / "notes.pdf").write_bytes(b"%PDF full")
+            self.assertEqual(self._get(base + "/pdf")[2], b"%PDF full")
+            variant = json.loads(self._get(base + "/reader?variant=audio")[2])
+            self.assertEqual(variant["sections"][0]["title"], "语音分节")
+            self.assertEqual(self._get(variant["pdf_url"])[2], b"%PDF audio")
+            index = json.loads(self._get("/api/vault/lectures")[2])
+            entry = next(item for item in index["lectures"] if item["id"] == lid)
+            self.assertTrue(entry["has_full_pdf"] and entry["has_audio_pdf"])
+
     def test_link_unlink_and_save_reading_state(self):
         from urllib.parse import quote, urlencode
 

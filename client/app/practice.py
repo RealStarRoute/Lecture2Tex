@@ -49,7 +49,7 @@ def _vault_points(course_id: str | None = None, vault_id: str | None = None) -> 
     for lec in vk.get("lectures") or []:
         lid = lec["id"]
         ldir = vault.resolve_lecture_dir(lid)
-        fuse = vault._load_json(ldir / "fuse.json") if ldir else {}
+        fuse = vault._load_json(vault.lecture_content_dir(ldir) / "fuse.json") if ldir else {}
         for idx, sec in enumerate(fuse.get("sections") or []):
             title = str(sec.get("title") or "").strip()
             blocks = sec.get("blocks") or []
@@ -176,7 +176,7 @@ def _build_lecture_context(points: list[dict], course_id: str, vault_id: str, ma
         ldir = vault.resolve_lecture_dir(vid)
         if not ldir:
             continue
-        fuse = vault._load_json(ldir / "fuse.json")
+        fuse = vault._load_json(vault.lecture_content_dir(ldir) / "fuse.json")
         secs = fuse.get("sections") or []
         if not secs:
             continue

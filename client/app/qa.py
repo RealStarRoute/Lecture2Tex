@@ -220,7 +220,7 @@ def retrieve_context(
         ldir = vault.resolve_lecture_dir(lid)
         if not ldir:
             continue
-        fuse = vault._load_json(ldir / "fuse.json")
+        fuse = vault._load_json(vault.lecture_content_dir(ldir) / "fuse.json")
         for sec in fuse.get("sections") or []:
             stitle = str(sec.get("title") or "")
             blocks = sec.get("blocks") or []

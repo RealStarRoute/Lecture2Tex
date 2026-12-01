@@ -36,15 +36,15 @@ async function loadSys(){
 }
 function syncNotesBackend(chosen=false){
   if(chosen) notesBackendChosen=true;
-  const isNotes=$('mode').value==='notes';
+  const isAudio=$('mode').value==='audio';
   const useApi=$('backend').value==='api';
-  $('notesBackendInfo').hidden=!isNotes;
+  $('notesBackendInfo').hidden=false;
   $('notesApiSettings').hidden=SYS?.notes_api_source==='pipeline' && useApi;
   const status=$('notesBackendStatus');
   if(!useApi){
-    status.textContent='使用本地模型识别和写稿。';
+    status.textContent=isAudio?'使用本地模型写稿。':'使用本地模型识别和写稿。';
   }else if(SYS?.notes_api_source==='settings'){
-    status.textContent='自动使用设置中的 API。板书识别需要模型支持图片输入。';
+    status.textContent=isAudio?'自动使用设置中的 API 写稿。':'自动使用设置中的 API。板书识别需要模型支持图片输入。';
   }else if(SYS?.notes_api_source==='pipeline'){
     status.textContent='使用已配置的讲义 API。';
   }else{
@@ -409,15 +409,17 @@ async function startJob(){
   if(!p) return toast('请先选择音视频文件',false);
   $('btnStart').disabled=true;
   try{
-    if($('mode').value==='notes' && $('backend').value==='api' && SYS && !SYS.notes_api){
+    if($('backend').value==='api' && SYS && !SYS.notes_api){
       toast('请先配置讲义 API',false);
       await openSettings();
       return;
     }
+    const audio=$('mode').value==='audio';
     const r=await api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({path:p,mode:$('mode').value,backend:$('backend').value,
+      body:JSON.stringify({path:p,mode:'notes',backend:$('backend').value,
+                           input_source:audio?'audio':undefined,
                            course:selectedCourseName(),
-                           summarize:$('mode').value==='summary'||$('alsoSum').checked,
+                           summarize:!audio&&$('alsoSum').checked,
                            language:$('lang').value,style:$('style').value,
                            extra_request:$('extraReq').value.trim()})});
     toast('任务已创建'); $('mediaPath').value=''; $('extraReq').value='';
@@ -428,11 +430,13 @@ async function startJob(){
 }
 function syncMode(){
   const notes=$('mode').value==='notes';
-  $('backendBox').style.display=notes?'':'none';
   $('sumBox').style.display=notes?'block':'none';
   $('summaryInputHint').hidden=notes;
+  const summarize=notes&&$('alsoSum').checked;
+  $('summaryOptions').hidden=!summarize;
+  $('summaryRequest').hidden=!summarize;
   syncNotesBackend();
-  $('btnStart').textContent=notes?($('alsoSum').checked?'▶ 生成讲义并总结':'▶ 生成讲义 PDF'):'▶ 开始语音总结';
+  $('btnStart').textContent=notes?($('alsoSum').checked?'▶ 生成讲义并总结':'▶ 生成讲义 PDF'):'▶ 生成仅语音讲义 PDF';
 }
 function weight(st,p,j){ // 各阶段 -> 总进度
   if(st==='done')return 1; if(st==='error'||st==='cancelled')return 0;
@@ -484,16 +488,18 @@ async function refreshJobs(){
 }
 function updateMeta(){ /* 由 pollDetail 统一刷新，列表轮询不再重复请求 */ }
 function selectJob(id){
-  CUR=id; evNext=0; resCache={}; resView='render'; curRes='summary.md';
+  CUR=id; evNext=0; resCache={}; resView='render'; curRes=null;
   $('vwRender').classList.add('active'); $('vwSource').classList.remove('active');
   $('restool').style.display='none';
   $('asrLive').style.display='none';
   $('detail').style.display='block';
-  ['summary.md','transcript.txt','transcript.srt'].forEach((n,i)=>{
-    const b=$('tab-'+n); b.disabled=true;
-    if(i===0){b.classList.add('active'); $('resBox').innerHTML='<div class="empty">完成后可在此查看结果</div>'; $('resBox').className='res'}
-    else b.classList.remove('active');
-  });
+  for(const b of $('detail').querySelectorAll('.tabs button')){
+    b.disabled=true;
+    b.classList.remove('active');
+    if(!b.id.startsWith('tab-transcript.')) b.style.display='none';
+  }
+  $('resBox').className='res';
+  $('resBox').innerHTML='<div class="empty">完成后可在此查看结果</div>';
   $('dlRow').innerHTML='';
   refreshJobs(); pollDetail();
 }
@@ -528,7 +534,9 @@ async function pollDetail(){
     const ex=(j.params&&j.params.extra_request)||'';
     $('dReq').style.display=ex?'block':'none';
     $('dReq').innerHTML=ex?`<b>本任务附加要求：</b>${esc(ex)}`:'';
-    let dmeta=j.params?.mode==='notes'?'完整讲义':'仅语音';
+    const isNotes=j.params?.mode==='notes';
+    const isAudioNotes=isNotes&&j.params?.input_source==='audio';
+    let dmeta=isAudioNotes?'仅语音讲义':(isNotes?'完整讲义':'仅语音');
     if(j.started) dmeta+=' · 开始 '+fmtTime(j.started);
     let dur=null;
     if((j.status==='running'||j.status==='queued')&&j.started) dur=Date.now()/1000-j.started;      // 运行中：实时用时
@@ -536,10 +544,11 @@ async function pollDetail(){
     if(dur!=null) dmeta+=(dmeta?' · ':'')+'用时 '+fmtDur(dur);
     $('dMeta').textContent=dmeta;
     $('btnCancel').style.display=(j.status==='running'||j.status==='queued')?'':'none';
-    const canResume=(j.status==='error'||j.status==='cancelled'||j.status==='done');
+    const canResume=j.status==='error'||j.status==='cancelled'||
+      (j.status==='done'&&(!isNotes||j.params?.summarize));
     $('btnResume').style.display=canResume?'':'none';
-    $('btnResume').textContent=(j.status==='done')?'↻ 重新总结（可调整要求）':'↻ 从断点继续';
-    const isNotes=(j.params&&j.params.mode==='notes');
+    $('btnResume').textContent=j.status!=='done'?'↻ 从断点继续':
+      (isNotes?'↻ 重新总结（可调整要求）':'↻ 生成仅语音讲义');
     for(const [n,ok] of Object.entries(j.files||{})){
       const b=$('tab-'+n);
       if(b){
@@ -548,12 +557,20 @@ async function pollDetail(){
         if(n==='summary.pdf'||n==='summary.tex') b.style.display=ok?'':'none';
       }
     }
-    const sm=$('tab-summary.md'); if(sm) sm.style.display=(j.files&&j.files['summary.md'])?'':'none';
-    if(j.status==='done' && j.files?.['summary.md'] && curRes==='summary.md' &&
-       !resCache._loading && resCache[ck('summary.md',resView==='render')]===undefined){
-      showRes('summary.md',sm);
-    }else if(j.status==='done' && isNotes && !j.files?.['summary.md'] && curRes==='summary.md'){
-      $('resBox').textContent='可打开讲义 PDF，或选择讲义 TeX 查看源码。';
+    const hasNotesSummary=isNotes && j.files?.['summary.md'];
+    $('tab-summary.md').style.display=hasNotesSummary?'':'none';
+    if(j.status==='done' && !curRes){
+      if(hasNotesSummary){
+        showRes('summary.md',$('tab-summary.md'));
+      }else if(isNotes&&!isAudioNotes){
+        $('resBox').textContent='可打开讲义 PDF，或选择讲义 TeX 查看源码。';
+      }else if(j.files?.['transcript.txt']){
+        showRes('transcript.txt',$('tab-transcript.txt'));
+      }else if(isAudioNotes&&j.files?.['notes.tex']){
+        showRes('notes.tex',$('tab-notes.tex'));
+      }else if(j.files?.['summary.tex']){
+        showRes('summary.tex',$('tab-summary.tex'));
+      }
     }
     const readerBtn=(isNotes&&j.files?.['notes.pdf'])?`<a href="/reader.html?job=${encodeURIComponent(j.id)}" target="_blank"><button>🎬 视频-讲义联动</button></a>`:'';
     $('dlRow').innerHTML=readerBtn+Object.entries(j.files||{}).filter(([n,ok])=>ok&&n!=='transcript.json'&&n!=='audio.wav')
@@ -579,7 +596,10 @@ function ensureRes(name){
   if(resCache[key]!==undefined){renderRes(name);return}
   $('restool').style.display='none';
   const box=$('resBox');
-  box.className='res'; box.innerHTML='<div class="empty">加载中 …<br><span class="hint">渲染视图首次需调用本地 LaTeX 编译公式，可能需要十几秒</span></div>';
+  box.className='res';
+  box.innerHTML=htmlKey
+    ? '<div class="empty">加载中 …<br><span class="hint">渲染视图首次需调用本地 LaTeX 编译公式，可能需要十几秒</span></div>'
+    : '<div class="empty">加载中 …</div>';
   resCache._loading=key;
   const url = htmlKey ? `/api/jobs/${CUR}/result-html?name=${name}` : `/api/jobs/${CUR}/result?name=${name}`;
   api(url).then(r=>{
@@ -628,7 +648,7 @@ async function jobAction(act){
 }
 function onResumeClick(){
   const j=JOBS.find(x=>x.id===CUR); if(!j)return;
-  if(j.status==='done'){
+  if(j.status==='done'&&j.params?.mode==='notes'){
     $('rsStyle').value=(j.params&&j.params.style)||'course';
     $('rsExtra').value=(j.params&&j.params.extra_request)||'';
     $('mRespec').classList.add('open');
@@ -650,6 +670,7 @@ async function deleteJob(){
 }
 
 /* ---------------- boot ---------------- */
+syncMode();
 setupUpload();
 loadCourseDirs().catch(()=>{});
 loadSys().catch(()=>{});

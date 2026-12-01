@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from . import config as cfgmod
-from . import pipeline, summarize, summary_pdf, transcribe
+from . import pipeline, store, summarize, summary_pdf, transcribe
 from .utils import build_srt, build_txt, fmt_dur
 
 STAGES = ["queued", "extracting", "transcribing", "pipeline", "summarizing", "done"]
@@ -64,19 +64,29 @@ class Job:
             "out_dir": cfgmod.project_reference(self.out_dir),
         }
         if not brief:
-            d["files"] = {f: (self.out_dir / f).exists() for f in _F}
+            names = ("transcript.txt", "transcript.srt") if self.is_audio_notes() else _F
             if self.params.get("mode") == "notes":
-                d["files"].update({n: (self.out_dir / "work" / rel).exists()
-                                   for n, rel in NOTES_FILES.items()})
+                names = [*names, *NOTES_FILES]
+            d["files"] = {name: self.result_path(name).is_file() for name in names}
         d["pipeline_step"] = self.pipeline_step
         return d
 
+    def is_audio_notes(self) -> bool:
+        return self.params.get("mode") == "notes" and self.params.get("input_source") == "audio"
+
+    def lecture_work_dir(self) -> Path:
+        work = self.params.get("work_dir") if self.is_audio_notes() else None
+        return cfgmod.project_path(work) if work else self.out_dir / "work"
+
     def result_path(self, name: str) -> Path | None:
         """结果文件名 → 路径；不在白名单里返回 None。"""
-        if name in _F:
+        if self.is_audio_notes():
+            if name in ("transcript.txt", "transcript.srt"):
+                return self.lecture_work_dir() / name
+        elif name in _F:
             return self.out_dir / name
         if name in NOTES_FILES:
-            return self.out_dir / "work" / NOTES_FILES[name]
+            return self.lecture_work_dir() / NOTES_FILES[name]
         return None
 
     def log(self, msg: str, type_: str = "log"):
@@ -224,6 +234,11 @@ class JobManager:
         风格或附加要求变化时清空分块摘要缓存（其提示词依赖这两者）。"""
         j = self.jobs.get(jid)
         if j and j.status in ("error", "cancelled", "done"):
+            if j.is_audio_notes() and j.status == "done":
+                return False
+            if j.params.get("mode") == "summary":
+                j.params = store.audio_notes_params(j.params)
+                params = None
             if params:
                 old_style = j.params.get("style")
                 old_extra = (j.params.get("extra_request") or "").strip()
@@ -272,7 +287,10 @@ class JobManager:
     # ------------------------------------------------------------ 管线 --
     def _run(self, j: Job):
         cfg = cfgmod.load()  # 每任务开始时取最新配置（key 可在运行中被更新）
+        if j.params.get("mode") == "summary":
+            j.params = store.audio_notes_params(j.params)
         notes_mode = j.params.get("mode") == "notes"
+        audio_only = j.is_audio_notes()
         asr_cfg = cfg["asr"]
         llm_cfg = cfgmod.llm_settings(cfg)
         lang = j.params.get("language") or "auto"
@@ -302,7 +320,8 @@ class JobManager:
                     j.pipeline_step = f"{step}/7 {label}"
                     j.progress = pipeline.stage_progress(step)
 
-                pdf = j.out_dir / "work" / NOTES_FILES["notes.pdf"]
+                work = j.lecture_work_dir()
+                pdf = work / NOTES_FILES["notes.pdf"]
                 if pdf.exists():
                     # 「重新总结」：讲义已经出过，不再整条重跑（一次要几十分钟）
                     j.log(f"讲义已存在，跳过主流水线：{pdf}")
@@ -317,14 +336,19 @@ class JobManager:
                         keep = bool(j.params.get("summarize")) and pipeline.is_local_url(
                             llm_cfg.get("base_url", "")) and llm_cfg["base_url"].rstrip("/") == \
                             pipeline.LOCAL_LLM_URL
-                        pdf = pipeline.run_notes(j.media_path, j.out_dir / "work",
+                        options = {"keep_llm": keep}
+                        if audio_only:
+                            options["audio_only"] = True
+                        pdf = pipeline.run_notes(j.media_path, work,
                                                  j.params.get("backend") or "local",
-                                                 j.cancel_event, j.log, on_stage, keep_llm=keep)
+                                                 j.cancel_event, j.log, on_stage, **options)
                     finally:
                         _PIPELINE_LOCK.release()
                     j.log(f"讲义已生成：{pdf}")
                 j.progress = 1.0
-                if not j.params.get("summarize"):
+                if audio_only:
+                    pipeline.export_transcript(work)
+                if audio_only or not j.params.get("summarize"):
                     j.status, j.stage, j.progress = "done", "done", 1.0
                     j.finished = time.time()
                     j.log(f"任务完成，总耗时 {fmt_dur(j.finished - j.started)}", "done")

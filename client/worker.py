@@ -135,10 +135,7 @@ def execute(conn, job: dict, worker_id: str | None = None,
     params = store.params_of(job)
     hb = ex.start_heartbeat()
     try:
-        if params.get("mode") == "notes":
-            status, err = _exec_notes(ex, job, params)
-        else:
-            status, err = _exec_summary(ex, job, params)
+        status, err = _exec_notes(ex, job, params)
         return status, err
     except Cancelled:
         if ex.dead.is_set():
@@ -166,6 +163,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     media = str(cfgmod.project_path(job["media_path"]))
     work.mkdir(parents=True, exist_ok=True)
     backend = params.get("backend") or "local"
+    audio_only = params.get("input_source") == "audio"
     ex.stage("pipeline", 0.0)
     ex.log(f"任务开始：{job['media_path']}（backend={backend}）")
 
@@ -179,11 +177,16 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
             done = pipeline.completed_before_stage(step, label, work)
             pipeline.record_stage(work, media, params, done)
             ex.on_stage(step, label)
+        options = {"skip": skip}
+        if audio_only:
+            options["audio_only"] = True
         pdf = pipeline.run_notes(media, work, backend,
-                                 ex.cancel_event, ex.log, on_stage, skip=skip)
+                                 ex.cancel_event, ex.log, on_stage, **options)
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
-    if params.get("summarize"):
+    if audio_only:
+        pipeline.export_transcript(work)
+    elif params.get("summarize"):
         transcript = pipeline.transcript_from_asr(work)
         if transcript is not None:
             ex.log("复用讲义流水线转写生成总结")

@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -21,6 +22,7 @@ except Exception:  # pragma: no cover - optional dependency
 
 from app import auth  # noqa: E402
 from app import jobs as jobsmod  # noqa: E402
+from app import store  # noqa: E402
 import server  # noqa: E402
 
 
@@ -56,6 +58,63 @@ class BrowserRefreshTest(unittest.TestCase):
         auth.DB = cls.old_auth
         os.environ.clear(); os.environ.update(cls.old_env)
         cls.td.cleanup()
+
+    def test_audio_task_uses_transcript_and_keeps_pdf_and_tex(self):
+        with closing(store.connect()) as conn:
+            for mode in ("summary", "notes"):
+                work = Path(self.td.name) / mode
+                work.mkdir()
+                (work / "summary.md").write_text("Markdown preview", encoding="utf-8")
+                (work / "summary.tex").write_text(r"\section{Audio summary}", encoding="utf-8")
+                (work / "summary.pdf").write_bytes(b"%PDF-1.4")
+                (work / "transcript.txt").write_text("Spoken text", encoding="utf-8")
+                jid, _ = store.create_job(conn, "browseruser", str(self.media),
+                                          {"mode": mode, "work_dir": str(work)}, title=f"{mode} result")
+                conn.execute("UPDATE jobs SET status='succeeded', stage='succeeded' WHERE id=?", (jid,))
+            conn.commit()
+
+        base = f"http://127.0.0.1:{self.port}"
+        page = self.browser.new_page()
+        try:
+            page.context.add_cookies([{"name": "vidsum_session", "url": base,
+                                      "value": auth.login("browseruser", "BrowserPass123!")}])
+            page.goto(base + "/#/workspace")
+            page.get_by_text("notes result", exact=True).first.click()
+            page.get_by_role("button", name="📋 总结", exact=True).wait_for()
+            page.locator("#resBox").get_by_text("Markdown preview").wait_for()
+
+            page.get_by_text("summary result", exact=True).first.click()
+            page.locator("#resBox").get_by_text("Spoken text").wait_for()
+            self.assertTrue(page.get_by_role("button", name="📋 总结", exact=True).is_hidden())
+            page.get_by_role("button", name="总结 TeX").click()
+            page.locator("#resBox").get_by_text(r"\section{Audio summary}", exact=True).wait_for()
+            with page.expect_download() as result:
+                page.get_by_role("button", name="总结 PDF").click()
+            self.assertEqual(result.value.suggested_filename, "summary result_summary.pdf")
+        finally:
+            page.close()
+
+    def test_audio_notes_form_submits_shared_pipeline(self):
+        base = f"http://127.0.0.1:{self.port}"
+        page = self.browser.new_page()
+        try:
+            page.context.add_cookies([{"name": "vidsum_session", "url": base,
+                                      "value": auth.login("browseruser", "BrowserPass123!")}])
+            page.goto(base + "/#/workspace")
+            self.assertEqual(page.locator("#mode").input_value(), "audio")
+            self.assertTrue(page.locator("#summaryOptions").is_hidden())
+            page.locator("#backend").select_option("local")
+            page.locator("#mediaPath").fill(str(self.media))
+            with page.expect_response(lambda res: res.url == base + "/api/jobs"
+                                      and res.request.method == "POST") as response:
+                page.locator("#btnStart").click()
+            self.assertEqual(response.value.status, 202)
+            params = response.value.json()["job"]["params"]
+            self.assertEqual(params["mode"], "notes")
+            self.assertEqual(params["input_source"], "audio")
+            self.assertFalse(params["summarize"])
+        finally:
+            page.close()
 
     def test_login_submit_reload_and_resume_cursor(self):
         base = f"http://127.0.0.1:{self.port}"

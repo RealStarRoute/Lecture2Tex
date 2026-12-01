@@ -162,6 +162,20 @@ def exam_points(course=None, importance=None, mastery=None, q=None) -> dict:
     return {"source": source, "total": len(pts), "points": out}
 
 
+def library_item(job: dict) -> dict:
+    jid = job["id"]
+    artifacts = []
+    for name, available in (job.get("files") or {}).items():
+        if available:
+            kind = "notes" if name.endswith((".pdf", ".tex")) else (
+                "summary" if name == "summary.md" else "transcript")
+            artifacts.append({"name": name, "kind": kind,
+                              "url": f"/api/jobs/{jid}/file?name={name}"})
+    return {"job_id": jid, "title": job.get("title") or jid,
+            "category": job.get("category") or "未分类",
+            "status": job.get("status"), "artifacts": artifacts}
+
+
 def library(mgr) -> dict:
     items = []
     try:
@@ -169,24 +183,13 @@ def library(mgr) -> dict:
             full = mgr.get(j["id"])
             if not full:
                 continue
-            d = full.to_dict()
-            files = d.get("files") or {}
-            arts = []
-            for name, ok in files.items():
-                if not ok:
-                    continue
-                if name.endswith((".pdf", ".tex")):
-                    kind = "notes"
-                elif name == "summary.md":
-                    kind = "summary"
-                else:
-                    kind = "transcript"
-                arts.append({"name": name, "kind": kind,
-                             "url": f"/api/jobs/{j['id']}/file?name={name}"})
-            if arts:
-                items.append({"job_id": j["id"], "title": j.get("title") or j["id"],
-                              "category": j.get("category") or "未分类",
-                              "status": j.get("status"), "artifacts": arts})
+            job = full.to_dict()
+            params = job.get("params") or {}
+            if params.get("input_source") == "audio" and params.get("work_dir") and params.get("mode") == "notes":
+                continue
+            item = library_item(job)
+            if item["artifacts"]:
+                items.append(item)
     except Exception:
         pass
     return {"items": items}

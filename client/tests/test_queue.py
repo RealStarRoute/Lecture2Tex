@@ -311,7 +311,7 @@ class QueueServerTest(unittest.TestCase):
                 # are normalized on submission.
                 for reference in (relative, str(media)):
                     status, result = self._req("POST", "/api/jobs", {
-                        "path": reference, "mode": "summary"})
+                        "path": reference, "mode": "notes"})
                     self.assertEqual(status, 202, result)
                     jid = result["job"]["id"]
                     conn = store.connect(self.db)
@@ -365,16 +365,20 @@ class QueueServerTest(unittest.TestCase):
                 self.assertTrue(out["complete"])
                 self.assertEqual(Path(out["path"]).read_bytes(), b"1234567890")
 
-    def test_summary_job_uses_queue_and_exposes_transcript_files(self):
+    def test_legacy_summary_request_creates_audio_notes_job(self):
         st, out = self._req("POST", "/api/jobs", {
             "path": str(self.media), "mode": "summary", "backend": "api"})
         self.assertEqual(st, 202, out)
         jid = out["job"]["id"]
         st, out = self._req("GET", f"/api/jobs/{jid}")
         self.assertEqual(st, 200)
-        self.assertIn("summary.md", out["files"])
+        self.assertIn("notes.pdf", out["files"])
+        self.assertIn("notes.tex", out["files"])
         self.assertIn("transcript.txt", out["files"])
+        self.assertNotIn("summary.md", out["files"])
+        self.assertEqual(out["params"]["mode"], "notes")
         self.assertEqual(out["params"]["input_source"], "audio")
+        self.assertFalse(out["params"]["summarize"])
         live = {"pct": 50, "speed": 1.2, "remain": 3, "text": "课堂原话"}
         conn = store.connect(self.db)
         try:
@@ -472,45 +476,44 @@ class StageResumeTest(unittest.TestCase):
             finally:
                 conn.close()
 
-    def test_summary_job_reuses_sibling_asr_json_and_resumes_with_new_style(self):
+    def test_queued_legacy_voice_job_runs_zero_board_pipeline_in_own_directory(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "q.sqlite3"
-            lec_dir = Path(td) / "lec"
-            lec_dir.mkdir()
-            media = lec_dir / "1.mp4"
+            lecture = Path(td) / "lecture"
+            lecture.mkdir()
+            media = lecture / "1.mp4"
             media.write_bytes(b"fake")
-            (lec_dir / "asr.json").write_text(json.dumps({
-                "language": "Chinese", "duration": 12.0,
-                "segments": [{"start": 0.0, "end": 12.0, "text": "今天讲线性空间的定义。"}],
-            }, ensure_ascii=False), encoding="utf-8")
+            (lecture / "boards.json").write_text('{"boards": [{}]}', encoding="utf-8")
             conn = store.connect(db)
-            self.addCleanup(conn.close)
-            jid, _ = store.create_job(conn, "alice", str(media), {
-                "mode": "summary", "style": "course", "language": "auto",
-            })
-            outputs = Path(td) / "outputs"
-            with mock.patch.object(worker.cfgmod, "outputs_dir", return_value=outputs), \
-                    mock.patch.object(worker.cfgmod, "llm_settings", return_value={}), \
-                    mock.patch.object(worker.transcribe, "extract_audio") as mock_ext, \
-                    mock.patch.object(worker.transcribe, "transcribe") as mock_tr, \
-                    mock.patch.object(worker.summarize, "summarize_transcript",
-                                      return_value=("## 一句话总结\n线性空间。", [])) as mock_sum:
-                rc = worker.main(["--db", str(db), "--once"])
-            self.assertEqual(rc, 0)
-            mock_ext.assert_not_called()
-            mock_tr.assert_not_called()
-            mock_sum.assert_called_once()
-            row = store.get_job(conn, "alice", jid)
-            self.assertEqual(row["status"], "succeeded")
-            self.assertEqual((outputs / jid / "summary.md").read_text(encoding="utf-8"),
-                             "## 一句话总结\n线性空间。")
-            # 已完成的总结任务支持按新要求重新排队
-            att = store.retry(conn, "alice", jid, allow_succeeded=True,
-                              params_patch={"style": "meeting", "extra_request": "精简"})
-            self.assertEqual(att, 2)
-            row2 = store.get_job(conn, "alice", jid)
-            self.assertEqual(row2["status"], "queued")
-            self.assertEqual(store.params_of(row2)["style"], "meeting")
+            try:
+                jid, _ = store.create_job(conn, "alice", str(media), {
+                    "mode": "summary", "work_dir": str(lecture), "summarize": True,
+                })
+                outputs = Path(td) / "outputs"
+
+                def finish_pipeline(_media, work, _backend, _cancel, _log, _stage, *, skip, audio_only):
+                    self.assertTrue(audio_only)
+                    self.assertEqual(work, lecture / "audio-only")
+                    (work / "asr.json").write_text(json.dumps({"segments": [
+                        {"start": 0, "end": 12, "text": "今天讲线性空间。"},
+                    ]}), encoding="utf-8")
+                    pdf = work / "build" / "notes.pdf"
+                    pdf.parent.mkdir()
+                    pdf.write_bytes(b"%PDF")
+                    return pdf
+
+                with mock.patch.object(worker.cfgmod, "outputs_dir", return_value=outputs), \
+                        mock.patch.object(worker.pipeline, "run_notes", side_effect=finish_pipeline), \
+                        mock.patch.object(worker, "_exec_summary") as legacy:
+                    self.assertEqual(worker.main(["--db", str(db), "--once"]), 0)
+                legacy.assert_not_called()
+                row = store.get_job(conn, "alice", jid)
+                self.assertEqual(row["status"], "succeeded", row["error"])
+                self.assertEqual(store.params_of(row)["input_source"], "audio")
+                self.assertIn("今天讲线性空间。", (lecture / "audio-only" / "transcript.txt").read_text("utf-8"))
+                self.assertEqual((lecture / "boards.json").read_text("utf-8"), '{"boards": [{}]}')
+            finally:
+                conn.close()
 
 
 class CompileRetryTest(unittest.TestCase):

@@ -245,7 +245,7 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     }
     if full:
         d["files"] = {name: path.is_file()
-                      for name, path in _queue_result_paths(out, work, mode).items()}
+                      for name, path in _queue_result_paths(out, work, params).items()}
     return d
 
 
@@ -268,11 +268,15 @@ def _queue_events(row: dict, after: int = 0, limit: int = 200):
     return out, nxt
 
 
-def _queue_result_paths(out: Path, work: Path, mode: str) -> dict[str, Path]:
+def _queue_result_paths(out: Path, work: Path, params: dict) -> dict[str, Path]:
+    if params.get("mode") == "notes" and params.get("input_source") == "audio":
+        files = {name: work / rel for name, rel in pipeline.RESULT_FILES.items()}
+        files.update({name: work / name for name in ("transcript.txt", "transcript.srt")})
+        return files
     files = {name: out / name for name in
              ("summary.md", "summary.tex", "summary.pdf",
               "transcript.txt", "transcript.srt", "transcript.json")}
-    if mode == "notes":
+    if params.get("mode") == "notes":
         files.update({name: work / rel for name, rel in pipeline.RESULT_FILES.items()})
     return files
 
@@ -280,8 +284,7 @@ def _queue_result_paths(out: Path, work: Path, mode: str) -> dict[str, Path]:
 def _queue_result(row: dict, name: str):
     params = _queue_params(row)
     out, work = _job_dirs(cfgmod.load(), row["id"], params)
-    mode = params.get("mode") or "summary"
-    return _queue_result_paths(out, work, mode).get(name)
+    return _queue_result_paths(out, work, params).get(name)
 
 
 def _queue_route(handler, row: dict, action: str, method: str, q: dict):
@@ -318,7 +321,13 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         body = handler._body() if int(handler.headers.get("Content-Length") or 0) > 0 else {}
         patch = {k: body[k] for k in ("language", "style", "extra_request") if k in body}
         allow_done = (action == "resume" and row.get("status") == "succeeded")
-        if allow_done:
+        params = _queue_params(row)
+        if params.get("mode") == "summary":
+            patch.update(storemod.audio_notes_params({"work_dir": params.get("work_dir")}))
+        elif params.get("input_source") == "audio" and allow_done:
+            handler._json({"error": "仅语音讲义已完成"}, 400)
+            return True
+        elif allow_done:
             # 重新总结：保留 transcript.json，清空旧分块缓存和旧 summary.md
             import shutil
             out_dir, _ = _job_dirs(cfgmod.load(), jid, _queue_params(row))
@@ -706,7 +715,22 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("q") or None,
                 ))
             if method == "GET" and path == "/api/library":
-                return self._json(readonlymod.library(MGR))
+                result = readonlymod.library(MGR)
+                if _queue_enabled():
+                    conn = _qconn()
+                    try:
+                        rows = storemod.list_jobs(conn, username)
+                    finally:
+                        conn.close()
+                    for row in rows:
+                        params = _queue_params(row)
+                        if row["status"] != "succeeded" or params.get("mode") != "notes" or params.get("work_dir"):
+                            continue
+                        job = _queue_view(row, full=True)
+                        if not job["files"].get("notes.pdf"):
+                            continue
+                        result["items"].append(readonlymod.library_item(job))
+                return self._json(result)
             if method == "GET" and path == "/api/search":
                 return self._json(readonlymod.search(q.get("q", ""), MGR))
             if method == "GET" and path == "/api/health":
@@ -928,10 +952,10 @@ class Handler(BaseHTTPRequestHandler):
                     mode = body.get("mode") or "summary"
                     if mode not in ("summary", "notes"):
                         return self._json({"error": f"未知任务类型: {mode}"}, 400)
-                    if mode == "notes":
-                        ok, why = pipeline.available()
-                        if not ok:
-                            return self._json({"error": why}, 400)
+                    audio_only = mode == "summary" or body.get("input_source") == "audio"
+                    ok, why = pipeline.available()
+                    if not ok:
+                        return self._json({"error": why}, 400)
                     backend = body.get("backend") or cfgmod.default_backend(cfg)
                     if backend not in ("local", "api"):
                         return self._json({"error": f"未知后端: {backend}"}, 400)
@@ -959,7 +983,7 @@ class Handler(BaseHTTPRequestHandler):
                     params = {
                         "mode": mode,
                         "backend": backend,
-                        "summarize": bool(body.get("summarize", mode == "summary")),
+                        "summarize": bool(body.get("summarize")),
                         "language": body.get("language") or "auto",
                         "style": body.get("style") or "course",
                         "title": body.get("title") or (f"{req_course} · 第 {Path(work_dir).name} 讲" if work_dir and Path(work_dir).name.isdigit() and req_course else Path(media).stem),
@@ -968,8 +992,8 @@ class Handler(BaseHTTPRequestHandler):
                         "work_dir": cfgmod.project_reference(work_dir),
                         "extra_request": (body.get("extra_request") or "").strip(),
                     }
-                    if mode == "summary":
-                        params["input_source"] = "audio"
+                    if audio_only:
+                        params = storemod.audio_notes_params(params)
                     if _queue_enabled():
                         conn = _qconn()
                         try:
@@ -1031,7 +1055,7 @@ class Handler(BaseHTTPRequestHandler):
                     if name not in SAFE_RESULT_FILES:
                         return self._json({"error": "非法文件名"}, 400)
                     f = job.result_path(name)
-                    if not f.exists():
+                    if f is None or not f.is_file():
                         return self._json({"error": "文件尚未生成"}, 404)
                     return self._json({"name": name, "content": f.read_text(encoding="utf-8", errors="replace")})
                 if action == "result-html" and method == "GET":
@@ -1133,9 +1157,12 @@ class Handler(BaseHTTPRequestHandler):
                     ldir = vaultmod.resolve_lecture_dir(lid)
                     if ldir is None:
                         return self._json({"error": "讲次不存在"}, 404)
+                    audio_only = q.get("variant") == "audio"
                     if vact == "reader":
-                        payload = vaultmod.build_vault_reader_payload(lid)
-                        return self._json(payload or {"available": False, "sections": []})
+                        payload = vaultmod.build_vault_reader_payload(lid, audio_only=audio_only)
+                        if payload is None:
+                            return self._json({"error": "该版本讲义尚未生成"}, 404)
+                        return self._json(payload)
                     if vact == "prepare-media":
                         vid = vaultmod._find_video(ldir)
                         if vid is None:
@@ -1156,13 +1183,16 @@ class Handler(BaseHTTPRequestHandler):
                             return self._json({"error": "本地视频无法读取（可能是跨系统软链）"}, 404)
                         return _serve_media_range(self, playable)
                     if vact == "pdf":
-                        pdf = vaultmod._find_pdf(ldir)
+                        pdf = vaultmod._find_pdf(ldir, audio_only=audio_only)
                         if pdf is None:
                             return self._json({"error": "PDF 尚未生成"}, 404)
                         return self._file(pdf)
                     if vact.startswith("asset/"):
                         rel = vact[len("asset/"):]
-                        target = readermod.safe_asset_path(ldir, rel)
+                        if audio_only and vaultmod._find_pdf(ldir, audio_only=True) is None:
+                            return self._json({"error": "该版本讲义尚未生成"}, 404)
+                        work = vaultmod.lecture_content_dir(ldir, audio_only=audio_only)
+                        target = readermod.safe_asset_path(work, rel)
                         if target is None:
                             return self._json({"error": "资源不存在或路径非法"}, 404)
                         return self._file(target)

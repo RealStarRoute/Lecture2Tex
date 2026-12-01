@@ -72,19 +72,21 @@
         <div>
           <label for="mode">任务类型</label>
           <select id="mode" aria-describedby="summaryInputHint" onchange="syncMode()">
-            <option value="summary">视频总结（仅语音）</option>
+            <option value="audio">仅语音讲义 PDF</option>
             <option value="notes">完整讲义 PDF（Lecture2Tex 流水线）</option>
           </select>
         </div>
-        <div id="backendBox" style="display:none">
+        <div>
           <label for="backend">讲义处理方式</label>
           <select id="backend" aria-describedby="notesBackendStatus" onchange="syncNotesBackend(true)">
             <option value="api">云端 API</option>
             <option value="local">本地模型</option>
           </select>
         </div>
+      </div>
+      <div class="formgrid" id="summaryOptions" hidden>
         <div>
-          <label>语音语言</label>
+          <label>总结使用的语音语言</label>
           <select id="lang">
             <option value="auto">自动检测</option>
             <option value="zh">中文</option>
@@ -106,12 +108,14 @@
         <span id="notesBackendStatus" aria-live="polite"></span>
         <button id="notesApiSettings" type="button" onclick="openSettings()">API 设置</button>
       </div>
-      <p class="sub" id="summaryInputHint">只提取音轨并总结语音转写，不分析画面、字幕轨或板书。</p>
+      <p class="sub" id="summaryInputHint">按 0 块板处理，直接用语音转写分节生成讲义。</p>
       <label id="sumBox" style="display:none"><input type="checkbox" id="alsoSum" style="width:auto;margin-right:6px" onchange="syncMode()">讲义完成后再生成一份总结（用流水线的转写，不重复识别）</label>
-      <label>对这份总结的要求（可选，针对本视频）</label>
-      <textarea id="extraReq" rows="2" placeholder="例如：重点记录公式与定理证明过程；列出片中提到的所有影片；只整理与考点相关的内容…"></textarea>
+      <div id="summaryRequest" hidden>
+        <label>对这份总结的要求（可选，针对本视频）</label>
+        <textarea id="extraReq" rows="2" placeholder="例如：重点记录公式与定理证明过程；列出片中提到的所有影片；只整理与考点相关的内容…"></textarea>
+      </div>
       <div style="margin-top:14px;text-align:right">
-        <button class="primary" id="btnStart" onclick="startJob()">▶ 开始语音总结</button>
+        <button class="primary" id="btnStart" onclick="startJob()">▶ 生成仅语音讲义 PDF</button>
       </div>
     </div>
     <div class="card">
@@ -138,7 +142,7 @@
       <span class="hint" style="margin-left:auto;align-self:center" id="dMeta"></span>
     </div>
     <div class="tabs">
-      <button id="tab-summary.md" onclick="showRes('summary.md',this)">📋 总结</button>
+      <button id="tab-summary.md" style="display:none" onclick="showRes('summary.md',this)">📋 总结</button>
       <button id="tab-summary.pdf" style="display:none" onclick="openResultFile('summary.pdf')">📄 总结 PDF</button>
       <button id="tab-summary.tex" style="display:none" onclick="showRes('summary.tex',this)">🧾 总结 TeX</button>
       <button id="tab-notes.pdf" style="display:none" onclick="openResultFile('notes.pdf')">📄 讲义 PDF</button>

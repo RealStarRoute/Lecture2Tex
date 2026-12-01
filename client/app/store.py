@@ -21,6 +21,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .config import AUDIO_NOTES_DIR
+
 #: 领任务后多久必须续租一次（秒）；超过 lease 秒视为 Worker 已死
 LEASE_SECONDS = 30.0
 LEASE_HEARTBEAT = 5.0
@@ -186,6 +188,13 @@ def params_of(row: dict) -> dict:
         return {}
 
 
+def audio_notes_params(params: dict) -> dict:
+    """仅语音讲义落在讲次的独立子目录。"""
+    lecture = params.get("work_dir")
+    work = (Path(lecture) / AUDIO_NOTES_DIR).as_posix() if lecture else ""
+    return dict(params, mode="notes", input_source="audio", summarize=False, work_dir=work)
+
+
 def claim_next(conn, worker_id: str, lease: float = LEASE_SECONDS) -> dict | None:
     """领取一个排队任务：queued → running，写 worker_id 和租约。短事务完成。
 
@@ -198,10 +207,15 @@ def claim_next(conn, worker_id: str, lease: float = LEASE_SECONDS) -> dict | Non
         "            ORDER BY created_at, id LIMIT 1)"
         " RETURNING *", (worker_id, now() + lease, now()))
     row = cur.fetchone()
-    conn.commit()
     if row is None:
+        conn.commit()
         return None
     job = _row_to_dict(row)
+    params = params_of(job)
+    if params.get("mode") == "summary":
+        job["params_json"] = json.dumps(audio_notes_params(params), ensure_ascii=False)
+        conn.execute("UPDATE jobs SET params_json=? WHERE id=?", (job["params_json"], job["id"]))
+    conn.commit()
     append_event(conn, job["id"], job["attempt"], "status",
                  {"status": "running", "worker_id": worker_id})
     conn.commit()
