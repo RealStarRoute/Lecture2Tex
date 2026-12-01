@@ -85,16 +85,18 @@ async function testLLM(){
 }
 
 /* ---------------- browse（类系统文件选择器） ---------------- */
-let browseSel='', browseDir='', browseHist=[], browseIdx=-1;
+let browseSel='', browseDir='', browseParent='', browseHist=[], browseIdx=-1;
 function openBrowser(){
   const seed=$('mediaPath').value.trim();
   $('mBrowse').classList.add('open'); browseSel='';
   $('btnPick').disabled=true; $('pickName').textContent='双击文件夹进入；单击选择音视频文件';
-  if(seed){ browseGo(dirname(seed)||'/', true, seed); }
+  if(seed){
+    const slash=Math.max(seed.lastIndexOf('/'), seed.lastIndexOf('\\'));
+    browseGo(seed.slice(0,slash+1)||'.', true, seed);
+  }
   else if(browseDir){ browseGo(browseDir, false); }
   else { browseGo(SYS.home||'/', true); }
 }
-function dirname(p){const i=p.lastIndexOf('/');return i>0?p.slice(0,i):'/'}
 async function browseGo(p, pushHist=true, preselect=null){
   try{
     const d=await api('/api/browse?path='+encodeURIComponent(p));
@@ -107,9 +109,10 @@ async function browseGo(p, pushHist=true, preselect=null){
   }catch(e){ toast(e.message,false) }
 }
 function browseBack(){ if(browseIdx>0){ browseIdx--; browseGo(browseHist[browseIdx], false) } }
-function browseUp(){ if(browseDir!=='/') browseGo(dirname(browseDir), false) }
+function browseUp(){ if(browseParent) browseGo(browseParent, false) }
 function renderFileDlg(d, preselect=null){
   browseDir=d.path;
+  browseParent=d.parent;
   // 侧栏快速位置
   const side=$('fdlgSide'); side.innerHTML='';
   for(const s of d.special||[]){
@@ -150,12 +153,13 @@ function renderFileDlg(d, preselect=null){
     empty=false;
     const el=document.createElement('div'); el.className='frow '+(f.media?'media':'other');
     el.innerHTML=`<div class="nm">${f.media?'🎬':'📄'} <span>${esc(f.name)}</span></div><div class="sz">${f.media?fmtSize(f.size):''}</div><div class="mt">${fmtTime(f.mtime)}</div>`;
+    const filePath=f.path||d.path+'/'+f.name;
     if(f.media){
       el.classList.add('pickable');
-      el.onclick=()=>selectFile(d.path+'/'+f.name, el);
-      el.ondblclick=()=>{ browseSel=d.path+'/'+f.name; pickFile(); };
+      el.onclick=()=>selectFile(filePath, el);
+      el.ondblclick=()=>{ browseSel=filePath; pickFile(); };
+      if(preselect===filePath){ selectFile(filePath, el); el.scrollIntoView({block:'center'}) }
     }
-    if(preselect && d.path+'/'+f.name===preselect){ selectFile(d.path+'/'+f.name, el); el.scrollIntoView({block:'center'}) }
     box.appendChild(el);
   }
   if(empty) box.insertAdjacentHTML('beforeend','<div class="empty">空目录</div>');

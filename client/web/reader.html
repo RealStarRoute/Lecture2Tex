@@ -87,9 +87,9 @@
     <form id="lecture-import">
       <label for="lecture-title">讲次名称</label><input id="lecture-title" maxlength="120" placeholder="默认使用 PDF 文件名">
       <label for="lecture-pdf">PDF 文件</label>
-      <div class="row"><input id="lecture-pdf" required placeholder="本地绝对路径"><button type="button" id="pick-pdf" hidden>选择 PDF</button></div>
+      <div class="row"><input id="lecture-pdf" required placeholder="相对于仓库根目录的路径"><button type="button" id="pick-pdf" hidden>选择 PDF</button></div>
       <label for="lecture-video">配套视频（可选）</label>
-      <div class="row"><input id="lecture-video" placeholder="本地绝对路径"><button type="button" id="pick-video" hidden>选择视频</button></div>
+      <div class="row"><input id="lecture-video" placeholder="相对于仓库根目录的路径"><button type="button" id="pick-video" hidden>选择视频</button></div>
       <p id="lecture-import-status" class="sub" role="status"></p>
       <div class="row"><button type="submit" class="primary">添加</button><button type="button" id="close-import">取消</button></div>
     </form>

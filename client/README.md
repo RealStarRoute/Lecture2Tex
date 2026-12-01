@@ -6,7 +6,9 @@
 
 工作台的「本地讲义」支持打开已有讲义库，也可关联本机 PDF 和配套视频。关联只记录路径，移除关联时保留原文件。通过「切换讲义库」可另开窗口，也可以用 Lecture2TeX.bat --vault 目录 从命令行指定。续播位置、书签和笔记写入当前库的 .lecture2tex 目录。
 
-生成纯语音总结需要 FFmpeg、已下载的 faster-whisper 模型，以及可用的总结模型配置。在设置中填写 ASR 模型目录。考点提取需要 Poppler 的 pdftotext 和 pdftoppm。Windows 提取工具缺失中文字符映射时，会尝试使用 WSL 中的 Poppler。已生成的讲义和视频可以离线阅读。
+仓库内的任务视频、讲次目录和本地关联使用以仓库根目录为基准的相对路径，例如 `data/世界电影史/1/1.ts`。旧版绝对路径仍可读取，仓库外的文件保留其实际位置。
+
+生成纯语音总结需要 FFmpeg、已下载的 faster-whisper 模型，以及可用的总结模型配置。在设置中填写 ASR 模型目录。Windows 无法启动本机 FFmpeg 时，会尝试使用项目所在 WSL 发行版的 FFmpeg。考点提取需要 Poppler 的 pdftotext 和 pdftoppm。Windows 提取工具缺失中文字符映射时，会尝试使用 WSL 中的 Poppler。已生成的讲义和视频可以离线阅读。
 
 便携包提供阅读、考点导入和纯语音总结。完整讲义生成需要完整仓库。Windows 客户端通过 WSL 运行讲义流水线，依赖和本地模型须在对应的 WSL 环境中就绪。完整讲义优先使用现有流水线 API 配置，其次使用客户端设置中保存的 API 地址、模型和密钥。板书识别需要所选模型支持图片输入。从 Windows 盘上的仓库启动时，默认使用系统默认的 WSL 发行版，可用 `LECTURE_PIPELINE_WSL_DISTRO` 指定。维护者可运行 python client/build_package.py 输出路径 生成 ZIP；课程数据、配置和密钥不会打包。更新时解压新版本并继续使用原讲义库目录。
 

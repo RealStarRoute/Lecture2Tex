@@ -59,6 +59,29 @@ class AudioOnlyTest(unittest.TestCase):
         transcribe.require_speech({"segments": [{"text": "示例语音"}]})
 
 
+class MediaToolFallbackTest(unittest.TestCase):
+    def test_windows_retries_linux_binary_format_error_through_wsl(self):
+        from types import SimpleNamespace
+
+        error = OSError("invalid executable format")
+        error.winerror = 193
+        prefix = ["wsl.exe", "-d", "Ubuntu", "--exec"]
+        source = Path("video.mp4")
+        target = Path("audio.wav")
+        result = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(transcribe, "os", SimpleNamespace(name="nt")), \
+                patch.object(pipeline, "_wsl_prefix", return_value=prefix), \
+                patch.object(pipeline, "_wsl_path", side_effect=["/data/中文.mp4", "/tmp/audio.wav"]) as convert, \
+                patch.object(transcribe.subprocess, "run", side_effect=[error, result]) as run:
+            actual = transcribe._run_media_tool("ffmpeg", "ffmpeg.exe",
+                                               ["-i", str(source), str(target)], {1: source, 2: target})
+
+        self.assertIs(actual, result)
+        self.assertEqual(run.call_args.args[0], [*prefix, "ffmpeg", "-i", "/data/中文.mp4", "/tmp/audio.wav"])
+        self.assertEqual([call.args[0] for call in convert.call_args_list],
+                         [source.resolve(), target.resolve()])
+
+
 class PipelineHelpersTest(unittest.TestCase):
     def test_wsl_unc_paths_preserve_distro_and_unicode_filename(self):
         repo = PureWindowsPath("//wsl.localhost/Ubuntu/home/test/Lecture2TeX")

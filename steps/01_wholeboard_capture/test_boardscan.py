@@ -32,7 +32,7 @@ class CalibrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch("boardloc.load_detector", return_value=detector), \
                 patch.object(B.cv2, "VideoCapture", return_value=cap):
-            self.assertEqual(B.main(["oral.mp4", "--outdir", tmp]), 0)
+            self.assertEqual(B.main([str(Path(tmp) / "oral.mp4"), "--outdir", tmp]), 0)
             manifest = json.loads((Path(tmp) / "boards.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest, {"video": "oral.mp4", "boards": []})
 

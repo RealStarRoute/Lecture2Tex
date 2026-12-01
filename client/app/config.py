@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = ROOT.parent
 CONFIG_PATH = ROOT / "config.json"
 
 DEFAULTS = {
@@ -134,6 +135,23 @@ def notes_api_source(cfg: dict) -> str | None:
 
 def default_backend(cfg: dict) -> str:
     return "api" if notes_api_source(cfg) else "local"
+
+
+def project_path(value: str | Path) -> Path:
+    """将项目相对路径转换为实际路径，同时读取旧版绝对路径。"""
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def project_reference(value: str | Path) -> str:
+    """项目内路径按仓库根目录保存，外部资源保留原绝对位置。"""
+    if not value:
+        return ""
+    path = Path(os.path.abspath(project_path(value)))
+    try:
+        return path.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def outputs_dir(cfg: dict) -> Path:

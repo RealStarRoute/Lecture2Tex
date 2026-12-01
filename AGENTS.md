@@ -24,10 +24,10 @@
 
 | 项 | 值 |
 |---|---|
-| 仓库 | `/mnt/d/CS230/my-project` |
+| 仓库 | 当前 Git 工作树根目录（`git rev-parse --show-toplevel`） |
 | 远端 | `https://github.com/RealStarRoute/Lecture2Tex`（main） |
-| Python | `/home/lenovo/venvs/scinote/bin/python` |
-| TeX 引擎 | `/home/lenovo/bin/tectonic` |
+| Python | `~/venvs/scinote/bin/python` |
+| TeX 引擎 | `~/bin/tectonic` |
 | ASR venv | `~/venvs/asr`（Qwen3-ASR） |
 | OCR 视觉 | `steps/03_ocr/api_config.json`（gitignored） |
 | 文本模型 | `DeepSeek-V4.1-Flash`（云端） |

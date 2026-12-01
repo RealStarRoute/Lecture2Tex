@@ -92,10 +92,14 @@ def hash_path(p: Path) -> str:
 def file_fingerprint(p: Path) -> dict:
     """大文件的轻量指纹：大小 + mtime。给 4.7G 的 GGUF 这种用，别去算 sha256。"""
     p = Path(p)
+    try:
+        ref = p.relative_to(HERE).as_posix()
+    except ValueError:
+        ref = str(p)
     if not p.exists():
-        return {"path": str(p), "exists": False}
+        return {"path": ref, "exists": False}
     st = p.stat()
-    return {"path": str(p), "exists": True, "size": st.st_size,
+    return {"path": ref, "exists": True, "size": st.st_size,
             "mtime": int(st.st_mtime)}
 
 

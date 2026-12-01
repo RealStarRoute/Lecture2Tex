@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import copy
+import os
 import json
 from pathlib import Path
 import sys
@@ -503,9 +504,13 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
 
+        try:
+            image_ref = Path(os.path.relpath(path, outdir)).as_posix()
+        except ValueError:  # Windows 文件位于不同卷
+            image_ref = str(path.absolute())
         payload: dict[str, object] = {
             "schema_version": 1,
-            "image": str(path),
+            "image": image_ref,
             "image_size": [int(image.shape[1]), int(image.shape[0])],
             "model": (
                 "OpenAI-compatible API"
@@ -518,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "n_regions": len(rows),
             "regions": rows,
-            "overlay": str(overlay_path),
+            "overlay": overlay_path.name,
         }
         if spotting_raw is not None:
             payload["spotting_raw"] = spotting_raw

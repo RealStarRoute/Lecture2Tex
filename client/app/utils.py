@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from typing import Iterable
 
+from .config import project_path
+
 MEDIA_EXTS = {
     ".mp4", ".mkv", ".ts", ".flv", ".avi", ".mov", ".wmv", ".webm", ".m4v",
     ".mpg", ".mpeg", ".3gp", ".rmvb", ".rm", ".vob", ".m2ts", ".mts",
@@ -65,8 +67,11 @@ def build_txt(segments: Iterable[dict]) -> str:
 
 def resolve_model_path(name_or_path: str) -> str:
     """把模型名解析为本地路径；本地缓存不存在则抛错（默认完全离线）。"""
+    local = project_path(name_or_path)
+    if local.is_dir():
+        return str(local)
     p = Path(name_or_path).expanduser()
-    if p.is_dir():
+    if not p.is_absolute() and p.is_dir():
         return str(p)
     # 在常见 HF 缓存目录中查找 models--*--<name>
     candidates = []
@@ -87,7 +92,7 @@ def resolve_model_path(name_or_path: str) -> str:
                     return str(snaps[-1])
     raise FileNotFoundError(
         f"本地未找到模型 {name_or_path!r}（已搜索 {hf_home}/hub）。"
-        f"可在设置中填入模型的本地目录绝对路径。"
+        f"可在设置中填入模型目录相对于仓库根目录的路径。"
     )
 
 

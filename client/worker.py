@@ -162,7 +162,8 @@ def execute(conn, job: dict, worker_id: str | None = None,
 # ---------------------------------------------------------------- 讲义流水线 --
 def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     cfg = cfgmod.load()
-    work = Path(params["work_dir"]) if params.get("work_dir") else (cfgmod.outputs_dir(cfg) / job["id"] / "work")
+    work = cfgmod.project_path(params["work_dir"]) if params.get("work_dir") else (cfgmod.outputs_dir(cfg) / job["id"] / "work")
+    media = str(cfgmod.project_path(job["media_path"]))
     work.mkdir(parents=True, exist_ok=True)
     backend = params.get("backend") or "local"
     ex.stage("pipeline", 0.0)
@@ -172,15 +173,15 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     if pdf.exists():
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:
-        skip = pipeline.reuse_skip(work, job["media_path"], params)
+        skip = pipeline.reuse_skip(work, media, params)
         # 根据 (step, label) 准确推算已完成步骤（兼容两轮 OCR: 1→3a→2'→3b）；持久化清单供 retry 续跑。
         def on_stage(step: int, label: str):
             done = pipeline.completed_before_stage(step, label, work)
-            pipeline.record_stage(work, job["media_path"], params, done)
+            pipeline.record_stage(work, media, params, done)
             ex.on_stage(step, label)
-        pdf = pipeline.run_notes(job["media_path"], work, backend,
+        pdf = pipeline.run_notes(media, work, backend,
                                  ex.cancel_event, ex.log, on_stage, skip=skip)
-        pipeline.record_stage(work, job["media_path"], params, 7)
+        pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
     if params.get("summarize"):
         transcript = pipeline.transcript_from_asr(work)
@@ -206,7 +207,7 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
             if fb is not None:
                 llm_cfg = fb
                 ex.log(f"未配置客户端云端密钥且本地大模型未运行，自动复用仓库文本模型（{llm_cfg.get('model')}）")
-    out = Path(params["work_dir"]) if params.get("work_dir") else (Path(cfgmod.outputs_dir(cfg)) / job["id"])
+    out = cfgmod.project_path(params["work_dir"]) if params.get("work_dir") else (Path(cfgmod.outputs_dir(cfg)) / job["id"])
     out.mkdir(parents=True, exist_ok=True)
     lang = params.get("language") or "auto"
     style = params.get("style") or "course"
@@ -218,7 +219,7 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
     tj = out / "transcript.json"
     if transcript is None and not (tj.exists() and tj.stat().st_size > 2):
         # 优先复用输出目录或视频所在讲次目录已有的 asr.json，避免重复转写
-        media_dir = Path(job["media_path"]).parent
+        media_dir = cfgmod.project_path(job["media_path"]).parent
         for cand_dir in (out, media_dir):
             reused = pipeline.transcript_from_asr(cand_dir)
             if reused is not None:
@@ -233,7 +234,7 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
     else:
         if not (wav.exists() and wav.stat().st_size > 44):
             ex.stage("extracting")
-            transcribe.extract_audio(job["media_path"], wav, on_log=ex.log)
+            transcribe.extract_audio(str(cfgmod.project_path(job["media_path"])), wav, on_log=ex.log)
         ex.beat(stage="extracting", progress=1.0)
         ex.stage("transcribing", 0.0)
         try:

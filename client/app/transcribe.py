@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 import wave
 from typing import Callable
 
-from .config import ROOT
+from .config import ROOT, project_path
 from .utils import find_local_models, resolve_model_path
 
 REPO_ROOT = ROOT.parent
@@ -44,7 +44,7 @@ def _find_bin(name: str, env_key: str) -> str:
     cands: list[str] = []
     env_val = os.environ.get(env_key, "").strip()
     if env_val:
-        cands.append(env_val)
+        cands.extend([str(project_path(env_val)), env_val])
     cands.extend([
         str(ROOT / "bin" / exe),
         str(REPO_ROOT / "bin" / exe),
@@ -54,9 +54,9 @@ def _find_bin(name: str, env_key: str) -> str:
         cands.append(which)
     cands.extend([
         str(Path.home() / ".local" / "bin" / exe),
-        f"/usr/local/bin/{name}",
-        f"/usr/bin/{name}",
     ])
+    if os.name != "nt":
+        cands.extend([f"/usr/local/bin/{name}", f"/usr/bin/{name}"])
     for cand in cands:
         p = Path(cand)
         if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
@@ -80,12 +80,37 @@ def _find_ffprobe() -> str:
     return ffprobe
 
 
+def _run_media_tool(tool: str, executable: str, args: list[str],
+                    paths: dict[int, Path], *, timeout: float | None = None):
+    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace",
+               "timeout": timeout, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    try:
+        return subprocess.run([executable, *args], **options)
+    except OSError as exc:
+        if os.name != "nt" or (not isinstance(exc, FileNotFoundError)
+                              and getattr(exc, "winerror", None) not in (193, 216)):
+            raise
+        from .pipeline import _wsl_path, _wsl_prefix
+        prefix = _wsl_prefix(REPO_ROOT)
+        linux_args = list(args)
+        for index, path in paths.items():
+            linux_args[index] = _wsl_path(path.resolve(), prefix)
+        try:
+            result = subprocess.run([*prefix, tool, *linux_args], **options)
+        except FileNotFoundError as wsl_error:
+            raise RuntimeError(f"Windows 无可用的 {tool}，也找不到 WSL。请安装 Windows 版 FFmpeg。") from wsl_error
+        if result.returncode and ("Wsl/Service/" in result.stderr.replace("\0", "")):
+            raise RuntimeError(f"无法通过 WSL 运行 {tool}，请检查 Ubuntu 是否能正常启动。")
+        if result.returncode == 127 or (result.returncode and "execvpe(" + tool in result.stderr):
+            raise RuntimeError(f"Windows 与 WSL 均无可用的 {tool}，请安装 FFmpeg。")
+        return result
+
+
 def probe_duration(path: str) -> float | None:
     try:
-        out = subprocess.run(
-            [_find_ffprobe(), "-v", "error", "-show_entries", "format=duration",
-             "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True, timeout=60)
+        args = ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)]
+        out = _run_media_tool("ffprobe", _find_ffprobe(), args,
+                              {len(args) - 1: Path(path)}, timeout=60)
         return float(out.stdout.strip())
     except Exception:
         return None
@@ -98,11 +123,11 @@ def extract_audio(media: str, out_wav: Path, on_log=lambda m: None) -> None:
     ffmpeg = _find_ffmpeg()
     with TemporaryDirectory(dir=out_wav.parent) as tmp:
         staged = Path(tmp) / "audio.wav"
-        cmd = [ffmpeg, "-nostdin", "-y", "-i", str(media), "-vn", "-sn", "-dn",
-               "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
-               "-loglevel", "error", str(staged)]
+        args = ["-nostdin", "-y", "-i", str(media), "-vn", "-sn", "-dn",
+                "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+                "-loglevel", "error", str(staged)]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = _run_media_tool("ffmpeg", ffmpeg, args, {3: Path(media), len(args) - 1: staged})
         except FileNotFoundError as exc:
             raise RuntimeError(f"未找到 ffmpeg（尝试执行 {ffmpeg}），请安装 ffmpeg 或设置 LECTURE_FFMPEG") from exc
         if result.returncode:

@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .config import project_path, project_reference
+
 from app import reader as readermod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -67,8 +69,10 @@ def _win_to_wsl(p: Path) -> str:
 def _find_ffmpeg() -> str | None:
     """按优先级定位本机 ffmpeg：环境变量 → 客户端便携版 → 系统 PATH → ~/.local/bin。"""
     explicit = os.environ.get("LECTURE_FFMPEG", "").strip()
-    if explicit and Path(explicit).is_file():
-        return explicit
+    if explicit:
+        for candidate in (project_path(explicit), Path(explicit)):
+            if candidate.is_file():
+                return str(candidate)
     portable_names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg",)
     for name in portable_names:
         for base in (REPO_ROOT / "client" / "bin", REPO_ROOT / "bin"):
@@ -342,7 +346,7 @@ def is_media_cached_or_native(src: Path) -> bool:
 def vault_root() -> Path:
     raw = os.environ.get("LECTURE_VAULT_DIR", "").strip()
     if raw:
-        return Path(raw).expanduser().resolve()
+        return project_path(raw).resolve()
     return (REPO_ROOT / "data").resolve()
 
 
@@ -385,8 +389,8 @@ def _source(value: Any, extensions: tuple[str, ...]) -> Path | None:
     if not isinstance(value, str) or not value.strip():
         return None
     try:
-        path = Path(value).expanduser()
-        if not path.is_absolute() or path.suffix.lower() not in extensions:
+        path = project_path(value)
+        if path.suffix.lower() not in extensions:
             return None
         return path.resolve() if path.is_file() and path.stat().st_size > 0 else None
     except OSError:
@@ -413,8 +417,8 @@ def link_lecture(title: str, pdf: str, video: str | None = None) -> str:
     entry.mkdir(parents=True)
     manifest = entry / _LINK_FILE
     pending = entry / ".lecture-link.tmp"
-    pending.write_text(json.dumps({"title": name, "pdf": str(pdf_path),
-                                  "video": str(video_path) if video_path else ""},
+    pending.write_text(json.dumps({"title": name, "pdf": project_reference(pdf_path),
+                                  "video": project_reference(video_path) if video_path else ""},
                                  ensure_ascii=False), encoding="utf-8")
     pending.replace(manifest)
     return _encode_id(entry.relative_to(root).as_posix())
@@ -485,7 +489,7 @@ def list_course_dirs(root: Path | None = None) -> list[dict[str, Any]]:
             "label": f"课程 {child.name}" if child.name.isdigit() else child.name,
             "lecture_count": len(sub_nums),
             "next_no": next_no,
-            "path": str(child),
+            "path": project_reference(child),
         })
     return out
 
@@ -502,7 +506,7 @@ def create_course_dir(course_name: str, root: Path | None = None) -> dict[str, A
         "label": f"课程 {safe}" if safe.isdigit() else safe,
         "lecture_count": len(sub_nums),
         "next_no": (max(sub_nums) + 1) if sub_nums else 1,
-        "path": str(cdir),
+        "path": project_reference(cdir),
     }
 
 

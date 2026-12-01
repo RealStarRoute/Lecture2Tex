@@ -2064,8 +2064,12 @@ def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
 
 
 def write_board_manifest(out: Path, video: str, rows: list[dict]) -> None:
+    try:
+        video_ref = Path(os.path.relpath(video, out)).as_posix()
+    except ValueError:  # Windows 文件位于不同卷
+        video_ref = str(Path(video).absolute())
     (out / "boards.json").write_text(json.dumps(
-        {"video": video, "boards": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
+        {"video": video_ref, "boards": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 if __name__ == "__main__":

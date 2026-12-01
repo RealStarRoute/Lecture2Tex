@@ -177,7 +177,7 @@ python steps/03_ocr/board_eval.py data/test/big_math_object/run_v1
 `board_eval.py` writes `<outdir>_review/` with `*_pair.png` side-by-side
 images and a `summary.md` table (balanced / truncated / compile per region).
 If `tectonic` is not on `PATH`, pass its executable explicitly, for example
-`--tectonic /home/lenovo/bin/tectonic` inside WSL, or set the `TECTONIC`
+`--tectonic "$HOME/bin/tectonic"` inside WSL, or set the `TECTONIC`
 environment variable. A missing executable now produces a short actionable
 error instead of aborting with a Python traceback.
 

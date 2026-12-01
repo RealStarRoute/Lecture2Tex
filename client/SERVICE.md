@@ -251,7 +251,7 @@ cp config.example.json config.json   # 编辑 api_key（智谱 open.bigmodel.cn 
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `asr.model` | faster-whisper-large-v3 | 本地 HF 缓存中的模型名或目录绝对路径 |
+| `asr.model` | faster-whisper-large-v3 | 本地 HF 缓存中的模型名或模型目录（相对于仓库根目录） |
 | `asr.device` | auto | auto / cuda / cpu |
 | `asr.vad_filter` | true | VAD 静音过滤（长视频明显提速） |
 | `asr.initial_prompt` | "" | 热词提示，帮助识别专有名词 |
@@ -290,7 +290,7 @@ client/
 ## 常见问题
 
 - **未找到模型**：模型需在 `~/.cache/huggingface/hub` 中（如 `models--Systran--faster-whisper-large-v3`），
-  或在设置里填模型目录的绝对路径。
+  或在设置里填模型目录相对于仓库根目录的路径。
 - **GPU 转写失败自动回退 CPU**：`run.sh` 已自动注入 pip `nvidia-*` 包的库路径；
   若仍失败（如驱动问题），任务会继续用 CPU 完成但速度慢很多。
 - **GLM 401**：API Key 错误；在设置里重新粘贴并测试。

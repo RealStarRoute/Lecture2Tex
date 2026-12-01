@@ -106,7 +106,7 @@ def _user_dirs() -> list[dict]:
 
 
 def api_browse(cfg: dict, raw_path: str) -> dict:
-    path = Path(raw_path or Path.home()).expanduser()
+    path = cfgmod.project_path(raw_path or Path.home())
     if not path.exists():
         raise FileNotFoundError(f"路径不存在: {path}")
     if path.is_file():
@@ -128,7 +128,8 @@ def api_browse(cfg: dict, raw_path: str) -> dict:
             dirs.append({"name": e.name, "mtime": st.st_mtime})
         else:
             files.append({"name": e.name, "size": st.st_size,
-                          "mtime": st.st_mtime, "media": is_media_file(e.name)})
+                          "mtime": st.st_mtime, "media": is_media_file(e.name),
+                          "path": cfgmod.project_reference(e)})
     return {"path": str(path), "parent": str(path.parent) if path.parent != path else "",
             "home": str(Path.home()), "dirs": dirs, "files": files,
             "special": _user_dirs()}
@@ -201,7 +202,7 @@ def _job_dirs(cfg: dict, jid: str, params: dict) -> tuple[Path, Path]:
     """返回任务的 (out_dir, work_dir)；若指定了 data/<课程>/<讲次> 则两者合一原地落盘。"""
     wd = (params.get("work_dir") or "").strip()
     if wd:
-        p = Path(wd)
+        p = cfgmod.project_path(wd)
         return p, p
     base = cfgmod.outputs_dir(cfg) / jid
     return base, base / "work"
@@ -227,7 +228,7 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     d = {
         "id": row["id"], "title": row.get("title") or params.get("title") or row["id"],
         "category": params.get("category") or "",
-        "media_path": row.get("media_path") or "",
+        "media_path": cfgmod.project_reference(row.get("media_path") or ""),
         "status": status, "stage": stage, "stage_label": labels.get(stage, stage),
         "progress": round(float(row.get("progress") or 0), 4),
         "eta": round(float(row.get("eta") or 0)) if status == "running" else 0,
@@ -235,9 +236,10 @@ def _queue_view(row: dict, full: bool = False) -> dict:
         "created": row.get("created_at") or 0,
         "started": row.get("started_at") or 0,
         "finished": row.get("finished_at") or 0,
-        "params": {k: v for k, v in params.items() if k != "title"},
-        "out_dir": str(out),
-        "work_dir": str(work),
+        "params": {k: cfgmod.project_reference(v or "") if k == "work_dir" else v
+                   for k, v in params.items() if k != "title"},
+        "out_dir": cfgmod.project_reference(out),
+        "work_dir": cfgmod.project_reference(work),
         "pipeline_step": row.get("pipeline_step") or "",
         "attempt": row.get("attempt") or 1,
     }
@@ -395,7 +397,7 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         handler._json(payload)
         return True
     if action == "media" and method == "GET":
-        mp = Path(row.get("media_path") or "")
+        mp = cfgmod.project_path(row.get("media_path") or "")
         if not mp.is_file():
             handler._json({"error": "源视频不存在"}, 404)
             return True
@@ -853,12 +855,14 @@ class Handler(BaseHTTPRequestHandler):
                             ldir, cname, no = vaultmod.allocate_lecture_dir(raw_course)
                             ext = Path(orig_name).suffix.lower() or ".mp4"
                             return ldir / f"{no}{ext}", {
-                                "course": cname, "lecture_no": no, "work_dir": str(ldir),
+                                "course": cname, "lecture_no": no, "work_dir": cfgmod.project_reference(ldir),
                             }
                         allocator = _alloc_chunk
                     info = uploadmod.save_chunk(self, cfgmod.uploads_dir(cfg),
                                                 cfgmod.upload_max_bytes(cfg), username,
                                                 final_allocator=allocator)
+                    if info.get("path"):
+                        info["path"] = cfgmod.project_reference(info["path"])
                     return self._json(info)
                 except ValueError as e:
                     self.close_connection = True
@@ -883,12 +887,14 @@ class Handler(BaseHTTPRequestHandler):
                             ldir, cname, no = vaultmod.allocate_lecture_dir(raw_course)
                             ext = Path(orig_name).suffix.lower() or ".mp4"
                             return ldir / f"{no}{ext}", {
-                                "course": cname, "lecture_no": no, "work_dir": str(ldir),
+                                "course": cname, "lecture_no": no, "work_dir": cfgmod.project_reference(ldir),
                             }
                         allocator = _alloc_stream
                     info = uploadmod.save_stream(self, cfgmod.uploads_dir(cfg),
                                                  cfgmod.upload_max_bytes(cfg),
                                                  final_allocator=allocator)
+                    if info.get("path"):
+                        info["path"] = cfgmod.project_reference(info["path"])
                     return self._json(info)
                 except ValueError as e:
                     self.close_connection = True
@@ -914,8 +920,8 @@ class Handler(BaseHTTPRequestHandler):
                     media = (body.get("path") or "").strip()
                     if not media:
                         return self._json({"error": "缺少视频路径"}, 400)
-                    media = str(Path(media).expanduser())
-                    if not Path(media).exists():
+                    media = str(cfgmod.project_path(media))
+                    if not Path(media).is_file():
                         return self._json({"error": f"文件不存在: {media}"}, 400)
                     if not is_media_file(media):
                         return self._json({"error": "不是支持的音视频格式"}, 400)
@@ -959,7 +965,7 @@ class Handler(BaseHTTPRequestHandler):
                         "title": body.get("title") or (f"{req_course} · 第 {Path(work_dir).name} 讲" if work_dir and Path(work_dir).name.isdigit() and req_course else Path(media).stem),
                         "category": (body.get("category") or req_course).strip(),
                         "course": req_course,
-                        "work_dir": work_dir,
+                        "work_dir": cfgmod.project_reference(work_dir),
                         "extra_request": (body.get("extra_request") or "").strip(),
                     }
                     if mode == "summary":
@@ -967,11 +973,12 @@ class Handler(BaseHTTPRequestHandler):
                     if _queue_enabled():
                         conn = _qconn()
                         try:
+                            media_ref = cfgmod.project_reference(media)
                             up = storemod.register_upload(
-                                conn, username, Path(media).name, media,
+                                conn, username, Path(media).name, media_ref,
                                 Path(media).stat().st_size)
                             jid, how = storemod.create_job(
-                                conn, username, media, params, upload_id=up,
+                                conn, username, media_ref, params, upload_id=up,
                                 idem_key=self.headers.get("Idempotency-Key"),
                                 title=params["title"])
                             row = storemod.get_job(conn, username, jid)

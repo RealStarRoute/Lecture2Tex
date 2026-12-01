@@ -83,6 +83,8 @@ class WorkersTest(unittest.TestCase):
         res = {}
         for s in stems:
             doc = json.loads((out / f"{s}.board_ocr.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc["image"], f"../imgs/{s}.png")
+            self.assertEqual(doc["overlay"], f"{s}.regions.png")
             res[s] = "".join(str(r.get("text", "")) for r in doc["regions"])
         return res
 

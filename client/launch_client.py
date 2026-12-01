@@ -89,7 +89,9 @@ def main(argv: list[str] | None = None) -> int:
             print("缺少 pywebview，请运行 client/setup_client.bat。", file=sys.stderr)
             return 2
 
-    vault = Path(args.vault).expanduser().resolve()
+    from app.config import project_path
+
+    vault = project_path(args.vault).resolve()
     env = dict(os.environ, LECTURE_LOCAL_CLIENT="1", LECTURE_VAULT_DIR=str(vault),
                WEBUI_QUEUE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1")
     runtime = Path(env.get("LOCALAPPDATA") or Path.home()) / "lecture2tex-webui"

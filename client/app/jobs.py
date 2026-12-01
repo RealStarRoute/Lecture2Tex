@@ -54,13 +54,14 @@ class Job:
 
     def to_dict(self, brief=False):
         d = {
-            "id": self.id, "title": self.title, "category": self.category, "media_path": self.media_path,
+            "id": self.id, "title": self.title, "category": self.category,
+            "media_path": cfgmod.project_reference(self.media_path),
             "status": self.status, "stage": self.stage, "stage_label": STAGE_LABEL.get(self.stage, self.stage),
             "progress": round(self.progress, 4),
             "eta": round(self.eta) if self.status == "running" and self.eta > 0 else 0, "error": self.error,
             "created": self.created, "started": self.started, "finished": self.finished,
             "params": {k: v for k, v in self.params.items() if k != "title"},
-            "out_dir": str(self.out_dir),
+            "out_dir": cfgmod.project_reference(self.out_dir),
         }
         if not brief:
             d["files"] = {f: (self.out_dir / f).exists() for f in _F}
@@ -120,7 +121,8 @@ class JobManager:
         try:
             items = json.loads(self._state_path.read_text(encoding="utf-8"))
             for it in items:
-                j = Job(it["id"], it["media_path"], it.get("params", {}), Path(it["out_dir"]))
+                j = Job(it["id"], str(cfgmod.project_path(it["media_path"])),
+                        it.get("params", {}), cfgmod.project_path(it["out_dir"]))
                 j.created = it.get("created", time.time())
                 if it.get("status") in ("running", "queued"):
                     j.status = "error"
@@ -148,8 +150,8 @@ class JobManager:
             for jid in reversed(self.order):
                 j = self.jobs[jid]
                 items.append({
-                    "id": j.id, "media_path": j.media_path, "params": j.params,
-                    "out_dir": str(j.out_dir), "status": j.status, "stage": j.stage,
+                    "id": j.id, "media_path": cfgmod.project_reference(j.media_path), "params": j.params,
+                    "out_dir": cfgmod.project_reference(j.out_dir), "status": j.status, "stage": j.stage,
                     "error": j.error, "created": j.created, "started": j.started,
                     "finished": j.finished,
                 })

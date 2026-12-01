@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 from http.server import ThreadingHTTPServer
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -293,6 +294,44 @@ class QueueServerTest(unittest.TestCase):
         st, out = self._req("POST", f"/api/jobs/{jid}/cancel")
         self.assertEqual(st, 200)
         self.assertTrue(out["ok"])
+
+    def test_project_relative_job_is_persisted_and_serves_media(self):
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td).resolve()
+            relative = "data/世界电影史/1/1.ts"
+            media = project / relative
+            media.parent.mkdir(parents=True)
+            media.write_bytes(b"video fixture")
+            with mock.patch.object(server.cfgmod, "PROJECT_ROOT", project), \
+                    mock.patch.dict(os.environ, {"LECTURE_VAULT_DIR": "data"}):
+                status, listing = self._req("GET", f"/api/browse?path={quote(relative)}")
+                self.assertEqual(status, 200, listing)
+                self.assertEqual(listing["files"][0]["path"], relative)
+                # Relative paths work for new submissions and old absolute paths
+                # are normalized on submission.
+                for reference in (relative, str(media)):
+                    status, result = self._req("POST", "/api/jobs", {
+                        "path": reference, "mode": "summary"})
+                    self.assertEqual(status, 202, result)
+                    jid = result["job"]["id"]
+                    conn = store.connect(self.db)
+                    try:
+                        row = store.get_job(conn, "queueuser", jid)
+                    finally:
+                        conn.close()
+                    self.assertEqual(row["media_path"], relative)
+                    self.assertEqual(store.params_of(row)["work_dir"], "data/世界电影史/1")
+                    self.assertEqual(result["job"]["work_dir"], "data/世界电影史/1")
+
+                    media_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                    try:
+                        media_conn.request("GET", f"/api/jobs/{jid}/media",
+                                           headers={"Cookie": self.cookie})
+                        response = media_conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.read(), b"video fixture")
+                    finally:
+                        media_conn.close()
 
     def test_other_user_cannot_see_or_open_job(self):
         st, out = self._req("POST", "/api/jobs", {
