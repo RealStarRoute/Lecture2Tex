@@ -502,3 +502,105 @@ class ClassroomSplitTest(unittest.TestCase):
         self.assertEqual(out[0]["rect"], [336, 44, 628, 144])
         self.assertEqual(out[1]["rect"], [336, 148, 628, 248])
         self.assertEqual([x["roi"] for x in out], [0, 1])
+
+
+class PipAndHybridLayoutTest(unittest.TestCase):
+    """画中画 PiP PPT 检测/抹除、PPT/教室逐帧分流、双黑板拆分与降下银幕剔除。"""
+
+    def test_detect_pip_corner_and_erase_preserves_below_content(self):
+        H, W = 540, 960
+        img = np.full((H, W, 3), 240, np.uint8)
+        # 右上角悬浮现场小窗 [720, 0, 960, 136]
+        img[:136, 720:] = (45, 70, 50)
+        # 小窗正下方的 PPT 公式像素（绝不能被裁掉）
+        img[180:210, 760:860] = (20, 20, 20)
+        pip = B.detect_pip_corner([img, img.copy()])
+        self.assertIsNotNone(pip)
+        self.assertAlmostEqual(pip[0], 720, delta=3)
+        self.assertEqual(pip[1], 0)
+        self.assertEqual(pip[2], W)
+        self.assertAlmostEqual(pip[3], 136, delta=3)
+
+        cleaned = B.erase_pip_region(img, pip)
+        # 小窗区域已被周围浅色 PPT 背景色抹除
+        self.assertGreater(float(cleaned[50:100, 760:900].mean()), 220.0)
+        # 小窗正下方的公式内容完整保留
+        self.assertLess(float(cleaned[185:205, 770:850].mean()), 40.0)
+
+        # 全高右侧分栏（如信物）不应被误判为角落画中画 PiP
+        sidebar = np.full((H, W, 3), 240, np.uint8)
+        sidebar[:, 720:] = (30, 30, 30)
+        sidebar[:136, 720:] = (80, 90, 80)
+        self.assertIsNone(B.detect_pip_corner([sidebar, sidebar.copy()]))
+
+    def test_paginate_pip_video_separates_ppt_and_excludes_screen_down(self):
+        # 构造 90 帧合成课：
+        # 0..29s: 教室银幕降下（左半亮白银幕 g=210，右半绿黑板 g=75 有字）
+        # 30..59s: PPT 直接展示（主画面 g=230 有暗字，右上角 PiP g=80 闪烁）
+        # 60..89s: 教室银幕升起（左半绿黑板 g=75 有字，右半绿黑板 g=75 有字）
+        n, gh, gw = 90, 135, 240
+        W, H = 1920, 1080
+        gray = np.full((n, gh, gw), 120, np.uint8)
+        ink = np.zeros((n, gh, gw), np.uint8)
+        dark = np.zeros((n, gh, gw), np.uint8)
+        occ = np.zeros((n, gh, gw), np.uint8)
+        nb = np.full((n, gh, gw), 16, np.uint8)
+
+        # 教室黑板带 y in [20..65]，左板 x in [2..118]，中缝 [118..122]，右板 [122..238]
+        # 0..29s: 左银幕亮白，右黑板露出
+        gray[:30, 20:65, 2:118] = 210
+        gray[:30, 20:65, 122:238] = 75
+        nb[:30, 20:65, 122:238] = 0
+        ink[:30, 30:55, 135:210] = B.INK_STRONG
+
+        # 30..59s: 全屏 PPT + 右上角 PiP [180..240, 0..34]
+        gray[30:60, :, :] = 230
+        gray[30:60, :34, 180:] = 70
+        dark[30:60, 40:100, 30:170] = B.INK_STRONG
+        # PiP 内人走动（不应干扰 PPT 稳定分页）
+        for i in range(30, 60):
+            dark[i, 5:30, 185 + (i % 10):230] = B.INK_STRONG
+
+        # 60..89s: 银幕升起，左右双绿黑板都露出
+        gray[60:, 20:65, 2:118] = 75
+        gray[60:, 20:65, 122:238] = 75
+        nb[60:, 20:65, 2:118] = 0
+        nb[60:, 20:65, 122:238] = 0
+        ink[60:, 30:55, 20:100] = B.INK_STRONG
+        ink[60:, 30:55, 140:220] = B.INK_STRONG
+
+        # colp 覆盖整宽黑板 ROI [8, 80, 952, 260] (960 坐标宽 944)，中缝在 472..488
+        colp = np.zeros((n, 944), np.float32)
+        colp[:, 464:480] = 0.95
+        colp[:30, :464] = 0.95  # 银幕降下时左半也是非黑板
+
+        cal = {
+            "size": [W, H],
+            "rois": [[16, 160, 1904, 520]],
+            "med": [80.0, 115.0, 130.0],
+            "mad": [10.0, 5.0, 5.0],
+            "has_ppt": True,
+            "ppt_layout": "pip",
+            "pip_box": [1440, 0, 1920, 272],
+            "has_blackboard": True,
+        }
+        sc = {
+            "t": np.arange(n, dtype=np.float32),
+            "gray": gray, "ink": ink, "dark": dark, "occ": occ, "nb": nb,
+            "gmean": np.full((n, 1), 100.0, np.float32),
+            "colp": [colp],
+        }
+        pages = B.paginate(cal, sc)
+        ppt_pages = [p for p in pages if p.get("mode") == "ppt"]
+        cls_pages = [p for p in pages if p.get("mode") == "classroom"]
+        self.assertEqual(len(ppt_pages), 1)
+        self.assertEqual(ppt_pages[0]["pip_box"], [1440, 0, 1920, 272])
+        # 0..29s 时左银幕被排除，只出右黑板（x0 >= 460）；60..89s 左/右双板都出
+        early_cls = [p for p in cls_pages if p["t1"] < 35]
+        self.assertEqual(len(early_cls), 1)
+        self.assertGreaterEqual(early_cls[0]["rect"][0], 460)
+        late_cls = [p for p in cls_pages if p["t0"] >= 55]
+        self.assertEqual(len(late_cls), 2)
+        # 宽扁横板不应被纵向腰斩
+        for p in late_cls:
+            self.assertGreaterEqual(p["rect"][3] - p["rect"][1], 140)

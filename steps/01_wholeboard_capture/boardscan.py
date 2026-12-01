@@ -43,8 +43,136 @@ EDGE_SEGS = 8
 
 
 # ───────────────────────────────────────────────────────────── 1. 校准
-def calibrate(video: str, det, k: int = 12) -> dict | None:
-    """检测器在 k 帧上投票 → 板面颜色（Lab 中位数/MAD）+ ROI 矩形（原图坐标）。"""
+def _is_sidebar_ppt_frame(gray: np.ndarray) -> tuple[bool, int | None]:
+    """检测「左 PPT + 右全高深色栏目」布局（如信物录播），返回 (是否分栏PPT, 分界列 x)。"""
+    H, W = gray.shape[:2]
+    col = gray.mean(axis=0).astype(np.float32)
+    bx0, bx1 = int(W * 0.60), int(W * 0.85)
+    best_drop, best_bx = -1e9, None
+    best_right = 255.0
+    for bx in range(bx0, bx1):
+        left = float(col[max(0, bx - 5):bx].mean())
+        right = float(col[bx:].mean())
+        drop = left - right
+        if drop > best_drop:
+            best_drop, best_bx, best_right = drop, bx, right
+    return (best_drop > 70.0 and best_right < 120.0), best_bx
+
+
+def _is_real_blackboard_det(b, gray: np.ndarray, H: int, W: int) -> bool:
+    """判断检测框是否为真正的教室黑板（排除投影亮银幕与画中画小窗里的迷你黑板）。"""
+    if getattr(b, "label", None) != "blackboard":
+        return False
+    x0, y0, x1, y1 = [int(v) for v in b.bbox]
+    x0, x1 = max(0, x0), min(W, x1)
+    y0, y1 = max(0, y0), min(H, y1)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    area_frac = ((x1 - x0) * (y1 - y0)) / max(1, H * W)
+    if area_frac < 0.03:
+        return False
+    sub = gray[y0:y1, x0:x1]
+    if not sub.size:
+        return False
+    # 降下的亮白银幕有时会被低置信度误标为 blackboard（实测 gray≈157+），用中位亮度剔除
+    return float(np.median(sub)) <= 145.0
+
+
+def detect_pip_corner(frames: list[np.ndarray]) -> list[int] | None:
+    """在全屏 PPT 抽样帧中定位角落悬浮的现场摄像头画中画矩形 [x0, y0, x1, y1]（原图坐标）。
+
+    利用画中画窗口与 PPT 画面之间锐利的 L 形直边梯度（横边 + 竖边均强，且竖边在窗口底/顶
+    结束而不贯穿整幅画面），同时支持四角任意位置，零硬编码坐标。
+    """
+    if not frames:
+        return None
+    H, W = frames[0].shape[:2]
+    if H < 64 or W < 64:
+        return None
+    grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32) for f in frames]
+    gx_m = np.median([np.abs(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)) for g in grays], axis=0)
+    gy_m = np.median([np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)) for g in grays], axis=0)
+
+    corners = [
+        ("top_right",    int(W * 0.60), int(W * 0.86), int(H * 0.14), int(H * 0.42)),
+        ("top_left",     int(W * 0.14), int(W * 0.40), int(H * 0.14), int(H * 0.42)),
+        ("bottom_right", int(W * 0.60), int(W * 0.86), int(H * 0.58), int(H * 0.86)),
+        ("bottom_left",  int(W * 0.14), int(W * 0.40), int(H * 0.58), int(H * 0.86)),
+    ]
+    best: tuple[float, list[int]] | None = None
+    for name, x_lo, x_hi, y_lo, y_hi in corners:
+        if x_hi <= x_lo + 4 or y_hi <= y_lo + 4:
+            continue
+        is_right = "right" in name
+        is_top = "top" in name
+        if is_top:
+            v_prof = gx_m[:y_hi, x_lo:x_hi].mean(axis=0)
+            bx = x_lo + int(np.argmax(v_prof))
+            h_slice = gy_m[y_lo:y_hi, bx:] if is_right else gy_m[y_lo:y_hi, :bx]
+            by = y_lo + int(np.argmax(h_slice.mean(axis=1)))
+            bx = x_lo + int(np.argmax(gx_m[:by, x_lo:x_hi].mean(axis=0)))
+            v_sc = float(gx_m[:by, bx].mean())
+            h_sc = float((gy_m[by, bx:] if is_right else gy_m[by, :bx]).mean())
+            c_y0, c_y1 = min(H - 1, by + max(10, int(H * 0.02))), min(H, by + int(H * 0.35))
+            box = [bx, 0, W, by] if is_right else [0, 0, bx, by]
+        else:
+            v_prof = gx_m[y_lo:, x_lo:x_hi].mean(axis=0)
+            bx = x_lo + int(np.argmax(v_prof))
+            h_slice = gy_m[y_lo:y_hi, bx:] if is_right else gy_m[y_lo:y_hi, :bx]
+            by = y_lo + int(np.argmax(h_slice.mean(axis=1)))
+            bx = x_lo + int(np.argmax(gx_m[by:, x_lo:x_hi].mean(axis=0)))
+            v_sc = float(gx_m[by:, bx].mean())
+            h_sc = float((gy_m[by, bx:] if is_right else gy_m[by, :bx]).mean())
+            c_y0, c_y1 = max(0, by - int(H * 0.35)), max(1, by - max(10, int(H * 0.02)))
+            box = [bx, by, W, H] if is_right else [0, by, bx, H]
+        v_cont = float(gx_m[c_y0:c_y1, max(0, bx - 2):min(W, bx + 3)].max(axis=1).mean()) if c_y1 > c_y0 else 0.0
+        sc = min(v_sc, h_sc)
+        # 必须是局部角落悬浮窗：L 形两边都清晰，且竖边在窗口结束处明显衰减（排除全高侧边栏与左侧缩略图栏）
+        if sc > 80.0 and v_cont < 0.50 * v_sc:
+            if best is None or sc > best[0]:
+                best = (sc, [int(v) for v in box])
+    return best[1] if best is not None else None
+
+
+def erase_pip_region(img: np.ndarray, pip_box: list[int] | None,
+                     crop_origin: tuple[int, int] = (0, 0), pad: int = 4) -> np.ndarray:
+    """在 PPT 结果图上无缝抹除现场摄像头画中画区域（保留其正下方的 PPT 内容）。"""
+    if pip_box is None or img is None or img.size == 0:
+        return img
+    H, W = img.shape[:2]
+    ox, oy = crop_origin
+    x0 = max(0, int(pip_box[0]) - ox - pad)
+    y0 = max(0, int(pip_box[1]) - oy - pad)
+    x1 = min(W, int(pip_box[2]) - ox + pad)
+    y1 = min(H, int(pip_box[3]) - oy + pad)
+    if x1 <= x0 or y1 <= y0:
+        return img
+    # 采样紧邻小窗外侧一圈的 PPT 背景色（中位数），避免生硬黑/白块
+    ring = 14
+    samples = []
+    if y1 < H:
+        samples.append(img[y1:min(H, y1 + ring), x0:x1].reshape(-1, 3))
+    if y0 > 0:
+        samples.append(img[max(0, y0 - ring):y0, x0:x1].reshape(-1, 3))
+    if x0 > 0:
+        samples.append(img[y0:y1, max(0, x0 - ring):x0].reshape(-1, 3))
+    if x1 < W:
+        samples.append(img[y0:y1, x1:min(W, x1 + ring)].reshape(-1, 3))
+    if samples:
+        bg = np.median(np.concatenate(samples, axis=0), axis=0).astype(np.uint8)
+    else:
+        bg = np.array([255, 255, 255], dtype=np.uint8)
+    out = img.copy()
+    out[y0:y1, x0:x1] = bg
+    return out
+
+
+def calibrate(video: str, det, k: int = 24) -> dict | None:
+    """两阶段视频画像校准：
+    1. 先判断视频是否含 PPT（纯黑板 / 左右分栏 PPT / 画中画 PiP PPT）；
+    2. 对画中画 PPT 定位现场小窗矩形；
+    3. 对黑板区域严格排除亮银幕与底部同学/小窗，学习纯净板面 Lab 颜色与黑板 ROI。
+    """
     cap = cv2.VideoCapture(video)
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = float(cap.get(cv2.CAP_PROP_FPS))
@@ -58,24 +186,107 @@ def calibrate(video: str, det, k: int = 12) -> dict | None:
     if not frames:
         raise SystemExit("校准失败：无法读取视频帧")
     H, W = frames[0].shape[:2]
-    votes = np.zeros((H, W), np.int32)
-    pix = []
+
+    all_votes = np.zeros((H, W), np.int32)
+    bb_votes = np.zeros((H, W), np.int32)
+    all_pix: list[np.ndarray] = []
+    bb_pix: list[np.ndarray] = []
+    sidebar_frames: list[np.ndarray] = []
+    pip_ppt_frames: list[np.ndarray] = []
+    bb_frame_count = 0
+
     for f in frames:
-        m = np.zeros((H, W), bool)
+        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+        is_sb, _ = _is_sidebar_ppt_frame(g)
+        if is_sb:
+            sidebar_frames.append(f)
+
+        m_all = np.zeros((H, W), bool)
+        m_bb = np.zeros((H, W), bool)
         per = np.zeros((H, W), bool)
+        has_real_bb = False
         for b in det.detect(f):
             if b.is_board:
-                m |= b.mask
+                m_all |= b.mask
+                if _is_real_blackboard_det(b, g, H, W):
+                    m_bb |= b.mask
+                    has_real_bb = True
             elif b.label == "person":
                 per |= b.mask
-        votes += m
-        m &= ~(cv2.dilate(per.astype(np.uint8), np.ones((31, 31), np.uint8)) > 0)
-        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+        all_votes += m_all
+        if has_real_bb:
+            bb_frame_count += 1
+            # 排除黑板框内可能混入的亮银幕像素（gray > 155）
+            m_bb &= (g <= 155)
+            bb_votes += m_bb
+        elif not is_sb and float((g > 175).mean()) >= 0.40:
+            pip_ppt_frames.append(f)
+
+        per_d = cv2.dilate(per.astype(np.uint8), np.ones((31, 31), np.uint8)) > 0
         th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8))
         lab = cv2.cvtColor(f, cv2.COLOR_BGR2LAB)
-        sel = lab[m & (th < 12)]
-        if len(sel):
-            pix.append(sel[::40])
+        sel_all = lab[m_all & ~per_d & (th < 12)]
+        if len(sel_all):
+            all_pix.append(sel_all[::40])
+        if has_real_bb:
+            sel_bb = lab[m_bb & ~per_d & (th < 12)]
+            if len(sel_bb):
+                bb_pix.append(sel_bb[::40])
+
+    def _rois_from_votes(v: np.ndarray, min_votes: int, min_area_frac: float) -> list[list[int]]:
+        nlab, _, st, _ = cv2.connectedComponentsWithStats((v >= min_votes).astype(np.uint8))
+        out_r = []
+        for idx in range(1, nlab):
+            x, y, w, h, a = st[idx]
+            if a > min_area_frac * H * W:
+                out_r.append([int(x), int(y), int(x + w), int(y + h)])
+        out_r.sort()
+        return out_r
+
+    # ── 分支 A：画中画 PiP PPT + 教室板书混合课（如高等代数/2、图 1）──
+    if len(sidebar_frames) < 2 and len(pip_ppt_frames) >= 1:
+        pip_box = detect_pip_corner(pip_ppt_frames)
+        min_bb_v = 2 if bb_frame_count >= 2 else 1
+        bb_rois = _rois_from_votes(bb_votes, min_bb_v, 0.03) if bb_frame_count else []
+        if bb_rois and bb_pix:
+            P = np.concatenate(bb_pix).astype(np.float32)
+            med = np.median(P, 0)
+            mad = np.median(np.abs(P - med), 0) * 1.4826
+            rois = bb_rois
+        else:
+            # 纯画中画 PPT 课（无教室黑板段）：ROI 设为全幅，板面色在非 PiP 区采样
+            rois = [[0, 0, W, H]]
+            mask_non_pip = np.ones((H, W), bool)
+            if pip_box is not None:
+                px0, py0, px1, py1 = pip_box
+                mask_non_pip[py0:py1, px0:px1] = False
+            ppt_pix = []
+            for f in pip_ppt_frames:
+                g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+                th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8))
+                lab = cv2.cvtColor(f, cv2.COLOR_BGR2LAB)
+                sel = lab[mask_non_pip & (th < 12)]
+                if len(sel):
+                    ppt_pix.append(sel[::80])
+            if ppt_pix:
+                P = np.concatenate(ppt_pix).astype(np.float32)
+                med = np.median(P, 0)
+                mad = np.median(np.abs(P - med), 0) * 1.4826
+            else:
+                med = np.array([220.0, 128.0, 128.0], np.float32)
+                mad = np.array([15.0, 5.0, 5.0], np.float32)
+        return {
+            "med": med.tolist(), "mad": mad.tolist(), "rois": rois, "size": [W, H],
+            "fps": fps, "n_frames": n,
+            "has_ppt": True, "ppt_layout": "pip", "pip_box": pip_box,
+            "has_blackboard": bool(bb_rois),
+        }
+
+    # ── 分支 B：左右分栏 PPT（如信物）或纯黑板/纯白板课 ──
+    use_pure_bb = (len(sidebar_frames) < 2) and (bb_frame_count >= 2) and bool(bb_pix)
+    votes = bb_votes if use_pure_bb else all_votes
+    pix = bb_pix if use_pure_bb else all_pix
+
     if not pix:
         if not votes.any():
             return None
@@ -83,13 +294,8 @@ def calibrate(video: str, det, k: int = 12) -> dict | None:
     P = np.concatenate(pix).astype(np.float32)
     med = np.median(P, 0)
     mad = np.median(np.abs(P - med), 0) * 1.4826
-    nlab, _, st, _ = cv2.connectedComponentsWithStats((votes >= 2).astype(np.uint8))
-    rois = []
-    for i in range(1, nlab):
-        x, y, w, h, a = st[i]
-        if a > 0.02 * H * W:
-            rois.append([int(x), int(y), int(x + w), int(y + h)])
-    rois.sort()
+    rois = _rois_from_votes(votes, 2, 0.02)
+
     # 列亮度断崖：PPT 录屏在画面约 75% 处左亮右暗（data/3 系列实测 drop>100）
     col = np.mean([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames], axis=0).mean(axis=0)
     bx0, bx1 = int(W * 0.60), int(W * 0.85)
@@ -138,8 +344,15 @@ def calibrate(video: str, det, k: int = 12) -> dict | None:
             kept = [r for r in rois if r[0] >= best_bx]
             rois = sorted([[0, 0, best_bx, H]] + kept)
             _recolour(best_bx)
-    return {"med": med.tolist(), "mad": mad.tolist(), "rois": rois, "size": [W, H],
-            "fps": fps, "n_frames": n}
+    has_ppt_sb = len(sidebar_frames) >= 2
+    return {
+        "med": med.tolist(), "mad": mad.tolist(), "rois": rois, "size": [W, H],
+        "fps": fps, "n_frames": n,
+        "has_ppt": has_ppt_sb,
+        "ppt_layout": ("sidebar" if has_ppt_sb else None),
+        "pip_box": None,
+        "has_blackboard": bool(bb_frame_count),
+    }
 
 
 # ───────────────────────────────────────────────────────────── 2. 粗扫
@@ -149,6 +362,7 @@ class Feat:
     def __init__(self, cal: dict, det=None):
         self.det = det
         self._lock = threading.Lock()
+        self.ppt_layout = cal.get("ppt_layout")
         W, H = cal["size"]
         self.s = WS / W
         self.hs = int(round(H * self.s))
@@ -196,7 +410,8 @@ class Feat:
 
     def __call__(self, frame: np.ndarray) -> dict:
         small, board, ink, blob, g, dark = self.masks(frame)
-        blob = blob | self.person(small)
+        per_m = self.person(small)
+        blob = blob | per_m
         nb = ~board
         sy = np.abs(cv2.Sobel(g, cv2.CV_16S, 0, 1, ksize=3))
         prof = []
@@ -220,8 +435,11 @@ class Feat:
         def pool_mean(m):
             return m[:H4, :W4].reshape(self.gh, GRID, self.gw, GRID).mean((1, 3)).astype(np.uint8)
         # 墨迹 = 亮的细笔画（话筒等暗的固定物不算）
+        # 画中画 PPT 混合课的 med/mad 按绿黑板标定，亮白 PPT 帧会被 ~board 全标成 blob；
+        # PPT 录屏帧上不存在真人遮挡，因此暗色文字网格（dark）不能被 ~blob 抹零。
+        dark_eff = dark if (self.ppt_layout == "pip" and float((g > 175).mean()) >= 0.40) else (dark & ~blob)
         gmean = [float(g[y0:y1, x0:x1].mean()) for x0, y0, x1, y1 in self.rois]
-        return {"prof": prof, "ink": pool(ink & ~blob), "dark": pool(dark & ~blob),
+        return {"prof": prof, "ink": pool(ink & ~blob), "dark": pool(dark_eff),
                 "occ": pool(blob), "nb": pool(nb), "gmean": gmean, "gray": pool_mean(g)}
 
 
@@ -1015,14 +1233,18 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
             if (p["rect"][2] - p["rect"][0]) < 0.15 * 960 or \
                     (p["rect"][3] - p["rect"][1]) < 0.12 * 540:
                 continue
-            # PPT 录屏课里的教室黑板常是上下两块：拆开，各自成页。
+            # PPT 录屏课里的教室黑板若是上下叠放两块（纵横比 >= 0.55），拆开各自成页；
+            # 宽扁单排横板（如高等代数左右分块黑板，h/w ≈ 0.35）不纵向腰斩。
             # 空白面板（没写字的那半块）不进板表，否则 OCR/提图会拿它当一页。
             if ppt_video:
-                for q in split_classroom_page(p):
-                    if is_blank_split_panel(q, sc):
-                        continue
-                    out.append(q)
-                continue
+                rw = max(1, p["rect"][2] - p["rect"][0])
+                rh = max(1, p["rect"][3] - p["rect"][1])
+                if rh / rw >= 0.55:
+                    for q in split_classroom_page(p):
+                        if is_blank_split_panel(q, sc):
+                            continue
+                        out.append(q)
+                    continue
             # 裁剪区左边仍是一片亮幕布（没能找到黑板左沿）→ 不要把这页当黑板
             if gray is not None and p["i1"] < len(gray):
                 x0, y0, x1, y1 = p["rect"]
@@ -1034,7 +1256,206 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
     return out
 
 
+def classify_pip_frames(cal: dict, sc: dict) -> np.ndarray:
+    """对画中画 PiP PPT 课的每一粗扫帧判别：True = PPT 直接展示帧，False = 教室/其他帧。
+
+    判别时屏蔽已标定的现场摄像头画中画区域（pip_box）与底部 5% 水印/任务栏，
+    只看主画面亮底占比与均值（实测 PPT 帧 bright_frac ≥ 0.70 / mean ≈ 217，
+    教室帧即便降下银幕 bright_frac ≤ 0.25 / mean ≤ 136，桌面壁纸 bright_frac < 0.05）。
+    """
+    gray = sc.get("gray")
+    n = len(sc["t"])
+    if gray is None or n == 0:
+        return np.zeros(n, dtype=bool)
+    _, gh, gw = gray.shape
+    W, H = cal["size"]
+    sx, sy = (gw / float(W)), (gh / float(H))
+    main_mask = np.ones((gh, gw), dtype=bool)
+    main_mask[int(gh * 0.95):, :] = False
+    pip_box = cal.get("pip_box")
+    if pip_box is not None:
+        px0 = max(0, int(np.floor(pip_box[0] * sx)) - 1)
+        py0 = max(0, int(np.floor(pip_box[1] * sy)) - 1)
+        px1 = min(gw, int(np.ceil(pip_box[2] * sx)) + 1)
+        py1 = min(gh, int(np.ceil(pip_box[3] * sy)) + 1)
+        main_mask[py0:py1, px0:px1] = False
+    if not main_mask.any():
+        main_mask[:] = True
+
+    vals = gray[:, main_mask]
+    bright_frac = (vals > 175).mean(axis=1)
+    main_mean = vals.mean(axis=1)
+    is_ppt = (bright_frac >= 0.45) & (main_mean >= 165.0)
+    if len(is_ppt) > 5:
+        for _ in range(2):
+            pad = np.r_[is_ppt[0], is_ppt, is_ppt[-1]]
+            is_ppt = (pad[:-2].astype(np.int8) + pad[1:-1] + pad[2:]) >= 2
+    return is_ppt
+
+
+def _split_classroom_subpanels(r_idx: int, rx0: int, ry0: int, rx1: int, ry1: int,
+                               sc: dict, is_ppt: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """若一个教室黑板 ROI 横跨左右两块并排黑板（中间有固定金属竖框/墙缝），按低分位非板面列剖面拆开。
+
+    用非 PPT 帧 colp 的 25% 分位数（而非中位数）：临时降下的投影银幕在升起时段 colp≈0，
+    不会被当成固定竖框；真正的两板中缝在几乎所有教室帧里 colp 都 ≥ 0.60。
+    """
+    colps = sc.get("colp")
+    if not colps or r_idx >= len(colps):
+        return [(rx0, ry0, rx1, ry1)]
+    cls_mask = ~is_ppt
+    if not cls_mask.any():
+        return [(rx0, ry0, rx1, ry1)]
+    c_cls = colps[r_idx][cls_mask]
+    if c_cls.shape[0] == 0 or c_cls.shape[1] < 20:
+        return [(rx0, ry0, rx1, ry1)]
+    # 仅取低分位（25%）：固定竖框在所有帧都是非板面，临时银幕/老师走动会被滤掉
+    p25 = np.percentile(c_cls, 25, axis=0)
+    runs = [(a, b) for a, b in _runs(p25 < 0.60) if (b - a) >= 0.25 * len(p25)]
+    if len(runs) >= 2:
+        return [(rx0 + a, ry0, rx0 + b, ry1) for a, b in runs]
+    return [(rx0, ry0, rx1, ry1)]
+
+
+def _trim_bright_screen_edges(rect: list[int], gray_seg: np.ndarray) -> list[int] | None:
+    """裁掉黑板框左右两侧可能侵入的亮白投影银幕（及顶部亮白墙），只保留纯净黑板区域。"""
+    if gray_seg is None or gray_seg.size == 0:
+        return rect
+    x0, y0, x1, y1 = rect
+    gx0, gy0 = max(0, x0 // GRID), max(0, y0 // GRID)
+    gx1, gy1 = min(gray_seg.shape[2], -(-x1 // GRID)), min(gray_seg.shape[1], -(-y1 // GRID))
+    if gx1 <= gx0 + 4 or gy1 <= gy0 + 4:
+        return rect
+    sub = gray_seg[:, gy0:gy1, gx0:gx1]
+    # 每列的亮白占比（降下的投影银幕 gray > 145）
+    col_bright = (sub > 145).mean(axis=(0, 1))
+    dark_runs = _runs(col_bright < 0.45)
+    if not dark_runs:
+        return None
+    # 取最宽的暗底黑板连续列段（去掉左/右侧亮银幕）
+    ca, cb = max(dark_runs, key=lambda ab: ab[1] - ab[0])
+    if (cb - ca) < max(8, int(0.35 * (gx1 - gx0))):
+        return None
+    # 在选中的黑板列段内收紧上下白墙边（row_mean > 150 的亮条裁掉）
+    sub_c = sub[:, :, ca:cb]
+    row_mean = np.median(sub_c, axis=(0, 2))
+    row_runs = _runs(row_mean <= 150.0)
+    if row_runs:
+        ra, rb = max(row_runs, key=lambda ab: ab[1] - ab[0])
+        if (rb - ra) >= max(4, int(0.50 * (gy1 - gy0))):
+            y0 = (gy0 + ra) * GRID
+            y1 = (gy0 + rb) * GRID
+    nx0 = (gx0 + ca) * GRID
+    nx1 = (gx0 + cb) * GRID
+    if nx1 - nx0 < int(0.15 * WS) or y1 - y0 < int(0.08 * (gray_seg.shape[1] * GRID)):
+        return None
+    return [int(nx0), int(y0), int(nx1), int(y1)]
+
+
+def paginate_pip_video(cal: dict, sc: dict) -> list[dict]:
+    """画中画 PiP PPT + 教室辅助板书课的统一分页流程：
+    1. PPT 直接展示段：屏蔽画中画小窗内的教师/学生走动后跑 slide_pages，输出整幅 PPT + pip_box（渲染时抹除小窗）；
+    2. 教室板书段：先按固定竖缝拆开并排双黑板，再对每块子板逐帧过滤「银幕降下覆盖」与「电脑桌面」，
+       只在黑板实际露出时段跑 board_pages，并裁掉侧边侵入的亮银幕/白墙，只保留纯净黑板融帧。
+    """
+    t = sc["t"]
+    n = len(t)
+    gray = sc.get("gray")
+    if n == 0 or gray is None:
+        return []
+    _, gh, gw = gray.shape
+    W, H = cal["size"]
+    s = WS / float(W)
+    hs = int(round(H * s))
+    sx, sy = gw / float(W), gh / float(H)
+    pip_box = cal.get("pip_box")
+    is_ppt = classify_pip_frames(cal, sc)
+    pages: list[dict] = []
+
+    # ── 1. PPT 直接展示段 ──
+    ppt_runs = [(a, b) for a, b in _runs(is_ppt)
+                if b - a >= 2 and float(t[b - 1] - t[a]) >= SLIDE_MIN_PAGE_S]
+    if ppt_runs:
+        dark_masked = sc["dark"].copy()
+        gray_masked = gray.copy()
+        if pip_box is not None:
+            px0 = max(0, int(np.floor(pip_box[0] * sx)) - 1)
+            py0 = max(0, int(np.floor(pip_box[1] * sy)) - 1)
+            px1 = min(gw, int(np.ceil(pip_box[2] * sx)) + 1)
+            py1 = min(gh, int(np.ceil(pip_box[3] * sy)) + 1)
+            dark_masked[:, py0:py1, px0:px1] = 0
+            gray_masked[:, py0:py1, px0:px1] = 220
+        # 底部 5% 水印/任务栏也屏蔽，避免滚动时钟/字幕干扰翻页稳定性
+        dark_masked[:, int(gh * 0.95):, :] = 0
+        sc_ppt = dict(sc, dark=dark_masked, gray=gray_masked, occ=np.zeros_like(sc["occ"]))
+        ppt_roi_id = len(cal["rois"]) + 10
+        for a, b in ppt_runs:
+            slot = {"roi": ppt_roi_id, "band": 0, "i0": a, "i1": b, "rect": [0, 0, WS, hs]}
+            for p in slide_pages(slot, sc_ppt):
+                if p.get("cells", 0) < MIN_PAGE_CELLS:
+                    continue
+                p["mode"] = "ppt"
+                if pip_box is not None:
+                    p["pip_box"] = list(pip_box)
+                pages.append(p)
+
+    # ── 2. 教室板书辅助书写段（严格去银幕、去同学、去小窗，只留黑板）──
+    if cal.get("has_blackboard", True):
+        nb = sc.get("nb")
+        panel_id = 0
+        for r_idx, r_box in enumerate(cal["rois"]):
+            rx0 = max(0, int(round(r_box[0] * s)))
+            ry0 = max(0, int(round(r_box[1] * s)))
+            rx1 = min(WS, int(round(r_box[2] * s)))
+            ry1 = min(hs, int(round(r_box[3] * s)))
+            if rx1 - rx0 < int(0.15 * WS) or ry1 - ry0 < int(0.10 * hs):
+                continue
+            subpanels = _split_classroom_subpanels(r_idx, rx0, ry0, rx1, ry1, sc, is_ppt)
+            for px0, py0, px1, py1 in subpanels:
+                cur_roi = panel_id
+                panel_id += 1
+                gx0, gy0 = max(0, px0 // GRID), max(0, py0 // GRID)
+                gx1, gy1 = min(gw, -(-px1 // GRID)), min(gh, -(-py1 // GRID))
+                if gx1 <= gx0 + 2 or gy1 <= gy0 + 2:
+                    continue
+                sub_g = gray[:, gy0:gy1, gx0:gx1]
+                dark_frac = (sub_g < 145).mean(axis=(1, 2))
+                mean_g = sub_g.mean(axis=(1, 2))
+                # 只有非 PPT 帧、该子黑板未被亮白银幕盖住、且呈现黑板底色（非电脑桌面）才算露出
+                exposed = (~is_ppt) & (dark_frac >= 0.60) & (mean_g <= 140.0)
+                if nb is not None:
+                    board_frac = (nb[:, gy0:gy1, gx0:gx1] < STATIC_NB).mean(axis=(1, 2))
+                    exposed &= (board_frac >= 0.35)
+                if len(exposed) > 5:
+                    for _ in range(2):
+                        pad = np.r_[exposed[0], exposed, exposed[-1]]
+                        exposed = (pad[:-2].astype(np.int8) + pad[1:-1] + pad[2:]) >= 2
+                for a, b in _runs(exposed):
+                    if b - a < 2 or float(t[b - 1] - t[a]) < MIN_EPOCH_S:
+                        continue
+                    trimmed = _trim_bright_screen_edges([px0, py0, px1, py1], gray[a:b])
+                    if trimmed is None:
+                        continue
+                    bb_slot = {"roi": cur_roi, "band": 0, "i0": a, "i1": b, "rect": trimmed}
+                    for p in board_pages(bb_slot, sc):
+                        p["mode"] = "classroom"
+                        p["valid_range"] = [a, b]
+                        rw = max(1, p["rect"][2] - p["rect"][0])
+                        rh = max(1, p["rect"][3] - p["rect"][1])
+                        if rh / rw >= 0.55:
+                            for q in split_classroom_page(p):
+                                if not is_blank_split_panel(q, sc):
+                                    pages.append(q)
+                        else:
+                            pages.append(p)
+    return pages
+
+
 def paginate(cal: dict, sc: dict) -> list[dict]:
+    if cal.get("ppt_layout") == "pip":
+        pages = paginate_pip_video(cal, sc)
+        pages.sort(key=lambda p: (p["t1"], p["roi"], p["band"]))
+        return pages
     pages = []
     for slot in slots_of(cal, sc):
         pages += paginate_slot(slot, sc)
@@ -1370,8 +1791,12 @@ def pick_views(page: dict, sc: dict) -> list[int]:
     if int(need.sum()) >= max(8, int(0.02 * board_cells)) and len(views) < MAX_VIEWS:
         ref_ink_base = ink_arr[base]
         occ_base = _occ(base)
-        extra_cands = list(range(max(0, i0 - 1), max(-1, i0 - 31), -2))
-        extra_cands += list(range(min(n_total - 1, i1 + 1), min(n_total, i1 + 21), 2))
+        v_lo, v_hi = page.get("valid_range") or (0, n_total)
+        v_lo = max(0, int(v_lo))
+        v_hi = min(n_total, int(v_hi))
+        extra_cands = list(range(max(v_lo, i0 - 1), max(v_lo - 1, i0 - 31), -2))
+        extra_cands += list(range(min(v_hi - 1, i1 + 1), min(v_hi, i1 + 21), 2))
+        extra_cands = [k for k in extra_cands if v_lo <= k < v_hi]
         for k in extra_cands:
             if k in used or not need.any() or len(views) >= MAX_VIEWS:
                 break
@@ -1549,7 +1974,9 @@ def main(argv=None) -> int:
         print("[校准] 抽样帧未检出板面，交由流水线生成纯语音讲义", flush=True)
         return 0
     t1 = time.time()
-    print(f"[校准] {t1 - t0:.1f}s  ROI {cal['rois']}  Lab {np.round(cal['med'])}", flush=True)
+    vtype = (f"ppt_{cal.get('ppt_layout')}" if cal.get("has_ppt") else "blackboard")
+    pip_info = f"  PiP {cal.get('pip_box')}" if cal.get("pip_box") else ""
+    print(f"[校准] {t1 - t0:.1f}s  类型={vtype}{pip_info}  ROI {cal['rois']}  Lab {np.round(cal['med'])}", flush=True)
     sc = scan(args.video, cal, args.sample_s, args.workers, det)
     t2 = time.time()
     print(f"[粗扫] {t2 - t1:.1f}s  {len(sc['t'])} 帧", flush=True)
@@ -1597,6 +2024,8 @@ def deliver(video: str, cal: dict, sc: dict, out: Path, det=None) -> list[dict]:
             x0, x1 = max(0, x0), min(W, x1)
             y0, y1 = max(0, y0), min(H, y1)
             crop = f[y0:y1, x0:x1].copy()
+            if p.get("pip_box"):
+                crop = erase_pip_region(crop, p["pip_box"], crop_origin=(x0, y0))
             rend.append((crop, np.ones(crop.shape[:2], np.uint8)))
         else:
             rend.append(render_page(p, v, frames, cal, person, sc))
