@@ -205,6 +205,20 @@ def _load_usage_module():
         return None
 
 
+_DUMMY_LOCAL_KEYS = frozenset({
+    "local", "none", "null", "ollama", "lm-studio", "lmstudio",
+    "no-key", "nokey", "empty", "dummy", "sk-no-key-required",
+})
+
+
+def is_real_api_key(key: str | None) -> bool:
+    """判断是否为有效云端/代理密钥（排除空串及 ollama/local/no-key 等本地占位符）。"""
+    s = str(key or "").strip()
+    if len(s) < 6 or not (s.isascii() and s.isprintable()):
+        return False
+    return s.lower() not in _DUMMY_LOCAL_KEYS
+
+
 def record_api_usage(
     base_url: str,
     model: str,
@@ -216,6 +230,7 @@ def record_api_usage(
     status: str = "ok",
     http_status: int | None = 200,
     error: str = "",
+    has_api_key: bool = False,
 ) -> None:
     """将云端 API 调用写入本地用量数据库，并支持 LECTURE_API_USAGE_LOG 跨系统回传。"""
     now = time.time()
@@ -236,6 +251,7 @@ def record_api_usage(
                     http_status=http_status,
                     error=error,
                     created_at=now,
+                    has_api_key=bool(has_api_key),
                 )
             except Exception:
                 pass
@@ -254,6 +270,7 @@ def record_api_usage(
         "status": status,
         "http_status": http_status,
         "error": error,
+        "has_api_key": bool(has_api_key),
     }
     data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     try:
@@ -359,6 +376,7 @@ class APIClient:
         # 关掉思考 5s / 0.2k token，输出几乎一样；且思考会把 max_tokens 吃光、回空串。
         body.update(self.cfg.get("extra_body") or {})
         use_model = model or self.cfg["model"]
+        has_key = is_real_api_key(self.cfg.get("api_key"))
         t0 = time.monotonic()
         try:
             data = self._json("POST", self.endpoints["chat"], payload=body)
@@ -367,14 +385,22 @@ class APIClient:
                 self.cfg["base_url"], use_model, {}, "3/7 板级 OCR",
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 status="error", http_status=exc.status, error=str(exc)[:300],
+                has_api_key=has_key,
             )
             raise
         latency_ms = int((time.monotonic() - t0) * 1000)
+        usage = data.get("usage") if isinstance(data, dict) else None
+        usage = usage if isinstance(usage, dict) else {}
         try:
             choices = data["choices"]
             text = _content_text(choices[0]["message"]["content"])
-            usage = data.get("usage") or {}
         except (KeyError, IndexError, TypeError) as exc:
+            record_api_usage(
+                self.cfg["base_url"], use_model, usage, "3/7 板级 OCR",
+                latency_ms=latency_ms, status="error", http_status=200,
+                error=f"chat 返回结构异常: {json.dumps(data, ensure_ascii=False)[:240]}",
+                has_api_key=has_key,
+            )
             raise APIError(f"chat 返回结构异常: {json.dumps(data, ensure_ascii=False)[:400]}") from exc
         with _USAGE_LOCK:                 # board_ocr --workers 多线程共用一个客户端
             self.usage["requests"] += 1
@@ -382,7 +408,7 @@ class APIClient:
             self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
         record_api_usage(
             self.cfg["base_url"], use_model, usage, "3/7 板级 OCR",
-            latency_ms=latency_ms,
+            latency_ms=latency_ms, has_api_key=has_key,
         )
         return text, usage
 
@@ -540,6 +566,32 @@ class APIClient:
             line = line.strip()
             if line:
                 out.append(json.loads(line))
+        # Batch 结果同步记入本地用量看板
+        default_model = str(
+            (batch.get("metadata") or {}).get("model")
+            or self.cfg.get("batch_model")
+            or self.cfg.get("model")
+            or ""
+        )
+        has_key = is_real_api_key(self.cfg.get("api_key"))
+        for entry in out:
+            resp = entry.get("response") if isinstance(entry.get("response"), dict) else {}
+            body = resp.get("body") if isinstance(resp.get("body"), dict) else {}
+            u = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+            st_code = resp.get("status_code")
+            err = entry.get("error")
+            ok = (not err) and (st_code is None or int(st_code) < 400)
+            use_model = str(body.get("model") or default_model)
+            record_api_usage(
+                self.cfg["base_url"],
+                use_model,
+                u,
+                "3/7 板级 OCR · Batch",
+                status="ok" if ok else "error",
+                http_status=int(st_code) if st_code is not None else (200 if ok else None),
+                error="" if ok else str(err or f"HTTP {st_code}")[:300],
+                has_api_key=has_key,
+            )
         return out
 
     @staticmethod

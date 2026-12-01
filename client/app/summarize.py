@@ -111,6 +111,7 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
     from . import usage as usagemod
     api_key = (cfg_llm.get("api_key") or "").strip()
     local = is_local_url(cfg_llm.get("base_url", ""))
+    has_key = (str(cfg_llm.get("provider") or "").lower() != "local") and usagemod.is_real_api_key(api_key)
     usage_job = str(cfg_llm.get("_usage_job") or "").strip()
     usage_stage = str(cfg_llm.get("_usage_stage") or "纯语音总结").strip()
     if not api_key and not local:
@@ -121,7 +122,7 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
     base = (cfg_llm.get("base_url") or "").rstrip("/")
     url = base if base.endswith("/chat/completions") else (base + "/chat/completions")
     headers = {"Content-Type": "application/json"}
-    if api_key and not local:
+    if api_key and (not local or has_key):
         headers["Authorization"] = f"Bearer {api_key}"
     payload = {
         "model": cfg_llm.get("model") or "gpt-4o-mini",
@@ -160,12 +161,14 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
                 usagemod.record(
                     base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
                     latency_ms=latency_ms, status="error", http_status=401, error=r.text[:300],
+                    has_api_key=has_key,
                 )
                 raise LLMAuthError(f"API Key 无效 (401)：{r.text[:300]}")
             if r.status_code != 200:
                 usagemod.record(
                     base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
                     latency_ms=latency_ms, status="error", http_status=r.status_code, error=r.text[:300],
+                    has_api_key=has_key,
                 )
                 raise RuntimeError(f"大模型 API HTTP {r.status_code}: {r.text[:500]}")
             data = r.json()
@@ -175,6 +178,18 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
             if not text:
                 text = (msg.get("reasoning_content") or "").strip()
             if not text:
+                usagemod.record(
+                    base_url=base,
+                    model=str(data.get("model") or payload["model"]),
+                    usage=data.get("usage"),
+                    job=usage_job,
+                    stage=usage_stage,
+                    latency_ms=latency_ms,
+                    status="error",
+                    http_status=200,
+                    error="大模型返回空内容",
+                    has_api_key=has_key,
+                )
                 raise RuntimeError(f"大模型返回空内容: {str(data)[:400]}")
             usagemod.record(
                 base_url=base,
@@ -185,6 +200,7 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
                 latency_ms=latency_ms,
                 status="ok",
                 http_status=200,
+                has_api_key=has_key,
             )
             return text
         except LLMAuthError:
@@ -196,6 +212,7 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
     usagemod.record(
         base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
         status="error", http_status=last_status, error=str(last_err or "")[:300],
+        has_api_key=has_key,
     )
     raise RuntimeError(f"大模型 API 调用失败（重试 {retries} 次）: {last_err}")
 

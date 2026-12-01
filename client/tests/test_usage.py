@@ -424,6 +424,103 @@ class WslUsageBridgeTest(unittest.TestCase):
                 self.assertEqual(len(ov2["videos"]), 1)
                 self.assertEqual(ov2["videos"][0]["job"], "高等代数 · 第 1 讲（仅语音）")
 
+    def test_local_proxy_billed_errors_and_wsl_sync(self):
+        from app import summarize
+
+        self.assertFalse(usage.is_real_api_key(""))
+        self.assertFalse(usage.is_real_api_key("ollama"))
+        self.assertFalse(usage.is_real_api_key("sk-no-key-required"))
+        self.assertTrue(usage.is_real_api_key("sk-real-proxy-key-9999"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "usage.sqlite3"
+            with mock.patch.dict(os.environ, {"LECTURE_USAGE_DB": str(db)}, clear=False):
+                # 1) 本地免费模型（无 key）跳过；带真实 key 的本地反代记账
+                self.assertIsNone(usage.record(
+                    base_url="http://127.0.0.1:8080/v1",
+                    model="qwen3-8b",
+                    usage={"prompt_tokens": 1000, "completion_tokens": 500},
+                    has_api_key=False,
+                ))
+                rec_proxy = usage.record(
+                    base_url="http://127.0.0.1:3000/v1",
+                    model="DeepSeek-V4.1-Flash",
+                    usage={"prompt_tokens": 100_000, "completion_tokens": 20_000},
+                    job="反代测试讲",
+                    stage="有问必答",
+                    has_api_key=True,
+                )
+                self.assertIsNotNone(rec_proxy)
+                self.assertGreater(rec_proxy["cost_cny"], 0)
+
+                # 2) HTTP 200 空内容但已返回 usage：summarize._chat_once 抛错前仍记账并计入合计费用
+                class FakeEmptyResp:
+                    status_code = 200
+                    text = ""
+
+                    def json(self):
+                        return {
+                            "model": "DeepSeek-V4.1-Flash",
+                            "choices": [{"message": {"content": ""}}],
+                            "usage": {"prompt_tokens": 50_000, "completion_tokens": 10_000},
+                        }
+
+                with mock.patch.object(summarize.requests, "post", return_value=FakeEmptyResp()):
+                    with self.assertRaises(RuntimeError):
+                        summarize._chat_once({
+                            "provider": "api",
+                            "base_url": "https://api.example.com/v1",
+                            "model": "DeepSeek-V4.1-Flash",
+                            "api_key": "sk-valid-key-123456",
+                            "max_retries": 1,
+                            "_usage_job": "空包测试讲",
+                            "_usage_stage": "纯语音总结",
+                        }, [{"role": "user", "content": "hi"}])
+
+                ov = usage.overview(days="all")
+                self.assertEqual(ov["totals"]["ok"], 1)
+                self.assertEqual(ov["totals"]["errors"], 1)
+                self.assertEqual(ov["totals"]["prompt_tokens"], 150_000)
+                self.assertEqual(ov["totals"]["completion_tokens"], 30_000)
+                self.assertGreater(ov["totals"]["cost_cny"], rec_proxy["cost_cny"])
+
+                # 3) WSL 手工记录同步：增量入库且幂等不重复
+                fake_wsl_rows = [
+                    {
+                        "id": 41,
+                        "created_at": 1_764_581_000.0,
+                        "base_url": "https://llmapi.paratera.com/v1",
+                        "model": "DeepSeek-V4.1-Flash",
+                        "tier": "offpeak",
+                        "price_source": "builtin",
+                        "job": "信物 · 第 5 讲（仅语音）",
+                        "stage": "5/7 语音分节",
+                        "prompt_tokens": 40_000,
+                        "completion_tokens": 8_000,
+                        "cached_tokens": 0,
+                        "cost_cny": 0.072,
+                        "latency_ms": 750,
+                        "status": "ok",
+                        "http_status": 200,
+                        "error": "",
+                    }
+                ]
+                seen_after = []
+
+                def fake_fetch(after_id, distro=None, limit=1000):
+                    seen_after.append(after_id)
+                    return [r for r in fake_wsl_rows if r["id"] > after_id]
+
+                with mock.patch.object(usage, "_fetch_wsl_usage_rows", side_effect=fake_fetch):
+                    n1 = usage.sync_from_wsl(force=True)
+                    n2 = usage.sync_from_wsl(force=True)
+                self.assertEqual(n1, 1)
+                self.assertEqual(n2, 0)
+                self.assertEqual(seen_after, [0, 41])
+                ov_after = usage.overview(days="all")
+                self.assertEqual(ov_after["totals"]["ok"], 2)
+                self.assertIn("信物 · 第 5 讲（仅语音）", [v["job"] for v in ov_after["videos"]])
+
 
 if __name__ == "__main__":
     unittest.main()

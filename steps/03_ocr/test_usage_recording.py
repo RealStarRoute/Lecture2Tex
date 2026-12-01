@@ -82,6 +82,65 @@ class UsageRecordingTest(unittest.TestCase):
             self.assertEqual(lines[1]["status"], "error")
             self.assertEqual(lines[1]["http_status"], 429)
 
+    def test_batch_output_and_malformed_chat_record_usage(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "usage.sqlite3"
+            env = {
+                "LECTURE_USAGE_DB": str(db),
+                "LECTURE_API_JOB": "数学分析 · 第 3 讲",
+                "LECTURE_API_STAGE": "",
+            }
+            cfg = api_base.load_api_config(
+                require_key=False,
+                base_url="http://127.0.0.1:3000/v1",
+                api_key="sk-real-proxy-key-123456",
+                model="GLM-4.6V",
+            )
+            client = api_base.APIClient(cfg)
+            batch_jsonl = "\n".join([
+                json.dumps({
+                    "custom_id": "line-1",
+                    "response": {
+                        "status_code": 200,
+                        "body": {
+                            "model": "GLM-4.6V",
+                            "choices": [{"message": {"content": "ok"}}],
+                            "usage": {"prompt_tokens": 4000, "completion_tokens": 500},
+                        },
+                    },
+                }),
+                json.dumps({
+                    "custom_id": "line-2",
+                    "error": {"message": "bad image"},
+                    "response": {"status_code": 400, "body": {}},
+                }),
+            ]).encode("utf-8")
+            with patch.dict(os.environ, env, clear=False):
+                with patch.object(client, "_request", return_value=(200, batch_jsonl)):
+                    out = client.download_batch_output({"output_file_id": "f1", "metadata": {"model": "GLM-4.6V"}})
+                self.assertEqual(len(out), 2)
+                # HTTP 200 返回结构异常但含 usage 时也必须记账（含本地反代地址 + 真实 Key）
+                malformed = {"usage": {"prompt_tokens": 3000, "completion_tokens": 1000}}
+                with patch.object(client, "_json", return_value=malformed):
+                    with self.assertRaises(api_base.APIError):
+                        client.chat([{"role": "user", "content": "hi"}])
+
+            conn = sqlite3.connect(str(db))
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT stage, status, prompt_tokens, completion_tokens, cost_cny FROM api_usage ORDER BY id").fetchall()
+            conn.close()
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0]["stage"], "3/7 板级 OCR · Batch")
+            self.assertEqual(rows[0]["status"], "ok")
+            self.assertEqual(rows[0]["prompt_tokens"], 4000)
+            self.assertGreater(rows[0]["cost_cny"], 0)
+            self.assertEqual(rows[1]["status"], "error")
+            self.assertEqual(rows[2]["status"], "error")
+            self.assertEqual(rows[2]["prompt_tokens"], 3000)
+            self.assertGreater(rows[2]["cost_cny"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

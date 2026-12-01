@@ -324,6 +324,7 @@ def chat_completion(
                 return json.loads(resp.read().decode("utf-8"))
 
         t0 = time.monotonic()
+        has_key = (c.get("source") != "local") and usagemod.is_real_api_key(c.get("api_key"))
         try:
             try:
                 data = _call(disable_thinking)
@@ -335,11 +336,37 @@ def chat_completion(
             latency_ms = int((time.monotonic() - t0) * 1000)
             choices = data.get("choices") or []
             if not choices:
-                raise RuntimeError("模型未返回有效回答")
+                usagemod.record(
+                    base_url=c["base_url"],
+                    model=str(data.get("model") or c["model"]),
+                    usage=data.get("usage"),
+                    job=usage_job,
+                    stage=usage_stage,
+                    latency_ms=latency_ms,
+                    status="error",
+                    http_status=200,
+                    error="模型未返回有效回答",
+                    has_api_key=has_key,
+                )
+                last_err = RuntimeError("模型未返回有效回答")
+                continue
             msg = choices[0].get("message") or {}
             content = str(msg.get("content") or "").strip()
             if not content:
-                raise RuntimeError("模型返回空内容")
+                usagemod.record(
+                    base_url=c["base_url"],
+                    model=str(data.get("model") or c["model"]),
+                    usage=data.get("usage"),
+                    job=usage_job,
+                    stage=usage_stage,
+                    latency_ms=latency_ms,
+                    status="error",
+                    http_status=200,
+                    error="模型返回空内容",
+                    has_api_key=has_key,
+                )
+                last_err = RuntimeError("模型返回空内容")
+                continue
             if cfg is not None:
                 cfg["model"] = c["model"]
                 cfg["source"] = c.get("source", cfg.get("source", ""))
@@ -352,22 +379,24 @@ def chat_completion(
                 latency_ms=latency_ms,
                 status="ok",
                 http_status=200,
+                has_api_key=has_key,
             )
             return content
         except Exception as exc:
             last_err = exc
+            usagemod.record(
+                base_url=c.get("base_url", ""),
+                model=c.get("model", ""),
+                job=usage_job,
+                stage=usage_stage,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                status="error",
+                http_status=getattr(exc, "code", None),
+                error=str(exc)[:300],
+                has_api_key=has_key,
+            )
             continue
 
-    if last_cand is not None:
-        usagemod.record(
-            base_url=last_cand.get("base_url", ""),
-            model=last_cand.get("model", ""),
-            job=usage_job,
-            stage=usage_stage,
-            status="error",
-            http_status=getattr(last_err, "code", None),
-            error=str(last_err or "")[:300],
-        )
     raise last_err or RuntimeError("所有 LLM 配置均调用失败")
 
 

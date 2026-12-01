@@ -204,8 +204,24 @@ class LlmClient:
                 with _urlopen(req, timeout=self.config.timeout) as resp:
                     doc = json.loads(resp.read().decode("utf-8"))
                 latency_ms = int((time.monotonic() - t0) * 1000)
-                msg = doc["choices"][0]["message"]
-                u = doc.get("usage") or {}
+                u = doc.get("usage") if isinstance(doc, dict) and isinstance(doc.get("usage"), dict) else {}
+                try:
+                    msg = doc["choices"][0]["message"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    try:
+                        ocr_dir = str(HERE.parent / "03_ocr")
+                        if ocr_dir not in sys.path:
+                            sys.path.insert(0, ocr_dir)
+                        from api_base import is_real_api_key, record_api_usage
+                        record_api_usage(
+                            self.config.base_url, self.config.model, u, "5/7 互证融合",
+                            latency_ms=latency_ms, status="error", http_status=200,
+                            error=f"返回结构异常: {exc}"[:300],
+                            has_api_key=(self.config.profile != "local" and is_real_api_key(self.config.api_key)),
+                        )
+                    except Exception:
+                        pass
+                    raise
                 content = (msg.get("content") or "").strip()
                 if not content and msg.get("reasoning_content"):
                     content = str(msg["reasoning_content"]).strip()
@@ -223,10 +239,11 @@ class LlmClient:
                     ocr_dir = str(HERE.parent / "03_ocr")
                     if ocr_dir not in sys.path:
                         sys.path.insert(0, ocr_dir)
-                    from api_base import record_api_usage
+                    from api_base import is_real_api_key, record_api_usage
                     record_api_usage(
                         self.config.base_url, self.config.model, u, "5/7 互证融合",
                         latency_ms=latency_ms,
+                        has_api_key=(self.config.profile != "local" and is_real_api_key(self.config.api_key)),
                     )
                 except Exception:
                     pass
@@ -242,7 +259,7 @@ class LlmClient:
                     except OSError:
                         pass
                 return content
-            except (urllib.error.URLError, urllib.error.HTTPError, KeyError,
+            except (urllib.error.URLError, urllib.error.HTTPError, KeyError, IndexError, TypeError,
                     json.JSONDecodeError, TimeoutError, OSError) as exc:
                 last = f"{type(exc).__name__}: {exc}"
                 last_status = getattr(exc, "code", None)
@@ -254,10 +271,11 @@ class LlmClient:
             ocr_dir = str(HERE.parent / "03_ocr")
             if ocr_dir not in sys.path:
                 sys.path.insert(0, ocr_dir)
-            from api_base import record_api_usage
+            from api_base import is_real_api_key, record_api_usage
             record_api_usage(
                 self.config.base_url, self.config.model, {}, "5/7 互证融合",
                 status="error", http_status=last_status, error=last[:300],
+                has_api_key=(self.config.profile != "local" and is_real_api_key(self.config.api_key)),
             )
         except Exception:
             pass

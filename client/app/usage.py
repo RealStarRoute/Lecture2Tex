@@ -22,7 +22,10 @@ import datetime as _dt
 import io
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -156,7 +159,20 @@ CREATE TABLE IF NOT EXISTS api_usage (
 CREATE INDEX IF NOT EXISTS idx_api_usage_time ON api_usage(created_at);
 CREATE INDEX IF NOT EXISTS idx_api_usage_job ON api_usage(job);
 CREATE INDEX IF NOT EXISTS idx_api_usage_stage ON api_usage(stage);
+CREATE TABLE IF NOT EXISTS sync_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
+
+_DUMMY_LOCAL_KEYS = frozenset({
+    "local", "none", "null", "ollama", "lm-studio", "lmstudio",
+    "no-key", "nokey", "empty", "dummy", "sk-no-key-required",
+})
+_BILLABLE_PRED = "(status='ok' OR prompt_tokens > 0 OR completion_tokens > 0 OR COALESCE(cost_cny, 0) > 0)"
+_WSL_SYNC_LOCK = threading.Lock()
+_WSL_SYNC_LAST_CHECK = 0.0
+_WSL_SYNC_COOLDOWN_S = 10.0
 
 
 # ------------------------------------------------------------------ 路径与库 --
@@ -221,6 +237,28 @@ def _opt_float(val: Any) -> float | None:
 def is_local_url(base_url: str) -> bool:
     host = (urllib.parse.urlparse(base_url or "").hostname or "").lower()
     return host in ("127.0.0.1", "localhost", "::1")
+
+
+def is_real_api_key(key: str | None) -> bool:
+    """判断是否为有效云端/代理密钥（排除空串及 ollama/local/no-key 等本地占位符）。"""
+    s = str(key or "").strip()
+    if len(s) < 6 or not (s.isascii() and s.isprintable()):
+        return False
+    return s.lower() not in _DUMMY_LOCAL_KEYS
+
+
+def should_skip_local(
+    base_url: str,
+    *,
+    has_api_key: bool = False,
+    allow_local: bool = False,
+) -> bool:
+    """本机回环端点默认跳过（本地免费 llama-server），但带真实 API Key 的本地反代照常记账。"""
+    if not base_url or not is_local_url(base_url):
+        return False
+    if allow_local or has_api_key or os.environ.get("LECTURE_USAGE_RECORD_LOCAL") == "1":
+        return False
+    return True
 
 
 def is_peak(ts: float | None = None) -> bool:
@@ -429,15 +467,18 @@ def record(
     error: str = "",
     created_at: float | None = None,
     allow_local: bool = False,
+    has_api_key: bool = False,
 ) -> dict[str, Any] | None:
-    """记录一次直连云端 API 调用。永不抛异常影响主业务流程。"""
-    if base_url and is_local_url(base_url) and not allow_local and os.environ.get("LECTURE_USAGE_RECORD_LOCAL") != "1":
+    """记录一次直连云端（或带密钥本地反代）API 调用。永不抛异常影响主业务流程。"""
+    if should_skip_local(base_url, has_api_key=has_api_key, allow_local=allow_local):
         return None
     ts = time.time() if created_at is None else float(created_at)
     job_label = _clean_label(job or os.environ.get("LECTURE_API_JOB"), _UNLABELED_JOB)
     stage_label = _clean_label(stage or os.environ.get("LECTURE_API_STAGE"), _UNLABELED_STAGE)
 
-    if status == "ok":
+    p_tok, c_tok, _ = tokens_of(usage)
+    has_billable_usage = (p_tok > 0 or c_tok > 0 or _reported_cost(usage) is not None)
+    if status == "ok" or has_billable_usage:
         est = estimate(model, usage, ts)
         rec_model = est["model"] or (model or "").strip()
         tier = est["tier"]
@@ -541,27 +582,19 @@ def _period_totals(conn: sqlite3.Connection, now_ts: float | None = None) -> dic
     month_start = _dt.datetime(now_dt.year, now_dt.month, 1, tzinfo=_BJ_TZ)
 
     def _agg(since_ts: float | None, label: str) -> dict[str, Any]:
+        cols = (
+            "SELECT COUNT(*) AS requests,"
+            " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN COALESCE(cost_cny, 0) ELSE 0 END), 0) AS cost_cny"
+            " FROM api_usage"
+        )
         if since_ts is None:
-            r = conn.execute(
-                "SELECT COUNT(*) AS requests,"
-                " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN COALESCE(cost_cny, 0) ELSE 0 END), 0) AS cost_cny"
-                " FROM api_usage"
-            ).fetchone()
+            r = conn.execute(cols).fetchone()
         else:
-            r = conn.execute(
-                "SELECT COUNT(*) AS requests,"
-                " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,"
-                " COALESCE(SUM(CASE WHEN status='ok' THEN COALESCE(cost_cny, 0) ELSE 0 END), 0) AS cost_cny"
-                " FROM api_usage WHERE created_at >= ?",
-                (since_ts,),
-            ).fetchone()
+            r = conn.execute(cols + " WHERE created_at >= ?", (since_ts,)).fetchone()
         return {
             "label": label,
             "requests": int(r["requests"] or 0),
@@ -591,21 +624,132 @@ def _scope(days: Any, now_ts: float | None = None) -> tuple[str, list]:
     return " WHERE 1=1", []
 
 
+def _fetch_wsl_usage_rows(after_id: int, distro: str | None = None, limit: int = 1000) -> list[dict[str, Any]]:
+    """以只读方式从 WSL 默认 usage.sqlite3 拉取 id > after_id 的记录（安全避开跨盘 WAL 锁）。"""
+    if not shutil.which("wsl.exe"):
+        return []
+    d = (distro or os.environ.get("LECTURE_PIPELINE_WSL_DISTRO") or "").strip()
+    prefix = ["wsl.exe", *(["-d", d] if d else []), "--exec"]
+    script = (
+        "import json, pathlib, sqlite3, sys; "
+        "p = pathlib.Path.home() / 'lecture2tex-webui' / 'usage.sqlite3'; "
+        "after = int(sys.argv[1]); lim = int(sys.argv[2]); "
+        "p.is_file() or (print('[]'), sys.exit(0)); "
+        "c = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=2.0); "
+        "c.row_factory = sqlite3.Row; "
+        "rows = [dict(r) for r in c.execute("
+        "'SELECT id, created_at, base_url, model, tier, price_source, job, stage, "
+        "prompt_tokens, completion_tokens, cached_tokens, cost_cny, latency_ms, "
+        "status, http_status, error FROM api_usage WHERE id > ? ORDER BY id ASC LIMIT ?', "
+        "(after, lim))]; "
+        "c.close(); "
+        "print(json.dumps(rows, ensure_ascii=False))"
+    )
+    try:
+        res = subprocess.run(
+            [*prefix, "python3", "-c", script, str(int(after_id)), str(int(limit))],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        data = json.loads(res.stdout.strip())
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def sync_from_wsl(*, force: bool = False, distro: str | None = None) -> int:
+    """在 Windows 上将 WSL 命令行手工 ./run.sh 写入的用量增量同步到 Windows 看板库。"""
+    global _WSL_SYNC_LAST_CHECK
+    if os.environ.get("LECTURE_USAGE_SYNC_WSL") == "0":
+        return 0
+    if not force:
+        if os.name != "nt":
+            return 0
+        # 显式指定测试/隔离库时不自动拉取宿主机 WSL 历史
+        if (os.environ.get("LECTURE_USAGE_DB") or os.environ.get("WEBUI_USAGE_DB") or "").strip():
+            return 0
+    now = time.monotonic()
+    with _WSL_SYNC_LOCK:
+        if not force and (now - _WSL_SYNC_LAST_CHECK) < _WSL_SYNC_COOLDOWN_S:
+            return 0
+        _WSL_SYNC_LAST_CHECK = now
+        try:
+            with _db() as conn:
+                r = conn.execute("SELECT value FROM sync_meta WHERE key='wsl_last_id'").fetchone()
+                last_id = int(r["value"]) if r else 0
+        except Exception:
+            return 0
+        rows = _fetch_wsl_usage_rows(last_id, distro=distro)
+        if not rows:
+            return 0
+        max_id = last_id
+        inserted = 0
+        try:
+            with _db() as conn:
+                for item in rows:
+                    try:
+                        rid = int(item.get("id") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if rid <= last_id:
+                        continue
+                    max_id = max(max_id, rid)
+                    conn.execute(
+                        "INSERT INTO api_usage (created_at, base_url, model, tier, price_source, job, stage,"
+                        " prompt_tokens, completion_tokens, cached_tokens, cost_cny, latency_ms, status, http_status, error)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            float(item.get("created_at") or time.time()),
+                            str(item.get("base_url") or "")[:240],
+                            str(item.get("model") or "")[:120],
+                            str(item.get("tier") or ""),
+                            str(item.get("price_source") or ""),
+                            str(item.get("job") or _UNLABELED_JOB)[:_LABEL_MAX],
+                            str(item.get("stage") or _UNLABELED_STAGE)[:_LABEL_MAX],
+                            int(item.get("prompt_tokens") or 0),
+                            int(item.get("completion_tokens") or 0),
+                            int(item.get("cached_tokens") or 0),
+                            item.get("cost_cny"),
+                            item.get("latency_ms"),
+                            str(item.get("status") or "ok"),
+                            item.get("http_status"),
+                            str(item.get("error") or "")[:300],
+                        ),
+                    )
+                    inserted += 1
+                if max_id > last_id:
+                    conn.execute(
+                        "INSERT INTO sync_meta (key, value) VALUES ('wsl_last_id', ?)"
+                        " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (str(max_id),),
+                    )
+        except Exception:
+            return 0
+        return inserted
+
+
 def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) -> dict[str, Any]:
     """用量看板取数：合计 / 每天 / 每周 / 每月 / 各阶段 / 各视频 / 最近调用。"""
+    sync_from_wsl()
     scope, args = _scope(days, now_ts=now_ts)
-    ok_scope = scope + " AND status='ok'"
+    ok_scope = f"{scope} AND {_BILLABLE_PRED}"
     conn = connect()
     try:
         t = conn.execute(
             "SELECT COUNT(*) AS requests,"
             " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
             " SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS errors,"
-            " SUM(CASE WHEN status='ok' AND cost_cny IS NULL THEN 1 ELSE 0 END) AS unpriced_ok,"
-            " COALESCE(SUM(CASE WHEN status='ok' THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
-            " COALESCE(SUM(CASE WHEN status='ok' THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
-            " COALESCE(SUM(CASE WHEN status='ok' THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,"
-            " COALESCE(SUM(CASE WHEN status='ok' THEN COALESCE(cost_cny, 0) ELSE 0 END), 0) AS cost_cny"
+            f" SUM(CASE WHEN {_BILLABLE_PRED} AND cost_cny IS NULL THEN 1 ELSE 0 END) AS unpriced_ok,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,"
+            f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN COALESCE(cost_cny, 0) ELSE 0 END), 0) AS cost_cny"
             f" FROM api_usage{scope}",
             args,
         ).fetchone()
@@ -802,5 +946,8 @@ __all__ = [
     "dispatch_api",
     "is_peak",
     "is_local_url",
+    "is_real_api_key",
+    "should_skip_local",
+    "sync_from_wsl",
     "tokens_of",
 ]

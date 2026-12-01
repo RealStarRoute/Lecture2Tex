@@ -404,20 +404,36 @@ def _vl_ask(image: np.ndarray, prompt: str, base: str, key: str, model: str,
     req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
                                  headers=headers)
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        doc = json.loads(resp.read().decode("utf-8"))
+
+    def _rec_vl(usage_obj: dict, *, status: str = "ok", http_status: int | None = 200, error: str = "") -> None:
+        try:
+            ocr_dir = str(Path(__file__).resolve().parents[1] / "03_ocr")
+            if ocr_dir not in sys.path:
+                sys.path.insert(0, ocr_dir)
+            from api_base import is_real_api_key, record_api_usage
+            record_api_usage(
+                base, model, usage_obj, "4/7 手绘图提取",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                status=status, http_status=http_status, error=error,
+                has_api_key=is_real_api_key(key),
+            )
+        except Exception:
+            pass
+
     try:
-        ocr_dir = str(Path(__file__).resolve().parents[1] / "03_ocr")
-        if ocr_dir not in sys.path:
-            sys.path.insert(0, ocr_dir)
-        from api_base import record_api_usage
-        record_api_usage(
-            base, model, doc.get("usage") or {}, "4/7 手绘图提取",
-            latency_ms=int((time.monotonic() - t0) * 1000),
-        )
-    except Exception:
-        pass
-    return (doc["choices"][0]["message"].get("content") or "").strip()
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        _rec_vl({}, status="error", http_status=getattr(exc, "code", None), error=str(exc)[:300])
+        raise
+    u = doc.get("usage") if isinstance(doc, dict) and isinstance(doc.get("usage"), dict) else {}
+    try:
+        content = (doc["choices"][0]["message"].get("content") or "").strip()
+    except (KeyError, IndexError, TypeError) as exc:
+        _rec_vl(u, status="error", http_status=200, error=f"VL 返回结构异常: {exc}"[:300])
+        raise
+    _rec_vl(u, status="ok", http_status=200)
+    return content
 
 
 def vl_figure_candidates(image: np.ndarray, state: int | None,

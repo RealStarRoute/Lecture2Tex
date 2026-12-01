@@ -135,7 +135,8 @@ function renderRecent(recent) {
       : (r.tier === 'offpeak' ? ' <span class="conf low">谷</span>'
         : (r.price_source === 'custom' ? ' <span class="conf low">自定义</span>'
           : (r.price_source === 'api' ? ' <span class="conf low">实付</span>' : '')));
-    const costCell = r.status !== 'ok' ? '—'
+    const hasBilledError = r.status !== 'ok' && ((r.cost_cny != null && Number(r.cost_cny) > 0) || Number(r.prompt_tokens) > 0 || Number(r.completion_tokens) > 0);
+    const costCell = (r.status !== 'ok' && !hasBilledError) ? '—'
       : (r.cost_cny == null ? '<span class="hint" title="未知模型，可在设置中填入单价">未定价</span>' : fmtYuan(r.cost_cny));
     return `<tr>
       <td class="num">${esc(shortTs(r.created_iso))}</td>

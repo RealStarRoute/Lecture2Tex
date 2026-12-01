@@ -55,17 +55,22 @@ class _Echo(BaseHTTPRequestHandler):
 class WorkersTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.tmp_usage = tempfile.TemporaryDirectory()
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Echo)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.env = mock.patch.dict(os.environ, {
             "DEEPSEEK_BASE_URL": f"http://127.0.0.1:{cls.srv.server_address[1]}/v1",
-            "DEEPSEEK_API_KEY": "test-key", "NO_PROXY": "127.0.0.1"})
+            "DEEPSEEK_API_KEY": "test-key",
+            "NO_PROXY": "127.0.0.1",
+            "LECTURE_USAGE_DB": str(Path(cls.tmp_usage.name) / "usage.sqlite3"),
+        })
         cls.env.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.env.stop()
         cls.srv.shutdown()
+        cls.tmp_usage.cleanup()
 
     def _run(self, td: Path, workers: int) -> dict[str, str]:
         imgs = td / "imgs"

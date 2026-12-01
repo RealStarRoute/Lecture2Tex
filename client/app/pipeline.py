@@ -355,6 +355,7 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
             http_status=item.get("http_status"),
             error=str(item.get("error") or ""),
             created_at=ts,
+            has_api_key=bool(item.get("has_api_key")),
         )
     return new_offset
 

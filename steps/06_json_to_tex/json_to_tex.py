@@ -278,6 +278,21 @@ def chat(api: str, model: str, system: str, user: str, *,
     #      urllib.error.HTTPError: HTTP Error 503: Service Unavailable
     #    实测就是这么踩的（netns 断网自检里暴露出来）。
     #    顺带把连接被拒也一起重试 —— 服务还没起来的场景是同一回事。
+    def _rec_tex_usage(usage_obj: dict, *, latency_ms: int | None = None,
+                       status: str = "ok", http_status: int | None = 200, error: str = "") -> None:
+        try:
+            ocr_dir = str(ROOT / "steps" / "03_ocr")
+            if ocr_dir not in sys.path:
+                sys.path.insert(0, ocr_dir)
+            from api_base import is_real_api_key, record_api_usage
+            record_api_usage(
+                api, model, usage_obj, "6/7 JSON→TeX",
+                latency_ms=latency_ms, status=status, http_status=http_status, error=error,
+                has_api_key=is_real_api_key(api_key),
+            )
+        except Exception:
+            pass
+
     last = None
     for attempt in range(1, 61):          # 最多等 ~5 分钟
         t0 = time.monotonic()
@@ -285,36 +300,24 @@ def chat(api: str, model: str, system: str, user: str, *,
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode("utf-8"))
             latency_ms = int((time.monotonic() - t0) * 1000)
-            content = d["choices"][0]["message"]["content"]
-            if content is None:
-                raise RuntimeError("模型返回的 content 是 null")
+            u = d.get("usage") if isinstance(d, dict) and isinstance(d.get("usage"), dict) else {}
             try:
-                ocr_dir = str(ROOT / "steps" / "03_ocr")
-                if ocr_dir not in sys.path:
-                    sys.path.insert(0, ocr_dir)
-                from api_base import record_api_usage
-                record_api_usage(
-                    api, model, d.get("usage") or {}, "6/7 JSON→TeX",
-                    latency_ms=latency_ms,
-                )
-            except Exception:
-                pass
-            return content, d.get("usage", {})
+                content = d["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                _rec_tex_usage(u, latency_ms=latency_ms, status="error", http_status=200,
+                               error=f"返回结构异常: {exc}"[:300])
+                raise
+            if content is None:
+                _rec_tex_usage(u, latency_ms=latency_ms, status="error", http_status=200,
+                               error="模型返回的 content 是 null")
+                raise RuntimeError("模型返回的 content 是 null")
+            _rec_tex_usage(u, latency_ms=latency_ms, status="ok", http_status=200)
+            return content, u
         except urllib.error.HTTPError as e:
             last = e
             if e.code not in (503, 502, 504, 429):
-                try:
-                    ocr_dir = str(ROOT / "steps" / "03_ocr")
-                    if ocr_dir not in sys.path:
-                        sys.path.insert(0, ocr_dir)
-                    from api_base import record_api_usage
-                    record_api_usage(
-                        api, model, {}, "6/7 JSON→TeX",
-                        latency_ms=int((time.monotonic() - t0) * 1000),
-                        status="error", http_status=e.code, error=str(e)[:300],
-                    )
-                except Exception:
-                    pass
+                _rec_tex_usage({}, latency_ms=int((time.monotonic() - t0) * 1000),
+                               status="error", http_status=e.code, error=str(e)[:300])
                 raise
             if attempt == 1:
                 print("      ⏳ 服务端 %d（多半在加载模型），等待中就绪…" % e.code)
@@ -324,6 +327,8 @@ def chat(api: str, model: str, system: str, user: str, *,
             if attempt == 1:
                 print("      ⏳ 连不上服务端（%s），等待中就绪…" % e.reason)
             time.sleep(5)
+    _rec_tex_usage({}, status="error", http_status=getattr(last, "code", None),
+                   error=f"等了 ~5 分钟服务端仍未就绪：{last}"[:300])
     raise RuntimeError("等了 ~5 分钟服务端仍未就绪：%s" % last)
 
 
