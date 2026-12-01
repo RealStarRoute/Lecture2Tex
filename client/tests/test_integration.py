@@ -355,12 +355,31 @@ class PureAudioSummaryFallbackTest(unittest.TestCase):
     def test_transcribe_routes_explicit_qwen_model_directly(self):
         expected = {"language": "Chinese", "duration": 3.0,
                     "segments": [{"start": 0.0, "end": 3.0, "text": "直连千问"}]}
-        with patch.object(transcribe, "load_model") as mock_load, \
+        with patch.object(transcribe, "qwen_asr_available", return_value=True), \
+                patch.object(transcribe, "load_model") as mock_load, \
                 patch.object(transcribe, "transcribe_qwen", return_value=expected) as mock_qwen:
             got = transcribe.transcribe(Path("/tmp/a.wav"), {"model": "qwen3-asr"}, "auto")
         self.assertEqual(got, expected)
         mock_load.assert_not_called()
         mock_qwen.assert_called_once()
+
+    def test_transcribe_falls_back_to_local_whisper_when_qwen_unavailable(self):
+        class FakeSeg:
+            start, end, text = 0.0, 2.0, "本地微调"
+
+        class FakeInfo:
+            language, duration = "zh", 2.0
+
+        class FakeModel:
+            def transcribe(self, *a, **kw):
+                return [FakeSeg()], FakeInfo()
+
+        with patch.object(transcribe, "qwen_asr_available", return_value=False), \
+                patch.object(transcribe, "find_local_models", return_value=["faster-whisper-large-v3"]), \
+                patch.object(transcribe, "load_model", return_value=(FakeModel(), "cpu")) as mock_load:
+            got = transcribe.transcribe(Path("/tmp/a.wav"), {"model": "qwen3-asr"}, "zh")
+        self.assertEqual(got["segments"][0]["text"], "本地微调")
+        self.assertEqual(mock_load.call_args.args[0]["model"], "faster-whisper-large-v3")
 
     def test_chat_fails_over_to_repo_api_config_on_401(self):
         class FakeResp:

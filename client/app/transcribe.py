@@ -411,8 +411,17 @@ def transcribe(
     model_ref = str((asr_cfg or {}).get("model") or "qwen3-asr").strip()
     prompt_ctx = str((asr_cfg or {}).get("initial_prompt") or "").strip()
     if model_ref.lower().startswith("qwen"):
-        return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
-                               on_live=on_live, context=prompt_ctx)
+        if qwen_asr_available():
+            return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
+                                   on_live=on_live, context=prompt_ctx)
+        local_whispers = [m for m in find_local_models() if not m.lower().startswith("qwen")]
+        if local_whispers:
+            on_log(f"未检测到 Qwen3-ASR 环境，自动回退到本地 Whisper 模型 {local_whispers[0]} …")
+            asr_cfg = dict(asr_cfg or {}, model=local_whispers[0])
+            model_ref = local_whispers[0]
+        else:
+            return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
+                                   on_live=on_live, context=prompt_ctx)
 
     try:
         model, device = load_model(asr_cfg, on_log)
