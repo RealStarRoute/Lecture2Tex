@@ -30,9 +30,10 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 HERE = Path(__file__).resolve().parent
 
@@ -184,21 +185,24 @@ def _load_usage_module():
     global _USAGE_MOD
     if _USAGE_MOD is not False:
         return _USAGE_MOD
-    try:
-        import importlib.util
+    with _USAGE_LOCK:
+        if _USAGE_MOD is not False:
+            return _USAGE_MOD
+        try:
+            import importlib.util
 
-        usage_path = HERE.parents[1] / "client" / "app" / "usage.py"
-        if usage_path.is_file():
-            spec = importlib.util.spec_from_file_location("_l2t_local_usage", str(usage_path))
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                _USAGE_MOD = mod
-                return mod
-    except Exception:
-        pass
-    _USAGE_MOD = None
-    return None
+            usage_path = HERE.parents[1] / "client" / "app" / "usage.py"
+            if usage_path.is_file():
+                spec = importlib.util.spec_from_file_location("_l2t_local_usage", str(usage_path))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _USAGE_MOD = mod
+                    return mod
+        except Exception:
+            pass
+        _USAGE_MOD = None
+        return None
 
 
 def record_api_usage(
@@ -213,28 +217,44 @@ def record_api_usage(
     http_status: int | None = 200,
     error: str = "",
 ) -> None:
-    """将云端 API 调用写入本地用量数据库（并兼容可选的 LECTURE_API_USAGE_LOG JSONL）。"""
-    mod = _load_usage_module()
-    if mod is not None:
-        try:
-            mod.record(
-                base_url=base_url,
-                model=model,
-                usage=usage or {},
-                job=job or os.environ.get("LECTURE_API_JOB", ""),
-                stage=os.environ.get("LECTURE_API_STAGE", "").strip() or stage,
-                latency_ms=latency_ms,
-                status=status,
-                http_status=http_status,
-                error=error,
-            )
-        except Exception:
-            pass
+    """将云端 API 调用写入本地用量数据库，并支持 LECTURE_API_USAGE_LOG 跨系统回传。"""
+    now = time.time()
+    resolved_job = job or os.environ.get("LECTURE_API_JOB", "")
+    resolved_stage = os.environ.get("LECTURE_API_STAGE", "").strip() or stage
+    if os.environ.get("LECTURE_USAGE_SKIP_SQLITE") != "1":
+        mod = _load_usage_module()
+        if mod is not None:
+            try:
+                mod.record(
+                    base_url=base_url,
+                    model=model,
+                    usage=usage or {},
+                    job=resolved_job,
+                    stage=resolved_stage,
+                    latency_ms=latency_ms,
+                    status=status,
+                    http_status=http_status,
+                    error=error,
+                    created_at=now,
+                )
+            except Exception:
+                pass
     destination = os.environ.get("LECTURE_API_USAGE_LOG")
-    if not destination or status != "ok":
+    if not destination:
         return
-    record = {"time": time.time(), "base_url": base_url, "model": model,
-              "stage": stage, "usage": usage or {}}
+    record = {
+        "time": now,
+        "created_at": now,
+        "base_url": base_url,
+        "model": model,
+        "job": resolved_job,
+        "stage": resolved_stage,
+        "usage": usage or {},
+        "latency_ms": latency_ms,
+        "status": status,
+        "http_status": http_status,
+        "error": error,
+    }
     data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)

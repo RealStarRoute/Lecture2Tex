@@ -41,6 +41,47 @@ class UsageRecordingTest(unittest.TestCase):
             self.assertGreater(r["cost_cny"], 0)
             self.assertEqual(r["latency_ms"], 420)
 
+    def test_record_api_usage_jsonl_bridge_and_skip_sqlite(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "usage.sqlite3"
+            log = Path(tmp) / "usage.jsonl"
+            env = {
+                "LECTURE_USAGE_DB": str(db),
+                "LECTURE_API_USAGE_LOG": str(log),
+                "LECTURE_USAGE_SKIP_SQLITE": "1",
+                "LECTURE_API_JOB": "信物 · 第 2 讲（仅语音）",
+                "LECTURE_API_STAGE": "5/7 语音分节",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                api_base.record_api_usage(
+                    "https://llmapi.paratera.com/v1",
+                    "DeepSeek-V4.1-Flash",
+                    {"prompt_tokens": 8000, "completion_tokens": 2000},
+                    "5/7 互证融合",
+                    latency_ms=610,
+                )
+                api_base.record_api_usage(
+                    "https://llmapi.paratera.com/v1",
+                    "DeepSeek-V4.1-Flash",
+                    {},
+                    "5/7 互证融合",
+                    latency_ms=120,
+                    status="error",
+                    http_status=429,
+                    error="rate limit",
+                )
+            self.assertFalse(db.exists())
+            lines = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0]["job"], "信物 · 第 2 讲（仅语音）")
+            self.assertEqual(lines[0]["stage"], "5/7 语音分节")
+            self.assertEqual(lines[0]["usage"]["prompt_tokens"], 8000)
+            self.assertEqual(lines[0]["status"], "ok")
+            self.assertEqual(lines[1]["status"], "error")
+            self.assertEqual(lines[1]["http_status"], 429)
+
 
 if __name__ == "__main__":
     unittest.main()

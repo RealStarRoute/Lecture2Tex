@@ -181,8 +181,11 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
         options = {"skip": skip}
         if audio_only:
             options["audio_only"] = True
+        base_job_name = str(params.get("title") or job.get("title") or Path(media).stem).strip()
+        if audio_only and base_job_name and "语音" not in base_job_name:
+            base_job_name = f"{base_job_name}（仅语音）"
         prev_job_env = os.environ.get("LECTURE_API_JOB")
-        os.environ["LECTURE_API_JOB"] = str(params.get("title") or job.get("title") or Path(media).stem).strip()[:120]
+        os.environ["LECTURE_API_JOB"] = base_job_name[:120]
         try:
             pdf = pipeline.run_notes(media, work, backend,
                                      ex.cancel_event, ex.log, on_stage, **options)

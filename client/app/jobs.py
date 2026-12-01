@@ -340,8 +340,11 @@ class JobManager:
                         options = {"keep_llm": keep}
                         if audio_only:
                             options["audio_only"] = True
+                        base_job_name = str(j.title or Path(j.media_path).stem).strip()
+                        if audio_only and base_job_name and "语音" not in base_job_name:
+                            base_job_name = f"{base_job_name}（仅语音）"
                         prev_job_env = os.environ.get("LECTURE_API_JOB")
-                        os.environ["LECTURE_API_JOB"] = str(j.title or Path(j.media_path).stem).strip()[:120]
+                        os.environ["LECTURE_API_JOB"] = base_job_name[:120]
                         try:
                             pdf = pipeline.run_notes(j.media_path, work,
                                                      j.params.get("backend") or "local",

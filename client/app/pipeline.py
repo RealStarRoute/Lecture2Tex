@@ -21,9 +21,11 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from . import config as cfgmod
+from . import usage as usagemod
 from .utils import build_srt, build_txt
 
 #: 仓库根目录（client/ 的上一级）
@@ -304,11 +306,57 @@ def _wsl_environment(env: dict[str, str]) -> None:
     # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
     names = ("SKIP", "START_LLM", "ASR_BATCH",
              "LECTURE_API_JOB", "LECTURE_USAGE_DB",
+             "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL")
     entries = [entry for entry in env.get("WSLENV", "").split(":")
                if entry and entry.split("/")[0] not in names]
     entries.extend(name + "/u" for name in names if name in env)
     env["WSLENV"] = ":".join(entries)
+
+
+def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "") -> int:
+    """增量读取 WSL 子进程写入的 JSONL 用量日志并入库到宿主机 usage.sqlite3。"""
+    if path is None or not path.is_file():
+        return offset
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+    except OSError:
+        return offset
+    if not chunk:
+        return offset
+    nl = chunk.rfind(b"\n")
+    if nl < 0:
+        return offset
+    complete = chunk[:nl + 1]
+    new_offset = offset + nl + 1
+    for raw in complete.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        ts = item.get("created_at")
+        if ts is None:
+            ts = item.get("time")
+        usagemod.record(
+            base_url=str(item.get("base_url") or ""),
+            model=str(item.get("model") or ""),
+            usage=item.get("usage") if isinstance(item.get("usage"), dict) else {},
+            job=str(item.get("job") or default_job or ""),
+            stage=str(item.get("stage") or ""),
+            latency_ms=item.get("latency_ms"),
+            status=str(item.get("status") or "ok"),
+            http_status=item.get("http_status"),
+            error=str(item.get("error") or ""),
+            created_at=ts,
+        )
+    return new_offset
 
 
 
@@ -347,11 +395,18 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             env.update(DEEPSEEK_API_KEY=llm["api_key"].strip(),
                        DEEPSEEK_BASE_URL=llm["base_url"].strip(),
                        DEEPSEEK_MODEL=llm["model"].strip())
+    usage_jsonl: Path | None = None
     if windows:
         prefix = _wsl_prefix(REPO)
         launcher = REPO / "client" / "scripts" / "run_notes_wsl.sh"
+        work_resolved = work.resolve()
+        (work_resolved / "logs").mkdir(parents=True, exist_ok=True)
+        usage_jsonl = work_resolved / "logs" / f".usage_{uuid.uuid4().hex[:8]}.jsonl"
+        env["LECTURE_API_USAGE_LOG"] = _wsl_path(usage_jsonl, prefix)
+        env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
+        env.pop("LECTURE_USAGE_DB", None)
         cmd = [*prefix, "setsid", "--wait", "bash", _wsl_path(launcher, prefix),
-               _wsl_path(RUN_SH, prefix), _wsl_path(work.resolve(), prefix),
+               _wsl_path(RUN_SH, prefix), _wsl_path(work_resolved, prefix),
                _wsl_path(media, prefix)]
     else:
         name = _link_video(media, work)
@@ -378,6 +433,17 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     except OSError as exc:
         raise PipelineError(f"无法启动讲义流水线：{exc}") from exc
     wsl_pid = None
+    usage_lock = threading.Lock()
+    usage_state = {"offset": 0}
+    default_job_label = env.get("LECTURE_API_JOB", "")
+
+    def sync_usage():
+        if usage_jsonl is None:
+            return
+        with usage_lock:
+            usage_state["offset"] = _drain_usage_log(
+                usage_jsonl, usage_state["offset"], default_job=default_job_label,
+            )
 
     def stop_group(sig):
         if windows:
@@ -396,7 +462,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                 pass
 
     def watch():
-        # 流水线一步可以几分钟不出声（日志写进 work/logs/），不能等下一行输出才看取消
+        # 流水线一步可以几分钟不出声（日志写进 work/logs/），不能等下一行输出才看取消；
+        # 同时在 Windows 模式下每秒把 WSL 写出的 API 用量 JSONL 增量同步进宿主机看板库。
         while proc.poll() is None:
             if cancel.wait(1.0):
                 if proc.poll() is None:
@@ -410,33 +477,43 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                     except subprocess.TimeoutExpired:
                         stop_group(9)
                 return
+            sync_usage()
 
     llm_pid = 0
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     wsl_connection_lost = False
     last_stage = ""
-    for raw in proc.stdout:
-        # wsl.exe 的宿主错误可能使用 UTF-16，去掉空字符以识别错误码。
-        line = _ANSI_RE.sub("", raw.replace("\0", "").rstrip("\n"))
-        if windows and "Wsl/Service/" in line:
-            wsl_connection_lost = True
-        if not line.strip():
-            continue
-        match = re.fullmatch(r"LECTURE_WSL_PID=(\d+)", line)
-        if windows and match:
-            wsl_pid = int(match.group(1))
-            continue
-        m = _STAGE_RE.search(line)
-        if m:
-            last_stage = f"{m.group(1)}/7 {m.group(2)}"
-            on_stage(int(m.group(1)), m.group(2))
-        m = _LLM_PID_RE.search(line)
-        if m:
-            llm_pid = int(m.group(1))
-        on_log(line)
-    rc = proc.wait()
-    watcher.join(timeout=5)
+    try:
+        for raw in proc.stdout:
+            # wsl.exe 的宿主错误可能使用 UTF-16，去掉空字符以识别错误码。
+            line = _ANSI_RE.sub("", raw.replace("\0", "").rstrip("\n"))
+            if windows and "Wsl/Service/" in line:
+                wsl_connection_lost = True
+            if not line.strip():
+                continue
+            match = re.fullmatch(r"LECTURE_WSL_PID=(\d+)", line)
+            if windows and match:
+                wsl_pid = int(match.group(1))
+                continue
+            m = _STAGE_RE.search(line)
+            if m:
+                last_stage = f"{m.group(1)}/7 {m.group(2)}"
+                sync_usage()
+                on_stage(int(m.group(1)), m.group(2))
+            m = _LLM_PID_RE.search(line)
+            if m:
+                llm_pid = int(m.group(1))
+            on_log(line)
+        rc = proc.wait()
+        watcher.join(timeout=5)
+    finally:
+        sync_usage()
+        if usage_jsonl is not None:
+            try:
+                usage_jsonl.unlink(missing_ok=True)
+            except OSError:
+                pass
     if not windows and llm_pid and env.get("KEEP_LLM") == "1":
         if cancel.is_set() or rc != 0:
             _kill_pid(llm_pid)

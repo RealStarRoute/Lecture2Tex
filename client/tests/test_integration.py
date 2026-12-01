@@ -385,12 +385,14 @@ class PureAudioSummaryFallbackTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "api_config.json"
+            usage_db = Path(td) / "usage.sqlite3"
             p.write_text(json.dumps({
                 "base_url": "https://fallback.example/v1",
                 "text_model": "DeepSeek-V4.1-Flash",
                 "api_key": "sk-fallback-valid-key-1234",
             }), encoding="utf-8")
-            with patch.object(cfgmod, "NOTES_API_CONFIG", p), \
+            with patch.dict(os.environ, {"LECTURE_USAGE_DB": str(usage_db)}, clear=False), \
+                    patch.object(cfgmod, "NOTES_API_CONFIG", p), \
                     patch.object(summarize.requests, "post", side_effect=fake_post):
                 out = summarize._chat({
                     "provider": "api",

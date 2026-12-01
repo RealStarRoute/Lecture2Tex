@@ -333,5 +333,97 @@ class UsageHttpTest(unittest.TestCase):
         self.assertNotIn("本地模式", sess)
 
 
+class WslUsageBridgeTest(unittest.TestCase):
+    """验证 Windows 客户端通过 JSONL 桥接同步 WSL 仅语音/完整流水线费用。"""
+
+    def test_wsl_environment_forwards_usage_bridge_vars(self):
+        from app import pipeline
+
+        env = {
+            "LECTURE_API_JOB": "高等代数 · 第 1 讲（仅语音）",
+            "LECTURE_API_USAGE_LOG": "/mnt/d/work/logs/.usage.jsonl",
+            "LECTURE_USAGE_SKIP_SQLITE": "1",
+        }
+        pipeline._wsl_environment(env)
+        entries = set(env["WSLENV"].split(":"))
+        self.assertIn("LECTURE_API_JOB/u", entries)
+        self.assertIn("LECTURE_API_USAGE_LOG/u", entries)
+        self.assertIn("LECTURE_USAGE_SKIP_SQLITE/u", entries)
+
+    def test_drain_usage_log_incremental_audio_only(self):
+        from app import pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "usage.sqlite3"
+            log = Path(tmp) / "usage.jsonl"
+            with mock.patch.dict(os.environ, {"LECTURE_USAGE_DB": str(db)}, clear=False):
+                rec1 = {
+                    "created_at": 1_764_580_000.0,
+                    "base_url": "https://llmapi.paratera.com/v1",
+                    "model": "DeepSeek-V4.1-Flash",
+                    "job": "高等代数 · 第 1 讲（仅语音）",
+                    "stage": "5/7 语音分节",
+                    "usage": {"prompt_tokens": 50_000, "completion_tokens": 10_000},
+                    "latency_ms": 900,
+                    "status": "ok",
+                    "http_status": 200,
+                    "error": "",
+                }
+                rec2 = {
+                    "created_at": 1_764_580_060.0,
+                    "base_url": "https://llmapi.paratera.com/v1",
+                    "model": "DeepSeek-V4.1-Flash",
+                    "job": "高等代数 · 第 1 讲（仅语音）",
+                    "stage": "6/7 JSON to TeX（api：通读分节 → 逐节写稿）",
+                    "usage": {"prompt_tokens": 80_000, "completion_tokens": 20_000},
+                    "latency_ms": 1400,
+                    "status": "ok",
+                    "http_status": 200,
+                    "error": "",
+                }
+                # 模拟第一条完整 + 第二条尚未写完换行符
+                line1 = json.dumps(rec1, ensure_ascii=False) + "\n"
+                line2 = json.dumps(rec2, ensure_ascii=False) + "\n"
+                log.write_bytes((line1 + line2[:20]).encode("utf-8"))
+
+                off = pipeline._drain_usage_log(log, 0)
+                ov1 = usage.overview(days="all")
+                self.assertEqual(ov1["totals"]["ok"], 1)
+                self.assertGreater(ov1["totals"]["cost_cny"], 0)
+
+                # 补齐第二条并追加一条失败记录
+                rec3 = {
+                    "created_at": 1_764_580_090.0,
+                    "base_url": "https://llmapi.paratera.com/v1",
+                    "model": "DeepSeek-V4.1-Flash",
+                    "job": "",
+                    "stage": "6/7 JSON to TeX（api：通读分节 → 逐节写稿）",
+                    "usage": {},
+                    "latency_ms": 300,
+                    "status": "error",
+                    "http_status": 500,
+                    "error": "upstream error",
+                }
+                with log.open("ab") as fh:
+                    fh.write((line2[20:] + json.dumps(rec3, ensure_ascii=False) + "\n").encode("utf-8"))
+
+                off2 = pipeline._drain_usage_log(log, off, default_job="高等代数 · 第 1 讲（仅语音）")
+                self.assertGreater(off2, off)
+                # 重复调用不重复入库
+                self.assertEqual(pipeline._drain_usage_log(log, off2), off2)
+
+                ov2 = usage.overview(days="all")
+                self.assertEqual(ov2["totals"]["ok"], 2)
+                self.assertEqual(ov2["totals"]["errors"], 1)
+                self.assertEqual(ov2["totals"]["prompt_tokens"], 130_000)
+                self.assertEqual(ov2["totals"]["completion_tokens"], 30_000)
+                self.assertGreater(ov2["totals"]["cost_cny"], ov1["totals"]["cost_cny"])
+                stages = {s["stage"]: s for s in ov2["by_stage"]}
+                self.assertIn("5/7 语音分节", stages)
+                self.assertIn("6/7 JSON to TeX", stages)
+                self.assertEqual(len(ov2["videos"]), 1)
+                self.assertEqual(ov2["videos"][0]["job"], "高等代数 · 第 1 讲（仅语音）")
+
+
 if __name__ == "__main__":
     unittest.main()

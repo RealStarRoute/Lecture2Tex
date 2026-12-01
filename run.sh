@@ -131,10 +131,21 @@ cd "$ROOT"
 if [[ -z "${LECTURE_API_JOB:-}" ]]; then
   _v_base="$(basename "$V")"
   _v_parent="$(basename "$(dirname "$V")")"
-  if [[ "$_v_base" =~ ^[0-9]+$ && -n "$_v_parent" && "$_v_parent" != "data" && "$_v_parent" != "." ]]; then
-    export LECTURE_API_JOB="${_v_parent} · 第 ${_v_base} 讲"
+  _v_grand="$(basename "$(dirname "$(dirname "$V")")")"
+  if [[ "$_v_base" == "audio-only" && "$_v_parent" =~ ^[0-9]+$ && -n "$_v_grand" && "$_v_grand" != "data" && "$_v_grand" != "." ]]; then
+    export LECTURE_API_JOB="${_v_grand} · 第 ${_v_parent} 讲（仅语音）"
+  elif [[ "$_v_base" =~ ^[0-9]+$ && -n "$_v_parent" && "$_v_parent" != "data" && "$_v_parent" != "." ]]; then
+    if [[ "$AUDIO_ONLY" == "1" ]]; then
+      export LECTURE_API_JOB="${_v_parent} · 第 ${_v_base} 讲（仅语音）"
+    else
+      export LECTURE_API_JOB="${_v_parent} · 第 ${_v_base} 讲"
+    fi
   else
-    export LECTURE_API_JOB="${NAME%.*}"
+    if [[ "$AUDIO_ONLY" == "1" ]]; then
+      export LECTURE_API_JOB="${NAME%.*}（仅语音）"
+    else
+      export LECTURE_API_JOB="${NAME%.*}"
+    fi
   fi
 fi
 
