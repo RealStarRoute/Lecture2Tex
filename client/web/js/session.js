@@ -5,8 +5,14 @@ window.fetch = async (...args) => {
   return response;
 };
 fetch('/api/auth/me').then(r => r.json()).then(user => {
-  document.getElementById('accountName').textContent = user.local_client ? '本地模式' : (user.username || '');
-  document.getElementById('logoutButton').hidden = Boolean(user.local_client);
+  const acc = document.getElementById('accountName');
+  if (acc) {
+    const isLocal = Boolean(user.local_client);
+    acc.textContent = isLocal ? '' : (user.username || '');
+    acc.hidden = isLocal || !user.username;
+  }
+  const logoutBtn = document.getElementById('logoutButton');
+  if (logoutBtn) logoutBtn.hidden = Boolean(user.local_client);
 });
 document.getElementById('logoutButton').onclick = async () => {
   const response = await fetch('/api/auth/logout', {method: 'POST'});

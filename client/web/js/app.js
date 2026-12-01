@@ -59,10 +59,10 @@ async function loadGlobalCourseSelect() {
 async function applyRoute() {
   const { name, params } = currentRoute();
   document.querySelectorAll('.page').forEach(p => { p.hidden = p.id !== PAGE[name]; });
-  document.querySelectorAll('.sidenav a[data-route]').forEach(a => {
+  document.querySelectorAll('[data-route]').forEach(a => {
     a.classList.toggle('on', a.dataset.route === name);
   });
-  document.title = (TITLE[name] || '学习工作台') + ' · Lecture2TeX';
+  document.title = (TITLE[name] || '课程讲义') + ' · 记学';
 
   if (name === 'usage') await loadUsage();
   if (name === 'courses') await loadCoursesHub();

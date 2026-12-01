@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lecture2TeX · 学习工作台</title>
+<title>记学</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/styles.css">
 <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css">
 </head>
 <body>
 <header class="workbench-header">
-  <h1>Lecture2<em>TeX</em><span class="workbench-name"> · 学习工作台</span></h1>
+  <h1 class="brand-heading"><a href="#/courses" class="brand-logo" aria-label="记学"><span class="brand-ji">记</span><span class="brand-xue">学</span></a></h1>
   <div class="gsearch-wrap">
     <input id="globalSearchInput" type="search" placeholder="跨讲搜索讲义、公式、考点… (按 / 聚焦)" aria-label="全局跨讲搜索">
     <button type="button" id="globalSearchBtn">搜索</button>
@@ -19,8 +19,9 @@
   <div class="sysline" id="sysline" hidden></div>
   <label class="course-pick">课程 <select id="courseSelect"><option value="">全部课程</option></select></label>
   <div class="workbench-actions">
-    <span id="accountName"></span><button id="logoutButton">退出登录</button>
-    <button onclick="openSettings()">⚙ 设置</button>
+    <span id="accountName" hidden></span><button id="logoutButton" hidden>退出登录</button>
+    <a href="#/usage" class="header-action-btn" data-route="usage" id="navUsageBtn">📊 用量看板</a>
+    <button type="button" class="header-action-btn" onclick="openSettings()">⚙ 设置</button>
   </div>
 </header>
 
@@ -30,7 +31,6 @@
     <a href="#/knowledge" data-route="knowledge">🧠 知识中心</a>
     <a href="#/qa" data-route="qa">🤖 有问必答</a>
     <a href="#/practice" data-route="practice">📝 刷题复盘</a>
-    <a href="#/usage" data-route="usage">用量看板</a>
     <a href="#/workspace" data-route="workspace">🎬 视频加工</a>
     <hr style="border:none;border-top:1px solid var(--line);margin:8px 4px">
     <a href="/reader.html">📖 独立阅读器</a>
@@ -73,7 +73,7 @@
           <label for="mode">任务类型</label>
           <select id="mode" aria-describedby="summaryInputHint" onchange="syncMode()">
             <option value="audio">仅语音讲义 PDF</option>
-            <option value="notes">完整讲义 PDF（Lecture2Tex 流水线）</option>
+            <option value="notes">完整讲义 PDF</option>
           </select>
         </div>
         <div>

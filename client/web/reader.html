@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>本地讲义 · Lecture2TeX</title>
+  <title>本地讲义 · 记学</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/assets/styles.css" />
   <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css" />
@@ -33,7 +33,7 @@
     .pdf-page-placeholder { display:flex; align-items:center; justify-content:center; color:var(--fg2); font-size:13px; background:var(--bg3); width:100%; height:100%; min-height:inherit; }
     .pdf-overlay { position:absolute; inset:0; pointer-events:none; }
     .pdf-ts-hit { position:absolute; pointer-events:auto; cursor:pointer; border-radius:3px; background:transparent; border:1px solid transparent; transition:.12s; }
-    .pdf-ts-hit:hover { background:rgba(14,163,107,.18); border-color:var(--acc); }
+    .pdf-ts-hit:hover { background:rgba(30,78,104,.16); border-color:var(--acc); }
     .reader-tools { display:flex; gap:7px; align-items:center; flex-wrap:wrap; }
     .reader-tools input { width:140px; }
     .reader-tools input[type=number] { width:76px; }
@@ -44,7 +44,7 @@
 </head>
 <body>
   <header>
-    <h1>Lecture2<em>TeX</em> · 本地讲义</h1>
+    <h1 class="brand-heading"><a href="/#/courses" class="brand-logo" aria-label="记学"><span class="brand-ji">记</span><span class="brand-xue">学</span></a><span class="brand-sub">· 本地讲义</span></h1>
     <div class="reader-bar">
       <span class="badge ok" id="modeBadge">本地数据</span>
       <select id="vaultSelect" style="display:none" title="切换讲次"></select>

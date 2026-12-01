@@ -315,6 +315,16 @@ class UsageHttpTest(unittest.TestCase):
         self.assertIn("by_week", code)
         self.assertIn("by_month", code)
 
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('class="brand-ji">记</span><span class="brand-xue">学</span>', html)
+        self.assertIn('<option value="notes">完整讲义 PDF</option>', html)
+        self.assertNotIn("（Lecture2Tex 流水线）", html)
+        self.assertNotIn('<a href="#/usage" data-route="usage">用量看板</a>', html)
+        self.assertIn('id="navUsageBtn"', html)
+
+        sess = (ROOT / "web" / "js" / "session.js").read_text(encoding="utf-8")
+        self.assertNotIn("本地模式", sess)
+
 
 if __name__ == "__main__":
     unittest.main()
