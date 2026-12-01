@@ -71,6 +71,37 @@ async function applyRoute() {
   if (name === 'practice') await loadPractice(params);
 }
 
+const QUOTES = [
+  { text: '世界很大，值得去看看它为什么这样转。', author: '理查德·费曼' },
+  { text: '好奇心比答案走得更远。', author: '' },
+  { text: '在未知面前，困惑不是笨拙，而是理解的起点。', author: '' },
+  { text: '今天弄懂一个小问题，就已经比昨天靠近真理一点。', author: '' },
+  { text: '科学就像在暗室里摸索开关，摸索本身也有微光。', author: '' },
+  { text: '不必急着看清整座山，先认出脚下这一块石头就够了。', author: '' },
+  { text: '凡有所思，皆有所得；慢慢走，路会自己长出来。', author: '' },
+  { text: '真正重要的东西，往往始于一句“为什么会这样呢”。', author: '' },
+  { text: '生活中没有可怕的东西，只有等待被理解的东西。', author: '玛丽·居里' },
+  { text: '仰望星空的时候，记得保持少年般单纯的好奇。', author: '斯蒂芬·霍金' },
+  { text: '未知从来不是高墙，而是向远方敞开的旷野。', author: '' },
+  { text: '把复杂的事一点点拆开看，万物都有温柔的秩序。', author: '' },
+];
+
+let _quoteIndex = -1;
+function showQuote(step = 0) {
+  const box = document.getElementById('sidebarQuote');
+  const txt = document.getElementById('quoteText');
+  const aut = document.getElementById('quoteAuthor');
+  if (!box || !txt || !aut) return;
+  if (_quoteIndex < 0) {
+    _quoteIndex = Math.floor(Math.random() * QUOTES.length);
+  } else if (step) {
+    _quoteIndex = (_quoteIndex + step) % QUOTES.length;
+  }
+  const q = QUOTES[_quoteIndex];
+  txt.textContent = q.text;
+  aut.textContent = q.author ? `—— ${q.author}` : '';
+}
+
 function bind() {
   bindUsage();
   bindCoursesHub();
@@ -78,6 +109,16 @@ function bind() {
   bindQa();
   bindPractice();
   bindGlobalSearch();
+
+  showQuote(0);
+  const qBox = document.getElementById('sidebarQuote');
+  qBox?.addEventListener('click', () => showQuote(1));
+  qBox?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      showQuote(1);
+    }
+  });
 
   document.getElementById('examClose')?.addEventListener('click', () => {
     document.getElementById('examDrawer')?.close();

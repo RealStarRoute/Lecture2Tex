@@ -10,7 +10,7 @@
 </head>
 <body>
 <header class="workbench-header">
-  <h1 class="brand-heading"><a href="#/courses" class="brand-logo" aria-label="记学"><span class="brand-ji">记</span><span class="brand-xue">学</span></a></h1>
+  <h2 class="brand-heading brand-mobile"><a href="#/courses" class="brand-logo" aria-label="记学"><span class="brand-ji">记</span><span class="brand-xue">学</span></a></h2>
   <div class="gsearch-wrap">
     <input id="globalSearchInput" type="search" placeholder="跨讲搜索讲义、公式、考点… (按 / 聚焦)" aria-label="全局跨讲搜索">
     <button type="button" id="globalSearchBtn">搜索</button>
@@ -27,6 +27,9 @@
 
 <div class="app-shell">
   <nav class="sidenav" id="sidenav">
+    <div class="sidebar-brand">
+      <h1 class="brand-heading"><a href="#/courses" class="brand-logo brand-logo-lg" aria-label="记学"><span class="brand-ji">记</span><span class="brand-xue">学</span></a></h1>
+    </div>
     <a href="#/courses" data-route="courses">📚 课程讲义</a>
     <a href="#/knowledge" data-route="knowledge">🧠 知识中心</a>
     <a href="#/qa" data-route="qa">🤖 有问必答</a>
@@ -34,6 +37,10 @@
     <a href="#/workspace" data-route="workspace">🎬 视频加工</a>
     <hr style="border:none;border-top:1px solid var(--line);margin:8px 4px">
     <a href="/reader.html">📖 独立阅读器</a>
+    <div class="sidebar-quote" id="sidebarQuote" title="轻点换一句" role="button" tabindex="0">
+      <p class="quote-text" id="quoteText"></p>
+      <div class="quote-foot"><span class="quote-author" id="quoteAuthor"></span><span class="quote-hint">↻</span></div>
+    </div>
   </nav>
   <main id="page-root">
     <section class="page" id="page-workspace" data-page="workspace">
@@ -429,6 +436,7 @@
 </div>
 
 <div id="catMenu"></div>
+<img src="/assets/img/pku_seal.svg" alt="" class="pku-watermark" aria-hidden="true">
 
 <script defer src="/assets/vendor/katex/katex.min.js"></script>
 <script defer src="/assets/vendor/katex/auto-render.min.js"></script>

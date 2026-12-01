@@ -317,10 +317,17 @@ class UsageHttpTest(unittest.TestCase):
 
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('class="brand-ji">记</span><span class="brand-xue">学</span>', html)
+        self.assertIn('brand-logo-lg', html)
+        self.assertIn('id="sidebarQuote"', html)
+        self.assertIn('/assets/img/pku_seal.svg', html)
         self.assertIn('<option value="notes">完整讲义 PDF</option>', html)
         self.assertNotIn("（Lecture2Tex 流水线）", html)
         self.assertNotIn('<a href="#/usage" data-route="usage">用量看板</a>', html)
         self.assertIn('id="navUsageBtn"', html)
+
+        st, body = self._req("GET", "/assets/img/pku_seal.svg", headers={"Cookie": self.cookie})
+        self.assertEqual(st, 200)
+        self.assertIn(b"<svg", body)
 
         sess = (ROOT / "web" / "js" / "session.js").read_text(encoding="utf-8")
         self.assertNotIn("本地模式", sess)

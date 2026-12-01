@@ -466,6 +466,7 @@ class Handler(BaseHTTPRequestHandler):
             ".css": "text/css; charset=utf-8",
             ".woff2": "font/woff2",
             ".ttf": "font/ttf",
+            ".svg": "image/svg+xml",
             ".bcmap": "application/octet-stream",
             ".pfb": "application/octet-stream",
         }.get(ext) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
