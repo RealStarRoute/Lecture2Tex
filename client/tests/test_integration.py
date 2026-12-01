@@ -425,6 +425,32 @@ class PureAudioSummaryFallbackTest(unittest.TestCase):
         self.assertIn(r"\adjustbox{max width=\linewidth}{$\displaystyle", tex)
         self.assertIn(r"\section{值得记住的话}", tex)
         self.assertIn("DeepSeek-V4.1-Flash", tex)
+        # 内容脉络中的平铺无序条应去点成连续自然段，而值得记住的话仍保留分条
+        body_sec = tex.split(r"\section{内容脉络}")[1].split(r"\section{关键要点}")[0]
+        self.assertNotIn(r"\begin{itemize}", body_sec)
+        quotes_sec = tex.split(r"\section{值得记住的话}")[1]
+        self.assertIn(r"\begin{itemize}", quotes_sec)
+
+    def test_markdown_to_lecture_tex_flowing_prose_and_theorem_envs(self):
+        md = (
+            "## 内容脉络\n"
+            "### 域的公理化（38:12-46:50）\n"
+            "从复数的不同实现出发可以抽象出一般集合上的运算（33:12-34:13）。"
+            "进一步地，运算不必局限于数集（37:36-38:12）。\n\n"
+            "**定义（域）**：设 $F$ 是至少含两个元素的集合，定义加法与乘法满足域公理（38:12-46:50）。\n\n"
+            "**定理（非零特征为素数）**：若域的特征 $m>0$，则 $m$ 必为素数（1:14:38-1:15:50）。\n"
+        )
+        tex = summary_pdf.markdown_to_lecture_tex(md, title="域论")
+        self.assertIn(
+            r"\tsmarkcopy{33:12-34:13}{从复数的不同实现出发可以抽象出一般集合上的运算。} "
+            r"\tsmarkcopy{37:36-38:12}{进一步地，运算不必局限于数集。}",
+            tex,
+        )
+        self.assertIn(r"\begin{definition}[域]", tex)
+        self.assertIn(r"\begin{theorem}[非零特征为素数]", tex)
+        # 回归：孤立时间戳行不能触发无限递归
+        lone = summary_pdf.markdown_to_lecture_tex("## 内容脉络\n（12:03）\n", title="孤立时间戳")
+        self.assertIn(r"\tsbadge{12:03}", lone)
 
     @unittest.skipUnless(summary_pdf._find_tectonic(), "tectonic 未安装")
     def test_build_summary_pdf_compiles_real_pdf(self):

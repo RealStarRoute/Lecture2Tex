@@ -310,6 +310,83 @@ def _convert_inline(raw: str, tokens: dict[str, str], *, in_heading: bool = Fals
     return s
 
 
+_THEOREM_ENV_MAP = {
+    "定义": "definition",
+    "定理": "theorem",
+    "引理": "lemma",
+    "推论": "corollary",
+    "命题": "proposition",
+    "例": "example",
+    "例题": "example",
+    "注": "remark",
+}
+_THEOREM_PARA_RE = re.compile(
+    r"^\*\*(?P<kind>定义|定理|引理|推论|命题|例题|例|注)"
+    r"(?:[（(](?P<name>[^）)]+)[）)])?\*\*\s*[：:]\s*(?P<body>.+)$"
+)
+
+
+def _convert_prose_paragraph(raw: str, tokens: dict[str, str]) -> str:
+    """将连续自然段中的句级时间戳转为 Lecture2TeX 同款 \\tsmarkcopy{mm:ss}{句子}。"""
+    s = raw.strip()
+    if not s:
+        return ""
+    matches = list(_TS_INLINE_RE.finditer(s))
+    if not matches:
+        return _convert_inline(s, tokens)
+    # 单个句首时间戳（如 （04:37-07:03）正文）直接转成句末 \tsmarkcopy；若只有时间戳则输出 \tsbadge
+    if len(matches) == 1 and matches[0].start() == 0:
+        m0 = matches[0]
+        t1 = m0.group("p1") or m0.group("b1")
+        t2 = m0.group("p2") or m0.group("b2") or m0.group("b3")
+        label = _format_ts_label(t1, t2)
+        rest = s[m0.end():].strip()
+        if not rest:
+            return f"\\tsbadge{{{label}}}"
+        return f"\\tsmarkcopy{{{label}}}{{{_convert_inline(rest, tokens)}}}"
+    chunks: list[str] = []
+    pos = 0
+    for m in matches:
+        t1 = m.group("p1") or m.group("b1")
+        t2 = m.group("p2") or m.group("b2") or m.group("b3")
+        label = _format_ts_label(t1, t2)
+        seg = s[pos:m.start()].strip()
+        end = m.end()
+        # 吸收紧跟在时间戳后的单句标点，归到正文末尾再挂蓝色时间戳
+        if end < len(s) and s[end] in "。；;！？!?.":
+            punct = s[end]
+            end += 1
+            if seg and not seg.endswith(("。", "；", ";", "！", "!", "？", "?", ".")):
+                seg += punct
+        if seg:
+            chunks.append(f"\\tsmarkcopy{{{label}}}{{{_convert_inline(seg, tokens)}}}")
+        else:
+            chunks.append(f"\\tsbadge{{{label}}}")
+        pos = end
+    tail = s[pos:].strip()
+    if tail:
+        chunks.append(_convert_inline(tail, tokens))
+    return " ".join(chunks)
+
+
+def _render_paragraph_or_theorem(raw: str, tokens: dict[str, str]) -> str:
+    """识别 **定义/定理/例（名称）**：... 并输出原生 amsthm 环境；否则输出连续讲义自然段。"""
+    s = raw.strip()
+    m_th = _THEOREM_PARA_RE.match(s)
+    if m_th:
+        env = _THEOREM_ENV_MAP[m_th.group("kind")]
+        name = (m_th.group("name") or "").strip()
+        body_tex = _convert_prose_paragraph(m_th.group("body").strip(), tokens)
+        if name:
+            name_tex = _convert_inline(name, tokens, in_heading=True)
+            # 防止可选参数里出现裸 ] 截断 \begin{env}[...]
+            if "]" in name_tex:
+                name_tex = "{" + name_tex + "}"
+            return f"\\begin{{{env}}}[{name_tex}]\n{body_tex}\n\\end{{{env}}}"
+        return f"\\begin{{{env}}}\n{body_tex}\n\\end{{{env}}}"
+    return _convert_prose_paragraph(s, tokens)
+
+
 def _convert_sentence_with_ts(raw: str, tokens: dict[str, str]) -> str:
     """将带句首/句末时间戳的条目转成 Lecture2TeX 同款 \\tsmarkcopy{mm:ss}{正文}。"""
     s = raw.strip()
@@ -335,7 +412,7 @@ def _convert_sentence_with_ts(raw: str, tokens: dict[str, str]) -> str:
             body_raw += punct
         body = _convert_inline(body_raw, tokens)
         return f"\\tsmarkcopy{{{label}}}{{{body}}}"
-    return _convert_inline(s, tokens)
+    return _convert_prose_paragraph(s, tokens)
 
 
 def _split_md_table_row(line: str) -> list[str]:
@@ -420,6 +497,27 @@ def markdown_to_lecture_tex(
     cur_section = ""
     one_liner_buf: list[str] = []
     para_buf: list[str] = []
+    prose_bullets: list[str] = []      # 内容脉络下兜底去点合并为连续自然段
+
+    def _flush_prose_bullets() -> None:
+        nonlocal prose_bullets
+        if not prose_bullets:
+            return
+        # 每 2-3 句（或约 220 字）合成一个自然段，兼顾连贯性与阅读呼吸感
+        group: list[str] = []
+        g_chars = 0
+        for item in prose_bullets:
+            tex_seg = _convert_sentence_with_ts(item, tokens)
+            group.append(tex_seg)
+            g_chars += len(item)
+            if len(group) >= 3 or g_chars >= 220:
+                out.append(" ".join(group))
+                out.append("")
+                group, g_chars = [], 0
+        if group:
+            out.append(" ".join(group))
+            out.append("")
+        prose_bullets = []
 
     def _flush_para() -> None:
         nonlocal para_buf
@@ -430,9 +528,9 @@ def markdown_to_lecture_tex(
         if not joined:
             return
         if cur_section == "一句话总结":
-            one_liner_buf.append(_convert_sentence_with_ts(joined, tokens))
+            one_liner_buf.append(_convert_prose_paragraph(joined, tokens))
         else:
-            out.append(_convert_sentence_with_ts(joined, tokens))
+            out.append(_render_paragraph_or_theorem(joined, tokens))
             out.append("")
 
     def _flush_one_liner() -> None:
@@ -467,6 +565,7 @@ def markdown_to_lecture_tex(
         # 块占位符（展示公式 / 代码块）
         if stripped in blocks:
             _flush_para()
+            _flush_prose_bullets()
             _close_quote()
             out.append(blocks[stripped])
             prev_was_block = True
@@ -483,6 +582,7 @@ def markdown_to_lecture_tex(
         # 分隔线
         if _HR_RE.match(stripped):
             _flush_para()
+            _flush_prose_bullets()
             _close_lists()
             _close_quote()
             out.append(r"\medskip\noindent\rule{\linewidth}{0.4pt}\medskip")
@@ -493,6 +593,7 @@ def markdown_to_lecture_tex(
         m_h = _HEADING_RE.match(stripped)
         if m_h:
             _flush_para()
+            _flush_prose_bullets()
             _flush_one_liner()
             _close_lists()
             _close_quote()
@@ -523,6 +624,7 @@ def markdown_to_lecture_tex(
         # Markdown 表格
         if i + 1 < len(lines) and "|" in stripped and _TABLE_SEP_RE.match(lines[i + 1]):
             _flush_para()
+            _flush_prose_bullets()
             _close_lists()
             _close_quote()
             head = _split_md_table_row(stripped)
@@ -538,6 +640,7 @@ def markdown_to_lecture_tex(
         # 引用块 > ...
         if stripped.startswith(">"):
             _flush_para()
+            _flush_prose_bullets()
             _close_lists()
             if not in_quote:
                 out.append(r"\begin{quote}")
@@ -548,7 +651,7 @@ def markdown_to_lecture_tex(
             i += 1
             continue
 
-        # 列表（支持嵌套 itemize / enumerate）
+        # 列表（支持嵌套 itemize / enumerate；内容脉络下的平铺无序条自动去点成连贯自然段）
         m_ul = _UL_RE.match(raw_ln)
         m_ol = _OL_RE.match(raw_ln) if not m_ul else None
         if m_ul or m_ol:
@@ -559,6 +662,26 @@ def markdown_to_lecture_tex(
             indent = len(m_li.group(1).replace("\t", "    "))
             env = "itemize" if m_ul else "enumerate"
             item_text = m_li.group(2).strip()
+            if cur_section == "内容脉络" and env == "itemize" and indent == 0 and not list_stack:
+                # 看看下一行非空行是不是缩进子项：若不是，则去点成连续讲解自然段
+                nxt = i + 1
+                while nxt < len(lines) and not lines[nxt].strip():
+                    nxt += 1
+                next_is_sub = False
+                if nxt < len(lines):
+                    nm = _UL_RE.match(lines[nxt]) or _OL_RE.match(lines[nxt])
+                    if nm and len(nm.group(1).replace("\t", "    ")) > 0:
+                        next_is_sub = True
+                if not next_is_sub:
+                    if _THEOREM_PARA_RE.match(item_text):
+                        _flush_prose_bullets()
+                        out.append(_render_paragraph_or_theorem(item_text, tokens))
+                        out.append("")
+                    else:
+                        prose_bullets.append(item_text)
+                    i += 1
+                    continue
+            _flush_prose_bullets()
             while list_stack and list_stack[-1][0] > indent:
                 _, old_env = list_stack.pop()
                 out.append(f"\\end{{{old_env}}}")
@@ -575,6 +698,7 @@ def markdown_to_lecture_tex(
             continue
 
         # 普通段落行（若刚接在列表项内的展示公式后面，则保持在当前列表项内）
+        _flush_prose_bullets()
         if list_stack and not prev_was_block and not raw_ln.startswith(("  ", "\t")):
             _close_lists()
         prev_was_block = False
@@ -582,6 +706,7 @@ def markdown_to_lecture_tex(
         i += 1
 
     _flush_para()
+    _flush_prose_bullets()
     _flush_one_liner()
     _close_lists()
     _close_quote()
