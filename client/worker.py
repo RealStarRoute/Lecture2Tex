@@ -194,6 +194,13 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
     cfg = cfgmod.load()
     asr_cfg = cfg["asr"]
     llm_cfg = cfgmod.llm_settings(cfg)
+    raw_provider = str((cfg.get("llm") or {}).get("provider", "auto")).strip().lower()
+    if raw_provider == "auto" and pipeline.is_local_url(llm_cfg.get("base_url", "")):
+        if not pipeline._llm_healthy(llm_cfg.get("base_url", "")):
+            fb = summarize.repo_api_llm_cfg(llm_cfg)
+            if fb is not None:
+                llm_cfg = fb
+                ex.log(f"未配置客户端云端密钥且本地大模型未运行，自动复用仓库文本模型（{llm_cfg.get('model')}）")
     out = Path(params["work_dir"]) if params.get("work_dir") else (Path(cfgmod.outputs_dir(cfg)) / job["id"])
     out.mkdir(parents=True, exist_ok=True)
     lang = params.get("language") or "auto"
@@ -204,6 +211,15 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
 
     wav = out / "audio.wav"
     tj = out / "transcript.json"
+    if transcript is None and not (tj.exists() and tj.stat().st_size > 2):
+        # 优先复用输出目录或视频所在讲次目录已有的 asr.json，避免重复转写
+        media_dir = Path(job["media_path"]).parent
+        for cand_dir in (out, media_dir):
+            reused = pipeline.transcript_from_asr(cand_dir)
+            if reused is not None:
+                transcript = reused
+                ex.log(f"复用已有转写 {cand_dir / 'asr.json'}，跳过重复转写")
+                break
     if transcript is not None:
         tj.write_text(json.dumps(transcript, ensure_ascii=False, indent=1), "utf-8")
     elif tj.exists() and tj.stat().st_size > 2:

@@ -30,7 +30,8 @@ from app import knowledge as knowledgemod
 from app import generate as generatemod
 from app import practice as practicemod
 from app import relay as relaymod
-from app.summarize import LLMAuthError, _chat
+from app.summarize import LLMAuthError, _chat, resolve_summary_llm
+from app import transcribe as transcribemod
 from app.utils import is_media_file, find_local_models
 
 ROOT = Path(__file__).resolve().parent
@@ -50,12 +51,15 @@ def api_system(cfg: dict) -> dict:
     import sys
     notes_ok, notes_why = pipeline.available()
     notes_api_source = cfgmod.notes_api_source(cfg)
+    models = list(find_local_models())
+    if transcribemod.qwen_asr_available() and "qwen3-asr" not in models:
+        models.append("qwen3-asr")
     return {
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
         "python": sys.version.split()[0],
         "device": gpu,
-        "models": find_local_models(),
+        "models": models,
         "asr_model": cfg["asr"].get("model"),
         "llm_provider": cfg["llm"].get("provider", "auto"),
         "llm_provider_effective": cfgmod.effective_provider(cfg),
@@ -131,7 +135,7 @@ def api_browse(cfg: dict, raw_path: str) -> dict:
 
 
 def api_test_llm(cfg: dict) -> dict:
-    llm = cfgmod.llm_settings(cfgmod.load())
+    llm = resolve_summary_llm(cfgmod.load())
     if pipeline.is_local_url(llm.get("base_url", "")) and not pipeline._llm_healthy(llm["base_url"]):
         return {"ok": False, "error": "本地 llama-server 未运行（任务开始时会自动拉起，测试不拉起）"}
     try:
@@ -307,9 +311,27 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         handler._json({"ok": ok})
         return True
     if action in ("retry", "resume") and method == "POST":
+        body = handler._body() if int(handler.headers.get("Content-Length") or 0) > 0 else {}
+        patch = {k: body[k] for k in ("language", "style", "extra_request") if k in body}
+        allow_done = (action == "resume" and row.get("status") == "succeeded")
+        if allow_done:
+            # 重新总结：保留 transcript.json，清空旧分块缓存和旧 summary.md
+            import shutil
+            out_dir, _ = _job_dirs(cfgmod.load(), jid, _queue_params(row))
+            blk_dir = out_dir / "blocks"
+            if blk_dir.is_dir():
+                shutil.rmtree(blk_dir, ignore_errors=True)
+            sm = out_dir / "summary.md"
+            if sm.is_file():
+                try:
+                    sm.unlink()
+                except OSError:
+                    pass
         conn = _qconn()
         try:
-            attempt = storemod.retry(conn, owner, jid)
+            attempt = storemod.retry(conn, owner, jid,
+                                     allow_succeeded=allow_done,
+                                     params_patch=patch or None)
         finally:
             conn.close()
         handler._json({"ok": attempt is not None, "attempt": attempt})

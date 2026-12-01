@@ -25,10 +25,10 @@ from app import jobs as jobsmod  # noqa: E402
 from app import pipeline, summarize, transcribe  # noqa: E402
 
 
-@unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg 未安装")
+@unittest.skipUnless(Path(transcribe._find_ffmpeg()).is_file() or shutil.which("ffmpeg"), "FFmpeg 未安装")
 class AudioOnlyTest(unittest.TestCase):
     def make_video(self, path, with_audio):
-        args = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        args = [transcribe._find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                 "color=c=blue:s=32x32:r=5:d=1"]
         if with_audio:
             args += ["-f", "lavfi", "-i", "sine=f=600:sample_rate=44100:d=1", "-c:a", "aac"]
@@ -315,6 +315,86 @@ class DefaultToAPITest(unittest.TestCase):
             self.skipTest("api_system 不可直接调用")
         self.assertIn("notes_api", info)
         self.assertNotIn("api_key", json.dumps(info))
+
+
+class PureAudioSummaryFallbackTest(unittest.TestCase):
+    def test_transcribe_falls_back_to_qwen_when_whisper_missing(self):
+        expected = {"language": "Chinese", "duration": 5.0,
+                    "segments": [{"start": 0.0, "end": 5.0, "text": "测试转写"}]}
+        with patch.object(transcribe, "load_model", side_effect=FileNotFoundError("no whisper")), \
+                patch.object(transcribe, "find_local_models", return_value=[]), \
+                patch.object(transcribe, "qwen_asr_available", return_value=True), \
+                patch.object(transcribe, "transcribe_qwen", return_value=expected) as mock_qwen:
+            got = transcribe.transcribe(Path("/tmp/a.wav"), {"model": "faster-whisper-large-v3"}, "zh")
+        self.assertEqual(got, expected)
+        mock_qwen.assert_called_once()
+
+    def test_transcribe_routes_explicit_qwen_model_directly(self):
+        expected = {"language": "Chinese", "duration": 3.0,
+                    "segments": [{"start": 0.0, "end": 3.0, "text": "直连千问"}]}
+        with patch.object(transcribe, "load_model") as mock_load, \
+                patch.object(transcribe, "transcribe_qwen", return_value=expected) as mock_qwen:
+            got = transcribe.transcribe(Path("/tmp/a.wav"), {"model": "qwen3-asr"}, "auto")
+        self.assertEqual(got, expected)
+        mock_load.assert_not_called()
+        mock_qwen.assert_called_once()
+
+    def test_chat_fails_over_to_repo_api_config_on_401(self):
+        class FakeResp:
+            def __init__(self, code, data, text=""):
+                self.status_code = code
+                self._data = data
+                self.text = text
+
+            def json(self):
+                return self._data
+
+        calls = []
+
+        def fake_post(url, headers=None, json=None, timeout=60):
+            calls.append((url, json["model"], headers.get("Authorization")))
+            if json["model"] == "blocked-model":
+                return FakeResp(401, {}, '{"error":{"message":"Key is blocked"}}')
+            return FakeResp(200, {"choices": [{"message": {"content": "总结完成"}}]})
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "api_config.json"
+            p.write_text(json.dumps({
+                "base_url": "https://fallback.example/v1",
+                "text_model": "DeepSeek-V4.1-Flash",
+                "api_key": "sk-fallback-valid-key-1234",
+            }), encoding="utf-8")
+            with patch.object(cfgmod, "NOTES_API_CONFIG", p), \
+                    patch.object(summarize.requests, "post", side_effect=fake_post):
+                out = summarize._chat({
+                    "provider": "api",
+                    "base_url": "https://primary.example/v1",
+                    "model": "blocked-model",
+                    "api_key": "sk-blocked-primary-1234",
+                    "max_retries": 1,
+                }, [{"role": "user", "content": "hi"}])
+        self.assertEqual(out, "总结完成")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1], "DeepSeek-V4.1-Flash")
+
+    def test_resolve_summary_llm_uses_repo_config_when_auto_unconfigured(self):
+        cfg = cfgmod.load()
+        cfg["llm"] = dict(cfg["llm"], provider="auto", api_key="")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "api_config.json"
+            p.write_text(json.dumps({
+                "base_url": "https://fallback.example/v1",
+                "text_model": "DeepSeek-V4.1-Flash",
+                "api_key": "sk-fallback-valid-key-1234",
+            }), encoding="utf-8")
+            with patch.object(cfgmod, "NOTES_API_CONFIG", p), \
+                    patch.object(pipeline, "_llm_healthy", return_value=False):
+                resolved = summarize.resolve_summary_llm(cfg)
+                self.assertEqual(resolved["provider"], "api")
+                self.assertEqual(resolved["model"], "DeepSeek-V4.1-Flash")
+                # 显式选择 local 时不覆盖
+                cfg_local = dict(cfg, llm=dict(cfg["llm"], provider="local"))
+                self.assertEqual(summarize.resolve_summary_llm(cfg_local)["provider"], "local")
 
 
 if __name__ == "__main__":

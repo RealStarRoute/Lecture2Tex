@@ -272,19 +272,29 @@ def request_cancel(conn, owner_id: str, jid: str) -> bool:
     return True
 
 
-def retry(conn, owner_id: str, jid: str) -> int | None:
-    """为失败/取消/中断的任务开新一轮 attempt（重新排队）。返回新 attempt。"""
+def retry(conn, owner_id: str, jid: str, *, allow_succeeded: bool = False,
+          params_patch: dict | None = None) -> int | None:
+    """为失败/取消/中断（或显式重总结的已完成）任务开新一轮 attempt。返回新 attempt。"""
     row = conn.execute(
-        "SELECT attempt, status FROM jobs WHERE id=? AND owner_id=?",
+        "SELECT attempt, status, params_json FROM jobs WHERE id=? AND owner_id=?",
         (jid, owner_id)).fetchone()
-    if not row or row["status"] not in ("failed", "cancelled", "interrupted"):
+    allowed = ("failed", "cancelled", "interrupted") + (("succeeded",) if allow_succeeded else ())
+    if not row or row["status"] not in allowed:
         return None
     new_attempt = int(row["attempt"]) + 1
+    params_json = row["params_json"]
+    if params_patch:
+        try:
+            cur_params = json.loads(params_json or "{}")
+        except Exception:
+            cur_params = {}
+        cur_params.update(params_patch)
+        params_json = json.dumps(cur_params, ensure_ascii=False)
     conn.execute(
         "UPDATE jobs SET status='queued', stage='queued', progress=0, eta=0,"
         " pipeline_step='', attempt=?, worker_id=NULL, lease_until=NULL,"
-        " cancel_requested=0, error_code='', error='', started_at=NULL, finished_at=NULL"
-        " WHERE id=?", (new_attempt, jid))
+        " cancel_requested=0, error_code='', error='', started_at=NULL, finished_at=NULL,"
+        " params_json=? WHERE id=?", (new_attempt, params_json, jid))
     append_event(conn, jid, new_attempt, "status",
                  {"status": "queued", "retry_of": row["attempt"]})
     conn.commit()

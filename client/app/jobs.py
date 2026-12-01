@@ -334,6 +334,13 @@ class JobManager:
             # 1) 抽音频 ------------------------------------------------------
             wav = j.out_dir / "audio.wav"
             tj = j.out_dir / "transcript.json"
+            if transcript is None and not (tj.exists() and tj.stat().st_size > 2):
+                for cand_dir in (j.out_dir, Path(j.media_path).parent):
+                    reused = pipeline.transcript_from_asr(cand_dir)
+                    if reused is not None:
+                        transcript = reused
+                        j.log(f"复用已有转写 {cand_dir / 'asr.json'}，跳过重复转写")
+                        break
             if transcript is not None:
                 tj.write_text(json.dumps(transcript, ensure_ascii=False, indent=1), "utf-8")
             elif not (tj.exists() and tj.stat().st_size > 2):
@@ -405,6 +412,13 @@ class JobManager:
                     prog_state["last_p"], prog_state["last_t"] = p, now
 
             stop_llm = lambda: None  # noqa: E731
+            raw_provider = str((cfg.get("llm") or {}).get("provider", "auto")).strip().lower()
+            if raw_provider == "auto" and pipeline.is_local_url(llm_cfg.get("base_url", "")):
+                if not pipeline._llm_healthy(llm_cfg.get("base_url", "")):
+                    fb = summarize.repo_api_llm_cfg(llm_cfg)
+                    if fb is not None:
+                        llm_cfg = fb
+                        j.log(f"未配置客户端云端密钥且本地大模型未运行，自动复用仓库文本模型（{llm_cfg.get('model')}）")
             if pipeline.is_local_url(llm_cfg.get("base_url", "")):
                 stop_llm = pipeline.ensure_local_llm(llm_cfg["base_url"], j.out_dir / "logs", j.log)
             try:

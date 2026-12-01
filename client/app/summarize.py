@@ -29,8 +29,72 @@ class LLMAuthError(Exception):
     pass
 
 
-def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = None) -> str:
-    """调用 GLM Chat Completion，带重试；返回正文文本。"""
+_PLACEHOLDER_KEY_RE = re.compile(r"^(?:sk-)?(?:xxx+|your[_-]?key|placeholder|这里填写|请填写)", re.I)
+
+
+def _is_valid_api_key(key: str) -> bool:
+    s = (key or "").strip()
+    if len(s) < 8 or _PLACEHOLDER_KEY_RE.search(s):
+        return False
+    return s.isascii() and s.isprintable()
+
+
+def repo_api_llm_cfg(base_cfg: dict | None = None) -> dict | None:
+    """读取仓库 steps/03_ocr/api_config.json（或环境变量）的默认文本模型配置作为兜底。
+
+    仅服务端内部读取，绝不打印或泄露 API Key。
+    """
+    import json
+    import os
+    from . import config as cfgmod
+
+    r_key = ""
+    r_base = ""
+    r_model = ""
+    p = cfgmod.NOTES_API_CONFIG
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            r_key = str(raw.get("api_key") or "").strip()
+            r_base = str(raw.get("base_url") or "").strip()
+            r_model = str(raw.get("text_model") or raw.get("model") or "").strip()
+        except Exception:
+            pass
+    if not _is_valid_api_key(r_key):
+        env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        env_base = os.environ.get("DEEPSEEK_BASE_URL", "").strip() or r_base
+        env_model = os.environ.get("DEEPSEEK_MODEL", "").strip() or r_model or "DeepSeek-V4.1-Flash"
+        if _is_valid_api_key(env_key) and env_base:
+            r_key, r_base, r_model = env_key, env_base, env_model
+    if not (_is_valid_api_key(r_key) and r_base and r_model):
+        return None
+    out = dict(base_cfg or {})
+    out.update({
+        "provider": "api",
+        "base_url": r_base.rstrip("/"),
+        "model": r_model,
+        "api_key": r_key,
+    })
+    return out
+
+
+def resolve_summary_llm(cfg: dict) -> dict:
+    """解析总结阶段使用的 LLM：默认尊重客户端设置；auto 且未配 Key 且本地未启动时自动复用仓库文本模型。"""
+    from . import config as cfgmod
+    from . import pipeline
+
+    llm_cfg = cfgmod.llm_settings(cfg)
+    raw_provider = str((cfg.get("llm") or {}).get("provider", "auto")).strip().lower()
+    if raw_provider == "auto" and pipeline.is_local_url(llm_cfg.get("base_url", "")):
+        if not pipeline._llm_healthy(llm_cfg.get("base_url", "")):
+            fb = repo_api_llm_cfg(llm_cfg)
+            if fb is not None:
+                return fb
+    return llm_cfg
+
+
+def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = None) -> str:
+    """单端点调用 OpenAI 兼容 Chat Completion，带瞬态错误重试；返回正文文本。"""
     if requests is None:
         raise RuntimeError("缺少 requests 依赖：请先 pip install -r requirements.txt")
     from .pipeline import is_local_url
@@ -92,6 +156,30 @@ def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = 
             if attempt < retries:
                 time.sleep(5 * attempt)
     raise RuntimeError(f"大模型 API 调用失败（重试 {retries} 次）: {last_err}")
+
+
+def _chat(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | None" = None) -> str:
+    """调用大模型 Chat Completion；云端鉴权/端点失败时自动兜底复用仓库 api_config.json。"""
+    try:
+        return _chat_once(cfg_llm, messages, cancel)
+    except Exception as err:
+        msg = str(err)
+        if "已取消" in msg or "格式无效" in msg:
+            raise
+        if (cfg_llm.get("provider") or "").lower() == "local" or cfg_llm.get("_no_fallback"):
+            raise
+        fb = repo_api_llm_cfg(cfg_llm)
+        if fb is None:
+            raise
+        cur_sig = (
+            (cfg_llm.get("base_url") or "").rstrip("/"),
+            cfg_llm.get("model") or "",
+            (cfg_llm.get("api_key") or "").strip(),
+        )
+        fb_sig = (fb["base_url"].rstrip("/"), fb["model"], fb["api_key"])
+        if fb_sig == cur_sig:
+            raise
+        return _chat_once(fb, messages, cancel)
 
 
 # ---------------------------------------------------------------- prompt ---

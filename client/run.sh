@@ -3,7 +3,10 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# 1) 找 Python：优先带 faster-whisper 的 conda 环境
+# 1) 补齐用户级可执行目录（ffmpeg / tectonic 等常装在 ~/.local/bin）
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+
+# 1b) 找 Python：优先带 faster-whisper 的 conda 环境
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
   for c in \
