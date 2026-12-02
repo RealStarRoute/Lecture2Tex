@@ -235,27 +235,18 @@ def extract_diagram_ir(
 
 def _extract_label_strings(ir: dict[str, Any]) -> list[str]:
     out: list[str] = []
+    seen: set[str] = set()
     for item in (ir.get("labels") or []):
         if isinstance(item, dict):
-            txt = str(item.get("text") or item.get("latex") or "").strip()
-            pos = str(item.get("position") or "").strip()
-            if txt:
-                out.append(f"{txt} ({pos})" if pos else txt)
-        elif isinstance(item, str) and item.strip():
-            out.append(item.strip())
+            txt = str(item.get("latex") or item.get("text") or "").strip().strip("$")
+        elif isinstance(item, str):
+            txt = item.strip().strip("$")
+        else:
+            continue
+        if txt and txt not in seen:
+            seen.add(txt)
+            out.append(txt)
     return out[:16]
-
-
-def _extract_element_strings(ir: dict[str, Any]) -> list[str]:
-    out: list[str] = []
-    for item in (ir.get("elements") or []):
-        if isinstance(item, dict):
-            desc = str(item.get("desc") or item.get("description") or item.get("kind") or "").strip()
-            if desc:
-                out.append(desc)
-        elif isinstance(item, str) and item.strip():
-            out.append(item.strip())
-    return out[:12]
 
 
 def build_image_edit_prompt(
@@ -268,49 +259,54 @@ def build_image_edit_prompt(
     missing_labels: list[str] | None = None,
     extra_labels: list[str] | None = None,
 ) -> str:
-    """根据 Diagram IR + ASR 上下文构造高保真科学插图参考重绘提示词。"""
-    dtype = str(ir.get("diagram_type") or "unknown")
-    summary = str(ir.get("summary") or ir.get("title") or caption or "scientific lecture blackboard diagram").strip()
-    elems = _extract_element_strings(ir)
+    """根据参考图本身 + ASR 语境 + 精确符号清单构造高保真科学插图重绘提示词。
+
+    注意：不再把 VLM 转述的 ``elements`` 几何描述塞进生图提示词——实测 VLM 容易将
+    倾斜圆锥误述为“椭圆圆盘”、把竖直重力误述为“斜线”，反而把原生具备参考图视觉理解
+    能力的生图模型带偏。几何形态完全以输入参考图为准，文字仅提供符号清单与课堂语境。
+    """
+    dtype = str(ir.get("diagram_type") or "scientific diagram")
     labels = _extract_label_strings(ir)
-    rels = [str(r).strip() for r in (ir.get("relations") or [])[:8] if str(r).strip()]
 
     parts = [
-        "Redraw the provided hand-drawn blackboard sketch into a crisp, publication-grade "
-        "academic textbook scientific illustration on a pure solid white (#FFFFFF) background.",
-        "CRITICAL FAITHFULNESS RULES: Strictly preserve the EXACT spatial layout, tilt angles, "
-        "geometry, solid vs. dashed lines, arrow directions, and relative positions of every "
-        "element in the reference sketch. Do NOT rotate, mirror, or invent unrelated objects.",
-        f"Diagram subject ({dtype}): {summary}.",
+        "Trace and cleanly redraw the provided hand-drawn blackboard sketch into a crisp, "
+        "publication-grade academic textbook scientific illustration on a pure solid white "
+        "(#FFFFFF) background.",
+        "CRITICAL PIXEL-FAITHFULNESS RULES: Trust the reference sketch directly for ALL shapes, "
+        "geometry, tilt angles, cones/curves/wheels/orbits, solid vs. dashed lines, arrow heads, "
+        "and relative positions. Clean up shaky hand-drawn strokes into crisp geometric lines and "
+        "smooth curves WITHOUT changing the topology, proportions, or orientation.",
+        f"Diagram category: {dtype}.",
     ]
-    if elems:
-        parts.append("Key geometric/physical elements to render cleanly: " + "; ".join(elems) + ".")
-    if rels:
-        parts.append("Spatial and physical relations: " + "; ".join(rels) + ".")
     if labels:
         parts.append(
-            "EXACT mathematical/physical labels to keep clearly legible in clean academic "
-            "italic serif typography at their original locations: ["
+            "EXACT mathematical/physical symbols visible in the sketch to render sharply in clean "
+            "academic italic serif math typography at their exact original positions: ["
             + ", ".join(labels)
-            + "]. Do NOT replace, misspell, drop, or invent extra letters."
+            + "]. Keep vector arrows (e.g. \\vec{L}) and subscripts intact. Do NOT drop, misspell, "
+            "or invent extra formulas/letters not present in the sketch."
         )
     else:
         parts.append(
-            "Preserve only the exact symbols visible in the reference sketch; do not invent random text."
+            "Preserve only the symbols clearly drawn inside the diagram; do not invent extra text."
         )
     if asr_context:
         excerpt = " ".join(asr_context.strip().split())[:260]
-        parts.append(f"Lecture speech context (for disambiguating blurry strokes only): {excerpt}.")
+        parts.append(
+            f"Classroom speech context (ONLY to disambiguate blurry strokes/symbols, NEVER to add "
+            f"unseen objects): {excerpt}."
+        )
     elif ocr_lines:
-        ocr_excerpt = "; ".join(ln.strip() for ln in ocr_lines[:8] if ln.strip())[:200]
+        ocr_excerpt = "; ".join(ln.strip() for ln in ocr_lines[:6] if ln.strip())[:180]
         if ocr_excerpt:
             parts.append(f"Nearby blackboard text context: {ocr_excerpt}.")
 
     parts.append(
-        "Visual style: clean flat 2D vector-like textbook line art, uniform crisp thin black ink "
-        "lines, subtle academic blue or red accents ONLY for force/momentum/velocity vectors if "
-        "present, pure white background, NO shading gradients, NO 3D photorealism, NO chalk "
-        "smudges, NO blackboard border, NO watermarks, NO 'AI生成' text."
+        "CLEANUP & VISUAL STYLE: Remove stray half-cut blackboard text at crop margins, chalk "
+        "smudges, and blackboard frame borders. Flat 2D vector-like textbook line art, uniform "
+        "crisp thin black ink lines, subtle academic navy-blue or dark-red accents ONLY for "
+        "force/momentum/velocity arrows if present, pure white background, NO shading gradients, "
+        "NO 3D photorealism, NO watermarks, NO 'AI生成' text."
     )
 
     if repair_instruction or missing_labels or extra_labels:
