@@ -55,7 +55,7 @@ sys.path.insert(0, str(HERE.parent / "03_ocr"))
 CROP_PAD = 0.25          # 候选框四周多看一圈（相对边长），标签常在框外
 CROP_UPSCALE = 3.0       # 给模型看的裁片放大倍数
 CLEAN_SCALE = 4          # 纸面图放大倍数（板面原像素太小，直接印会糊）
-REFINE_FIELDS = ("image_clean", "bbox_refined", "caption", "anchor_text", "tikz")
+REFINE_FIELDS = ("image_clean", "bbox_refined", "caption", "anchor_text", "tikz", "tikz_svg", "diagram_type")
 TIKZ_PREAMBLE = (r"\documentclass[11pt]{ctexart}" "\n"
                  r"\usepackage{amsmath,amssymb,tikz}" "\n"
                  r"\pagestyle{empty}" "\n" r"\begin{document}" "\n")
@@ -283,7 +283,8 @@ def ask(client, prompt: str, images: list[np.ndarray], max_tokens: int) -> dict 
 
 
 def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
-               max_tokens: int) -> dict:
+               max_tokens: int, tikz_k: int = 2, tikz_rounds: int = 2,
+               tikz_mode: str = "critic") -> dict:
     """精修一张图，返回要并进 pic 的字段（失败的部分不出现）。"""
     board = cv2.imread(str(v / pic["source_image"]))
     if board is None:
@@ -301,9 +302,10 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                       fy=CROP_UPSCALE, interpolation=cv2.INTER_CUBIC)
     ocr = board_ocr_lines(v, pic["source_image"])
     is_ppt = pic.get("board_mode") == "ppt"
+    # TikZ 重绘已拆为独立 Critic 闭环（tikz_critic.py），避免与 is_figure/caption/anchor 争抢注意力
     prompt = (PPT_REFINE_PROMPT if is_ppt else REFINE_PROMPT).format(
         ocr="\n".join(ocr[:60]) or "（无）",
-        tikz_rule=("" if is_ppt else (TIKZ_RULE if tikz else "")))
+        tikz_rule="")
     box = grow_box(board, ob)
     if box != ob:
         out["bbox_refined"] = box
@@ -347,56 +349,86 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     # 纸面图：按（收紧后的）框裁，四周留 4px
     fb = [max(0, box[0] - 4), max(0, box[1] - 4), min(W, box[2] + 4), min(H, box[3] + 4)]
     stem = Path(pic["image"]).stem
-    paper = chalk_to_paper(board[fb[1]:fb[3], fb[0]:fb[2]])
+    raw_tight = board[fb[1]:fb[3], fb[0]:fb[2]]
+    paper = chalk_to_paper(raw_tight)
     clean_rel = "pictures/%s_clean.png" % stem
     cv2.imwrite(str(v / clean_rel), paper)
     out["image_clean"] = clean_rel
 
-    code = clean_tikz(ans.get("tikz", "")) if (ans and tikz) else None
-    if ans and tikz and not code:
-        audit["tikz"] = "无重绘或含禁用命令"
-    if code and not tectonic:
-        audit["tikz"] = "找不到 tectonic，跳过重绘"
-        code = None
-    if code:
-        with tempfile.TemporaryDirectory() as td:
-            pdf = compile_tikz(code, tectonic, Path(td))
-            render = render_pdf(pdf) if pdf else None
-            if pdf is None:
-                audit["tikz"] = "重绘编译失败，已丢弃"
-            elif render is None:
-                audit["tikz"] = "重绘渲染失败，已丢弃"
+    if tikz and out.get("figure") is not False:
+        if not tectonic:
+            audit["tikz"] = "找不到 tectonic，跳过重绘"
+        else:
+            import tikz_critic
+
+            asr_ctx = tikz_critic.load_asr_context(
+                v,
+                pic.get("t_start") if pic.get("t_start") is not None else pic.get("t_first"),
+                pic.get("t_done") if pic.get("t_done") is not None else pic.get("t_picked"),
+            )
+            syn = tikz_critic.synthesize_tikz(
+                client,
+                paper,
+                raw_tight,
+                tectonic=tectonic,
+                ocr_lines=ocr,
+                asr_context=asr_ctx,
+                caption=out.get("caption") or str(pic.get("caption") or ""),
+                k_candidates=tikz_k,
+                max_rounds=tikz_rounds,
+                mode=tikz_mode,
+                max_tokens=max_tokens,
+            )
+            audit["tikz_critic"] = syn.to_audit()
+            if syn.diagram_type and syn.diagram_type != "unknown":
+                out["diagram_type"] = syn.diagram_type
+            if syn.skipped:
+                audit["tikz"] = "跳过（%s）" % (syn.skip_reason or syn.diagram_type)
+            elif syn.accepted and syn.tikz_code:
+                rel = "pictures/%s.tikz" % stem
+                (v / rel).write_text(syn.tikz_code + "\n", encoding="utf-8")
+                if syn.render_bgr is not None:
+                    cv2.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), syn.render_bgr)
+                if syn.svg_text:
+                    svg_rel = "pictures/%s_tikz.svg" % stem
+                    (v / svg_rel).write_text(syn.svg_text, encoding="utf-8")
+                    out["tikz_svg"] = svg_rel
+                out["tikz"] = rel
+                best = syn.best_candidate
+                audit["tikz"] = "通过复核（%s，score=%.2f，修补 %d 轮）" % (
+                    syn.diagram_type, best.total_score if best else 0.0, syn.rounds_used
+                )
             else:
-                orig = cv2.cvtColor(paper, cv2.COLOR_GRAY2BGR)
-                try:
-                    ver = ask(client, VERIFY_PROMPT, [orig, render], max_tokens)
-                except Exception as exc:                # noqa: BLE001
-                    ver = None
-                    audit["tikz"] = "复核调用失败：%s" % exc
-                if ver and ver.get("faithful") is True:
-                    rel = "pictures/%s.tikz" % stem
-                    (v / rel).write_text(code + "\n", encoding="utf-8")
-                    cv2.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), render)
-                    out["tikz"] = rel
-                    audit["tikz"] = "通过复核"
-                elif ver:
-                    audit["tikz"] = "复核不通过：%s" % str(ver.get("issues") or "")[:200]
-                    # 被拒的重绘留在日志目录备查（pictures/ 只放最终产物）
-                    rej = v / "logs" / "figure_refine"
-                    rej.mkdir(parents=True, exist_ok=True)
-                    cv2.imwrite(str(rej / ("%s_tikz_rejected.png" % stem)), render)
-                    (rej / ("%s_rejected.tikz" % stem)).write_text(code + "\n", encoding="utf-8")
-                elif "tikz" not in audit:
-                    audit["tikz"] = "复核回答不是 JSON"
+                best = syn.best_candidate
+                reason = (
+                    "；".join(best.issues[:2]) if (best and best.issues)
+                    else (best.compile_error[:120] if (best and best.compile_error) else "未达质量门槛")
+                )
+                audit["tikz"] = "回退原图（score=%.2f）：%s" % (
+                    best.total_score if best else 0.0, reason[:160]
+                )
+                rej = v / "logs" / "figure_refine"
+                rej.mkdir(parents=True, exist_ok=True)
+                if best and best.render_bgr is not None:
+                    cv2.imwrite(str(rej / ("%s_tikz_rejected.png" % stem)), best.render_bgr)
+                if best and best.tikz_code:
+                    (rej / ("%s_rejected.tikz" % stem)).write_text(best.tikz_code + "\n", encoding="utf-8")
+                (rej / ("%s_critic_trace.json" % stem)).write_text(
+                    json.dumps(syn.to_audit(), ensure_ascii=False, indent=2), encoding="utf-8"
+                )
     out["refine"] = audit
     return out
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="④b 手绘图精修（补框/纸面/说明/锚点/重绘）")
+    ap = argparse.ArgumentParser(description="④b 手绘图精修（补框/纸面/说明/锚点/Critic 闭环 TikZ 重绘）")
     ap.add_argument("workdir")
     ap.add_argument("--pictures", default="pictures.json")
-    ap.add_argument("--tikz", action="store_true", help="试做 TikZ 重绘（编译+复核把关）")
+    ap.add_argument("--tikz", action="store_true", help="启用 Critic 闭环 TikZ/SVG 重绘（编译沙箱+视觉审稿把关）")
+    ap.add_argument("--tikz-k", type=int, default=2, help="首轮 Best-of-K 候选数量（默认 2）")
+    ap.add_argument("--tikz-rounds", type=int, default=2, help="Critic/编译器驱动最大修补轮数（默认 2）")
+    ap.add_argument("--tikz-mode", choices=("critic", "ir_bestk", "single"), default="critic",
+                    help="TikZ 模式：critic（完整方案二）/ ir_bestk / single（单次直出基线）")
     ap.add_argument("--api-model", default=None)
     ap.add_argument("--workers", type=int, default=4)
     # 默认关思考：data/2 实测开思考 3 分钟、1/x 图两次都把 12k token 预算想光回空串；
@@ -431,8 +463,11 @@ def main(argv=None) -> int:
 
     def _one(pic):
         try:
-            return pic, refine_one(client, v, pic, tikz=args.tikz, tectonic=tectonic,
-                                   max_tokens=max_tokens)
+            return pic, refine_one(
+                client, v, pic, tikz=args.tikz, tectonic=tectonic,
+                max_tokens=max_tokens, tikz_k=args.tikz_k,
+                tikz_rounds=args.tikz_rounds, tikz_mode=args.tikz_mode,
+            )
         except Exception as exc:                        # noqa: BLE001
             return pic, {"refine": {"error": "精修异常：%s" % exc}}
 

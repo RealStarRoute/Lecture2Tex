@@ -1461,14 +1461,17 @@ def figure_tex(g: dict, base: Path) -> str:
     head = "图 %s" % g["_n"] if g.get("_n") else "图"
     out = ["", "\\begin{center}"]
     if tikz:
-        out += ["\\begin{minipage}[c]{.46\\linewidth}\\centering",
-                "\\includegraphics[width=\\linewidth,height=.28\\textheight,"
-                "keepaspectratio]{%s}\\\\[1pt]{\\footnotesize\\color{gray}板书原图}" % img,
-                "\\end{minipage}\\hfill",
-                "\\begin{minipage}[c]{.46\\linewidth}\\centering",
-                "\\resizebox{\\linewidth}{!}{%s}\\\\[1pt]"
-                "{\\footnotesize\\color{gray}按原图重绘，仅供参考}" % tikz,
-                "\\end{minipage}"]
+        if os.environ.get("TIKZ_DISPLAY", "side_by_side").strip().lower() == "replace":
+            out += ["\\resizebox{.62\\linewidth}{!}{%s}" % tikz]
+        else:
+            out += ["\\begin{minipage}[c]{.46\\linewidth}\\centering",
+                    "\\includegraphics[width=\\linewidth,height=.28\\textheight,"
+                    "keepaspectratio]{%s}\\\\[1pt]{\\footnotesize\\color{gray}板书原图}" % img,
+                    "\\end{minipage}\\hfill",
+                    "\\begin{minipage}[c]{.46\\linewidth}\\centering",
+                    "\\resizebox{\\linewidth}{!}{%s}\\\\[1pt]"
+                    "{\\footnotesize\\color{gray}按原图重绘，仅供参考}" % tikz,
+                    "\\end{minipage}"]
     else:
         # 纸面图放大过 4 倍，宽给到 .6 行宽就够清楚；矮胖的数轴图按高度不会撑满页面
         out.append("\\includegraphics[width=.55\\linewidth,height=.22\\textheight,"
