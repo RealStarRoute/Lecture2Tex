@@ -125,6 +125,16 @@ class DeterministicHelpersTest(unittest.TestCase):
         self.assertAlmostEqual(recall, 2 / 3, places=3)
         self.assertEqual(missing, ["$\\frac{1}{3}$"])
 
+        # 坐标 (0,0) / (1,0) 不应造成标签 "0" / "1" 的假命中
+        no_label_tikz = r"\begin{tikzpicture}\draw (0,0) -- (1,0);\end{tikzpicture}"
+        r_zero, m_zero = T.compute_label_recall(
+            {"labels": [{"text": "0", "latex": "$0$"}, {"text": "1", "latex": "$1$"}]},
+            no_label_tikz,
+            [],
+        )
+        self.assertEqual(r_zero, 0.0)
+        self.assertEqual(m_zero, ["$0$", "$1$"])
+
     def test_visual_similarity_ranks_matching_higher_than_unrelated(self):
         paper = _make_plot_paper()
         same_bgr = cv2.cvtColor(paper, cv2.COLOR_GRAY2BGR)

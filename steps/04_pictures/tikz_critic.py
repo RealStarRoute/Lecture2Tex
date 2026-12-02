@@ -116,7 +116,7 @@ Diagram IR：
 2. **只能使用基础 TikZ 内置命令**（`\\draw`、`\\fill`、`\\filldraw`、`\\node`、`\\path`、`\\clip`、`plot`、`plot[smooth] coordinates`、`circle`、`ellipse`、`rectangle`、`arc`、`controls`、`dashed`、`dotted`、`thick`、`semithick`、`thin`、`->`、`<->`、`|-`、`-|`、`gray!25`、`blue!70!black` 等）；
 3. **严禁使用** `\\usetikzlibrary`、`pgfplots`、`axis` 环境、`Stealth`、`Latex`（箭头请直接用 `->` 或 `>=stealth`）、`\\newcommand`、`\\def`、`\\usepackage`；
 4. 整体坐标系建议控制在 `x in [-0.5, 6.5]`、`y in [-0.5, 4.8]` 内（宽约 5~6.5cm），比例贴合原图 `aspect_ratio`；
-5. **严禁绘制 `noise_to_ignore` 中的边缘正文碎片或黑板边框**；
+5. **严禁绘制 `noise_to_ignore` 中的边缘正文碎片或黑板边框**；始终采用**白底黑线平面教材线框风格**（严禁画黑色背景填充矩形、3D 高光球体或大面积高饱和度色块）；
 6. 所有 `labels` 中的标注都必须准确出现，用 `below`/`above`/`left`/`right`/`below right` 及 `font=\\small` 合理错开，**绝不允许标签互相重叠或压在线条上**；空心点用 `\\filldraw[fill=white, draw=black]`，实心点用 `\\fill`；
 7. 中文标注直接写 UTF-8 中文（如 `\\node at (2,1) {{局部有界}};`），数学符号用 `$...$`。
 
@@ -133,7 +133,7 @@ Diagram IR：
 2. 函数曲线优先用光滑解析表达式 `plot[domain=..., samples=80]` 或光滑样条 `plot[smooth] coordinates {{...}}` 绘制；仅对 IR 中明确列出的辅助线使用 `dashed, gray!70!black`，**严禁擅自添加 IR 中未列出的任何竖直/水平虚线或辅助参考线**；
 3. **只允许使用基础 TikZ 内置命令**，禁止 `\\usetikzlibrary`、`pgfplots`、`Stealth`/`Latex` 箭头（请用 `->` 或 `>=stealth`）、`\\newcommand`、`\\usepackage`；
 4. 合理留白与锚点偏移（`below=2pt`、`above right=1pt`、`inner sep=1.5pt`），保证所有标签与曲线/坐标轴**零重叠、零遮挡**；
-5. 绝不绘制黑板边框或边缘无关正文碎片，也绝不捏造 IR 之外的新标注。
+5. 绝不绘制黑板边框或边缘无关正文碎片，绝不捏造 IR 之外的新标注，始终保持**白底黑线平面线框风格**（禁止黑色背景填充或 3D 立体渲染）。
 
 只输出 `\\begin{{tikzpicture}}...\\end{{tikzpicture}}`，不要任何额外文字。"""
 
@@ -555,18 +555,40 @@ def _norm_label_token(s: str) -> str:
     return t
 
 
+def _extract_node_texts(tikz_code: str) -> str:
+    """只抽取 TikZ 中的 node 文本花括号内容，避免 (0,0)/(1,0) 等坐标数字造成标签召回假命中。"""
+    chunks: list[str] = []
+    # 匹配 \node ... {内容}; 或 node[...] {内容}
+    for m in re.finditer(r"(?:\\node|\bnode)\b[^;{]*\{", tikz_code or ""):
+        start = m.end()
+        depth = 1
+        i = start
+        n = len(tikz_code)
+        while i < n and depth > 0:
+            ch = tikz_code[i]
+            if ch == "{" and (i == 0 or tikz_code[i - 1] != "\\"):
+                depth += 1
+            elif ch == "}" and (i == 0 or tikz_code[i - 1] != "\\"):
+                depth -= 1
+            i += 1
+        if depth == 0:
+            chunks.append(tikz_code[start:i - 1])
+    return " ".join(chunks)
+
+
 def compute_label_recall(
     ir: dict[str, Any],
     tikz_code: str,
     text_boxes: list[tuple[str, tuple[float, float, float, float]]],
 ) -> tuple[float, list[str]]:
-    """计算 IR 中预期标签在生成 TikZ / 渲染 PDF 文本中的召回率。"""
+    """计算 IR 中预期标签在生成 TikZ 节点文本 / 渲染 PDF 文本中的召回率。"""
     expected = ir.get("labels") if isinstance(ir.get("labels"), list) else []
     if not expected:
         return 1.0, []
-    haystack = _norm_label_token(tikz_code) + " " + _norm_label_token(" ".join(t for t, _ in text_boxes))
-    # 同时保留原始子串匹配（如分数 1/2 在 code 里可能写 \frac{1}{2}）
-    raw_code = (tikz_code or "").replace(" ", "").lower()
+    node_txt = _extract_node_texts(tikz_code)
+    pdf_txt = " ".join(t for t, _ in text_boxes)
+    haystack = _norm_label_token(node_txt) + " " + _norm_label_token(pdf_txt)
+    raw_nodes = (node_txt + " " + pdf_txt).replace(" ", "").lower()
     hit = 0
     missing: list[str] = []
     valid_n = 0
@@ -581,7 +603,7 @@ def compute_label_recall(
             continue
         valid_n += 1
         alt_sig = _norm_label_token(str(item.get("text") or ""))
-        if sig in haystack or (alt_sig and alt_sig in haystack) or raw_lbl.replace("$", "").replace(" ", "").lower() in raw_code:
+        if sig in haystack or (alt_sig and alt_sig in haystack) or raw_lbl.replace("$", "").replace(" ", "").lower() in raw_nodes:
             hit += 1
         else:
             missing.append(raw_lbl)
