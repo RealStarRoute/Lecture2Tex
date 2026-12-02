@@ -171,8 +171,9 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
         "time_quality": quality,
         # 07 靠这个字段出 \includegraphics；相对工作目录
         "image": str(pic.get("image") or ""),
-        # ④b 精修产物：白底纸面图、TikZ 重绘（过了编译+复核才有）、所配板书行
+        # ④b 精修产物：白底纸面图、出版级 AI 重绘图、TikZ 重绘（过了复核才有）、所配板书行
         "image_clean": pic.get("image_clean"),
+        "image_redraw": pic.get("image_redraw"),
         "image_vec": pic.get("image_vec"),          # ④c 美化：剔正文 + 统一笔宽的矢量 PDF
         "tikz": pic.get("tikz"),
         "anchor_text": pic.get("anchor_text"),

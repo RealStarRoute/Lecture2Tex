@@ -437,11 +437,17 @@ if ! skip 4 && [[ "$NO_BOARD" == "0" ]]; then
   tail -3 "$V/logs/pictures.log"
   # ④b 精修：补全被切的笔画 → 白底纸面图；看图写一句说明、找出所配的那行板书
   # （⑤ 据此把图插到那一行后面，不再按板窗口时间猜）。FIG_REFINE=0 关闭；
-  # FIG_TIKZ=1 启用 Critic 闭环 TikZ/SVG 重绘（语音辅助 IR + Best-of-K 编译沙箱 +
-  # 视觉审稿与定向修补；FIG_TIKZ_K / FIG_TIKZ_ROUNDS / FIG_TIKZ_MODE 可调）。
+  # FIG_IMAGE_REDRAW=1 启用独立生图 API（image_api_config.json）+ ASR + Critic 闭环重绘
+  # （FIG_REDRAW_MODE=hybrid|image|tikz，默认 hybrid；FIG_IMAGE_ROUNDS 可调）；
+  # FIG_TIKZ=1 启用纯 Critic 闭环 TikZ/SVG 重绘（FIG_TIKZ_K / FIG_TIKZ_ROUNDS / FIG_TIKZ_MODE 可调）。
   if [[ "$OCR_BACKEND" == "api" && "${FIG_REFINE:-1}" == "1" ]]; then
     FIG_ARGS=()
-    if [[ "${FIG_TIKZ:-0}" == "1" ]]; then
+    if [[ "${FIG_IMAGE_REDRAW:-0}" == "1" ]]; then
+      FIG_ARGS=(--image-redraw --redraw-mode "${FIG_REDRAW_MODE:-hybrid}"
+                --image-rounds "${FIG_IMAGE_ROUNDS:-1}"
+                --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}")
+      [[ "${FIG_TIKZ:-0}" == "1" ]] && FIG_ARGS+=(--tikz)
+    elif [[ "${FIG_TIKZ:-0}" == "1" ]]; then
       FIG_ARGS=(--tikz --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}"
                 --tikz-mode "${FIG_TIKZ_MODE:-critic}")
     fi

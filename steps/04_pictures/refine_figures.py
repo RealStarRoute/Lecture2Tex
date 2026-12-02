@@ -55,7 +55,10 @@ sys.path.insert(0, str(HERE.parent / "03_ocr"))
 CROP_PAD = 0.25          # 候选框四周多看一圈（相对边长），标签常在框外
 CROP_UPSCALE = 3.0       # 给模型看的裁片放大倍数
 CLEAN_SCALE = 4          # 纸面图放大倍数（板面原像素太小，直接印会糊）
-REFINE_FIELDS = ("image_clean", "bbox_refined", "caption", "anchor_text", "tikz", "tikz_svg", "diagram_type")
+REFINE_FIELDS = (
+    "image_clean", "image_redraw", "bbox_refined", "caption", "anchor_text",
+    "tikz", "tikz_svg", "diagram_type",
+)
 TIKZ_PREAMBLE = (r"\documentclass[11pt]{ctexart}" "\n"
                  r"\usepackage{amsmath,amssymb,tikz}" "\n"
                  r"\pagestyle{empty}" "\n" r"\begin{document}" "\n")
@@ -284,7 +287,9 @@ def ask(client, prompt: str, images: list[np.ndarray], max_tokens: int) -> dict 
 
 def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                max_tokens: int, tikz_k: int = 2, tikz_rounds: int = 2,
-               tikz_mode: str = "critic") -> dict:
+               tikz_mode: str = "critic", image_redraw: bool = False,
+               redraw_mode: str = "hybrid", img_client=None,
+               image_rounds: int = 1) -> dict:
     """精修一张图，返回要并进 pic 的字段（失败的部分不出现）。"""
     board = cv2.imread(str(v / pic["source_image"]))
     if board is None:
@@ -355,7 +360,75 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     cv2.imwrite(str(v / clean_rel), paper)
     out["image_clean"] = clean_rel
 
-    if tikz and out.get("figure") is not False:
+    if image_redraw and out.get("figure") is not False:
+        import diagram_redraw
+        import tikz_critic
+
+        asr_ctx = tikz_critic.load_asr_context(
+            v,
+            pic.get("t_start") if pic.get("t_start") is not None else pic.get("t_first"),
+            pic.get("t_done") if pic.get("t_done") is not None else pic.get("t_picked"),
+        )
+        res = diagram_redraw.redraw_diagram(
+            client,
+            paper,
+            raw_tight,
+            mode=redraw_mode,
+            img_client=img_client,
+            tectonic=tectonic,
+            ocr_lines=ocr,
+            asr_context=asr_ctx,
+            caption=out.get("caption") or str(pic.get("caption") or ""),
+            tikz_k=tikz_k,
+            tikz_rounds=tikz_rounds,
+            image_rounds=image_rounds,
+            max_tokens=max_tokens,
+        )
+        audit["diagram_redraw"] = res.to_audit()
+        if res.diagram_type and res.diagram_type != "unknown":
+            out["diagram_type"] = res.diagram_type
+        if res.skipped:
+            audit["tikz"] = "跳过（%s）" % (res.skip_reason or res.diagram_type)
+        elif res.accepted and res.backend == "image" and res.image_bgr is not None:
+            redraw_rel = "pictures/%s_redraw.png" % stem
+            cv2.imwrite(str(v / redraw_rel), res.image_bgr)
+            out["image_redraw"] = redraw_rel
+            best_img = res.best_image_candidate
+            audit["tikz"] = "生图重绘通过（%s，score=%.2f，修补 %d 轮）" % (
+                res.diagram_type, best_img.total_score if best_img else 0.0, res.rounds_used
+            )
+        elif res.accepted and res.backend == "tikz" and res.tikz_result and res.tikz_result.tikz_code:
+            syn = res.tikz_result
+            rel = "pictures/%s.tikz" % stem
+            (v / rel).write_text(syn.tikz_code + "\n", encoding="utf-8")
+            if syn.render_bgr is not None:
+                cv2.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), syn.render_bgr)
+            if syn.svg_text:
+                svg_rel = "pictures/%s_tikz.svg" % stem
+                (v / svg_rel).write_text(syn.svg_text, encoding="utf-8")
+                out["tikz_svg"] = svg_rel
+            out["tikz"] = rel
+            best = syn.best_candidate
+            audit["tikz"] = "TikZ 通过复核（%s，score=%.2f，修补 %d 轮）" % (
+                syn.diagram_type, best.total_score if best else 0.0, syn.rounds_used
+            )
+        else:
+            best_img = res.best_image_candidate
+            reason = (
+                "；".join(best_img.issues[:2]) if (best_img and best_img.issues)
+                else (best_img.error[:120] if (best_img and best_img.error) else "未达质量门槛")
+            )
+            audit["tikz"] = "回退原图（score=%.2f）：%s" % (
+                best_img.total_score if best_img else 0.0, reason[:160]
+            )
+            rej = v / "logs" / "figure_refine"
+            rej.mkdir(parents=True, exist_ok=True)
+            if best_img and best_img.image_bgr is not None:
+                cv2.imwrite(str(rej / ("%s_redraw_rejected.png" % stem)), best_img.image_bgr)
+            (rej / ("%s_redraw_trace.json" % stem)).write_text(
+                json.dumps(res.to_audit(), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+    elif tikz and out.get("figure") is not False:
         if not tectonic:
             audit["tikz"] = "找不到 tectonic，跳过重绘"
         else:
@@ -429,6 +502,14 @@ def main(argv=None) -> int:
     ap.add_argument("--tikz-rounds", type=int, default=2, help="Critic/编译器驱动最大修补轮数（默认 2）")
     ap.add_argument("--tikz-mode", choices=("critic", "ir_bestk", "single"), default="critic",
                     help="TikZ 模式：critic（完整方案二）/ ir_bestk / single（单次直出基线）")
+    ap.add_argument("--image-redraw", action="store_true",
+                    help="启用独立生图 API（image_api_config.json）+ ASR + Critic 闭环出版级重绘")
+    ap.add_argument("--redraw-mode", choices=("hybrid", "image", "tikz"), default="hybrid",
+                    help="重绘路由模式：hybrid（数轴/函数走TikZ，物理/几何走生图API）/ image / tikz")
+    ap.add_argument("--image-rounds", type=int, default=1,
+                    help="生图重绘 Critic 驱动最大修补轮数（默认 1）")
+    ap.add_argument("--image-api-config", default=None,
+                    help="独立生图 API 配置文件路径（默认 steps/04_pictures/image_api_config.json）")
     ap.add_argument("--api-model", default=None)
     ap.add_argument("--workers", type=int, default=4)
     # 默认关思考：data/2 实测开思考 3 分钟、1/x 图两次都把 12k token 预算想光回空串；
@@ -458,7 +539,13 @@ def main(argv=None) -> int:
         cfg["extra_body"] = {**(cfg.get("extra_body") or {}),
                              "thinking": {"type": "disabled"}, "enable_thinking": False}
     client = APIClient(cfg)
-    tectonic = find_tectonic() if args.tikz else None
+    tectonic = find_tectonic() if (args.tikz or args.image_redraw) else None
+    img_client = None
+    if args.image_redraw and args.redraw_mode != "tikz":
+        from image_api import ImageAPIClient, describe_image_config, load_image_api_config
+        img_cfg = load_image_api_config(args.image_api_config)
+        print("④b 独立生图 API：%s" % describe_image_config(img_cfg))
+        img_client = ImageAPIClient(img_cfg)
     max_tokens = 12000 if args.think else 4096
 
     def _one(pic):
@@ -467,13 +554,15 @@ def main(argv=None) -> int:
                 client, v, pic, tikz=args.tikz, tectonic=tectonic,
                 max_tokens=max_tokens, tikz_k=args.tikz_k,
                 tikz_rounds=args.tikz_rounds, tikz_mode=args.tikz_mode,
+                image_redraw=args.image_redraw, redraw_mode=args.redraw_mode,
+                img_client=img_client, image_rounds=args.image_rounds,
             )
         except Exception as exc:                        # noqa: BLE001
             return pic, {"refine": {"error": "精修异常：%s" % exc}}
 
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         results = list(pool.map(_one, pics))
-    n_tikz = n_rej = n_box = 0
+    n_tikz = n_redraw = n_rej = n_box = 0
     for pic, upd in results:
         # 幂等：先清掉上一次精修写的字段（含早期版本写过的 figure=false 否决）
         for k in REFINE_FIELDS:
@@ -484,6 +573,7 @@ def main(argv=None) -> int:
         pic.update(upd)
         a = upd.get("refine") or {}
         n_tikz += bool(upd.get("tikz"))
+        n_redraw += bool(upd.get("image_redraw"))
         n_rej += upd.get("figure") is False
         n_box += bool(upd.get("bbox_refined"))
         print("  %s  %s%s  框%s  重绘：%s%s" % (
@@ -494,8 +584,9 @@ def main(argv=None) -> int:
             a.get("tikz", "—"), ("  ⚠️ " + a["error"]) if a.get("error") else ""))
     doc["refined"] = True
     pj.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("④b 精修 %d 张：补全框 %d、去掉非图 %d、TikZ 重绘通过 %d（%d 次请求）"
-          % (len(pics), n_box, n_rej, n_tikz, client.usage["requests"]))
+    print("④b 精修 %d 张：补全框 %d、去掉非图 %d、TikZ 通过 %d、生图重绘通过 %d（VLM %d 次 / Image API %d 次）"
+          % (len(pics), n_box, n_rej, n_tikz, n_redraw,
+             client.usage["requests"], img_client.usage["requests"] if img_client else 0))
     return 0
 
 

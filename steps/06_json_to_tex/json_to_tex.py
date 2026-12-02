@@ -1453,6 +1453,11 @@ def figure_tex(g: dict, base: Path) -> str:
             # 空行在 \resizebox 参数里会变成 \par 报错
             tikz = "\n".join(ln for ln in p.read_text(encoding="utf-8").splitlines()
                              if ln.strip())
+    redraw_img = ""
+    if not tikz and g.get("image_redraw"):
+        rp = base / str(g["image_redraw"])
+        if rp.is_file():
+            redraw_img = str(g["image_redraw"])
     cap = ocrmix_to_tex(g.get("text") or "")
     t = g.get("t")
     if isinstance(t, (int, float)):
@@ -1471,6 +1476,23 @@ def figure_tex(g: dict, base: Path) -> str:
                     "\\begin{minipage}[c]{.46\\linewidth}\\centering",
                     "\\resizebox{\\linewidth}{!}{%s}\\\\[1pt]"
                     "{\\footnotesize\\color{gray}按原图重绘，仅供参考}" % tikz,
+                    "\\end{minipage}"]
+    elif redraw_img:
+        disp = os.environ.get(
+            "REDRAW_DISPLAY", os.environ.get("TIKZ_DISPLAY", "side_by_side")
+        ).strip().lower()
+        if disp == "replace":
+            out.append("\\includegraphics[width=.58\\linewidth,height=.26\\textheight,"
+                       "keepaspectratio]{%s}" % redraw_img)
+        else:
+            out += ["\\begin{minipage}[c]{.46\\linewidth}\\centering",
+                    "\\includegraphics[width=\\linewidth,height=.28\\textheight,"
+                    "keepaspectratio]{%s}\\\\[1pt]{\\footnotesize\\color{gray}板书原图}" % img,
+                    "\\end{minipage}\\hfill",
+                    "\\begin{minipage}[c]{.46\\linewidth}\\centering",
+                    "\\includegraphics[width=\\linewidth,height=.28\\textheight,"
+                    "keepaspectratio]{%s}\\\\[1pt]"
+                    "{\\footnotesize\\color{gray}按原图出版级重绘，仅供参考}" % redraw_img,
                     "\\end{minipage}"]
     else:
         # 纸面图放大过 4 倍，宽给到 .6 行宽就够清楚；矮胖的数轴图按高度不会撑满页面
