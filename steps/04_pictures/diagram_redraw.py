@@ -315,13 +315,19 @@ def _extract_label_strings(ir: dict[str, Any]) -> list[str]:
 def _style_rules_for_type(dtype: str, *, multicolor: bool = False) -> str:
     """按图形类别返回严格隔离的视觉风格规则，避免把物理矢量箭头污染到纯几何图。"""
     if dtype == "geometry":
+        color_note = (
+            "Preserve subtle color distinction ONLY where colored chalk distinguishes vectors/lines in the sketch; "
+            if multicolor else
+            "Use crisp thin BLACK ink ONLY on a pure solid white (#FFFFFF) background; "
+        )
         return (
-            "GEOMETRY STYLE RULES: Pure 2D flat academic textbook line art in crisp thin BLACK ink "
-            "ONLY on a pure solid white (#FFFFFF) background. Use strictly straight rulers for straight "
-            "edges, smooth arcs for circles, and preserve solid vs. dashed lines and right-angle/dot "
-            "markers exactly as drawn. STRICTLY FORBIDDEN: Do NOT add arrowheads to ordinary geometric "
-            "line segments, do NOT add blue/red/colored vectors, do NOT convert scalar letters into "
-            "vector arrows (e.g. keep 'r' as plain 'r'), NO 3D shading, NO chalk smudges, NO watermarks."
+            "GEOMETRY STYLE RULES: Pure 2D flat academic textbook line art. " + color_note
+            + "Use strictly straight rulers for straight edges, smooth arcs for circles, and preserve "
+            "solid vs. dashed lines and right-angle/dot markers exactly as drawn. "
+            "ARROWHEAD RULE: Preserve arrowheads ONLY where an arrow is explicitly drawn in the sketch "
+            "(such as vector geometry arrows); NEVER invent arrowheads on plain line segments that have "
+            "no arrow in the sketch, and NEVER convert plain scalar letters (like 'r') into vector "
+            "arrows. NO 3D shading, NO chalk smudges, NO watermarks."
         )
     if dtype in ("coordinate_plot", "number_line"):
         color_rule = (

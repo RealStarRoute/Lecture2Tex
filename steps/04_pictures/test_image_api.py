@@ -242,8 +242,8 @@ class TestDiagramRedrawLoop(unittest.TestCase):
         p_geom = diagram_redraw.build_image_edit_prompt(
             {"diagram_type": "geometry", "labels": ["A", "B", "r"]}
         )
-        self.assertIn("STRICTLY FORBIDDEN", p_geom)
-        self.assertIn("Do NOT add arrowheads", p_geom)
+        self.assertIn("ARROWHEAD RULE", p_geom)
+        self.assertIn("NEVER invent arrowheads on plain line segments", p_geom)
 
         ir_json = json.dumps({"diagram_type": "geometry", "labels": ["A", "B"]})
         critic_bad_topo = json.dumps({
