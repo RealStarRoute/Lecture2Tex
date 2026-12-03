@@ -1,9 +1,12 @@
 """只读汇总的数据读取与筛选。"""
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -46,6 +49,20 @@ class ReadonlyTest(unittest.TestCase):
     def test_courses(self):
         out = readonly.courses(None)
         self.assertEqual(out["source"], "demo")
+        self.assertEqual(out["courses"][0]["name"], "测试课程")
+
+    def test_empty_exam_database_does_not_hide_courses(self):
+        (self.data / "exam_imports.sqlite3").touch()
+        with patch.object(readonly.exam_extract.sqlite3, "connect") as connect:
+            out = readonly.courses(None)
+        connect.assert_not_called()
+        self.assertEqual(out["courses"][0]["name"], "测试课程")
+
+    def test_locked_exam_database_does_not_hide_courses(self):
+        with closing(sqlite3.connect(self.data / "exam_imports.sqlite3")) as conn:
+            conn.execute("CREATE TABLE placeholder (id INTEGER)")
+            conn.execute("BEGIN EXCLUSIVE")
+            out = readonly.courses(None)
         self.assertEqual(out["courses"][0]["name"], "测试课程")
 
     def test_health_uses_lecture_coverage(self):

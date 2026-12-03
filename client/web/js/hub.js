@@ -4,7 +4,6 @@ const $ = (id) => document.getElementById(id);
 
 const hubState = {
   vaultLectures: [],
-  courses: [],
   hubData: null,
   examFilter: '',
   examScope: 'core',
@@ -48,13 +47,11 @@ export async function loadCoursesHub() {
   if (!box) return;
   box.innerHTML = '<div class="ro-loading">正在加载本地讲义与课程…</div>';
   try {
-    const [vdata, cdata, lib] = await Promise.all([
+    const [vdata, lib] = await Promise.all([
       apiGet('/api/vault/lectures'),
-      apiGet('/api/courses'),
       apiGet('/api/library').catch(() => ({ items: [] })),
     ]);
     hubState.vaultLectures = vdata.lectures || [];
-    hubState.courses = cdata.courses || [];
     const selectedCourse = $('courseSelect')?.value || '';
     const srcEl = $('coursesSource');
     if (srcEl) {

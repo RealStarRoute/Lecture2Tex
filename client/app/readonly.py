@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 from . import exam_extract, vault
@@ -55,7 +56,14 @@ def courses(mgr) -> dict:
     if vault_courses and out["source"] == "empty":
         out["source"] = "vault"
 
-    imported_courses, _ = exam_extract.imported(DATA)
+    try:
+        imported_courses, _ = exam_extract.imported(DATA, timeout=0.25)
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            # 讲义目录和任务分类可以独立展示，考点库的锁不应阻断课程列表。
+            return out
+        raise
     if imported_courses and out["source"] in ("empty", "demo", "vault"):
         out["source"] = "mixed" if out["courses"] else "pdf"
     for imported_course in imported_courses:

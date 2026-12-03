@@ -451,11 +451,14 @@ def new_course_id(name):
     return "pdf-course-" + _hash(unicodedata.normalize("NFKC", name).casefold().encode())[:24]
 
 
-def imported(directory):
+def imported(directory, *, timeout=5):
     path = directory / "exam_imports.sqlite3"
-    if not path.is_file():
+    try:
+        if path.stat().st_size == 0:
+            return [], []
+    except FileNotFoundError:
         return [], []
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(sqlite3.connect(path, timeout=timeout)) as conn:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'documents'").fetchone():
             return [], []
         rows = conn.execute("SELECT course_id, course, digest, payload FROM documents ORDER BY rowid").fetchall()
