@@ -289,7 +289,8 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                max_tokens: int, tikz_k: int = 2, tikz_rounds: int = 2,
                tikz_mode: str = "critic", image_redraw: bool = False,
                redraw_mode: str = "hybrid", img_client=None,
-               image_rounds: int = 1) -> dict:
+               fallback_img_client=None, critic_vlm_client=None,
+               image_rounds: int = 2) -> dict:
     """精修一张图，返回要并进 pic 的字段（失败的部分不出现）。"""
     board = cv2.imread(str(v / pic["source_image"]))
     if board is None:
@@ -375,6 +376,8 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             raw_tight,
             mode=redraw_mode,
             img_client=img_client,
+            fallback_img_client=fallback_img_client,
+            critic_vlm_client=critic_vlm_client,
             tectonic=tectonic,
             ocr_lines=ocr,
             asr_context=asr_ctx,
@@ -506,8 +509,8 @@ def main(argv=None) -> int:
                     help="启用独立生图 API（image_api_config.json）+ ASR + Critic 闭环出版级重绘")
     ap.add_argument("--redraw-mode", choices=("hybrid", "image", "tikz"), default="hybrid",
                     help="重绘路由模式：hybrid（数轴/函数走TikZ，物理/几何走生图API）/ image / tikz")
-    ap.add_argument("--image-rounds", type=int, default=1,
-                    help="生图重绘 Critic 驱动最大修补轮数（默认 1）")
+    ap.add_argument("--image-rounds", type=int, default=2,
+                    help="生图重绘 Critic 驱动最大修补轮数（默认 2：支持局部微调与切换互补模型）")
     ap.add_argument("--image-api-config", default=None,
                     help="独立生图 API 配置文件路径（默认 steps/04_pictures/image_api_config.json）")
     ap.add_argument("--api-model", default=None)
@@ -541,11 +544,21 @@ def main(argv=None) -> int:
     client = APIClient(cfg)
     tectonic = find_tectonic() if (args.tikz or args.image_redraw) else None
     img_client = None
+    fallback_img_client = None
+    critic_vlm_client = None
     if args.image_redraw and args.redraw_mode != "tikz":
-        from image_api import ImageAPIClient, describe_image_config, load_image_api_config
+        from image_api import (
+            ImageAPIClient,
+            build_critic_vlm_client,
+            build_fallback_client,
+            describe_image_config,
+            load_image_api_config,
+        )
         img_cfg = load_image_api_config(args.image_api_config)
         print("④b 独立生图 API：%s" % describe_image_config(img_cfg))
         img_client = ImageAPIClient(img_cfg)
+        fallback_img_client = build_fallback_client(img_cfg)
+        critic_vlm_client = build_critic_vlm_client(img_cfg)
     max_tokens = 12000 if args.think else 4096
 
     def _one(pic):
@@ -555,7 +568,8 @@ def main(argv=None) -> int:
                 max_tokens=max_tokens, tikz_k=args.tikz_k,
                 tikz_rounds=args.tikz_rounds, tikz_mode=args.tikz_mode,
                 image_redraw=args.image_redraw, redraw_mode=args.redraw_mode,
-                img_client=img_client, image_rounds=args.image_rounds,
+                img_client=img_client, fallback_img_client=fallback_img_client,
+                critic_vlm_client=critic_vlm_client, image_rounds=args.image_rounds,
             )
         except Exception as exc:                        # noqa: BLE001
             return pic, {"refine": {"error": "精修异常：%s" % exc}}

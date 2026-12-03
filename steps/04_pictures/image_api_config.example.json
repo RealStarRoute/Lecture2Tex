@@ -1,9 +1,12 @@
 {
   "base_url": "https://tokendance.space/gateway/v1",
   "api_key": "YOUR_IMAGE_API_KEY_HERE",
-  "model": "qwen-image-2.1-turbo",
+  "model": "seedream-5.5",
+  "size": "2048x2048",
+  "fallback_model": "qwen-image-2.1-turbo",
+  "fallback_size": "1024x1024",
+  "critic_model": "qwen3-vl-plus",
   "protocol": "auto",
-  "size": "1024x1024",
   "timeout": 120,
   "max_retries": 3
 }

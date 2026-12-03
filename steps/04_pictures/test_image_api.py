@@ -234,7 +234,65 @@ class TestDiagramRedrawLoop(unittest.TestCase):
         self.assertEqual(res.rounds_used, 1)
         self.assertEqual(len(img_client.prompts), 2)
         self.assertIn("mg", img_client.prompts[1])
-        self.assertIn("CORRECTIONS REQUIRED", img_client.prompts[1])
+        self.assertIn("SURGICAL IN-PLACE EDIT", img_client.prompts[1])
+        self.assertEqual(res.best_image_candidate.repair_strategy, "surgical_patch")
+
+    def test_geometry_prompt_forbids_vectors_and_model_switch_on_bad_topo(self):
+        sketch = _make_sketch()
+        p_geom = diagram_redraw.build_image_edit_prompt(
+            {"diagram_type": "geometry", "labels": ["A", "B", "r"]}
+        )
+        self.assertIn("STRICTLY FORBIDDEN", p_geom)
+        self.assertIn("Do NOT add arrowheads", p_geom)
+
+        ir_json = json.dumps({"diagram_type": "geometry", "labels": ["A", "B"]})
+        critic_bad_topo = json.dumps({
+            "topology_score": 0.4,
+            "label_score": 0.9,
+            "layout_score": 0.5,
+            "aesthetic_score": 0.95,
+            "has_watermark_or_artifact": False,
+            "missing_labels": [],
+            "extra_hallucinated_labels": [],
+            "verdict": "repair",
+            "issues": ["漏了连线"],
+            "repair_instruction": "Draw missing segment AB",
+        }, ensure_ascii=False)
+        critic_good = json.dumps({
+            "topology_score": 0.95,
+            "label_score": 1.0,
+            "layout_score": 0.95,
+            "aesthetic_score": 1.0,
+            "has_watermark_or_artifact": False,
+            "missing_labels": [],
+            "extra_hallucinated_labels": [],
+            "verdict": "accept",
+            "issues": [],
+            "repair_instruction": "",
+        }, ensure_ascii=False)
+        vlm = FakeVLMClient([ir_json, critic_bad_topo, critic_good])
+        primary = FakeImageClient([_make_sketch()])
+        primary.model = "seedream-5.5"
+        fallback = FakeImageClient([_make_sketch()])
+        fallback.model = "qwen-image-2.1-turbo"
+
+        res = diagram_redraw.redraw_with_image_api(
+            vlm, primary, sketch, sketch, fallback_img_client=fallback, max_rounds=2
+        )
+        self.assertTrue(res.accepted)
+        self.assertEqual(res.best_image_candidate.repair_strategy, "model_switch")
+        self.assertEqual(res.best_image_candidate.model, "qwen-image-2.1-turbo")
+        self.assertEqual(len(primary.prompts), 1)
+        self.assertEqual(len(fallback.prompts), 1)
+
+    def test_multicolor_chalk_detection_and_color_paper(self):
+        board = np.full((120, 160, 3), 35, dtype=np.uint8)
+        cv2.line(board, (10, 20), (150, 20), (240, 120, 30), 4)   # blue chalk
+        cv2.line(board, (10, 60), (150, 60), (60, 230, 60), 4)    # green chalk
+        self.assertTrue(diagram_redraw.has_multicolor_chalk(board))
+        ref, is_mc = diagram_redraw.prepare_reference_image(_make_sketch(), board)
+        self.assertTrue(is_mc)
+        self.assertGreater(float(np.median(ref)), 200.0)
 
     def test_watermark_triggers_reject_fallback(self):
         sketch = _make_sketch()

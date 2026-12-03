@@ -49,9 +49,12 @@ except Exception:  # noqa: BLE001
 DEFAULTS: dict[str, Any] = {
     "base_url": "https://tokendance.space/gateway/v1",
     "api_key": "",
-    "model": "qwen-image-2.1-turbo",
+    "model": "seedream-5.5",
+    "size": "2048x2048",
+    "fallback_model": "qwen-image-2.1-turbo",
+    "fallback_size": "1024x1024",
+    "critic_model": "qwen3-vl-plus",
     "protocol": "auto",  # auto | generations_json | edits_multipart
-    "size": "1024x1024",
     "timeout": 120.0,
     "max_retries": 3,
     "backoff_s": 2.0,
@@ -61,8 +64,11 @@ _ENV_MAP = {
     "base_url": "IMAGE_API_BASE_URL",
     "api_key": "IMAGE_API_KEY",
     "model": "IMAGE_API_MODEL",
-    "protocol": "IMAGE_API_PROTOCOL",
     "size": "IMAGE_API_SIZE",
+    "fallback_model": "IMAGE_API_FALLBACK_MODEL",
+    "fallback_size": "IMAGE_API_FALLBACK_SIZE",
+    "critic_model": "IMAGE_API_CRITIC_MODEL",
+    "protocol": "IMAGE_API_PROTOCOL",
 }
 
 DEFAULT_CONFIG_PATH = HERE / "image_api_config.json"
@@ -151,11 +157,47 @@ def describe_image_config(cfg: dict[str, Any]) -> str:
     """脱敏摘要（绝不暴露完整 key）。"""
     key = str(cfg.get("api_key") or "")
     masked = (key[:6] + "…" + key[-4:]) if len(key) > 12 else ("***" if key else "(未配置)")
+    fb = str(cfg.get("fallback_model") or "").strip()
+    cr = str(cfg.get("critic_model") or "").strip()
+    extra = ""
+    if fb:
+        extra += f" fallback={fb}"
+    if cr:
+        extra += f" critic={cr}"
     return (
         f"base_url={cfg.get('base_url')} model={cfg.get('model')} "
-        f"protocol={cfg.get('protocol', 'auto')} size={cfg.get('size', '1024x1024')} "
-        f"key={masked}"
+        f"protocol={cfg.get('protocol', 'auto')} size={cfg.get('size', '2048x2048')}"
+        f"{extra} key={masked}"
     )
+
+
+def build_fallback_client(cfg: dict[str, Any]) -> "ImageAPIClient | None":
+    """若配置了与主模型不同的 fallback_model，构造互补生图客户端（共享 base_url/api_key）。"""
+    fb_model = str(cfg.get("fallback_model") or "").strip()
+    if not fb_model or fb_model == str(cfg.get("model") or "").strip():
+        return None
+    fb_cfg = dict(cfg)
+    fb_cfg["model"] = fb_model
+    fb_cfg["size"] = str(cfg.get("fallback_size") or "1024x1024")
+    return ImageAPIClient(fb_cfg)
+
+
+def build_critic_vlm_client(cfg: dict[str, Any]) -> Any | None:
+    """若配置了 critic_model（如 qwen3-vl-plus），构造强多模态 Critic 客户端。"""
+    cr_model = str(cfg.get("critic_model") or "").strip()
+    if not cr_model or not is_real_api_key(cfg.get("api_key")):
+        return None
+    try:
+        from api_base import APIClient, load_api_config
+        vlm_cfg = load_api_config(
+            base_url=cfg["base_url"],
+            api_key=cfg["api_key"],
+            model=cr_model,
+            extra_body={"enable_thinking": False},
+        )
+        return APIClient(vlm_cfg)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _image_to_png_bytes(

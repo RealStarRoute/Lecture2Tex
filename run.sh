@@ -444,7 +444,7 @@ if ! skip 4 && [[ "$NO_BOARD" == "0" ]]; then
     FIG_ARGS=()
     if [[ "${FIG_IMAGE_REDRAW:-0}" == "1" ]]; then
       FIG_ARGS=(--image-redraw --redraw-mode "${FIG_REDRAW_MODE:-hybrid}"
-                --image-rounds "${FIG_IMAGE_ROUNDS:-1}"
+                --image-rounds "${FIG_IMAGE_ROUNDS:-2}"
                 --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}")
       [[ "${FIG_TIKZ:-0}" == "1" ]] && FIG_ARGS+=(--tikz)
     elif [[ "${FIG_TIKZ:-0}" == "1" ]]; then
