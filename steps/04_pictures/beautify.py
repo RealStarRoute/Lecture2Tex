@@ -343,13 +343,24 @@ def main(argv=None) -> int:
     pics = [p for p in doc.get("pictures") or []
             if isinstance(p, dict) and p.get("image") and p.get("source_image")
             and p.get("bbox_native") and p.get("figure", True)]
-    # PPT 图不做美化：剔正文/重描/矢量化都会改动电子画面，直接使用原始裁图。
-    ppt = [p for p in pics if p.get("board_mode") == "ppt"]
-    pics = [p for p in pics if p.get("board_mode") != "ppt"]
+    # PPT 图不做美化：剔正文/重描/矢量化都会改动电子画面；优先采信 ④b 视觉判别出的 figure_source。
+    def _is_ppt_pic(p: dict) -> bool:
+        src = str(p.get("figure_source") or "").strip().lower()
+        if src == "ppt":
+            return True
+        if src == "hand_drawn":
+            return False
+        if str(p.get("figure_mode") or "").startswith("ppt"):
+            return True
+        return p.get("board_mode") == "ppt"
+
+    ppt = [p for p in pics if _is_ppt_pic(p)]
+    pics = [p for p in pics if not _is_ppt_pic(p)]
     for pic in ppt:
         for k in ("image_vec", "image_vec_png", "bbox_beautified", "beautify"):
             pic.pop(k, None)
-        pic["figure_mode"] = "ppt-direct"
+        if not str(pic.get("figure_mode") or "").startswith("ppt"):
+            pic["figure_mode"] = "ppt-direct"
     if ppt:
         print("  ℹ️ 跳过 %d 张 PPT 图（原图直接贴，不美化/不矢量化）" % len(ppt))
     if not pics:

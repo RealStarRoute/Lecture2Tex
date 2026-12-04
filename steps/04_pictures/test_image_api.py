@@ -227,6 +227,7 @@ class TestDiagramRedrawLoop(unittest.TestCase):
             mode="hybrid",
             img_client=img_client,
             asr_context="角动量 L 沿着对称轴，重力 mg 竖直向下产生进动力矩",
+            auto_classify_source=False,
             image_rounds=1,
         )
         self.assertTrue(res.accepted)

@@ -119,22 +119,26 @@ class ImageRedrawCandidate:
 
 @dataclass
 class DiagramRedrawResult:
-    """统一重绘引擎结果（可产出 image_redraw PNG 或 TikZ 代码/SVG）。"""
+    """统一重绘引擎结果（可产出 image_redraw PNG、TikZ 代码/SVG 或 PPT 擦字清理图）。"""
 
     accepted: bool
-    backend: str = "none"  # "image" | "tikz" | "none"
+    backend: str = "none"  # "image" | "tikz" | "ppt_clean" | "none"
     mode: str = "hybrid"
+    figure_source: str = "hand_drawn"  # "hand_drawn" | "ppt"
     diagram_type: str = "unknown"
     skipped: bool = False
     skip_reason: str = ""
     ir: dict[str, Any] | None = None
-    # Image-Edit 产物
+    # Image-Edit / PPT-Clean 产物
     image_bgr: np.ndarray | None = None
     image_bytes: bytes = b""
     best_image_candidate: ImageRedrawCandidate | None = None
     image_candidates: list[ImageRedrawCandidate] = field(default_factory=list)
     # TikZ 产物（hybrid/tikz 路径）
     tikz_result: tikz_critic.TikzSynthesisResult | None = None
+    # PPT 分流与擦字审计
+    source_classification: dict[str, Any] | None = None
+    ppt_clean_audit: dict[str, Any] | None = None
     rounds_used: int = 0
 
     def to_audit(self) -> dict[str, Any]:
@@ -152,6 +156,7 @@ class DiagramRedrawResult:
             "accepted": self.accepted,
             "backend": self.backend,
             "mode": self.mode,
+            "figure_source": self.figure_source,
             "diagram_type": self.diagram_type,
             "skipped": self.skipped,
             "skip_reason": self.skip_reason,
@@ -159,6 +164,10 @@ class DiagramRedrawResult:
             "best_score": round(best_score, 3),
             "ir": self.ir,
         }
+        if self.source_classification is not None:
+            out["source_classification"] = self.source_classification
+        if self.ppt_clean_audit is not None:
+            out["ppt_clean"] = self.ppt_clean_audit
         if self.image_candidates:
             out["image_candidates"] = [c.to_audit() for c in self.image_candidates]
         if self.tikz_result is not None:
@@ -780,15 +789,51 @@ def redraw_diagram(
     ocr_lines: list[str] | None = None,
     asr_context: str = "",
     caption: str = "",
+    board_mode: str = "",
+    auto_classify_source: bool = True,
     tikz_k: int = 2,
     tikz_rounds: int = 2,
     image_rounds: int = 2,
     min_image_score: float = 0.74,
     max_tokens: int = 4096,
 ) -> DiagramRedrawResult:
-    """统一路由入口：支持 ``hybrid`` / ``image`` / ``tikz`` 三种重绘策略。"""
+    """统一路由入口：先视觉判别 PPT 截图 vs 手绘图，PPT 仅擦除边缘多余文字，手绘图走重建闭环。"""
     norm_mode = (mode or "hybrid").strip().lower()
     judge_client = critic_vlm_client or vlm_client
+    src_cls_dict: dict[str, Any] | None = None
+
+    if auto_classify_source:
+        import ppt_cleaner
+
+        cls_res = ppt_cleaner.classify_figure_source(
+            judge_client, raw_crop, board_mode=board_mode, max_tokens=min(max_tokens, 1024),
+        )
+        src_cls_dict = cls_res.to_dict()
+        if cls_res.figure_source == "ppt":
+            if not cls_res.has_stray_text:
+                clean_res = ppt_cleaner.PPTCleanResult(
+                    image_bgr=raw_crop.copy(),
+                    modified=False,
+                    method="none",
+                    regions=[],
+                    critic_ok=True,
+                    notes="分类器确认无多余外部文字，直接保留原 PPT 截图",
+                )
+            else:
+                clean_res = ppt_cleaner.clean_ppt_stray_text(
+                    judge_client, raw_crop, img_client=img_client, max_tokens=min(max_tokens, 1024),
+                )
+            return DiagramRedrawResult(
+                accepted=True,
+                backend="ppt_clean",
+                mode=norm_mode,
+                figure_source="ppt",
+                diagram_type="ppt_figure",
+                image_bgr=clean_res.image_bgr,
+                image_bytes=_encode_png(clean_res.image_bgr),
+                source_classification=src_cls_dict,
+                ppt_clean_audit=clean_res.to_audit(),
+            )
 
     if norm_mode == "tikz":
         if not tectonic:

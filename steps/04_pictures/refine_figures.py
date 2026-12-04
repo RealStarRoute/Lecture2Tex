@@ -57,7 +57,7 @@ CROP_UPSCALE = 3.0       # 给模型看的裁片放大倍数
 CLEAN_SCALE = 4          # 纸面图放大倍数（板面原像素太小，直接印会糊）
 REFINE_FIELDS = (
     "image_clean", "image_redraw", "bbox_refined", "caption", "anchor_text",
-    "tikz", "tikz_svg", "diagram_type",
+    "tikz", "tikz_svg", "diagram_type", "figure_source", "figure_mode",
 )
 TIKZ_PREAMBLE = (r"\documentclass[11pt]{ctexart}" "\n"
                  r"\usepackage{amsmath,amssymb,tikz}" "\n"
@@ -76,6 +76,9 @@ REFINE_PROMPT = """第一张图是一整块黑板，红框标出了程序找到�
    数学记号用 $...$。
 3. "anchor"：从上面的板书文字里**原样抄一段**（10~40 字），是这幅图所配的那一行/那道例题；
    找不到就填 ""。
+4. "figure_source"：判断红框里图形的主体来源，填 "ppt" 或 "hand_drawn"：
+   - 主体是电脑排版的电子图/PPT插图/印刷图/照片（即使老师在上面手写圈画了几笔注释）→ "ppt"；
+   - 主体是人手绘制的图形（黑板粉笔、白板/平板白底手绘、纸面手绘）→ "hand_drawn"。
 {tikz_rule}
 只输出 JSON，不要解释。"""
 
@@ -92,6 +95,9 @@ PPT_REFINE_PROMPT = """第一张图是一页 PPT/投影画面，红框标出了�
    数学记号用 $...$。不要说“板书手绘图”。
 3. "anchor"：从上面的 PPT 文字里**原样抄一段**（10~40 字），是这幅图所属的标题/那一条；
    找不到就填 ""。
+4. "figure_source"：判断红框里图形的主体来源，填 "ppt" 或 "hand_drawn"：
+   - 主体是电子图/PPT插图/印刷图/照片（即使老师在上面圈画了几笔手写注释）→ "ppt"；
+   - 主体是老师在空白白板/平板上纯手绘的草图 → "hand_drawn"。
 只输出 JSON，不要解释。"""
 
 TIKZ_RULE = """4. "tikz"：用 TikZ 把这幅图**照原样**重画：`\\begin{tikzpicture}...\\end{tikzpicture}`，
@@ -347,16 +353,44 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
         if anc:
             out["anchor_text"] = anc[:120]
 
-    if is_ppt:
-        # PPT 图不做任何像素改动：只回填图注/锚点/是否保留
+    # 根据视觉判别结果确定 figure_source（不再盲信上游 board_mode）
+    ans_src = str((ans or {}).get("figure_source") or "").strip().lower()
+    if ans_src in ("ppt", "hand_drawn"):
+        figure_source = ans_src
+    else:
+        figure_source = "ppt" if is_ppt else "hand_drawn"
+    out["figure_source"] = figure_source
+
+    stem = Path(pic["image"]).stem
+    if figure_source == "ppt":
+        # PPT 截图绝不做手绘重建；开启 image_redraw/ppt 清理时，按方案 C 仅抹除边缘多余文字
         out["figure_mode"] = "ppt-direct"
+        if image_redraw and out.get("figure") is not False:
+            import ppt_cleaner
+
+            ppt_crop = board[ob[1]:ob[3], ob[0]:ob[2]]
+            judge = critic_vlm_client or client
+            clean_res = ppt_cleaner.clean_ppt_stray_text(
+                judge, ppt_crop, img_client=img_client, max_tokens=min(max_tokens, 1024),
+            )
+            audit["ppt_clean"] = clean_res.to_audit()
+            if clean_res.modified:
+                clean_rel = "pictures/%s_ppt_clean.png" % stem
+                cv2.imwrite(str(v / clean_rel), clean_res.image_bgr)
+                out["image_clean"] = clean_rel
+                out["figure_mode"] = "ppt-cleaned"
+                audit["tikz"] = "PPT 擦除 %d 处多余文字（%s）" % (len(clean_res.regions), clean_res.method)
+            else:
+                audit["tikz"] = "PPT 原图保留（无多余文字）"
+        out["refine"] = audit
         return out
 
     # 纸面图：按（收紧后的）框裁，四周留 4px
     fb = [max(0, box[0] - 4), max(0, box[1] - 4), min(W, box[2] + 4), min(H, box[3] + 4)]
-    stem = Path(pic["image"]).stem
     raw_tight = board[fb[1]:fb[3], fb[0]:fb[2]]
-    paper = chalk_to_paper(raw_tight)
+    # 暗底黑板做粉笔转白底；白底平板/白板手绘直接保留浅底原图避免反色失真
+    raw_gray = cv2.cvtColor(raw_tight, cv2.COLOR_BGR2GRAY) if raw_tight.ndim == 3 else raw_tight
+    paper = chalk_to_paper(raw_tight) if float(np.median(raw_gray)) < 150.0 else raw_tight.copy()
     clean_rel = "pictures/%s_clean.png" % stem
     cv2.imwrite(str(v / clean_rel), paper)
     out["image_clean"] = clean_rel
@@ -382,6 +416,8 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             ocr_lines=ocr,
             asr_context=asr_ctx,
             caption=out.get("caption") or str(pic.get("caption") or ""),
+            board_mode=str(pic.get("board_mode") or ""),
+            auto_classify_source=False,
             tikz_k=tikz_k,
             tikz_rounds=tikz_rounds,
             image_rounds=image_rounds,
