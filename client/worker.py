@@ -67,7 +67,9 @@ class Execution:
             store.append_event(self.conn, self.jid, self.attempt, "live", data)
 
     def on_stage(self, step: int, label: str):
-        key = f"{step}/7 {label}"
+        # ⑥b（内容校验/局部纠错）在 run.sh 里也印 6/7，这里换成 6b/7 免得和 ⑥ 撞车
+        kind = pipeline.review_kind(label)
+        key = f"6b/7 {pipeline.review_stage_label(kind)}" if kind else f"{step}/7 {label}"
         with self._db_lock:
             if self.current_stage and self.current_stage != key:
                 store.end_stage(self.conn, self.jid, self.attempt, self.current_stage)
@@ -77,7 +79,8 @@ class Execution:
             prog = max(self._max_progress, pipeline.stage_progress(step, label=label))
             self._max_progress = prog
             store.append_event(self.conn, self.jid, self.attempt, "stage",
-                               {"step": step, "label": label, "progress": prog})
+                               {"step": step, "label": label, "progress": prog,
+                                **({"review": kind} if kind else {})})
         self.beat(stage=f"pipeline {step}/7",
                   progress=prog,
                   pipeline_step=key)

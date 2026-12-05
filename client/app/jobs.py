@@ -318,8 +318,11 @@ class JobManager:
                 j.pipeline_step = ""
 
                 def on_stage(step, label):
-                    j.pipeline_step = f"{step}/7 {label}"
-                    j.progress = pipeline.stage_progress(step)
+                    kind = pipeline.review_kind(label)
+                    # ⑥b 单独写文案：run.sh 里它也印 6/7，直接拼会和 ⑥ 写稿混在一起
+                    j.pipeline_step = (f"{step}/7 {label}" if not kind
+                                       else f"6b/7 {pipeline.review_stage_label(kind)}")
+                    j.progress = pipeline.stage_progress(step, label=label)
 
                 work = j.lecture_work_dir()
                 pdf = work / NOTES_FILES["notes.pdf"]
@@ -340,6 +343,19 @@ class JobManager:
                         options = {"keep_llm": keep}
                         if audio_only:
                             options["audio_only"] = True
+                        # 断点续跑：按已记录的完成阶段算 SKIP（与 Worker 同一套规则）。
+                        # ⑥b 被拦下的任务重试时复用 notes.tex，只重跑校验/补丁+编译。
+                        media = Path(j.media_path)
+                        params = dict(j.params)
+                        skip = pipeline.reuse_skip(work, media, params)
+                        if skip:
+                            options["skip"] = skip
+                            j.log(f"从断点继续（SKIP={skip}）")
+
+                        def on_stage_run(step, label, _on_stage=on_stage):
+                            _on_stage(step, label)
+                            done = pipeline.completed_before_stage(step, label, work)
+                            pipeline.record_stage(work, media, params, done)
                         base_job_name = str(j.title or Path(j.media_path).stem).strip()
                         if audio_only and base_job_name and "语音" not in base_job_name:
                             base_job_name = f"{base_job_name}（仅语音）"
@@ -348,12 +364,14 @@ class JobManager:
                         try:
                             pdf = pipeline.run_notes(j.media_path, work,
                                                      j.params.get("backend") or "local",
-                                                     j.cancel_event, j.log, on_stage, **options)
+                                                     j.cancel_event, j.log,
+                                                     on_stage_run, **options)
                         finally:
                             if prev_job_env is None:
                                 os.environ.pop("LECTURE_API_JOB", None)
                             else:
                                 os.environ["LECTURE_API_JOB"] = prev_job_env
+                        pipeline.record_stage(work, media, params, 7)
                     finally:
                         _PIPELINE_LOCK.release()
                     j.log(f"讲义已生成：{pdf}")

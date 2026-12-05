@@ -150,7 +150,12 @@ def api_test_llm(cfg: dict) -> dict:
 
 
 SAFE_RESULT_FILES = {"summary.md", "summary.tex", "summary.pdf",
-                     "transcript.txt", "transcript.srt", "transcript.json", "notes.tex"}
+                     "transcript.txt", "transcript.srt", "transcript.json", "notes.tex",
+                     # ⑥b 内容校验报告：Markdown 默认按纯文本预览（模型正文不得当 HTML
+                     # 执行），JSON 原样下载；都只读，成功判定仍看 notes.pdf
+                     "content_review.md", "content_review.json"}
+#: 报告类文件：只做纯文本预览，绝不走 /result-html 的 Markdown 渲染
+REVIEW_TEXT_ONLY = {"content_review.md", "content_review.json"}
 
 
 def _lan_ip() -> str:
@@ -246,6 +251,14 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     if full:
         d["files"] = {name: path.is_file()
                       for name, path in _queue_result_paths(out, work, params).items()}
+        # ⑥b 报告摘要：只读、不改成功判定；报告不在/坏了也只是缺这几项
+        if mode == "notes":
+            try:
+                d["review"] = pipeline.read_review(work)
+            except Exception:       # 任务详情绝不能因为报告畸形而 500
+                d["review"] = {"state": "unreadable", "label": "校验报告不可读",
+                               "has_json": False, "has_markdown": False,
+                               "blocking": False, "errors": 0, "attempts": 0}
     return d
 
 
@@ -393,6 +406,11 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         f = _queue_result(row, name)
         if f is None or not f.is_file():
             handler._json({"error": "文件尚未生成"}, 404)
+            return True
+        if name in REVIEW_TEXT_ONLY:
+            # 校验报告按纯文本给：模型写出来的正文不得当 HTML 执行
+            handler._json({"name": name,
+                           "content": f.read_text(encoding="utf-8", errors="replace")})
             return True
         from app.mdrender import render_md_to_html
         handler._json({"name": name,
@@ -1042,6 +1060,16 @@ class Handler(BaseHTTPRequestHandler):
                     after = int(q.get("after", "0") or 0)
                     evs, nxt = job.events_after(after)
                     d = job.to_dict()
+                    if job.params.get("mode") == "notes":
+                        try:
+                            d["review"] = pipeline.read_review(
+                                job.lecture_work_dir() if hasattr(job, "lecture_work_dir")
+                                else job.out_dir / "work")
+                        except Exception:
+                            d["review"] = {"state": "unreadable",
+                                           "label": "校验报告不可读",
+                                           "has_json": False, "has_markdown": False,
+                                           "blocking": False, "errors": 0, "attempts": 0}
                     d["events"] = evs
                     d["next"] = nxt
                     return self._json(d)
@@ -1071,9 +1099,14 @@ class Handler(BaseHTTPRequestHandler):
                     name = q.get("name", "summary.md")
                     if name not in SAFE_RESULT_FILES:
                         return self._json({"error": "非法文件名"}, 400)
-                    f = job.out_dir / name
+                    f = job.result_path(name) or (job.out_dir / name)
                     if not f.exists():
                         return self._json({"error": "文件尚未生成"}, 404)
+                    if name in REVIEW_TEXT_ONLY:
+                        # 校验报告按纯文本给：模型写出来的正文不得当 HTML 执行
+                        return self._json({"name": name,
+                                           "content": f.read_text(encoding="utf-8",
+                                                                  errors="replace")})
                     from app.mdrender import render_md_to_html
                     html = render_md_to_html(f.read_text(encoding="utf-8", errors="replace"))
                     return self._json({"name": name, "html": html})

@@ -1,0 +1,535 @@
+"""局部纠错（local_patch）的针对性用例。
+
+覆盖验收提出的三条硬要求：
+
+* 提交必须推迟到**局部复查通过之后**，中断也不能改正式 ``notes.tex``；
+* 只要有**任何一处被拒**，就不得提交部分补丁；
+* 严格解码原字节：不做 ``errors="replace"``、不做换行转换，范围之外字节必须
+  逐字节不变（非 LF / 非法 UTF-8 一律拒绝）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+import sys
+import io
+
+HERE = Path(__file__).resolve().parent
+STEP = HERE.parent
+sys.path.insert(0, str(STEP))
+
+import content_review as CR   # noqa: E402
+import local_patch as LP      # noqa: E402
+
+PREAMBLE = "\\documentclass{ctexart}\n\\begin{document}\n"
+BAD = "\\section{第一节}\n设 $a,b$ 为实数。\n\\begin{equation}\na^2-b^2 = (a+b)^2\n\\end{equation}\n所以结论成立。\n"
+GOOD = BAD.replace("(a+b)^2", "(a-b)(a+b)")
+
+
+def _notes(body: str = BAD, *, tail: str = "\\end{document}\n") -> str:
+    return PREAMBLE + body + tail
+
+
+class _Workdir:
+    def __init__(self, text: str = _notes()):
+        self.td = tempfile.TemporaryDirectory()
+        self.path = Path(self.td.name)
+        self.notes = self.path / "notes.tex"
+        self.notes.write_bytes(text.encode("utf-8"))
+
+    def close(self):
+        self.td.cleanup()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    def sha(self) -> str:
+        return hashlib.sha256(self.notes.read_bytes()).hexdigest()
+
+    def report(self, errors=None, **over) -> dict:
+        doc = {
+            "schema_version": CR.SCHEMA_VERSION,
+            "report_version": CR.REPORT_VERSION,
+            "generated_at": "2026-01-01T00:00:00+08:00",
+            "status": "errors",
+            "notes": {"path": str(self.notes), "sha256": self.sha(),
+                      "lines": len(self.notes.read_text().split("\n")),
+                      "sections": [{"title": "第一节", "line": 3}]},
+            "fuse": {"found": False, "sha256": ""},
+            "review": {"engine": "proofgrader_lite/1",
+                       "config": {"id": "cfg"}},
+            "coverage": {"review": {"status": "ok"}, "blocks": {"failed": 0}},
+            "confirmed_errors": errors if errors is not None else [_err()],
+            "pending": [], "attempts": [],
+            "rewrite_allowed": True,
+        }
+        doc.update(over)
+        return doc
+
+
+def _err(line=5, **over) -> dict:
+    err = {"tex_line": line, "tex_line_end": line,
+           "quote": "a^2-b^2 = (a+b)^2", "category": "formula_error",
+           "category_label": "公式错误", "reason": "平方差展开式右边多出 2ab 项",
+           "check": "取 a=1,b=2：左 -3，右 9", "confidence": "high",
+           "evidence": {"src": "ocr:B001L001", "t": 42.0, "clock": "00:42",
+                        "excerpt": "a^2-b^2=(a-b)(a+b)"},
+           "confirmed": True}
+    err.update(over)
+    return err
+
+
+def _line_of(path: Path, needle: str) -> int:
+    """1-based 行号：用例里按内容定位，避免手数行号数错。"""
+    for i, text in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+        if needle in text:
+            return i
+    raise AssertionError("找不到 %r" % needle)
+
+
+def _good_complete(messages):
+    """照提示里给的真实行号，把公式那几行换成正确版本。"""
+    user = messages[-1]["content"]
+    rows = []
+    for raw in user.split("\n"):
+        # 只有【待改区域】的行带 L<行号>| 前缀；上下文行是 "[只读] L…"
+        if raw.startswith("L") and "|" in raw:
+            rows.append(raw.split("|", 1))
+    start = int(rows[0][0][1:])
+    end = int(rows[-1][0][1:])
+    quote = "\n".join(r[1] for r in rows)
+    if "a^2-b^2 = (a+b)^2" in quote:
+        quote = quote.replace("(a+b)^2", "(a-b)(a+b)")
+    return json.dumps({"start_line": start, "end_line": end,
+                       "quote": "\n".join(r[1] for r in rows),
+                       "replacement": quote, "why": "改成平方差"}, ensure_ascii=False)
+
+
+class StrictBytesTest(unittest.TestCase):
+    """严格解码：CRLF / 非法 UTF-8 / 字节还原失败一律拒绝，原稿不动。"""
+
+    def test_crlf_is_refused(self):
+        with _Workdir() as wd:
+            wd.notes.write_bytes(_notes().replace("\n", "\r\n").encode("utf-8"))
+            before = wd.notes.read_bytes()
+            with self.assertRaises(LP.PatchError):
+                LP.read_strict(wd.notes)
+            self.assertEqual(wd.notes.read_bytes(), before)
+
+    def test_invalid_utf8_is_refused(self):
+        with _Workdir() as wd:
+            wd.notes.write_bytes(_notes().encode("utf-8") + b"%\xff\xfe\n")
+            with self.assertRaises(LP.PatchError):
+                LP.read_strict(wd.notes)
+
+    def test_nul_bytes_are_refused(self):
+        with _Workdir() as wd:
+            wd.notes.write_bytes(_notes().encode("utf-8") + b"\x00\n")
+            with self.assertRaises(LP.PatchError):
+                LP.read_strict(wd.notes)
+
+    def test_valid_file_roundtrips_byte_exact(self):
+        with _Workdir() as wd:
+            raw = wd.notes.read_bytes()
+            text, got = LP.read_strict(wd.notes)
+            self.assertEqual(got, raw)
+            self.assertEqual(text.encode("utf-8"), raw)
+
+
+class OutsideBytesTest(unittest.TestCase):
+    """范围之外的字节必须逐字节保留（构造上保证 + 事后校验）。"""
+
+    def test_outside_bytes_are_identical(self):
+        with _Workdir() as wd:
+            text, raw = LP.read_strict(wd.notes)
+            scan = CR.scan_notes(wd.notes)
+            plan = LP.plan_ranges(scan, [_err()])
+            self.assertEqual(len(plan["candidates"]), 1)
+            cand = plan["candidates"][0]
+            patch = LP.validate(scan, cand, {
+                "start_line": cand["start"], "end_line": cand["end"],
+                "quote": cand["quote"],
+                "replacement": cand["quote"].replace("(a+b)^2", "(a-b)(a+b)"),
+                "why": "x"})
+            new_raw = LP.apply_patches(raw, text, [patch])
+            self.assertEqual(LP.outside_unchanged(raw, new_raw, [patch]), [])
+            old_lines, new_lines = raw.split(b"\n"), new_raw.split(b"\n")
+            # 前缀（第一处改动之前）逐字节相同
+            head = patch["start"] - 1
+            self.assertEqual(old_lines[:head], new_lines[:head])
+            # 尾随部分同样逐字节相同
+            self.assertEqual(old_lines[patch["end"]:], new_lines[len(new_lines)
+                                - (len(old_lines) - patch["end"]):])
+
+    def test_outside_tamper_is_detected(self):
+        with _Workdir() as wd:
+            text, raw = LP.read_strict(wd.notes)
+            scan = CR.scan_notes(wd.notes)
+            cand = LP.plan_ranges(scan, [_err()])["candidates"][0]
+            patch = LP.validate(scan, cand, {
+                "start_line": cand["start"], "end_line": cand["end"],
+                "quote": cand["quote"],
+                "replacement": cand["quote"].replace("(a+b)^2", "(a-b)(a+b)"),
+                "why": "x"})
+            tampered = raw.replace(b"\\section{\xe7\xac\xac\xe4\xb8\x80\xe8\x8a\x82}",
+                                   b"\\section{\xe7\xac\xac\xe4\xba\x8c\xe8\x8a\x82}")
+            self.assertNotEqual(tampered, raw)
+            self.assertTrue(LP.outside_unchanged(raw, tampered, [patch]))
+
+    def test_non_ascii_outside_range_kept_verbatim(self):
+        body = ("\\section{第一节}\n设 $a,b$ 为实数。\n\\begin{equation}\n"
+                "a^2-b^2 = (a+b)^2\n\\end{equation}\n所以结论成立。\n")
+        with _Workdir(_notes(body, tail="注：这里没有改动。\n\\end{document}\n")) as wd:
+            text, raw = LP.read_strict(wd.notes)
+            scan = CR.scan_notes(wd.notes)
+            cand = LP.plan_ranges(
+                scan, [_err(_line_of(wd.notes, "a^2-b^2 = (a+b)^2"))]
+            )["candidates"][0]
+            patch = LP.validate(scan, cand, {
+                "start_line": cand["start"], "end_line": cand["end"],
+                "quote": cand["quote"],
+                "replacement": cand["quote"].replace("(a+b)^2", "(a-b)(a+b)"),
+                "why": "x"})
+            new_raw = LP.apply_patches(raw, text, [patch])
+            self.assertIn("注：这里没有改动。".encode("utf-8"), new_raw)
+            self.assertIn("设 $a,b$ 为实数。".encode("utf-8"), new_raw)
+
+
+class ReReviewScopeTest(unittest.TestCase):
+    """复查范围 = 改动行 ± 同节上下文；不越过导言区/正文边界，不跨节。"""
+
+    def test_includes_neighbouring_lines_of_same_section(self):
+        body = ("\\section{第一节}\n"
+                "前提一：设 $a,b$ 为实数。\n"
+                "前提二：$a>b>0$。\n"
+                "\\begin{equation}\n"
+                "a^2-b^2 = (a+b)^2\n"
+                "\\end{equation}\n"
+                "因此可得下面的结论。\n"
+                "\\section{第二节}\n"
+                "这一节与上面的错误无关。\n")
+        with _Workdir(_notes(body)) as wd:
+            scan = CR.scan_notes(wd.notes)
+            cand = LP.plan_ranges(
+                scan, [_err(_line_of(wd.notes, "a^2-b^2 = (a+b)^2"))]
+            )["candidates"][0]
+            regions = LP.re_review_regions(
+                scan, [{"start": cand["start"], "end": cand["end"]}])
+            self.assertEqual(len(regions), 1)
+            lo, hi = regions[0]["start"], regions[0]["end"]
+            # 改动行本身在范围内
+            self.assertLessEqual(lo, cand["start"])
+            self.assertGreaterEqual(hi, cand["end"])
+            # **邻近未改动正文**也在范围内（否则等于只看了改动行）
+            self.assertLess(lo, cand["start"])
+            self.assertGreater(hi, cand["end"])
+            texts = [scan["lines"][i - 1] for i in range(lo, hi + 1)]
+            self.assertTrue(any("前提" in t for t in texts), texts)
+            # 不跨节：下一节的内容不得进复查范围
+            self.assertLess(hi, _line_of(wd.notes, "第二节"))
+            self.assertFalse(any("这一节与上面的错误无关" in t for t in texts))
+            # 不越出正文（导言区第一行不进范围）
+            self.assertGreaterEqual(lo, scan["body_start"])
+
+    def test_merges_overlapping_regions(self):
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            line = _line_of(wd.notes, "a^2-b^2 = (a+b)^2")
+            regions = LP.re_review_regions(
+                scan, [{"start": line, "end": line},
+                       {"start": line + 1, "end": line + 1}])
+            self.assertEqual(len(regions), 1, regions)
+            self.assertLessEqual(regions[0]["start"], line)
+            self.assertGreaterEqual(regions[0]["end"], line + 1)
+
+
+class NoPartialCommitTest(unittest.TestCase):
+    """只要有 refused，就不得提交任何一处补丁。"""
+
+    def test_one_refused_aborts_everything(self):
+        body = ("\\section{第一节}\n\\begin{equation}\na^2-b^2 = (a+b)^2\n"
+                "\\end{equation}\n中间一段正文。\n\\begin{equation}\n"
+                "u^2-v^2 = (u+v)^2\n\\end{equation}\n")
+        with _Workdir(_notes(body)) as wd:
+            scan = CR.scan_notes(wd.notes)
+            before = wd.notes.read_bytes()
+            calls = {"n": 0}
+
+            def complete(messages):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return _good_complete(messages)
+                return json.dumps({"start_line": 0, "end_line": 0, "quote": "",
+                                   "replacement": "", "why": "不该改"})
+
+            prepared = CR.prepare_local_patches(
+                notes_path=wd.notes, report=wd.report(errors=[
+                    _err(_line_of(wd.notes, "a^2-b^2 = (a+b)^2"),
+                         quote="a^2-b^2 = (a+b)^2"),
+                    _err(_line_of(wd.notes, "u^2-v^2 = (u+v)^2"),
+                         quote="u^2-v^2 = (u+v)^2")]),
+                scan=scan, complete=complete)
+            self.assertFalse(prepared["performed"])
+            self.assertEqual(prepared["staged"], "")
+            self.assertEqual(len(prepared["refused"]), 1)
+            # 第一处明明能打，也不许落到正式稿上
+            self.assertEqual(wd.notes.read_bytes(), before)
+            self.assertFalse((wd.path / "notes.patch.tex").exists())
+
+    def test_all_refused_keeps_original(self):
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            before = wd.notes.read_bytes()
+
+            def complete(messages):
+                return "不是 JSON"
+
+            prepared = CR.prepare_local_patches(
+                notes_path=wd.notes, report=wd.report(), scan=scan,
+                complete=complete)
+            self.assertFalse(prepared["performed"])
+            self.assertEqual(wd.notes.read_bytes(), before)
+
+
+class StagedThenCommitTest(unittest.TestCase):
+    """补丁只写暂存文件；提交必须显式发生且核对原稿哈希。"""
+
+    def test_stage_does_not_touch_notes_and_commit_is_explicit(self):
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            before = wd.notes.read_bytes()
+            prepared = CR.prepare_local_patches(
+                notes_path=wd.notes, report=wd.report(), scan=scan,
+                complete=_good_complete)
+            self.assertTrue(prepared["performed"])
+            staged = Path(prepared["staged"])
+            self.assertTrue(staged.is_file())
+            # ① 暂存期间正式 TeX 一个字节都没动
+            self.assertEqual(wd.notes.read_bytes(), before)
+            self.assertIn(b"(a-b)(a+b)", staged.read_bytes())
+            # ② 提交后才替换，且范围外字节不变
+            commit = CR.commit_patch(prepared, wd.notes)
+            self.assertTrue(commit["committed"], commit)
+            after = wd.notes.read_bytes()
+            self.assertIn(b"(a-b)(a+b)", after)
+            self.assertEqual(after.split(b"\n")[:3], before.split(b"\n")[:3])
+            self.assertEqual(after.split(b"\n")[-2:], before.split(b"\n")[-2:])
+
+    def test_stale_stage_is_not_committed(self):
+        """打补丁期间原稿被改：绝不能把基于旧稿的补丁盖上去。"""
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            prepared = CR.prepare_local_patches(
+                notes_path=wd.notes, report=wd.report(), scan=scan,
+                complete=_good_complete)
+            self.assertTrue(prepared["performed"])
+            wd.notes.write_bytes(_notes(BAD.replace("所以结论成立", "所以结论显然成立"))
+                                 .encode("utf-8"))
+            changed = wd.notes.read_bytes()
+            commit = CR.commit_patch(prepared, wd.notes)
+            self.assertFalse(commit["committed"])
+            self.assertIn("哈希", commit["reason"])
+            self.assertEqual(wd.notes.read_bytes(), changed)
+
+    def test_tampered_stage_is_not_committed(self):
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            before = wd.notes.read_bytes()
+            prepared = CR.prepare_local_patches(
+                notes_path=wd.notes, report=wd.report(), scan=scan,
+                complete=_good_complete)
+            Path(prepared["staged"]).write_bytes(b"\\documentclass{evil}\n")
+            commit = CR.commit_patch(prepared, wd.notes)
+            self.assertFalse(commit["committed"])
+            self.assertIn("哈希", commit["reason"])
+            self.assertEqual(wd.notes.read_bytes(), before)
+
+
+def _cli_cfg(api: str, model: str) -> dict:
+    """`main()` 会算出的评审配置指纹：夹具报告必须与它一致才允许打补丁。"""
+    return CR.review_config(skip_model=False, api=api, model=model,
+                            workflow=CR.PGL.DEFAULT_WORKFLOW,
+                            runs=CR.PGL.DEFAULT_RUNS,
+                            aggregate=CR.PGL.DEFAULT_AGGREGATE,
+                            max_tokens=1200,
+                            temperature=CR.PGL.DEFAULT_TEMPERATURE,
+                            block_lines=CR.DEFAULT_BLOCK_LINES,
+                            block_chars=CR.DEFAULT_BLOCK_CHARS)
+
+
+def _write_report(wd, *, api: str, model: str, **over) -> dict:
+    """写一份「配置/讲义都对得上当前稿」的报告，让它能通过前置检查。"""
+    doc = wd.report(**over)
+    doc["review"]["config"] = {"id": _cli_cfg(api, model)["id"]}
+    (wd.path / CR.REPORT_NAME).write_text(
+        json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return doc
+
+
+class CliPatchFlowTest(unittest.TestCase):
+    """``--patch`` 的端到端：复查通过才提交，复查不过保留原稿。
+
+    端点故意指向死地址（``127.0.0.1:1``）：走的是真实的「补丁失败」分支，
+    没有任何跳过前置检查的旁路开关。
+    """
+
+    API = "http://127.0.0.1:1/v1"
+
+    def _args(self, wd, *extra):
+        return [str(wd.path), "--patch", "--api", self.API,
+                "--model", "mock", "--review-retries", "1",
+                "--review-timeout", "5", *extra]
+
+    def test_review_failure_keeps_original_tex(self):
+        with _Workdir() as wd:
+            _write_report(wd, api=self.API, model="mock")
+            before = wd.notes.read_bytes()
+            old_pdf = wd.path / "build" / "notes.pdf"
+            old_pdf.parent.mkdir(parents=True)
+            old_pdf.write_bytes(b"%PDF-1.5 old\n")
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(io.StringIO()):
+                # 端点连不上：补丁阶段就失败，绝不能碰正式 TeX
+                rc = CR.main(self._args(wd))
+            self.assertIn(rc, (4, 5), buf.getvalue())
+            self.assertEqual(wd.notes.read_bytes(), before)
+            self.assertEqual(old_pdf.read_bytes(), b"%PDF-1.5 old\n")
+            self.assertFalse((wd.path / "notes.patch.tex").exists())
+            # 被拒的事实要落进报告（下一轮续跑能看出为什么没改稿）
+            rep = json.loads((wd.path / CR.REPORT_NAME).read_text(encoding="utf-8"))
+            self.assertFalse(rep["patch"]["committed"])
+            self.assertIn("打补丁", rep["patch"]["commit_reason"])
+
+
+class StagedCleanupTest(unittest.TestCase):
+    """暂存文件归 Python 所有：失败只清自己写的，不碰正式 TeX。"""
+
+    def test_refused_run_leaves_no_staged_files(self):
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            before = wd.notes.read_bytes()
+            prepared = CR.prepare_local_patches(
+                notes_path=wd.notes, report=wd.report(), scan=scan,
+                complete=lambda m: "不是 JSON")
+            self.assertFalse(prepared["performed"])
+            CR._discard_staged(wd.notes)
+            self.assertFalse((wd.path / "notes.patch.tex").exists())
+            self.assertFalse((wd.path / "notes.patch.json").exists())
+            self.assertEqual(wd.notes.read_bytes(), before)
+
+    def test_discard_never_touches_notes_tex(self):
+        with _Workdir() as wd:
+            before = wd.notes.read_bytes()
+            (wd.path / "notes.patch.tex").write_bytes(b"garbage")
+            (wd.path / "notes.patch.json").write_text("{}", encoding="utf-8")
+            CR._discard_staged(wd.notes)
+            self.assertFalse((wd.path / "notes.patch.tex").exists())
+            self.assertEqual(wd.notes.read_bytes(), before)
+
+    def test_patch_cli_failure_keeps_bytes_and_no_staged(self):
+        """端点不可用：正式 TeX 一字节不变，且不留下暂存文件。"""
+        with _Workdir() as wd:
+            _write_report(wd, api="http://127.0.0.1:1/v1", model="mock")
+            before = wd.notes.read_bytes()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = CR.main([str(wd.path), "--patch", "--api",
+                              "http://127.0.0.1:1/v1", "--model", "mock",
+                              "--review-retries", "1", "--review-timeout", "3"])
+            self.assertIn(rc, (4, 5))
+            self.assertEqual(wd.notes.read_bytes(), before)
+            self.assertFalse((wd.path / "notes.patch.tex").exists())
+            self.assertFalse((wd.path / "notes.patch.json").exists())
+
+
+class RefusalMarkdownTest(unittest.TestCase):
+    """补丁被拒时 md 必须换成「本次被拒」，且不许把退出码 5 变成异常。"""
+
+    def test_minimal_report_still_gets_refusal_markdown(self):
+        """旧/最小报告缺 Markdown 渲染字段也不能抛（回归 KeyError: mode）。"""
+        with _Workdir() as wd:
+            # 只有 refuse 分支会用到的最少字段，没有 coverage.review.mode 等
+            doc = {"status": "errors", "generated_at": "2026-01-01T00:00:00+08:00",
+                   "notes": {"path": str(wd.notes), "sha256": wd.sha(), "lines": 5},
+                   "confirmed_errors": [], "pending": [],
+                   "coverage": {"review": {"status": "ok"}}}
+            doc["patch"] = {"scope": "local_patch", "committed": False,
+                            "commit_reason": "补丁被拒：定位不唯一"}
+            out = wd.path / CR.REPORT_NAME
+            out.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            with redirect_stderr(io.StringIO()):
+                CR._write_refusal_report(doc, out)     # 不抛就是通过
+            md = (wd.path / CR.MARKDOWN_NAME).read_text(encoding="utf-8")
+            self.assertIn("局部纠错被拒", md)
+            self.assertIn("定位不唯一", md)
+            # JSON 也必须带上这次的拒绝记录
+            saved = json.loads(out.read_text(encoding="utf-8"))
+            self.assertFalse(saved["patch"]["committed"])
+            self.assertIn("定位不唯一", saved["patch"]["commit_reason"])
+
+    def test_full_report_renders_patch_section(self):
+        """正常报告仍走完整渲染（不因兜底而退化成摘要）。"""
+        with _Workdir() as wd:
+            doc = wd.report()
+            doc.update({"attempt_count": 1, "rewrite": {"performed": False},
+                        "pending_truncated": 0})
+            doc["coverage"].update({
+                "engine": CR.PGL.SCHEMA,
+                "blocks": {"total": 1, "reviewed": 1, "failed": 0, "lines": 5,
+                           "lecture_lines": 5,
+                           "chunking": {"max_lines": 80, "max_chars": 6000}},
+                "evidence": {"available": False, "matched_blocks": 0,
+                             "note": "没有可用 fuse.json"},
+                "scope": {"kind": "full_document", "note": "全文分块评审"},
+                "not_covered": [],
+            })
+            doc["coverage"]["review"].update({
+                "mode": "local", "workflow": "decompose-then-judge", "runs": 2,
+                "aggregate": "consensus", "model": "mock", "config_id": "cfg",
+                "reason": ""})
+            doc["fuse"] = {"path": "", "found": False, "sha256": ""}
+            doc["patch"] = {"scope": "local_patch", "committed": False,
+                            "commit_reason": "补丁被拒：行号超出正文边界"}
+            out = wd.path / CR.REPORT_NAME
+            out.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            with redirect_stderr(io.StringIO()):
+                CR._write_refusal_report(doc, out)
+            md = (wd.path / CR.MARKDOWN_NAME).read_text(encoding="utf-8")
+            self.assertIn("## 局部纠错（不是全文重写）", md)
+            self.assertIn("行号超出正文边界", md)
+
+
+class ReportScopeTest(unittest.TestCase):
+    """局部复查必须如实标注覆盖范围，且不能当作「全文已检查」复用。"""
+
+    def test_changed_regions_scope_is_not_reusable(self):
+        with _Workdir() as wd:
+            cfg = {"id": "cfg"}
+            doc = wd.report(errors=[], status="pass")
+            doc["coverage"]["scope"] = {"kind": "changed_regions"}
+            res = CR.verdict(doc, cfg=cfg, notes_sha=wd.sha(), fuse_sha="",
+                             fuse_found=False)
+            self.assertFalse(res["reusable"])
+            self.assertTrue(any("改动区域" in r for r in res["reasons"]))
+            word = CR.report_status_word(doc, cfg=cfg, notes_sha=wd.sha(),
+                                         fuse_sha="", fuse_found=False)
+            self.assertEqual(word, "pass")
+
+    def test_full_document_scope_can_be_reused(self):
+        with _Workdir() as wd:
+            cfg = {"id": "cfg"}
+            doc = wd.report(errors=[], status="pass")
+            doc["coverage"]["scope"] = {"kind": "full_document"}
+            res = CR.verdict(doc, cfg=cfg, notes_sha=wd.sha(), fuse_sha="",
+                             fuse_found=False)
+            self.assertTrue(res["reusable"], res["reasons"])
+
+
+if __name__ == "__main__":
+    unittest.main()

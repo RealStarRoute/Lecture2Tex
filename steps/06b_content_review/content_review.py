@@ -1,0 +1,1679 @@
+#!/usr/bin/env python3
+r"""content_review.py —— ⑥b 讲义评审（写稿之后、编译之前）。
+
+做什么
+======
+把 ``notes.tex`` 按**真实行号**切成分块，逐块交给 :mod:`proofgrader_lite` 做
+多路独立评审，产出 ``content_review.json`` / ``content_review.md``：
+
+* 每块带该块附近的节标题、可用的 fuse 板书/讲解证据、可选参考与评分细则；
+* 四种工作流（``single`` / ``decompose-then-judge`` / ``repeat-and-aggregate`` /
+  ``reflect-and-revise``）与五种分数聚合（``mean`` / ``middle`` / ``min`` /
+  ``max`` / ``consistency``）都在内核里实现；
+* **判定不看分数**：只有「同一真实行 + 同一段逐字引文 + 同一问题类别」被 ≥2 条
+  独立评审同时指出、都给了具体可复核依据、都是高置信、且类别属于讲义自身可判死
+  的三类，才进 ``confirmed_errors``（用户界面叫「共识通过的可重写问题」）；
+* 其余一律进 ``pending``（分歧、单票、引文/行号对不上、来源冲突……）；
+* 端点没配/连不上/响应解析不了，都如实记进 ``coverage``：**未检查 ≠ 没问题**。
+
+退出码
+======
+    0  通过；或评审未完成/端点不可用（按既有放行约定：不阻断编译，但报告不是
+       ``pass``，不会被当作「已检查」复用）
+    1  有共识通过的可重写问题（调用方应停止本次新 PDF 编译）
+    2  输入错误（notes.tex 不存在等）
+    3  有共识问题，但调用方带了 ``--unblocked``（``CONTENT_REVIEW=0`` 降级）
+    4  程序故障（与「端点不可用」区分开；调用方应停下列出来看）
+    5  ``--patch``：补丁被拒（越界/引文不符/有一处被拒即整份放弃），原稿未动
+    6  ``--patch``：复查没跑完（端点不可用/离线），无法确认改对了，原稿未动
+
+三种只读查询模式（给 run.sh 用，避免 Bash/Python 各存一份版本常量）
+====================================================================
+    --check-report   报告是否可作为「已通过本次同配置评审」复用（exit 0/1）
+    --check-rewrite  当前报告是否允许自动打局部补丁（exit 0/1）
+    --status-word    当前报告相对当前稿/配置的状态词（pass/errors/…）
+    --describe       打印内核能力清单（JSON）
+
+局部纠错（``--patch``）**不是全文重写**：只改共识错误所在的最小单元，
+复查**只覆盖改动行 ± 同节上下文**，报告里会写明「这不是全文复查」。
+
+用法
+====
+    # 单跑（走共享 api_config.json，默认 decompose-then-judge + 2 次独立评审）
+    python steps/06b_content_review/content_review.py data/数学分析/3
+
+    # 离线：不调模型，只出报告（状态 not_reviewed，不阻断编译）
+    python steps/06b_content_review/content_review.py data/数学分析/3 --skip-model
+
+    # 换工作流/聚合
+    python steps/06b_content_review/content_review.py data/数学分析/3 \
+        --workflow repeat-and-aggregate --runs 3 --aggregate consistency
+
+    # 按已有报告打局部补丁（改最小单元 → 只复查改动区域 → 通过才提交）
+    python steps/06b_content_review/content_review.py data/数学分析/3 --patch
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import local_patch as LPATCH     # noqa: E402
+import proofgrader_lite as PGL  # noqa: E402
+
+REPORT_NAME = "content_review.json"
+MARKDOWN_NAME = "content_review.md"
+#: 报告结构版本与评审语义版本。**任一改动评审语义都要抬 REPORT_VERSION**：
+#: run.sh 通过本模块的 verdict() 复用报告，旧报告自然失效，不会出现
+#: 「Bash 里记的版本号和 Python 里的对不上」。
+#:
+#: pgl-3：共识问题改为**局部补丁**（只改错误所在的最小单元，复查只覆盖改动
+#: 范围+上下文）。pgl-2 的「通过」报告来自全文评审+全文重写，语义不同，必须
+#: 作废重跑；pgl-2 的「有错」报告同样不能直接拿来打补丁（定位与范围规则已变）。
+#:
+#: pgl-4：严格共识之外**追加一次定点复核**（证据充分但引文长度/类别/相邻句位置
+#: 凑不齐严格共识时，把已定位线索交给一次独立复核；来源标 focus_review）。
+#: pgl-3 的「通过」报告没有经过这层复核，语义不同，必须作废重跑。
+SCHEMA_VERSION = 3
+REPORT_VERSION = "pgl-4"
+
+#: 分块预算：块太大容易超上下文，太小会把一段推导切碎。
+DEFAULT_BLOCK_LINES = 80
+DEFAULT_BLOCK_CHARS = 6000
+#: 每块最多附多少条 fuse 证据（防止一块吃掉整个上下文）。
+MAX_EVIDENCE = 12
+#: pending 上限：真出问题也是同一类，多了只是刷屏（截断条数如实进报告）。
+MAX_PENDING = 200
+
+_DISPLAY_OPEN = re.compile(r"\\begin\{(equation\*?|align\*?|gather\*?|flalign\*?|"
+                           r"multline\*?|eqnarray\*?|displaymath|math|array|cases|"
+                           r"matrix|pmatrix|bmatrix|vmatrix|Vmatrix|smallmatrix|"
+                           r"split|aligned|gathered)\}")
+#: 写稿端 ``fit_width`` 的产物：``\adjustbox{max width=\linewidth}{$\displaystyle
+#: …$}``。**独立行开启**、以 ``$}`` 收尾，中间常含 ``\begin{aligned}`` 等环境；
+#: 真实讲义里大量出现，必须整块当原子单元，不能按行切开。
+_ADJUSTBOX_OPEN = re.compile(r"\\adjustbox\{[^{}]*\}\{\$\\displaystyle\b")
+_ADJUSTBOX_CLOSE = "$}"
+_HEADING = re.compile(r"\\(section|subsection|subsubsection|paragraph)\*?\s*"
+                      r"(?:\[[^\]]*\])?\{")
+_NOISE = re.compile(r"^\s*(?:\\hypertarget\{[^}]*\}\{\}|\\label\{[^}]*\}|"
+                    r"\\begin\{document\}|\\end\{document\}|\\clearpage|\\newpage|"
+                    r"\\maketitle|\\tableofcontents)\s*$")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _now() -> str:
+    return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _norm(text: str) -> str:
+    r"""比对用的归一化：去空白、去 ``\left``/``\right``、去行尾标点。"""
+    s = str(text or "")
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = re.sub(r"[\s{}]", "", s)
+    s = re.sub(r"[。，、；;,.\s]+$", "", s)
+    return s
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# notes.tex 扫描：行号、标题、原子单元（行间公式不拆开）
+# ═══════════════════════════════════════════════════════════════════════
+def _brace_arg(text: str, start: int) -> str:
+    """从 ``text[start] == '{'`` 起取平衡花括号里的内容。"""
+    depth, i = 0, start
+    while i < len(text):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:i]
+        i += 1
+    return text[start + 1:]
+
+
+def scan_notes(path: Path) -> dict:
+    """读 notes.tex，返回行号/标题/分块单元；不做 TeX 语法判断。
+
+    标题分两层：
+
+    * ``sections`` —— **只收主 ``\\section``**，供报告 ``notes.sections`` 用。
+      写稿端（``json_to_tex.apply_feedback``）就是按这一层把 ``tex_line`` 换成
+      「要改哪一节」，混进 subsection 会让同一条错误命中不了任何节的反馈。
+    * ``headings`` —— 全部层级（含 subsection 等），只用于给评审提供局部副标题
+      与就近上下文；进不了反馈匹配。
+    """
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    lines = text.split("\n")
+    # 只评审正文：导言区（documentclass/usepackage/宏定义）不参与
+    body_start = 0
+    for i, line in enumerate(lines):
+        if r"\begin{document}" in line:
+            body_start = i + 1
+            break
+    headings = []
+    for i in range(body_start, len(lines)):
+        m = _HEADING.search(lines[i])
+        if not m:
+            continue
+        arg = _brace_arg(lines[i], m.end() - 1)
+        title = re.sub(r"\\[A-Za-z]+", "", arg).strip()
+        level = {"section": 1, "subsection": 2, "subsubsection": 3,
+                 "paragraph": 4}[m.group(1)]
+        headings.append({"title": title, "line": i + 1, "level": level})
+    sections = [h for h in headings if h["level"] == 1]
+    if not sections:
+        # 没有主节（无标题讲义）：整篇算一节，标题留空，反馈走全局兜底
+        sections = [{"title": "", "line": body_start + 1, "level": 1}]
+    if not headings:
+        headings = list(sections)
+
+    def _latest(items: list[dict], line_no: int) -> dict:
+        cur = {"title": "", "line": 0, "level": 1}
+        for s in items:
+            if s["line"] <= line_no:
+                cur = s
+            else:
+                break
+        return cur
+
+    def section_at(line_no: int) -> dict:
+        """最近的主节（写稿反馈匹配用这个）。"""
+        return _latest(sections, line_no)
+
+    def heading_at(line_no: int) -> dict:
+        """最近的标题（含副标题，评审显示用）。"""
+        return _latest(headings, line_no)
+
+    # 原子单元：行间公式整块不拆；其余按单行。空行/纯结构行直接省略（行号不变）。
+    units: list[dict] = []
+    i = body_start
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped == r"\end{document}":
+            break
+        m = _ADJUSTBOX_OPEN.search(line)
+        if m:
+            # fit_width 盒子：从本行的 `$\displaystyle` 起到某行的 `$}` 为止
+            j = i
+            if not line.rstrip().endswith(_ADJUSTBOX_CLOSE):
+                j = i + 1
+                while j < len(lines) and not lines[j].rstrip().endswith(
+                        _ADJUSTBOX_CLOSE):
+                    j += 1
+                j = min(j, len(lines) - 1)
+            units.append({"start": i + 1, "end": j + 1})
+            i = j + 1
+            continue
+        m = _DISPLAY_OPEN.search(line)
+        if m:
+            env = m.group(1)
+            close = r"\end{%s}" % env
+            if close in line[m.end():]:
+                units.append({"start": i + 1, "end": i + 1})
+                i += 1
+                continue
+            j = i + 1
+            while j < len(lines) and close not in lines[j]:
+                j += 1
+            units.append({"start": i + 1, "end": min(j, len(lines) - 1) + 1
+                          if j < len(lines) else len(lines)})
+            i = j + 1
+            continue
+        if stripped.startswith("$$") or stripped.startswith(r"\["):
+            closer = "$$" if stripped.startswith("$$") else r"\]"
+            if closer in stripped[2:]:
+                units.append({"start": i + 1, "end": i + 1})
+                i += 1
+                continue
+            j = i + 1
+            while j < len(lines) and closer not in lines[j]:
+                j += 1
+            units.append({"start": i + 1, "end": min(j, len(lines) - 1) + 1
+                          if j < len(lines) else len(lines)})
+            i = j + 1
+            continue
+        if stripped and not _NOISE.match(line):
+            units.append({"start": i + 1, "end": i + 1})
+        i += 1
+
+    return {"path": str(path), "text": text, "lines": lines,
+            "n_lines": len(lines), "body_start": body_start + 1,
+            "sections": sections, "headings": headings, "units": units,
+            "section_at": section_at, "heading_at": heading_at}
+
+
+def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
+                 max_chars: int = DEFAULT_BLOCK_CHARS) -> list[dict]:
+    """把正文切成「不切断行间公式、不跨主节」的块，保留真实行号与就近标题。"""
+    lines = scan["lines"]
+    heading_lines = {s["line"] for s in scan["sections"]}
+    blocks: list[dict] = []
+    cur: list[dict] = []
+    n_chars = 0
+
+    def flush():
+        nonlocal cur, n_chars
+        if not cur:
+            return
+        sec = scan["section_at"](cur[0]["line"])
+        near = [h for h in scan["headings"]
+                if cur[0]["line"] <= h["line"] <= cur[-1]["line"] + 3]
+        blocks.append({
+            "title": sec["title"],
+            "section_line": sec["line"],
+            # 评审看到的局部副标题（含 subsection）；写稿反馈只认主节标题
+            "headings": near,
+            "lines": cur,
+        })
+        cur, n_chars = [], 0
+
+    for unit in scan["units"]:
+        start, end = unit["start"], unit["end"]
+        chunk = [{"line": n, "text": lines[n - 1]} for n in range(start, end + 1)]
+        add = sum(len(x["text"]) + 8 for x in chunk)
+        # 遇到新的主节就从这里断开：一块里混两节会让「就近标题」和证据配对都失准
+        if cur and start in heading_lines:
+            flush()
+        if cur and (len(cur) + len(chunk) > max_lines or n_chars + add > max_chars):
+            flush()
+        cur.extend(chunk)
+        n_chars += add
+        if len(cur) >= max_lines or n_chars >= max_chars:
+            flush()
+    flush()
+    return blocks
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# fuse 证据
+# ═══════════════════════════════════════════════════════════════════════
+_EVIDENCE_KINDS = ("formula", "text", "speech")
+
+
+def load_fuse(fuse_path: Path) -> dict:
+    try:
+        doc = json.loads(Path(fuse_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"sections": [], "found": False}
+    if not isinstance(doc, dict):
+        return {"sections": [], "found": False}
+    doc["found"] = True
+    return doc
+
+
+def build_evidence_index(fuse: dict) -> list[dict]:
+    """把 fuse 块摊平成可检索的证据条目（带节标题与时间）。"""
+    out: list[dict] = []
+    for sec in fuse.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        for blk in sec.get("blocks") or []:
+            if not isinstance(blk, dict):
+                continue
+            kind = str(blk.get("kind") or "text")
+            if kind not in _EVIDENCE_KINDS:
+                continue
+            text = str(blk.get("text") or "").strip()
+            if not text:
+                continue
+            out.append({
+                "kind": kind,
+                "src": str(blk.get("src") or ""),
+                "t": blk.get("t"),
+                "clock": PGL._fmt_clock(blk.get("t")),
+                "text": text,
+                "section": str(sec.get("title") or ""),
+                "norm": _norm(text),
+            })
+    return out
+
+
+def attach_evidence(block: dict, index: list[dict]) -> list[dict]:
+    """给一块配证据：先按文本对齐（板书原文=讲义原文），再退回本节讲解。"""
+    body = _norm("".join(x["text"] for x in block["lines"]))
+    picked: list[dict] = []
+    seen = set()
+    for ev in index:
+        if ev["kind"] == "speech" or len(ev["norm"]) < 6:
+            continue
+        hay = ev["norm"]
+        if hay in body or (len(body) >= 8 and body in hay):
+            key = (ev["kind"], ev["norm"])
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append({"kind": ev["kind"], "src": ev["src"], "t": ev["t"],
+                           "clock": ev["clock"], "text": ev["text"][:240]})
+        if len(picked) >= MAX_EVIDENCE:
+            break
+    if not picked:
+        # 没有逐字对齐的板书：补同一节的讲解原话（只当旁证，不当判据）
+        title = block.get("title") or ""
+        for ev in index:
+            if ev["kind"] != "speech" or (title and ev["section"] != title):
+                continue
+            picked.append({"kind": "speech", "src": ev["src"], "t": ev["t"],
+                           "clock": ev["clock"], "text": ev["text"][:200]})
+            if len(picked) >= 3:
+                break
+    return picked
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 评审配置与报告
+# ═══════════════════════════════════════════════════════════════════════
+def _short_sha(text: str) -> str:
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
+
+
+def review_config(*, skip_model: bool, api: str, model: str | None,
+                  workflow: str, runs: int, aggregate: str,
+                  max_tokens: int, temperature: float,
+                  block_lines: int, block_chars: int,
+                  reference: str | None = None, rubric: str | None = None,
+                  focus_review: bool = True) -> dict:
+    """评审配置指纹：配置一变，旧报告就不能复用（``verdict`` 会比对）。
+
+    端点只留 **base_url 的哈希**，不存 URL/密钥（报告可能被下载、被提交）；
+    换端点等于换了评审者，报告必须失效。reference/rubric 同理存哈希。
+    """
+    resolved = ""
+    base_url = ""
+    endpoint_error = ""
+    if not skip_model:
+        try:
+            ep = PGL.resolve_endpoint(api, model)
+            resolved, base_url = ep["model"], ep["base_url"]
+        except PGL.Unavailable as exc:
+            endpoint_error = str(exc)[:200]
+    cfg = {
+        "engine": PGL.SCHEMA,
+        "report_version": REPORT_VERSION,
+        "mode": "offline" if skip_model else "model",
+        "workflow": workflow,
+        "runs": 1 if workflow in ("single", "reflect-and-revise") else int(runs),
+        "aggregate": aggregate,
+        "model": "" if skip_model else resolved,
+        "endpoint_id": _short_sha(base_url) if base_url else "",
+        "max_tokens": int(max_tokens),
+        "temperature": round(float(temperature), 3),
+        "block_lines": int(block_lines),
+        "block_chars": int(block_chars),
+        "reference_id": _short_sha(reference) if reference else "",
+        "rubric_id": _short_sha(rubric) if rubric else "",
+        # 定点复核会改变「什么算问题」，必须进指纹：否则旧的严格报告会被复用
+        "focus_review": bool(focus_review),
+    }
+    blob = json.dumps(cfg, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    cfg["id"] = hashlib.sha256(blob).hexdigest()[:16]
+    if endpoint_error:
+        cfg["endpoint_error"] = endpoint_error
+    return cfg
+
+
+def _local_heading(block: dict, line: int) -> str:
+    """块内的局部副标题（评审显示用）；写稿反馈只认 ``section``。"""
+    cur = ""
+    for h in block.get("headings") or []:
+        if int(h.get("line") or 0) <= line:
+            cur = str(h.get("title") or "")
+    return cur
+
+
+def _error_entry(item: dict, section: str, block: dict) -> dict:
+    """把共识项翻成写稿端认的 ``confirmed_errors`` 条目。"""
+    ev = item.get("evidence") or {}
+    check = str(item.get("check") or "")
+    return {
+        "tex_line": item.get("tex_line"),
+        "tex_line_end": item.get("tex_line_end"),
+        "section": section,
+        "subsection": _local_heading(block, int(item.get("tex_line") or 0)),
+        "quote": str(item.get("quote") or "")[:300],
+        "reason": str(item.get("reason") or ""),
+        "category": item.get("category") or "",
+        "category_label": item.get("category_label") or "",
+        "check": check,
+        # 写稿端 load_feedback 会把 counterexample 显示成「复核：」，保持可读
+        "counterexample": check,
+        "evidence": {
+            "src": ev.get("src") or "",
+            "t": ev.get("t"),
+            "clock": ev.get("clock") or "",
+            "excerpt": ev.get("excerpt") or "",
+        },
+        "votes": item.get("votes"),
+        "independent_votes": item.get("independent_votes"),
+        "lanes": item.get("lanes") or [],
+        # 来源：严格共识 vs 定点复核。**不能**把复核伪装成两轮严格一致，
+        # 报告要能一眼分清这条是怎么进来的。
+        "provenance": item.get("provenance") or "strict_consensus",
+        "agreement": item.get("agreement") or "strict",
+        "clue_origins": item.get("clue_origins") or [],
+        "clue_tex_line": item.get("clue_tex_line"),
+        "attributed_to_root": bool(item.get("attributed_to_root")),
+        # 能进这份清单的前提就是每条评审线都给了 high + 可复核依据；
+        # 显式记下来，读报告的人不必回推
+        "confidence": "high",
+        "block": {"line_start": block["lines"][0]["line"],
+                  "line_end": block["lines"][-1]["line"]},
+        "confirmed": True,
+    }
+
+
+def _pending_entry(item: dict, section: str, block: dict) -> dict:
+    ev = item.get("evidence") or {}
+    return {
+        "tex_line": item.get("tex_line"),
+        "section": section,
+        "subsection": _local_heading(block, int(item.get("tex_line") or 0)),
+        "quote": str(item.get("quote") or "")[:300],
+        "reason": str(item.get("reason") or ""),
+        "category": item.get("category") or "",
+        "category_label": item.get("category_label") or "",
+        "check": str(item.get("check") or ""),
+        "votes": item.get("votes"),
+        "independent_votes": item.get("independent_votes"),
+        "duplicates_ignored": item.get("duplicates_ignored") or 0,
+        "lanes": item.get("lanes") or [],
+        "confidence": item.get("confidence") or "low",
+        "uncertainty": item.get("uncertainty") or "",
+        "evidence": {"src": ev.get("src") or "", "t": ev.get("t"),
+                     "clock": ev.get("clock") or "",
+                     "excerpt": ev.get("excerpt") or ""},
+        "why_pending": item.get("why_pending") or "",
+        "invalid": bool(item.get("invalid")),
+        "block": {"line_start": block["lines"][0]["line"],
+                  "line_end": block["lines"][-1]["line"]},
+        "confirmed": False,
+    }
+
+
+def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
+               reference=None, rubric=None, progress=None,
+               blocks: list[dict] | None = None) -> dict:
+    """逐块评审；返回 ``{blocks, confirmed, pending, failures, status, ...}``。
+
+    ``blocks`` 缺省时按全文切块；局部复查传 :func:`build_focus_blocks` 的结果，
+    此时**只评这些行**，报告里的 ``coverage.scope`` 会如实写明不是全文评审。
+    """
+    if blocks is None:
+        blocks = build_blocks(scan, max_lines=cfg["block_lines"],
+                              max_chars=cfg["block_chars"])
+    confirmed: list[dict] = []
+    pending: list[dict] = []
+    failures: list[dict] = []
+    per_block: list[dict] = []
+    scores: list[int] = []
+    lanes_ok = 0
+    n_lines = 0
+
+    for i, block in enumerate(blocks, 1):
+        evidence = attach_evidence(block, index)
+        n_lines += len(block["lines"])
+        payload = {"title": block["title"], "lines": block["lines"],
+                   "evidence": evidence}
+        try:
+            res = PGL.review(payload, complete=complete,
+                             workflow=cfg["workflow"], runs=cfg["runs"],
+                             aggregate=cfg["aggregate"],
+                             reference=reference, rubric=rubric,
+                             focus=cfg.get("focus_review", True))
+        except Exception as exc:                       # noqa: BLE001
+            # 内核自身崩了 = 程序故障：不能当成「这块没问题」
+            failures.append({"stage": "review", "kind": "program",
+                             "reason": "%s: %s" % (type(exc).__name__,
+                                                   str(exc)[:300]),
+                             "block": {"line_start": block["lines"][0]["line"],
+                                       "line_end": block["lines"][-1]["line"]}})
+            per_block.append({"index": i, "status": "failed",
+                              "line_start": block["lines"][0]["line"],
+                              "line_end": block["lines"][-1]["line"],
+                              "lines": len(block["lines"]),
+                              "title": block["title"],
+                              "score": None, "consensus": 0, "pending": 0,
+                              "failures": 1})
+            continue
+
+        # 主节标题：写稿端按它匹配反馈，必须是 \section 层级
+        section = block["title"] or scan["section_at"](
+            block["lines"][0]["line"])["title"]
+        for item in res["consensus"]:
+            confirmed.append(_error_entry(item, section, block))
+        for item in res["pending"]:
+            if len(pending) < MAX_PENDING:
+                pending.append(_pending_entry(item, section, block))
+        for f in res["failures"]:
+            failures.append({**f, "block": {"line_start": block["lines"][0]["line"],
+                                            "line_end": block["lines"][-1]["line"]}})
+        if res["status"] == "ok":
+            lanes_ok += 1
+        if isinstance(res["score"]["value"], (int, float)):
+            scores.append(res["score"]["value"])
+        per_block.append({
+            "index": i, "status": res["status"],
+            "line_start": block["lines"][0]["line"],
+            "line_end": block["lines"][-1]["line"],
+            "lines": len(block["lines"]), "title": block["title"],
+            "evidence": len(evidence),
+            "score": res["score"]["value"], "per_run": res["score"]["per_run"],
+            "n_valid": res["score"]["n_valid"], "n_failed": res["score"]["n_failed"],
+            "consensus": len(res["consensus"]), "pending": len(res["pending"]),
+            "failures": len(res["failures"]),
+            # 定点复核的逐块轨迹：候选数/成立数/否定数/是否失败
+            "focus": res.get("focus") or {},
+        })
+        if progress:
+            progress(i, len(blocks), per_block[-1])
+
+    total_pending = len(pending)
+    status, reason = _review_status(cfg, blocks, per_block, lanes_ok, failures)
+
+    return {
+        "blocks": blocks, "per_block": per_block, "confirmed": confirmed,
+        "pending": pending, "pending_truncated": max(0, total_pending - len(pending)),
+        "failures": failures, "review_status": status, "review_status_reason": reason,
+        "n_lines": n_lines, "block_scores": scores,
+    }
+
+
+#: 失败类型归类：决定「整块没评完」时到底报不可用还是报故障。
+_TRANSPORT_KINDS = frozenset({"unavailable", "not_run"})
+_PROGRAM_KINDS = frozenset({"program"})
+
+
+def _review_status(cfg: dict, blocks: list[dict], per_block: list[dict],
+                   lanes_ok: int, failures: list[dict]) -> tuple[str, str]:
+    """把「逐块结果」归成报告级状态。
+
+    关键区分（绝不能一概算 unavailable，那会让程序 bug 被当成「端点临时故障」
+    而按宽松约定放行）：
+
+    * 全部未完成且失败都是**传输/未配置** → ``unavailable``（旧放行约定）；
+    * 全部未完成但含**解析失败/程序错误** → ``failed``（不放行、更不自动改稿）；
+    * 部分评完 → ``partial``（同样不放行自动改稿）。
+    """
+    if cfg["mode"] == "offline":
+        return "not_reviewed", "CONTENT_REVIEW_NO_MODEL=1（离线）：未做模型评审"
+    if not blocks:
+        return "not_reviewed", "讲义没有可评审的正文块"
+
+    kinds = {str(f.get("kind") or "") for f in failures}
+    # 定点复核失败的块也算「没评完」：候选还没被复核，不能说这块干净
+    unfinished = [b for b in per_block
+                  if b["status"] != "ok"
+                  or ((b.get("focus") or {}).get("status") == "failed")]
+    if lanes_ok == 0 or len(unfinished) == len(per_block):
+        if kinds and kinds <= _TRANSPORT_KINDS:
+            return ("unavailable",
+                    "所有分块都没能完成评审（端点未配/连不上或超时）：%s"
+                    % _first_failure_reason(failures))
+        if kinds & _PROGRAM_KINDS:
+            return ("failed", "评审程序出错，结果不可用：%s"
+                    % _first_failure_reason(failures))
+        return ("failed", "所有分块的模型响应都无法解析：%s"
+                % _first_failure_reason(failures))
+    if unfinished:
+        return ("partial", "有 %d/%d 块评审未完成：未覆盖的部分不代表没有问题"
+                % (len(unfinished), len(per_block)))
+    return "ok", ""
+
+
+def _focus_coverage(per_block: list[dict]) -> dict:
+    """汇总定点复核的逐块轨迹，写进报告 coverage。
+
+    ``failed_blocks>0`` 时报告读起来必须像「有块没复核完」，不能像「都干净」。
+    """
+    rows = [b.get("focus") or {} for b in per_block]
+    live = [r for r in rows if r.get("enabled")]
+    if not live:
+        return {"enabled": False, "candidates": 0, "promoted": 0,
+                "refused": 0, "failed_blocks": 0,
+                "note": "未启用定点复核（严格共识路径）"}
+    failed = [r for r in live if r.get("status") == "failed"]
+    kinds = sorted({str(r.get("failure_kind")) for r in failed
+                    if r.get("failure_kind")})
+    return {
+        "enabled": True,
+        "candidates": sum(int(r.get("candidates") or 0) for r in live),
+        "promoted": sum(int(r.get("promoted") or 0) for r in live),
+        "refused": sum(int(r.get("refused") or 0) for r in live),
+        "upheld": sum(int(r.get("upheld") or 0) for r in live),
+        "failed_blocks": len(failed),
+        "failure_kinds": kinds,
+        "note": ("有 %d 块定点复核未完成（%s）：这些块的候选仍为待复核，"
+                 "不代表没有问题" % (len(failed), "、".join(kinds) or "未知")
+                 if failed else
+                 "定点复核只处理严格共识之外的已定位线索；"
+                 "成立项来源标 focus_review，不是两轮严格一致"),
+    }
+
+
+def _first_failure_reason(failures: list[dict]) -> str:
+    for f in failures:
+        why = str(f.get("reason") or "").strip()
+        if why:
+            return why[:300]
+    return "（没有记录到原因）"
+
+
+def build_focus_blocks(scan: dict, regions: list[dict]) -> list[dict]:
+    """只按**给定区域**建块（局部复查用）：不覆盖全文，块号即区域号。"""
+    lines = scan["lines"]
+    blocks: list[dict] = []
+    for r in regions:
+        start = max(1, int(r.get("start") or 1))
+        end = min(len(lines), int(r.get("end") or start))
+        if end < start:
+            continue
+        chunk = [{"line": n, "text": lines[n - 1]} for n in range(start, end + 1)]
+        sec = scan["section_at"](start)
+        near = [h for h in scan["headings"] if start <= h["line"] <= end]
+        blocks.append({"title": sec["title"], "section_line": sec["line"],
+                       "headings": near, "lines": chunk,
+                       "changed": r.get("changed") or {}})
+    return blocks
+
+
+def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
+                 cfg: dict, result: dict, attempts: list[dict],
+                 rewrite: dict, fuse_found: bool, fuse_sha: str,
+                 patch: dict | None = None,
+                 scope: dict | None = None) -> dict:
+    confirmed = result["confirmed"]
+    status = "errors" if confirmed else "pass"
+    # 评审没完成时绝不能报 pass（否则 run.sh 会把它当「已检查」）
+    if not confirmed and result["review_status"] != "ok":
+        status = result["review_status"]
+    blocks = result["blocks"]
+    failed_blocks = sum(1 for b in result["per_block"] if b["status"] != "ok")
+    coverage = {
+        "engine": PGL.SCHEMA,
+        "report_version": REPORT_VERSION,
+        "review": {
+            "status": result["review_status"],
+            "reason": result["review_status_reason"],
+            "mode": cfg["mode"],
+            "workflow": cfg["workflow"],
+            "runs": cfg["runs"],
+            "aggregate": cfg["aggregate"],
+            "model": cfg["model"],
+            "max_tokens": cfg["max_tokens"],
+            "config_id": cfg["id"],
+            "endpoint_error": cfg.get("endpoint_error") or "",
+            "blind_judges": cfg["workflow"] in ("decompose-then-judge",
+                                                "repeat-and-aggregate")
+            and cfg["runs"] >= 2,
+            # 定点复核汇总：不开时 candidates=0；失败时 failed_blocks 会 >0
+            "focus_review": _focus_coverage(result["per_block"]),
+        },
+        "blocks": {
+            "total": len(blocks),
+            "reviewed": len(blocks) - failed_blocks,
+            "failed": failed_blocks,
+            "lines": result["n_lines"],
+            "lecture_lines": scan["n_lines"],
+            "chunking": {"max_lines": cfg["block_lines"],
+                         "max_chars": cfg["block_chars"],
+                         "display_math_kept_whole": True,
+                         "preamble_excluded": scan["body_start"] - 1},
+            "by_section": [{"title": b["title"],
+                            "line_start": b["line_start"],
+                            "line_end": b["line_end"],
+                            "status": b["status"],
+                            "score": b["score"]}
+                           for b in result["per_block"]],
+        },
+        "evidence": {
+            "available": fuse_found,
+            "sha256": fuse_sha,
+            "matched_blocks": sum(1 for b in result["per_block"] if b.get("evidence")),
+            "note": "" if fuse_found else
+            "没有可用 fuse.json：审阅只能按正文自检，来源一致性未覆盖",
+        },
+        "failures": result["failures"][:20],
+        "scope": scope or {"kind": "full_document",
+                           "note": "全文分块评审（每个块都独立评过）"},
+        "not_covered": [
+            "分数只作参考，判定只看项级证据；分数再低也不会单独产生确认错误",
+            "每块独立评审，看不到块外上下文：跨块的推导结构可能被判为跳步，这类只能待复核",
+            "分块按行间公式整块切分，但超长公式块可能占满一块的预算",
+            "来源冲突一律待复核：必须先对齐板书/语音证据，不自动改稿",
+            "共识是多次模型评审的一致意见，不等同于形式化证明",
+        ],
+    }
+    confirmed = confirmed[:max(1, MAX_PENDING)]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "report_version": REPORT_VERSION,
+        "generated_at": _now(),
+        "workdir": str(notes_path.parent),
+        "review": {"engine": PGL.SCHEMA, "config": cfg},
+        "notes": {"path": str(notes_path), "sha256": _sha256(notes_path),
+                  "lines": scan["n_lines"],
+                  "sections": [{"title": s["title"], "line": s["line"]}
+                               for s in scan["sections"]]},
+        "fuse": {"path": str(fuse_path) if fuse_path else "", "found": fuse_found,
+                 "sha256": fuse_sha},
+        "status": status,
+        "attempt_count": len(attempts),
+        "rewrite": rewrite,
+        "patch": patch or {"performed": False, "scope": "local_patch"},
+        "coverage": coverage,
+        "confirmed_errors": confirmed,
+        "pending": result["pending"],
+        "pending_truncated": result["pending_truncated"],
+        "attempts": attempts,
+        "rewrite_allowed": bool(confirmed) and result["review_status"] == "ok",
+        "next_action": _next_action(status),
+    }
+
+
+def _next_action(status: str) -> str:
+    if status == "errors":
+        return "停止本次 PDF 编译，只对错误所在的最小单元打补丁后复查（不重写全文）"
+    if status == "pass":
+        return "可以编译"
+    if status == "not_reviewed":
+        return "未做模型评审：本次不能作为「已检查」，按既有约定不阻断编译"
+    if status == "unavailable":
+        return "评审端点不可用：本次不能作为「已检查」，按既有约定不阻断编译"
+    return "评审不完整：先修端点/程序问题再重跑，本次结果不能当作通过"
+
+
+def write_markdown(report: dict, path: Path) -> None:
+    cov = report["coverage"]
+    rv = cov["review"]
+    L: list[str] = ["# 内容校验报告\n"]
+    L.append("- 生成：%s" % report["generated_at"])
+    L.append("- 讲义：`%s`（%d 行，sha256 %s…）"
+             % (report["notes"]["path"], report["notes"]["lines"],
+                report["notes"]["sha256"][:12]))
+    L.append("- fuse：%s" % ("`%s`" % report["fuse"]["path"] if report["fuse"]["found"]
+                             else "**缺失**（来源一致性未覆盖）"))
+    L.append("- 评审：%s / %s × %d / 聚合 `%s`%s"
+             % (rv["mode"], rv["workflow"], rv["runs"], rv["aggregate"],
+                "（模型 %s）" % rv["model"] if rv["model"] else ""))
+    L.append("- 分块：%d 块（已评审 %d，失败 %d；覆盖 %d/%d 行；每块 ≤%d 行 / ≤%d 字符）"
+             % (cov["blocks"]["total"], cov["blocks"]["reviewed"],
+                cov["blocks"]["failed"], cov["blocks"]["lines"],
+                cov["blocks"]["lecture_lines"], cov["blocks"]["chunking"]["max_lines"],
+                cov["blocks"]["chunking"]["max_chars"]))
+    L.append("- 状态：**%s**（%s）" % (report["status"], _status_label(report["status"])))
+    rewrote = report.get("rewrite", {}).get("performed")
+    patched = (report.get("patch") or {}).get("scope") == "local_patch"
+    L.append("- 尝试次数：%d%s\n"
+             % (report["attempt_count"],
+                ("（已按报告打过局部补丁，未重写全文）" if patched
+                 else "（已按报告反馈重写一次）") if rewrote else ""))
+    if rv["status"] != "ok":
+        L.append("> ⚠️ 评审状态 `%s`：%s\n" % (rv["status"], rv["reason"] or "-"))
+
+    L.append("## 共识通过的可重写问题（%d）\n" % len(report["confirmed_errors"]))
+    if not report["confirmed_errors"]:
+        L.append("（无）\n")
+    for i, e in enumerate(report["confirmed_errors"], 1):
+        ev = e.get("evidence") or {}
+        L.append("%d. `notes.tex:%s`%s — %s（%s）"
+                 % (i, e.get("tex_line"),
+                    "（%s）" % e.get("section") if e.get("section") else "",
+                    e.get("reason") or "", e.get("category_label") or e.get("category")))
+        L.append("   - 原文：`%s`" % (e.get("quote") or "")[:200])
+        if e.get("check"):
+            L.append("   - 依据：%s" % e["check"])
+        L.append("   - 共识：%d 条独立评审同时指出（参与评审 %s）"
+                 % (e.get("independent_votes") or 0, ", ".join(e.get("lanes") or [])))
+        if ev.get("src"):
+            L.append("   - 来源：`%s`%s" % (ev["src"],
+                                            " @ %s" % ev["clock"] if ev.get("clock") else ""))
+        L.append("")
+
+    L.append("## 待复核（%d）\n" % len(report["pending"]))
+    if not report["pending"]:
+        L.append("（无）\n")
+    for p in report["pending"][:40]:
+        L.append("- `notes.tex:%s` [%s] %s — %s"
+                 % (p.get("tex_line"), p.get("category_label") or p.get("category") or "-",
+                    (p.get("quote") or "")[:100], p.get("why_pending") or p.get("reason") or ""))
+    if len(report["pending"]) > 40:
+        L.append("- …（其余 %d 条见 JSON）" % (len(report["pending"]) - 40))
+    if report.get("pending_truncated"):
+        L.append("- 另有 %d 条超出上限未记录" % report["pending_truncated"])
+    L.append("")
+    patch = report.get("patch") or {}
+    if patch.get("scope") == "local_patch":
+        L.append("## 局部纠错（不是全文重写）\n")
+        L.append("- 结果：%s" % (patch.get("reason") or "-"))
+        L.append("- 提交：%s（%s）"
+                 % ("是" if patch.get("committed") else "否",
+                    patch.get("commit_reason") or "-"))
+        if patch.get("before_sha256"):
+            L.append("- 改前 sha256：`%s…`" % patch["before_sha256"][:16])
+        if patch.get("after_sha256"):
+            L.append("- 改后 sha256：`%s…`" % patch["after_sha256"][:16])
+        for item in patch.get("applied") or []:
+            L.append("- 已改 `%s–%s` 行（%s）" % (item.get("start"), item.get("end"),
+                                                 item.get("why") or ""))
+        for item in patch.get("refused") or []:
+            L.append("- ⚠️ 未改 %s：%s" % (item.get("range") or item.get("tex_line"),
+                                          (item.get("reason") or "")[:200]))
+        L.append("")
+    L.append("## 覆盖与限制\n")
+    L.append("- 评审引擎：`%s`（配置指纹 `%s`）" % (cov["engine"], rv["config_id"]))
+    scope = cov.get("scope") or {}
+    if scope.get("kind") == "changed_regions":
+        L.append("> ⚠️ **本次只复查了改动区域，不是全文复查**：%s"
+                 % (scope.get("note") or ""))
+        for r in scope.get("regions") or []:
+            L.append("> - 复查了第 %s–%s 行" % (r.get("start"), r.get("end")))
+    if cov["evidence"]["available"]:
+        L.append("- 证据：fuse 已用于 %d 块（板书/讲解原文按行对齐）"
+                 % cov["evidence"]["matched_blocks"])
+    else:
+        L.append("- 证据：**未覆盖**（%s）" % cov["evidence"]["note"])
+    for line in cov["not_covered"]:
+        L.append("- %s" % line)
+    L.append("")
+    Path(path).write_text("\n".join(L), encoding="utf-8")
+
+
+def _status_label(status: str) -> str:
+    return {
+        "pass": "评审完成，未发现共识问题",
+        "errors": "有共识通过的可重写问题",
+        "not_reviewed": "未做模型评审",
+        "unavailable": "评审端点不可用",
+        "partial": "评审不完整",
+    }.get(status, status)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 复用判定（run.sh 只认这里的结论，不再自己记版本号）
+# ═══════════════════════════════════════════════════════════════════════
+def verdict(doc: dict, *, cfg: dict, notes_sha: str, fuse_sha: str,
+            fuse_found: bool) -> dict:
+    """判断一份已有报告能否当作「本次同配置评审已通过」复用。
+
+    只有**完整跑完、状态 pass、配置与覆盖都对得上**的报告才算数。
+    """
+    why: list[str] = []
+    if not isinstance(doc, dict):
+        return {"reusable": False, "reasons": ["报告不是 JSON 对象"]}
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        why.append("报告结构版本不是 %s（实际 %r）"
+                   % (SCHEMA_VERSION, doc.get("schema_version")))
+    if doc.get("report_version") != REPORT_VERSION:
+        why.append("评审语义版本不是 %s（实际 %r）"
+                   % (REPORT_VERSION, doc.get("report_version")))
+    if (doc.get("review") or {}).get("engine") != PGL.SCHEMA:
+        why.append("评审引擎版本不匹配")
+    scope = ((doc.get("coverage") or {}).get("scope") or {})
+    if scope and scope.get("kind") == "changed_regions":
+        # 局部复查只覆盖改动范围：不能拿它冒充「全文已检查」去跳过下次评审
+        why.append("上次只复查了改动区域（不是全文复查），不能当作已检查复用")
+    old_cfg = ((doc.get("review") or {}).get("config") or {})
+    if old_cfg.get("id") != cfg["id"]:
+        why.append("评审配置变了（workflow/runs/聚合/模型/预算 或 报告版本）")
+    if (doc.get("notes") or {}).get("sha256") != notes_sha:
+        why.append("notes.tex 已变化")
+    # fuse 消失也必须失效：上一份报告是「有证据」时评出来的，现在没证据了
+    old_fuse = (doc.get("fuse") or {}).get("sha256")
+    if fuse_found and old_fuse != fuse_sha:
+        why.append("fuse.json 已变化")
+    elif not fuse_found and old_fuse:
+        why.append("上次评审依据的 fuse.json 已不存在")
+    if doc.get("status") != "pass":
+        why.append("报告状态是 %r，不是 pass" % (doc.get("status"),))
+    if doc.get("confirmed_errors"):
+        why.append("报告里仍有确认错误")
+    cov = doc.get("coverage") or {}
+    if ((cov.get("review") or {}).get("status")) != "ok":
+        why.append("上次评审没有完整跑完（coverage.review.status=%r）"
+                   % ((cov.get("review") or {}).get("status"),))
+    blocks = cov.get("blocks") or {}
+    if blocks.get("failed"):
+        why.append("上次有 %s 个分块没评审完" % blocks.get("failed"))
+    return {"reusable": not why, "reasons": why}
+
+
+def rewrite_allowed(doc: dict, *, cfg: dict | None = None, notes_sha: str = "",
+                    fuse_sha: str = "", fuse_found: bool = True) -> dict:
+    """是否允许按这份报告自动打**局部补丁**：有共识问题 **且** 评审完整跑完
+    **且** 报告确实对得上**当前**这份讲义/证据/评审配置。
+
+    光看 ``status`` 不够：报告可能是上一版 notes.tex 的，也可能换了端点或模型。
+    那种情况下自动改稿等于按过期的结论改新稿，必须拒绝。
+    """
+    why: list[str] = []
+    if not isinstance(doc, dict):
+        return {"allowed": False, "reasons": ["报告不可读"]}
+    if doc.get("report_version") != REPORT_VERSION:
+        why.append("报告版本不是当前版本")
+    if cfg is not None:
+        old_cfg = ((doc.get("review") or {}).get("config") or {})
+        if old_cfg.get("id") != cfg["id"]:
+            why.append("评审配置（工作流/轮数/聚合/模型/端点/温度/预算/"
+                       "参考或评分细则）已变化")
+        if (doc.get("notes") or {}).get("sha256") != notes_sha:
+            why.append("报告不是针对当前 notes.tex 出的（讲义已变）")
+        old_fuse = (doc.get("fuse") or {}).get("sha256")
+        if fuse_found and old_fuse != fuse_sha:
+            why.append("报告依据的 fuse.json 与当前证据不一致")
+        elif not fuse_found and old_fuse:
+            why.append("报告依据的 fuse.json 已不存在")
+    if not doc.get("confirmed_errors"):
+        why.append("没有共识通过的可重写问题")
+    if doc.get("rewrite_allowed") is False:
+        why.append("报告标注 rewrite_allowed=false")
+    rv = ((doc.get("coverage") or {}).get("review") or {})
+    if rv.get("status") != "ok":
+        why.append("评审没有完整跑完（status=%r）：失败/不完整期间不得自动重写"
+                   % (rv.get("status"),))
+    return {"allowed": not why, "reasons": why}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 局部纠错：按共识错误打补丁（替代旧的全文重写）
+# ═══════════════════════════════════════════════════════════════════════
+def _patch_failures(exc) -> str:
+    return "%s: %s" % (type(exc).__name__, str(exc)[:240])
+
+
+def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
+                          complete) -> dict:
+    """把报告里的共识错误变成**暂存**的局部补丁（只写 ``*.patch.tex``）。
+
+    三条硬规矩：
+
+    * **绝不改正式 TeX**：这里只写 ``notes.patch.tex``，提交由
+      :func:`commit_patch` 在「局部复查通过 + 原稿哈希未变」之后做；
+    * **不做部分提交**：只要有一处被拒（越界/引文不符/模型拒改/端点失败），
+      整份补丁作废，宁可这一轮不改稿；
+    * **字节级**：严格解码原字节（不做 ``errors="replace"``、不做换行转换），
+      替换段之外直接复用原始字节。
+    """
+    before_text, before_raw = LPATCH.read_strict(notes_path)
+    errors = list(report.get("confirmed_errors") or [])
+    plan = LPATCH.plan_ranges(scan, errors)
+    applied: list[dict] = []
+    refused: list[dict] = list(plan["refused"])
+
+    for cand in plan["candidates"]:
+        try:
+            raw = complete(LPATCH.build_messages(cand, errors))
+            patch = LPATCH.validate(scan, cand, LPATCH.parse(raw))
+        except (LPATCH.PatchError, PGL.CallFailure, PGL.ModelFormatError,
+                PGL.Unavailable) as exc:
+            refused.append({"range": [cand["start"], cand["end"]],
+                            "error_lines": cand["error_lines"],
+                            "reason": _patch_failures(exc)})
+            continue
+        applied.append(patch)
+
+    base = {"scope": "local_patch", "candidates": len(plan["candidates"]),
+            "errors": len(errors), "applied": applied, "refused": refused,
+            "before_sha256": hashlib.sha256(before_raw).hexdigest(),
+            "before_text": before_text, "before_raw": before_raw}
+    if refused:
+        return {**base, "performed": False, "staged": "",
+                "reason": "有 %d 处无法安全打补丁：整份放弃（不做部分提交），原稿未动"
+                          % len(refused)}
+    if not applied:
+        return {**base, "performed": False, "staged": "",
+                "reason": "没有一条补丁通过校验：保留原稿（不重写全文）"}
+    try:
+        new_raw = LPATCH.apply_patches(before_raw, before_text, applied)
+    except LPATCH.PatchError as exc:
+        return {**base, "performed": False, "staged": "",
+                "reason": "补丁无法安全应用：%s" % str(exc)[:200]}
+    problems = LPATCH.outside_unchanged(before_raw, new_raw, applied)
+    if problems:
+        # 绝不落盘：范围外被改动说明补丁本身有问题
+        return {**base, "performed": False, "staged": "",
+                "reason": "补丁改到了范围之外：%s" % "；".join(problems)[:240]}
+
+    staged = Path(notes_path).with_name(Path(notes_path).stem + ".patch.tex")
+    staged.write_bytes(new_raw)                # 暂存副本，正式 notes.tex 未动
+    return {**base, "performed": True, "staged": str(staged),
+            "after_sha256": hashlib.sha256(new_raw).hexdigest(),
+            "regions": LPATCH.shifted_ranges(applied),
+            "reason": "已生成局部补丁 %d 处（暂存，待局部复查通过后提交）"
+                      % len(applied)}
+
+
+def commit_patch(prepared: dict, notes_path: Path) -> dict:
+    """局部复查通过后提交：先核对原稿哈希，再原子替换（中断也不会有半份稿）。"""
+    if not prepared.get("performed") or not prepared.get("staged"):
+        return {"committed": False, "reason": "没有可提交的暂存补丁"}
+    staged = Path(prepared["staged"])
+    if not staged.is_file():
+        return {"committed": False, "reason": "暂存文件已不存在：%s" % staged}
+    current = hashlib.sha256(Path(notes_path).read_bytes()).hexdigest()
+    if current != prepared.get("before_sha256"):
+        # 打补丁期间原稿被别人改了：绝不能把基于旧稿的补丁盖上去
+        return {"committed": False,
+                "reason": "原稿在打补丁期间发生变化（哈希不符）：放弃提交，保留当前 TeX"}
+    want = prepared.get("after_sha256")
+    got = hashlib.sha256(staged.read_bytes()).hexdigest()
+    if want and got != want:
+        return {"committed": False, "reason": "暂存补丁内容被改动（哈希不符）：放弃提交"}
+    staged.replace(notes_path)                 # 同目录 rename：原子替换
+    return {"committed": True, "reason": "已提交局部补丁（范围之外字节未变）"}
+
+
+def report_status_word(doc: dict, *, cfg: dict, notes_sha: str, fuse_sha: str,
+                       fuse_found: bool) -> str:
+    """把一个已有报告翻译成 run.sh 能直接用的一句话状态。
+
+    返回 ``pass`` / ``errors`` / ``not_reviewed`` / ``unavailable`` / ``partial``
+    （报告本身有效，但状态不是通过）；``stale``（报告对不上当前稿或当前评审
+    配置）；``missing``（没有报告或读不出来）。``run.sh`` 只读这个词，规则全在
+    这里，两边不会各写一份。
+    """
+    if not isinstance(doc, dict) or not doc:
+        return "missing"
+    if doc.get("report_version") != REPORT_VERSION:
+        return "stale"                      # 旧语义的报告：重跑，别复用
+    old_cfg = ((doc.get("review") or {}).get("config") or {})
+    if old_cfg.get("id") != cfg["id"]:
+        return "stale"                      # 换了工作流/模型/预算
+    if (doc.get("notes") or {}).get("sha256") != notes_sha:
+        return "stale"                      # 讲义改过了
+    old_fuse = (doc.get("fuse") or {}).get("sha256")
+    if fuse_found and old_fuse != fuse_sha:
+        return "stale"                      # 证据换过了
+    if not fuse_found and old_fuse:
+        return "stale"                      # 证据没了：旧报告的依据不复存在
+    status = doc.get("status")
+    if status == "pass":
+        rv = ((doc.get("coverage") or {}).get("review") or {})
+        return "pass" if rv.get("status") == "ok" else "partial"
+    if status in ("errors", "not_reviewed", "unavailable", "partial"):
+        return status
+    return "stale"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════
+def _add_config_args(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--workflow", choices=PGL.WORKFLOWS, default=PGL.DEFAULT_WORKFLOW,
+                    help="工作流（默认 %s）" % PGL.DEFAULT_WORKFLOW)
+    ap.add_argument("--runs", type=int, default=None,
+                    help="独立评审轮数（默认 %d；single/reflect 固定 1）"
+                    % PGL.DEFAULT_RUNS)
+    ap.add_argument("--aggregate", choices=PGL.AGGREGATORS,
+                    default=PGL.DEFAULT_AGGREGATE,
+                    help="分数聚合方式（默认 %s）" % PGL.DEFAULT_AGGREGATE)
+    ap.add_argument("--block-lines", type=int, default=DEFAULT_BLOCK_LINES,
+                    help="每块最多行数（默认 %d）" % DEFAULT_BLOCK_LINES)
+    ap.add_argument("--block-chars", type=int, default=DEFAULT_BLOCK_CHARS,
+                    help="每块最多字符数（默认 %d）" % DEFAULT_BLOCK_CHARS)
+
+
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="content_review.py",
+        description="⑥b 讲义评审：分块 → 多路独立评审 → 共识报告")
+    ap.add_argument("workdir", nargs="?", help="工作目录（含 notes.tex / fuse.json）")
+    ap.add_argument("--notes", default=None, help="显式指定 notes.tex")
+    ap.add_argument("--fuse", default=None, help="显式指定 fuse.json")
+    ap.add_argument("--out", default=None,
+                    help="报告路径（默认 <workdir>/content_review.json）")
+    ap.add_argument("--attempt", type=int, default=None,
+                    help="第几次尝试（默认接着已有报告 +1；1 表示新一轮）")
+    ap.add_argument("--skip-model", action="store_true",
+                    help="不调模型（离线）：报告记为 not_reviewed，不阻断编译")
+    ap.add_argument("--api", default="shared",
+                    help="评审端点：shared（默认，读 api_config.json）或 base URL")
+    ap.add_argument("--model", default=None, help="评审模型（默认取共享配置）")
+    ap.add_argument("--api-key", default=None,
+                    help="端点密钥（首选用环境变量/共享配置，命令行会在 ps 里可见）")
+    ap.add_argument("--review-timeout", type=float, default=90.0,
+                    help="单次评审调用超时秒数（默认 90）")
+    ap.add_argument("--review-max-tokens", type=int, default=1200,
+                    help="单次评审输出上限（默认 1200）")
+    ap.add_argument("--review-retries", type=int, default=3,
+                    help="端点 5xx/连不上时的重试次数（默认 3；测试可设 0）")
+    ap.add_argument("--review-temperature", type=float, default=PGL.DEFAULT_TEMPERATURE,
+                    help="采样温度（默认 %.1f；多轮独立评审必须非零，否则各轮会"
+                         "复用同一决定）" % PGL.DEFAULT_TEMPERATURE)
+    ap.add_argument("--reference", default=None, help="参考解答文件（可选的文字稿）")
+    ap.add_argument("--rubric", default=None, help="评分细则文件（可选的文字稿）")
+    ap.add_argument("--unblocked", action="store_true",
+                    help="有共识问题也返回 0（CONTENT_REVIEW=0 的降级模式）")
+    ap.add_argument("--check-report", action="store_true",
+                    help="只判断已有报告能否复用（0 可复用 / 1 不可）")
+    ap.add_argument("--check-rewrite", action="store_true",
+                    help="只判断已有报告是否允许自动重写（0 允许 / 1 不允许）")
+    ap.add_argument("--patch", action="store_true",
+                    help="按已有报告的共识错误打**局部补丁**（不重写全文）："
+                         "先生成 notes.patch.tex，局部复查通过后才提交")
+    ap.add_argument("--patch-temperature", type=float, default=0.2,
+                    help="局部纠错采样温度（默认 0.2：改错要稳，不需要多样性）")
+    ap.add_argument("--status-word", action="store_true",
+                    help="只打印已有报告相对当前稿/配置的状态词"
+                         "（pass/errors/not_reviewed/unavailable/partial/stale/missing）")
+    ap.add_argument("--describe", action="store_true", help="打印能力清单")
+    ap.add_argument("--quiet", action="store_true", help="少打印")
+    _add_config_args(ap)
+    return ap
+
+
+def _read_text_arg(value: str | None) -> str | None:
+    if not value:
+        return None
+    p = Path(value)
+    if not p.is_file():
+        raise SystemExit("找不到文件：%s" % p)
+    return p.read_text(encoding="utf-8", errors="replace")
+
+
+def _load_report(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _make_complete(args, cfg, *, stage: str = "6/7 内容校验",
+                   temperature: float | None = None,
+                   max_tokens: int | None = None) -> tuple:
+    """按配置造 ``complete`` 回调；返回 ``(complete, unavailable_reason)``。"""
+    if args.skip_model:
+        return None, ""
+    try:
+        ep = PGL.resolve_endpoint(args.api, args.model, args.api_key)
+    except PGL.Unavailable as exc:
+        return None, str(exc)[:300]
+    retries = max(1, int(args.review_retries))
+    complete = PGL.openai_complete(
+        ep["base_url"], ep["model"], api_key=ep.get("api_key"),
+        timeout=args.review_timeout,
+        max_tokens=int(max_tokens if max_tokens is not None else args.review_max_tokens),
+        temperature=(args.review_temperature if temperature is None else temperature),
+        retries=retries, stage=stage)
+    return complete, ""
+
+
+def _report_paths(args) -> tuple[Path, Path, Path, Path]:
+    if args.notes:
+        notes_path = Path(args.notes)
+    elif args.workdir:
+        notes_path = Path(args.workdir) / "notes.tex"
+    else:
+        raise SystemExit("需要 <workdir> 或 --notes")
+    workdir = notes_path.parent
+    fuse_path = Path(args.fuse) if args.fuse else workdir / "fuse.json"
+    out_path = Path(args.out) if args.out else workdir / REPORT_NAME
+    return notes_path, fuse_path, out_path, workdir
+
+
+def _attempt_record(attempt_no: int, *, notes_sha: str, result: dict, cfg: dict,
+                    fuse_found: bool) -> dict:
+    return {
+        "attempt": attempt_no,
+        "when": _now(),
+        "status": ("errors" if result["confirmed"] else
+                   ("pass" if result["review_status"] == "ok"
+                    else result["review_status"])),
+        "notes_sha256": notes_sha,
+        "review_config_id": cfg["id"],
+        "workflow": cfg["workflow"],
+        "runs": cfg["runs"],
+        "aggregate": cfg["aggregate"],
+        "blocks": {"total": len(result["blocks"]),
+                   "failed": sum(1 for b in result["per_block"] if b["status"] != "ok")},
+        "scores": [b["score"] for b in result["per_block"]],
+        "failures": len(result["failures"]),
+        "fuse_found": fuse_found,
+        "confirmed_errors": result["confirmed"],
+        "pending": result["pending"][:50],
+        "review_status": result["review_status"],
+        # 这次尝试评的是全文还是只有改动区域（局部复查会改成 changed_regions）
+        "scope": "full_document",
+    }
+
+
+def _patch_meta_path(notes_path: Path) -> Path:
+    return Path(notes_path).with_name(Path(notes_path).stem + ".patch.json")
+
+
+def _write_report(report: dict, out_path: Path, *, markdown: bool = True) -> None:
+    """原子落盘 JSON（默认同时重写 MD）：先写 .tmp 再 rename，断电不留半份。
+
+    md 和 json 永远讲同一个故事：报告里写下的结论（包括「补丁被拒」「复查没跑完」）
+    都必须出现在 md 里，否则人看 md 会以为这次什么都没发生。
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    tmp.replace(out_path)
+    if markdown:
+        write_markdown(report, out_path.parent / MARKDOWN_NAME)
+
+
+def _write_refusal_markdown(doc: dict, out_path: Path) -> None:
+    """最小「本次被拒」摘要：报告字段不全时也能覆盖旧 md。
+
+    调用方只有一个职责——返回 5（原稿保留）。所以这里**不许抛**：宁可少写内容，
+    也不能让 md 附件把「补丁被拒」变成未捕获异常。
+    """
+    patch = doc.get("patch") if isinstance(doc.get("patch"), dict) else {}
+    lines = ["# 内容校验报告（局部纠错被拒）", "",
+             "- 结果：本次局部纠错**未执行**，正式 notes.tex 未被改动。",
+             "- 原因：%s" % (patch.get("commit_reason") or "报告未记录原因"),
+             "- 评审状态：%s（沿用上一轮结论，未重新评审）"
+             % (doc.get("status") or "未知"),
+             "- 完整字段见 content_review.json；本次 md 只记被拒说明。", ""]
+    path = Path(out_path).parent / MARKDOWN_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _write_refusal_report(doc: dict, out_path: Path) -> None:
+    """补丁被拒时同步报告：JSON 照旧记账，md 必须一起换新，且绝不向外抛异常。
+
+    报告可能是上一轮留下的旧版/最小 JSON（``rewrite_allowed`` 允许这种），缺
+    ``coverage.review.mode`` 之类字段时 ``write_markdown`` 会 KeyError。那种情况
+    退化成最小摘要并提示一句：md 仍然被覆盖（不会让人看到上一版正文误以为补丁
+    打上了），JSON 里也仍是新补上的拒绝记录。
+    """
+    try:
+        _write_report(doc, out_path)
+        return
+    except Exception as exc:                       # noqa: BLE001
+        print("  ⚠️ 报告 Markdown 渲染失败（%s: %s），改写为最小摘要"
+              % (type(exc).__name__, str(exc)[:120]), file=sys.stderr)
+    try:
+        _write_report(doc, out_path, markdown=False)
+    except Exception as exc:                       # noqa: BLE001
+        print("  ⚠️ 报告 JSON 也未能更新（%s: %s）"
+              % (type(exc).__name__, str(exc)[:120]), file=sys.stderr)
+    try:
+        _write_refusal_markdown(doc, out_path)
+    except OSError as exc:
+        print("  ⚠️ 拒绝说明未能写入 Markdown：%s" % exc, file=sys.stderr)
+
+
+def _patch_paths(notes_path: Path) -> list[Path]:
+    """本模块自己创建、也只由本模块清理的暂存文件（run.sh 不要碰它们）。"""
+    stem = Path(notes_path).stem
+    base = Path(notes_path).parent
+    return [base / (stem + ".patch.tex"), base / (stem + ".patch.json")]
+
+
+def _discard_staged(notes_path: Path) -> None:
+    """丢弃暂存补丁与记录；**绝不触碰正式 notes.tex**。"""
+    for path in _patch_paths(notes_path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
+                cfg: dict, notes_sha: str, fuse_sha: str,
+                fuse_found: bool) -> int:
+    """``--patch``：生成暂存补丁 + 只复查改动区域 + 通过后才提交。
+
+    fuse 必须用 ``main()`` 已解析的**真实**路径/哈希：报告是在「有证据」的前提下
+    评出来的，这里若谎报「没有 fuse」，正常流水线会被自己的前置检查判成「证据已
+    消失」而拒绝打补丁。
+
+    退出码：0 已提交；1 复查后仍有共识问题（未提交）；2 输入错误；
+    3 有共识问题但 ``--unblocked``；4 程序故障；5 补丁被拒（原稿保留）；
+    6 复查没跑完（端点不可用/离线），无法确认改对了（原稿保留）。
+    """
+    doc = _load_report(out_path)
+    checks = rewrite_allowed(doc, cfg=cfg, notes_sha=notes_sha,
+                             fuse_sha=fuse_sha, fuse_found=fuse_found)
+    if not checks["allowed"]:
+        for why in checks["reasons"]:
+            print("  不打补丁：%s" % why, file=sys.stderr)
+        return 1
+
+    try:
+        scan = scan_notes(notes_path)
+        fuse = load_fuse(fuse_path) if fuse_found else {"sections": []}
+        index = build_evidence_index(fuse)
+        complete, endpoint_error = _make_complete(args, cfg, stage="6/7 局部纠错",
+                                                  temperature=args.patch_temperature)
+        if endpoint_error:
+            print("  无法打补丁：%s" % endpoint_error, file=sys.stderr)
+            return 4
+        prepared = prepare_local_patches(notes_path=notes_path, report=doc,
+                                         scan=scan, complete=complete)
+    except LPATCH.PatchError as exc:
+        # 原文格式异常（CRLF/非法 UTF-8/含 NUL）：拒绝打补丁，原稿保持不动
+        print("  ⚠️ %s：原稿保持不动" % str(exc)[:300], file=sys.stderr)
+        return 5
+    except Exception as exc:                            # noqa: BLE001
+        print("❌ 局部补丁程序故障：%s: %s" % (type(exc).__name__, str(exc)[:300]),
+              file=sys.stderr)
+        import traceback
+        traceback.print_exc()
+        return 4
+
+    meta = {k: v for k, v in prepared.items()
+            if k not in ("before_text", "before_raw")}
+    _patch_meta_path(notes_path).write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    for item in prepared["refused"]:
+        print("  ⚠️ 未打补丁：%s" % (item.get("reason") or "")[:200], file=sys.stderr)
+    if not prepared["performed"]:
+        print("  局部纠错未执行：%s" % prepared["reason"])
+        # 补丁没生成也要如实记账：报告仍是上一轮全文评审的结论（status 不动），
+        # 只补一条「这轮局部纠错被拒、正式 TeX 未动」，免得下次翻报告看不出原因。
+        # md 必须一起换新：它是给人看的入口，留上一版正文会让人以为这次没被拒。
+        doc["patch"] = {**meta, "committed": False,
+                        "commit_reason": prepared["reason"],
+                        "re_review": None}
+        _discard_staged(notes_path)      # 先清暂存：正式 TeX 未动，也不留 patch.json
+        _write_refusal_report(doc, out_path)   # 不许把退出码 5 变成未捕获异常
+        return 5
+
+    print("  %s" % prepared["reason"])
+    changed = [{"start": r["start"], "end": r["end"],
+                "changed": {"old_start": r["old_start"], "old_end": r["old_end"],
+                            "errors": r["errors"]}}
+               for r in prepared["regions"]]
+    # ── 只复查「改动行 + 同节上下文」（不是全文复查，报告会如实标注）──────
+    try:
+        staged_scan = scan_notes(Path(prepared["staged"]))
+        # 复查范围必须**扩到上下文**：只看改动行无法判断是否与前提/相邻推导冲突。
+        # 边界（导言区/正文/不跨节）由 local_patch 统一处理，这里不另写一套。
+        focus = build_focus_blocks(staged_scan,
+                                   LPATCH.re_review_regions(staged_scan, changed))
+        result = run_review(staged_scan, index, complete=complete, cfg=cfg,
+                            blocks=focus)
+    except Exception as exc:                            # noqa: BLE001
+        print("❌ 局部复查程序故障：%s: %s" % (type(exc).__name__, str(exc)[:300]),
+              file=sys.stderr)
+        _discard_staged(notes_path)
+        return 4
+
+    covered = sum(len(b["lines"]) for b in focus)
+    scope = {"kind": "changed_regions",
+             "note": "只复查改动范围及同节上下文（%d 行 / 全文 %d 行），不是全文复查"
+                     % (covered, staged_scan["n_lines"]),
+             "regions": [{"start": b["lines"][0]["line"],
+                          "end": b["lines"][-1]["line"]} for b in focus],
+             "covered_lines": covered, "lecture_lines": staged_scan["n_lines"]}
+    rewrite = {"performed": True, "run": 1,
+               "reason": "按共识错误打局部补丁（未重写全文）",
+               "report_before": {"attempt": 1,
+                                 "confirmed_errors": len(doc.get("confirmed_errors") or []),
+                                 "notes_sha256": prepared["before_sha256"]}}
+    # 报告里的路径/哈希一律指**正式** notes.tex：复查对象是暂存稿，但对外
+    # 说明的必须是磁盘上真实存在的那份（否则 run.sh 查指纹会判成 stale）。
+    report = build_report(notes_path=Path(prepared["staged"]),
+                          fuse_path=fuse_path if fuse_found else None,
+                          scan=staged_scan, cfg=cfg, result=result,
+                          attempts=[], rewrite=rewrite, fuse_found=fuse_found,
+                          fuse_sha=fuse_sha, patch=meta, scope=scope)
+
+    fresh = report["status"] == "pass"
+    commit = {"committed": False, "reason": "局部复查未通过：不提交补丁"}
+    if fresh:
+        commit = commit_patch(prepared, notes_path)
+    report["patch"].update({"committed": commit["committed"],
+                            "commit_reason": commit["reason"],
+                            "re_review": {"status": report["status"],
+                                          "scope": scope}})
+    if not commit["committed"]:
+        _discard_staged(notes_path)
+        # 复查没过/提交被拒：报告与 md 仍然落盘（如实记录这次尝试），但原稿/PDF 不动。
+        # 关键：**当前** notes.tex 里那些共识错误还在，报告绝不能再报 pass：
+        # 复查自己没跑完就照实记（unavailable/partial），复查通过了却没提交才记 errors。
+        if report["status"] == "pass":
+            report["status"] = "errors"
+        report["next_action"] = _next_action(report["status"])
+    # 报告的 notes/fuse 永远指向磁盘上真实的那份，免得查指纹时被判成 stale
+    report["notes"] = {"path": str(notes_path),
+                       "sha256": _sha256(notes_path),
+                       "lines": scan["n_lines"] if not commit["committed"]
+                                else staged_scan["n_lines"],
+                       "sections": [{"title": s["title"], "line": s["line"]}
+                                    for s in (scan if not commit["committed"]
+                                              else staged_scan)["sections"]]}
+    # 尝试历史：第 1 次是「全文评审发现共识问题」，第 2 次是「局部复查」
+    history = [a for a in (doc.get("attempts") or [])
+               if isinstance(a, dict) and a.get("notes_sha256") == prepared["before_sha256"]]
+    if not history:
+        history = [{"attempt": 1, "when": doc.get("generated_at") or _now(),
+                    "status": "errors", "notes_sha256": prepared["before_sha256"],
+                    "review_config_id": cfg["id"], "workflow": cfg["workflow"],
+                    "runs": cfg["runs"], "aggregate": cfg["aggregate"],
+                    "blocks": {"total": (doc.get("coverage") or {}).get(
+                                   "blocks", {}).get("total", 0),
+                               "failed": 0},
+                    "scores": [], "failures": 0, "fuse_found": fuse_found,
+                    "confirmed_errors": doc.get("confirmed_errors") or [],
+                    "pending": [], "review_status": "ok",
+                    "scope": "full_document"}]
+    history.append(_attempt_record(len(history) + 1,
+                                   notes_sha=report["notes"]["sha256"],
+                                   result=result, cfg=cfg,
+                                   fuse_found=fuse_found))
+    history[-1]["scope"] = "changed_regions"      # 第 2 次只复查了改动区域
+    history[-1]["reviewed_regions"] = scope["regions"]
+    report["attempt_count"] = len(history)
+    report["attempts"] = history
+    _write_report(report, out_path)
+
+    if commit["committed"]:
+        _discard_staged(notes_path)      # 提交成功后清掉自己的暂存/记录
+        print("  ✅ %s" % commit["reason"])
+        return 0
+    print("  ⚠️ %s" % commit["reason"])
+    if report["status"] in ("unavailable", "not_reviewed", "partial"):
+        # 复查没跑完：改稿依据无法验证，原稿保留（run.sh 按降级开关决定是否继续）
+        return 6
+    if report["status"] == "errors":
+        return 3 if args.unblocked else 1
+    return 5
+
+
+def main(argv=None) -> int:
+    args = _parser().parse_args(argv)
+    runs = args.runs if args.runs is not None else PGL.DEFAULT_RUNS
+
+    if args.describe:
+        print(json.dumps({**PGL.describe(), "report_version": REPORT_VERSION,
+                          "schema_version": SCHEMA_VERSION,
+                          "defaults": {"workflow": PGL.DEFAULT_WORKFLOW,
+                                       "runs": PGL.DEFAULT_RUNS,
+                                       "aggregate": PGL.DEFAULT_AGGREGATE,
+                                       "temperature": PGL.DEFAULT_TEMPERATURE,
+                                       "block_lines": DEFAULT_BLOCK_LINES,
+                                       "block_chars": DEFAULT_BLOCK_CHARS}},
+                         ensure_ascii=False, indent=1))
+        return 0
+
+    try:
+        notes_path, fuse_path, out_path, _ = _report_paths(args)
+    except SystemExit as exc:
+        print("❌ %s" % exc, file=sys.stderr)
+        return 2
+    if not notes_path.is_file():
+        print("❌ 找不到讲义：%s" % notes_path, file=sys.stderr)
+        return 2
+
+    reference = _read_text_arg(args.reference)
+    rubric = _read_text_arg(args.rubric)
+    cfg = review_config(skip_model=args.skip_model, api=args.api, model=args.model,
+                        workflow=args.workflow, runs=runs, aggregate=args.aggregate,
+                        max_tokens=args.review_max_tokens,
+                        temperature=args.review_temperature,
+                        block_lines=args.block_lines, block_chars=args.block_chars,
+                        reference=reference, rubric=rubric)
+    notes_sha = _sha256(notes_path)
+    fuse_found = fuse_path.is_file()
+    fuse_sha = _sha256(fuse_path) if fuse_found else ""
+
+    if args.patch:
+        return _patch_main(args, notes_path=notes_path, fuse_path=fuse_path,
+                           out_path=out_path, cfg=cfg, notes_sha=notes_sha,
+                           fuse_sha=fuse_sha, fuse_found=fuse_found)
+
+    if args.check_report or args.check_rewrite or args.status_word:
+        doc = _load_report(out_path)
+        if args.status_word:
+            print(report_status_word(doc, cfg=cfg, notes_sha=notes_sha,
+                                     fuse_sha=fuse_sha, fuse_found=fuse_found))
+            return 0
+        if args.check_report:
+            res = verdict(doc, cfg=cfg, notes_sha=notes_sha, fuse_sha=fuse_sha,
+                          fuse_found=fuse_found)
+            for why in res["reasons"]:
+                print("  不复用校验报告：%s" % why, file=sys.stderr)
+            return 0 if res["reusable"] else 1
+        res = rewrite_allowed(doc, cfg=cfg, notes_sha=notes_sha,
+                              fuse_sha=fuse_sha, fuse_found=fuse_found)
+        for why in res["reasons"]:
+            print("  不自动重写：%s" % why, file=sys.stderr)
+        return 0 if res["allowed"] else 1
+
+    try:
+        scan = scan_notes(notes_path)
+        fuse = load_fuse(fuse_path) if fuse_found else {"sections": [], "found": False}
+        index = build_evidence_index(fuse)
+        complete, endpoint_error = _make_complete(args, cfg)
+        if endpoint_error:
+            cfg["endpoint_error"] = endpoint_error
+
+        if complete is None and not args.skip_model:
+            # 端点配不上：不调模型，但报告照出、状态如实记 unavailable
+            result = {
+                "blocks": build_blocks(scan, max_lines=cfg["block_lines"],
+                                       max_chars=cfg["block_chars"]),
+                "per_block": [], "confirmed": [], "pending": [],
+                "pending_truncated": 0,
+                "failures": [{"stage": "endpoint", "kind": "unavailable",
+                              "reason": endpoint_error}],
+                "review_status": "unavailable",
+                "review_status_reason": "审阅端点不可用：%s" % endpoint_error,
+                "n_lines": 0, "block_scores": [],
+            }
+            for i, blk in enumerate(result["blocks"], 1):
+                result["per_block"].append({
+                    "index": i, "status": "not_run", "title": blk["title"],
+                    "line_start": blk["lines"][0]["line"],
+                    "line_end": blk["lines"][-1]["line"],
+                    "lines": len(blk["lines"]), "evidence": 0,
+                    "score": None, "per_run": [], "n_valid": 0, "n_failed": 0,
+                    "consensus": 0, "pending": 0, "failures": 0})
+        else:
+            def _progress(i, n, rec):
+                if not args.quiet:
+                    print("  块 %d/%d：L%d–L%d %s（%s）"
+                          % (i, n, rec["line_start"], rec["line_end"],
+                             rec["title"] or "-", rec["status"]), file=sys.stderr)
+            result = run_review(scan, index, complete=complete, cfg=cfg,
+                                reference=reference, rubric=rubric,
+                                progress=_progress)
+    except Exception as exc:                            # noqa: BLE001
+        print("❌ 内容校验程序故障：%s: %s" % (type(exc).__name__, str(exc)[:300]),
+              file=sys.stderr)
+        import traceback
+        traceback.print_exc()
+        return 4
+
+    # ── 尝试历史 ────────────────────────────────────────────────────
+    attempts: list[dict] = []
+    prev: dict = {}
+    if out_path.is_file():
+        prev = _load_report(out_path)
+        old = prev.get("attempts")
+        if isinstance(old, list):
+            attempts = [a for a in old if isinstance(a, dict)]
+    # 旧版本/旧配置的报告不能当成「上一轮」续写：它没跑过这套评审
+    if prev and (prev.get("report_version") != REPORT_VERSION
+                 or (prev.get("review") or {}).get("engine") != PGL.SCHEMA):
+        prev, attempts = {}, []
+    prev_rewrite = prev.get("rewrite") or {}
+
+    attempt_no = args.attempt
+    if attempt_no is None:
+        attempt_no = (max((a.get("attempt") or 0) for a in attempts) if attempts else 0) + 1
+    if attempt_no <= 1:
+        attempts, prev_rewrite = [], {}
+    round_run = prev_rewrite.get("run")
+    if not isinstance(round_run, int):
+        round_run = attempt_no
+    if attempt_no <= 1:
+        round_run = 1
+    attempts = [a for a in attempts if (a.get("attempt") or 0) < attempt_no]
+    attempts.append(_attempt_record(attempt_no, notes_sha=notes_sha, result=result,
+                                    cfg=cfg, fuse_found=fuse_found))
+    attempts.sort(key=lambda a: a.get("attempt") or 0)
+
+    rewrite = dict(prev_rewrite) if attempt_no > 1 else {"performed": False}
+    rewrite.setdefault("performed", False)
+    rewrite["run"] = round_run
+    if attempt_no > 1 and not rewrite.get("performed"):
+        rewrite["performed"] = True
+        rewrite.setdefault("reason", "第 1 次校验发现共识问题，已带报告反馈重写")
+        rewrite.setdefault("report_before", {
+            "attempt": 1,
+            "confirmed_errors": len(attempts[0].get("confirmed_errors") or []),
+            "notes_sha256": attempts[0].get("notes_sha256") if attempts else "",
+        })
+
+    report = build_report(notes_path=notes_path,
+                          fuse_path=fuse_path if fuse_found else None,
+                          scan=scan, cfg=cfg, result=result, attempts=attempts,
+                          rewrite=rewrite, fuse_found=fuse_found, fuse_sha=fuse_sha)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(out_path)
+    write_markdown(report, out_path.parent / MARKDOWN_NAME)
+
+    if not args.quiet:
+        print("⑥b 内容校验：%s（第 %d 次；评审 %s，%d 块，配置 %s）"
+              % (_status_label(report["status"]), attempt_no,
+                 report["coverage"]["review"]["status"],
+                 report["coverage"]["blocks"]["total"], cfg["id"]))
+        print("  报告：%s" % out_path)
+        print("  评审：%s × %d / 聚合 %s%s"
+              % (cfg["workflow"], cfg["runs"], cfg["aggregate"],
+                 "（模型 %s）" % cfg["model"] if cfg["model"] else ""))
+        for e in report["confirmed_errors"][:8]:
+            print("  ❌ notes.tex:%s  %s" % (e.get("tex_line"),
+                                            (e.get("reason") or "")[:90]))
+        if report["pending"]:
+            print("  ⚠️ 待复核 %d 条（不阻断，见报告）" % len(report["pending"]))
+        if report["status"] in ("not_reviewed", "unavailable", "partial"):
+            print("  ⚠️ 本次不能算「已检查」：%s"
+                  % report["coverage"]["review"]["reason"],
+                  file=sys.stderr)
+
+    if report["status"] == "errors":
+        return 3 if args.unblocked else 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

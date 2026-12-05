@@ -34,24 +34,221 @@ RUN_SH = REPO / "run.sh"
 
 _STAGE_RE = re.compile(r"═══\s*(\d)/7\s*(.*?)\s*═══")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+#: run.sh ⑥b 收尾打印 `  内容校验状态：<state>（报告 …）`
+_REVIEW_STATE_RE = re.compile(r"内容校验状态[：:]\s*([A-Za-z_]+)")
 
 #: 各步在整条流水线里大致占的时间（data/2 实测量级），用于把「第 N 步」换算成总进度
-_STEP_WEIGHT = {1: 0.30, 2: 0.15, 3: 0.20, 4: 0.08, 5: 0.07, 6: 0.17, 7: 0.03}
+#: ⑥ 写稿之后还要过 ⑥b（校验/局部纠错）才编译，所以 ⑥ 只占 0.14，剩下的
+#: 0.025 由 _REVIEW_WEIGHT 留给 ⑥b，⑦ 从 0.965 起（进度只能单调向前）
+_STEP_WEIGHT = {1: 0.30, 2: 0.15, 3: 0.20, 4: 0.08, 5: 0.07, 6: 0.14, 7: 0.03}
+_REVIEW_WEIGHT = 0.025
 # 两轮 OCR（API + Qwen3-ASR）实际执行序：1 → 3a(首轮) → 2'(ASR) → 3b(终稿) → 4 → 5 → 6 → 7
 _TWOPASS_OFFSET = {
     "ocr_pass1": (0.30, 0.08),
     "asr_ctx":   (0.38, 0.15),
     "ocr_final": (0.53, 0.12),
 }
+#: ⑥b 的两个阶段（run.sh 用 `say "6/7 …"` 打印）：夹在 ⑥ 写稿（止于 0.94）与 ⑦ 编译（始于 0.965）之间
+_REVIEW_OFFSET = {
+    "内容校验": (0.940, 0.014),
+    "局部纠错": (0.954, 0.011),
+}
 
 RESULT_FILES = {
     "notes.pdf": "build/notes.pdf",
     "notes.tex": "notes.tex",
+    # ⑥b 内容校验报告：确认错误仍会阻止编译，所以有报告不等于成功；
+    # 这里只是让结果区能查看/下载报告，不改动成功判定（仍看 notes.pdf）。
+    "content_review.md": "content_review.md",
+    "content_review.json": "content_review.json",
 }
+
+REVIEW_JSON = "content_review.json"
+REVIEW_MD = "content_review.md"
 
 
 class PipelineError(RuntimeError):
     pass
+
+
+# ── ⑥b 内容校验报告（只读，不重算结论；判定仍以 run.sh/06b 为准）──────────
+#: run.sh 尾部会打印 `内容校验状态：<state>（报告 …）`；这里只做翻译，不改判定
+#: run.sh 尾部 `内容校验状态：<state>` 的取值（REVIEW_STATE），下同；客户端只翻译不改判
+REVIEW_STATE_LABEL = {
+    "pass": "校验通过（未发现共识问题）",
+    "reused": "复用已通过的校验报告",
+    "patched": "已局部纠错，复查通过后提交",
+    # 下面这些只说「校验本身怎样」，不推断磁盘上有没有 PDF：
+    # CONTENT_REVIEW=0 时有过共识问题也照样编译，由任务状态说明结果。
+    "errors": "仍有共识问题（未通过校验）",
+    "errors_after_patch": "局部纠错后仍有共识问题",
+    "errors_no_rewrite": "只出报告，未自动改稿（仍有共识问题）",
+    "patch_refused": "局部纠错被拒，讲义原稿未改动",
+    "patch_failed": "局部纠错未能完成",
+    "unverified": "未完成模型评审（报告已如实标注未覆盖）",
+    "unverified_after_patch": "补丁后复查未完成（未覆盖）",
+    "unavailable": "评审端点不可用（报告已如实标注未覆盖）",
+    "partial": "评审不完整（有分块没评完，未覆盖）",
+    "not_reviewed": "未做模型评审（未覆盖，不算已检查）",
+    "failed": "内容校验自身失败",
+    "no_notes": "没有可校验的讲义",
+    "missing": "本次没有校验报告",
+    "unreadable": "校验报告不可读",
+    "stale": "旧校验报告（与当前讲义不一致）",
+    "skipped": "本次未执行内容校验",
+}
+#: 默认会阻断编译（run.sh 非 0 退出）的状态；CONTENT_REVIEW=0 降级时不阻断。
+#: 注意：这里只表示「默认会拦」，绝不据此断言磁盘上有没有 PDF。
+REVIEW_BLOCKING = {
+    "errors", "errors_after_patch", "errors_no_rewrite", "patch_refused",
+    "patch_failed", "unverified_after_patch", "failed",
+}
+#: 报告存在也不代表通过：这些状态只说明「没检查完」，绝不显示成成功
+REVIEW_UNCOVERED = {"not_reviewed", "unavailable", "partial", "unverified",
+                    "unverified_after_patch"}
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _as_int(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _short_sha(path: Path) -> str:
+    try:
+        return _sha256(path)
+    except OSError:
+        return ""
+
+
+def read_review(work: Path) -> dict:
+    """读取并归纳 ``work/content_review.json``，供任务详情展示。
+
+    **只读**：不改报告、不改成功判定（成功仍看 notes.pdf）。报告与当前 notes.tex
+    对不上（旧报告 / 旧任务）时返回 ``state=stale``，UI 不得把它当成这次的结论。
+    """
+    out: dict = {"state": "missing", "label": REVIEW_STATE_LABEL["missing"],
+                 "blocking": False, "stale": False,
+                 "has_json": False, "has_markdown": False, "committed": False,
+                 "errors": 0, "pending": 0, "attempts": 0, "generated_at": "",
+                 "scope": "", "covered_lines": 0, "lecture_lines": 0,
+                 "reason": "", "review_status": "", "status": ""}
+    path = Path(work) / REVIEW_JSON
+    out["has_json"] = path.is_file()
+    out["has_markdown"] = (Path(work) / REVIEW_MD).is_file()
+    if not out["has_json"]:
+        return out
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        doc = None
+    if not isinstance(doc, dict):
+        out.update({"state": "unreadable",
+                    "label": REVIEW_STATE_LABEL["unreadable"]})
+        return out
+
+    # 报告可能被手工改过/版本不符：每个字段都按「不像就当没有」处理，
+    # 绝不让畸形 JSON 把任务详情打崩（coverage 是列表、covered_lines 是字符串等）。
+    status = str(doc.get("status") or "").strip()
+    cov = _as_dict(doc.get("coverage"))
+    review_cov = _as_dict(cov.get("review"))
+    scope = _as_dict(cov.get("scope"))
+    patch = _as_dict(doc.get("patch"))
+    notes = _as_dict(doc.get("notes"))
+    out.update({
+        "status": status,
+        "review_status": str(review_cov.get("status") or "").strip(),
+        "scope": str(scope.get("kind") or "").strip(),
+        "covered_lines": _as_int(scope.get("covered_lines")),
+        "lecture_lines": _as_int(scope.get("lecture_lines")),
+        "committed": patch.get("committed") is True,
+        "errors": len(_as_list(doc.get("confirmed_errors"))),
+        "pending": len(_as_list(doc.get("pending"))),
+        "attempts": _as_int(doc.get("attempt_count")),
+        "generated_at": str(doc.get("generated_at") or ""),
+        "reason": str(patch.get("commit_reason") or "")[:400],
+    })
+    # 报告是否属于**当前**这份 notes.tex：哈希对不上就是旧报告（换稿/续跑前那次）。
+    # 没有 notes.tex（还没写稿）也没有可对比的哈希 → 不当成这次的结论。
+    current_sha = _short_sha(Path(work) / "notes.tex")
+    recorded = str(notes.get("sha256") or "")
+    if not current_sha or recorded != current_sha:
+        out.update({"state": "stale", "label": REVIEW_STATE_LABEL["stale"],
+                    "blocking": False, "stale": True})
+        return out
+    if status == "pass":
+        # 报告说 pass 但评审没完整跑完（缺分块/端点抖动）→ 只能算未覆盖
+        state = "pass" if out["review_status"] in ("", "ok") else "partial"
+    elif status in ("errors",) + tuple(REVIEW_UNCOVERED):
+        state = status
+    elif status:
+        state = "failed"
+    else:
+        state = "unreadable"
+    out.update({"state": state,
+                "label": REVIEW_STATE_LABEL.get(state, REVIEW_STATE_LABEL["failed"]),
+                "blocking": state in REVIEW_BLOCKING})
+    return out
+
+
+def review_error_message(work: Path, state: str = "", rc: int | None = None) -> str:
+    """⑥b 阻断时的可读错误：说明卡在哪一步、报告在哪、哪些东西没被覆盖。
+
+    只拼说明，不改判定 —— 是否失败仍由 run.sh 的退出码决定。``state`` 是 run.sh
+    打印的 REVIEW_STATE（优先），没有时退回报告自身的 status。
+    """
+    rep = read_review(work)
+    st = (state or "").strip()
+    if st in REVIEW_STATE_LABEL:
+        label = REVIEW_STATE_LABEL[st]
+    else:
+        st = rep["state"]
+        label = rep["label"] or "内容校验未通过"
+    lines = [f"内容校验未通过：{label}"]
+    if rc not in (None, 0):
+        lines.append(f"（流水线退出码 {rc}）")
+    if not rep["has_json"]:
+        lines.append("没有找到 content_review.json，详见 logs/content_review.log。")
+    else:
+        bits = []
+        if rep["errors"]:
+            bits.append(f"共识问题 {rep['errors']} 条")
+        if rep["pending"]:
+            bits.append(f"待复核 {rep['pending']} 条")
+        if rep["attempts"]:
+            bits.append(f"尝试 {rep['attempts']} 次")
+        if rep["scope"] == "changed_regions":
+            bits.append(f"复查只覆盖改动区域 "
+                        f"{rep['covered_lines']}/{rep['lecture_lines']} 行")
+        if bits:
+            lines.append("；".join(bits) + "。")
+        if rep["reason"]:
+            lines.append(f"局部纠错：{rep['reason']}。")
+        if rep["stale"]:
+            lines.append("报告与当前讲义不一致，不能当作本次结论；重试会重新校验。")
+        if rep["has_markdown"]:
+            lines.append("报告见 content_review.md（任务详情「内容校验报告」可查看）。")
+        else:
+            lines.append("报告见 content_review.json。")
+    # 只承诺能兑现的事：TeX 在不在看磁盘，不看报告怎么说
+    if (Path(work) / "notes.tex").is_file():
+        lines.append("讲义 TeX 已保留，重试会复用它，只重跑校验/补丁和编译。")
+    else:
+        lines.append(f"详见 {Path(work) / 'logs'}。")
+    return " ".join(lines)
 
 
 def available() -> tuple[bool, str]:
@@ -60,6 +257,25 @@ def available() -> tuple[bool, str]:
     if os.name == "nt" and not shutil.which("wsl.exe"):
         return False, "完整讲义需要 WSL Linux 环境，当前找不到 wsl.exe"
     return True, str(RUN_SH)
+
+
+def review_kind(label: str) -> str | None:
+    """⑥b 的 label → ``verify``（内容校验）/ ``patch``（局部纠错）；不是 ⑥b 返回 None。
+
+    run.sh 用 ``say "6/7 内容校验（分块多路独立评审）"`` 与
+    ``say "6/7 按报告做局部纠错（只改错误所在的最小单元）"``，两者都夹在 ⑥ 写稿和
+    ⑦ 编译之间。只认这两个关键词，别的 6/7 标签一律按 ⑥ 处理。
+    """
+    if "局部纠错" in label or "局部补丁" in label:
+        return "patch"
+    if "内容校验" in label:
+        return "verify"
+    return None
+
+
+def review_stage_label(kind: str) -> str:
+    """⑥b 在界面上显示的阶段文案（不带 6/7，避免和 ⑥ JSON→TeX 混在一起）。"""
+    return "内容校验" if kind == "verify" else "局部纠错"
 
 
 def stage_progress(step: int, within: float = 0.0, label: str = "") -> float:
@@ -73,8 +289,15 @@ def stage_progress(step: int, within: float = 0.0, label: str = "") -> float:
     if step == 3 and "终稿" in label:
         base, span = _TWOPASS_OFFSET["ocr_final"]
         return min(1.0, base + span * w)
+    kind = review_kind(label) if step == 6 else None
+    if kind:
+        base, span = _REVIEW_OFFSET["局部纠错" if kind == "patch" else "内容校验"]
+        return min(1.0, base + span * w)
     done = sum(v for k, v in _STEP_WEIGHT.items() if k < step)
+    if step > 6:
+        done += _REVIEW_WEIGHT          # ⑥b 那一小段：⑦ 只能从它之后开始
     return min(1.0, done + _STEP_WEIGHT.get(step, 0.0) * w)
+
 
 
 def completed_before_stage(step: int, label: str = "", work: Path | None = None) -> int:
@@ -89,6 +312,10 @@ def completed_before_stage(step: int, label: str = "", work: Path | None = None)
         return 1
     if step == 2:
         return 1
+    # ⑥b（内容校验/局部纠错）跑在 ⑥ 写稿之后：TeX 已经生成，重试只需从校验开始，
+    # 即 SKIP=1,2,3,4,5,7（跳过写稿，保留 TeX，重跑校验/补丁和编译）
+    if step == 6 and review_kind(label):
+        return 6
     prev = step - 1
     if (work is not None and prev >= 2
             and (work / "boards.json").is_file()
@@ -124,6 +351,8 @@ _STAGE_ARTIFACTS = {
     3: ("ocr.json",),
     4: ("pictures.json",),
     5: ("fuse.json",),
+    # 保持原有语义：只要 notes.tex 在，⑥ 就算完成（旧 manifest 也兼容）。
+    # 内容校验是否通过由 run.sh 每次强制检查，不靠 manifest 记账。
     6: ("notes.tex",),
     7: ("notes.tex", "build/notes.pdf"),
 }
@@ -485,6 +714,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     watcher.start()
     wsl_connection_lost = False
     last_stage = ""
+    review_state = ""
     try:
         for raw in proc.stdout:
             # wsl.exe 的宿主错误可能使用 UTF-16，去掉空字符以识别错误码。
@@ -502,6 +732,9 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                 last_stage = f"{m.group(1)}/7 {m.group(2)}"
                 sync_usage()
                 on_stage(int(m.group(1)), m.group(2))
+            m = _REVIEW_STATE_RE.search(line)
+            if m:
+                review_state = m.group(1)
             m = _LLM_PID_RE.search(line)
             if m:
                 llm_pid = int(m.group(1))
@@ -510,6 +743,14 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         watcher.join(timeout=5)
     finally:
         sync_usage()
+        # 关掉 stdout 管道句柄：正常结束时循环已经读到 EOF，句柄却还开着（长跑的
+        # Worker 会一直累积未释放 fd，也刷 ResourceWarning）。只在进程确实结束后
+        # 才关 —— 进程还活着时关闭管道会让它吃 SIGPIPE，改变取消/终止语义。
+        if proc.stdout is not None and proc.poll() is not None:
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
         if usage_jsonl is not None:
             try:
                 usage_jsonl.unlink(missing_ok=True)
@@ -535,6 +776,21 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         raise PipelineError("WSL 无法启动讲义流水线，请确认发行版已安装 bash 和 util-linux，且能读取仓库、视频及输出目录")
     if rc != 0:
         stage = f"（{last_stage}）" if last_stage else ""
+        # ⑥b 阻断：别只丢一个退出码，把状态/报告位置/为什么没覆盖讲清楚。
+        # 判据必须看「这次实际停在哪」：run.sh 在 CONTENT_REVIEW=0 降级时也会先打印
+        # `内容校验状态：errors` 再继续编译，那种情况下的非零退出是 ⑦ 编译失败，
+        # 不能算到内容校验头上。所以：
+        #   1) 最后进入的是 ⑦ → 一律按编译失败（哪怕状态词是阻断的）；
+        #   2) 状态词是阻断的，或最后停在 ⑥b → 按内容校验失败；
+        #   3) 其余（更早阶段失败、目录里残留上一轮报告）→ 保持原始退出码说明。
+        last_step = 0
+        if last_stage:
+            head = last_stage.split("/", 1)[0].strip()
+            last_step = int(head) if head.isdigit() else 0
+        failed_in_review = bool(review_kind(last_stage.partition(" ")[2] if last_stage else ""))
+        if last_step < 7 and (review_state in REVIEW_BLOCKING
+                              or (not review_state and failed_in_review)):
+            raise PipelineError(review_error_message(work, review_state, rc))
         raise PipelineError(f"主流水线退出码 {rc}{stage}，日志目录：{work}/logs/")
     if not pdf.exists():
         raise PipelineError(f"流水线跑完但没有生成 PDF，详见 {work}/logs/tex_to_pdf.log")

@@ -78,6 +78,7 @@ from build_tex_boards import (  # noqa: E402
     tstamp,
 )
 from plan import replan as replan_sections  # noqa: E402
+import tex_commands as TC  # noqa: E402
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Prompt —— 全部放在外部文件里，改 prompt 不用碰代码
@@ -238,7 +239,102 @@ def _context_block(seg: dict) -> str:
                      "也不要自己写 \\includegraphics 或凭想象描述图里没说明的细节：\n%s" % (len(figs), "\n".join(rows)))
     parts.append("【本节收尾】正文最后另起一段写 `\\paragraph{本节小结}` 加 2~3 句概括，"
                  "讲清本节讲了什么、结论是什么，不要写废话。")
+    feedback = seg.get("_feedback")
+    if feedback:
+        parts.append(feedback)
     return ("\n\n" + "\n".join(parts)) if parts else ""
+
+
+def apply_feedback(segs: list[dict], feedback: dict, err_lines) -> tuple[int, set, bool]:
+    """把报告反馈写进 segment 的 ``_feedback``；返回 (命中节数, 待改标题, 是否全局兜底)。
+
+    报告里的 ``tex_line`` 是对**上一稿**说的，所以先用报告记下的节表
+    （行号 → 标题）换算成「哪几节要改」。但重分节/写稿换了标题时可能**一节都
+    对不上** —— 那种情况下绝不能把反馈丢掉（否则「按报告重写」等于空跑），
+    改为给每一节都附上带位置的全局反馈，并说明行号可能已漂移。
+    """
+    titles = feedback.get("titles") or []
+    hit: set = set()
+    for ln in err_lines:
+        cur = ""
+        for t in titles:
+            if int(t.get("line") or 0) <= ln:
+                cur = str(t.get("title") or "")
+            else:
+                break
+        if cur:
+            hit.add(re.sub(r"\s+", "", cur))
+
+    for seg in segs:
+        sec = seg.get("_section") or {}
+        key = re.sub(r"\s+", "", str(sec.get("title") or ""))
+        if not hit or key in hit:
+            seg["_feedback"] = feedback["summary"]
+
+    fed = sum(1 for sg in segs if sg.get("_feedback"))
+    used_global = False
+    if hit and fed == 0 and segs:
+        glob = ("【上一稿经校验发现以下**已确认错误**（行号按上一稿，可能已变化，"
+                "请按引文定位到本节对应内容）】" + feedback["summary"])
+        for seg in segs:
+            seg["_feedback"] = glob
+        fed, used_global = len(segs), True
+    return fed, hit, used_global
+
+
+def load_feedback(path) -> dict:
+    r"""读 ⑥b 内容校验报告，生成「按报告重写」的提示块。
+
+    只接受**已确认错误**（``confirmed_errors``）：解析失败、格式不支持、
+    证据不足的疑点不在这里出现，也就不会引导模型改稿。返回
+    ``{"summary": str, "by_section": {section_line: str}, "n": int,
+       "notes_sha256": str}``；报告不存在/不可用/没有确认错误时返回空 dict
+    （调用方据此**不重写**）。
+    """
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("  ⚠️ 校验报告读不动（%s），按「无确认错误」处理：不重写" % p)
+        return {}
+    errs = [e for e in (doc.get("confirmed_errors") or [])
+            if isinstance(e, dict) and e.get("confirmed", True)]
+    if not errs:
+        return {}
+
+    def _clock(t):
+        return fmt_clock(t) if isinstance(t, (int, float)) else ""
+
+    lines: list[str] = []
+    for i, e in enumerate(errs[:20], 1):
+        ev = e.get("evidence") or {}
+        rows = ["%d) 第 %s 行" % (i, e.get("tex_line"))]
+        if e.get("section"):
+            rows.append("（%s）" % e["section"])
+        rows.append("：%s" % (e.get("reason") or e.get("kind") or "确认错误"))
+        lines.append("".join(rows))
+        lines.append("   原文：%s" % str(e.get("quote") or "")[:200])
+        if e.get("counterexample"):
+            lines.append("   复核：%s" % str(e["counterexample"])[:200])
+        if ev.get("src"):
+            when = (" @%s" % ev["clock"]) if ev.get("clock") else (
+                " @%.0fs" % ev["t"] if isinstance(ev.get("t"), (int, float)) else "")
+            lines.append("   依据：%s%s" % (ev["src"], when))
+            if ev.get("excerpt"):
+                lines.append("   来源原文：%s" % str(ev["excerpt"])[:160])
+    summary = (
+        "【上一稿经校验发现以下**已确认错误**，请在本节重写时改正】\n"
+        + "\n".join(lines)
+        + "\n改正要求：只改与上述错误相关的公式/条件/表述，其余结构照常；"
+          "不要因为报告里没提到就改动其他内容；不要引用行号或讨论校验过程，"
+          "正文里不要出现「报告」「第 N 行」这类字样。")
+    return {"summary": summary, "n": len(errs),
+            "titles": list((doc.get("notes") or {}).get("sections") or []),
+            "notes_sha256": str((doc.get("notes") or {}).get("sha256") or "")}
 
 def chat(api: str, model: str, system: str, user: str, *,
          max_tokens: int = 2048, temperature: float = 0.2,
@@ -972,39 +1068,26 @@ def strip_fences(t: str) -> str:
     return t
 
 
-_TEX_COMMANDS = frozenset("""
-alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa
-lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi
-varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega
-frac dfrac tfrac cfrac sqrt sum prod coprod int iint iiint oint lim limsup
-liminf sup inf max min det dim ker deg gcd exp log ln sin cos tan cot sec csc
-arcsin arccos arctan sinh cosh tanh
-to rightarrow leftarrow Rightarrow Leftarrow leftrightarrow Leftrightarrow
-longrightarrow longleftarrow Longrightarrow Longleftarrow xrightarrow
-xleftarrow mapsto implies iff
-leq geq le ge neq ne approx sim simeq equiv cong propto
-subset subseteq supset supseteq cup cap setminus emptyset varnothing
-in notin ni forall exists nexists neg land lor lnot
-pm mp times div cdot cdots ldots dots vdots ddots
-circ ast star bullet oplus otimes odot bigcup bigcap bigoplus bigotimes
-bigvee bigwedge ell mid nmid parallel perp top bot hbar
-infty partial nabla prime backslash
-mathbb mathbf mathrm mathsf mathit mathcal mathfrak mathscr mathop mathrel
-mathbin mathord text textbf textit textrm operatorname
-hat widehat bar overline underline vec dot ddot tilde widetilde
-langle rangle lfloor rfloor lceil rceil vert Vert lvert rvert lVert rVert
-left right big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr bigm Bigm biggm Biggm quad qquad hspace vspace
-pmod bmod mod pod
-limits nolimits displaystyle textstyle scriptstyle
+#: 结构 / 版式 / 非数学命令：出现在反斜杠后面就是真命令，同样要保留反斜杠。
+#: （数学符号命令见 :mod:`tex_commands` 的分族表；这里只放不属于「数学命令」
+#:   的那些，避免把 `\section` `\begin` 这类当成伪命令删掉。）
+_TEX_STRUCT_COMMANDS = frozenset("""
 begin end item label ref eqref cite section subsection subsubsection
 paragraph chapter title author date maketitle tableofcontents newpage
 clearpage includegraphics caption center itemize enumerate description
 equation align aligned cases pmatrix bmatrix vmatrix Vmatrix matrix array
 documentclass usepackage geometry fancyhf fancyfoot newtheorem renewcommand
 color textcolor fcolorbox hline cline multicolumn
-because therefore triangle square angle
-varlimsup varliminf
+mathbb mathbf mathrm mathsf mathit mathcal mathfrak mathscr mathop mathrel
+mathbin mathord text textbf textit textrm operatorname
+left right big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr bigm Bigm biggm Biggm
+quad qquad hspace vspace angle triangle prime backslash square
+scriptstyle varlimsup varliminf
 """.split())
+
+#: 判据只问一件事：这个命令名在 TeX/amsmath 里**真实存在**吗？
+#: 存在 → 保留反斜杠；不存在（`ch`、`xto`）→ 是模型拼出来的伪命令，删。
+_TEX_COMMANDS = _TEX_STRUCT_COMMANDS | TC.STANDARD_MATH_COMMANDS
 
 
 def sanitize_llm_commands(t: str) -> str:
@@ -1871,6 +1954,9 @@ def main(argv=None) -> int:
                     help="不重新分节，沿用 ⑤ fuse.json 的分节（一块板页一节）")
     ap.add_argument("--plan-model", default=None,
                     help="重新分节用的模型（默认同 --model）")
+    ap.add_argument("--feedback-report", default=None,
+                    help="⑥b 内容校验报告（content_review.json）：有确认错误时把"
+                         "定位与依据反馈给写稿模型，用于按报告重写")
     ap.add_argument("--mark-mode", choices=("link", "copy"), default="copy",
                     help="句级时间戳形态：copy=点正文整句即把时间戳复制到剪贴板（默认）；"
                          "link=整句内部超链接跳到本节时间行（任何阅读器可用）")
@@ -1960,6 +2046,19 @@ def main(argv=None) -> int:
         return 0
 
     system, user_template = load_prompt(args.prompt_file)
+    _feedback = load_feedback(args.feedback_report) if args.feedback_report else {}
+    if _feedback:
+        # 只在**本节确实包含出错位置**时注入，避免让每节都去改别节的内容
+        _err_lines = set()
+        try:
+            _rep = json.loads(Path(args.feedback_report).read_text(encoding="utf-8"))
+            _err_lines = {int(e.get("tex_line") or 0)
+                          for e in (_rep.get("confirmed_errors") or [])
+                          if isinstance(e, dict)}
+        except (OSError, ValueError, TypeError):
+            _err_lines = set()
+        print("反馈   : %s（确认错误 %d 条，按节注入）"
+              % (args.feedback_report, _feedback["n"]))
     print("=" * 70)
     print("⑦ JSON to TeX：%d 节 -> %s" % (len(segs), args.api))
     print("prompt : %s" % args.prompt_file)
@@ -1983,6 +2082,13 @@ def main(argv=None) -> int:
         print("（--show-prompt：只渲染，没调模型。共 %d 个片段，"
               "用 --dry-run 可以看全部）" % len(segs))
         return 0
+
+    if _feedback:
+        _fed, _hit, _global_used = apply_feedback(segs, _feedback, _err_lines)
+        if _global_used:
+            print("反馈   : 节标题对不上报告（%d 个待改标题）；改为给全部 %d 节附全局反馈"
+                  % (len(_hit), len(segs)))
+        print("反馈   : 命中 %d 节（共 %d 节）" % (_fed, len(segs)))
 
     bodies: list[tuple[dict, str]] = []
     empty_segs: list[int] = []

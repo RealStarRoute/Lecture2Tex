@@ -124,6 +124,119 @@ header h1 em{color:var(--acc);font-style:normal}
 .codeblock{background:#f8fafb;border:1px solid var(--line);border-radius:8px;padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-all;color:#41505f;overflow-x:auto}
 .dlrow{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
 
+/* ============ ⑥b 内容校验：状态卡（进度条与结果之间） ============ */
+/* container-type 让阶段网格按卡片自身宽度收敛：并排侧栏时右栏可能只有 330px，
+   窗口断点（640px）管不到这种情况。 */
+.review-card{border:1px solid var(--line);border-radius:12px;background:linear-gradient(180deg,#fffdf9,#fbf8f2);padding:11px 13px;margin:12px 0 0;container-type:inline-size}
+.rc-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.rc-title{font-size:13px;font-weight:700;color:var(--fg);letter-spacing:.4px;margin:0}
+.rc-state{font-size:12px;font-weight:600;border-radius:20px;padding:1px 9px;border:1px solid var(--line2);background:var(--card);color:var(--fg2);white-space:nowrap;overflow-wrap:normal;word-break:keep-all}
+.rc-state.ok{color:#2f7a4f;background:#eef7f0;border-color:#cfe6d8}
+.rc-state.bad{color:var(--err);background:var(--err-soft);border-color:#f0c2c2}
+.rc-state.warn{color:var(--warn);background:var(--warn-soft);border-color:#e8d3ae}
+.rc-state.run{color:var(--acc);background:var(--acc-soft);border-color:var(--acc-edge)}
+.rc-state.wait{color:var(--fg2);background:var(--bg3)}
+.rc-meta{margin-left:auto;font-size:12px;color:var(--fg3);text-align:right}
+/* 桌面：四阶段等宽四列；阶段名与状态各占整词，附注单独一行 */
+.rc-steps{list-style:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 8px;margin:9px 0 0;padding:0}
+.rc-step{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:1px 5px;font-size:12.5px;color:var(--fg2);background:var(--card);border:1px solid var(--line);border-radius:9px;padding:3px 9px;min-width:0}
+.rc-step .rc-k{font-weight:600;color:var(--fg);white-space:nowrap}
+.rc-step .rc-v{font-weight:600;min-width:0;overflow-wrap:break-word}
+.rc-step .rc-n{grid-column:1/-1;color:var(--fg3);font-weight:400;font-size:12px}
+.rc-step.done{border-color:#cfe6d8;background:#f2f8f3}
+.rc-step.done .rc-v{color:#2f7a4f}
+.rc-step.run{border-color:var(--acc-edge)}
+.rc-step.run .rc-v{color:var(--acc)}
+.rc-step.run .rc-v::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--acc);margin-left:5px;vertical-align:middle;animation:pulse 1.2s infinite}
+.rc-step.bad{border-color:#f0c2c2;background:var(--err-soft)}
+.rc-step.bad .rc-v{color:var(--err)}
+.rc-step.warn{border-color:#e8d3ae;background:var(--warn-soft)}
+.rc-step.warn .rc-v{color:var(--warn)}
+.rc-step.wait .rc-v{color:var(--fg3)}
+.rc-step.muted{opacity:.72}
+.rc-step.muted .rc-v{color:var(--fg3)}
+.rc-note{margin:9px 0 0;font-size:12px;color:var(--fg2);line-height:1.55}
+
+/* ============ ⑥b 内容校验：结构化报告 ============ */
+.rv{font-size:13px;color:var(--fg);line-height:1.65}
+.rv-banner{background:var(--warn-soft);border:1px solid #e8d3ae;color:var(--warn);border-radius:8px;padding:7px 11px;margin-bottom:10px;font-size:12.5px}
+.rv-note{color:var(--fg2);font-size:12.5px;margin-bottom:8px}
+.rv-sum{border:1px solid var(--line);border-radius:11px;padding:11px 13px;background:var(--bg3)}
+.rv-sum.ok{background:#f2f8f3;border-color:#cfe6d8}
+.rv-sum.bad{background:var(--err-soft);border-color:#f0c2c2}
+.rv-sum.warn{background:var(--warn-soft);border-color:#e8d3ae}
+.rv-sum-main{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap}
+.rv-sum-title{font-size:15px;font-weight:700}
+.rv-sum.ok .rv-sum-title{color:#2f7a4f}
+.rv-sum.bad .rv-sum-title{color:var(--err)}
+.rv-sum.warn .rv-sum-title{color:var(--warn)}
+.rv-flag{font-size:12px;border-radius:20px;padding:1px 9px;border:1px solid var(--line2);background:var(--card);color:var(--fg2);white-space:nowrap}
+.rv-flag.ok{color:#2f7a4f;background:#eef7f0;border-color:#cfe6d8}
+.rv-flag.bad{color:var(--err);background:var(--err-soft);border-color:#f0c2c2}
+.rv-flag.muted{color:var(--fg3)}
+.rv-kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin-top:8px;font-size:12.5px}
+.rv-k{color:var(--fg3);white-space:nowrap}
+.rv-v{color:var(--fg2);min-width:0;overflow-wrap:anywhere}
+.rv-sec{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
+.rv-sec>h4{font-size:13.5px;font-weight:700;color:var(--fg);margin:0 0 8px}
+.rv-sec>summary{cursor:pointer;font-size:13.5px;font-weight:700;color:var(--fg);list-style:none;display:flex;align-items:baseline;gap:8px}
+.rv-sec>summary::-webkit-details-marker{display:none}
+.rv-sec>summary::before{content:"▸";color:var(--fg3);font-size:11px;transition:transform .15s}
+.rv-sec[open]>summary::before{transform:rotate(90deg)}
+.rv-sec>summary:hover{color:var(--acc)}
+.rv-count{font-size:12px;font-weight:600;color:var(--fg3)}
+.rv-sub{font-size:12px;color:var(--fg3);margin:0 0 8px}
+.rv-empty{font-size:12.5px;color:var(--fg3)}
+.rv-item{border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin-bottom:8px;background:var(--card)}
+.rv-item-top{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;font-size:12px}
+.rv-cat{font-weight:600;color:var(--acc2);background:var(--acc-soft);border:1px solid var(--acc-edge);border-radius:5px;padding:0 6px}
+.rv-lines{font-family:var(--mono);color:var(--acc2);font-weight:600;white-space:nowrap}
+.rv-sec-name{color:var(--fg2);min-width:0;overflow-wrap:anywhere}
+.rv-conf{color:var(--fg3);font-size:11.5px;margin-left:auto;white-space:nowrap}
+.rv-reason{margin:6px 0 0;color:var(--fg);font-size:12.8px;overflow-wrap:anywhere}
+.rv-more{margin-top:6px}
+.rv-more>summary{cursor:pointer;font-size:12px;color:var(--acc);list-style:none}
+.rv-more>summary::-webkit-details-marker{display:none}
+.rv-more>summary::before{content:"▸ ";font-size:10px}
+.rv-more[open]>summary::before{content:"▾ "}
+.rv-label{font-size:11.5px;color:var(--fg3);margin:8px 0 2px;letter-spacing:.3px}
+.rv-quote{font-family:var(--mono);font-size:12px;background:var(--bg3);border-left:3px solid var(--line2);border-radius:0 6px 6px 0;padding:5px 9px;white-space:pre-wrap;overflow-wrap:anywhere;color:#3d3a35;max-height:230px;overflow:auto}
+.rv-quote.rv-counter{border-left-color:var(--acc-edge);background:var(--acc-soft)}
+.rv-quote.rv-new{border-left-color:var(--acc);background:var(--acc-soft)}
+.rv-flag-line{font-size:12.5px;margin:0 0 8px}
+.rv-flag-line.ok{color:#2f7a4f}
+.rv-flag-line.bad{color:var(--err)}
+.rv-line{margin:0 0 4px;font-size:12.5px;color:var(--fg2);overflow-wrap:anywhere}
+.rv-mono{font-family:var(--mono);font-size:12px;color:var(--fg2)}
+.rv-list{margin:6px 0 0 18px;font-size:12.5px;color:var(--fg2)}
+.rv-list li{margin:3px 0;overflow-wrap:anywhere}
+.rv-raw{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-word;background:var(--bg3);border:1px solid var(--line);border-radius:8px;padding:10px;color:#3d3a35;margin-top:8px;max-height:420px;overflow:auto}
+.rv-dl{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+
+@media(max-width:640px){
+  .rc-meta{margin-left:0;text-align:left;width:100%}
+  /* 窄屏：等宽两列，阶段名/状态仍不拆词 */
+  .rc-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .rc-step{padding:3px 8px}
+  .rv-kv{grid-template-columns:1fr;gap:1px 0}
+  .rv-k{font-size:11.5px}
+  .rv-conf{margin-left:0}
+}
+
+/* 结果标签：允许换行但按整词断，按钮文字不竖着断 */
+#detail .tabs{flex-wrap:wrap}
+#detail .tabs button{flex:0 0 auto;white-space:nowrap;padding:6px 10px}
+@media(min-width:641px){
+  #detail .tabs button{padding:7px 14px}
+}
+
+/* 按卡片自身宽度收敛（并排侧栏时不跟窗口宽度走）；窗口断点仍作 fallback */
+@container (max-width:520px){
+  .rc-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .rc-step{padding:3px 8px}
+  .rc-meta{margin-left:0;text-align:left;width:100%}
+}
+
 .modal{position:fixed;inset:0;background:rgba(23,30,40,.35);display:none;align-items:center;justify-content:center;z-index:50}
 .modal.open{display:flex}
 .mbox{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 10px 40px rgba(16,24,40,.15);width:min(760px,94vw);max-height:88vh;display:flex;flex-direction:column}

@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+r"""local_patch.py —— ⑥b 共识错误的**局部**改正（不做全文重写）。
+
+为什么需要这一层
+================
+旧流程一旦评审出「共识通过的可重写问题」，就把整份 ``content_review.json``
+丢回 ⑥ 写稿模型，让它**重写整篇讲义**。代价很实际：
+
+* 写稿是全文生成，没被指出问题的段落也会被顺手改写（用户改动、公式编号、
+  图片位置都可能漂移），评审只证明了「那几行有错」，没授权改别处；
+* 重写稿还要再走一遍全文评审，慢且贵，而真正变动的往往只有一行公式。
+
+这里改成：**只在错误所在的最小可改单位上打补丁**（行间公式整块 / 段落），
+同节的前提与相邻推导只作为**只读上下文**送给模型，不进替换范围。
+
+模块边界
+========
+只做纯逻辑（切范围、拼提示、校验补丁、应用到文本），**不碰网络、不写报告**；
+端点调用、报告落盘、staging 与原子替换都在 ``content_review.py`` 的
+``--patch`` 流程里，便于单独测试。
+
+安全底线（任何一条不满足就整个补丁作废，原稿保持不动）
+======================================================
+* 范围必须落在正文内、不跨主节标题、不超 :data:`MAX_PATCH_LINES` 行；
+* 模型给的 ``quote`` 必须与原文**逐字一致**（空白归一后比较），
+  且 ``start_line``/``end_line`` 必须落在允许范围内、按完整单元对齐；
+* 替换文本不得含导言区/文档结构/宏包/``\\input``/``\\section`` 之类越权内容，
+  括号、环境、``$``/``\\[`` 必须自平衡（不能把环境改断在边界上）；
+* 补丁之间不得重叠；应用后**范围之外的字节必须与原文完全一致**（会逐字校验）。
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import proofgrader_lite as PGL
+
+#: 一个补丁最多覆盖多少行（公式环境整块可能偏长，段落一般远小于此）。
+MAX_PATCH_LINES = 24
+#: 每侧附带多少行只读上下文（同节、不进替换范围）。
+CONTEXT_LINES = 8
+#: 一次最多打几个补丁（多了说明评审结论本身可疑）。
+MAX_PATCHES = 6
+#: 替换文本长度上限（相对原文的倍数 + 固定余量）。
+MAX_GROWTH = 4.0
+
+#: 出现即拒绝：这些是「越权改全文」的典型标记，不是局部纠错该碰的东西。
+_FORBIDDEN = (
+    r"\documentclass", r"\usepackage", r"\begin{document}", r"\end{document}",
+    r"\input", r"\include", r"\write", r"\catcode", r"\makeatletter",
+    r"\section", r"\subsection", r"\subsubsection", r"\paragraph",
+    r"\tableofcontents", r"\bibliography",
+)
+_ENV = re.compile(r"\\(begin|end)\{([A-Za-z*]+)\}")
+_LINENO_PREFIX = re.compile(r"^\s*L\d+\s*\|")
+
+
+class PatchError(Exception):
+    """补丁本身不合法（不是程序故障）：调用方据此保留原稿。"""
+
+
+def _ws(text) -> str:
+    r"""空白归一：只压缩空白，**不动** ``\left``/花括号等 TeX 记号。
+
+    引文核对要「逐字」，所以不能像评审归一化那样把 ``{}`` 也去掉。
+    """
+    return " ".join(str(text or "").split())
+
+
+def _split_lines(text: str) -> list[str]:
+    return str(text).split("\n")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 一、把「确认错误」变成可改范围
+# ═══════════════════════════════════════════════════════════════════════
+def _as_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _unit_of(units: list[dict], line: int) -> dict | None:
+    for u in units:
+        if u["start"] <= line <= u["end"]:
+            return u
+    return None
+
+
+def _is_plain(units: list[dict], line: int) -> bool:
+    return any(u["start"] == line and u["end"] == line for u in units)
+
+
+def _blank(text: str) -> bool:
+    return not str(text).strip()
+
+
+def _grow_paragraph(scan: dict, start: int, end: int, *, max_lines: int) -> tuple:
+    """单行单元向上下扩成完整段落（连续非空、同一个主节、不碰标题/公式块）。"""
+    units, lines = scan["units"], scan["lines"]
+    section = scan["section_at"](start)["line"]
+    heading_lines = {h["line"] for h in scan["headings"]}
+
+    def _ok(n: int) -> bool:
+        if n < scan["body_start"] or n > len(lines):
+            return False
+        if n in heading_lines or _blank(lines[n - 1]):
+            return False
+        if not _is_plain(units, n):
+            return False                 # 行间公式/盒子整块自成一个单元，别并进来
+        return scan["section_at"](n)["line"] == section
+
+    while end - start + 1 < max_lines and _ok(start - 1):
+        start -= 1
+    while end - start + 1 < max_lines and _ok(end + 1):
+        end += 1
+    return start, end
+
+
+def _clamp_body(scan: dict, start: int, end: int) -> tuple:
+    body_end = len(scan["lines"])
+    for i, raw in enumerate(scan["lines"], 1):
+        if raw.strip() == r"\end{document}":
+            body_end = i - 1
+            break
+    start = max(start, scan["body_start"])
+    end = min(end, body_end)
+    return start, end
+
+
+def plan_ranges(scan: dict, errors: list[dict], *,
+                max_lines: int = MAX_PATCH_LINES) -> dict:
+    """按确认错误切出**互不重叠**的补丁范围；返回 ``{candidates, refused}``。
+
+    每个 candidate 都带：真实行号范围、该范围原文、同节只读上下文、
+    以及触发它的错误条目下标（报告里要能对上 ``confirmed_errors`` 的行号）。
+    """
+    units = scan["units"]
+    candidates: list[dict] = []
+    refused: list[dict] = []
+
+    for idx, err in enumerate(errors):
+        line = _as_int(err.get("tex_line"))
+        end_line = _as_int(err.get("tex_line_end")) or line
+        if line is None or not (1 <= line <= len(scan["lines"])):
+            refused.append({"error_index": idx, "tex_line": err.get("tex_line"),
+                            "reason": "错误行号不是当前讲义里的真实行号"})
+            continue
+        unit = _unit_of(units, line)
+        if unit is None:
+            refused.append({"error_index": idx, "tex_line": line,
+                            "reason": "该行不属于任何可改单元（正文之外/纯结构行）"})
+            continue
+        start, end = min(line, unit["start"]), max(end_line, unit["end"])
+        kind = "display" if unit["end"] > unit["start"] else "paragraph"
+        if kind == "paragraph":
+            start, end = _grow_paragraph(scan, start, end, max_lines=max_lines)
+        start, end = _clamp_body(scan, start, end)
+        if end - start + 1 > max_lines:
+            refused.append({"error_index": idx, "tex_line": line,
+                            "reason": "所在单元超过 %d 行，局部补丁不安全" % max_lines})
+            continue
+        heading_inside = [h for h in scan["headings"] if start <= h["line"] <= end]
+        if heading_inside:
+            # 节标题本身不进补丁范围：那是结构改动，不属于局部纠错
+            refused.append({"error_index": idx, "tex_line": line,
+                            "reason": "范围包含节标题（第 %d 行），属结构改动，"
+                                      "不在局部纠错范围" % heading_inside[0]["line"]})
+            continue
+        candidates.append({"start": start, "end": end, "kind": kind,
+                           "error_index": idx, "tex_line": line})
+
+    # 重叠范围合并成一个：宁可多改两行，也不能让两个补丁互相覆盖
+    candidates.sort(key=lambda c: (c["start"], c["end"]))
+    merged: list[dict] = []
+    for cand in candidates:
+        if merged and cand["start"] <= merged[-1]["end"]:
+            last = merged[-1]
+            last["end"] = max(last["end"], cand["end"])
+            last["kind"] = "merged"
+            last["error_index"] = sorted({last["error_index"], cand["error_index"]})
+            continue
+        merged.append(dict(cand, error_index=[cand["error_index"]])
+                      if isinstance(cand["error_index"], int) else cand)
+
+    out: list[dict] = []
+    for cand in merged:
+        idxs = cand["error_index"]
+        if isinstance(idxs, int):
+            idxs = [idxs]
+        span = cand["end"] - cand["start"] + 1
+        if span > max_lines:
+            for i in idxs:
+                refused.append({"error_index": i,
+                                "tex_line": errors[i].get("tex_line"),
+                                "reason": "与相邻错误合并后范围达 %d 行，超过 %d 行上限"
+                                          % (span, max_lines)})
+            continue
+        text = "\n".join(scan["lines"][cand["start"] - 1:cand["end"]])
+        cand = {"start": cand["start"], "end": cand["end"], "kind": cand["kind"],
+                "errors": idxs, "quote": text,
+                "error_lines": [errors[i].get("tex_line") for i in idxs]}
+        out.append(cand)
+
+    if len(out) > MAX_PATCHES:
+        for cand in out[MAX_PATCHES:]:
+            for i in cand["errors"]:
+                refused.append({"error_index": i,
+                                "tex_line": errors[i].get("tex_line"),
+                                "reason": "一次最多修 %d 处（其余留给下一次运行）"
+                                          % MAX_PATCHES})
+        out = out[:MAX_PATCHES]
+
+    for cand in out:
+        cand.update(_context(scan, cand["start"], cand["end"]))
+    return {"candidates": out, "refused": refused}
+
+
+def _context(scan: dict, start: int, end: int, *,
+             n: int = CONTEXT_LINES) -> dict:
+    """同节只读上下文：给模型看前提与相邻推导，但**不在可改范围内**。"""
+    lines = scan["lines"]
+    section = scan["section_at"](start)["line"]
+    headings = {h["line"] for h in scan["headings"]}
+    lo, hi = max(scan["body_start"], start - n), min(len(lines), end + n)
+    while lo < start and (headings and lo in headings):
+        lo += 1
+    while hi > end and (hi in headings or scan["section_at"](hi)["line"] != section):
+        hi -= 1
+    before = [{"line": i, "text": lines[i - 1]}
+              for i in range(lo, start) if not _blank(lines[i - 1])]
+    after = [{"line": i, "text": lines[i - 1]}
+             for i in range(end + 1, hi + 1)
+             if not _blank(lines[i - 1])
+             and scan["section_at"](i)["line"] == section]
+    return {"context_before": before, "context_after": after,
+            "section": scan["section_at"](start)["title"]}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 二、提示词（结构化替换，不是自由改写）
+# ═══════════════════════════════════════════════════════════════════════
+PATCH_SYSTEM = """你是 TeX 讲义的局部纠错器。评审已经在下面这段原文里确认了错误，\
+你只负责**把这一段改对**。
+
+硬性要求：
+1. 只输出一个 JSON 对象，不要解释、不要 Markdown 围栏：
+   {"start_line": 82, "end_line": 84, "quote": "原文逐字", "replacement": "替换后的完整行", "why": "一句话"}
+2. `start_line`/`end_line` 必须落在【待改区域】内，并且按完整单元（整个公式环境或整段）对齐；
+3. `quote` 必须与【待改区域】里对应行**逐字一致**（含空格与反斜杠）；
+4. `replacement` 是替换这些行的完整文本，可多行；**不得**包含导言区、
+   `\\documentclass`/`\\usepackage`/`\\begin{document}`/`\\input`/`\\section`，
+   也不得把【只读上下文】抄进来；
+5. 括号、`\\begin{…}`/`\\end{…}`、`$`/`\\[` 必须自平衡，不能把环境改断；
+6. 只修评审指出的问题，不要顺手润色、不要改公式编号与图片引用。
+
+如果这段其实不需要改（例如评审结论不成立），输出
+{"start_line": 0, "end_line": 0, "quote": "", "replacement": "", "why": "不改的理由"}。"""
+
+
+def build_messages(cand: dict, errors: list[dict]) -> list[dict]:
+    """拼一次局部纠错的提示：待改区域 + 只读上下文 + 已确认错误。
+
+    只有**待改区域**的行带 ``L<行号>|`` 前缀；上下文行额外标 ``[只读]``，
+    免得模型把上下文当成可改范围回抄进 ``quote``（那样范围校验必失败）。
+    """
+    rows = ["L%d|%s" % (cand["start"] + i, text)
+            for i, text in enumerate(cand["quote"].split("\n"))]
+    ctx = []
+    for item in cand["context_before"] + cand["context_after"]:
+        ctx.append("[只读] L%d|%s" % (item["line"], item["text"]))
+    errs = []
+    for n, i in enumerate(cand["errors"], 1):
+        e = errors[i]
+        errs.append("%d. 第 %s 行 [%s] 引文：%s" % (
+            n, e.get("tex_line"), e.get("category_label") or e.get("category") or "-",
+            _ws(e.get("quote"))[:160]))
+        if e.get("reason"):
+            errs.append("   理由：%s" % _ws(e["reason"])[:300])
+        if e.get("check"):
+            errs.append("   复核方法：%s" % _ws(e["check"])[:300])
+    user = "\n".join([
+        "【位置】原文件第 %d–%d 行（节：%s；单元类型：%s）"
+        % (cand["start"], cand["end"], cand.get("section") or "（无标题）", cand["kind"]),
+        "",
+        "【待改区域】（只允许改这里的行）",
+        "\n".join(rows),
+        "",
+        "【只读上下文】（只用于理解前提与相邻推导，禁止修改，也不要出现在 replacement 里）",
+        "\n".join(ctx) if ctx else "（无）",
+        "",
+        "【已确认错误】",
+        "\n".join(errs) if errs else "（无）",
+        "",
+        "【输出】只输出一个 JSON 对象：start_line/end_line/quote/replacement/why。",
+    ])
+    return [{"role": "system", "content": PATCH_SYSTEM},
+            {"role": "user", "content": user}]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 三、校验
+# ═══════════════════════════════════════════════════════════════════════
+def _balanced(text: str) -> list[str]:
+    """括号 / 环境 / 数学定界符自平衡检查；返回问题列表（空 = 通过）。"""
+    why = []
+    depth, i, n = 0, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                why.append("右花括号多于左花括号")
+                break
+        i += 1
+    if depth > 0:
+        why.append("花括号没有闭合（多出 %d 个左括号）" % depth)
+
+    stack: list[str] = []
+    for kind, name in _ENV.findall(text):
+        if kind == "begin":
+            stack.append(name)
+        elif not stack or stack.pop() != name:
+            why.append("环境不成对：\\end{%s}" % name)
+            break
+    if stack:
+        why.append("环境没有闭合：%s" % "、".join(stack))
+
+    if len(re.findall(r"(?<!\\)\$", text)) % 2:
+        why.append("行内数学 $ 个数为奇数")
+    if len(re.findall(r"(?<!\\)\\\[", text)) != len(re.findall(r"(?<!\\)\\\]", text)):
+        why.append(r"\[ 与 \] 不成对")
+    return why
+
+
+def _aligned(scan: dict, cand: dict, start: int, end: int) -> bool:
+    """模型给的范围必须是允许范围内的**完整单元**拼接，不能切半行/半个公式。"""
+    if start < cand["start"] or end > cand["end"] or start > end:
+        return False
+    units = [u for u in scan["units"]
+             if u["start"] >= start and u["end"] <= end]
+    if not units:
+        return False
+    covered = set()
+    for u in units:
+        covered.update(range(u["start"], u["end"] + 1))
+    return covered >= set(range(start, end + 1))
+
+
+def validate(scan: dict, cand: dict, patch: dict) -> dict:
+    """校验一条模型补丁；不合法抛 :class:`PatchError`（调用方保留原稿）。"""
+    if not isinstance(patch, dict):
+        raise PatchError("模型返回的不是 JSON 对象")
+    start = _as_int(patch.get("start_line"))
+    end = _as_int(patch.get("end_line"))
+    if start == 0 and end == 0:
+        raise PatchError("模型判定该范围不需要改：%s"
+                         % (_ws(patch.get("why"))[:200] or "（没给理由）"))
+    if start is None or end is None:
+        raise PatchError("start_line/end_line 缺失或不是整数")
+    if not _aligned(scan, cand, start, end):
+        raise PatchError("范围 %s–%s 不在允许的 %s–%s 内，或没有按完整单元对齐"
+                         % (start, end, cand["start"], cand["end"]))
+    original = "\n".join(scan["lines"][start - 1:end])
+    quote = patch.get("quote")
+    if not isinstance(quote, str) or _ws(quote) != _ws(original):
+        raise PatchError("引文与原文不逐字一致（拒绝按漂移后的位置改稿）")
+    replacement = patch.get("replacement")
+    if not isinstance(replacement, str) or not replacement.strip():
+        raise PatchError("replacement 为空")
+    if _LINENO_PREFIX.match(replacement.split("\n")[0]):
+        raise PatchError("replacement 里带了提示词行号前缀（模型在回抄输入）")
+    low = replacement
+    for token in _FORBIDDEN:
+        if token in low:
+            raise PatchError("replacement 含越权改动标记 %s" % token)
+    if len(replacement) > MAX_GROWTH * len(original) + 400:
+        raise PatchError("replacement 长度异常（%d 字符，原文 %d）"
+                         % (len(replacement), len(original)))
+    for why in _balanced(replacement):
+        raise PatchError("replacement 结构不完整：%s" % why)
+    # 替换文本不能把只读上下文**搬进来**（否则等于悄悄扩大改动范围）。
+    # 只查「范围原文里没有、却出现在上下文里」的行：像 ``\begin{equation}``
+    # 这种范围内外都合法的行不该被误判。
+    own = {_ws(x) for x in original.split("\n")}
+    ctx = {_ws(x["text"]) for x in cand["context_before"] + cand["context_after"]}
+    ctx -= own
+    ctx.discard("")
+    for line in replacement.split("\n"):
+        if _ws(line) in ctx:
+            raise PatchError("replacement 抄进了只读上下文：%s" % _ws(line)[:80])
+    return {"start": start, "end": end, "quote": original,
+            "replacement": replacement.rstrip("\n"),
+            "why": _ws(patch.get("why"))[:400],
+            "errors": cand["errors"], "kind": cand["kind"]}
+
+
+def parse(text: str) -> dict:
+    """从模型响应里取结构化补丁；解析不出按 :class:`PatchError` 处理。"""
+    try:
+        return PGL.parse_model_json(text)
+    except PGL.ModelFormatError as exc:
+        raise PatchError("模型响应不是可解析的 JSON：%s" % str(exc)[:200]) from exc
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 四、应用与自检（**字节级**：范围之外一个字节都不许变）
+# ═══════════════════════════════════════════════════════════════════════
+def read_strict(path) -> tuple[str, bytes]:
+    """严格读原文：UTF-8 严格解码 + 只接受 ``\\n`` 换行。
+
+    不用 ``errors="replace"``：那会把非法字节/CRLF 悄悄换成别的字符，
+    于是「补丁只改这几行」就不再成立（范围外的字节被隐式改写了）。
+    格式异常直接拒绝（原文保持不动），而不是猜着改。
+    """
+    raw = Path(path).read_bytes()
+    if b"\x00" in raw:
+        raise PatchError("原文含 NUL 字节，不是可安全打补丁的文本")
+    if b"\r" in raw:
+        raise PatchError("原文使用 CRLF/CR 换行：不做隐式换行转换，拒绝打补丁")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PatchError("原文不是合法 UTF-8（%s），拒绝打补丁" % exc) from exc
+    if text.encode("utf-8") != raw:
+        raise PatchError("原文解码后无法字节还原，拒绝打补丁")
+    return text, raw
+
+
+def apply_patches(raw: bytes, text: str, patches: list[dict]) -> bytes:
+    """按补丁拼**新字节**：未涉及的行直接复用原始字节，只编码替换段。
+
+    这样「范围之外字节不变」是构造出来的，不是事后比对出来的。
+    """
+    ordered = sorted(patches, key=lambda p: p["start"])
+    for a, b in zip(ordered, ordered[1:]):
+        if a["end"] >= b["start"]:
+            raise PatchError("补丁范围重叠：%s–%s 与 %s–%s"
+                             % (a["start"], a["end"], b["start"], b["end"]))
+    raw_lines = raw.split(b"\n")
+    if len(raw_lines) != len(text.split("\n")):
+        raise PatchError("行数与原文不一致（换行格式异常），拒绝打补丁")
+    out: list[bytes] = []
+    cursor = 0                                   # 0-based，指向下一段未处理的原始行
+    for p in ordered:
+        start, end = p["start"] - 1, p["end"]      # [start, end) 0-based
+        out.extend(raw_lines[cursor:start])
+        out.extend(p["replacement"].encode("utf-8").split(b"\n"))
+        cursor = end
+    out.extend(raw_lines[cursor:])
+    return b"\n".join(out)
+
+
+def outside_unchanged(raw: bytes, new_raw: bytes, patches: list[dict]) -> list[str]:
+    """字节级校验：范围之外的原始字节必须原样出现（顺序与内容都不变）。"""
+    raw_lines = raw.split(b"\n")
+    new_lines = new_raw.split(b"\n")
+    why, si, di = [], 0, 0
+    for p in sorted(patches, key=lambda x: x["start"]):
+        head = p["start"] - 1 - si
+        if raw_lines[si:si + head] != new_lines[di:di + head]:
+            why.append("范围 %s–%s 之前的字节被改动" % (p["start"], p["end"]))
+            return why
+        si += head + (p["end"] - p["start"] + 1)
+        di += head + len(p["replacement"].encode("utf-8").split(b"\n"))
+    if raw_lines[si:] != new_lines[di:]:
+        why.append("最后一个补丁之后的字节被改动")
+    return why
+
+
+def shifted_ranges(patches: list[dict]) -> list[dict]:
+    """把**原文件**行号范围换算成应用后的新行号范围（报告与复查都用它）。"""
+    out, delta = [], 0
+    for p in sorted(patches, key=lambda x: x["start"]):
+        new_len = len(p["replacement"].split("\n"))
+        out.append({"start": p["start"] + delta,
+                    "end": p["start"] + delta + new_len - 1,
+                    "old_start": p["start"], "old_end": p["end"],
+                    "errors": p["errors"]})
+        delta += new_len - (p["end"] - p["start"] + 1)
+    return out
+
+
+def re_review_regions(scan: dict, ranges: list[dict], *,
+                      context: int = CONTEXT_LINES) -> list[dict]:
+    """复查范围：改动行 **± context 行同节上下文**（含未改动的邻近文字）。
+
+    边界规则与 :func:`_context` 一致：不越过导言区、不越出正文、不跨节，
+    也不把节标题本身包进来（那是结构行，不是要复查的推导）。
+
+    只覆盖这些行 —— 报告里会写明「这不是全文复查」。
+    """
+    lines = scan["lines"]
+    last = len(lines)
+    headings = {h["line"] for h in scan["headings"]}
+    out = []
+    for r in ranges:
+        start, end = int(r["start"]), int(r["end"])
+        section = scan["section_at"](start)["line"]
+        lo = max(scan["body_start"], start - context)
+        hi = min(last, end + context)
+        lo = max(lo, section)                 # 不跨节：本节标题之前的内容不归这段
+        while lo < start and lo in headings:
+            lo += 1
+        while hi > end and (hi in headings
+                            or scan["section_at"](hi)["line"] != section):
+            hi -= 1
+        lo = max(scan["body_start"], min(lo, start))
+        hi = min(last, max(hi, end))
+        out.append({"start": lo, "end": hi, "changed": r,
+                    "changed_start": start, "changed_end": end})
+    # 相邻区域重叠就合并，免得同一段文字被评两次、共识票数被灌水
+    out.sort(key=lambda x: x["start"])
+    merged: list[dict] = []
+    for r in out:
+        if merged and r["start"] <= merged[-1]["end"] + 1:
+            last_r = merged[-1]
+            last_r["end"] = max(last_r["end"], r["end"])
+            last_r["changed"] = ([last_r["changed"], r["changed"]]
+                                 if isinstance(last_r["changed"], list)
+                                 else [last_r["changed"], r["changed"]])
+            continue
+        merged.append(dict(r))
+    return merged
+
+
+def describe() -> dict:
+    return {"module": "local_patch", "max_patch_lines": MAX_PATCH_LINES,
+            "context_lines": CONTEXT_LINES, "max_patches": MAX_PATCHES,
+            "re_review_scope": "changed_regions",
+            "immutable": ["preamble", "outside_patch_ranges", "readonly_context"]}
+
+
+def dumps(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=1)

@@ -1,6 +1,10 @@
 
 const $=id=>document.getElementById(id);
 let CFG=null, SYS=null, JOBS=[], CUR=null, evNext=0, resCache={}, pollT=null, resView='render', curRes=null, jobFilter='';
+let curJob=null;        // 当前任务的详情快照（内容校验卡与报告渲染要用它的 started/attempt）
+// 结果缓存的有效期：换任务/换 attempt（重试）/报告重新生成都要立刻失效，
+// 否则重试后的新报告会被上一次的旧内容顶掉，看起来像“没更新”
+let resEpoch='', reviewAutoEpoch='';
 
 async function api(path, opts){
   const r=await fetch(path,opts);
@@ -490,6 +494,8 @@ async function refreshJobs(){
 function updateMeta(){ /* 由 pollDetail 统一刷新，列表轮询不再重复请求 */ }
 function selectJob(id){
   CUR=id; evNext=0; resCache={}; resView='render'; curRes=null;
+  resEpoch=''; reviewAutoEpoch='';       // 换任务：上一次的尝试指纹与报告都不再适用
+  curJob=null; reviewLoadTk='';
   $('vwRender').classList.add('active'); $('vwSource').classList.remove('active');
   $('restool').style.display='none';
   $('asrLive').style.display='none';
@@ -537,6 +543,72 @@ async function pollDetail(){
     $('dReq').innerHTML=ex?`<b>本任务附加要求：</b>${esc(ex)}`:'';
     const isNotes=j.params?.mode==='notes';
     const isAudioNotes=isNotes&&j.params?.input_source==='audio';
+    const rv=j.review||null;
+    // 本次尝试的指纹：重试（attempt 变）/重新开始（started 变）→ 旧缓存与旧报告作废
+    const epoch=`${j.attempt||1}:${j.started||0}`;
+    // 同一 attempt 内报告也会被重写（先出初审、补丁后再覆盖），所以缓存键还要带
+    // 报告自身的签名：只按 attempt/started 会一直显示第一次拿到的那份。
+    const rvSig=rv?`${rv.generated_at||''}|${rv.state||''}|${rv.committed?1:0}|${rv.errors||0}|${rv.attempts||0}`:'';
+    const sig=`${epoch}@${rvSig}`;
+    let refreshReview=false;
+    if(sig!==resEpoch){
+      const attemptChanged=epoch!==resEpoch.split('@')[0];
+      resEpoch=sig;
+      if(attemptChanged) reviewAutoEpoch='';
+      // 报告签名变了 → 上一份缓存（尤其校验报告）不能再当这次的结论
+      resCache={};
+      const staleView=curRes&&curRes!=='transcript.txt'&&curRes!=='transcript.srt';
+      if(attemptChanged&&staleView){
+        curRes=null; $('resBox').className='res';
+        $('resBox').innerHTML='<div class="empty">等待本次任务的结果 …</div>';
+      }else if(staleView&&curRes==='content_review.md'){
+        // 用户正看着报告、报告又被重写了（初审 → 补丁后终审）：立刻重取，
+        // 不能让画面停在已经过时的旧正文上（旧请求的回包也会被新键挡掉）。
+        refreshReview=true;
+      }
+    }
+    // ⑥b 内容校验：只在讲义任务里显示；有报告就能看（成功/失败都一样），
+    // 但状态条一律按报告状态说明，绝不因为「有报告」就当成功
+    const showReview=isNotes&&!!(rv&&(rv.has_json||rv.has_markdown));
+    // 报告里的时间只到秒（且可能是别的时区写法），所以把本次开始时间也截到秒再比，
+    // 不设「宽容分钟」——宽容会让上一轮的报告看起来像本次的。
+    // rvPrev = 这份报告是上一轮留下的，四个状态都算（排队/运行中它就不是本次结论，
+    // 结束在 failed/cancelled 时更是）。
+    const rvPrev=rvIsPrev(j, rv);
+    const rtab=$('tab-content_review.md');
+    if(rtab){
+      rtab.style.display=showReview?'':'none';
+      rtab.disabled=showReview?false:true;
+      rtab.textContent=(rv&&rv.blocking&&!rvPrev)?'🔍 内容校验报告（有问题）':'🔍 内容校验报告';
+    }
+    const rbox=$('dReview');
+    curJob=j;
+    if(rbox){
+      // 讲义任务一律给卡片：没有报告也要如实说「未完成评审/待处理」，
+      // 否则新任务看起来像「已经检查过了」。
+      if(isNotes){
+        rbox.style.display='block';
+        renderReviewCard(j, rv, rvPrev);
+      }else{
+        rbox.style.display='none';
+      }
+    }
+    // 校验卡住时默认把报告摊开：失败原因写在报告里，不该让人自己去翻标签页。
+    // 只对「本次的、非旧报告」自动打开一次，且必须确实是 ⑥b 挡住了
+    // （正在跑校验/补丁，或任务已失败并停在 ⑥b），免得轮询把人手动切走的视图
+    // 抢回来，也免得把上一轮的结论推到人眼前。
+    const stepNow=String(j.pipeline_step||'');
+    const inReview=stepNow.startsWith('6b/7');
+    const errText=String(j.error||'');
+    const reviewErr=j.status==='error'&&(inReview||errText.includes('内容校验')||
+      errText.includes('局部纠错'));
+    const reviewBlocked=!!(rv&&rv.blocking&&!rv.stale&&!rvPrev&&showReview&&rtab);
+    if(reviewBlocked&&(inReview||reviewErr)&&reviewAutoEpoch!==epoch){
+      reviewAutoEpoch=epoch;
+      if(!curRes||curRes==='content_review.md') showRes('content_review.md',rtab);
+    }else if(refreshReview&&curRes==='content_review.md'){
+      ensureRes('content_review.md');     // 报告被重写：按新键重取，旧正文不留在屏上
+    }
     let dmeta=isAudioNotes?'仅语音讲义':(isNotes?'完整讲义':'仅语音');
     if(j.started) dmeta+=' · 开始 '+fmtTime(j.started);
     let dur=null;
@@ -551,6 +623,9 @@ async function pollDetail(){
     $('btnResume').textContent=j.status!=='done'?'↻ 从断点继续':
       (isNotes?'↻ 重新总结（可调整要求）':'↻ 生成仅语音讲义');
     for(const [n,ok] of Object.entries(j.files||{})){
+      // 报告标签页由上面的 showReview 统一决定（JSON/Markdown 有一份就能看），
+      // 否则只有 JSON 的旧任务会被这一行按 Markdown 缺失置灰
+      if(n==='content_review.md'||n==='content_review.json') continue;
       const b=$('tab-'+n);
       if(b){
         b.disabled=!ok;
@@ -574,7 +649,11 @@ async function pollDetail(){
       }
     }
     const readerBtn=(isNotes&&j.files?.['notes.pdf'])?`<a href="/reader.html?job=${encodeURIComponent(j.id)}" target="_blank"><button>🎬 视频-讲义联动</button></a>`:'';
-    $('dlRow').innerHTML=readerBtn+Object.entries(j.files||{}).filter(([n,ok])=>ok&&n!=='transcript.json'&&n!=='audio.wav')
+    // 校验报告的 JSON/Markdown 下载只在报告区里给一次（见 renderReviewReport），
+    // 这里排除掉，免得同一份报告出现两套入口。
+    $('dlRow').innerHTML=readerBtn+Object.entries(j.files||{})
+      .filter(([n,ok])=>ok&&n!=='transcript.json'&&n!=='audio.wav'&&
+        n!=='content_review.json'&&n!=='content_review.md')
       .map(([n])=>`<a href="/api/jobs/${j.id}/file?name=${n}" download><button>⬇ ${n}</button></a>`).join('');
   }catch(e){}
   if(CUR===jobId) pollT=setTimeout(pollDetail,800);
@@ -583,7 +662,10 @@ function openResultFile(name){
   if(!CUR) return;
   window.open('/api/jobs/'+encodeURIComponent(CUR)+'/file?name='+encodeURIComponent(name),'_blank');
 }
-function ck(name, html=false){ return (CUR||'none')+'|'+(html?'html:':'')+name; }
+function ck(name, html=false){
+  // 缓存键带上本次尝试的指纹：同一个任务重试/重跑后不会命中上一轮的旧内容
+  return (CUR||'none')+'@'+resEpoch+'|'+(html?'html:':'')+name;
+}
 function showRes(name,btn){
   document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('active'));
   btn.classList.add('active');
@@ -592,6 +674,7 @@ function showRes(name,btn){
 }
 function ensureRes(name){
   if(!CUR) return;
+  if(name==='content_review.md'){ensureReviewRes();return}
   const htmlKey = (name==='summary.md' && resView==='render');
   const key = ck(name, htmlKey);
   if(resCache[key]!==undefined){renderRes(name);return}
@@ -625,6 +708,24 @@ async function copyMd(){
 }
 function renderRes(name){
   const box=$('resBox');
+  if(name==='content_review.md'){
+    // 校验报告：JSON 优先渲染结构化视图，坏/旧/缺失时退回 Markdown 原文
+    $('restool').style.display='none';
+    const doc=resCache[ck('content_review.json')];
+    const md=resCache[ck('content_review.md')];
+    if(doc===undefined&&md===undefined){ensureReviewRes();return}
+    box.className='res';
+    const files=(curJob&&curJob.files)||{};
+    const rvSum=(curJob&&curJob.review)||{};
+    const hasJson=files['content_review.json']!==false&&(rvSum.has_json!==false);
+    const hasMd=files['content_review.md']!==false&&(rvSum.has_markdown!==false);
+    const dl=[];
+    if(hasJson) dl.push(`<a href="/api/jobs/${encodeURIComponent(CUR)}/file?name=content_review.json" download><button type="button">⬇ 报告 JSON</button></a>`);
+    if(hasMd) dl.push(`<a href="/api/jobs/${encodeURIComponent(CUR)}/file?name=content_review.md" download><button type="button">⬇ 报告 Markdown</button></a>`);
+    box.innerHTML=renderReviewReport(doc||null, md||'', curJob||{}, rvSum||null)+
+      (dl.length?('<div class="rv-dl">'+dl.join('')+'</div>'):'');
+    return;
+  }
   if(name==='summary.md'){
     $('restool').style.display='flex';
     if(resView==='render'){
@@ -668,6 +769,467 @@ async function deleteJob(){
   if(!CUR||!confirm('删除任务及其所有输出文件？'))return;
   try{await api(`/api/jobs/${CUR}/delete`,{method:'POST'});CUR=null;$('detail').style.display='none';refreshJobs();toast('已删除')}
   catch(e){toast(e.message,false)}
+}
+
+/* ---------------- ⑥b 内容校验：状态卡 + 结构化报告 ----------------
+ * 数据来源只有两个既有接口：任务详情里的 review 摘要（卡片用）和
+ * content_review.json / content_review.md（报告用）。报告是模型产物，
+ * 一律 esc() 后进 DOM；解析不出来就退回 Markdown 原文，绝不当 HTML 执行。
+ */
+// 与后端 REVIEW_STATE_LABEL 对齐：只用于报告本身缺 label 时兜底文案
+const RV_STATE_TEXT={
+  pass:'校验通过（未发现共识问题）', reused:'复用已通过的校验报告',
+  patched:'已局部纠错，复查通过后提交', errors:'仍有共识问题（未通过校验）',
+  errors_after_patch:'局部纠错后仍有共识问题', errors_no_rewrite:'只出报告，未自动改稿',
+  patch_refused:'局部纠错被拒，讲义原稿未改动', patch_failed:'局部纠错未能完成',
+  unverified:'未完成模型评审', unverified_after_patch:'补丁后复查未完成',
+  unavailable:'评审端点不可用', partial:'评审不完整', not_reviewed:'未做模型评审',
+  failed:'内容校验自身失败', no_notes:'没有可校验的讲义', missing:'本次没有校验报告',
+  unreadable:'校验报告不可读', stale:'旧校验报告（与当前讲义不一致）',
+  skipped:'本次未执行内容校验'
+};
+const RV_BLOCKING=new Set(['errors','errors_after_patch','errors_no_rewrite',
+  'patch_refused','patch_failed','unverified_after_patch','failed']);
+const RV_UNCOVERED=new Set(['not_reviewed','unavailable','partial','unverified',
+  'unverified_after_patch']);
+const RV_CAT_LABEL={
+  formula_error:'公式算错/变形错误', derivation_gap:'推导跳步', definition_error:'定义写错',
+  condition_error:'条件缺失/写错', conclusion_error:'结论写错', notation_error:'记号不一致',
+  citation_error:'引用/来源不符', typo:'笔误', logic_error:'逻辑错误'
+};
+
+function rvArr(v){return Array.isArray(v)?v:[]}
+function rvObj(v){return v&&typeof v==='object'&&!Array.isArray(v)?v:{}}
+function rvNum(v){const n=Number(v);return Number.isFinite(n)?n:0}
+function rvTxt(v){return typeof v==='string'?v:(v==null?'':String(v))}
+function rvLine(a,b){
+  const s=rvNum(a), e=rvNum(b)||s;
+  if(!s) return '';
+  return s===e?('第 '+s+' 行'):('第 '+s+'–'+e+' 行');
+}
+function rvCatLabel(it){
+  const raw=rvTxt(it.category_label)||rvTxt(it.category);
+  return RV_CAT_LABEL[rvTxt(it.category)]||raw||'未分类';
+}
+// 后端把 patch_refused / patch_failed 等都归成 state=failed（label 一律「内容校验自身失败」）；
+// 报告里的 commit_reason 更具体，有就用它，免得把「补丁被拒」说成「校验自己崩了」。
+function rvStateText(rv, st){
+  const reason=rvTxt(rv&&rv.reason);
+  if(st==='failed'&&reason) return '内容校验未通过：'+reason;
+  return RV_STATE_TEXT[st]||rvTxt(rv&&rv.label)||'未完成评审';
+}
+// 状态标签只放一句话，长原因交给下面的说明行
+function rvClip(text, n){
+  const t=rvTxt(text).replace(/\s+/g,' ').trim();
+  if(!t) return '';
+  if(t.length<=n) return t;
+  const cut=t.slice(0,n);
+  const stop=Math.max(cut.lastIndexOf('：'), cut.lastIndexOf('，'), cut.lastIndexOf('；'), cut.lastIndexOf('。'));
+  return (stop>=Math.max(6,Math.floor(n/3))?cut.slice(0,stop):cut)+'…';
+}
+// 报告是不是上一轮留下的（与 pollDetail 共用同一判据，避免两处口径漂移）
+function rvIsPrev(j, rv){
+  const ts=rv&&rv.generated_at?(Date.parse(rv.generated_at)||0):0;
+  const started=j&&j.started?Math.floor(j.started)*1000:0;
+  return !!(ts&&started&&ts<started);
+}
+
+/* ---- 卡片：四个阶段 + 一句结论 ---- */
+function rvStageModel(j, rv, prev){
+  const step=String((j&&j.pipeline_step)||'');
+  const num=parseInt(step,10)||0;
+  const isVerify=step.indexOf('6b/7 内容校验')===0;
+  const isPatch=step.indexOf('6b/7 局部纠错')===0;
+  const isCompile=step.indexOf('7/7')===0;
+  const running=j&&j.status==='running', queued=j&&j.status==='queued';
+  const isErr=j&&j.status==='error', cancelled=j&&j.status==='cancelled';
+  const done=j&&j.status==='done';
+  const hasPdf=!!(j&&j.files&&j.files['notes.pdf']);
+  const fresh=!!(rv&&!prev&&rv.state&&rv.state!=='missing'&&rv.state!=='unreadable');
+  const st=(rv&&rv.state)||'missing';
+  const blocked=!!(rv&&rv.blocking);
+  const uncovered=RV_UNCOVERED.has(st);
+  const writeDone=fresh||isVerify||isPatch||num>=7||done;
+  const s=(name,label,cls,note)=>({name,label,cls,note:note||''});
+
+  let write;
+  if(queued) write=s('写稿','待处理','wait');
+  else if(running&&num===6&&!isVerify&&!isPatch) write=s('写稿','进行中','run','正在逐节写稿');
+  else if(writeDone) write=s('写稿','已完成','done');
+  else if((isErr||cancelled)&&num>=6) write=s('写稿','已中断','bad');
+  else if(isErr||cancelled) write=s('写稿','未开始','muted');
+  else write=s('写稿',fresh?'已完成':'待处理',fresh?'done':'wait');
+
+  let verify;
+  if(running&&isVerify) verify=s('校验','进行中','run','正在分块独立评审');
+  else if(fresh&&(st==='pass'||st==='reused'||st==='patched')) verify=s('校验','已通过','done',rvStateText(rv,st));
+  else if(fresh&&RV_BLOCKING.has(st)) verify=s('校验','有共识问题','bad',rvStateText(rv,st));
+  else if(fresh&&uncovered) verify=s('校验','未完成评审','warn',rvStateText(rv,st));
+  else if(fresh&&st==='stale') verify=s('校验','报告已过期','warn');
+  else if(running&&(isPatch||isCompile)) verify=s('校验','已完成','done');
+  else if((isErr||cancelled)&&(isVerify||isPatch||isCompile)&&!fresh) verify=s('校验','未完成','bad','没跑出结论');
+  else if(prev) verify=s('校验','待处理','wait','上一轮的报告不算本次结论');
+  else if(queued) verify=s('校验','待处理','wait');
+  else if(running) verify=s('校验','待处理','wait');
+  else verify=s('校验','未完成评审','warn','本次没有结论');
+
+  let patch;
+  if(running&&isPatch) patch=s('局部修补','进行中','run','只改错误所在单元并复查');
+  else if(fresh&&rv.committed) patch=s('局部修补','已提交','done',
+    rv.scope==='changed_regions'
+      ?('复查仅覆盖改动区域 '+(rv.covered_lines||0)+'/'+(rv.lecture_lines||0)+' 行')
+      :'复查通过后写入 notes.tex');
+  else if(fresh&&(st==='patch_refused'||st==='patch_failed'||st==='errors_no_rewrite'))
+    patch=s('局部修补','未提交','bad',rvClip(rvTxt(rv.reason),34));
+  else if(fresh&&(st==='errors'||st==='errors_after_patch')) patch=s('局部修补','未提交','bad','源码保持原样');
+  else if(fresh&&(st==='pass'||st==='reused')) patch=s('局部修补','无需修补','muted');
+  // 上一轮的报告只能描述上一轮，不能冒充本次的修补结果
+  else if(prev&&rv&&rv.committed) patch=s('局部修补','上一轮已提交','muted');
+  else if(prev&&rv&&rv.blocking) patch=s('局部修补','上一轮未提交','wait');
+  else if(queued) patch=s('局部修补','待处理','wait');
+  else if(running&&isCompile) patch=s('局部修补','已完成','done');
+  else if((isErr||cancelled)&&isPatch){
+    // 停在「局部纠错」且报告说明了原因（多为补丁被拒/失败）：说「未提交」，别含糊成「中断」
+    patch=(fresh&&rvTxt(rv.reason))?s('局部修补','未提交','bad',rvTxt(rv.reason))
+      :s('局部修补','已中断','bad');
+  }
+  else if(isErr&&blocked) patch=s('局部修补','已阻断','bad');
+  else if(done&&!fresh) patch=s('局部修补','未进行','muted');
+  else patch=s('局部修补','待处理','wait');
+
+  let compile;
+  if(done&&hasPdf) compile=s('编译','已完成','done');
+  else if(running&&isCompile) compile=s('编译','进行中','run','正在本地编译 PDF');
+  else if((isErr||cancelled)&&isCompile) compile=s('编译','已失败','bad','见上方错误');
+  else if(blocked&&!prev) compile=s('编译','已阻断','bad','校验未通过，未进入编译');
+  else if(done&&!hasPdf) compile=s('编译','无 PDF','warn');
+  else compile=s('编译','待处理','wait');
+  return [write,verify,patch,compile];
+}
+
+function rvCardState(j, rv, prev){
+  const step=String((j&&j.pipeline_step)||'');
+  const st=(rv&&rv.state)||'missing';
+  if(prev) return {cls:'warn',text:'上一轮报告'};
+  if(j&&j.status==='queued') return {cls:'wait',text:'等待开始'};
+  if(j&&j.status==='running'&&step.indexOf('6b/7 内容校验')===0) return {cls:'run',text:'校验中'};
+  if(j&&j.status==='running'&&step.indexOf('6b/7 局部纠错')===0) return {cls:'run',text:'修补与复查中'};
+  if(rv&&rv.stale) return {cls:'warn',text:'报告与讲义不一致'};
+  if(rv&&rv.committed) return {cls:'ok',text:'已通过（修补已提交）'};
+  if(st==='pass'||st==='reused') return {cls:'ok',text:'已通过（无需修补）'};
+  if(st==='missing'&&rv&&rv.has_markdown) return {cls:'warn',text:'报告只有 Markdown'};
+  if(RV_BLOCKING.has(st)) return {cls:'bad',text:rvClip(rvStateText(rv, st), 30)};
+  if(RV_UNCOVERED.has(st)) return {cls:'warn',text:rvClip(rvStateText(rv, st), 30)};
+  if(st==='missing'||st==='unreadable'||st==='stale') return {cls:'warn',text:RV_STATE_TEXT[st]||'无报告'};
+  if(j&&j.status==='running') return {cls:'wait',text:'尚未开始校验'};
+  if(j&&(j.status==='error'||j.status==='cancelled')) return {cls:'warn',text:'未完成评审'};
+  return {cls:'wait',text:'待处理'};
+}
+
+function rvCardNote(j, rv, prev){
+  const st=(rv&&rv.state)||'missing';
+  if(prev) return '结果区显示的是上一轮留下的报告，本次任务还没出结论。';
+  if(rv&&rv.stale) return '报告与当前讲义不一致，不能当作本次结论；重试会重新校验。';
+  if(j&&j.status==='running'&&String(j.pipeline_step||'').indexOf('6b/7')===0)
+    return '校验期间进度条照常推进，结论以报告为准。';
+  if(rv&&rv.committed) return '已按报告做局部修补，复查只覆盖改动范围；其余部分仍是第一次评审的结论。';
+  // 长原因（补丁被拒 / 校验失败）放这里，卡片上只看得到短标签
+  if(RV_BLOCKING.has(st)) return rvTxt(rv&&rv.reason)||'校验未通过，编译被拦下；逐条问题与反例见「内容校验报告」。';
+  if(RV_UNCOVERED.has(st)) return '本次评审没有覆盖全文，不能算「已检查」。';
+  if(st==='pass'||st==='reused') return '全文分块评审未发现共识问题。';
+  if(st==='missing'||st==='unreadable') return '本次任务还没有可读的校验报告。';
+  return '';
+}
+
+function renderReviewCard(j, rv, prev){
+  const box=$('dReview');
+  if(!box) return;
+  const stage=rvCardState(j, rv, prev);
+  const steps=rvStageModel(j, rv, prev);
+  const st=$('dReviewState');
+  st.className='rc-state '+stage.cls;
+  st.textContent=stage.text;
+  const meta=[];
+  if(rv&&rv.generated_at&&!prev) meta.push('报告 '+(Date.parse(rv.generated_at)?fmtTime(Date.parse(rv.generated_at)/1000):rv.generated_at));
+  if(prev&&rv&&rv.generated_at) meta.push('上一轮报告 '+(Date.parse(rv.generated_at)?fmtTime(Date.parse(rv.generated_at)/1000):rv.generated_at));
+  if(rv&&rv.errors&&!prev) meta.push('共识问题 '+rv.errors+' 条');
+  if(rv&&rv.pending&&!prev) meta.push('待复核 '+rv.pending+' 条');
+  if(rv&&rv.committed&&rv.scope==='changed_regions')
+    meta.push('复查 '+(rv.covered_lines||0)+'/'+(rv.lecture_lines||0)+' 行');
+  $('dReviewMeta').textContent=meta.join(' · ');
+  $('dReviewSteps').innerHTML=steps.map(s=>
+    '<li class="rc-step '+s.cls+'"'+(s.note?' title="'+esc(s.note)+'"':'')+'>'+
+    '<span class="rc-k">'+esc(s.name)+'</span>'+
+    '<span class="rc-v">'+esc(s.label)+'</span>'+
+    (s.note?'<span class="rc-n">'+esc(rvClip(s.note, 34))+'</span>':'')+'</li>').join('');
+  const note=$('dReviewNote');
+  const txt=rvCardNote(j, rv, prev);
+  note.hidden=!txt; note.textContent=txt;
+}
+
+/* ---- 报告：JSON → 结构化视图，坏/旧/缺失 → Markdown 原文 ---- */
+function parseReviewJson(text){
+  if(!text) return null;
+  let doc;
+  try{doc=JSON.parse(text)}catch(e){return null}
+  if(!doc||typeof doc!=='object'||Array.isArray(doc)) return null;
+  // 只认像报告的对象；别的（旧格式/别的 JSON）一律退回 Markdown 原文
+  const keys=['status','confirmed_errors','pending','patch','coverage','attempts','report_version'];
+  return keys.some(k=>k in doc)?doc:null;
+}
+
+function rvIssueHtml(it, idx){
+  const o=rvObj(it);
+  const line=rvLine(o.tex_line, o.tex_line_end);
+  const quote=rvTxt(o.quote);
+  const reason=rvTxt(o.reason);
+  const counter=rvTxt(o.counterexample)||rvTxt(o.check);
+  const ev=rvObj(o.evidence);
+  const excerpt=rvTxt(ev.excerpt);
+  const section=[rvTxt(o.section), rvTxt(o.subsection)].filter((v,i,a)=>v&&a.indexOf(v)===i).join(' · ');
+  const conf=rvTxt(o.confidence);
+  const votes=rvNum(o.independent_votes)||rvNum(o.votes);
+  const more=[];
+  if(quote) more.push('<div class="rv-label">原文</div><div class="rv-quote">'+esc(quote)+'</div>');
+  if(counter) more.push('<div class="rv-label">'+(o.counterexample?'反例/核验':'核验')+'</div>'+
+    '<div class="rv-quote rv-counter">'+esc(counter)+'</div>');
+  if(excerpt) more.push('<div class="rv-label">来源证据</div><div class="rv-quote">'+
+    esc(excerpt)+(ev.clock?'（'+esc(rvTxt(ev.clock))+'）':'')+'</div>');
+  return '<div class="rv-item">'+
+    '<div class="rv-item-top"><span class="rv-cat">'+esc(rvCatLabel(o))+'</span>'+
+    (line?'<span class="rv-lines">'+esc(line)+'</span>':'')+
+    (section?'<span class="rv-sec-name">'+esc(section)+'</span>':'')+
+    (conf?'<span class="rv-conf">'+esc(conf==='high'?'高置信':conf==='low'?'低置信':conf)+'</span>':'')+
+    (votes>1?'<span class="rv-conf">'+votes+' 路一致</span>':'')+'</div>'+
+    (reason?'<p class="rv-reason">'+esc(reason)+'</p>':'')+
+    (more.length?'<details class="rv-more"><summary>原文与核验</summary>'+more.join('')+'</details>':'')+
+    '</div>';
+}
+
+function rvPatchHtml(p){
+  const o=rvObj(p);
+  const range=[rvNum(o.start),rvNum(o.end)].filter(Boolean);
+  const line=range.length?(range[0]===range[1]?('第 '+range[0]+' 行'):('第 '+range[0]+'–'+range[1]+' 行')):'';
+  const quote=rvTxt(o.quote), repl=rvTxt(o.replacement), why=rvTxt(o.why);
+  const body=[];
+  if(quote) body.push('<div class="rv-label">原文</div><div class="rv-quote">'+esc(quote)+'</div>');
+  if(repl) body.push('<div class="rv-label">改后</div><div class="rv-quote rv-new">'+esc(repl)+'</div>');
+  if(why) body.push('<div class="rv-label">为什么这么改</div><div class="rv-reason">'+esc(why)+'</div>');
+  return '<div class="rv-item"><div class="rv-item-top">'+
+    (line?'<span class="rv-lines">'+esc(line)+'</span>':'')+
+    (o.kind?'<span class="rv-sec-name">'+esc(rvTxt(o.kind))+'</span>':'')+
+    '</div>'+
+    (body.length?'<details class="rv-more"><summary>改动内容</summary>'+body.join('')+'</details>':'')+'</div>';
+}
+
+function rvRegionsText(regions){
+  return rvArr(regions).map(r=>{
+    const a=rvNum(rvObj(r).start), b=rvNum(rvObj(r).end)||a;
+    return a?(a===b?String(a):(a+'–'+b)):'';
+  }).filter(Boolean).join(' / ');
+}
+
+function renderReviewReport(doc, md, j, rv){
+  const prev=rvIsPrev(j, rv);
+  const stale=!!(rv&&rv.stale);
+  const banner=[];
+  if(prev) banner.push('这是上一轮留下的报告，本次任务还没出结论。');
+  if(stale) banner.push('报告与当前讲义不一致，不能当作本次结论。');
+  const head=banner.length?'<div class="rv-banner">'+banner.map(esc).join(' ')+'</div>':'';
+  if(!doc){
+    if(md) return '<div class="rv">'+head+
+      '<div class="rv-note">没有可用的结构化 JSON（旧格式、缺失或解析失败），以下是原始 Markdown 报告。</div>'+
+      '<pre class="rv-raw">'+esc(md)+'</pre></div>';
+    return '<div class="rv">'+head+'<div class="empty">该任务还没有内容校验报告</div></div>';
+  }
+  const status=rvTxt(doc.status);
+  const patch=rvObj(doc.patch);
+  const committed=patch.committed===true;
+  const performed=patch.performed===true;
+  const applied=rvArr(patch.applied);
+  const refused=rvArr(patch.refused);
+  const confirmed=rvArr(doc.confirmed_errors);
+  const pending=rvArr(doc.pending);
+  const coverage=rvObj(doc.coverage);
+  const scope=rvObj(patch.re_review&&patch.re_review.scope) ;
+  const covScope=rvObj(coverage.scope);
+  const reStatus=rvTxt(rvObj(patch.re_review).status);
+  const notCovered=rvArr(coverage.not_covered);
+  const attempts=rvArr(doc.attempts);
+  const blocks=rvObj(coverage.blocks);
+  // 复查范围以补丁后的 re_review 为准，旧报告退回 coverage.scope；
+  // 行数一律从 scope 读，不再用 blocks 的全文行数冒充复查范围。
+  const scopeKind=rvTxt(scope.kind)||rvTxt(covScope.kind);
+  const changedOnly=scopeKind==='changed_regions';
+  const scRegions=rvArr(scope.regions).length?rvArr(scope.regions):rvArr(covScope.regions);
+  const scCovered=rvNum(scope.covered_lines)||rvNum(covScope.covered_lines);
+  const scLecture=rvNum(scope.lecture_lines)||rvNum(covScope.lecture_lines);
+  // 报告自称 pass，但评审没跑完整（有分块没评完/评审端点异常）→ 不能算通过
+  const reviewStatus=rvTxt(rvObj(coverage.review).status);
+  const incomplete=!!((reviewStatus&&reviewStatus!=='ok')||rvNum(blocks.failed)>0);
+
+  // 标题：先看补丁，再看评审状态；未覆盖绝不写成「通过」
+  let cls='warn', title=RV_STATE_TEXT[status]||'状态未记录';
+  if(status==='pass'||status==='reused'){
+    if(incomplete){cls='warn';title='校验未覆盖全文（不能算通过）'}
+    else if(committed){cls='ok';title='已通过（局部修补已提交）'}
+    else{cls='ok';title='已通过（无需修补）'}
+  }else if(RV_BLOCKING.has(status)||status==='errors'){
+    cls='bad'; title=RV_STATE_TEXT[status]||'仍有共识问题';
+  }else if(RV_UNCOVERED.has(status)){
+    cls='warn'; title=RV_STATE_TEXT[status]||'未完成评审';
+  }
+  // 补丁结论单独一行，不被总状态盖住：被拒/未提交必须说清楚
+  let patchFlag='', patchCls='muted';
+  if(committed){patchFlag='已提交（补丁已写入 notes.tex）';patchCls='ok'}
+  else if(performed){patchFlag='未提交：'+(rvTxt(patch.commit_reason)||'复查未通过');patchCls='bad'}
+  else if(applied.length||refused.length||rvTxt(patch.reason)||rvTxt(patch.commit_reason)){
+    const why=[rvTxt(patch.commit_reason), rvTxt(patch.reason)]
+      .filter((t,i,a)=>t&&a.indexOf(t)===i).join('；')||
+      ((refused.length?refused.length+' 处无法安全修补':'补丁未落盘'));
+    patchFlag='未提交：'+why; patchCls='bad';
+  }else if(RV_BLOCKING.has(status)||status==='errors'){
+    // 首审报告通常在「局部纠错」之前写出，里面还没有修补记录：如实说没有，不替它下结论
+    patchFlag='未修补：报告里没有修补结果'; patchCls='bad';
+  }else{patchFlag='本轮未做局部修补';patchCls='muted'}
+
+  const kv=[];
+  // 覆盖/复查范围只在这里说一次（行数一律取 scope），「复查范围」小节只列行段，
+  // 同页不重复同一句结论。
+  if(changedOnly){
+    const chunks=rvNum(blocks.total)?('分块 '+rvNum(blocks.reviewed)+'/'+rvNum(blocks.total)+' 块'+
+      (rvNum(blocks.failed)?('，'+rvNum(blocks.failed)+' 块没评完'):'')+'，'):'';
+    kv.push(['复查覆盖','改动区域'+chunks+'讲义 '+scCovered+'/'+scLecture+' 行']);
+    kv.push(['复查范围','仅改动区域，不是全文复查']);
+    if(reStatus) kv.push(['复查结果',reStatus==='pass'?'复查通过':RV_STATE_TEXT[reStatus]||reStatus]);
+  }else{
+    if(rvNum(blocks.total)) kv.push(['评审覆盖','全文分块 '+rvNum(blocks.reviewed)+'/'+rvNum(blocks.total)+' 块'+
+      (rvNum(blocks.failed)?('，'+rvNum(blocks.failed)+' 块没评完'):'')+
+      (rvNum(blocks.lecture_lines)?('，讲义 '+rvNum(blocks.lecture_lines)+' 行'):'')]);
+    if(reStatus) kv.push(['复查结果',reStatus==='pass'?'复查通过':RV_STATE_TEXT[reStatus]||reStatus]);
+  }
+  if(incomplete&&reviewStatus&&reviewStatus!=='ok')
+    kv.push(['评审完整度','评审端点状态 '+reviewStatus+'，本轮没评完']);
+  if(rvNum(doc.attempt_count)) kv.push(['评审次数',rvNum(doc.attempt_count)+' 次'+
+    (rvNum(doc.pending_truncated)?('（另有 '+rvNum(doc.pending_truncated)+' 条待复核未列出）'):'')]);
+  if(rvObj(coverage.evidence).available===false) kv.push(['来源证据','无 fuse.json：只能按正文自检，来源一致性未覆盖']);
+  if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
+  if(rvTxt(doc.generated_at)) kv.push(['报告时间',rvTxt(doc.generated_at)]);
+
+  const sum='<div class="rv-sum '+cls+'">'+
+    '<div class="rv-sum-main"><span class="rv-sum-title">'+esc(title)+'</span>'+
+    '<span class="rv-flag '+patchCls+'">'+esc(patchFlag)+'</span></div>'+
+    (kv.length?'<div class="rv-kv">'+kv.map(([k,v])=>
+      '<span class="rv-k">'+esc(k)+'</span><span class="rv-v">'+esc(v)+'</span>').join('')+'</div>':'')+
+    '</div>';
+
+  // 问题：本轮已修补时，顶层 confirmed_errors 会空 —— 原始问题在 attempts 快照里。
+  // 快照优先取「全文评审」那一轮（full_document / 旧版没有 scope）：改动区域的复查
+  // 快照只覆盖改动行，代表不了初审结论。措辞只在真的提交后说「已修补」。
+  const patched=!!(applied.length||committed||performed||refused.length);
+  let issues=confirmed, issuesNote='';
+  if(!issues.length&&(patched||status==='pass'||status==='patched')){
+    const isFull=a=>{const k=rvTxt(rvObj(rvObj(a).scope).kind);return !k||k==='full_document'};
+    const withErrs=a=>rvArr(rvObj(a).confirmed_errors).length>0;
+    let pick=null;
+    for(let i=attempts.length-1;i>=0;i--) if(withErrs(attempts[i])&&isFull(attempts[i])){pick=attempts[i];break}
+    if(!pick) for(let i=attempts.length-1;i>=0;i--) if(withErrs(attempts[i])){pick=attempts[i];break}
+    if(pick){
+      const o=rvObj(pick);
+      issues=rvArr(o.confirmed_errors);
+      issuesNote=(committed?'已修补的原始问题':'初审确认的问题')+
+        '（第 '+(rvNum(o.attempt)||1)+' 次评审快照）';
+    }
+  }
+  // 报告说「有问题」却没列出条目时不能写成「没有问题」——只能说报告里没写
+  const issueEmpty=(RV_BLOCKING.has(status)||status==='errors')
+    ? '报告判定未通过，但没有列出具体问题；原因见上面的状态与原始 Markdown 报告。'
+    : (incomplete?'本轮没有列出共识问题；但评审没覆盖全文，不能据此认为没问题。'
+      : '没有确认的共识问题。');
+  const issueSec='<section class="rv-sec"><h4>共识问题 <span class="rv-count">'+
+    issues.length+' 条</span></h4>'+
+    (issuesNote?'<p class="rv-sub">'+esc(issuesNote)+'</p>':'')+
+    (issues.length?issues.map(rvIssueHtml).join(''):
+      '<p class="rv-empty">'+esc(issueEmpty)+'</p>')+'</section>';
+
+  // 待复核：单独折叠，不与「确认错误」混在一起
+  const pendingSec=pending.length?'<details class="rv-sec"><summary>待复核 <span class="rv-count">'+
+    pending.length+' 条</span></summary>'+
+    '<p class="rv-sub">评审没形成共识，只作线索；不会自动改稿。</p>'+
+    pending.map(rvIssueHtml).join('')+'</details>':'';
+
+  // 补丁：只列真正写进去的改动与拒绝原因
+  const patchLines=[];
+  if(applied.length) patchLines.push('<div class="rv-sub">共 '+applied.length+' 处改动</div>'+
+    applied.map(rvPatchHtml).join(''));
+  if(refused.length) patchLines.push('<div class="rv-label">未采纳</div>'+
+    refused.map(r=>{const o=rvObj(r);
+      const line=rvLine(o.tex_line,(rvArr(o.range).length?rvObj(o.range).end:o.tex_line));
+      const rng=rvArr(o.range).length?('第 '+rvArr(o.range).join('–')+' 行'):line;
+      return '<div class="rv-item"><div class="rv-item-top">'+
+        (rng?'<span class="rv-lines">'+esc(rng)+'</span>':'')+'</div>'+
+        '<p class="rv-reason">'+esc(rvTxt(o.reason)||'未说明原因')+'</p></div>'}).join(''));
+  const patchSec=(patchLines.length||rvTxt(patch.commit_reason))?
+    '<section class="rv-sec"><h4>局部修补</h4>'+
+    '<p class="rv-flag-line '+patchCls+'">'+esc(patchFlag)+'</p>'+
+    patchLines.join('')+'</section>':'';
+
+  // 复查范围：结论与行数已在摘要里说过，这里只列行段，同页不再重复整句。
+  const regions=rvRegionsText(scRegions);
+  // 复查范围只在真的做过复查时单独成节：首审（coverage.scope=full_document、没有
+  // patch.re_review）范围已经写在「评审覆盖」摘要里，再来一节「全文分块复查」是重复。
+  const hasReReview=Object.keys(rvObj(patch.re_review)).length>0;
+  const scopeSec=(changedOnly||hasReReview)?
+    '<section class="rv-sec"><h4>复查范围</h4>'+
+    (changedOnly
+      ?(regions?'<p class="rv-line rv-mono">覆盖行段：'+esc(regions)+'</p>'
+        :'<p class="rv-line">报告没有记录具体改动行段。</p>')
+      :('<p class="rv-line">全文分块复查'+
+        ((scLecture||rvNum(blocks.lecture_lines))?('（'+(scLecture||rvNum(blocks.lecture_lines))+' 行）'):'')+'</p>'+
+        (regions?'<p class="rv-line rv-mono">覆盖行段：'+esc(regions)+'</p>':'')))+
+    '</section>':'';
+
+  const notCoveredSec=notCovered.length?
+    '<details class="rv-sec"><summary>未覆盖说明 <span class="rv-count">'+
+    notCovered.length+' 条</span></summary><ul class="rv-list">'+
+    notCovered.map(t=>'<li>'+esc(rvTxt(t))+'</li>').join('')+'</ul></details>':'';
+
+  const history=attempts.length?'<details class="rv-sec"><summary>评审历史 <span class="rv-count">'+
+    attempts.length+' 次</span></summary><ul class="rv-list">'+
+    attempts.map(a=>{const o=rvObj(a);
+      const bits=[rvTxt(o.when)||'—', RV_STATE_TEXT[rvTxt(o.status)]||rvTxt(o.status)||'—',
+        rvTxt(o.scope)==='changed_regions'?'仅复查改动区域':'全文评审',
+        '问题 '+rvArr(o.confirmed_errors).length+' 条'];
+      return '<li>第 '+rvNum(o.attempt)+' 次：'+esc(bits.join(' · '))+'</li>'}).join('')+
+    '</ul></details>':'';
+
+  const rawMd=md?'<details class="rv-sec"><summary>原始 Markdown 报告（逐字）</summary>'+
+    '<pre class="rv-raw">'+esc(md)+'</pre></details>':'';
+  return '<div class="rv">'+head+sum+issueSec+pendingSec+patchSec+scopeSec+
+    notCoveredSec+history+rawMd+'</div>';
+}
+
+/* ---- 报告取数：JSON + Markdown 一起拿，只渲染当前任务/当前标签页 ---- */
+let reviewLoadTk='';
+function ensureReviewRes(){
+  if(!CUR) return;
+  const jKey=ck('content_review.json'), mKey=ck('content_review.md');
+  const box=$('resBox');
+  $('restool').style.display='none';
+  if(resCache[jKey]!==undefined||resCache[mKey]!==undefined){renderRes('content_review.md');return}
+  box.className='res';
+  box.innerHTML='<div class="empty">加载校验报告 …</div>';
+  const tk=(reviewLoadTk=CUR+'@'+resEpoch), jid=CUR;
+  Promise.allSettled([
+    api(`/api/jobs/${jid}/result?name=content_review.json`).then(r=>r.content),
+    api(`/api/jobs/${jid}/result?name=content_review.md`).then(r=>r.content)
+  ]).then(([js,md])=>{
+    if(reviewLoadTk!==tk||CUR!==jid) return;        // 换任务/重试：旧回包作废
+    resCache[jKey]=js.status==='fulfilled'?parseReviewJson(js.value):null;
+    resCache[mKey]=md.status==='fulfilled'?String(md.value||''):'';
+    if(curRes!=='content_review.md') return;        // 人已经切走：只入缓存，不抢视图
+    renderRes('content_review.md');
+  });
 }
 
 /* ---------------- boot ---------------- */

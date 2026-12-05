@@ -4,7 +4,8 @@
 # 用法：./run.sh <工作目录> <视频文件名> [--audio-only]
 # 例子：./run.sh data/1 1.mp4
 #
-# SKIP 逗号分隔跳步（1-8，其中 6 已并入 5），例如 SKIP=1,3；
+# SKIP 逗号分隔跳步（1-9，其中 6 已并入 5），例如 SKIP=1,3；
+#   9 = ⑥b 内容校验（在 ⑥ 写稿与 ⑦ 编译之间；仅供调试，正常断点也会自动补跑）；
 # START_LLM=1 自动拉起 llama-server（⑤/⑥需要时）；
 # KEEP_LLM=1 跑完不关（连续实验时留着，省十几秒加载）。
 # REFINE 默认 1：在 ④ 后跑 ⑤ OCR×ASR 互证（同时把 ④ 的图按 ASR 时间并进 fuse.json），
@@ -16,6 +17,14 @@
 #
 # ASR 使用独立 venv 的 Qwen3-ASR + ForcedAligner。启用 API OCR 时，
 # 先用板书辅助转写，再用转写完善板书识别。
+#
+# ⑥b 内容校验（SKIP=9 可关）：notes.tex（+ fuse.json）→ content_review.json。
+#   确认错误 → **只对错误所在的最小单元打局部补丁**（不重写全文），补丁写进
+#   暂存副本 notes.patch.tex，只复查「改动行 ± 同节上下文」，复查通过才由
+#   Python 原子替换到 notes.tex；任一环节不成立就整份放弃，正式 TeX 与旧 PDF
+#   都保持原样，非 0 退出。暂存文件归 Python 所有，本脚本不读也不复制它们。
+#   CONTENT_REVIEW=0 降级：仍然检查并出报告，但不阻断编译（报告里照样记录）；
+#   CONTENT_PATCH=0：只报告，连局部补丁也不打（等价于旧的只报告模式）。
 set -euo pipefail
 
 # ─────────────────────────────────────────────── llama-server 生命周期
@@ -519,19 +528,25 @@ if [[ "${REFINE:-1}" == "1" ]] && ! skip 5; then
 fi
 
 # ── ⑥ JSON to TeX：fuse.json → notes.tex（调用 API；带可点击时间戳）────
+# 参数在这里定好：⑥b 的「按报告重写」要复用同一套端点/模型/预算，只重跑写稿。
+TEX_ARGS=()
+if [[ "$TEX_BACKEND" == "api" ]]; then
+  if [[ -z "${TIER2_API:-}" ]]; then
+    # 没单独指定写稿端点：与 ③ OCR / ⑤ 互证共用 api_config.json（密钥不上命令行）
+    TEX_ARGS+=(--api shared --max-tokens "${TIER2_MAX_TOKENS:-8192}")
+    [[ -n "${TIER2_MODEL:-}" ]] && TEX_ARGS+=(--model "$TIER2_MODEL")
+  else
+    TEX_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
+               --max-tokens "${TIER2_MAX_TOKENS:-8192}")
+    [[ -n "${TIER2_API_KEY:-}" ]] && TEX_ARGS+=(--api-key "$TIER2_API_KEY")
+  fi
+fi
 if ! skip 7; then
   say "6/7 JSON to TeX（$TEX_BACKEND：通读分节 → 逐节写稿）"
-  TEX_ARGS=()
   if [[ "$TEX_BACKEND" == "api" ]]; then
     if [[ -z "${TIER2_API:-}" ]]; then
-      # 没单独指定写稿端点：与 ③ OCR / ⑤ 互证共用 api_config.json（密钥不上命令行）
-      TEX_ARGS+=(--api shared --max-tokens "${TIER2_MAX_TOKENS:-8192}")
-      [[ -n "${TIER2_MODEL:-}" ]] && TEX_ARGS+=(--model "$TIER2_MODEL")
       echo "  ⑥ 走云端：共用 api_config.json${TIER2_MODEL:+ / $TIER2_MODEL}"
     else
-      TEX_ARGS+=(--api "$TIER2_API" --model "${TIER2_MODEL:-GLM-4.6}"
-                 --max-tokens "${TIER2_MAX_TOKENS:-8192}")
-      [[ -n "${TIER2_API_KEY:-}" ]] && TEX_ARGS+=(--api-key "$TIER2_API_KEY")
       echo "  ⑥ 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
     fi
   else
@@ -549,6 +564,236 @@ if ! skip 7; then
         exit 1
       }
   tail -6 "$V/logs/json_to_tex.log"
+fi
+
+# ── ⑥b 内容校验（写稿之后、编译之前）──────────────────────────────────
+# 只读评审 notes.tex：按真实行号切块，交给 steps/06b_content_review 的多路独立
+# 评审（默认 decompose-then-judge + 两次互不可见的 judge），产出
+# content_review.json/.md。判定**只看项级证据**：同一条真实行、同一段逐字引文、
+# 同一问题类别被 ≥2 条独立评审同时指出且都给了可复核依据，才算「共识通过的可
+# 重写问题」；分数只作参考，永远不单独触发报错。
+# 有共识问题时：**不再重写全文**，而是只对错误所在的最小单元（行间公式整块 /
+# 段落）打补丁 —— 同节前提与相邻推导只作只读上下文。补丁先落在
+# notes.patch.tex，**只复查改动区域+上下文**，通过后才原子替换 notes.tex；
+# 任何一步不通过（范围越界/引文不符/有被拒补丁/复查未过）都保留原 TeX 与旧 PDF，
+# 非 0 退出。CONTENT_PATCH=0 退回「只报告，不改稿」。
+# SKIP=9 跳过；CONTENT_REVIEW=0 降级为「照常出报告，但不阻断编译」。
+# CONTENT_REVIEW_NO_MODEL=1 离线：只出报告（状态 not_reviewed），不算「已检查」，
+# 按既有约定不阻断编译；端点连不上同理（状态 unavailable），绝不冒充通过。
+# ⚠️ 断点续跑（SKIP=…,7 只编译）也要过校验：报告不存在、状态不是 pass、或者
+#    评审配置/覆盖范围与本次不一致时照样重跑，绝不因为「TeX 已存在」就跳过。
+REVIEW_STATE="skipped"
+
+# 端点/模型/预算/评审配置只在这里拼一次：run（真评审）与 query（查报告/查指纹）
+# 共用同一份参数。两边各写一份迟早会漂移（比如只给其中一边加超时、或者查指纹
+# 时漏了 --aggregate，缓存就会把不匹配的旧报告当「可复用」）。
+# 密钥**不进 argv**：评审端自己读 TIER2_API_KEY 环境变量（--api-key 仍保留给
+# 直接调 CLI 的场景），这样 `ps` 里看不到 key。
+review_common_args() {                 # 把公共参数写进全局数组 REVIEW_COMMON
+  REVIEW_COMMON=()
+  if [[ "${CONTENT_REVIEW_NO_MODEL:-0}" == "1" ]]; then
+    REVIEW_COMMON+=(--skip-model)      # 离线：不调模型，只出报告
+  elif [[ "$TEX_BACKEND" == "api" ]]; then
+    # 与 ⑥ 同一端点/模型；评审自己的 prompt 与多路调用在内核里
+    if [[ -z "${TIER2_API:-}" ]]; then
+      REVIEW_COMMON+=(--api shared)
+    else
+      REVIEW_COMMON+=(--api "$TIER2_API")
+    fi
+    # 评审模型默认跟随 ⑥，可用 CONTENT_REVIEW_MODEL 单独覆盖
+    [[ -n "${CONTENT_REVIEW_MODEL:-${TIER2_MODEL:-}}" ]] && \
+      REVIEW_COMMON+=(--model "${CONTENT_REVIEW_MODEL:-$TIER2_MODEL}")
+  else
+    REVIEW_COMMON+=(--api "http://127.0.0.1:8080/v1"
+                    --model "${CONTENT_REVIEW_MODEL:-${TIER2_MODEL:-qwen3-8b}}")
+  fi
+  # 评审配置：工作流/轮数/聚合方式（改了就换指纹，旧报告不再复用）
+  [[ -n "${CONTENT_REVIEW_WORKFLOW:-}" ]] && \
+    REVIEW_COMMON+=(--workflow "$CONTENT_REVIEW_WORKFLOW")
+  [[ -n "${CONTENT_REVIEW_RUNS:-}" ]] && \
+    REVIEW_COMMON+=(--runs "$CONTENT_REVIEW_RUNS")
+  [[ -n "${CONTENT_REVIEW_AGGREGATE:-}" ]] && \
+    REVIEW_COMMON+=(--aggregate "$CONTENT_REVIEW_AGGREGATE")
+  # 预算：块大小一并进指纹，避免改了分块还去复用旧覆盖范围
+  [[ -n "${CONTENT_REVIEW_BLOCK_LINES:-}" ]] && \
+    REVIEW_COMMON+=(--block-lines "$CONTENT_REVIEW_BLOCK_LINES")
+  [[ -n "${CONTENT_REVIEW_BLOCK_CHARS:-}" ]] && \
+    REVIEW_COMMON+=(--block-chars "$CONTENT_REVIEW_BLOCK_CHARS")
+  [[ -n "${CONTENT_REVIEW_MAX_TOKENS:-}" ]] && \
+    REVIEW_COMMON+=(--review-max-tokens "$CONTENT_REVIEW_MAX_TOKENS")
+  [[ -n "${CONTENT_REVIEW_TIMEOUT:-}" ]] && \
+    REVIEW_COMMON+=(--review-timeout "$CONTENT_REVIEW_TIMEOUT")
+  # 多轮独立评审必须非零温度，否则同模型同提示会复用同一决定
+  [[ -n "${CONTENT_REVIEW_TEMPERATURE:-}" ]] && \
+    REVIEW_COMMON+=(--review-temperature "$CONTENT_REVIEW_TEMPERATURE")
+  return 0                         # 末尾的 [[ ]] 为假会让 set -e 直接退出
+}
+
+review_run() {                         # review_run <attempt> [额外参数…]
+  local attempt="$1"; shift
+  review_common_args
+  REVIEW_ARGS=("$V" --attempt "$attempt" "${REVIEW_COMMON[@]}" "$@")
+  [[ "${CONTENT_REVIEW:-1}" == "0" ]] && REVIEW_ARGS+=(--unblocked)
+  return 0
+}
+
+review_query() {                       # review_query <--check-report|--check-rewrite|--status-word>
+  local mode="$1"; shift
+  review_common_args
+  "$PY" -u "$S/06b_content_review/content_review.py" "$V" "$mode" "${REVIEW_COMMON[@]}"
+}
+
+review_current()  { review_query --check-report; }
+review_rewrite_ok() { review_query --check-rewrite; }
+review_status_word() { review_query --status-word; }
+
+if ! skip 9; then
+  if [[ ! -f "$V/notes.tex" ]]; then
+    if ! skip 7; then
+      echo "  ⚠️ 没有 notes.tex（⑥ 被跳过？）：校验无输入，已跳过" >&2
+    fi
+    REVIEW_STATE="no_notes"
+  elif skip 7 && review_current; then
+    # 只编译的断点：TeX、fuse、评审配置与「通过态」报告都对得上，才算检查已完成
+    REVIEW_STATE="reused"
+    echo "  复用已有校验报告：$V/content_review.json（notes.tex 与评审配置均未变）"
+  else
+    say "6/7 内容校验（分块多路独立评审）"
+    review_run 1
+    set +e
+    "$PY" -u "$S/06b_content_review/content_review.py" "${REVIEW_ARGS[@]}" \
+        > "$V/logs/content_review.log" 2>&1
+    REVIEW_RC=$?
+    set -e
+    tail -6 "$V/logs/content_review.log" || true
+    # 状态词由 Python 从报告里读（同一份规则，不在这里再判一次版本/哈希）
+    REVIEW_WORD="$(review_status_word 2>/dev/null || echo missing)"
+    case "$REVIEW_RC:$REVIEW_WORD" in
+      4:*)                       REVIEW_STATE="failed";;
+      2:*)                       REVIEW_STATE="failed";;
+      *:errors)                  REVIEW_STATE="errors";;
+      *:pass)                    REVIEW_STATE="pass";;
+      *:not_reviewed)            REVIEW_STATE="unverified";;
+      *:unavailable)             REVIEW_STATE="unavailable";;
+      *:partial)                 REVIEW_STATE="failed";;
+      *:stale|*:missing)         REVIEW_STATE="failed";;
+      *)                         REVIEW_STATE="failed";;
+    esac
+    case "$REVIEW_STATE" in
+      unverified)
+        if [[ "${CONTENT_REVIEW_NO_MODEL:-0}" == "1" ]]; then
+          echo "  ⚠️ CONTENT_REVIEW_NO_MODEL=1：只出报告未评审，本次不算「已检查」"
+        else
+          echo "  ⚠️ 本次未做模型评审：不算「已检查」（见报告 coverage.review）" >&2
+        fi
+        ;;
+      unavailable)
+        echo "  ⚠️ 评审端点不可用：本次不算「已检查」，按既有约定不阻断编译" >&2
+        echo "     原因见 $V/content_review.json 的 coverage.review" >&2
+        ;;
+      failed)
+        echo "  ⚠️ 内容校验未能完成（退出码 $REVIEW_RC / 状态 $REVIEW_WORD）；详见 $V/logs/content_review.log" >&2
+        ;;
+    esac
+
+    # 有共识通过的可重写问题 → **只对错误所在的最小单元打补丁**（不重写全文）
+    if [[ "$REVIEW_STATE" == "errors" ]]; then
+      echo "  ❌ 校验发现共识问题：报告 $V/content_review.json"
+      if [[ "${CONTENT_REWRITE:-1}" != "1" || "${CONTENT_PATCH:-1}" != "1" ]]; then
+        [[ "${CONTENT_PATCH:-1}" != "1" ]] && \
+          echo "  ⚠️ CONTENT_PATCH=0：只报告，不做局部纠错" >&2
+        REVIEW_STATE="errors_no_rewrite"
+      elif ! review_rewrite_ok; then
+        # 评审没完整跑完 / 报告不是当前版本：宁可不改，也不能拿半份结论改稿
+        echo "  ⚠️ 报告不满足自动改稿条件（评审不完整或版本不符）：只报告，不改稿" >&2
+        REVIEW_STATE="errors_no_rewrite"
+      else
+        say "6/7 按报告做局部纠错（只改错误所在的最小单元）"
+        review_common_args
+        # 补丁端点与评审共用；本地后端先确保服务在，否则连不上等于白跑
+        if [[ "$TEX_BACKEND" != "api" ]]; then
+          START_LLM=${START_LLM:-1}
+          _ensure_llm || echo "  ⚠️ 本地 llama-server 没起来：局部纠错可能失败" >&2
+        fi
+        set +e
+        "$PY" -u "$S/06b_content_review/content_review.py" "$V" --patch \
+            "${REVIEW_COMMON[@]}" > "$V/logs/content_patch.log" 2>&1
+        REVIEW_RC=$?
+        set -e
+        tail -8 "$V/logs/content_patch.log" || true
+        REVIEW_WORD="$(review_status_word 2>/dev/null || echo missing)"
+        case "$REVIEW_RC:$REVIEW_WORD" in
+          0:*)              REVIEW_STATE="patched";;
+          1:*|3:*)          REVIEW_STATE="errors_after_patch";;
+          5:*)              REVIEW_STATE="patch_refused";;
+          6:*)              REVIEW_STATE="unverified_after_patch";;
+          4:*|2:*)          REVIEW_STATE="patch_failed";;
+          *:errors)         REVIEW_STATE="errors_after_patch";;
+          *:pass)           REVIEW_STATE="patched";;
+          *:unavailable|*:not_reviewed|*:partial)
+                            REVIEW_STATE="unverified_after_patch";;
+          *)                REVIEW_STATE="patch_failed";;
+        esac
+        # 注意：这里**不做**任何「备份复制回正式稿」的动作。提交补丁是 Python 的
+        # 唯一职责（提交前核对原稿哈希 + 暂存文件哈希，原子替换），shell 一旦用
+        # notes.review0.tex 覆盖 notes.tex，就会绕过哈希保护、覆盖并发修改。
+        # 失败分支只清理由 Python 自己留下的东西；正式 TeX 与旧 PDF 原样保留。
+        if [[ "$REVIEW_STATE" != "patched" ]]; then
+          echo "  notes.tex 未被改动（局部补丁未提交）；旧 PDF 原样保留"
+        fi
+      fi
+    fi
+  fi
+  echo "  内容校验状态：$REVIEW_STATE（报告 $V/content_review.json）"
+
+  case "$REVIEW_STATE" in
+    errors|errors_after_patch|patch_refused|errors_no_rewrite)
+      [[ "$REVIEW_STATE" == "errors_no_rewrite" ]] && \
+        echo "  ⚠️ CONTENT_REWRITE=0 / CONTENT_PATCH=0：只报告，不自动改稿" >&2
+      if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
+        echo "  ⚠️ CONTENT_REVIEW=0：仍有共识问题，按降级策略继续编译（见报告）"
+      else
+        echo "❌ 讲义仍有共识通过的可重写问题：本次不编译新 PDF（旧 PDF 原样保留）" >&2
+        echo "   复核入口：$V/content_review.json / content_review.md（含每次尝试的定位与依据）" >&2
+        exit 1
+      fi
+      ;;
+    patch_failed)
+      if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
+        echo "  ⚠️ CONTENT_REVIEW=0：局部纠错自身失败，仍继续编译"
+      else
+        echo "❌ 局部纠错未能完成：无法确认本稿可编译（旧 PDF 原样保留）" >&2
+        echo "   排查：$V/logs/content_patch.log；报告 $V/content_review.json" >&2
+        exit 1
+      fi
+      ;;
+    failed)
+      if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
+        echo "  ⚠️ CONTENT_REVIEW=0：校验自身失败，仍继续编译"
+      else
+        echo "❌ 内容校验未能完成：无法确认本稿可编译（旧 PDF 原样保留）" >&2
+        echo "   排查：$V/logs/content_review.log；报告 $V/content_review.json" >&2
+        exit 1
+      fi
+      ;;
+    unverified_after_patch)
+      # 补丁复查没跑完（端点不可用/离线）：改动是否改对了无法确认 → 默认不覆盖旧
+      # PDF。注意**不**用备份把 notes.tex 复制回去：提交补丁只由 Python 在复查
+      # 通过后原子完成，这里没有「回滚」动作可做，正式 TeX 本来就没变。
+      if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
+        echo "  ⚠️ CONTENT_REVIEW=0：补丁复查未完成，按降级策略继续编译（见报告）"
+      else
+        echo "❌ 局部纠错后无法复查（状态 $REVIEW_STATE）：不覆盖旧 PDF（原样保留）" >&2
+        echo "   复核入口：$V/content_review.json（含改动范围与复查范围）" >&2
+        exit 1
+      fi
+      ;;
+    unverified|unavailable)
+      # 首次评审未完成（离线/端点不可用）：报告存在且如实标注，按既有「宽松」
+      # 约定不阻断编译，但状态绝不是 pass —— 下次续跑不会拿它当「已检查」跳过。
+      echo "  ⚠️ 本次未完成模型评审：报告已注明未覆盖，继续编译但不视为已检查" >&2
+      ;;
+  esac
 fi
 
 # ── ⑦ Text to PDF：本地编译，内容/格式零改动 ──────────────────────────

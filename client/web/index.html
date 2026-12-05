@@ -140,6 +140,15 @@
       <div class="stageinfo"><span id="dStage"></span><span id="dPct"></span></div>
     </div>
     <div class="errbox" id="dErr" style="display:none"></div>
+    <section class="review-card" id="dReview" style="display:none" aria-label="内容校验">
+      <div class="rc-head">
+        <h3 class="rc-title">内容校验</h3>
+        <span class="rc-state" id="dReviewState"></span>
+        <span class="rc-meta" id="dReviewMeta"></span>
+      </div>
+      <ol class="rc-steps" id="dReviewSteps"></ol>
+      <p class="rc-note" id="dReviewNote" hidden></p>
+    </section>
     <div class="reqbox" id="dReq" style="display:none"></div>
     <div id="asrLive"><span class="dot"></span><span class="speed" id="asrSpeed"></span><span class="last" id="asrText"></span></div>
     <div style="display:flex;gap:8px;margin:10px 0">
@@ -154,6 +163,7 @@
       <button id="tab-summary.tex" style="display:none" onclick="showRes('summary.tex',this)">🧾 总结 TeX</button>
       <button id="tab-notes.pdf" style="display:none" onclick="openResultFile('notes.pdf')">📄 讲义 PDF</button>
       <button id="tab-notes.tex" style="display:none" onclick="showRes('notes.tex',this)">🧾 讲义 TeX</button>
+      <button id="tab-content_review.md" style="display:none" onclick="showRes('content_review.md',this)">🔍 内容校验报告</button>
       <button id="tab-transcript.txt" onclick="showRes('transcript.txt',this)">📝 转写全文</button>
       <button id="tab-transcript.srt" onclick="showRes('transcript.srt',this)">🎬 字幕 SRT</button>
     </div>
