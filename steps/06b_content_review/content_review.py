@@ -1187,6 +1187,95 @@ def commit_partial_patches(prepared: dict, clean_applied: list[dict],
     return res
 
 
+def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dict],
+                           confirmed_errors: list[dict], complete) -> tuple[list[dict], list[dict], list[dict]]:
+    """对局部复查未通过的补丁做最多 1 轮带反馈的定向二次修补。
+
+    返回 ``(clean_patches, repaired_patches, still_rolled_back)``：
+    * ``clean_patches``：第一轮复查已干净的补丁；
+    * ``repaired_patches``：针对复查意见重新生成并通过结构校验的补丁（待二次复查）；
+    * ``still_rolled_back``：二次修补本身未通过校验、需回滚的记录。
+    """
+    err_list = [e for e in (confirmed_errors or [])
+                if isinstance(e, dict) and e.get("tex_line") is not None]
+    block_spans = []
+    for blk in focus_blocks or []:
+        lines = blk.get("lines") or []
+        if lines:
+            block_spans.append((int(lines[0]["line"]), int(lines[-1]["line"])))
+
+    clean: list[dict] = []
+    repaired: list[dict] = []
+    still_rolled: list[dict] = []
+    applied = list(prepared.get("applied") or [])
+    regions = list(prepared.get("regions") or [])
+
+    for idx, ap in enumerate(applied):
+        reg = regions[idx] if idx < len(regions) else {"start": ap["start"], "end": ap["end"]}
+        r_start, r_end = int(reg["start"]), int(reg["end"])
+        local_errs = []
+        matched = False
+        for b_start, b_end in block_spans:
+            if b_start <= r_end and b_end >= r_start:
+                matched = True
+                for e in err_list:
+                    if b_start <= int(e["tex_line"]) <= b_end:
+                        local_errs.append(e)
+        if not matched:
+            local_errs = [e for e in err_list if r_start <= int(e["tex_line"]) <= r_end]
+        if not local_errs:
+            clean.append(ap)
+            continue
+
+        # 针对局部复查反馈定向重修 1 次（基于原稿 quote，保证范围与字节对齐不变）
+        fb_lines = []
+        for n, e in enumerate(local_errs, 1):
+            fb_lines.append(
+                "%d. [%s] 理由：%s" % (n, e.get("category_label") or e.get("category") or "-",
+                                      str(e.get("reason") or "")[:300])
+            )
+            if e.get("check"):
+                fb_lines.append("   复核依据：%s" % str(e.get("check") or "")[:300])
+        user = "\n".join([
+            "你上一版局部补丁在局部复查中仍被指出以下遗留问题，请只修正这些遗留问题，"
+            "使本段推导逻辑自洽完整、一次通过复查。",
+            "",
+            "【原稿范围】start_line=%d, end_line=%d（必须与原稿逐字一致放进 quote）"
+            % (ap["start"], ap["end"]),
+            "【原稿逐字 quote】",
+            ap["quote"],
+            "",
+            "【上一版补丁（未通过复查）】",
+            ap["replacement"],
+            "",
+            "【局部复查指出的遗留问题】",
+            "\n".join(fb_lines),
+            "",
+            "【输出】只输出一个 JSON 对象：start_line/end_line/quote/replacement/why。",
+        ])
+        msgs = [{"role": "system", "content": LPATCH.PATCH_SYSTEM},
+                {"role": "user", "content": user}]
+        ctx = LPATCH._context(scan, ap["start"], ap["end"])
+        cand_stub = {
+            "start": ap["start"], "end": ap["end"], "quote": ap["quote"],
+            "errors": list(ap.get("errors") or []), "kind": ap.get("kind") or "paragraph",
+            "context_before": ctx["context_before"],
+            "context_after": ctx["context_after"],
+        }
+        try:
+            raw = complete(msgs)
+            fixed = LPATCH.validate(scan, cand_stub, LPATCH.parse(raw))
+            repaired.append(fixed)
+        except (LPATCH.PatchError, PGL.CallFailure, PGL.ModelFormatError, PGL.Unavailable) as exc:
+            still_rolled.append({
+                "range": [ap["start"], ap["end"]],
+                "errors": list(ap.get("errors") or []),
+                "why": ap.get("why") or "",
+                "reason": "二次修补未通过校验：%s" % _patch_failures(exc),
+            })
+    return clean, repaired, still_rolled
+
+
 def commit_patch(prepared: dict, notes_path: Path) -> dict:
     """局部复查通过后提交：先核对原稿哈希，再原子替换（中断也不会有半份稿）。"""
     if not prepared.get("performed") or not prepared.get("staged"):
@@ -1566,16 +1655,93 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
     commit = {"committed": False, "reason": "局部复查未通过：不提交补丁"}
     rolled_back: list[dict] = []
     partial_commit = False
+    repair_round = False
     if fresh:
         commit = commit_patch(prepared, notes_path)
     elif (result.get("review_status") == "ok"
           and report["status"] == "errors"
-          and len(prepared.get("applied") or []) > 1
           and bool(getattr(complete, "is_remote_http", False))):
-        # 按区局部提交：只落盘复查完全干净的补丁，回滚仍有错的区域（报告仍保持 status=errors）
-        clean_applied, rolled_back = _partition_clean_patches(
-            prepared, focus, result.get("confirmed") or [])
-        if clean_applied and rolled_back:
+        # 1) 对未通过复查的区域做最多 1 轮带反馈的定向二次修补 + 二次局部复查
+        clean_applied, repaired_patches, still_rolled = _repair_failed_patches(
+            prepared=prepared, scan=scan, focus_blocks=focus,
+            confirmed_errors=result.get("confirmed") or [], complete=complete,
+        )
+        if repaired_patches:
+            repair_round = True
+            merged = sorted(clean_applied + repaired_patches, key=lambda p: p["start"])
+            try:
+                rep_raw = LPATCH.apply_patches(
+                    prepared["before_raw"], prepared["before_text"], merged)
+                rep_probs = LPATCH.outside_unchanged(
+                    prepared["before_raw"], rep_raw, merged)
+            except LPATCH.PatchError:
+                rep_raw, rep_probs = None, ["apply_failed"]
+            if rep_raw is not None and not rep_probs:
+                staged_p = Path(prepared["staged"])
+                staged_p.write_bytes(rep_raw)
+                rep_scan = scan_notes(staged_p)
+                rep_regions = LPATCH.shifted_ranges(merged)
+                # 只复查二次修补过的区域
+                repaired_starts = {p["start"] for p in repaired_patches}
+                rep_changed = [
+                    {"start": r["start"], "end": r["end"],
+                     "changed": {"old_start": r["old_start"], "old_end": r["old_end"],
+                                 "errors": r["errors"]}}
+                    for p, r in zip(merged, rep_regions)
+                    if p["start"] in repaired_starts
+                ]
+                rep_focus = build_focus_blocks(
+                    rep_scan, LPATCH.re_review_regions(rep_scan, rep_changed))
+                rep_res = run_review(rep_scan, index, complete=complete, cfg=cfg,
+                                     blocks=rep_focus)
+                if rep_res.get("review_status") == "ok":
+                    rep_prep_view = {"applied": merged, "regions": rep_regions}
+                    clean_after, dirty_after = _partition_clean_patches(
+                        rep_prep_view, rep_focus, rep_res.get("confirmed") or [])
+                    # 第一轮已干净的补丁不在 rep_focus 中，默认保持干净
+                    clean_applied = clean_after
+                    rolled_back = still_rolled + dirty_after
+                    if not rolled_back and len(clean_applied) == len(prepared["applied"]):
+                        sub_prep = {
+                            "performed": True,
+                            "staged": str(staged_p),
+                            "before_sha256": prepared["before_sha256"],
+                            "after_sha256": hashlib.sha256(rep_raw).hexdigest(),
+                        }
+                        commit = commit_patch(sub_prep, notes_path)
+                        if commit.get("committed"):
+                            commit["reason"] = (
+                                "二次定向修补后局部复查全部通过，已提交 %d 处补丁（范围之外字节未变）"
+                                % len(clean_applied))
+                            staged_scan = rep_scan
+                            report["status"] = "pass"
+                            report["confirmed_errors"] = []
+                            report["next_action"] = _next_action("pass")
+                            report["patch"]["applied"] = clean_applied
+                            result = rep_res
+                    else:
+                        result = rep_res
+                else:
+                    rolled_back = still_rolled + [
+                        {"range": [p["start"], p["end"]],
+                         "errors": list(p.get("errors") or []),
+                         "why": p.get("why") or "",
+                         "reason": "二次复查未完成，保守回滚"}
+                        for p in repaired_patches
+                    ]
+            else:
+                rolled_back = still_rolled + [
+                    {"range": [p["start"], p["end"]],
+                     "errors": list(p.get("errors") or []),
+                     "why": p.get("why") or "",
+                     "reason": "二次修补应用校验未通过，回滚"}
+                    for p in repaired_patches
+                ]
+        else:
+            rolled_back = still_rolled
+
+        # 2) 若二次修补后仍有部分区域未通过，则按区局部提交已复查干净的补丁
+        if not commit["committed"] and clean_applied and rolled_back:
             sub = commit_partial_patches(prepared, clean_applied, notes_path)
             if sub.get("committed"):
                 partial_commit = True
@@ -1589,6 +1755,7 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
                 staged_scan = scan_notes(notes_path)
     report["patch"].update({"committed": commit["committed"],
                             "partial_commit": partial_commit,
+                            "repair_round": repair_round,
                             "committed_count": (
                                 len(prepared["applied"]) - len(rolled_back)
                                 if commit["committed"] else 0),

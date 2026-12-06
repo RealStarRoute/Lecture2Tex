@@ -157,6 +157,23 @@ def _as_int(value):
     return None
 
 
+def _parse_time_sec(value) -> int | None:
+    """把秒数或 ``MM:SS`` / ``H:MM:SS`` 字符串统一解析为非负整数秒。"""
+    iv = _as_int(value)
+    if iv is not None:
+        return iv if iv >= 0 else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+        return int(round(value))
+    if isinstance(value, str):
+        s = value.strip()
+        m = re.fullmatch(r"([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?", s)
+        if m:
+            if m.group(3) is not None:
+                return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            return int(m.group(1)) * 60 + int(m.group(2))
+    return None
+
+
 def _fmt_clock(t):
     try:
         sec = int(float(t))
@@ -451,7 +468,9 @@ def _match_evidence(ev: dict, evidence: list[dict]) -> tuple[dict | None, str]:
     claimed_t = ev.get("t")
     real_t = hit.get("t")
     if claimed_t is not None:
-        if _as_int(claimed_t) is None or _as_int(claimed_t) != _as_int(real_t):
+        ct = _parse_time_sec(claimed_t)
+        rt = _parse_time_sec(real_t)
+        if ct is None or rt is None or abs(ct - rt) > 1:
             return None, "声称的时间 t=%r 与证据 %s 的实际时间 %r 不符" % (
                 claimed_t, src, real_t)
     claimed_clock = str(ev.get("clock") or "").strip()
@@ -579,6 +598,8 @@ JUDGE_SYSTEM = """你是一位严谨的数学讲义审稿人。你会读到一�
 - source_conflict：讲义与板书/讲解证据互相矛盾。
 
 不要报告：文风、排版、措辞、术语偏好、可有可无的中间步骤、你没有把握的猜测。
+不要把**教材常规四舍五入/有效数字近似**（如 $g\approx 9.8$、$c\approx 3\times 10^8$、$1\,\text{ly}\approx 9.46\times 10^{15}\,\text{m}$、$\pi\approx 3.14$）判为 `formula_error`；只在数量级错误、单位换算错误或超出舍入误差的算术错误时才报错。
+报错前请先核实是否存在**公因子约去**（如分子分母同含 $\sin\theta$ 抵消）或**参考点/坐标系/符号约定不同**使原文其实成立，绝不要把正确的结论判错。
 讲义里明确写着「待核对」「原片不清」的地方不算问题。
 
 每一条结论都必须给全：

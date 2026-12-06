@@ -1006,3 +1006,20 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         t.join()
         self.assertEqual(seen["child"], 3600)
         self.assertEqual(c.max_tokens, 2400)
+
+    def test_match_evidence_accepts_mmss_and_hmmss_time(self):
+        """evidence.t 为 MM:SS / H:MM:SS 字符串时应正确解析并与真实秒数匹配。"""
+        block = PGL.normalize_block({
+            "title": "测试",
+            "lines": [{"line": 10, "text": "x=1"}],
+            "evidence": [
+                {"src": "ocr:B01L01", "t": 2351.2, "text": "q^n"},
+                {"src": "asr:001", "t": 3912, "text": "收敛"},
+            ],
+        })
+        hit1, why1 = PGL._match_evidence({"src": "ocr:B01L01", "t": "39:11"}, block["evidence"])
+        self.assertIsNotNone(hit1, why1)
+        hit2, why2 = PGL._match_evidence({"src": "asr:001", "t": "1:05:12"}, block["evidence"])
+        self.assertIsNotNone(hit2, why2)
+        hit3, _ = PGL._match_evidence({"src": "ocr:B01L01", "t": "10:00"}, block["evidence"])
+        self.assertIsNone(hit3)

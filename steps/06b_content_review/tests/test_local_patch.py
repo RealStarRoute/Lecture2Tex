@@ -592,6 +592,39 @@ class ReportScopeTest(unittest.TestCase):
             self.assertIn("(a-b)(a+b)", final_text)
             self.assertIn("x=-\\pm 2", final_text)  # 第二节被回滚，保留原稿
 
+    def test_repair_failed_patches_generates_fixed_patch_with_feedback(self):
+        """局部复查失败的补丁可通过 _repair_failed_patches 带反馈定向二次修补。"""
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            doc = wd.report()
+            prep = CR.prepare_local_patches(
+                notes_path=wd.notes, report=doc, scan=scan, complete=_good_complete)
+            self.assertTrue(prep["performed"])
+            ap = prep["applied"][0]
+            focus_blocks = [{"lines": [{"line": ap["start"], "text": ""}]}]
+            seen_prompt = {}
+
+            def repair_complete(msgs):
+                seen_prompt["user"] = msgs[-1]["content"]
+                return json.dumps({
+                    "start_line": ap["start"], "end_line": ap["end"],
+                    "quote": ap["quote"],
+                    "replacement": ap["replacement"] + "\n% repaired",
+                    "why": "按复查意见补全",
+                }, ensure_ascii=False)
+
+            clean, repaired, still_rolled = CR._repair_failed_patches(
+                prepared=prep, scan=scan, focus_blocks=focus_blocks,
+                confirmed_errors=[{"tex_line": ap["start"], "category_label": "证明跳步",
+                                   "reason": "缺少区间长度趋于0的说明", "check": "(b-a)/2^n < delta"}],
+                complete=repair_complete,
+            )
+            self.assertEqual(len(clean), 0)
+            self.assertEqual(len(repaired), 1)
+            self.assertEqual(len(still_rolled), 0)
+            self.assertIn("缺少区间长度趋于0的说明", seen_prompt["user"])
+            self.assertIn("% repaired", repaired[0]["replacement"])
+
 
 if __name__ == "__main__":
     unittest.main()
