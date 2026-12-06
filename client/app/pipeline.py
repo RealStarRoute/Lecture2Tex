@@ -143,6 +143,7 @@ def read_review(work: Path) -> dict:
     out: dict = {"state": "missing", "label": REVIEW_STATE_LABEL["missing"],
                  "blocking": False, "stale": False,
                  "has_json": False, "has_markdown": False, "committed": False,
+                 "partial_commit": False,
                  "errors": 0, "pending": 0, "attempts": 0, "generated_at": "",
                  "scope": "", "covered_lines": 0, "lecture_lines": 0,
                  "reason": "", "review_status": "", "status": ""}
@@ -175,6 +176,7 @@ def read_review(work: Path) -> dict:
         "covered_lines": _as_int(scope.get("covered_lines")),
         "lecture_lines": _as_int(scope.get("lecture_lines")),
         "committed": patch.get("committed") is True,
+        "partial_commit": patch.get("partial_commit") is True,
         "errors": len(_as_list(doc.get("confirmed_errors"))),
         "pending": len(_as_list(doc.get("pending"))),
         "attempts": _as_int(doc.get("attempt_count")),

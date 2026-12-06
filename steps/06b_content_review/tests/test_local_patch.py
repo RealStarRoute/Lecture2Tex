@@ -625,6 +625,40 @@ class ReportScopeTest(unittest.TestCase):
             self.assertIn("缺少区间长度趋于0的说明", seen_prompt["user"])
             self.assertIn("% repaired", repaired[0]["replacement"])
 
+    def test_plan_ranges_expands_to_theorem_premise_and_cited_line(self):
+        """定理结论报错但前提在前面行（隔着 enumerate/空行）时，应把前提行一并纳入可改范围。"""
+        body = (
+            "\\section{扩域与不可约多项式}\n"
+            "\\begin{theorem}\n"
+            "设 $A$ 是 $n$ 阶矩阵，$f$ 是最小零化多项式。\n"
+            "\\begin{enumerate}\n"
+            "\\item $F[A]$ 的维数为 $n$。\n"
+            "\\item 非零元均可逆。\n"
+            "\\end{enumerate}\n"
+            "\\end{theorem}\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l_thm = _line_of(wd.notes, "\\begin{theorem}")
+            l_prem = _line_of(wd.notes, "最小零化多项式")
+            l_c1 = _line_of(wd.notes, "维数为 $n$")
+            l_c2 = _line_of(wd.notes, "非零元均可逆")
+            scan = CR.scan_notes(wd.notes)
+            errors = [
+                _err(line=l_c1, quote="$F[A]$ 的维数为 $n$。",
+                     category="missing_condition",
+                     reason=f"定理前提（L{l_prem}）缺少 $\\deg f=n$"),
+                _err(line=l_c2, quote="非零元均可逆。",
+                     category="missing_condition",
+                     reason="定理前提缺少 $\\deg f=n$"),
+            ]
+            plan = LP.plan_ranges(scan, errors)
+            self.assertEqual(len(plan["candidates"]), 1)
+            cand = plan["candidates"][0]
+            self.assertLessEqual(cand["start"], l_thm)
+            self.assertLessEqual(cand["start"], l_prem)
+            self.assertGreaterEqual(cand["end"], l_c2)
+            self.assertIn("最小零化多项式", cand["quote"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -724,6 +724,20 @@ function renderRes(name){
     if(hasMd) dl.push(`<a href="/api/jobs/${encodeURIComponent(CUR)}/file?name=content_review.md" download><button type="button">⬇ 报告 Markdown</button></a>`);
     box.innerHTML=renderReviewReport(doc||null, md||'', curJob||{}, rvSum||null)+
       (dl.length?('<div class="rv-dl">'+dl.join('')+'</div>'):'');
+    if(typeof window.renderMathInElement==='function'){
+      try{
+        window.renderMathInElement(box,{
+          delimiters:[
+            {left:'$$',right:'$$',display:true},
+            {left:'$',right:'$',display:false},
+            {left:'\\(',right:'\\)',display:false},
+            {left:'\\[',right:'\\]',display:true}
+          ],
+          ignoredTags:['script','noscript','style','textarea','pre','code'],
+          throwOnError:false
+        });
+      }catch(_){}
+    }
     return;
   }
   if(name==='summary.md'){
@@ -835,6 +849,10 @@ function rvIsPrev(j, rv){
 }
 
 /* ---- 卡片：四个阶段 + 一句结论 ---- */
+function rvIsPartialCommit(rv, st){
+  return !!(rv&&rv.committed&&(rv.partial_commit||RV_BLOCKING.has(st)||st==='errors'||rvNum(rv.errors)>0));
+}
+
 function rvStageModel(j, rv, prev){
   const step=String((j&&j.pipeline_step)||'');
   const num=parseInt(step,10)||0;
@@ -874,7 +892,10 @@ function rvStageModel(j, rv, prev){
   else verify=s('校验','未完成评审','warn','本次没有结论');
 
   let patch;
+  const partialCommit=rvIsPartialCommit(rv, st);
   if(running&&isPatch) patch=s('局部修补','进行中','run','只改错误所在单元并复查');
+  else if(fresh&&partialCommit) patch=s('局部修补','部分已提交','warn',
+    rvClip(rvTxt(rv.reason)||'部分补丁复查通过已落盘，其余已回滚',34));
   else if(fresh&&rv.committed) patch=s('局部修补','已提交','done',
     rv.scope==='changed_regions'
       ?('复查仅覆盖改动区域 '+(rv.covered_lines||0)+'/'+(rv.lecture_lines||0)+' 行')
@@ -915,6 +936,7 @@ function rvCardState(j, rv, prev){
   if(j&&j.status==='running'&&step.indexOf('6b/7 内容校验')===0) return {cls:'run',text:'校验中'};
   if(j&&j.status==='running'&&step.indexOf('6b/7 局部纠错')===0) return {cls:'run',text:'修补与复查中'};
   if(rv&&rv.stale) return {cls:'warn',text:'报告与讲义不一致'};
+  if(rvIsPartialCommit(rv, st)) return {cls:'warn',text:'部分已提交（仍有共识问题）'};
   if(rv&&rv.committed) return {cls:'ok',text:'已通过（修补已提交）'};
   if(st==='pass'||st==='reused') return {cls:'ok',text:'已通过（无需修补）'};
   if(st==='missing'&&rv&&rv.has_markdown) return {cls:'warn',text:'报告只有 Markdown'};
@@ -932,6 +954,8 @@ function rvCardNote(j, rv, prev){
   if(rv&&rv.stale) return '报告与当前讲义不一致，不能当作本次结论；重试会重新校验。';
   if(j&&j.status==='running'&&String(j.pipeline_step||'').indexOf('6b/7')===0)
     return '校验期间进度条照常推进，结论以报告为准。';
+  if(rvIsPartialCommit(rv, st))
+    return rvTxt(rv&&rv.reason)||'已按区提交复查通过的补丁，但仍有未消除的共识问题，编译已阻断。';
   if(rv&&rv.committed) return '已按报告做局部修补，复查只覆盖改动范围；其余部分仍是第一次评审的结论。';
   // 长原因（补丁被拒 / 校验失败）放这里，卡片上只看得到短标签
   if(RV_BLOCKING.has(st)) return rvTxt(rv&&rv.reason)||'校验未通过，编译被拦下；逐条问题与反例见「内容校验报告」。';
@@ -1079,9 +1103,13 @@ function renderReviewReport(doc, md, j, rv){
   }else if(RV_UNCOVERED.has(status)){
     cls='warn'; title=RV_STATE_TEXT[status]||'未完成评审';
   }
-  // 补丁结论单独一行，不被总状态盖住：被拒/未提交必须说清楚
+  // 补丁结论单独一行，不被总状态盖住：被拒/未提交/部分提交必须说清楚
+  const isPartialPatch=!!(committed&&(patch.partial_commit===true||RV_BLOCKING.has(status)||status==='errors'));
   let patchFlag='', patchCls='muted';
-  if(committed){patchFlag='已提交（补丁已写入 notes.tex）';patchCls='ok'}
+  if(isPartialPatch){
+    patchFlag='部分已提交（仍有未通过补丁已回滚）';
+    patchCls='warn';
+  }else if(committed){patchFlag='已提交（补丁已写入 notes.tex）';patchCls='ok'}
   else if(performed){patchFlag='未提交：'+(rvTxt(patch.commit_reason)||'复查未通过');patchCls='bad'}
   else if(applied.length||refused.length||rvTxt(patch.reason)||rvTxt(patch.commit_reason)){
     const why=[rvTxt(patch.commit_reason), rvTxt(patch.reason)]
@@ -1169,6 +1197,13 @@ function renderReviewReport(doc, md, j, rv){
       return '<div class="rv-item"><div class="rv-item-top">'+
         (rng?'<span class="rv-lines">'+esc(rng)+'</span>':'')+'</div>'+
         '<p class="rv-reason">'+esc(rvTxt(o.reason)||'未说明原因')+'</p></div>'}).join(''));
+  const rolledBack=rvArr(patch.rolled_back);
+  if(rolledBack.length) patchLines.push('<div class="rv-label">复查未通过已回滚</div>'+
+    rolledBack.map(r=>{const o=rvObj(r);
+      const rng=rvArr(o.range).length?('第 '+rvArr(o.range).join('–')+' 行'):'';
+      return '<div class="rv-item"><div class="rv-item-top">'+
+        (rng?'<span class="rv-lines">'+esc(rng)+'</span>':'')+'</div>'+
+        '<p class="rv-reason">'+esc(rvTxt(o.reason)||'所在区域复查仍有共识问题，已回滚')+'</p></div>'}).join(''));
   const patchSec=(patchLines.length||rvTxt(patch.commit_reason))?
     '<section class="rv-sec"><h4>局部修补</h4>'+
     '<p class="rv-flag-line '+patchCls+'">'+esc(patchFlag)+'</p>'+

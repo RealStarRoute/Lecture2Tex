@@ -118,6 +118,70 @@ def _grow_paragraph(scan: dict, start: int, end: int, *, max_lines: int) -> tupl
     return start, end
 
 
+_THEOREM_ENV_RE = re.compile(
+    r"\\begin\{(theorem|lemma|proposition|corollary|definition|claim|fact|remark|example)\*?\}"
+)
+_LINE_REF_RE = re.compile(r"(?:(?<![A-Za-z0-9])L|第\s*)([0-9]{1,5})(?:\s*行)?")
+
+
+def _expand_premise_or_env(scan: dict, start: int, end: int, err: dict, *,
+                           max_lines: int) -> tuple[int, int]:
+    """把错误所在的定理/命题环境前提行（或报错理由中显式点到的同节前提行）纳入可改范围。
+
+    典型场景：定理前提在 L634、结论列表在 L636–637，两者之间隔了空行或 ``\\begin{enumerate}``，
+    仅按单段扩展会把 L634 锁在只读上下文里，导致 ``missing_condition`` 无法修补前提而反复回滚。
+    """
+    lines = scan["lines"]
+    units = scan["units"]
+    section = scan["section_at"](start)["line"]
+    heading_lines = {h["line"] for h in scan["headings"]}
+    body_start = scan["body_start"]
+
+    def _safe_span(lo: int, hi: int) -> bool:
+        if lo < body_start or hi > len(lines) or lo > hi:
+            return False
+        if hi - lo + 1 > max_lines:
+            return False
+        if any(lo <= h <= hi for h in heading_lines):
+            return False
+        return (scan["section_at"](lo)["line"] == section
+                and scan["section_at"](hi)["line"] == section)
+
+    # 1) 若落在同节定理类环境内且整体不超限，向上收到 \begin{theorem/...}、向下收到 \end{...}
+    search_lo = max(body_start, start - max_lines)
+    for ln in range(start, search_lo - 1, -1):
+        if ln in heading_lines or scan["section_at"](ln)["line"] != section:
+            break
+        m = _THEOREM_ENV_RE.search(lines[ln - 1])
+        if m:
+            env_name = m.group(1)
+            end_pat = re.compile(r"\\end\{" + re.escape(env_name) + r"\*?\}")
+            # 确认这个环境在 start 之前尚未闭合
+            closed_before = any(end_pat.search(lines[k - 1]) for k in range(ln, start))
+            if not closed_before:
+                env_end = end
+                for k in range(end, min(len(lines), ln + max_lines - 1) + 1):
+                    if end_pat.search(lines[k - 1]):
+                        env_end = k
+                        break
+                if _safe_span(ln, env_end):
+                    start, end = ln, env_end
+                elif _safe_span(ln, end):
+                    start = ln
+            break
+
+    # 2) 若报错理由/复核依据明确点了同节前几行的前提行（如 L634 / 第634行），向前纳入
+    text = "%s %s" % (err.get("reason") or "", err.get("check") or "")
+    for m in _LINE_REF_RE.finditer(text):
+        ref = int(m.group(1))
+        if 0 < start - ref <= 15:
+            u = _unit_of(units, ref)
+            cand_start = min(ref, u["start"]) if u else ref
+            if _safe_span(cand_start, end):
+                start = cand_start
+    return start, end
+
+
 def _clamp_body(scan: dict, start: int, end: int) -> tuple:
     body_end = len(scan["lines"])
     for i, raw in enumerate(scan["lines"], 1):
@@ -156,6 +220,7 @@ def plan_ranges(scan: dict, errors: list[dict], *,
         kind = "display" if unit["end"] > unit["start"] else "paragraph"
         if kind == "paragraph":
             start, end = _grow_paragraph(scan, start, end, max_lines=max_lines)
+        start, end = _expand_premise_or_env(scan, start, end, err, max_lines=max_lines)
         start, end = _clamp_body(scan, start, end)
         if end - start + 1 > max_lines:
             refused.append({"error_index": idx, "tex_line": line,
