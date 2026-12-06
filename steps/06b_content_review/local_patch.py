@@ -205,18 +205,19 @@ def plan_ranges(scan: dict, errors: list[dict], *,
                 "error_lines": [errors[i].get("tex_line") for i in idxs]}
         out.append(cand)
 
+    deferred: list[dict] = []
     if len(out) > MAX_PATCHES:
         for cand in out[MAX_PATCHES:]:
             for i in cand["errors"]:
-                refused.append({"error_index": i,
-                                "tex_line": errors[i].get("tex_line"),
-                                "reason": "一次最多修 %d 处（其余留给下一次运行）"
-                                          % MAX_PATCHES})
+                deferred.append({"error_index": i,
+                                 "tex_line": errors[i].get("tex_line"),
+                                 "reason": "本轮已达单次上限 %d 处，顺延至下一轮"
+                                           % MAX_PATCHES})
         out = out[:MAX_PATCHES]
 
     for cand in out:
         cand.update(_context(scan, cand["start"], cand["end"]))
-    return {"candidates": out, "refused": refused}
+    return {"candidates": out, "refused": refused, "deferred": deferred}
 
 
 def _context(scan: dict, start: int, end: int, *,

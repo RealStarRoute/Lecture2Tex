@@ -1024,41 +1024,64 @@ def _patch_failures(exc) -> str:
 
 
 def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
-                          complete) -> dict:
+                          complete, allow_partial: bool = False) -> dict:
     """把报告里的共识错误变成**暂存**的局部补丁（只写 ``*.patch.tex``）。
 
-    三条硬规矩：
-
+    硬规矩：
     * **绝不改正式 TeX**：这里只写 ``notes.patch.tex``，提交由
       :func:`commit_patch` 在「局部复查通过 + 原稿哈希未变」之后做；
-    * **不做部分提交**：只要有一处被拒（越界/引文不符/模型拒改/端点失败），
-      整份补丁作废，宁可这一轮不改稿；
-    * **字节级**：严格解码原字节（不做 ``errors="replace"``、不做换行转换），
-      替换段之外直接复用原始字节。
+    * ``allow_partial=False``（默认）：任一处被拒即整份放弃；
+      ``allow_partial=True``（CLI ``--patch`` 默认）：允许对已通过校验的子集打补丁，
+      避免单处格式偏差或超额条目连坐作废其余合法补丁；
+    * **字节级**：严格解码原字节，替换段之外直接复用原始字节。
     """
     before_text, before_raw = LPATCH.read_strict(notes_path)
     errors = list(report.get("confirmed_errors") or [])
     plan = LPATCH.plan_ranges(scan, errors)
     applied: list[dict] = []
     refused: list[dict] = list(plan["refused"])
+    deferred: list[dict] = list(plan.get("deferred") or [])
 
     for cand in plan["candidates"]:
-        try:
-            raw = complete(LPATCH.build_messages(cand, errors))
-            patch = LPATCH.validate(scan, cand, LPATCH.parse(raw))
-        except (LPATCH.PatchError, PGL.CallFailure, PGL.ModelFormatError,
-                PGL.Unavailable) as exc:
+        msgs = LPATCH.build_messages(cand, errors)
+        patch = None
+        last_exc = None
+        for attempt in range(2):
+            try:
+                raw = complete(msgs)
+                patch = LPATCH.validate(scan, cand, LPATCH.parse(raw))
+                break
+            except LPATCH.PatchError as exc:
+                last_exc = exc
+                if attempt == 0 and getattr(complete, "is_remote_http", False):
+                    # 远端模型因引文少字/范围未对齐被拒时，带精确校验错误重试 1 次
+                    msgs = list(msgs) + [
+                        {"role": "assistant", "content": raw[:1500]},
+                        {"role": "user", "content": (
+                            "上次输出未通过校验：%s。\n"
+                            "请严格将 start_line=%d, end_line=%d，并将以下原文逐字原样放进 quote 字段，"
+                            "只修改错误部分输出 replacement（纯 JSON）：\n%s"
+                            % (str(exc)[:200], cand["start"], cand["end"], cand["quote"])
+                        )},
+                    ]
+                    continue
+                break
+            except (PGL.CallFailure, PGL.ModelFormatError, PGL.Unavailable) as exc:
+                last_exc = exc
+                break
+        if patch is None:
             refused.append({"range": [cand["start"], cand["end"]],
                             "error_lines": cand["error_lines"],
-                            "reason": _patch_failures(exc)})
+                            "reason": _patch_failures(last_exc)})
             continue
         applied.append(patch)
 
     base = {"scope": "local_patch", "candidates": len(plan["candidates"]),
             "errors": len(errors), "applied": applied, "refused": refused,
+            "deferred": deferred,
             "before_sha256": hashlib.sha256(before_raw).hexdigest(),
             "before_text": before_text, "before_raw": before_raw}
-    if refused:
+    if refused and not allow_partial:
         return {**base, "performed": False, "staged": "",
                 "reason": "有 %d 处无法安全打补丁：整份放弃（不做部分提交），原稿未动"
                           % len(refused)}
@@ -1387,8 +1410,10 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
         if endpoint_error:
             print("  无法打补丁：%s" % endpoint_error, file=sys.stderr)
             return 4
-        prepared = prepare_local_patches(notes_path=notes_path, report=doc,
-                                         scan=scan, complete=complete)
+        prepared = prepare_local_patches(
+            notes_path=notes_path, report=doc, scan=scan, complete=complete,
+            allow_partial=bool(getattr(complete, "is_remote_http", False)),
+        )
     except LPATCH.PatchError as exc:
         # 原文格式异常（CRLF/非法 UTF-8/含 NUL）：拒绝打补丁，原稿保持不动
         print("  ⚠️ %s：原稿保持不动" % str(exc)[:300], file=sys.stderr)
