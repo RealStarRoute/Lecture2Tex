@@ -530,6 +530,20 @@ class ReportScopeTest(unittest.TestCase):
                              fuse_found=False)
             self.assertTrue(res["reusable"], res["reasons"])
 
+    def test_plan_ranges_merges_two_and_three_overlapping_errors(self):
+        """同一段落内有 2 个或 3 个错误合并时，不得因 list 进 set 崩溃。"""
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            line_no = scan["body_start"] + 2
+            errors = [
+                {"tex_line": line_no, "quote": scan["lines"][line_no - 1].strip(), "category": "formula_error"},
+                {"tex_line": line_no, "quote": scan["lines"][line_no - 1].strip(), "category": "proof_gap"},
+                {"tex_line": line_no, "quote": scan["lines"][line_no - 1].strip(), "category": "missing_condition"},
+            ]
+            plan = LP.plan_ranges(scan, errors)
+            self.assertEqual(len(plan["candidates"]), 1)
+            self.assertEqual(plan["candidates"][0]["errors"], [0, 1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

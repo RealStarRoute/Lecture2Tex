@@ -179,7 +179,9 @@ def plan_ranges(scan: dict, errors: list[dict], *,
             last = merged[-1]
             last["end"] = max(last["end"], cand["end"])
             last["kind"] = "merged"
-            last["error_index"] = sorted({last["error_index"], cand["error_index"]})
+            prev_idxs = last["error_index"] if isinstance(last["error_index"], list) else [last["error_index"]]
+            cur_idxs = cand["error_index"] if isinstance(cand["error_index"], list) else [cand["error_index"]]
+            last["error_index"] = sorted(set(prev_idxs) | set(cur_idxs))
             continue
         merged.append(dict(cand, error_index=[cand["error_index"]])
                       if isinstance(cand["error_index"], int) else cand)

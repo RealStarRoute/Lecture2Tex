@@ -52,6 +52,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 __all__ = [
@@ -518,6 +519,21 @@ def validate_verdict(obj: dict, block: dict) -> dict:
 
         ev = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
         hit, why = _match_evidence(ev, block["evidence"])
+        if hit is None:
+            src_raw = str(ev.get("src") or "").strip()
+            # 模型常把讲义行号/通用词（如 "讲义原文 L297" / "board_ocr" / "等比数列求和公式"）
+            # 误填进 evidence.src；对非 source_conflict 的纯数学错误，只要并非伪造 fuse 证据 ID
+            # （ocr:/asr:/fig:）且已有 check 依据，清空该非证据 src 即可，避免误杀真错
+            is_fuse_id = bool(re.match(r"^(ocr|asr|fig|figure|board):", src_raw, re.I))
+            if (
+                category != "source_conflict"
+                and check
+                and not is_fuse_id
+                and not ev.get("excerpt")
+                and ev.get("t") is None
+                and not ev.get("clock")
+            ):
+                hit, why, ev = {}, "", {}
         if hit is None:
             # 编造来源 = 编造依据：该条目不算证据，留待复核
             rejected.append({"index": idx, "line": line, "category": category,
@@ -1874,7 +1890,12 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
             req = urllib.request.Request(url, data=body, headers=headers)
             t0 = time.monotonic()
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                host = (urllib.parse.urlparse(url).hostname or "").lower()
+                if host in ("127.0.0.1", "localhost", "::1"):
+                    _open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+                else:
+                    _open = urllib.request.urlopen
+                with _open(req, timeout=timeout) as resp:
                     raw = resp.read(4 << 20).decode("utf-8", "replace")
                 latency = int((time.monotonic() - t0) * 1000)
             except urllib.error.HTTPError as exc:
@@ -1942,6 +1963,8 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
         return complete.max_tokens
 
     complete.widen_budget = _widen
+    _host = (urllib.parse.urlparse(url).hostname or "").lower()
+    complete.is_remote_http = _host not in ("", "127.0.0.1", "localhost", "::1")
     return complete
 
 

@@ -54,6 +54,8 @@ r"""content_review.py —— ⑥b 讲义评审（写稿之后、编译之前）�
 """
 from __future__ import annotations
 
+import os
+
 import argparse
 import datetime as _dt
 import hashlib
@@ -527,9 +529,19 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     lanes_ok = 0
     n_lines = 0
 
-    for i, block in enumerate(blocks, 1):
+    # 对真实远端 HTTP 端点（complete.is_remote_http=True）启用分块并发，把长讲义耗时压缩 ~4×；
+    # 测试里的假回调与本地 127.0.0.1 假端点保持严格串行以维持顺序确定性。
+    workers = int(cfg.get("workers") or os.environ.get("CONTENT_REVIEW_WORKERS") or 4)
+    use_parallel = (
+        complete is not None
+        and bool(getattr(complete, "is_remote_http", False))
+        and len(blocks) > 1
+        and workers > 1
+    )
+
+    def _eval_one(pair: tuple[int, dict]):
+        i, block = pair
         evidence = attach_evidence(block, index)
-        n_lines += len(block["lines"])
         payload = {"title": block["title"], "lines": block["lines"],
                    "evidence": evidence}
         try:
@@ -538,7 +550,20 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                              aggregate=cfg["aggregate"],
                              reference=reference, rubric=rubric,
                              focus=cfg.get("focus_review", True))
+            return i, block, evidence, res, None
         except Exception as exc:                       # noqa: BLE001
+            return i, block, evidence, None, exc
+
+    if use_parallel:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(workers, len(blocks))) as pool:
+            evaluated = list(pool.map(_eval_one, list(enumerate(blocks, 1))))
+    else:
+        evaluated = [_eval_one(pair) for pair in enumerate(blocks, 1)]
+
+    for i, block, evidence, res, exc in evaluated:
+        n_lines += len(block["lines"])
+        if exc is not None:
             # 内核自身崩了 = 程序故障：不能当成「这块没问题」
             failures.append({"stage": "review", "kind": "program",
                              "reason": "%s: %s" % (type(exc).__name__,

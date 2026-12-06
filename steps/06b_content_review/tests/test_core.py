@@ -906,3 +906,37 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         self.assertEqual(PGL.locate_quote(lines, 7, r"\alpha  x+\beta  y=0"), (7, 7))
         # 去掉空格后变成另一个控制词，必须不匹配
         self.assertIsNone(PGL.locate_quote(lines, 7, r"\alphax+\betay=0"))
+
+    def test_non_fuse_prose_src_tolerated_but_fabricated_fuse_id_rejected(self):
+        """纯数学错误若模型误把讲义行号填进 evidence.src 且已有 check，不误杀；伪造 ocr: ID 仍驳回。"""
+        blk = {
+            "title": "t",
+            "lines": [{"line": 10, "text": "a^2 - b^2 = (a+b)^2"}],
+            "evidence": [],
+        }
+        # 1. 非 fuse ID 的讲义行号引用 + 有效 check -> 保留并清空无效 src
+        v1 = PGL.validate_verdict({
+            "score": 2,
+            "findings": [{
+                "line": 10, "quote": "a^2 - b^2 = (a+b)^2",
+                "category": "formula_error", "reason": "平方差写错",
+                "check": "取 a=2,b=1：3 != 9", "confidence": "high",
+                "evidence": {"src": "讲义原文 L10"},
+            }],
+        }, blk)
+        self.assertEqual(len(v1["findings"]), 1)
+        self.assertEqual(v1["findings"][0]["evidence"]["src"], "")
+        self.assertEqual(v1["rejected"], [])
+
+        # 2. 伪造 ocr:B999L999 证据 ID -> 仍必须驳回
+        v2 = PGL.validate_verdict({
+            "score": 2,
+            "findings": [{
+                "line": 10, "quote": "a^2 - b^2 = (a+b)^2",
+                "category": "formula_error", "reason": "平方差写错",
+                "check": "取 a=2,b=1：3 != 9", "confidence": "high",
+                "evidence": {"src": "ocr:B999L999"},
+            }],
+        }, blk)
+        self.assertEqual(v2["findings"], [])
+        self.assertEqual(len(v2["rejected"]), 1)
