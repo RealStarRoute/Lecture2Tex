@@ -940,3 +940,69 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         }, blk)
         self.assertEqual(v2["findings"], [])
         self.assertEqual(len(v2["rejected"]), 1)
+
+    def test_focus_review_defend_blocks_false_positive(self):
+        """反证复核应拦截「错改对」（defend→reject），同时保留确凿真错（confirm→uphold）。"""
+        block = PGL.normalize_block({
+            "title": "陀螺与压强",
+            "lines": [
+                {"line": 10, "text": "稳态进动角速度与倾角无关。"},
+                {"line": 11, "text": "$\\Delta p = p_1 - p_1 = \\rho g \\Delta h$"},
+            ],
+        })
+        clues = [
+            {"tex_line": 10, "tex_line_end": 10, "quote": "稳态进动角速度与倾角无关。",
+             "categories": ["formula_error"], "reasons": ["漏了 sinθ"],
+             "checks": ["mgr/(Jω sinθ)"], "origins": ["首审待复核"]},
+            {"tex_line": 11, "tex_line_end": 11, "quote": "$\\Delta p = p_1 - p_1 = \\rho g \\Delta h$",
+             "categories": ["formula_error"], "reasons": ["p1-p1 恒为 0"],
+             "checks": ["p1-p1=0"], "origins": ["首审待复核"]},
+        ]
+        calls = {"n": 0}
+
+        def fake_complete(msgs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps({
+                    "judgements": [
+                        {"id": 1, "verdict": "uphold", "line": 10,
+                         "quote": "稳态进动角速度与倾角无关。",
+                         "category": "formula_error",
+                         "reason": "漏了 sinθ", "check": "mgr/(Jω sinθ)"},
+                        {"id": 2, "verdict": "uphold", "line": 11,
+                         "quote": "$\\Delta p = p_1 - p_1 = \\rho g \\Delta h$",
+                         "category": "formula_error",
+                         "reason": "p1-p1 恒为 0", "check": "p1-p1=0≠ρgΔh"},
+                    ],
+                    "summary": "两条都判成立",
+                }, ensure_ascii=False)
+            return json.dumps({
+                "verdicts": [
+                    {"id": 1, "verdict": "defend", "why": "分子分母 sinθ 约去，原文正确"},
+                    {"id": 2, "verdict": "confirm", "why": "p1-p1 确凿恒为 0"},
+                ],
+            }, ensure_ascii=False)
+
+        res = PGL.focus_review(fake_complete, block, clues, verify_upheld=True)
+        self.assertEqual(res["status"], "ok")
+        by_id = {j["id"]: j for j in res["judgements"]}
+        self.assertEqual(by_id[1]["verdict"], "reject")
+        self.assertIn("反证复核否决", by_id[1]["why"])
+        self.assertEqual(by_id[2]["verdict"], "uphold")
+
+    def test_openai_complete_default_budget_and_thread_local(self):
+        """默认预算应为 2400，且各线程 max_tokens 互不覆盖。"""
+        import threading
+        c = PGL.openai_complete("http://127.0.0.1:1/v1", "demo")
+        self.assertEqual(c.max_tokens, 2400)
+        seen = {}
+
+        def worker():
+            c.max_tokens = 3600
+            seen["child"] = c.max_tokens
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        self.assertEqual(seen["child"], 3600)
+        self.assertEqual(c.max_tokens, 2400)

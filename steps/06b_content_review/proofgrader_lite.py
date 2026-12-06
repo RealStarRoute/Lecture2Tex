@@ -50,6 +50,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -706,9 +707,30 @@ FOCUS_SYSTEM = """你是一位严谨的数学讲义审稿人，现在做一次**
    - 措辞、断句、排版偏好。
 6. 否定一条候选时写 `{"id": 2, "verdict": "reject", "why": "..."}`。
    若两条候选其实是同一个问题，可以都 reject 其中一条并说明「与候选#N 同根因」。
+7. **反证自查（防把对的改成错的）**：决定 `uphold` 前，必须先替原文辩护一次——
+   检查原文在**约去公因子**（如分子分母同含 $\sin\theta$ 等，像陀螺进动 $\omega_p=\frac{mgr\sin\theta}{J\omega\sin\theta}=\frac{mgr}{J\omega}$ 与 $\theta$ 无关）、
+   **换取参考点/坐标系/符号约定**（如支点 vs 质心取力矩）、或**沿用课堂总结纲要/标准近似**时是否其实成立。
+   只要存在合理的物理解释或数学等价变形使原文成立，一律 `reject`——**宁可漏过，绝不把对的改成错的**。
 
 只输出一个 JSON 对象，不要 markdown 围栏，不要解释文字：
 {"judgements": [{"id": 1, "verdict": "uphold", "line": 22, "quote": "...", "category": "formula_error", "reason": "...", "check": "..."}, {"id": 2, "verdict": "reject", "why": "..."}], "summary": "一句话结论"}"""
+
+FOCUS_DEFEND_SYSTEM = """你是一位严谨的理工科课程讲义作者辩护人。
+
+前面有复核员指控讲义中存在以下若干条错误。你的唯一任务是：**站在讲义作者立场逐条独立重新验算**，专门排查复核员是否犯了「错改对」的误判。
+
+重点排查以下常见误判：
+1. **公因子约去**：分子分母同含某因子（例如陀螺进动重力矩 $mgr\\sin\\theta$ 与水平角动量分量 $J\\omega\\sin\\theta$ 的 $\\sin\\theta$ 约去，故 $\\omega_p = mgr/(J\\omega)$ 确实与 $\\theta$ 无关）；
+2. **参考点 / 坐标系 / 符号约定不同**：例如力矩取支点/着地点而非质心、坐标系朝向不同；
+3. **课堂总结性陈述或标准物理近似**：章节结尾的等价性纲要、前文已隐含的常规近似。
+
+规则：
+- 对每条指控给出 `verdict`: `"defend"`（原文其实成立或存在合理解释，否决报错）或 `"confirm"`（经你独立完整验算，原文确凿无疑有错，无法辩护）；
+- 必须逐条回答全部 `id`，不要漏项；
+- **宁可漏过，绝不把对的改成错的**；只要你算出来原文其实是对的，或指控本身推导有误，必须写 `"defend"`。
+
+只输出一个 JSON 对象，不要 markdown 围栏，不要解释文字：
+{"verdicts": [{"id": 1, "verdict": "confirm|defend", "why": "独立验算结论"}]}"""
 
 
 def _body_text(block: dict) -> str:
@@ -1378,8 +1400,82 @@ def _focus_item(judgement: dict, clue: dict) -> dict:
     }
 
 
+def _defend_focus_upheld(complete, block: dict, judgements: list[dict], *,
+                         evidence_text: str = "", stage: str = "focus_defend") -> list[dict]:
+    """对定点复核 `uphold` 的条目跑一轮反证复核（扮演作者辩护人），拦截「错改对」。
+
+    只审本块内被 `uphold` 的条目；若辩护人给出 `defend`，则把该条降级为 `reject`
+    （留回 pending 供人工确认，不自动改稿）。若本轮调用偶发失败，保守保留原判，
+    不让网络抖动导致整块失败。
+    """
+    upheld = [j for j in judgements if j.get("verdict") == "uphold"]
+    if not upheld:
+        return judgements
+    rows = "\n".join("L%d| %s" % (x["line"], x["text"]) for x in block["lines"])
+    claims = []
+    for j in upheld:
+        claims.append(
+            f"[指控#{j['id']}] 第 {j.get('tex_line')} 行 ({j.get('category')})\n"
+            f"  引文：{j.get('quote')}\n"
+            f"  复核员理由：{j.get('reason')}\n"
+            f"  复核员验算：{j.get('check')}"
+        )
+    user = "\n".join([
+        "【片段位置】原文件第 %d–%d 行" % (block["lines"][0]["line"], block["lines"][-1]["line"]),
+        "【就近标题】%s" % (block.get("title") or "（无）"),
+        "",
+        "【讲义原文】",
+        rows,
+        evidence_text or "",
+        "",
+        "【待辩护的指控（请逐条独立重算）】",
+        "\n".join(claims),
+        "",
+        "请按系统提示输出 JSON。",
+    ])
+    want_ids = {j["id"] for j in upheld}
+    parsed: dict[int, dict] = {}
+
+    def _val(obj):
+        vs = obj.get("verdicts")
+        if not isinstance(vs, list) or not vs:
+            raise ModelFormatError("反证复核缺少 verdicts 列表")
+        parsed.clear()
+        for it in vs:
+            if not isinstance(it, dict):
+                continue
+            cid = _as_int(it.get("id"))
+            vd = str(it.get("verdict") or "").strip().lower()
+            if cid in want_ids and vd in ("confirm", "defend"):
+                parsed[cid] = {"verdict": vd, "why": str(it.get("why") or "")[:400]}
+        missing = sorted(want_ids - set(parsed))
+        if missing:
+            raise ModelFormatError("反证复核漏了指控：%s" % missing)
+
+    try:
+        _call_json(complete, _messages(FOCUS_DEFEND_SYSTEM, user),
+                   stage=stage, validate=_val)
+    except (CallFailure, ModelFormatError):
+        return judgements
+
+    out = []
+    for j in judgements:
+        if j.get("verdict") == "uphold":
+            d = parsed.get(j["id"])
+            if d and d["verdict"] == "defend":
+                out.append({
+                    "id": j["id"],
+                    "verdict": "reject",
+                    "why": "[反证复核否决，防错改对] " + (d["why"] or "原文经独立验算成立"),
+                })
+                continue
+        out.append(j)
+    return out
+
+
 def focus_review(complete, block, clues: list[dict], *,
-                 evidence_text: str = "", stage: str = "focus") -> dict:
+                 evidence_text: str = "", stage: str = "focus",
+                 verify_upheld: bool | None = None) -> dict:
     """对一块里的**全部**候选跑一次定点复核。
 
     返回 ``{"status", "judgements", "rejected", "summary", "failure", "attempts"}``：
@@ -1409,6 +1505,11 @@ def focus_review(complete, block, clues: list[dict], *,
                 "summary": "", "failure": _failure("focus", stage, exc),
                 "attempts": max(1, holder.get("attempts", 0))}
     res = holder["result"]
+    do_verify = (verify_upheld if verify_upheld is not None
+                 else bool(getattr(complete, "is_remote_http", False)))
+    if do_verify and any(j.get("verdict") == "uphold" for j in res["judgements"]):
+        res["judgements"] = _defend_focus_upheld(
+            complete, block, res["judgements"], evidence_text=evidence_text)
     res["status"] = "ok"
     res["failure"] = None
     res["attempts"] = max(1, holder.get("attempts", 1))
@@ -1820,7 +1921,7 @@ def resolve_endpoint(api: str = "shared", model: str | None = None,
 
 
 def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
-                    timeout: float = 90.0, max_tokens: int = 1200,
+                    timeout: float = 90.0, max_tokens: int = 2400,
                     temperature: float = DEFAULT_TEMPERATURE,
                     stage: str = "6/7 内容校验",
                     retries: int = 3, retry_wait: float = 2.0,
@@ -1863,6 +1964,8 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
     #: 端点是否认 ``response_format``：``auto`` 先试，回 400 就降为 ``unsupported``
     #: 并整轮不再发。用可变容器而不是 nonlocal，是为了让 ``complete`` 能写回。
     json_state = {"mode": json_mode}
+    _tls = threading.local()
+    _base_max_tokens = int(max_tokens)
 
     def complete(messages) -> str:
         if not isinstance(messages, (list, tuple)) or not messages:
@@ -1870,7 +1973,7 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
         payload = {
             "model": model,
             "messages": [dict(m) for m in messages],
-            "max_tokens": int(complete.max_tokens),
+            "max_tokens": int(getattr(_tls, "max_tokens", _base_max_tokens)),
             "temperature": float(temperature),
             "stream": False,
         }
@@ -1940,7 +2043,7 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
             message = choices[0].get("message") or {}
             text = message.get("content")
             # 适配器如实报告结束原因：``length`` 就是被预算截断，内核据此纠正重试
-            complete.last_finish_reason = str(
+            _tls.last_finish_reason = str(
                 choices[0].get("finish_reason") or "")
             if not isinstance(text, str) or not text.strip():
                 raise ModelFormatError("响应正文为空（finish_reason=%r）"
@@ -1951,21 +2054,42 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
             return text
         raise Unavailable("审阅端点重试 %d 次仍失败：%s" % (retries, last_error))
 
-    # 内核做「有界纠正重试」时用这两个钩子：只在单次调用期间放宽预算，之后还原
-    complete.last_finish_reason = ""
-    complete.max_tokens = int(max_tokens)
-    complete.budget_cap = int(max_tokens) * 3
-
-    def _widen(factor: float = 1.8) -> int:
-        complete.max_tokens = min(complete.budget_cap,
-                                  max(complete.max_tokens + 400,
-                                      int(complete.max_tokens * factor)))
-        return complete.max_tokens
-
-    complete.widen_budget = _widen
+    # 内核做「有界纠正重试」时用这两个钩子：只在单次调用期间放宽预算，之后还原。
+    # 用 thread-local 保存每线程的 max_tokens / last_finish_reason，避免并发块互相覆盖。
+    _budget_cap = max(_base_max_tokens * 3, 4096)
     _host = (urllib.parse.urlparse(url).hostname or "").lower()
-    complete.is_remote_http = _host not in ("", "127.0.0.1", "localhost", "::1")
-    return complete
+    _is_remote = _host not in ("", "127.0.0.1", "localhost", "::1")
+
+    class _OpenAIComplete:
+        budget_cap = _budget_cap
+        is_remote_http = _is_remote
+
+        @property
+        def max_tokens(self) -> int:
+            return int(getattr(_tls, "max_tokens", _base_max_tokens))
+
+        @max_tokens.setter
+        def max_tokens(self, val: int) -> None:
+            _tls.max_tokens = int(val)
+
+        @property
+        def last_finish_reason(self) -> str:
+            return str(getattr(_tls, "last_finish_reason", ""))
+
+        @last_finish_reason.setter
+        def last_finish_reason(self, val: str) -> None:
+            _tls.last_finish_reason = str(val)
+
+        def widen_budget(self, factor: float = 1.8) -> int:
+            cur = self.max_tokens
+            nxt = min(self.budget_cap, max(cur + 400, int(cur * factor)))
+            self.max_tokens = nxt
+            return nxt
+
+        def __call__(self, messages) -> str:
+            return complete(messages)
+
+    return _OpenAIComplete()
 
 
 def _default_recorder():

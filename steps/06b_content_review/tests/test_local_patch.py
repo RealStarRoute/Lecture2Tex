@@ -358,7 +358,7 @@ def _cli_cfg(api: str, model: str) -> dict:
                             workflow=CR.PGL.DEFAULT_WORKFLOW,
                             runs=CR.PGL.DEFAULT_RUNS,
                             aggregate=CR.PGL.DEFAULT_AGGREGATE,
-                            max_tokens=1200,
+                            max_tokens=CR.DEFAULT_REVIEW_MAX_TOKENS,
                             temperature=CR.PGL.DEFAULT_TEMPERATURE,
                             block_lines=CR.DEFAULT_BLOCK_LINES,
                             block_chars=CR.DEFAULT_BLOCK_CHARS)
@@ -543,6 +543,54 @@ class ReportScopeTest(unittest.TestCase):
             plan = LP.plan_ranges(scan, errors)
             self.assertEqual(len(plan["candidates"]), 1)
             self.assertEqual(plan["candidates"][0]["errors"], [0, 1, 2])
+
+    def test_partial_commit_applies_clean_region_and_rolls_back_dirty_region(self):
+        """按区局部提交：只落盘复查通过的补丁，回滚仍有错误的区域，且范围外字节不变。"""
+        body = (
+            "\\section{第一节}\n"
+            "第一句有错：$a^2-b^2=(a+b)^2$。\n"
+            "中间保持不变。\n"
+            "\\section{第二节}\n"
+            "第二句有错：$x=-\\pm 2$。\n"
+            "结尾保持不变。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l1 = _line_of(wd.notes, "a^2-b^2")
+            l2 = _line_of(wd.notes, "x=-\\pm 2")
+            scan = CR.scan_notes(wd.notes)
+            doc = wd.report(errors=[
+                _err(line=l1, quote="$a^2-b^2=(a+b)^2$"),
+                _err(line=l2, quote="$x=-\\pm 2$"),
+            ])
+
+            def fake_complete(msgs):
+                user = msgs[-1]["content"]
+                rows = [r.split("|", 1) for r in user.split("\n") if r.startswith("L") and "|" in r]
+                s, e = int(rows[0][0][1:]), int(rows[-1][0][1:])
+                q = "\n".join(r[1] for r in rows)
+                rep = q.replace("(a+b)^2", "(a-b)(a+b)").replace("-\\pm", "\\pm")
+                return json.dumps({"start_line": s, "end_line": e,
+                                   "quote": q, "replacement": rep, "why": "fix"},
+                                  ensure_ascii=False)
+
+            prep = CR.prepare_local_patches(
+                notes_path=wd.notes, report=doc, scan=scan, complete=fake_complete)
+            self.assertTrue(prep["performed"])
+            self.assertEqual(len(prep["applied"]), 2)
+            # 模拟：第一节复查干净，第二节复查仍有错误
+            focus_blocks = [
+                {"lines": [{"line": l1, "text": ""}]},
+                {"lines": [{"line": l2, "text": ""}]},
+            ]
+            clean, rolled = CR._partition_clean_patches(
+                prep, focus_blocks, [{"tex_line": l2}])
+            self.assertEqual(len(clean), 1)
+            self.assertEqual(len(rolled), 1)
+            res = CR.commit_partial_patches(prep, clean, wd.notes)
+            self.assertTrue(res["committed"])
+            final_text = wd.notes.read_text(encoding="utf-8")
+            self.assertIn("(a-b)(a+b)", final_text)
+            self.assertIn("x=-\\pm 2", final_text)  # 第二节被回滚，保留原稿
 
 
 if __name__ == "__main__":

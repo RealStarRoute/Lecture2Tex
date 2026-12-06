@@ -91,6 +91,7 @@ REPORT_VERSION = "pgl-4"
 #: 分块预算：块太大容易超上下文，太小会把一段推导切碎。
 DEFAULT_BLOCK_LINES = 80
 DEFAULT_BLOCK_CHARS = 6000
+DEFAULT_REVIEW_MAX_TOKENS = 2400
 #: 每块最多附多少条 fuse 证据（防止一块吃掉整个上下文）。
 MAX_EVIDENCE = 12
 #: pending 上限：真出问题也是同一类，多了只是刷屏（截断条数如实进报告）。
@@ -1108,6 +1109,84 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
                       % len(applied)}
 
 
+def _partition_clean_patches(prepared: dict, focus_blocks: list[dict],
+                             confirmed_errors: list[dict]) -> tuple[list[dict], list[dict]]:
+    """按局部复查结果把已生成的补丁拆成「复查干净」与「复查仍有错需回滚」两组。
+
+    每个补丁对应 ``prepared["regions"][i]`` 在暂存稿中的行段 ``[start, end]``；
+    只要覆盖该行段的复查块 ``focus_blocks`` 中没有任何 ``confirmed_errors``，
+    该补丁即视为独立复查通过。
+    """
+    err_lines = {int(e["tex_line"]) for e in (confirmed_errors or [])
+                 if isinstance(e, dict) and e.get("tex_line") is not None}
+    block_spans = []
+    for blk in focus_blocks or []:
+        lines = blk.get("lines") or []
+        if lines:
+            block_spans.append((int(lines[0]["line"]), int(lines[-1]["line"])))
+
+    clean: list[dict] = []
+    rolled_back: list[dict] = []
+    applied = list(prepared.get("applied") or [])
+    regions = list(prepared.get("regions") or [])
+    for idx, ap in enumerate(applied):
+        reg = regions[idx] if idx < len(regions) else {"start": ap["start"], "end": ap["end"]}
+        r_start, r_end = int(reg["start"]), int(reg["end"])
+        dirty = False
+        matched_span = False
+        for b_start, b_end in block_spans:
+            if b_start <= r_end and b_end >= r_start:
+                matched_span = True
+                if any(b_start <= el <= b_end for el in err_lines):
+                    dirty = True
+                    break
+        if not matched_span:
+            dirty = any(r_start <= el <= r_end for el in err_lines)
+        if dirty:
+            rolled_back.append({
+                "range": [ap["start"], ap["end"]],
+                "errors": list(ap.get("errors") or []),
+                "why": ap.get("why") or "",
+                "reason": "所在复查区域仍有未消除的确认错误，回滚此补丁",
+            })
+        else:
+            clean.append(ap)
+    return clean, rolled_back
+
+
+def commit_partial_patches(prepared: dict, clean_applied: list[dict],
+                           notes_path: Path) -> dict:
+    """只把复查通过的补丁子集重新应用到原稿并原子提交，未通过的补丁保持原稿不变。"""
+    if not clean_applied:
+        return {"committed": False, "reason": "没有复查通过的补丁可提交"}
+    before_raw = prepared.get("before_raw")
+    before_text = prepared.get("before_text")
+    if before_raw is None or before_text is None:
+        return {"committed": False, "reason": "缺少原稿缓存，无法重建部分补丁"}
+    try:
+        new_raw = LPATCH.apply_patches(before_raw, before_text, clean_applied)
+    except LPATCH.PatchError as exc:
+        return {"committed": False,
+                "reason": "部分补丁重建失败：%s" % str(exc)[:200]}
+    problems = LPATCH.outside_unchanged(before_raw, new_raw, clean_applied)
+    if problems:
+        return {"committed": False,
+                "reason": "部分补丁改到了范围之外：%s" % "；".join(problems)[:200]}
+    staged = Path(notes_path).with_name(Path(notes_path).stem + ".patch.tex")
+    staged.write_bytes(new_raw)
+    sub_prepared = {
+        "performed": True,
+        "staged": str(staged),
+        "before_sha256": prepared.get("before_sha256"),
+        "after_sha256": hashlib.sha256(new_raw).hexdigest(),
+    }
+    res = commit_patch(sub_prepared, notes_path)
+    if res["committed"]:
+        res["committed_count"] = len(clean_applied)
+        res["after_sha256"] = sub_prepared["after_sha256"]
+    return res
+
+
 def commit_patch(prepared: dict, notes_path: Path) -> dict:
     """局部复查通过后提交：先核对原稿哈希，再原子替换（中断也不会有半份稿）。"""
     if not prepared.get("performed") or not prepared.get("staged"):
@@ -1198,8 +1277,8 @@ def _parser() -> argparse.ArgumentParser:
                     help="端点密钥（首选用环境变量/共享配置，命令行会在 ps 里可见）")
     ap.add_argument("--review-timeout", type=float, default=90.0,
                     help="单次评审调用超时秒数（默认 90）")
-    ap.add_argument("--review-max-tokens", type=int, default=1200,
-                    help="单次评审输出上限（默认 1200）")
+    ap.add_argument("--review-max-tokens", type=int, default=DEFAULT_REVIEW_MAX_TOKENS,
+                    help="单次评审输出上限（默认 %d）" % DEFAULT_REVIEW_MAX_TOKENS)
     ap.add_argument("--review-retries", type=int, default=3,
                     help="端点 5xx/连不上时的重试次数（默认 3；测试可设 0）")
     ap.add_argument("--review-temperature", type=float, default=PGL.DEFAULT_TEMPERATURE,
@@ -1485,9 +1564,35 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
 
     fresh = report["status"] == "pass"
     commit = {"committed": False, "reason": "局部复查未通过：不提交补丁"}
+    rolled_back: list[dict] = []
+    partial_commit = False
     if fresh:
         commit = commit_patch(prepared, notes_path)
+    elif (result.get("review_status") == "ok"
+          and report["status"] == "errors"
+          and len(prepared.get("applied") or []) > 1
+          and bool(getattr(complete, "is_remote_http", False))):
+        # 按区局部提交：只落盘复查完全干净的补丁，回滚仍有错的区域（报告仍保持 status=errors）
+        clean_applied, rolled_back = _partition_clean_patches(
+            prepared, focus, result.get("confirmed") or [])
+        if clean_applied and rolled_back:
+            sub = commit_partial_patches(prepared, clean_applied, notes_path)
+            if sub.get("committed"):
+                partial_commit = True
+                commit = {
+                    "committed": True,
+                    "reason": ("按区局部提交：已提交 %d/%d 处复查通过的补丁，"
+                               "回滚 %d 处未通过补丁（原稿仍含未消除错误）"
+                               % (len(clean_applied), len(prepared["applied"]),
+                                  len(rolled_back))),
+                }
+                staged_scan = scan_notes(notes_path)
     report["patch"].update({"committed": commit["committed"],
+                            "partial_commit": partial_commit,
+                            "committed_count": (
+                                len(prepared["applied"]) - len(rolled_back)
+                                if commit["committed"] else 0),
+                            "rolled_back": rolled_back,
                             "commit_reason": commit["reason"],
                             "re_review": {"status": report["status"],
                                           "scope": scope}})
@@ -1499,6 +1604,11 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
         if report["status"] == "pass":
             report["status"] = "errors"
         report["next_action"] = _next_action(report["status"])
+    elif partial_commit:
+        _discard_staged(notes_path)
+        # 按区部分提交：仍有未通过复查的错误留在正式稿中，报告诚实保持 errors
+        report["status"] = "errors"
+        report["next_action"] = _next_action("errors")
     # 报告的 notes/fuse 永远指向磁盘上真实的那份，免得查指纹时被判成 stale
     report["notes"] = {"path": str(notes_path),
                        "sha256": _sha256(notes_path),
@@ -1532,10 +1642,13 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
     report["attempts"] = history
     _write_report(report, out_path)
 
-    if commit["committed"]:
+    if commit["committed"] and not partial_commit:
         _discard_staged(notes_path)      # 提交成功后清掉自己的暂存/记录
         print("  ✅ %s" % commit["reason"])
         return 0
+    if partial_commit:
+        print("  ⚠️ %s" % commit["reason"])
+        return 3 if args.unblocked else 1
     print("  ⚠️ %s" % commit["reason"])
     if report["status"] in ("unavailable", "not_reviewed", "partial"):
         # 复查没跑完：改稿依据无法验证，原稿保留（run.sh 按降级开关决定是否继续）
