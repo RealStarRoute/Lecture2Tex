@@ -1253,11 +1253,17 @@ def _formula_tokens(s: str) -> set[str]:
     return out
 
 
-_RELATION_RE = re.compile(
-    r"(?:=|\\neq|\\ne|\\equiv|\\approx|\\sim|\\le|\\leq|\\ge|\\geq|\\to|\\rightarrow|"
-    r"\\xrightarrow|\\mapsto|\\iff|\\Rightarrow|\\Leftarrow|\\in|\\notin|\\subset|"
-    r"\\subseteq|\\supset|\\supseteq|\\begin\{)"
+_STRONG_RELATION_RE = re.compile(
+    r"(?:=|<|>|\\neq|\\ne|\\equiv|\\approx|\\le|\\leq|\\ge|\\geq|"
+    r"\\iff|\\Rightarrow|\\Leftarrow|\\mapsto|\\xrightarrow|\\begin\{)"
 )
+_LEADING_DANGLING_OP_RE = re.compile(
+    r"^(?:[=+\-]|\\(?:sim|approx|times|cdot|pm|mp|in|notin|subset|subseteq|to|rightarrow)\b)"
+)
+_QUANTIFIER_RE = re.compile(r"\\(?:exists|forall)\b")
+_EQ_PREDICATE_RE = re.compile(r"(?:=|<|>|\\neq|\\ne|\\equiv|\\le|\\leq|\\ge|\\geq|\\iff|\\Rightarrow)")
+_RICH_MATH_RE = re.compile(r"\\(?:d|t)?frac\b|\\(?:int|sum|prod|lim|sqrt|begin)\b")
+MAX_BACKFILL_PER_SECTION = 3
 _FRAC_ARG = r"(?:[^{}]|\{[^{}]*\})*"
 _FRAC_REL = r"(?:=|\\neq|\\ne|\\to|\\rightarrow|\\xrightarrow|\\mapsto|\\longmapsto|\\iff)"
 _FRAC_DIVIDER_OCR_RE = re.compile(
@@ -1267,7 +1273,7 @@ _FRAC_DIVIDER_OCR_RE = re.compile(
 
 
 def _is_meaningful_formula(raw: str) -> bool:
-    """过滤 OCR 噪声碎片、残缺表格行、纯标注记号与裸运算符，避免把垃圾塞进正文。"""
+    """过滤 OCR 噪声碎片、残缺表格行、黑板速记半句与无上下文杂碎，只保留完整独立的高价值公式。"""
     s = str(raw or "").strip()
     if not s:
         return False
@@ -1284,16 +1290,38 @@ def _is_meaningful_formula(raw: str) -> bool:
         return False
     if re.search(r"\\mathbb\{[A-Z]\}(?:_\{?[A-Za-z0-9]+\}?)?[\s$]+\\mathbb\{[A-Z]\}", s):
         return False
+    # 一行内拼了多段无连接词的 `$...$ $...$` 零散草稿（如 `$(mvb)t$ $Q=It$`、`$pl$ $RIt^2$`、`$v_{10}$ $v_{20}$`）：
+    # 只要其中任一段不是完整等式/不等式（或以运算符开头），即判为杂碎草稿丢弃
+    if "\n" not in s and "$$" not in s:
+        inline_segs = re.findall(r"(?<!\\)\$([^$]+)(?<!\\)\$", s)
+        if len(inline_segs) >= 2:
+            outside = re.sub(r"(?<!\\)\$[^$]+(?<!\\)\$", " ", s).strip()
+            if len(re.findall(r"[\u4e00-\u9fff]", outside)) < 3:
+                if any(not _STRONG_RELATION_RE.search(seg)
+                       or _LEADING_DANGLING_OP_RE.match(seg.strip())
+                       for seg in inline_segs):
+                    return False
     stripped = _SUFFIX_STRIP_RE.sub("", _PREFIX_STRIP_RE.sub("", s))
+    # 剥离外层定界符后检查首尾悬空运算符（如 `= 8.31\times 10^{-3}`、`$-G\frac{M_e m}{R_e}$`、`$\sim 10^{-6}\text{ m}$`）
+    inner_head = re.sub(r"^(?:\$\$|\$|\\\[)\s*", "", stripped).strip()
+    if _LEADING_DANGLING_OP_RE.match(inner_head):
+        return False
     body = re.sub(r"[\$\s\{\}\(\)\[\]\\.,;:，。；：]", "", stripped)
     if len(body) < 3:
         return False
-    # 必须包含实际数学关系/等式/映射/环境，剔除 `(1)`、`F_2` 等纯黑板旁注
-    if not _RELATION_RE.search(stripped):
+    # 孤立的单变量赋常数（如 `$E_k=0$`、`$E_p=0$`、`$x=1$`），脱离上下文无意义
+    if re.fullmatch(r"\$?\s*(?:\\boxed\{)?[A-Za-z](?:_\{?[A-Za-z0-9]+\}?)?\s*=\s*-?[0-9]+(?:\.[0-9]+)?\}?\s*\$?", stripped):
         return False
-    # 末尾悬空等号或悬空属于号（如 `$0=$`、`$n=m=0$ $1\in$`）
+    # 含 \exists/\forall 但无等式/不等式谓词的黑板速记（如 `A \exists g(x) \in R[x]`），缺结论不可独立成段
+    if _QUANTIFIER_RE.search(stripped) and not _EQ_PREDICATE_RE.search(stripped):
+        return False
+    # 必须包含强数学断言关系（等式/不等式/蕴含/映射/环境），不再把裸 `\in`/`\subset`/`\sim`/`\to` 单独当公式
+    if not _STRONG_RELATION_RE.search(stripped):
+        return False
+    # 末尾悬空等号、属于号或推导箭头（如 `$0=$`、`$e=1 \implies$`）
     tail_clean = stripped.rstrip("$ ").rstrip()
-    if tail_clean.endswith(("=", r"\in", r"\subset", r"\subseteq", "+", "-", r"\to")):
+    if tail_clean.endswith(("=", r"\in", r"\subset", r"\subseteq", "+", "-",
+                            r"\to", r"\rightarrow", r"\implies", r"\Rightarrow", r"\iff")):
         return False
     # 明显重复自等 OCR 错认（如 `m = m = 0`、`m = m |= 0`）
     if re.search(r"(?<![A-Za-z])([a-zA-Z])\s*=\s*\1(?:\s*=|\s*\|=)", stripped):
@@ -1301,7 +1329,7 @@ def _is_meaningful_formula(raw: str) -> bool:
     # 过短的纯属于声明碎片（如 `m \in \mathbb{Z}^{>0}` / `a \in \mathbb{R}`），正文已用文字表述
     if re.fullmatch(r"\$?\s*[a-zA-Z]\s*\\in\s*\\mathbb\{[A-Z]\}(?:\^\{?[^}\s]+\}?)?\s*\$?", stripped):
         return False
-    # 纯单个命令/符号（如 `\deg`、`\cdot`、`\downarrow f`）
+    # 有效符号数门槛：至少 2 个有效 token
     toks = _formula_tokens(stripped)
     if len(toks) < 2:
         return False
@@ -1430,6 +1458,7 @@ def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str
         best_pos = n_slots - 1
         best_sc = -1e9
         best_id_hit = 0
+        best_overlap = 0.0
         for s_i, (line_idx, _para) in enumerate(slots):
             id_hit = len(id_toks & slot_toks[s_i])
             overlap = len(ftoks & slot_toks[s_i]) / max(1, len(ftoks))
@@ -1440,9 +1469,10 @@ def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str
                 best_sc = sc
                 best_pos = line_idx
                 best_id_hit = id_hit
-        # 跨节残留防护：正文有 >=2 段时，若公式里核心标识符在整节所有段落中一个都没出现过，
-        # 说明是上一节/下一节残留在同一块黑板上的旧公式，跳过不硬插。
-        if n_slots >= 2 and len(id_toks) >= 2 and best_id_hit == 0:
+                best_overlap = overlap
+        # 跨节残留/弱相关防护：正文有 >=2 段时，要求至少命中 1 个核心标识符且符号重叠率 >= 0.25，
+        # 避免把黑板残留或无关草稿硬塞进不搭边的段落。
+        if n_slots >= 2 and len(id_toks) >= 2 and (best_id_hit == 0 or best_overlap < 0.25):
             continue
         insertions.setdefault(best_pos, []).append(rendered)
         inserted_n += 1
@@ -1481,6 +1511,13 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
         seen.add(core)
     if not missing:
         return txt, 0
+    # 单节补录数量设上限：按公式信息量（有效符号数）保留最具价值的至多 MAX_BACKFILL_PER_SECTION 条，
+    # 再恢复原始出现顺序，防止琐碎板书把一节切得支离破碎。
+    if len(missing) > MAX_BACKFILL_PER_SECTION:
+        ranked = sorted(range(len(missing)),
+                        key=lambda i: len(_formula_tokens(missing[i][0])),
+                        reverse=True)[:MAX_BACKFILL_PER_SECTION]
+        missing = [missing[i] for i in sorted(ranked)]
 
     ready_items: list[tuple[str, float | None, str]] = []
     skipped = 0
@@ -1494,9 +1531,18 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
                     raw_wrap = "\\[\n\\begin{array}{l}\n%s\n\\end{array}\n\\]" % (
                         " \\\\\n".join(rows))
                 else:
-                    if not _looks_bare_latex(raw):
-                        ready_items.append((raw, r_t, fix_glyphs(raw)))
-                    continue
+                    # 单行 `$...$`：绝不把裸行内碎片直接当独立段落硬插！
+                    # 仅将纯数学公式（含成对并排的完整等式）规范包装为居中行间公式。
+                    m_pure = re.fullmatch(r"\$([^$]+)\$", raw.strip())
+                    if m_pure:
+                        raw_wrap = "\\[\n%s\n\\]" % m_pure.group(1).strip()
+                    else:
+                        segs_m = re.findall(r"(?<!\\)\$([^$]+)(?<!\\)\$", raw.strip())
+                        outside_m = re.sub(r"(?<!\\)\$[^$]+(?<!\\)\$", " ", raw.strip()).strip()
+                        if len(segs_m) >= 2 and not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", outside_m):
+                            raw_wrap = "\\[\n%s\n\\]" % r" \quad ".join(p.strip() for p in segs_m)
+                        else:
+                            continue
             else:
                 raw_wrap = raw
             complete = any(x in raw_wrap for x in (r"\[", "$$")) or bool(
