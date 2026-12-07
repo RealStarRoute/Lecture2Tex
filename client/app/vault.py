@@ -853,13 +853,42 @@ def resolve_lecture_dir(lid: str, root: Path | None = None) -> Path | None:
     if not lid or ".." in lid or "/" in lid or "\\" in lid:
         return None
     base = (root or vault_root()).resolve()
-    rel = lid.replace("__", "/")
-    target = (base / rel).resolve()
-    try:
-        target.relative_to(base)
-    except ValueError:
-        return None
-    return target if _is_lecture_dir(target) else None
+
+    def _valid(rel: str) -> Path | None:
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            return None
+        target = (base / rel).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            return None
+        return target if _is_lecture_dir(target) else None
+
+    # 1. 快路径：标准 "__" → "/"（覆盖绝大多数不含双下划线的目录名）
+    hit = _valid(lid.replace("__", "/"))
+    if hit is not None:
+        return hit
+
+    # 2. 兜底：课程名以 "_" 结尾（如 foo_ + "__" + 1 -> foo___1）或含 "__" 时，
+    #    左贪婪 replace("__", "/") 会错切，改按右切分及实际目录回退匹配。
+    if "__" in lid:
+        course_part, lec_part = lid.rsplit("__", 1)
+        hit = _valid(f"{course_part}/{lec_part}")
+        if hit is not None:
+            return hit
+
+    if base.is_dir():
+        for child in base.iterdir():
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            if _encode_id(child.name) == lid and _is_lecture_dir(child):
+                return child.resolve()
+            if lid.startswith(child.name + "__"):
+                rest = lid[len(child.name) + 2:]
+                sub = child / rest
+                if sub.is_dir() and _is_lecture_dir(sub):
+                    return sub.resolve()
+    return None
 
 
 def build_vault_reader_payload(lid: str, root: Path | None = None, *,
@@ -868,6 +897,7 @@ def build_vault_reader_payload(lid: str, root: Path | None = None, *,
     d = resolve_lecture_dir(lid, root)
     if d is None or (audio_only and _audio_notes_pdf(d) is None):
         return None
+    base = (root or vault_root()).resolve()
     content = lecture_content_dir(d, audio_only=audio_only)
     payload = readermod.build_reader_payload(content, lid)
     variant = "?variant=audio" if audio_only else ""
@@ -886,7 +916,10 @@ def build_vault_reader_payload(lid: str, root: Path | None = None, *,
 
     vid = _find_video(d)
     pdf = _find_pdf(d, audio_only=audio_only)
-    rel = lid.replace("__", "/")
+    try:
+        rel = d.relative_to(base).as_posix()
+    except ValueError:
+        rel = lid.replace("__", "/")
     payload["source"] = "vault"
     payload["title"] = _load_json(d / _LINK_FILE).get("title") or f"本地讲义 · {rel}"
     payload["has_video"] = vid is not None

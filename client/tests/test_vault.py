@@ -407,6 +407,32 @@ class VaultClientTest(unittest.TestCase):
         finally:
             shutil.rmtree(cdir, ignore_errors=True)
 
+    def test_resolve_lecture_dir_handles_trailing_and_double_underscores(self):
+        import shutil
+        from app import vault
+        from urllib.parse import quote
+
+        created = []
+        try:
+            for cname in ("audio-check-trailing_", "audio-check-mid__name"):
+                cdir = vault.vault_root() / cname
+                created.append(cdir)
+                lec = cdir / "1"
+                (lec / "audio-only" / "build").mkdir(parents=True, exist_ok=True)
+                (lec / "audio-only" / "build" / "notes.pdf").write_bytes(b"%PDF-1.4 ok")
+                (lec / "audio-only" / "fuse.json").write_text(
+                    json.dumps({"sections": [{"title": "下划线回归"}]}), encoding="utf-8"
+                )
+                lid = f"{cname}__1"
+                self.assertEqual(vault.resolve_lecture_dir(lid), lec.resolve())
+                st, _, raw = self._get(f"/api/vault/lectures/{quote(lid)}/reader")
+                self.assertEqual(st, 200)
+                payload = json.loads(raw.decode("utf-8"))
+                self.assertEqual(payload["sections"][0]["title"], "下划线回归")
+        finally:
+            for cdir in created:
+                shutil.rmtree(cdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
