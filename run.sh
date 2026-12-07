@@ -170,6 +170,16 @@ if [[ -z "$PY" || ! -x "$PY" ]]; then
   done
 fi
 PY=${PY:-$(command -v python3)}
+# 加载统一配置中心 lecture2tex.json 的默认值（显式传入的环境变量优先级永远最高）
+if [[ -f "$S/config_center.py" ]]; then
+  _cfg_env="$("$PY" "$S/config_center.py" --shell-defaults 2>/dev/null || true)"
+  if [[ -n "$_cfg_env" ]]; then
+    if [[ "$TEX_BACKEND" != "api" ]]; then
+      _cfg_env="$(printf '%s\n' "$_cfg_env" | grep -vE 'TIER2_MODEL|CONTENT_REVIEW_MODEL' || true)"
+    fi
+    eval "$_cfg_env"
+  fi
+fi
 SKIP=",${SKIP:-},"
 skip() { [[ "$SKIP" == *",$1,"* ]]; }
 ASR_PY=${ASR_PY:-$HOME/venvs/asr/bin/python}
@@ -844,6 +854,10 @@ fi
 # 自动生成端到端质量评分卡（不阻断流水线）
 if [[ -f "$ROOT/eval/quality_scorecard.py" ]]; then
   "$PY" -u "$ROOT/eval/quality_scorecard.py" "$V" > "$V/logs/quality_scorecard.log" 2>&1 || true
+fi
+# 自动生成逐讲全链路成本账单 cost_report.json / cost_report.md（不阻断流水线）
+if [[ -f "$ROOT/eval/cost_report.py" ]]; then
+  "$PY" -u "$ROOT/eval/cost_report.py" "$V" > "$V/logs/cost_report.log" 2>&1 || true
 fi
 
 say "全链路完成"
