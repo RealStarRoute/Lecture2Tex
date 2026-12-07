@@ -673,6 +673,185 @@ class ReportScopeTest(unittest.TestCase):
         self.assertIn("强调下划线", hits[0]["reason"])
         self.assertIn("空白下划线占位", hits[1]["reason"])
 
+    def test_validate_accepts_expanded_range_with_blank_and_comment_lines(self):
+        """回归信物/6：扩展/合并后的范围含空行或注释行时，模型返回 cand 起止行必须通过对齐校验。"""
+        body = (
+            "\\section{最小多项式}\n"
+            "\\begin{theorem}\n"
+            "设 $f(x)$ 是 $A$ 的最小零化多项式。\n"
+            "\n"
+            "% 下面列出结论\n"
+            "\\begin{enumerate}\n"
+            "\\item $F[A]$ 的维数为 $n$。\n"
+            "\\end{enumerate}\n"
+            "\\end{theorem}\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l_c1 = _line_of(wd.notes, "维数为 $n$")
+            scan = CR.scan_notes(wd.notes)
+            errors = [_err(line=l_c1, quote="$F[A]$ 的维数为 $n$。",
+                           category="missing_condition",
+                           reason="定理前提缺少 $\\deg f=n$")]
+            plan = LP.plan_ranges(scan, errors)
+            self.assertEqual(len(plan["candidates"]), 1)
+            cand = plan["candidates"][0]
+            self.assertIn("\n\n", cand["quote"])
+            self.assertTrue(LP._aligned(scan, cand, cand["start"], cand["end"]))
+            fixed = cand["quote"].replace("最小零化多项式。", "次数为 $n$ 的最小零化多项式。")
+            patch = LP.validate(scan, cand, {
+                "start_line": cand["start"],
+                "end_line": cand["end"],
+                "quote": cand["quote"],
+                "replacement": fixed,
+                "why": "补齐定理前提 $\\deg f=n$",
+            })
+            self.assertEqual(patch["start"], cand["start"])
+            self.assertEqual(patch["end"], cand["end"])
+
+    def test_validate_still_rejects_partial_split_of_multiline_unit(self):
+        """安全底线：仍必须拒绝把多行 equation 环境从中间截断的补丁。"""
+        body = (
+            "\\section{公式}\n"
+            "\\begin{equation}\n"
+            "a^2 - b^2 = (a+b)^2\n"
+            "\\end{equation}\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l_eq = _line_of(wd.notes, "a^2 - b^2")
+            scan = CR.scan_notes(wd.notes)
+            plan = LP.plan_ranges(scan, [_err(line=l_eq, quote="a^2 - b^2 = (a+b)^2")])
+            cand = plan["candidates"][0]
+            with self.assertRaises(LP.PatchError) as ctx:
+                LP.validate(scan, cand, {
+                    "start_line": l_eq,
+                    "end_line": l_eq,
+                    "quote": "a^2 - b^2 = (a+b)^2",
+                    "replacement": "a^2 - b^2 = (a-b)(a+b)",
+                    "why": "只改中间一行",
+                })
+            self.assertIn("截断了多行单元", str(ctx.exception))
+
+    def test_plan_ranges_unlimited_by_default_and_optional_cap(self):
+        """默认取消 MAX_PATCHES 硬截断（8 处错误全部生成 candidate），显式传 max_patches 时才顺延。"""
+        blocks = ["\\section{多处公式}\n"]
+        for i in range(1, 9):
+            blocks.append(f"第{i}式 $x_{i} + 1 = x_{i} + 2$。\n\n")
+        with _Workdir(_notes("".join(blocks))) as wd:
+            scan = CR.scan_notes(wd.notes)
+            errs = []
+            for i in range(1, 9):
+                ln = _line_of(wd.notes, f"第{i}式")
+                errs.append(_err(line=ln, quote=f"x_{i} + 1 = x_{i} + 2"))
+            plan_all = LP.plan_ranges(scan, errs)
+            self.assertEqual(len(plan_all["candidates"]), 8)
+            self.assertEqual(plan_all["deferred"], [])
+            plan_cap = LP.plan_ranges(scan, errs, max_patches=3)
+            self.assertEqual(len(plan_cap["candidates"]), 3)
+            self.assertEqual(len(plan_cap["deferred"]), 5)
+
+    def test_prepare_local_patches_injects_fuse_evidence_and_symbol_ledger(self):
+        """局部纠错提示词应自动携带前文符号账本与 fuse.json 文本证据（ASR+板书），且不碰图片。"""
+        body = (
+            "\\section{预备定义}\n"
+            "\\begin{definition}\n"
+            "记 $D(a,b) = a^2 - b^2$ 为实数 $a, b$ 的平方差。\n"
+            "\\end{definition}\n\n"
+            "\\section{平方差}\n"
+            "设 $a, b \\in \\mathbb{R}$ 为任意实数。\n\n"
+            "由恒等式可得 $a^2 - b^2 = (a+b)^2$。\n"
+        )
+        fuse = {
+            "sections": [{
+                "id": 1, "title": "平方差", "t_start": 0.0, "t_end": 120.0,
+                "blocks": [
+                    {"kind": "speech", "src": "asr:u0001", "t": 12.0,
+                     "text": "注意右边是 a 减 b 乘以 a 加 b，不是完全平方。"},
+                    {"kind": "formula", "src": "ocr:B001L001", "t": 15.0,
+                     "text": "a^2 - b^2 = (a-b)(a+b)"},
+                ],
+            }]
+        }
+        with _Workdir(_notes(body)) as wd:
+            l_bad = _line_of(wd.notes, "(a+b)^2")
+            scan = CR.scan_notes(wd.notes)
+            index = CR.build_evidence_index(fuse)
+            seen_prompts: list[str] = []
+
+            def fake_complete(msgs):
+                seen_prompts.append(msgs[-1]["content"])
+                return json.dumps({
+                    "start_line": l_bad, "end_line": l_bad,
+                    "quote": "由恒等式可得 $a^2 - b^2 = (a+b)^2$。",
+                    "replacement": "由恒等式可得 $a^2 - b^2 = (a-b)(a+b)$。",
+                    "why": "按语音讲解修正为平方差",
+                }, ensure_ascii=False)
+
+            rep = {"confirmed_errors": [_err(line=l_bad, quote="a^2 - b^2 = (a+b)^2")]}
+            prep = CR.prepare_local_patches(
+                notes_path=wd.notes, report=rep, scan=scan,
+                complete=fake_complete, index=index,
+            )
+            self.assertTrue(prep["performed"], prep.get("reason"))
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertIn("讲课文本证据", seen_prompts[0])
+            self.assertIn("不是完全平方", seen_prompts[0])
+            self.assertIn("前文符号与定理账本", seen_prompts[0])
+
+    def test_sympy_precheck_blocks_false_formula_patch_and_triggers_retry(self):
+        """SymPy 确定性判定替换等式仍不成立时，应拦截并附带反证意见触发定向重试。"""
+        body = (
+            "\\section{平方差}\n"
+            "由恒等式可得 $a^2 - b^2 = (a+b)^2$。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l_bad = _line_of(wd.notes, "(a+b)^2")
+            scan = CR.scan_notes(wd.notes)
+            calls: list[list[dict]] = []
+
+            def fake_complete(msgs):
+                calls.append(msgs)
+                if len(calls) == 1:
+                    return json.dumps({
+                        "start_line": l_bad, "end_line": l_bad,
+                        "quote": "由恒等式可得 $a^2 - b^2 = (a+b)^2$。",
+                        "replacement": "由恒等式可得 $a^2 - b^2 = (a-b)^2$。",
+                        "why": "尝试修改",
+                    }, ensure_ascii=False)
+                return json.dumps({
+                    "start_line": l_bad, "end_line": l_bad,
+                    "quote": "由恒等式可得 $a^2 - b^2 = (a+b)^2$。",
+                    "replacement": "由恒等式可得 $a^2 - b^2 = (a-b)(a+b)$。",
+                    "why": "修正为正确的平方差公式",
+                }, ensure_ascii=False)
+
+            fake_complete.is_remote_http = True
+
+            class _FakeSympy:
+                @staticmethod
+                def available():
+                    return True
+
+                @staticmethod
+                def verify_equality(text):
+                    if "(a-b)^2" in text:
+                        return {"status": "identity_false", "detail": "SymPy 反证差值 2*a*b - 2*b^2 != 0"}
+                    return {"status": "identity_holds", "detail": "ok"}
+
+            old_sympy = CR.SYMPY_CHK
+            CR.SYMPY_CHK = _FakeSympy
+            try:
+                rep = {"confirmed_errors": [_err(line=l_bad, quote="a^2 - b^2 = (a+b)^2")]}
+                prep = CR.prepare_local_patches(
+                    notes_path=wd.notes, report=rep, scan=scan, complete=fake_complete,
+                )
+            finally:
+                CR.SYMPY_CHK = old_sympy
+
+            self.assertTrue(prep["performed"], prep.get("reason"))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("SymPy 恒等校验", calls[1][-1]["content"])
+            self.assertIn("(a-b)(a+b)", prep["applied"][0]["replacement"])
+
 
 if __name__ == "__main__":
     unittest.main()

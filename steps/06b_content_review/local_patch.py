@@ -40,8 +40,8 @@ import proofgrader_lite as PGL
 MAX_PATCH_LINES = 24
 #: 每侧附带多少行只读上下文（同节、不进替换范围）。
 CONTEXT_LINES = 8
-#: 一次最多打几个补丁（多了说明评审结论本身可疑）。
-MAX_PATCHES = 6
+#: 一次最多打几个补丁；``None`` 表示不截断（由逐区校验与局部复查兜底）。
+MAX_PATCHES: int | None = None
 #: 替换文本长度上限（相对原文的倍数 + 固定余量）。
 MAX_GROWTH = 4.0
 
@@ -193,8 +193,25 @@ def _clamp_body(scan: dict, start: int, end: int) -> tuple:
     return start, end
 
 
+def _snap_to_units(scan: dict, start: int, end: int) -> tuple[int, int]:
+    """若起止行落在某个多行单元内部，向外吸附到该完整单元的起止行，避免半切公式块。"""
+    changed = True
+    while changed:
+        changed = False
+        for u in scan["units"]:
+            if u["start"] <= end and u["end"] >= start:
+                if u["start"] < start:
+                    start = u["start"]
+                    changed = True
+                if u["end"] > end:
+                    end = u["end"]
+                    changed = True
+    return start, end
+
+
 def plan_ranges(scan: dict, errors: list[dict], *,
-                max_lines: int = MAX_PATCH_LINES) -> dict:
+                max_lines: int = MAX_PATCH_LINES,
+                max_patches: int | None = MAX_PATCHES) -> dict:
     """按确认错误切出**互不重叠**的补丁范围；返回 ``{candidates, refused}``。
 
     每个 candidate 都带：真实行号范围、该范围原文、同节只读上下文、
@@ -221,6 +238,8 @@ def plan_ranges(scan: dict, errors: list[dict], *,
         if kind == "paragraph":
             start, end = _grow_paragraph(scan, start, end, max_lines=max_lines)
         start, end = _expand_premise_or_env(scan, start, end, err, max_lines=max_lines)
+        start, end = _clamp_body(scan, start, end)
+        start, end = _snap_to_units(scan, start, end)
         start, end = _clamp_body(scan, start, end)
         if end - start + 1 > max_lines:
             refused.append({"error_index": idx, "tex_line": line,
@@ -271,14 +290,14 @@ def plan_ranges(scan: dict, errors: list[dict], *,
         out.append(cand)
 
     deferred: list[dict] = []
-    if len(out) > MAX_PATCHES:
-        for cand in out[MAX_PATCHES:]:
+    if max_patches is not None and max_patches > 0 and len(out) > max_patches:
+        for cand in out[max_patches:]:
             for i in cand["errors"]:
                 deferred.append({"error_index": i,
                                  "tex_line": errors[i].get("tex_line"),
                                  "reason": "本轮已达单次上限 %d 处，顺延至下一轮"
-                                           % MAX_PATCHES})
-        out = out[:MAX_PATCHES]
+                                           % max_patches})
+        out = out[:max_patches]
 
     for cand in out:
         cand.update(_context(scan, cand["start"], cand["end"]))
@@ -322,14 +341,17 @@ PATCH_SYSTEM = """你是 TeX 讲义的局部纠错器。评审已经在下面这
    也不得把【只读上下文】抄进来；
 5. 括号、`\\begin{…}`/`\\end{…}`、`$`/`\\[` 必须自平衡，不能把环境改断；
 6. 只修评审指出的问题，不要顺手润色、不要改公式编号与图片引用；
-7. 修补 `proof_gap`（证明跳步）或 `missing_condition`（缺条件）时，补入的论证必须**逻辑自洽完整**（例如明确写出区间长度趋于 $0$、分母非零等关键过渡条件），避免补完后又留下新的次级小跳步。
+7. 修补 `proof_gap`（证明跳步）或 `missing_condition`（缺条件）时，补入的论证必须**逻辑自洽完整**（例如明确写出区间长度趋于 $0$、分母非零等关键过渡条件），避免补完后又留下新的次级小跳步；
+8. 修补 `formula_error`（公式错误）时，若提示中提供了【前文符号与定理账本】或【讲课文本证据（语音讲解/板书）】，请结合其中的记号约定与老师讲解核对下标、系数与符号，确保修正后的等式数学上成立且与全篇记号一致。
 
 如果这段其实不需要改（例如评审结论不成立），输出
 {"start_line": 0, "end_line": 0, "quote": "", "replacement": "", "why": "不改的理由"}。"""
 
 
-def build_messages(cand: dict, errors: list[dict]) -> list[dict]:
-    """拼一次局部纠错的提示：待改区域 + 只读上下文 + 已确认错误。
+def build_messages(cand: dict, errors: list[dict], *,
+                   evidence: list[dict] | None = None,
+                   symbol_ledger: str | None = None) -> list[dict]:
+    """拼一次局部纠错的提示：待改区域 + 只读上下文 + 已确认错误（+ 可选纯文本证据与符号账本）。
 
     只有**待改区域**的行带 ``L<行号>|`` 前缀；上下文行额外标 ``[只读]``，
     免得模型把上下文当成可改范围回抄进 ``quote``（那样范围校验必失败）。
@@ -349,7 +371,7 @@ def build_messages(cand: dict, errors: list[dict]) -> list[dict]:
             errs.append("   理由：%s" % _ws(e["reason"])[:300])
         if e.get("check"):
             errs.append("   复核方法：%s" % _ws(e["check"])[:300])
-    user = "\n".join([
+    parts = [
         "【位置】原文件第 %d–%d 行（节：%s；单元类型：%s）"
         % (cand["start"], cand["end"], cand.get("section") or "（无标题）", cand["kind"]),
         "",
@@ -361,9 +383,31 @@ def build_messages(cand: dict, errors: list[dict]) -> list[dict]:
         "",
         "【已确认错误】",
         "\n".join(errs) if errs else "（无）",
+    ]
+    if symbol_ledger and str(symbol_ledger).strip():
+        parts.extend([
+            "",
+            "【前文符号与定理账本】（只读，保持记号与约定一致）",
+            str(symbol_ledger).strip(),
+        ])
+    if evidence:
+        ev_lines = []
+        for ev in evidence:
+            src = ev.get("src") or ev.get("kind") or "-"
+            clock = ev.get("clock") or ""
+            tag = ("%s %s" % (src, clock)).strip()
+            ev_lines.append("- %s：%s" % (tag, _ws(ev.get("text"))[:240]))
+        if ev_lines:
+            parts.extend([
+                "",
+                "【讲课文本证据（语音讲解/板书原文，只读，供核对公式符号与下标）】",
+                "\n".join(ev_lines),
+            ])
+    parts.extend([
         "",
         "【输出】只输出一个 JSON 对象：start_line/end_line/quote/replacement/why。",
     ])
+    user = "\n".join(parts)
     return [{"role": "system", "content": PATCH_SYSTEM},
             {"role": "user", "content": user}]
 
@@ -408,18 +452,26 @@ def _balanced(text: str) -> list[str]:
     return why
 
 
+def _split_multi_unit(scan: dict, start: int, end: int) -> dict | None:
+    """若 [start, end] 把某个多行单元（如行间公式块）切成了两半，返回该单元；否则 None。"""
+    for u in scan["units"]:
+        if u["start"] <= end and u["end"] >= start:
+            if u["start"] < start or u["end"] > end:
+                return u
+    return None
+
+
 def _aligned(scan: dict, cand: dict, start: int, end: int) -> bool:
-    """模型给的范围必须是允许范围内的**完整单元**拼接，不能切半行/半个公式。"""
+    """模型给的范围必须在允许范围内、包含至少一个单元且不截断任何多行单元。
+
+    允许范围内部自然夹带空行或注释/格式行（``scan["units"]`` 省略了它们），
+    不再因此误拒与 ``cand`` 起止行一致的合法补丁。
+    """
     if start < cand["start"] or end > cand["end"] or start > end:
         return False
-    units = [u for u in scan["units"]
-             if u["start"] >= start and u["end"] <= end]
-    if not units:
+    if not any(u["start"] >= start and u["end"] <= end for u in scan["units"]):
         return False
-    covered = set()
-    for u in units:
-        covered.update(range(u["start"], u["end"] + 1))
-    return covered >= set(range(start, end + 1))
+    return _split_multi_unit(scan, start, end) is None
 
 
 def validate(scan: dict, cand: dict, patch: dict) -> dict:
@@ -433,9 +485,15 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
                          % (_ws(patch.get("why"))[:200] or "（没给理由）"))
     if start is None or end is None:
         raise PatchError("start_line/end_line 缺失或不是整数")
-    if not _aligned(scan, cand, start, end):
-        raise PatchError("范围 %s–%s 不在允许的 %s–%s 内，或没有按完整单元对齐"
+    if start < cand["start"] or end > cand["end"] or start > end:
+        raise PatchError("范围 %s–%s 不在允许的 %s–%s 内"
                          % (start, end, cand["start"], cand["end"]))
+    cut = _split_multi_unit(scan, start, end)
+    if cut is not None:
+        raise PatchError("范围 %s–%s 截断了多行单元 L%d–L%d，没有按完整单元对齐"
+                         % (start, end, cut["start"], cut["end"]))
+    if not any(u["start"] >= start and u["end"] <= end for u in scan["units"]):
+        raise PatchError("范围 %s–%s 不包含可改正文单元" % (start, end))
     original = "\n".join(scan["lines"][start - 1:end])
     quote = patch.get("quote")
     if not isinstance(quote, str) or _ws(quote) != _ws(original):

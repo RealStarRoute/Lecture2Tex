@@ -1219,8 +1219,62 @@ def _patch_failures(exc) -> str:
     return "%s: %s" % (type(exc).__name__, str(exc)[:240])
 
 
+def _patch_evidence_for_cand(cand: dict, scan: dict,
+                             index: list[dict] | None) -> list[dict]:
+    """为局部补丁候选区匹配纯文本证据（fuse.json 中的板书文本 + 同节 ASR 讲解，不读任何图片）。"""
+    if not index:
+        return []
+    lines = [{"line": cand["start"] + i, "text": t}
+             for i, t in enumerate(str(cand.get("quote") or "").split("\n"))]
+    for item in (cand.get("context_before") or []) + (cand.get("context_after") or []):
+        lines.append({"line": item["line"], "text": item["text"]})
+    title = cand.get("section") or scan["section_at"](cand["start"])["title"]
+    matched = attach_evidence({"title": title, "lines": lines}, index)[:4]
+    seen = {(e.get("kind"), e.get("src"), e.get("text")) for e in matched}
+    # 始终补入同节 ASR 讲解原话（最多 3 条），帮助模型对照口头讲解修正 OCR 符号/下标笔误
+    speech_added = sum(1 for e in matched if e.get("kind") == "speech")
+    for ev in index:
+        if speech_added >= 3:
+            break
+        if ev.get("kind") != "speech":
+            continue
+        if title and ev.get("section") != title:
+            continue
+        item = {"kind": "speech", "src": ev["src"], "t": ev["t"],
+                "clock": ev["clock"], "text": ev["text"][:200]}
+        key = (item["kind"], item["src"], item["text"])
+        if key in seen:
+            continue
+        seen.add(key)
+        matched.append(item)
+        speech_added += 1
+    return matched
+
+
+def _check_patch_formula_sympy(patch: dict, cand: dict,
+                               errors: list[dict]) -> None:
+    """对含 formula_error 的补丁替换文本做轻量 SymPy 预检，拦截明显恒不成立的改写。"""
+    if not SYMPY_CHK.available():
+        return
+    has_formula_err = any(
+        0 <= i < len(errors) and errors[i].get("category") == "formula_error"
+        for i in (cand.get("errors") or [])
+    )
+    if not has_formula_err:
+        return
+    for raw_line in str(patch.get("replacement") or "").split("\n"):
+        if "=" not in raw_line:
+            continue
+        sv = SYMPY_CHK.verify_equality(raw_line)
+        if sv.get("status") == "identity_false":
+            raise LPATCH.PatchError(
+                "替换后的等式未通过 SymPy 恒等校验：%s" % (sv.get("detail") or raw_line[:80])
+            )
+
+
 def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
-                          complete, allow_partial: bool = False) -> dict:
+                          complete, allow_partial: bool = False,
+                          index: list[dict] | None = None) -> dict:
     """把报告里的共识错误变成**暂存**的局部补丁（只写 ``*.patch.tex``）。
 
     硬规矩：
@@ -1239,18 +1293,22 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
     deferred: list[dict] = list(plan.get("deferred") or [])
 
     for cand in plan["candidates"]:
-        msgs = LPATCH.build_messages(cand, errors)
+        ev = _patch_evidence_for_cand(cand, scan, index)
+        ledger = build_symbol_ledger(scan, cand["start"])
+        msgs = LPATCH.build_messages(cand, errors, evidence=ev, symbol_ledger=ledger)
         patch = None
         last_exc = None
         for attempt in range(2):
             try:
                 raw = complete(msgs)
                 patch = LPATCH.validate(scan, cand, LPATCH.parse(raw))
+                _check_patch_formula_sympy(patch, cand, errors)
                 break
             except LPATCH.PatchError as exc:
                 last_exc = exc
+                patch = None
                 if attempt == 0 and getattr(complete, "is_remote_http", False):
-                    # 远端模型因引文少字/范围未对齐被拒时，带精确校验错误重试 1 次
+                    # 远端模型因引文少字/范围未对齐/SymPy 反证被拒时，带精确校验错误重试 1 次
                     msgs = list(msgs) + [
                         {"role": "assistant", "content": raw[:1500]},
                         {"role": "user", "content": (
@@ -1383,7 +1441,8 @@ def commit_partial_patches(prepared: dict, clean_applied: list[dict],
 
 
 def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dict],
-                           confirmed_errors: list[dict], complete) -> tuple[list[dict], list[dict], list[dict]]:
+                           confirmed_errors: list[dict], complete,
+                           index: list[dict] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """对局部复查未通过的补丁做最多 1 轮带反馈的定向二次修补。
 
     返回 ``(clean_patches, repaired_patches, still_rolled_back)``：
@@ -1431,7 +1490,17 @@ def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dic
             )
             if e.get("check"):
                 fb_lines.append("   复核依据：%s" % str(e.get("check") or "")[:300])
-        user = "\n".join([
+        ctx = LPATCH._context(scan, ap["start"], ap["end"])
+        cand_stub = {
+            "start": ap["start"], "end": ap["end"], "quote": ap["quote"],
+            "errors": list(ap.get("errors") or []), "kind": ap.get("kind") or "paragraph",
+            "section": ctx.get("section") or "",
+            "context_before": ctx["context_before"],
+            "context_after": ctx["context_after"],
+        }
+        ev = _patch_evidence_for_cand(cand_stub, scan, index)
+        ledger = build_symbol_ledger(scan, ap["start"])
+        parts = [
             "你上一版局部补丁在局部复查中仍被指出以下遗留问题，请只修正这些遗留问题，"
             "使本段推导逻辑自洽完整、一次通过复查。",
             "",
@@ -1445,21 +1514,26 @@ def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dic
             "",
             "【局部复查指出的遗留问题】",
             "\n".join(fb_lines),
+        ]
+        if ledger and str(ledger).strip():
+            parts.extend(["", "【前文符号与定理账本】（只读）", str(ledger).strip()])
+        if ev:
+            ev_lines = [
+                "- %s：%s" % (("%s %s" % (e.get("src") or e.get("kind") or "-", e.get("clock") or "")).strip(),
+                              LPATCH._ws(e.get("text"))[:240])
+                for e in ev
+            ]
+            parts.extend(["", "【讲课文本证据（语音讲解/板书原文，只读）】", "\n".join(ev_lines)])
+        parts.extend([
             "",
             "【输出】只输出一个 JSON 对象：start_line/end_line/quote/replacement/why。",
         ])
         msgs = [{"role": "system", "content": LPATCH.PATCH_SYSTEM},
-                {"role": "user", "content": user}]
-        ctx = LPATCH._context(scan, ap["start"], ap["end"])
-        cand_stub = {
-            "start": ap["start"], "end": ap["end"], "quote": ap["quote"],
-            "errors": list(ap.get("errors") or []), "kind": ap.get("kind") or "paragraph",
-            "context_before": ctx["context_before"],
-            "context_after": ctx["context_after"],
-        }
+                {"role": "user", "content": "\n".join(parts)}]
         try:
             raw = complete(msgs)
             fixed = LPATCH.validate(scan, cand_stub, LPATCH.parse(raw))
+            _check_patch_formula_sympy(fixed, {"errors": list(range(len(local_errs)))}, local_errs)
             repaired.append(fixed)
         except (LPATCH.PatchError, PGL.CallFailure, PGL.ModelFormatError, PGL.Unavailable) as exc:
             still_rolled.append({
@@ -1776,6 +1850,7 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
         prepared = prepare_local_patches(
             notes_path=notes_path, report=doc, scan=scan, complete=complete,
             allow_partial=bool(getattr(complete, "is_remote_http", False)),
+            index=index,
         )
     except LPATCH.PatchError as exc:
         # 原文格式异常（CRLF/非法 UTF-8/含 NUL）：拒绝打补丁，原稿保持不动
@@ -1860,6 +1935,7 @@ def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
         clean_applied, repaired_patches, still_rolled = _repair_failed_patches(
             prepared=prepared, scan=scan, focus_blocks=focus,
             confirmed_errors=result.get("confirmed") or [], complete=complete,
+            index=index,
         )
         if repaired_patches:
             repair_round = True
