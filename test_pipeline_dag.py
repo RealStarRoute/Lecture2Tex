@@ -19,18 +19,31 @@ class PipelineDagTest(unittest.TestCase):
         self.assertLess(ids.index("ocr_pass1"), ids.index("asr"))
         self.assertLess(ids.index("asr"), ids.index("ocr_final"))
         self.assertLess(ids.index("ocr_final"), ids.index("arbitrate"))
+        self.assertLess(ids.index("tex"), ids.index("content_review"))
+        self.assertLess(ids.index("content_review"), ids.index("pdf"))
         self.assertLess(ids.index("pdf"), ids.index("scorecard"))
         starts = [s["progress_start"] for s in plan]
         self.assertEqual(starts, sorted(starts))
         self.assertEqual(plan[-1]["progress_end"], 1.0)
+        by_id = {s["id"]: s for s in plan}
+        self.assertEqual(by_id["ocr_final"]["parallel_group"], "ocr_figures")
+        self.assertEqual(by_id["figures"]["parallel_group"], "ocr_figures")
+        self.assertIsNone(by_id["capture"]["parallel_group"])
 
     def test_no_board_degrades_to_audio_only(self):
         plan = dag.build_plan(two_pass=True, no_board=True)
         ids = {s["id"] for s in plan}
         for skipped in ("ocr_pass1", "ocr_final", "arbitrate", "figures"):
             self.assertNotIn(skipped, ids)
-        for kept in ("capture", "asr", "refine", "tex", "pdf", "scorecard"):
+        for kept in ("capture", "asr", "refine", "tex", "content_review", "pdf", "scorecard"):
             self.assertIn(kept, ids)
+
+    def test_audio_only_skips_capture_and_board_stages(self):
+        plan = dag.build_plan(two_pass=True, audio_only=True)
+        ids = [s["id"] for s in plan]
+        for skipped in ("capture", "screen_filter", "ocr_pass1", "ocr_final", "arbitrate", "figures"):
+            self.assertNotIn(skipped, ids)
+        self.assertEqual(ids, ["asr", "refine", "tex", "content_review", "pdf", "scorecard"])
 
     def test_skip_1_2_disables_pass1_and_arbitrate(self):
         plan = dag.build_plan(two_pass=True, skip={1, 2})
@@ -39,6 +52,26 @@ class PipelineDagTest(unittest.TestCase):
         self.assertNotIn("asr", ids)
         self.assertNotIn("ocr_pass1", ids)
         self.assertIn("ocr_final", ids)
+        self.assertIn("content_review", ids)
+
+    def test_skip_9_disables_content_review(self):
+        plan = dag.build_plan(two_pass=True, skip={9})
+        ids = [s["id"] for s in plan]
+        self.assertNotIn("content_review", ids)
+        self.assertLess(ids.index("tex"), ids.index("pdf"))
+        self.assertEqual(plan[-1]["progress_end"], 1.0)
+
+    def test_local_ocr_enables_capture_asr_parallel_group(self):
+        plan = dag.build_plan(two_pass=False, ocr_backend="local", parallel=True)
+        by_id = {s["id"]: s for s in plan}
+        self.assertEqual(by_id["capture"]["parallel_group"], "capture_asr")
+        self.assertEqual(by_id["asr"]["parallel_group"], "capture_asr")
+        self.assertIsNone(by_id["ocr_final"]["parallel_group"])
+        self.assertIn("content_review", by_id)
+
+    def test_parallel_false_clears_parallel_groups(self):
+        plan = dag.build_plan(two_pass=True, parallel=False)
+        self.assertTrue(all(s["parallel_group"] is None for s in plan))
 
     def test_emit_event_writes_valid_jsonl(self):
         with tempfile.TemporaryDirectory() as td:

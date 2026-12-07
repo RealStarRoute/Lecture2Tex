@@ -142,6 +142,9 @@ class FakeRunShBase(unittest.TestCase):
             p = mock.patch.object(pipeline, name, value)
             p.start()
             self.addCleanup(p.stop)
+        p_src = mock.patch.object(pipeline.cfgmod, "notes_api_source", return_value="pipeline")
+        p_src.start()
+        self.addCleanup(p_src.stop)
 
     def run_pipeline(self, *, skip=None, audio_only=False):
         return pipeline.run_notes(

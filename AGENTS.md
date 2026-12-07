@@ -1,6 +1,6 @@
 # AGENTS.md — 讲义生成项目共用上下文
 
-> 最后更新：2026-12-01
+> 最后更新：2026-12-07
 > 读者：所有在本仓库工作的 agent / 维护者。  
 > 目的：一次读完就知道项目怎么跑、数据在哪、最近改过什么、哪些坑不能再踩。  
 > 本文件是当前操作事实；根目录其他优化记录/报告可能早于本文件。
@@ -53,36 +53,45 @@ SKIP=1,2 ./run.sh data/信物/1 1.mp4 --OCRapi --TEXapi
 
 ### 2.2 实际步骤编号与 SKIP
 
-界面显示 1/7…7/7，但 `SKIP` 使用内部 1–8：
+界面显示 1/7…7/7，但 `SKIP` 使用内部 1–9（其中 6 保留、9 为 ⑥b 内容校验）：
 
 |SKIP 编号|步骤|说明|
 |-|-|-|
-|1|① 整板采集|`boardscan.py`|
-|2|② ASR|Qwen3-ASR；有 `asr.json` 时可跳过|
-|3|③ 板级 OCR|两轮：pass1 + 终稿（仅 API+Qwen 且未跳过 2 时两轮）|
-|4|④ 手绘图提取|extract → filter → refine → beautify|
-|5|⑤ OCR×ASR 互证 + 嵌图|生成 `fuse.json`；旧“6”已并入这里|
+|1|① 整板采集 + 幕布过滤|`boardscan.py` + `eval/filter\_screen\_boards.py`|
+|2|② ASR|Qwen3-ASR + 内置离线 Silero VAD；有 `asr.json` 时可跳过|
+|3|③ 板级 OCR|两轮：pass1 + 终稿 + 视觉仲裁（仅 API 且未跳过 2 时两轮）|
+|4|④ 手绘图提取|extract → filter → refine → beautify / 重绘 Critic 闭环|
+|5|⑤ OCR×ASR 互证 + 嵌图|生成 `fuse.json`；旧“6”已并入这里；支持 0 板 `--audio-only`|
 |6|未使用|保留编号|
-|7|⑥ JSON→TeX|生成 `notes.tex`|
+|7|⑥ JSON→TeX|生成 `notes.tex`（含 `tex\_clean.py` 与 `figure\_numbering.py`）|
 |8|⑦ TeX→PDF|生成本地 PDF|
+|9|⑥b 内容校验与局部纠错|`steps/06b\_content\_review/content\_review.py`（位于 ⑥ 与 ⑦ 之间）|
 
 常见组合：
 
-* `SKIP=1,2`：复用板图和 ASR，只重跑 ③–⑦。
-* `SKIP=1,2,3,4`：只重跑 ⑤⑥⑦。
-* `SKIP=1,2,3,4,5`：只重跑 ⑥⑦。
+* `SKIP=1,2`：复用板图和 ASR，只重跑 ③–⑦（含 ⑥b）。
+* `SKIP=1,2,3,4`：只重跑 ⑤⑥⑥b⑦。
+* `SKIP=1,2,3,4,5`：只重跑 ⑥⑥b⑦。
+* `SKIP=9`：仅调试时跳过 ⑥b 内容校验。
 * 跳过 2 时 `TWO\_PASS=0`，只跑终稿 OCR；⑤ 直接读 `board\_ocr/`。
+* 另提供 Python 显式 DAG 编排器 `pipeline\_dag.py`（支持 `--dry-run` / `--audio-only` / `--events-file`）与基于内容哈希的增量重跑器 `run\_incremental.py`。
 
 ### 2.3 常用开关
 
-|环境变量|作用|
+|环境变量 / 参数|作用|
 |-|-|
 |`OCR\_BACKEND`|`api`（默认）/`local`；用 `--OCRapi`/`--OCRlocal` 设置|
 |`TEX\_BACKEND`|`api`/`local`；用 `--TEXapi`/`--TEXlocal`|
-|`SKIP`|上述 1–8 跳步|
+|`--audio-only`|跳过 ①③④，按 0 板纯音频模式直接生成讲义|
+|`SKIP`|上述 1–9 跳步|
+|`PARALLEL\_PIPELINE`|默认 `1`（开启 `①‖②` 与 `③‖④` 阶段并行）；设 `0` 回退严格串行|
+|`FILTER\_SCREEN\_BOARDS`|默认 `1`（在 ① 后自动运行幕布假板过滤）；设 `0` 关闭|
+|`ARBITRATE`|默认 `1`（API 两轮 OCR 后运行视觉仲裁）；设 `0` 关闭|
 |`FIG\_REFINE=0`|关闭 ④b 图注/纸面精修|
 |`FIG\_BEAUTIFY=0`|关闭 ④c 美化/矢量化|
 |`REFINE=0`|关闭 ⑤（⑥ 会找不到 fuse.json）|
+|`CONTENT\_REVIEW=0`|⑥b 降级：照常评审并出报告，但不阻断 ⑦ 编译|
+|`CONTENT\_PATCH=0`|⑥b 只出报告，不执行局部纠错补丁|
 |`START\_LLM` / `KEEP\_LLM`|本地 llama-server 生命周期|
 
 ### 2.4 复现脚本
@@ -179,7 +188,7 @@ logs/               分步日志
 
 ### ① 整板采集：`steps/01\_wholeboard\_capture/boardscan.py`
 
-* `calibrate` → 1 fps 粗扫（960 宽，多 worker）→ 版面分段 → 分页 → 渲染/去重。
+* `calibrate` → ffmpeg 无损 1 fps 粗扫（960 宽，多 worker）→ 版面分段 → 分页 → 渲染/去重（去重保留合并后的多时间窗 `time\_spans`）。
 * `scan.npz` 缓存 schema 3：`ink/dark/occ/nb/gmean/gray`；支持 `--reuse-scan`。
 * **布局模式**（`layout\_modes`）：按画面 60%–85% 宽度内的**竖直亮度断崖**判断 PPT 录屏布局；断崖 >80 且右侧 <120 为 PPT。不再用绝对亮度。
 * **校准兜底一**（data/3/2 实测）：纯 PPT 录屏课检测器只认出照片栏小幕布（<2% 门槛）时 ROI 为空 → 按列亮度断崖裁掉右侧照片栏、ROI 内重算板面颜色；无断崖才退回整幅。
@@ -194,8 +203,8 @@ logs/               分步日志
 
 ### ② ASR：`steps/02\_asr/`
 
-* Qwen3-ASR-1.7B + ForcedAligner，`asr.json` 缓存；重跑很慢（2h 视频约 60min）。
-* 除非要改转写，一般复用 `asr.json`。
+* Qwen3-ASR-1.7B + ForcedAligner + **随库内置离线 Silero VAD**，支持中/英自动语种检测；旧 Whisper 文件已彻底移除。
+* `asr.json` 缓存；重跑较慢（2h 视频约 60min），除非要改转写，一般复用 `asr.json`。
 
 ### ③ 板级 OCR：`steps/03\_ocr/`
 
@@ -219,6 +228,7 @@ logs/               分步日志
 * 分类器反样本：`fig\_0007/0008/0009/0010/0011/0012/0023`（墨迹过少）、`fig\_0032/0033`（意味不明）已加入训练；新模型对它们 `figure` 概率 ≤0.003，有效图仍保留。
 * 注意：`fig\_XXXX` 是每轮动态编号，不是稳定 ID；不要用旧编号当内容标识。
 * **标注飞轮**：`eval/label\_app.py`（浏览器拖框，8099 端口）→ `labels/labels.json` → `eval/train\_diagram\_detector.py`（组切分按讲次层、命名用全相对路径——旧版同名板互相覆盖 1075→192 张，已修）。重训即重复上图流程。
+* **PPT 清理与手绘重绘闭环**：新增 PPT 截图 vs 手绘图视觉判别与边缘残字擦除（`ppt\_cleaner.py` / `ppt\_edge\_clean.py`）；黑板手绘图支持 ASR 语境增强的出版级重绘与 TikZ/SVG Critic 闭环（`diagram\_redraw.py` / `tikz\_critic.py` / `image\_api.py`：分类隔离提示词、多色粉笔保色白底、双模型分流修补 + Render-and-Compare Critic）。
 
 ### ⑤ 互证 + 图去重：`steps/05\_refine/`
 
@@ -232,15 +242,23 @@ logs/               分步日志
   4. dHash ≤8 仅在**有视觉相似证据**时使用；
   5. 图注相同/相似不能单独判重，必须有视觉证据，避免同名不同图误删。
 * 图注统一带来源前缀：`PPT：...` / `板书：...`；无模型图注时用锚点/具体类型兜底，禁止出现“板书手绘图（other）”。
-* **已知限制**：内容几乎相同、时段不同的两页，去重保留更全的一页，另一页的讲解时间窗口不并入（data/3/2 3394–3750s 全屏课件 6 分钟窗口并入 3916–3946s 页）；⑤ 按板窗口对齐语音时该段对齐会偏移。
+* **多时间窗对齐与重绘产物继承**：嵌图对齐已支持去重合并的多时间窗口（`board.time\_spans`）；同图去重自动继承手绘重绘产物（`image\_redraw`），避免重绘图丢失。
 * **无板书降级**（`--audio-only`）：0 板讲次（口授课/考试课）按 ASR unit 纯语音切节出讲义，节标题带时间范围。run.sh 在 ③ 前自动检测 0 板并跳过 ③④。
-* **幕布假板过滤**（`eval/filter\_screen\_boards.py`，在 ① 之后手动/脚本调用）：删 boards/ 里照片栏裁出的投影幕布、投屏桌面、讲台照——内容主屏已有清晰版。v1 颜色启发式（亮/蓝主导且绿板<40%、暗中性<40%）+ 讲次级绿板保护（绿板页 ≥2 才启用）；**黑蓝黑板 vs 深蓝幕布颜色不可分**（data/3/2 蓝占比 85\~93%），这类讲次用 `--classifier runs/cls/blackboard\_v1/weights/best.pt`（yolo11n-cls 二分类，data/3/2 验收 4/4）逐页判定。默认 dry-run，`--apply` 真删（同步删 board\_ocr json）。
+* **幕布假板过滤**（`eval/filter\_screen\_boards.py`，已默认集成进 `run.sh` 阶段 ① 之后，`FILTER\_SCREEN\_BOARDS=0` 可关）：删 boards/ 里照片栏裁出的投影幕布、投屏桌面、讲台照，并扩展几何过滤覆盖全景双幕布与半高摄像头假 PPT 页。v1 颜色启发式（亮/蓝主导且绿板<40%、暗中性<40%）+ 讲次级绿板保护（绿板页 ≥2 才启用）；黑蓝黑板 vs 深蓝幕布可选 `--classifier` 二分类逐页判定。默认 dry-run，`--apply` 真删（同步删 board\_ocr json）。
 
 ### ⑥ JSON→TeX：`steps/06\_json\_to\_tex/`
 
+* `tex\_clean.py`：拆分出的确定性排版清洗模块（含多余板书下划线清理、行间排版统一、课堂事务杂讯清洗与档 2 公式补录严控）。
 * `table\_safety.py`：只修**简单 `tabular`** 的列声明不足：连续多行比声明多列时补 `c` 列，保留所有单元格；复杂表/`multicolumn`/`multirow` 不动，单行异常不猜。
+* `figure\_numbering.py`：自动同步正文图号引用（覆盖图前/图后引用与 TikZ 图）并注入 `\label{fig:K}` 锚点。
+* **渐进式实时预览**：配合 WebUI 在生成阶段输出 ASR 转写大纲与逐节 KaTeX 流式渲染，避免长任务黑盒等待。
 * `autoheal` 只应在真正源码错误时注释行；**缺字体/宏包属于资源问题，不能删正文**。
-* 图号：正文里的“图 N”来自讲稿原话，和自动编号不一定对应；这是已知限制，不要靠手改编号。
+
+### ⑥b 内容校验与局部纠错：`steps/06b\_content\_review/`
+
+* **核心引擎**：`proofgrader\_lite.py` + `content\_review.py`（位于 ⑥ 与 ⑦ 之间，`SKIP=9` 跳过），对 `notes.tex`（+ `fuse.json`）做分块多路独立评审（默认 `decompose-then-judge`，支持严格共识与定点复核），跨块注入前文符号与定理账本（Symbol & Theorem Ledger）。
+* **轻量确定性符号验算**：`sympy\_check.py` 对 `formula\_error` 引文中的纯代数/三角/根式等式做本地 SymPy 验算，拦截把正确恒等式误报为错误的「错改对」（缺 `sympy` 时优雅降级）。
+* **最小单元局部纠错**：`local\_patch.py` 仅修改共识错误所在最小单元，写入暂存副本并复查改动区 ± 邻近上下文，通过后原子替换 `notes.tex`；仍有共识问题时默认阻断 ⑦ 编译（`CONTENT\_REVIEW=0` 可降级放行，WebUI 亦支持忽略争议继续编译或行内微调 TeX 重编）。
 
 ### ⑦ TeX→PDF：`steps/07\_tex\_to\_pdf/`
 
@@ -260,16 +278,26 @@ logs/               分步日志
 |`models/diagram\_ppt\_yolo11s.pt`|PPT 图检测（**v3**：973 标注微调，P0.91/R1.0/mAP0.976；v2 备份 `\*\_v2\_backup.pt`）|
 |`models/diagram\_cls\_v2.pt`|`figure/text` 裁片分类器；阈值 0.10|
 |`models/blackboard\_cls.pt`|黑板/非黑板二分类（可选，黑蓝板讲次幕布过滤用；原 `runs/cls/blackboard\_v1/weights/best.pt` 已不在当前工作区，缺失时自动退回绿板颜色启发式保护）|
+|`pipeline\_dag.py`|Python 显式 DAG 编排器与 JSONL 事件流（与 `run.sh` 阶段/并行/SKIP 1–9 对齐）|
+|`run\_incremental.py`|按内容哈希决定重跑步骤的增量编排器|
 |`steps/01\_wholeboard\_capture/boardscan.py`|① 核心|
+|`steps/02\_asr/asr\_qwen.py`|② Qwen3-ASR + 内置离线 Silero VAD|
 |`steps/03\_ocr/collect\_board\_ocr.py`|③ 汇总与过滤|
 |`steps/04\_pictures/extract\_pictures.py`|④ 候选生成/模式分流|
 |`steps/04\_pictures/filter\_pictures.py`|④ 筛选|
 |`steps/04\_pictures/refine\_figures.py`|④b 图注/纸面精修|
 |`steps/04\_pictures/beautify.py`|④c 美化/矢量化|
-|`steps/05\_refine/figures.py`|⑤ 图去重/嵌入|
+|`steps/04\_pictures/diagram\_redraw.py`|④ 手绘重绘 + Critic 闭环（配套 `tikz\_critic.py` / `image\_api.py`）|
+|`steps/05\_refine/figures.py`|⑤ 图去重/多时间窗对齐/嵌入|
+|`steps/06\_json\_to\_tex/tex\_clean.py`|⑥ 确定性排版清洗|
+|`steps/06\_json\_to\_tex/figure\_numbering.py`|⑥ 图号同步与 `\label{fig:K}` 锚点注入|
 |`steps/06\_json\_to\_tex/table\_safety.py`|⑥ 表格无损修复|
+|`steps/06b\_content\_review/content\_review.py`|⑥b 内容校验与局部纠错入口（配套 `proofgrader\_lite.py` / `local\_patch.py` / `sympy\_check.py`）|
 |`steps/07\_tex\_to\_pdf/tex\_to\_pdf.py`|⑦ 编译|
 |`eval/filter\_screen\_boards.py`|幕布假板过滤（dry-run 默认，--apply 真删）|
+|`eval/quality\_scorecard.py`|端到端 5 维质量评分卡（`quality\_report.json`）|
+|`eval/bench\_06b\_regression.py`|跨学科 06/06b 一键回归评测|
+|`eval/run\_all\_tests.sh`|一键全链路单元测试与脚本语法检查|
 |`eval/label\_app.py`|手绘图标注服务（8099 端口）|
 |`eval/train\_diagram\_detector.py`|检测器重训（组切分按讲次层）|
 |`eval/reproduce\_data3.sh`|干净复现入口|
@@ -295,27 +323,39 @@ data/3/2–3/18 十七讲全流程完成（3/16 考试课走无板书降级）�
 
 ## 7\. 测试
 
+推荐使用一键全链路测试脚本（覆盖脚本语法、`pipeline\_dag`、`01`–`07`、`06b` 及 `client` 核心套件）：
+
+```bash
+./eval/run\_all\_tests.sh
+```
+
+也可按模块单独运行：
+
 ```bash
 PY=\~/venvs/scinote/bin/python
+$PY -m unittest test\_pipeline\_dag
 $PY -m unittest discover -s steps/01\_wholeboard\_capture -p 'test\_\*.py' -t steps/01\_wholeboard\_capture
+$PY -m unittest discover -s steps/02\_asr -p 'test\_\*.py' -t steps/02\_asr
+$PY -m unittest discover -s steps/03\_ocr -p 'test\_\*.py' -t steps/03\_ocr
 $PY -m unittest discover -s steps/04\_pictures -p 'test\_\*.py' -t steps/04\_pictures
 $PY -m unittest discover -s steps/05\_refine/tests -p 'test\_\*.py' -t steps/05\_refine/tests
 $PY -m unittest discover -s steps/06\_json\_to\_tex -p 'test\_\*.py' -t steps/06\_json\_to\_tex
+$PY -m unittest discover -s steps/06b\_content\_review/tests -p 'test\_\*.py' -t steps/06b\_content\_review/tests
 $PY -m unittest discover -s steps/07\_tex\_to\_pdf/tests -p 'test\_\*.py' -t steps/07\_tex\_to\_pdf/tests
 ```
 
-最近已知：01 约 149 项、04 约 17 项、05 约 84 项（含 5 项纯音频降级）、06 约 52 项、07 约 8 项（含 4 项 `\\tag` 修复）通过。改动后以实际输出为准。
+注：`steps/06b\_content\_review/tests/test\_run\_sh.py` 需要本地 `tectonic`，`eval/run\_all\_tests.sh` 会在未检测到 `tectonic` 时自动跳过该文件并照常跑其余 4 个 06b 套件。改动后以实际输出为准。
 
 \---
 
 ## 8\. 已知限制 / 未完成
 
 1. **LLM/VLM 非确定性**：图注措辞、`is\_figure` 判断可能变化；干净复现的图数/页数稳定，但个别图可能换成同主题另一张裁片。
-2. **图号引用**：正文“如图 N 所示”来自讲稿原话，不保证与自动图号一致。
+2. **复杂口语图号引用**：`figure\_numbering.py` 已覆盖大部分图前/图后引用与 TikZ 图号同步，但跨节非相邻引用或模型自由改写措辞仍可能有极少数偏差。
 3. **遮挡不可恢复区域**：保留原始帧，不伪造笔画；该区域 OCR 可能不完整。
-4. **去重时间窗口偏移**：内容几乎相同、时段不同的两页，去重保留更全的一页，另一页的讲解时间窗口不并入（data/3/2 3394–3750s → 3916–3946s）；⑤ 互证该段对齐会偏移，内容不丢。
+4. **多时间窗内容对齐**：⑤ 嵌图已支持去重合并的 `board.time\_spans` 多时间窗口，但长讲次跨时段复用同一课件页时，段落叙事顺序仍以主出现时段为准。
 5. **黑蓝黑板讲次仍有个别假板**：二分类器 conf 阈值 0.75 保守保留（如 data/3/2 曾有暗蓝幕布页漏删需人工复核）；彻底解决需补标难样本再训。
-6. **⑥ 偶发输出缺陷**：`$$…\\tag{}` 已无损修复；孤立公式片段、未加载命令（`\\textcelsius`）仍会触发 autoheal 注释（data/3/17 曾 1 行），属内容级小缺陷。
+6. **⑥ 偶发输出缺陷**：`$$…\\tag{}` 已无损修复，`tex\_clean.py` 与 ⑥b 局部纠错拦截了大部分公式/下划线问题；极少数生僻宏包命令仍可能触发 autoheal 注释。
 7. **归档位置更新**：`/mnt/d/CS230/data\_archive\_2026-11-20`（本轮归档：诊断帧、cls 数据集、旧 runs）。旧归档 `/mnt/d/CS230/data\_archive\_2026-11-15` 若需回滚请先确认存在。不要直接 `rm -rf`。
 
 \---
@@ -323,14 +363,18 @@ $PY -m unittest discover -s steps/07\_tex\_to\_pdf/tests -p 'test\_\*.py' -t ste
 ## 9\. 最近提交（main）
 
 ```text
-ee3be23 ⑤ 无板书降级：0 板（口授课/考试课）自动切纯音频讲义
-313078c 幕布过滤接入黑板二分类器，覆盖黑蓝板讲次
-652076a 检测器 v3（973 张标注重训）+ 幕布假板过滤工具
-83a1dd4 ① 校准兜底二：ROI 钉在照片栏黑板条时补左侧亮区 ROI
-1d21b62 ⑦ 无损修复 $$…\\tag{}$$ → equation 环境
-82dad14 ① 修翻页瞬间丢页、空图崩溃与全屏课件误丢
-63890de ① 修复纯 PPT 录屏课整段零出页
-f5d0e3c Filter whole-board placeholder OCR output instead of treating \[?] as text
+eca5e36 eval/filter\_screen\_boards: 扩展几何过滤覆盖全景双幕布与半高摄像头假 ppt 页
+30e39fd 05+06+reader: 修复 load\_segments\_tier1 漏传 image\_redraw 及同图去重继承重绘产物
+8446439 client/vault: 修复课程名尾随或包含下划线时 resolve\_lecture\_dir 误切路径
+c6221d8 01+06+06b: 接入 ffmpeg 无损 1fps 粗扫、保守漏斗分流与兜底下划线清理
+854b201 06+WebUI: 渐进式实时预览（ASR 转写大纲 + 逐节 KaTeX 流式渲染）
+3866a0c 06+eval: 拆分确定性清洗模块 tex\_clean.py 并沉淀一键跨学科回归评测脚本
+8a733cf 06: 图号同步扩展至图后引用与 TikZ 图并注入 \label{fig:K} 锚点
+3345e0d 05: 嵌图对齐支持去重合并的多时间窗口（board.time\_spans）
+be74417 06b: 新增本地 SymPy 确定性符号验算（拦截恒等式误报、缺依赖优雅降级）
+657558f 06b: 跨块评审注入前文符号与定理账本（Symbol & Theorem Ledger）
+bf63499 WebUI: 校验阻断支持忽略争议继续编译 PDF 与行内微调 TeX 重编
+0b58831 run.sh: 支持 ①‖② 与 ③‖④ 阶段并行（PARALLEL\_PIPELINE=1）并复用幕布假板过滤
 ```
 
 \---
@@ -365,15 +409,15 @@ cd client
 * `WEBUI\_QUEUE=0 ./run.sh` 可回退旧内存执行。
 * 实测 data/4（8m）3m39s；data/3/2（2h）45.5m/26 页；data/3/16（2h，0 板）10m36s/2 页，audio-only 降级成功。
 * 当前限制：单 Worker/单 GPU；阶段级复用：Worker 在阶段切换写 `work/.pipeline\_manifest.json`（已完成步骤/视频指纹/backend+mode/关键产物 SHA-256），重试按 SKIP 从对应阶段续跑；任一哈希或参数不匹配则整条重跑；Worker 被杀后任务需显式 retry；事件/任务归属已按 owner 隔离（队列任务）；`WEBUI\_QUEUE=0` 的旧 summary 任务仍未隔离。
-* 浏览器刷新：`tests.test\_browser\_queue`（Playwright/Chromium，缺浏览器自动 skip）；测试：`python -m unittest tests.test\_queue tests.test\_integration tests.test\_browser\_queue`（其余全量测试中 `test\_upload.test\_over\_limit\_rejected` 在 Python 3.14 偶发 BrokenPipe，属既有 flaky）。
+* 浏览器刷新与校验交互：`tests.test\_browser\_queue` / `tests.test\_browser\_review`（Playwright/Chromium，缺浏览器自动 skip）；其余核心测试已统一纳入 `./eval/run\_all\_tests.sh`（注：`test\_upload.test\_over\_limit\_rejected` 在 Python 3.14 偶发 BrokenPipe，属既有 flaky）。
+* 近期 WebUI 新增：渐进式实时预览（ASR 大纲 + 逐节 KaTeX 流式渲染）、⑥b 校验阻断时支持「忽略争议继续编译 PDF」与「行内微调 TeX 重编」，以及本地讲义阅读联动（`reader.py` / `vault.py`）、知识库/资料生成（`knowledge.py` / `generate.py`）、PDF 考点提取（`exam\_extract.py`）、刷题/闪卡/错题本（`practice.py`）与本地 RAG 问答（`qa.py`）。
 
-## 12\. 统一 API 中转与用量看板（2026-11-26）
+## 12\. 本地 API 用量统计与看板（原中转系统已移除）
 
-模型 Key 只留在 Server；客户端把 base\_url 指到 `<server>/v1`、用网页「用量看板」发的 `l2t\_` 中转 Key。
+中转 Key / 积分代理（旧 `relay.py`）已于 `2a451b9` 彻底移除；当前改为**本地 API 实际开销统计**：
 
-* 实现：`client/app/relay.py`（`server.py` 挂载：`/v1/chat/completions`、`/v1/models`、`/api/relay/\*`、`/api/usage/\*`）。OpenAI 兼容转发到上游（`steps/03\_ocr/api\_config.json` 或 `config.json` 的 `relay.upstream\_\*`）；余额用完 402 不转发，非开放模型 403，不支持 stream。
-* 计费：内置 DeepSeek 官方挂牌价（北京时间工作日 9–12、14–18 高峰，其余半价），`config.json` 的 `relay.prices` 可覆盖；1 积分 = ¥0.01（`relay.credit\_unit\_cny`）。用量库 `\~/lecture2tex-webui/relay.sqlite3`（`WEBUI\_RELAY\_DB` 覆盖）。
-* 按视频/阶段记账：`run.sh` 自动导出 `LECTURE\_API\_JOB`（视频名）和 `LECTURE\_API\_STAGE`（say() 当前步），四个 API 调用点（api\_base / 05 llm / 06 json\_to\_tex / 04 extract\_pictures）经 `api\_base.relay\_headers()` 带上 `X-Lecture-\*` 头（中文按 UTF-8 百分号编码，中转端 unquote 解回；直连服务商时无害）。
-* 管理员：`config.json` 的 `relay.admins` 或环境变量 `LECTURE\_ADMINS`；新账号首把 Key 自动 2000 积分。前端入口：侧边栏「用量看板」（`web/js/usage.js`）。
-* 测试：`python -m unittest tests.test\_relay`（假上游端到端与新版看板入口回归）。
+* 实现：`client/app/usage.py`（`server.py` 挂载 `/api/usage/\*`）与 `steps/03\_ocr/api\_base.py`（`record\_api\_usage(...)`）；数据落盘至本地 SQLite（`LECTURE\_USAGE\_DB` 覆盖，`LECTURE\_USAGE\_SKIP\_SQLITE=1` 可跳过写库，Windows-WSL 流水线经 JSONL 临时日志自动回传同步）。
+* 按视频/阶段记账：`run.sh` 自动导出 `LECTURE\_API\_JOB`（课程/讲次或视频名）和 `LECTURE\_API\_STAGE`（`say()` 当前步），覆盖 OCR、手绘精修/重绘、互证、写稿、内容校验及纯语音模式全部 API 调用边界。
+* 前端入口：顶栏/侧边栏「用量看板」（`client/web/js/usage.js`）。
+* 测试：`cd client && python -m unittest tests.test\_usage`。
 

@@ -13,10 +13,9 @@
 这个项目反过来：**用"书写完成检测"算法还原老师一步步推导的过程**，
 把每一小步的板书连同时间戳原样保留下来，交给大模型编排成 LaTeX 讲义。
 
-> ⚠️ **注意**：**我们不做符号计算验证**，也不自己写"推导链重建"算法。
-> 推导的**顺序信息天然存在于时间轴中**——只需按时间排好、算好增量，交给 LLM。
-> 这样避免了 OCR 噪声导致的大量假警报，同时用**时间戳接地验证**保证可追溯性。
-> 详见 `结构化输入与笔记生成.md`。
+> ⚠️ **注意**：**我们不做重型形式化证明器 / 自动推导链重建**。
+> 推导的**顺序信息天然存在于时间轴中**——只需按时间排好、算好增量，交给 LLM 编排，并用**时间戳接地验证**保证可追溯性；
+> 在 ⑥b 内容校验（`steps/06b_content_review/`）中则引入了**多路独立评审 + 轻量本地 SymPy 确定性符号验算**（`sympy_check.py`，拦截恒等式误报，缺依赖自动降级）与最小单元局部纠错，以低成本守住数学公式准确性。
 
 **适合的赛道**：挑战杯"大挑"——**科技发明制作 B 类**（软件系统）。
 > ⚠️ 以当年《竞赛章程》为准，报名前核对一次。
@@ -51,13 +50,13 @@
 | **1** | **融帧截图算法重构**（板书书写完成检测、自动追踪黑板） | ✅ **完成**：`boardscan.py`（校准兜底/版面断崖/擦板分页/遮挡融合），已在 17 讲真实录像上跑通 |
 | **2** | **提取板书中的手绘图**（`includegraphics`/`tikz`） | ✅ **完成**：④ 全流程上线；检测器 v3（973 标注重训，P=0.91/R=1.00/mAP50=0.976），矢量化 ④c |
 | **3** | **OCR：整图 API / 本地可切换**（默认 API） | ✅ 整图 API 为主链；板书转写 **TER 2.7%**（语音互证后 **1.7%**） |
-| **4** | **ASR / turbo 性能比较** | ✅ **完成**：快 **2.7–3.5×**、显存省 2.3×、召回持平或更好 → **换 turbo**。🔴 另发现热词表 93.6% 被静默截断 |
-| **5** | **API 辅助的 OCR × ASR 互证互补算法** | ✅ **完成**：⑤ 互证默认开启（术语召回 37%→9x%）；另支持无板书讲次 `--audio-only` 纯语音切节 |
-| **6** | **时间戳笔记** | 🟢 ⑥ 由代码注入（节时间条 + 时间锚点 + 图注），**点一下展开精确秒数/来源**；不依赖模型保留 |
-| **7** | **调用 LLM 生成 tex、校验与编译** | 🟢 ⑥ `json_to_tex.py` 调 API 出 tex；⑦ `tex_to_pdf.py` 本地编译（`\tag` 等源码缺陷无损修复）。公式仍靠确定性补录，未做符号校验 |
-| **8** | **建立自检评测算法**（5 项指标） | 🟡 **1/5**（只有公式保真率在算），见 `eval/README.md`；逐步骤评测留位 `steps/08_test/` |
+| **4** | **ASR 转写引擎** | ✅ **完成**：已全面切换至 **Qwen3-ASR 1.7B + ForcedAligner + 内置离线 Silero VAD**（旧 Whisper 代码已移除），支持中/英自动语种检测与板书术语热词注入 |
+| **5** | **API 辅助的 OCR × ASR 互证互补算法** | ✅ **完成**：⑤ 互证默认开启（术语召回 37%→9x%）；支持去重多时间窗（`time_spans`）嵌图对齐与无板书讲次 `--audio-only` 纯语音切节 |
+| **6** | **时间戳笔记与渐进式预览** | ✅ ⑥ 由代码注入（节时间条 + 时间锚点 + 图注 + 自动图号同步），并支持 ASR 大纲与逐节 KaTeX 流式预览 |
+| **7** | **调用 LLM 生成 tex、内容校验与编译** | ✅ ⑥ `json_to_tex.py`（+ `tex_clean.py`）出 tex；⑥b `content_review.py` 多路独立评审 + 本地 SymPy 符号验算 + 局部纠错；⑦ `tex_to_pdf.py` 本地编译（`\tag` 等源码缺陷无损修复） |
+| **8** | **建立自检评测体系** | 🟢 已落地 5 维质量评分卡 `eval/quality_scorecard.py`、跨学科 06/06b 回归 `eval/bench_06b_regression.py`、手绘重绘消融 `eval/eval_tikz_critic.py` 与一键全链路测试 `eval/run_all_tests.sh`；详见 `eval/README.md` |
 | **9** | **非 API 调用处的离线自检脚本** | ✅ **已有：12/12 通过** |
-| **10** | **桌面客户端** | 🟢 client：本地讲义联动、考点提取、语音总结和完整讲义任务 |
+| **10** | **桌面客户端与 WebUI 工作台** | ✅ `client/`：Server + 独立 Worker 队列、本地 Vault 讲义库与视频联动阅读、考点提取、刷题/闪卡/错题本、本地 RAG 问答与 API 开销看板 |
 | **11** | **与学姐的项目「北大问教-智能教学评估系统」深度融合** | ⬜ 待做（**先定接口再谈融合**） |
 
 > **2026-11-20 里程碑**：《信息科学中的物理学（上）》**17 讲录像全部跑通全链路**（40~100 板/讲 → 12~36 页讲义），幕布假板过滤 66 页、无板书降级路径实测（考试课出事务纪要）、手绘图检测器用自建标注重训。逐讲数据见 `AGENTS.md` §3/§6。
@@ -91,48 +90,45 @@
 | 文件夹 | 流程 | 什么时候看 |
 |---|---|---|
 | `steps/00_env/` | 环境自检 | 环境配好后先跑 `test_env.py` |
-| `steps/01_wholeboard_capture/` | ① 整板捕获（写完一块板截一张图） | `capture.py`（滑动板边缘轨迹 + 换位检测；**2026-10-17 板级换代**，指南 `CAPTURE_GUIDE.md`） |
-| `steps/02_asr/` | ② 语音转写 | `asr_whisper.py`（+ `hotwords-default.txt`） |
-| `steps/03_ocr/` | ③ 板级 OCR（大型数学对象） | `board_ocr.py` → `board_regions.py` / `board_structure.py`（行级旧流程 `ocr_lines.py` 保留给历史数据） |
-| `steps/04_pictures/` | ④ 板书手绘图 | `extract_pictures.py` → `filter_pictures.py --prune`（链路第④步；板名显式传，时刻从 boards.json 带上） |
-| `steps/05_refine/` | ⑤ OCR×ASR 互证互补 **+ 按 ASR 嵌图** | **L1–L5 已实现**：`fuse.json`（含 figure 块）+ audit；旧精筛归档 `archive/refine_lines.py` |
-
-| `steps/06_json_to_tex/` | ⑥ JSON to TeX | `json_to_tex.py`：读 `fuse.json`，逐节调 API，输出带可点击时间戳的 `notes.tex` |
-| `steps/07_tex_to_pdf/` | ⑦ Text to PDF | `tex_to_pdf.py`：本地编译 `notes.tex` → `build/notes.pdf`，内容/格式零改动 |
+| `steps/01_wholeboard_capture/` | ① 整板捕获（写完一块板截一张图） | `boardscan.py`（ffmpeg 1fps 粗扫、PPT/教室自动分流、擦板分页、去遮挡融合与多时间窗去重） |
+| `steps/02_asr/` | ② 语音转写 | `asr_qwen.py`（Qwen3-ASR 1.7B + ForcedAligner + 内置离线 Silero VAD + `hotwords-default.txt`） |
+| `steps/03_ocr/` | ③ 板级 OCR（大型数学对象） | `board_ocr.py` → `arbitrate.py` / `collect_board_ocr.py`（默认 API 整图两轮；`--OCRlocal` 切本地 PaddleOCR-VL） |
+| `steps/04_pictures/` | ④ 板书手绘图提取与重绘 | `extract_pictures.py` → `filter_pictures.py` → `refine_figures.py` → `beautify.py` / `diagram_redraw.py`（Critic 闭环重绘） |
+| `steps/05_refine/` | ⑤ OCR×ASR 互证互补 **+ 按 ASR 嵌图** | `fuse.py` / `figures.py` / `align.py`：输出 `fuse.json`（含多时间窗嵌图与 0 板纯音频降级） |
+| `steps/06_json_to_tex/` | ⑥ JSON to TeX | `json_to_tex.py`（+ `tex_clean.py` / `figure_numbering.py` / `table_safety.py`）：输出带可点击时间戳与同步图号的 `notes.tex` |
+| `steps/06b_content_review/` | ⑥b 内容校验与局部纠错 | `content_review.py` + `proofgrader_lite.py` + `sympy_check.py` + `local_patch.py`：多路独立评审、SymPy 验算与最小单元局部补丁 |
+| `steps/07_tex_to_pdf/` | ⑦ TeX to PDF | `tex_to_pdf.py`：本地 Tectonic 编译 `notes.tex` → `build/notes.pdf`，`$$…\tag{}$$` 无损修复 |
 | `steps/08_test/` | 评测算法（**不在 `run.sh` 里**） | 针对各步骤建评测，只测性能、不干扰主流程 |
 
 **入口**：
 
 | 入口 | 用途 |
 |---|---|
-| `./run.sh <工作目录> <视频>` | ⭐ **全链路一键跑**（默认整图 API OCR + API 互证） |
+| `./run.sh <工作目录> <视频>` | ⭐ **全链路一键跑**（默认整图 API OCR + API 互证 + ⑥b 内容校验，默认开启阶段并行 `PARALLEL_PIPELINE=1`） |
 | `./run.sh <工作目录> <视频> --OCRlocal` | 全链路使用本地整图 PaddleOCR-VL；互证可用 `REFINE_PROFILE=local` 切换本地 LLM |
-| `python run_incremental.py <工作目录> --video <视频>` | ⭐ **增量重跑**：按内容指纹只跑变了的那几步。`--plan` 先看计划，`--adopt` 认账 |
+| `python pipeline_dag.py <工作目录> <视频> --dry-run` | ⭐ **显式 DAG 编排器**：查看/执行与 `run.sh` 对齐的阶段拓扑与 JSONL 结构化事件流 |
+| `python run_incremental.py <工作目录> --video <视频>` | ⭐ **增量重跑**：按内容指纹只跑变了的那几步。`--plan` 先看计划，`--why` 看原因 |
+| `./eval/run_all_tests.sh` | ⭐ **一键全链路测试**：运行 DAG、01–07/06b 与 `client/` 单元测试及脚本语法检查 |
 | `./offline_check.sh` | ⭐ **断网自检**：验证全本地链路不依赖网络（当前 **12/12 通过**） |
-| `client/Lecture2TeX.bat` | Windows 桌面客户端，见 [客户端说明](client/README.md) |
+| `client/Lecture2TeX.bat` / `client/run.sh` | Windows 桌面客户端 / Linux WebUI 服务与 Worker，见 [客户端说明](client/README.md) 与 [服务说明](client/SERVICE.md) |
 
-**怎么跑**看 **`运行手册.md`**（一页命令手册，**§9 是推送 GitHub 的两个坑**）；
-**环境搭建、参数依据、踩过的坑、评测方法**看 **`experience.md`**。
+**操作与评测文档速查**：
 
 | 文件 | 什么时候看 |
 |---|---|
-| **`方案-挑战杯版.md`** | **主文档**。先通读一遍，再按 §5 的周次推进 |
+| **`AGENTS.md`** | ⭐ **当前操作事实手册**：环境、SKIP 1–9、各步关键实现、数据布局、测试与 WebUI 服务化 |
 | **`运行手册.md`** | ⭐ **怎么跑**：前置检查、一键跑、分步跑、跳步、产物速查、出错先看哪里 |
-| **`experience.md`** | ⭐ **第一天就看**：环境搭建（§1–§14，含两个实测大坑）、参数依据、踩过的坑、断网、评测与迭代 |
-| **`黑板与幻灯片识别方案.md`** | 做感知层时看（**YOLO 检测 / 多块黑板分块 / 遮挡判定 / 关键帧 / 混合场景**） |
-| **`结构化输入与笔记生成.md`** | 做后端时看（**发什么给 LLM / 提示词 / 分块 / 接地验证**）——**当前关键路径** |
-| **`steps/03_ocr/ocr_paddle.py`** | **OCR 模块**（PaddleOCR-VL-1.6 封装）。✅ 已实测跑通，用法见 `experience.md` §7.2 |
-| **`steps/02_asr/asr_whisper.py`** | **语音转写模块**（faster-whisper large-v3-turbo 封装，**带时间戳**，含幻觉过滤与**响度归一**）。✅ 已实测跑通，见 `experience.md` §7.1、§7.5 |
-| **`steps/01_wholeboard_capture/detect_board.py`** | **黑板检测模块**（YOLOE-26 开放词汇实例分割，**零样本不用训练**）。检出黑板/白板/幕布/老师，算遮挡、挑最干净的那块板送 OCR。✅ 已实测跑通，见 `experience.md` §3.5 |
-| `archive/compose_board.py` | 🗄 **已归档**。早期方案：多帧时序累积把板拼干净、抹掉老师。已被 `board_timeline` 取代，见 `archive/README.md` |
-| `archive/extract_frames.py` | 🗄 **已归档**。早期方案：按 ASR 时间戳抽帧。已被 `board_lines_batch` 取代，见 `archive/README.md` |
-| `archive/segment_board.py` | 🗄 **已归档**。早期方案：按内容切段。已被 `board_lines_batch` 取代，见 `archive/README.md` |
-| **`steps/01_wholeboard_capture/board_timeline.py`** | ⭐⭐⭐ **队友链路的逐字移植**（推荐）：M1 ECC 对齐 → M2 中值**底板** → YOLOE 板/人掩码并集 → **差分投票累积** → DBNet 逐板行检测 → **回原始分辨率逐行挑最清晰帧**。见 `黑板与幻灯片识别方案.md` §3.10 |
-| **`archive/`** | 🗄 已归档的早期探索代码 + `已清理的临时数据.md`（删掉了哪些 `data/` 子目录、为什么、能否重建） |
+| **`方案-挑战杯版.md`** | 项目整体方案与路线背景 |
+| **`steps/03_ocr/ocr_paddle.py`** | 本地 **OCR 模块**（PaddleOCR-VL-1.6 封装） |
+| **`steps/02_asr/asr_qwen.py`** | **语音转写模块**（Qwen3-ASR 1.7B + ForcedAligner + 内置 Silero VAD） |
+| **`steps/01_wholeboard_capture/boardscan.py`** | **整板采集核心**（PPT/教室自动分流、擦板分页、去遮挡融合） |
+| **`steps/06b_content_review/README.md`** | **⑥b 内容校验与局部纠错**（ProofGrader Lite + SymPy 验算 + 局部补丁协议） |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
-| **`eval/repeat_tier2.py`** | ⭐ **prompt 重复实验**。改了 prompt 之后**先跑它**——它会量出「同一个 prompt 跑 N 次的抖动幅度」（噪声地板），只有超过这个幅度的改动才算真实效果。见 `experience.md` §20 |
-| **`eval/asr_terms.py`** | **ASR 术语召回评测**。⭐ 改 ASR 之前先跑它——`--hotwords` 把术语召回从 **25% 提到 98%** 就是靠它量出来的，见 `experience.md` §7.8 |
-| **`eval/README.md`** | ⭐ **5 个自检指标的现状、算法与口径**（公式保真率 / 证据溯源覆盖率 / 编译成功率 / 公式识别准确率 / 教学原子覆盖率）。**做第 8 项时先读它** |
+| **`eval/quality_scorecard.py`** | 端到端 5 维质量评分卡（`quality_report.json`） |
+| **`eval/bench_06b_regression.py`** | 跨学科 06/06b 一键回归评测基准 |
+| **`eval/filter_screen_boards.py`** | 幕布假板过滤（默认已集成进 `run.sh` 阶段 ① 之后） |
+| **`eval/asr_terms.py`** | **ASR 术语召回评测** |
+| **`eval/README.md`** | 5 个自检指标的现状、算法与口径 |
 | `steps/00_env/test_env.py` | 环境配好后跑这个自检 |
 
 ---
