@@ -243,7 +243,60 @@ _wait_parallel_step() {
   return 0
 }
 
-# ── ① 整板采集：视频 → boards/ + boards.json ──────────────────────────
+# ── ① 整板采集（+ 可选并行 ② ASR）────────────────────────────────────
+# PARALLEL_PIPELINE=1（默认）时：
+#   • 当无需两轮 OCR→ASR（--OCRlocal / SKIP=3）且 ①② 都未跳过时，① ‖ ② 并行；
+#   • 当 --OCRapi 且 ③④ 都未跳过时，③b（或单轮 ③）‖ ④ 并行（③ 为纯云端 HTTP，零显存冲突）。
+# 设为 PARALLEL_PIPELINE=0 可回退严格串行。
+PARALLEL_PIPELINE=${PARALLEL_PIPELINE:-1}
+ASR_ALREADY_RAN=0
+PICTURES_ALREADY_RAN=0
+
+_run_asr() {
+  local ocr_ctx=() terms_arg=()
+  if [[ "${TWO_PASS:-0}" == "1" && -f "$V/ocr.pass1.json" ]]; then
+    ocr_ctx=(--ocr "$V/ocr.pass1.json")
+  elif [ -f "$V/ocr.json" ]; then
+    ocr_ctx=(--ocr "$V/ocr.json")
+  fi
+  [ ${#ocr_ctx[@]} -eq 0 ] && terms_arg=(--hotwords-file "$S/02_asr/hotwords-default.txt")
+  "$ASR_PY" -u "$S/02_asr/asr_qwen.py" "$VID" "${ocr_ctx[@]}" "${terms_arg[@]}" \
+      --batch-size "${ASR_BATCH:-16}" \
+      --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
+      > "$V/logs/asr.log" 2>&1
+}
+
+_run_pictures() {
+  local lines_arg="${1:-ocr.json}"
+  local images=()
+  while read -r rel; do
+    [ -n "$rel" ] && images+=(--image "$V/$rel")
+  done < <(board_images)
+  echo "  板页主图 $(( ${#images[@]} / 2 )) 张（不含派生图）" > "$V/logs/pictures.log"
+  "$PY" -u "$S/04_pictures/extract_pictures.py" "$V" "${images[@]}" \
+      --lines-json "$lines_arg" >> "$V/logs/pictures.log" 2>&1 || return $?
+  "$PY" -u "$S/04_pictures/filter_pictures.py" "$V" --prune \
+      >> "$V/logs/pictures.log" 2>&1 || return $?
+  if [[ "$OCR_BACKEND" == "api" && "${FIG_REFINE:-1}" == "1" ]]; then
+    local fig_args=()
+    if [[ "${FIG_IMAGE_REDRAW:-0}" == "1" ]]; then
+      fig_args=(--image-redraw --redraw-mode "${FIG_REDRAW_MODE:-hybrid}"
+                --image-rounds "${FIG_IMAGE_ROUNDS:-2}"
+                --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}")
+      [[ "${FIG_TIKZ:-0}" == "1" ]] && fig_args+=(--tikz)
+    elif [[ "${FIG_TIKZ:-0}" == "1" ]]; then
+      fig_args=(--tikz --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}"
+                --tikz-mode "${FIG_TIKZ_MODE:-critic}")
+    fi
+    "$PY" -u "$S/04_pictures/refine_figures.py" "$V" "${fig_args[@]}" \
+        >> "$V/logs/pictures.log" 2>&1 || echo "  ⚠️ ④b 精修失败（图保持原样）；详见 $V/logs/pictures.log" >> "$V/logs/pictures.log"
+  fi
+  if [[ "${FIG_BEAUTIFY:-1}" == "1" ]]; then
+    "$PY" -u "$S/04_pictures/beautify.py" "$V" \
+        >> "$V/logs/pictures.log" 2>&1 || echo "  ⚠️ ④c 美化失败（用纸面图）；详见 $V/logs/pictures.log" >> "$V/logs/pictures.log"
+  fi
+}
+
 if [[ "$AUDIO_ONLY" == "1" ]]; then
   # 下游与实际采集到 0 块板的讲义走同一条路径。
   "$PY" - "$V/boards.json" "$NAME" <<'PY_SNIPPET'
@@ -266,11 +319,15 @@ if previous != manifest:
 PY_SNIPPET
   echo "  仅语音讲义：按 0 板处理"
 elif ! skip 1; then
-  say "1/7 整板采集"
-  # 收尾的轨迹重绘 + 换位检测、每板诊断曲线图是纯诊断（2 小时视频约 6 分钟；曲线图里的
-  # 中文标注 matplotlib 排字很慢，每板 ~10 秒），默认跳过；CAPTURE_DIAG=1 打开
-  # 默认 v2（boardscan.py：粗扫全片 → 按擦除出快照 → 原图合成 + 去重，任意板型/板数）；
-  # CAPTURE_ENGINE=v1 用旧的逐帧跟踪（capture.py）
+  CAN_PAR_12=0
+  if [[ "$PARALLEL_PIPELINE" == "1" ]] && ! skip 2 && { [[ "$OCR_BACKEND" != "api" ]] || skip 3; }; then
+    CAN_PAR_12=1
+  fi
+  if [[ "$CAN_PAR_12" == "1" ]]; then
+    say "1/7 整板采集 ‖ 2/7 ASR 转写（并行）"
+  else
+    say "1/7 整板采集"
+  fi
   if [[ "${CAPTURE_ENGINE:-v2}" == "v1" ]]; then
     CAPTURE_EXTRA=()
     [[ "${CAPTURE_DIAG:-0}" == "1" ]] || CAPTURE_EXTRA=(--no-post-analysis --no-diag)
@@ -282,7 +339,16 @@ elif ! skip 1; then
         > "$V/logs/wholeboard_capture.log" 2>&1 &
   fi
   CAPTURE_PID=$!
+  ASR_PID=""
+  if [[ "$CAN_PAR_12" == "1" ]]; then
+    _run_asr &
+    ASR_PID=$!
+    ASR_ALREADY_RAN=1
+  fi
   _wait_parallel_step "整板采集" "$CAPTURE_PID" "$V/logs/wholeboard_capture.log" 8 || exit $?
+  if [ -n "$ASR_PID" ]; then
+    _wait_parallel_step "ASR 转写" "$ASR_PID" "$V/logs/asr.log" 4 || exit $?
+  fi
 fi
 
 # ── ①b 幕布假板过滤（默认开启；FILTER_SCREEN_BOARDS=0 关闭）─────────────
@@ -376,31 +442,29 @@ if ! skip 3 && [[ "$NO_BOARD" == "0" ]]; then
       run_ocr "$V/board_ocr_pass1" "$V/ocr.pass1.json"
     fi
   else
-    say "3/7 板级 OCR"
-    # shellcheck disable=SC2046
-    asr_ctx
-    run_ocr "$V/board_ocr" "$V/ocr.json" "${ASR_CTX[@]}"
+    if [[ "$PARALLEL_PIPELINE" == "1" && "$OCR_BACKEND" == "api" ]] && ! skip 4; then
+      say "3/7 板级 OCR ‖ 4/7 板书手绘图提取（并行）"
+      asr_ctx
+      run_ocr "$V/board_ocr" "$V/ocr.json" "${ASR_CTX[@]}" &
+      OCR_PID=$!
+      _run_pictures "ocr.json" &
+      PIC_PID=$!
+      PICTURES_ALREADY_RAN=1
+      _wait_parallel_step "板级 OCR" "$OCR_PID" "$V/logs/board_ocr.log" 3 || exit $?
+      _wait_parallel_step "板书手绘图提取" "$PIC_PID" "$V/logs/pictures.log" 4 || exit $?
+    else
+      say "3/7 板级 OCR"
+      # shellcheck disable=SC2046
+      asr_ctx
+      run_ocr "$V/board_ocr" "$V/ocr.json" "${ASR_CTX[@]}"
+    fi
   fi
 fi
 
 # ── ②' Qwen3-ASR（③a 之后串行）：时间局部板书当上下文 ─────────────────
-if ! skip 2; then
+if ! skip 2 && [[ "$ASR_ALREADY_RAN" == "0" ]]; then
   say "2/7 ASR 转写（Qwen3-ASR，板书上下文）"
-  OCR_CTX=()
-  if [[ "$TWO_PASS" == "1" && -f "$V/ocr.pass1.json" ]]; then
-    OCR_CTX=(--ocr "$V/ocr.pass1.json")
-  elif [ -f "$V/ocr.json" ]; then
-    OCR_CTX=(--ocr "$V/ocr.json")
-  fi
-  # 没有板书时退回通用术语表（有板书时术语表只会拖慢 3~4 倍、不提准确率）
-  TERMS_ARG=()
-  [ ${#OCR_CTX[@]} -eq 0 ] && TERMS_ARG=(--hotwords-file "$S/02_asr/hotwords-default.txt")
-  # batch 16：data/5（35 分钟）转写+对齐 213s → 168s，显存峰值不变（~7.8G），文本 99.98% 相同；
-  # 32 反而更慢（显存不够来回腾挪）。ASR_BATCH 可改
-  if ! "$ASR_PY" -u "$S/02_asr/asr_qwen.py" "$VID" "${OCR_CTX[@]}" "${TERMS_ARG[@]}" \
-      --batch-size "${ASR_BATCH:-16}" \
-      --json "$V/asr.json" --srt "$V/${NAME%.*}.srt" \
-      > "$V/logs/asr.log" 2>&1; then
+  if ! _run_asr; then
     echo "  ASR 失败，日志：$V/logs/asr.log" >&2
     tail -8 "$V/logs/asr.log" >&2 || true
     exit 1
@@ -408,15 +472,10 @@ if ! skip 2; then
   grep -E "^\[Qwen3-ASR\]" "$V/logs/asr.log" | tail -3
 fi
 
-# ── ③b OCR 终稿：带上 ② 的讲话当辨认参考（ASR→OCR 方向的互证）──────────
-if ! skip 3 && [[ "$TWO_PASS" == "1" ]]; then
-  say "3/7 板级 OCR · 终稿（讲话上下文）"
-  # shellcheck disable=SC2046
+# ── ③b OCR 终稿（+ 可选并行 ④ 手绘图提取）──────────────────────────────
+_run_ocr_final() {
   asr_ctx
   run_ocr "$V/board_ocr" "$V/ocr.json" "${ASR_CTX[@]}"
-  # ③c 两轮读法在数学记号上不一致的行，看图（不给讲话）仲裁一次：终稿会把
-  # 式子往讲话/常理上靠（n=N+2→N+1、上下极限写反），而下游写稿模型照抄。
-  # ARBITRATE=0 关闭。
   if [[ "$OCR_BACKEND" == "api" && "${ARBITRATE:-1}" == "1" ]]; then
     if "$PY" -u "$S/03_ocr/arbitrate.py" "$V/board_ocr_pass1" "$V/board_ocr" \
         --images "$V/boards" > "$V/logs/arbitrate.log" 2>&1; then
@@ -427,55 +486,29 @@ if ! skip 3 && [[ "$TWO_PASS" == "1" ]]; then
       echo "  ⚠️ ③c 仲裁失败（保留终稿原样）；详见 $V/logs/arbitrate.log"
     fi
   fi
+}
+
+if ! skip 3 && [[ "$TWO_PASS" == "1" ]]; then
+  if [[ "$PARALLEL_PIPELINE" == "1" && "$OCR_BACKEND" == "api" ]] && ! skip 4 && [[ "$NO_BOARD" == "0" ]]; then
+    say "3/7 板级 OCR · 终稿 ‖ 4/7 板书手绘图提取（并行）"
+    _run_ocr_final &
+    OCR_PID=$!
+    _run_pictures "ocr.pass1.json" &
+    PIC_PID=$!
+    PICTURES_ALREADY_RAN=1
+    _wait_parallel_step "板级 OCR 终稿" "$OCR_PID" "$V/logs/board_ocr.log" 3 || exit $?
+    _wait_parallel_step "板书手绘图提取" "$PIC_PID" "$V/logs/pictures.log" 4 || exit $?
+  else
+    say "3/7 板级 OCR · 终稿（讲话上下文）"
+    _run_ocr_final
+  fi
 fi
 
 # ── ④ 板书手绘图提取：整板图 → pictures/ + pictures.json ──────────────
-# 04 回链（2026-10-17）：整板图虽含手绘图，但独立裁片 + 时间戳是 06 按时间
-# 嵌图的前提。extract 自动发现只认旧 board_state_N 命名，板名要显式传。
-if ! skip 4 && [[ "$NO_BOARD" == "0" ]]; then
+if ! skip 4 && [[ "$NO_BOARD" == "0" && "$PICTURES_ALREADY_RAN" == "0" ]]; then
   say "4/7 板书手绘图提取"
-  IMAGES=()
-  while read -r rel; do
-    [ -n "$rel" ] && IMAGES+=(--image "$V/$rel")
-  done < <(board_images)
-  echo "  板页主图 $(( ${#IMAGES[@]} / 2 )) 张（不含派生图）"
-  "$PY" -u "$S/04_pictures/extract_pictures.py" "$V" "${IMAGES[@]}" \
-      --lines-json ocr.json > "$V/logs/pictures.log" 2>&1
-  "$PY" -u "$S/04_pictures/filter_pictures.py" "$V" --prune \
-      >> "$V/logs/pictures.log" 2>&1
+  _run_pictures "ocr.json" || exit $?
   tail -3 "$V/logs/pictures.log"
-  # ④b 精修：补全被切的笔画 → 白底纸面图；看图写一句说明、找出所配的那行板书
-  # （⑤ 据此把图插到那一行后面，不再按板窗口时间猜）。FIG_REFINE=0 关闭；
-  # FIG_IMAGE_REDRAW=1 启用独立生图 API（image_api_config.json）+ ASR + Critic 闭环重绘
-  # （FIG_REDRAW_MODE=hybrid|image|tikz，默认 hybrid；FIG_IMAGE_ROUNDS 可调）；
-  # FIG_TIKZ=1 启用纯 Critic 闭环 TikZ/SVG 重绘（FIG_TIKZ_K / FIG_TIKZ_ROUNDS / FIG_TIKZ_MODE 可调）。
-  if [[ "$OCR_BACKEND" == "api" && "${FIG_REFINE:-1}" == "1" ]]; then
-    FIG_ARGS=()
-    if [[ "${FIG_IMAGE_REDRAW:-0}" == "1" ]]; then
-      FIG_ARGS=(--image-redraw --redraw-mode "${FIG_REDRAW_MODE:-hybrid}"
-                --image-rounds "${FIG_IMAGE_ROUNDS:-2}"
-                --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}")
-      [[ "${FIG_TIKZ:-0}" == "1" ]] && FIG_ARGS+=(--tikz)
-    elif [[ "${FIG_TIKZ:-0}" == "1" ]]; then
-      FIG_ARGS=(--tikz --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}"
-                --tikz-mode "${FIG_TIKZ_MODE:-critic}")
-    fi
-    if "$PY" -u "$S/04_pictures/refine_figures.py" "$V" "${FIG_ARGS[@]}" \
-        >> "$V/logs/pictures.log" 2>&1; then
-      tail -1 "$V/logs/pictures.log"
-    else
-      echo "  ⚠️ ④b 精修失败（图保持原样）；详见 $V/logs/pictures.log"
-    fi
-  fi
-  # ④c 美化（全本地）：DBNet 文字检测剔掉混进图里的正文 → 骨架化统一笔宽 → 矢量 PDF。
-  # 没有 ~/venvs/paddle_det 时只做重描、不剔正文。FIG_BEAUTIFY=0 关闭。
-  if [[ "${FIG_BEAUTIFY:-1}" == "1" ]]; then
-    if "$PY" -u "$S/04_pictures/beautify.py" "$V" >> "$V/logs/pictures.log" 2>&1; then
-      tail -1 "$V/logs/pictures.log"
-    else
-      echo "  ⚠️ ④c 美化失败（用纸面图）；详见 $V/logs/pictures.log"
-    fi
-  fi
 fi
 
 # ── ⑤ 互证：OCR × ASR 对齐 + 纠错 + 按 ASR 嵌图 → fuse.json ─────────────
