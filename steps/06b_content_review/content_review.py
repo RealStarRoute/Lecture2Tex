@@ -71,6 +71,7 @@ if str(HERE) not in sys.path:
 
 import local_patch as LPATCH     # noqa: E402
 import proofgrader_lite as PGL  # noqa: E402
+import sympy_check as SYMPY_CHK  # noqa: E402
 
 REPORT_NAME = "content_review.json"
 MARKDOWN_NAME = "content_review.md"
@@ -727,7 +728,23 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
             block["lines"][0]["line"])["title"]
         seen_det: set[int] = set()
         for item in res["consensus"]:
-            confirmed.append(_error_entry(item, section, block))
+            entry = _error_entry(item, section, block)
+            if (entry.get("category") == "formula_error"
+                    and "=" in str(entry.get("quote") or "")
+                    and SYMPY_CHK.available()):
+                sv = SYMPY_CHK.verify_equality(entry["quote"])
+                if sv["status"] == "identity_holds":
+                    # SymPy 确定性证明原等式恒成立：拦截疑似误报，降回 pending 供人工复核
+                    if len(pending) < MAX_PENDING:
+                        p_item = dict(item)
+                        p_item["why_pending"] = sv["detail"] + "（拦截疑似错改对）"
+                        pending.append(_pending_entry(p_item, section, block))
+                    continue
+                if sv["status"] == "identity_false":
+                    entry["sympy_check"] = sv["detail"]
+                    if sv["detail"] not in (entry.get("check") or ""):
+                        entry["check"] = ((entry.get("check") or "") + "；" + sv["detail"]).strip("；")
+            confirmed.append(entry)
             if item.get("tex_line") is not None:
                 seen_det.add(int(item["tex_line"]))
         det_hits = 0
