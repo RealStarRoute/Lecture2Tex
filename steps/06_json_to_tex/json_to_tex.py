@@ -1746,8 +1746,9 @@ def load_segments_tier1(path_or_doc):
                 # 由代码在节末原样排出来。
                 figures.append({"image": str(b["image"]), "text": text,
                                 "t": b.get("t"), "src": b.get("src", ""),
-                                # ④b 精修：白底纸面图 / TikZ 重绘 / 所配板书行
+                                # ④b 精修：白底纸面图 / 生图重绘 / TikZ 重绘 / 所配板书行
                                 "image_clean": b.get("image_clean"),
+                                "image_redraw": b.get("image_redraw"),
                                 "image_vec": b.get("image_vec"),
                                 "tikz": b.get("tikz"),
                                 "anchor_text": b.get("anchor_text")})

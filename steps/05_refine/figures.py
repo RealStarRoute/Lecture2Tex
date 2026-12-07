@@ -412,6 +412,12 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
             if ob is not None:
                 orbs[id(pic)] = ob
         else:
+            # 同图去重保留最早出现的一张；若较晚同图通过了出版级重绘/TikZ复核而最早图未通过，继承重绘产物
+            old = kept[dup]
+            if not old.get("image_redraw") and pic.get("image_redraw"):
+                old["image_redraw"] = pic["image_redraw"]
+            if not old.get("tikz") and pic.get("tikz"):
+                old["tikz"] = pic["tikz"]
             dropped.append(pic)
     return kept, dropped
 

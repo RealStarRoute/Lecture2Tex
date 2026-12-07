@@ -69,6 +69,41 @@ class FigureNumberingTest(unittest.TestCase):
         self.assertIn("由图 1 可见", fixed)
         self.assertEqual(fn.audit_figures(fixed)["adjacent_mismatches"], [])
 
+    def test_load_fuse_preserves_image_redraw_for_figure_tex(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import json_to_tex as jt
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "pictures").mkdir()
+            (base / "pictures" / "fig_0001.png").write_bytes(b"raw")
+            (base / "pictures" / "fig_0001_vec.pdf").write_bytes(b"%PDF")
+            (base / "pictures" / "fig_0001_redraw.png").write_bytes(b"redraw")
+            fuse = {
+                "meta": {"title": "测试"},
+                "sections": [{
+                    "id": 1,
+                    "title": "第一节",
+                    "blocks": [{
+                        "kind": "figure",
+                        "text": "板书：手绘曲线",
+                        "image": "pictures/fig_0001.png",
+                        "image_vec": "pictures/fig_0001_vec.pdf",
+                        "image_redraw": "pictures/fig_0001_redraw.png",
+                        "t": 12.0,
+                        "src": "figure:fig_0001",
+                    }],
+                }],
+            }
+            segs, _ = jt.load_segments_tier1(fuse)
+            figs = segs[0]["figures"]
+            self.assertEqual(len(figs), 1)
+            self.assertEqual(figs[0].get("image_redraw"), "pictures/fig_0001_redraw.png")
+            tex = jt.figure_tex(figs[0], base)
+            self.assertIn("pictures/fig_0001_redraw.png", tex)
+
 
 if __name__ == "__main__":
     unittest.main()
