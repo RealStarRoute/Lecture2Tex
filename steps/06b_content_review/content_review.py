@@ -720,6 +720,15 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                              aggregate=cfg["aggregate"],
                              reference=reference, rubric=rubric,
                              focus=cfg.get("focus_review", True))
+            # 远端单块偶发 JSON 截断/超时导致 partial 时，定点补评 1 次避免 1 块拖死全文补丁
+            if getattr(complete, "is_remote_http", False) and res.get("status") != "ok":
+                retry_res = PGL.review(payload, complete=complete,
+                                       workflow=cfg["workflow"], runs=cfg["runs"],
+                                       aggregate=cfg["aggregate"],
+                                       reference=reference, rubric=rubric,
+                                       focus=cfg.get("focus_review", True))
+                if retry_res.get("status") == "ok":
+                    res = retry_res
             return i, block, evidence, res, None
         except Exception as exc:                       # noqa: BLE001
             return i, block, evidence, None, exc
@@ -1498,6 +1507,13 @@ def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dic
         ]
         if ledger and str(ledger).strip():
             parts.extend(["", "【前文符号与定理账本】（只读）", str(ledger).strip()])
+        # 若同节前序补丁已通过独立复查，把其新版内容作为只读参考传入，避免上下步数值/符号脱节
+        peer_notes = []
+        for cp in clean:
+            if cp["start"] < ap["start"] and (ap["start"] - cp["end"]) <= 60:
+                peer_notes.append("L%d–L%d 已修正为：\n%s" % (cp["start"], cp["end"], cp["replacement"][:400]))
+        if peer_notes:
+            parts.extend(["", "【同节已通过复查的前序修补（请保持公式与数值一致，只读）】", "\n---\n".join(peer_notes[:3])])
         if ev:
             ev_lines = [
                 "- %s：%s" % (("%s %s" % (e.get("src") or e.get("kind") or "-", e.get("clock") or "")).strip(),

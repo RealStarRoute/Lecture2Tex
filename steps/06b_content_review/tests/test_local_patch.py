@@ -988,6 +988,45 @@ class ReportScopeTest(unittest.TestCase):
             self.assertEqual(roles, ["system", "user"])
             self.assertIn("待修正的外部草稿", seen_msgs[1][-1]["content"])
 
+    def test_validate_allows_quote_whitespace_normalization_and_boundary_env(self):
+        """行号范围合法时，quote 允许细微空白差异；切片贴在 enumerate 结束边界时按全文配平校验。"""
+        body = (
+            "\\section{枚举测试}\n"
+            "\\begin{enumerate}\n"
+            "\\item 第一条正确。\n"
+            "\\item 第二条算错：$1+1=3$。\n"
+            "\\end{enumerate}\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l_item = _line_of(wd.notes, "1+1=3")
+            l_end = _line_of(wd.notes, "\\end{enumerate}")
+            scan = CR.scan_notes(wd.notes)
+            cand = {
+                "start": l_item, "end": l_end,
+                "quote": "\n".join(scan["lines"][l_item - 1:l_end]),
+                "errors": [0], "kind": "paragraph",
+                "context_before": [], "context_after": [],
+            }
+            # 1) quote 去掉中间换行空格仍应通过，且切片包含 \end{enumerate} 时整篇配平应放行
+            res = LP.validate(scan, cand, {
+                "start_line": l_item, "end_line": l_end,
+                "quote": "\\item第二条算错：$1+1=3$。\\end{enumerate}",
+                "replacement": "\\item 第二条修正：$1+1=2$。\n\\end{enumerate}",
+                "why": "1+1=2",
+            })
+            self.assertEqual(res["start"], l_item)
+            self.assertEqual(res["end"], l_end)
+
+            # 2) 若 replacement 自己多写了一个多余的 \end{enumerate} 破坏全文配平，仍必须拒绝
+            with self.assertRaises(LP.PatchError):
+                LP.validate(scan, cand, {
+                    "start_line": l_item, "end_line": l_end,
+                    "quote": cand["quote"],
+                    "replacement": "\\item 第二条修正：$1+1=2$。\n\\end{enumerate}\n\\end{enumerate}",
+                    "why": "bad env",
+                })
+
+
 
 if __name__ == "__main__":
     unittest.main()
