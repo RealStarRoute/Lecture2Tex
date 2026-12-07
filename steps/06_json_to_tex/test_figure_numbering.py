@@ -103,6 +103,50 @@ class FigureNumberingTest(unittest.TestCase):
             self.assertEqual(figs[0].get("image_redraw"), "pictures/fig_0001_redraw.png")
             tex = jt.figure_tex(figs[0], base)
             self.assertIn("pictures/fig_0001_redraw.png", tex)
+            # 未提供分数时 auto 默认并排对照
+            self.assertIn("板书原图", tex)
+
+            # Critic >= 0.90 在默认 auto 模式下自动替换（不并排）
+            figs[0]["image_redraw_score"] = 0.93
+            tex_hi = jt.figure_tex(figs[0], base)
+            self.assertIn("pictures/fig_0001_redraw.png", tex_hi)
+            self.assertNotIn("板书原图", tex_hi)
+
+            # Critic < 0.90 保持并排对照
+            figs[0]["image_redraw_score"] = 0.85
+            tex_mid = jt.figure_tex(figs[0], base)
+            self.assertIn("pictures/fig_0001_redraw.png", tex_mid)
+            self.assertIn("板书原图", tex_mid)
+
+    def test_cross_step_figure_schema_passthrough(self):
+        from pathlib import Path
+        import sys
+        steps_dir = str(Path(__file__).resolve().parent.parent)
+        if steps_dir not in sys.path:
+            sys.path.insert(0, steps_dir)
+        from figure_schema import FIGURE_PASSTHROUGH_FIELDS
+        import json_to_tex as jt
+
+        block = {
+            "kind": "figure",
+            "text": "板书：测试图",
+            "image": "pictures/fig_0001.png",
+            "t": 10.0,
+            "src": "figure:fig_0001",
+            "image_clean": "pictures/fig_0001_clean.png",
+            "image_redraw": "pictures/fig_0001_redraw.jpg",
+            "image_redraw_score": 0.92,
+            "image_vec": "pictures/fig_0001_vec.pdf",
+            "tikz": "pictures/fig_0001.tikz",
+            "anchor_text": "定理 1",
+        }
+        segs, _ = jt.load_segments_tier1({
+            "meta": {"title": "契约测试"},
+            "sections": [{"id": 1, "title": "节 1", "blocks": [block]}],
+        })
+        fig = segs[0]["figures"][0]
+        for key in FIGURE_PASSTHROUGH_FIELDS:
+            self.assertEqual(fig.get(key), block[key], f"字段 {key} 在 06 透传丢失")
 
 
 if __name__ == "__main__":

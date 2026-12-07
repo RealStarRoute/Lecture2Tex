@@ -1542,10 +1542,17 @@ def figure_tex(g: dict, base: Path) -> str:
                     "{\\footnotesize\\color{gray}按原图重绘，仅供参考}" % tikz,
                     "\\end{minipage}"]
     elif redraw_img:
-        disp = os.environ.get(
-            "REDRAW_DISPLAY", os.environ.get("TIKZ_DISPLAY", "side_by_side")
-        ).strip().lower()
-        if disp == "replace":
+        raw_disp = os.environ.get("REDRAW_DISPLAY", "").strip().lower()
+        if not raw_disp:
+            raw_disp = os.environ.get("TIKZ_DISPLAY", "auto").strip().lower()
+        use_replace = (raw_disp == "replace")
+        if raw_disp == "auto":
+            sc = g.get("image_redraw_score")
+            try:
+                use_replace = (sc is not None and float(sc) >= 0.90)
+            except (TypeError, ValueError):
+                use_replace = False
+        if use_replace:
             out.append("\\includegraphics[width=.58\\linewidth,height=.26\\textheight,"
                        "keepaspectratio]{%s}" % redraw_img)
         else:
@@ -1743,15 +1750,20 @@ def load_segments_tier1(path_or_doc):
             text = str(b.get("text") or "")
             if kind == "figure" and b.get("image"):
                 # ⑥ 插进来的图：档2 不交给模型改写（改写只会丢图/改错路径），
-                # 由代码在节末原样排出来。
-                figures.append({"image": str(b["image"]), "text": text,
-                                "t": b.get("t"), "src": b.get("src", ""),
-                                # ④b 精修：白底纸面图 / 生图重绘 / TikZ 重绘 / 所配板书行
-                                "image_clean": b.get("image_clean"),
-                                "image_redraw": b.get("image_redraw"),
-                                "image_vec": b.get("image_vec"),
-                                "tikz": b.get("tikz"),
-                                "anchor_text": b.get("anchor_text")})
+                # 由代码在节末原样排出来；派生字段由 steps/figure_schema.py 统一透传。
+                fig_item = {"image": str(b["image"]), "text": text,
+                            "t": b.get("t"), "src": b.get("src", "")}
+                try:
+                    _steps_dir = str(Path(__file__).resolve().parent.parent)
+                    if _steps_dir not in sys.path:
+                        sys.path.insert(0, _steps_dir)
+                    from figure_schema import copy_figure_fields as _copy_fig_fields
+                    _copy_fig_fields(b, fig_item)
+                except Exception:
+                    for _k in ("image_clean", "image_redraw", "image_redraw_score",
+                               "image_vec", "tikz", "anchor_text"):
+                        fig_item[_k] = b.get(_k)
+                figures.append(fig_item)
                 continue
             if kind == "speech":
                 t = b.get("t")

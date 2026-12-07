@@ -56,9 +56,86 @@ CROP_PAD = 0.25          # 候选框四周多看一圈（相对边长），标�
 CROP_UPSCALE = 3.0       # 给模型看的裁片放大倍数
 CLEAN_SCALE = 4          # 纸面图放大倍数（板面原像素太小，直接印会糊）
 REFINE_FIELDS = (
-    "image_clean", "image_redraw", "bbox_refined", "caption", "anchor_text",
-    "tikz", "tikz_svg", "diagram_type", "figure_source", "figure_mode",
+    "image_clean", "image_redraw", "image_redraw_score", "bbox_refined",
+    "caption", "anchor_text", "tikz", "tikz_svg", "diagram_type",
+    "figure_source", "figure_mode",
 )
+REDRAW_MAX_SIDE = 1400       # 重绘图最大边长（足够高清打印，防止 7MB+ PDF 膨胀）
+REDRAW_PNG_MAX_BYTES = 200_000  # 压缩 PNG 超 200KB 时改存高质量 JPEG（瘦身 5-8x）
+
+
+def save_compressed_redraw(v: Path, stem: str, bgr: np.ndarray,
+                           max_side: int = REDRAW_MAX_SIDE) -> str:
+    """将出版级重绘图按打印清晰度压缩落盘，返回相对 v 的路径。"""
+    img = bgr
+    h, w = img.shape[:2]
+    long_side = max(h, w)
+    if max_side > 0 and long_side > max_side:
+        scale = max_side / float(long_side)
+        img = cv2.resize(
+            img,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    png_rel = f"pictures/{stem}_redraw.png"
+    png_path = v / png_rel
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(png_path), img, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    if png_path.is_file() and png_path.stat().st_size > REDRAW_PNG_MAX_BYTES:
+        jpg_rel = f"pictures/{stem}_redraw.jpg"
+        jpg_path = v / jpg_rel
+        ok = cv2.imwrite(str(jpg_path), img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if ok and jpg_path.is_file() and jpg_path.stat().st_size < png_path.stat().st_size:
+            png_path.unlink(missing_ok=True)
+            return jpg_rel
+        jpg_path.unlink(missing_ok=True)
+    return png_rel
+
+
+def select_redraw_targets(pics: list[dict], workdir: Path,
+                          mae_thresh: float = 10.0) -> set[int]:
+    """重绘前按物理板组做轻量视觉去重：同板重复手绘图只选最清晰一帧送去生图/TikZ。
+
+    与 ⑤ figures._dedup_pictures 采用相同的 64×64 灰度 MAE≤10 判据，避免同图重复调
+    Image API 白花钱（未选中的同图仍走 VLM 说明与纸面清洁，⑤ 去重时自动继承重绘产物）。
+    """
+    selected: set[int] = set()
+    groups: dict[str, list[tuple[int, dict, np.ndarray | None, float]]] = {}
+    for idx, pic in enumerate(pics):
+        if pic.get("board_mode") == "ppt":
+            selected.add(idx)
+            continue
+        src = str(pic.get("source_image") or "")
+        grp = re.sub(r"_s\d+$", "", Path(src).stem) if src else f"__solo_{idx}"
+        img_p = workdir / str(pic.get("image") or "")
+        thumb = None
+        quality = 0.0
+        if img_p.is_file():
+            g = cv2.imread(str(img_p), cv2.IMREAD_GRAYSCALE)
+            if g is not None and g.size > 0:
+                thumb = cv2.resize(g, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+                lap = float(cv2.Laplacian(g, cv2.CV_64F).var())
+                quality = lap * float((g.shape[0] * g.shape[1]) ** 0.5)
+        groups.setdefault(grp, []).append((idx, pic, thumb, quality))
+
+    for items in groups.values():
+        clusters: list[list[tuple[int, dict, np.ndarray | None, float]]] = []
+        for item in items:
+            _, _, th, _ = item
+            placed = False
+            if th is not None:
+                for cl in clusters:
+                    ref_th = cl[0][2]
+                    if ref_th is not None and float(np.abs(th - ref_th).mean()) <= mae_thresh:
+                        cl.append(item)
+                        placed = True
+                        break
+            if not placed:
+                clusters.append([item])
+        for cl in clusters:
+            best = max(cl, key=lambda x: (x[3], -x[0]))
+            selected.add(best[0])
+    return selected
 TIKZ_PREAMBLE = (r"\documentclass[11pt]{ctexart}" "\n"
                  r"\usepackage{amsmath,amssymb,tikz}" "\n"
                  r"\pagestyle{empty}" "\n" r"\begin{document}" "\n")
@@ -429,10 +506,11 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
         if res.skipped:
             audit["tikz"] = "跳过（%s）" % (res.skip_reason or res.diagram_type)
         elif res.accepted and res.backend == "image" and res.image_bgr is not None:
-            redraw_rel = "pictures/%s_redraw.png" % stem
-            cv2.imwrite(str(v / redraw_rel), res.image_bgr)
+            redraw_rel = save_compressed_redraw(v, stem, res.image_bgr)
             out["image_redraw"] = redraw_rel
             best_img = res.best_image_candidate
+            if best_img is not None:
+                out["image_redraw_score"] = round(float(best_img.total_score), 3)
             audit["tikz"] = "生图重绘通过（%s，score=%.2f，修补 %d 轮）" % (
                 res.diagram_type, best_img.total_score if best_img else 0.0, res.rounds_used
             )
@@ -597,13 +675,25 @@ def main(argv=None) -> int:
         critic_vlm_client = build_critic_vlm_client(img_cfg)
     max_tokens = 12000 if args.think else 4096
 
-    def _one(pic):
+    redraw_targets = (
+        select_redraw_targets(pics, v)
+        if (args.image_redraw or args.tikz)
+        else set(range(len(pics)))
+    )
+    skipped_dup_redraw = len(pics) - len(redraw_targets)
+    if skipped_dup_redraw > 0:
+        print("④b 重绘前同板去重：跳过 %d 张重复手绘图（避免重复调生图 API）" % skipped_dup_redraw)
+
+    def _one(idx_pic):
+        idx, pic = idx_pic
+        allow_redraw = idx in redraw_targets
         try:
             return pic, refine_one(
-                client, v, pic, tikz=args.tikz, tectonic=tectonic,
+                client, v, pic, tikz=(args.tikz and allow_redraw), tectonic=tectonic,
                 max_tokens=max_tokens, tikz_k=args.tikz_k,
                 tikz_rounds=args.tikz_rounds, tikz_mode=args.tikz_mode,
-                image_redraw=args.image_redraw, redraw_mode=args.redraw_mode,
+                image_redraw=(args.image_redraw and allow_redraw),
+                redraw_mode=args.redraw_mode,
                 img_client=img_client, fallback_img_client=fallback_img_client,
                 critic_vlm_client=critic_vlm_client, image_rounds=args.image_rounds,
             )
@@ -611,7 +701,7 @@ def main(argv=None) -> int:
             return pic, {"refine": {"error": "精修异常：%s" % exc}}
 
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        results = list(pool.map(_one, pics))
+        results = list(pool.map(_one, list(enumerate(pics))))
     n_tikz = n_redraw = n_rej = n_box = 0
     for pic, upd in results:
         # 幂等：先清掉上一次精修写的字段（含早期版本写过的 figure=false 否决）

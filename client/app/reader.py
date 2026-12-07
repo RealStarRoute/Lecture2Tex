@@ -26,6 +26,10 @@ def safe_asset_path(work: Path, rel: str) -> Path | None:
     return target if target.is_file() else None
 
 
+def _preferred_fig_img(item: dict[str, Any]) -> str:
+    return str(item.get("image_redraw") or item.get("image_clean") or item.get("image") or "")
+
+
 def _load_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -52,7 +56,7 @@ def build_reader_payload(work: Path, job_id: str) -> dict[str, Any]:
                 t = blk["t_span"][0]
             if t is None:
                 t = blk.get("start")
-            img_rel = blk.get("image_redraw") or blk.get("image_clean") or blk.get("image") or ""
+            img_rel = _preferred_fig_img(blk)
             item: dict[str, Any] = {
                 "kind": kind,
                 "text": str(blk.get("text") or blk.get("latex") or "").strip(),
@@ -64,7 +68,7 @@ def build_reader_payload(work: Path, job_id: str) -> dict[str, Any]:
                 items.append(item)
 
         for fig in sec.get("figures") or []:
-            img_rel = fig.get("image_redraw") or fig.get("image_clean") or fig.get("image") or ""
+            img_rel = _preferred_fig_img(fig)
             if not img_rel or not safe_asset_path(work, str(img_rel)):
                 continue
             ft = fig.get("t")

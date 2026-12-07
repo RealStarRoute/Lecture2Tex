@@ -182,18 +182,24 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
         "time_quality": quality,
         # 07 靠这个字段出 \includegraphics；相对工作目录
         "image": str(pic.get("image") or ""),
-        # ④b 精修产物：白底纸面图、出版级 AI 重绘图、TikZ 重绘（过了复核才有）、所配板书行
-        "image_clean": pic.get("image_clean"),
-        "image_redraw": pic.get("image_redraw"),
-        "image_vec": pic.get("image_vec"),          # ④c 美化：剔正文 + 统一笔宽的矢量 PDF
-        "tikz": pic.get("tikz"),
-        "anchor_text": pic.get("anchor_text"),
         "board": pic.get("source_image"),
         "bbox": pic.get("bbox_native"),
         "t_source": t_source,
         "picture_t": pic_t,
         "time_evidence": evidence,
     }
+    # ④b/④c 精修产物：统一由 steps/figure_schema.py 透传，避免手工漏字段
+    try:
+        import sys as _sys
+        _steps_dir = str(Path(__file__).resolve().parent.parent)
+        if _steps_dir not in _sys.path:
+            _sys.path.insert(0, _steps_dir)
+        from figure_schema import copy_figure_fields as _copy_fig_fields
+        _copy_fig_fields(pic, block)
+    except Exception:
+        for _k in ("image_clean", "image_redraw", "image_redraw_score",
+                   "image_vec", "tikz", "anchor_text"):
+            block[_k] = pic.get(_k)
     return block
 
 
@@ -416,6 +422,8 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
             old = kept[dup]
             if not old.get("image_redraw") and pic.get("image_redraw"):
                 old["image_redraw"] = pic["image_redraw"]
+                if pic.get("image_redraw_score") is not None:
+                    old["image_redraw_score"] = pic["image_redraw_score"]
             if not old.get("tikz") and pic.get("tikz"):
                 old["tikz"] = pic["tikz"]
             dropped.append(pic)
