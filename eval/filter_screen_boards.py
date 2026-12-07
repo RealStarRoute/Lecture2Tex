@@ -60,22 +60,38 @@ def is_screen(green: float, bright: float, blue: float, dark_neutral: float) -> 
 
 
 def has_main_ppt(boards: list[dict]) -> bool:
-    """本讲是否存在左侧主屏 PPT 页（960 宽坐标系下 x0 < 200 且宽 >= 450）。"""
+    """本讲是否存在左侧主屏全高 PPT 页（960×540 坐标系下 x0 < 200、宽 >= 450、高 >= 380、宽/高 < 2.2）。"""
     for b in boards:
         if b.get("mode") != "ppt":
             continue
         r = b.get("rect")
-        if isinstance(r, (list, tuple)) and len(r) == 4 and r[0] < 200 and (r[2] - r[0]) >= 450:
+        if not (isinstance(r, (list, tuple)) and len(r) == 4):
+            continue
+        w, h = r[2] - r[0], r[3] - r[1]
+        if r[0] < 200 and w >= 450 and h >= 380 and (w / max(1, h)) < 2.2:
             return True
     return False
 
 
 def is_side_ppt_screen(board: dict, main_ppt_exists: bool) -> bool:
-    """主屏 PPT 已存在时，右侧照片栏（x0 >= 550 且宽 <= 420）拍到的 ppt 页必为低清翻拍幕布。"""
+    """主屏全高 PPT 已存在时，剔除所有教室摄像头翻拍到的荧幕/全景假 ppt 页：
+    1. 右侧照片栏翻拍幕布（x0 >= 500 且宽 <= 420）；
+    2. 全景双幕布教室长条图（宽/高 >= 2.2，如 [0, 0, 912, 252]）；
+    3. 半高/局部摄像头裁切（高 <= 340，如左侧单幕布或讲台/课桌）。
+    """
     if not main_ppt_exists or board.get("mode") != "ppt":
         return False
     r = board.get("rect")
-    return isinstance(r, (list, tuple)) and len(r) == 4 and r[0] >= 550 and (r[2] - r[0]) <= 420
+    if not (isinstance(r, (list, tuple)) and len(r) == 4):
+        return False
+    w, h = r[2] - r[0], r[3] - r[1]
+    if w <= 0 or h <= 0:
+        return False
+    if r[0] >= 500 and w <= 420:
+        return True
+    if h <= 340 or (w / h) >= 2.2:
+        return True
+    return False
 
 
 def lecture_has_green_board(lecture: Path) -> bool:
