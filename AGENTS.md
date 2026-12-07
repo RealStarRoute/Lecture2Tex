@@ -256,9 +256,8 @@ logs/               分步日志
 
 ### ⑥b 内容校验与局部纠错：`steps/06b\_content\_review/`
 
-* **核心引擎**：`proofgrader\_lite.py` + `content\_review.py`（位于 ⑥ 与 ⑦ 之间，`SKIP=9` 跳过），对 `notes.tex`（+ `fuse.json`）做分块多路独立评审（默认 `decompose-then-judge`，支持严格共识与定点复核），跨块注入前文符号与定理账本（Symbol & Theorem Ledger）。
-* **轻量确定性符号验算**：`sympy\_check.py` 对 `formula\_error` 引文中的纯代数/三角/根式等式做本地 SymPy 验算，拦截把正确恒等式误报为错误的「错改对」（缺 `sympy` 时优雅降级）。
-* **最小单元局部纠错**：`local\_patch.py` 仅修改共识错误所在最小单元，写入暂存副本并复查改动区 ± 邻近上下文，通过后原子替换 `notes.tex`；仍有共识问题时默认阻断 ⑦ 编译（`CONTENT\_REVIEW=0` 可降级放行，WebUI 亦支持忽略争议继续编译或行内微调 TeX 重编）。
+* **核心引擎**：`proofgrader\_lite.py` + `content\_review.py`（位于 ⑥ 与 ⑦ 之间，`SKIP=9` 跳过），对 `notes.tex`（+ `fuse.json`）做分块多路独立评审（默认 `decompose-then-judge`，支持严格共识、定点复核与远端并发），跨块注入前文符号与定理账本（Symbol & Theorem Ledger）。
+* **最小单元局部纠错**：`local\_patch.py` 仅修改共识错误所在最小单元（自动携带 `fuse.json` 纯文本证据与前文符号账本），写入暂存副本并复查改动区 ± 邻近上下文，通过后原子替换 `notes.tex`；仍有共识问题时默认阻断 ⑦ 编译（`CONTENT\_REVIEW=0` 可降级放行，WebUI 亦支持忽略争议继续编译或行内微调 TeX 重编）。
 
 ### ⑦ TeX→PDF：`steps/07\_tex\_to\_pdf/`
 
@@ -292,7 +291,7 @@ logs/               分步日志
 |`steps/06\_json\_to\_tex/tex\_clean.py`|⑥ 确定性排版清洗|
 |`steps/06\_json\_to\_tex/figure\_numbering.py`|⑥ 图号同步与 `\label{fig:K}` 锚点注入|
 |`steps/06\_json\_to\_tex/table\_safety.py`|⑥ 表格无损修复|
-|`steps/06b\_content\_review/content\_review.py`|⑥b 内容校验与局部纠错入口（配套 `proofgrader\_lite.py` / `local\_patch.py` / `sympy\_check.py`）|
+|`steps/06b\_content\_review/content\_review.py`|⑥b 内容校验与局部纠错入口（配套 `proofgrader\_lite.py` / `local\_patch.py`）|
 |`steps/07\_tex\_to\_pdf/tex\_to\_pdf.py`|⑦ 编译|
 |`eval/filter\_screen\_boards.py`|幕布假板过滤（dry-run 默认，--apply 真删）|
 |`eval/quality\_scorecard.py`|端到端 5 维质量评分卡（`quality\_report.json`）|

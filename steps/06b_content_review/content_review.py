@@ -71,7 +71,6 @@ if str(HERE) not in sys.path:
 
 import local_patch as LPATCH     # noqa: E402
 import proofgrader_lite as PGL  # noqa: E402
-import sympy_check as SYMPY_CHK  # noqa: E402
 
 REPORT_NAME = "content_review.json"
 MARKDOWN_NAME = "content_review.md"
@@ -755,23 +754,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
             block["lines"][0]["line"])["title"]
         seen_det: set[int] = set()
         for item in res["consensus"]:
-            entry = _error_entry(item, section, block)
-            if (entry.get("category") == "formula_error"
-                    and "=" in str(entry.get("quote") or "")
-                    and SYMPY_CHK.available()):
-                sv = SYMPY_CHK.verify_equality(entry["quote"])
-                if sv["status"] == "identity_holds":
-                    # SymPy 确定性证明原等式恒成立：拦截疑似误报，降回 pending 供人工复核
-                    if len(pending) < MAX_PENDING:
-                        p_item = dict(item)
-                        p_item["why_pending"] = sv["detail"] + "（拦截疑似错改对）"
-                        pending.append(_pending_entry(p_item, section, block))
-                    continue
-                if sv["status"] == "identity_false":
-                    entry["sympy_check"] = sv["detail"]
-                    if sv["detail"] not in (entry.get("check") or ""):
-                        entry["check"] = ((entry.get("check") or "") + "；" + sv["detail"]).strip("；")
-            confirmed.append(entry)
+            confirmed.append(_error_entry(item, section, block))
             if item.get("tex_line") is not None:
                 seen_det.add(int(item["tex_line"]))
         det_hits = 0
@@ -1251,27 +1234,6 @@ def _patch_evidence_for_cand(cand: dict, scan: dict,
     return matched
 
 
-def _check_patch_formula_sympy(patch: dict, cand: dict,
-                               errors: list[dict]) -> None:
-    """对含 formula_error 的补丁替换文本做轻量 SymPy 预检，拦截明显恒不成立的改写。"""
-    if not SYMPY_CHK.available():
-        return
-    has_formula_err = any(
-        0 <= i < len(errors) and errors[i].get("category") == "formula_error"
-        for i in (cand.get("errors") or [])
-    )
-    if not has_formula_err:
-        return
-    for raw_line in str(patch.get("replacement") or "").split("\n"):
-        if "=" not in raw_line:
-            continue
-        sv = SYMPY_CHK.verify_equality(raw_line)
-        if sv.get("status") == "identity_false":
-            raise LPATCH.PatchError(
-                "替换后的等式未通过 SymPy 恒等校验：%s" % (sv.get("detail") or raw_line[:80])
-            )
-
-
 def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
                           complete, allow_partial: bool = False,
                           index: list[dict] | None = None) -> dict:
@@ -1292,43 +1254,58 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
     refused: list[dict] = list(plan["refused"])
     deferred: list[dict] = list(plan.get("deferred") or [])
 
-    for cand in plan["candidates"]:
+    def _patch_one(cand: dict) -> tuple[dict | None, dict | None]:
         ev = _patch_evidence_for_cand(cand, scan, index)
         ledger = build_symbol_ledger(scan, cand["start"])
-        msgs = LPATCH.build_messages(cand, errors, evidence=ev, symbol_ledger=ledger)
+        base_msgs = LPATCH.build_messages(cand, errors, evidence=ev, symbol_ledger=ledger)
+        msgs = base_msgs
         patch = None
         last_exc = None
         for attempt in range(2):
             try:
                 raw = complete(msgs)
                 patch = LPATCH.validate(scan, cand, LPATCH.parse(raw))
-                _check_patch_formula_sympy(patch, cand, errors)
                 break
             except LPATCH.PatchError as exc:
                 last_exc = exc
                 patch = None
                 if attempt == 0 and getattr(complete, "is_remote_http", False):
-                    # 远端模型因引文少字/范围未对齐/SymPy 反证被拒时，带精确校验错误重试 1 次
-                    msgs = list(msgs) + [
-                        {"role": "assistant", "content": raw[:1500]},
-                        {"role": "user", "content": (
-                            "上次输出未通过校验：%s。\n"
-                            "请严格将 start_line=%d, end_line=%d，并将以下原文逐字原样放进 quote 字段，"
-                            "只修改错误部分输出 replacement（纯 JSON）：\n%s"
-                            % (str(exc)[:200], cand["start"], cand["end"], cand["quote"])
-                        )},
-                    ]
+                    # 角色重标定（Role-Relabeling）：不把失败输出放进 assistant 角色，
+                    # 改为以「外部提交的待修正草稿」放入 user 消息，打破模型自我锚定。
+                    retry_user = (
+                        base_msgs[-1]["content"]
+                        + "\n\n【待修正的外部草稿（未通过自动校验，请以独立第三方审校视角直接重写）】\n"
+                        + raw[:1200]
+                        + "\n\n【校验驳回原因】%s\n" % str(exc)[:200]
+                        + "【强制修正要求】请严格令 start_line=%d, end_line=%d，并将下方原文逐字原样放进 quote 字段，"
+                        + "只修正错误部分输出 replacement（纯 JSON）：\n%s"
+                    ) % (cand["start"], cand["end"], cand["quote"])
+                    msgs = [base_msgs[0], {"role": "user", "content": retry_user}]
                     continue
                 break
             except (PGL.CallFailure, PGL.ModelFormatError, PGL.Unavailable) as exc:
                 last_exc = exc
                 break
         if patch is None:
-            refused.append({"range": [cand["start"], cand["end"]],
-                            "error_lines": cand["error_lines"],
-                            "reason": _patch_failures(last_exc)})
-            continue
-        applied.append(patch)
+            return None, {"range": [cand["start"], cand["end"]],
+                          "error_lines": cand["error_lines"],
+                          "reason": _patch_failures(last_exc)}
+        return patch, None
+
+    cands = plan["candidates"]
+    workers = int(os.environ.get("CONTENT_REVIEW_WORKERS") or 4)
+    if getattr(complete, "is_remote_http", False) and len(cands) > 1 and workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(workers, len(cands))) as pool:
+            outcomes = list(pool.map(_patch_one, cands))
+    else:
+        outcomes = [_patch_one(c) for c in cands]
+
+    for patch, err_item in outcomes:
+        if patch is not None:
+            applied.append(patch)
+        elif err_item is not None:
+            refused.append(err_item)
 
     base = {"scope": "local_patch", "candidates": len(plan["candidates"]),
             "errors": len(errors), "applied": applied, "refused": refused,
@@ -1463,6 +1440,7 @@ def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dic
     still_rolled: list[dict] = []
     applied = list(prepared.get("applied") or [])
     regions = list(prepared.get("regions") or [])
+    to_repair: list[tuple[dict, list[dict]]] = []
 
     for idx, ap in enumerate(applied):
         reg = regions[idx] if idx < len(regions) else {"start": ap["start"], "end": ap["end"]}
@@ -1479,9 +1457,11 @@ def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dic
             local_errs = [e for e in err_list if r_start <= int(e["tex_line"]) <= r_end]
         if not local_errs:
             clean.append(ap)
-            continue
+        else:
+            to_repair.append((ap, local_errs))
 
-        # 针对局部复查反馈定向重修 1 次（基于原稿 quote，保证范围与字节对齐不变）
+    def _repair_one(pair: tuple[dict, list[dict]]) -> tuple[dict | None, dict | None]:
+        ap, local_errs = pair
         fb_lines = []
         for n, e in enumerate(local_errs, 1):
             fb_lines.append(
@@ -1501,18 +1481,19 @@ def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dic
         ev = _patch_evidence_for_cand(cand_stub, scan, index)
         ledger = build_symbol_ledger(scan, ap["start"])
         parts = [
-            "你上一版局部补丁在局部复查中仍被指出以下遗留问题，请只修正这些遗留问题，"
-            "使本段推导逻辑自洽完整、一次通过复查。",
+            "以下是一份外部提交的局部修补草稿，在独立复查中仍被指出以下遗留问题。"
+            "请以独立第三方审校专家身份，直接基于【原稿逐字 quote】重新给出正确补丁，"
+            "不要迁就这份外部草稿，使本段推导逻辑自洽完整、一次通过复查。",
             "",
             "【原稿范围】start_line=%d, end_line=%d（必须与原稿逐字一致放进 quote）"
             % (ap["start"], ap["end"]),
             "【原稿逐字 quote】",
             ap["quote"],
             "",
-            "【上一版补丁（未通过复查）】",
+            "【待修正的外部补丁草稿（未通过独立复查，仅供参考失败点）】",
             ap["replacement"],
             "",
-            "【局部复查指出的遗留问题】",
+            "【独立复查指出的遗留问题】",
             "\n".join(fb_lines),
         ]
         if ledger and str(ledger).strip():
@@ -1533,15 +1514,30 @@ def _repair_failed_patches(*, prepared: dict, scan: dict, focus_blocks: list[dic
         try:
             raw = complete(msgs)
             fixed = LPATCH.validate(scan, cand_stub, LPATCH.parse(raw))
-            _check_patch_formula_sympy(fixed, {"errors": list(range(len(local_errs)))}, local_errs)
-            repaired.append(fixed)
+            if LPATCH._ws(fixed["replacement"]) == LPATCH._ws(ap["replacement"]):
+                raise LPATCH.PatchError("二次修补与上一版补丁实质相同，停止重复复查")
+            return fixed, None
         except (LPATCH.PatchError, PGL.CallFailure, PGL.ModelFormatError, PGL.Unavailable) as exc:
-            still_rolled.append({
+            return None, {
                 "range": [ap["start"], ap["end"]],
                 "errors": list(ap.get("errors") or []),
                 "why": ap.get("why") or "",
                 "reason": "二次修补未通过校验：%s" % _patch_failures(exc),
-            })
+            }
+
+    workers = int(os.environ.get("CONTENT_REVIEW_WORKERS") or 4)
+    if getattr(complete, "is_remote_http", False) and len(to_repair) > 1 and workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(workers, len(to_repair))) as pool:
+            rep_outcomes = list(pool.map(_repair_one, to_repair))
+    else:
+        rep_outcomes = [_repair_one(p) for p in to_repair]
+
+    for fixed, rolled in rep_outcomes:
+        if fixed is not None:
+            repaired.append(fixed)
+        elif rolled is not None:
+            still_rolled.append(rolled)
     return clean, repaired, still_rolled
 
 

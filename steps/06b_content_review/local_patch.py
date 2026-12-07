@@ -54,6 +54,14 @@ _FORBIDDEN = (
 )
 _ENV = re.compile(r"\\(begin|end)\{([A-Za-z*]+)\}")
 _LINENO_PREFIX = re.compile(r"^\s*L\d+\s*\|")
+_STRUCT_ONLY_RE = re.compile(
+    r"^(?:\\(?:begin|end)\{[A-Za-z*]+\}(?:\[[^\]]*\])?|\\\[|\\\]|\$\$|\\item)\s*$"
+)
+
+
+def _is_trivial_ctx_line(s: str) -> bool:
+    """短通用行或纯结构定界行（如 `\\[`、`\\end{itemize}`、`因此，`）不应触发只读上下文误杀。"""
+    return len(s) < 8 or bool(_STRUCT_ONLY_RE.match(s))
 
 
 class PatchError(Exception):
@@ -209,6 +217,55 @@ def _snap_to_units(scan: dict, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
+_CASCADE_CONNECTOR_RE = re.compile(
+    r"^\s*(?:由此|从而|因此|故|于是|进而|代入|将上式|由上式|结合上式|进而可得|即得|可得)"
+)
+_MATH_SYM_RE = re.compile(r"\\[A-Za-z]{2,}|(?<![A-Za-z\\])[A-Za-z](?:_\{?[A-Za-z0-9]+\}?)?(?![A-Za-z])")
+_MATH_STOP = frozenset({
+    r"\begin", r"\end", r"\left", r"\right",
+    r"\frac", r"\dfrac", r"\text", r"\mathrm", r"\mathbf", r"\cdot",
+})
+
+
+def _math_symbols(text: str) -> set[str]:
+    cleaned = _ENV.sub(" ", text)
+    return {m for m in _MATH_SYM_RE.findall(cleaned) if m not in _MATH_STOP}
+
+
+def _should_cascade_merge(scan: dict, last: dict, cand: dict, *,
+                          max_lines: int, max_gap: int = 3) -> bool:
+    """判断相邻候选区是否应合并为同一推导链补丁（防止级联错误各自孤立修补而冲突）。
+
+    保守条件：
+    1. 重叠区间一律合并；
+    2. 非重叠但同主节、中间无节标题、合并后不超 ``max_lines``，且满足：
+       - 紧邻无间隔（``cand["start"] <= last["end"] + 1``），或
+       - 间距 ``<= max_gap``、至少一侧为行间公式块（``display``），且后段显式承接上式
+         （如「由此/从而/因此/代入…」）或两段共享数学符号（避免把互不相干的相邻公式硬合并）。
+    """
+    if cand["start"] <= last["end"]:
+        return True
+    gap = cand["start"] - last["end"] - 1
+    if gap > max_gap:
+        return False
+    combined_end = max(last["end"], cand["end"])
+    if combined_end - last["start"] + 1 > max_lines:
+        return False
+    if scan["section_at"](last["end"])["line"] != scan["section_at"](cand["start"])["line"]:
+        return False
+    if any(last["end"] < h["line"] < cand["start"] for h in scan["headings"]):
+        return False
+    if gap == 0:
+        return True
+    if not (last.get("has_display", False) or cand.get("has_display", False)):
+        return False
+    t_prev = "\n".join(scan["lines"][last["start"] - 1:last["end"]])
+    t_next = "\n".join(scan["lines"][cand["start"] - 1:cand["end"]])
+    if _CASCADE_CONNECTOR_RE.search(t_next):
+        return True
+    return bool(_math_symbols(t_prev) & _math_symbols(t_next))
+
+
 def plan_ranges(scan: dict, errors: list[dict], *,
                 max_lines: int = MAX_PATCH_LINES,
                 max_patches: int | None = MAX_PATCHES) -> dict:
@@ -253,16 +310,21 @@ def plan_ranges(scan: dict, errors: list[dict], *,
                                       "不在局部纠错范围" % heading_inside[0]["line"]})
             continue
         candidates.append({"start": start, "end": end, "kind": kind,
+                           "has_display": (kind == "display"),
                            "error_index": idx, "tex_line": line})
 
-    # 重叠范围合并成一个：宁可多改两行，也不能让两个补丁互相覆盖
+    # 重叠范围或同推导链近邻级联错误合并成一个：避免互不知情的独立补丁在复查时互相冲突
     candidates.sort(key=lambda c: (c["start"], c["end"]))
     merged: list[dict] = []
     for cand in candidates:
-        if merged and cand["start"] <= merged[-1]["end"]:
+        if merged and _should_cascade_merge(scan, merged[-1], cand, max_lines=max_lines):
             last = merged[-1]
-            last["end"] = max(last["end"], cand["end"])
+            new_start, new_end = _snap_to_units(scan, last["start"], max(last["end"], cand["end"]))
+            new_start, new_end = _clamp_body(scan, new_start, new_end)
+            last["start"] = new_start
+            last["end"] = new_end
             last["kind"] = "merged"
+            last["has_display"] = bool(last.get("has_display") or cand.get("has_display"))
             prev_idxs = last["error_index"] if isinstance(last["error_index"], list) else [last["error_index"]]
             cur_idxs = cand["error_index"] if isinstance(cand["error_index"], list) else [cand["error_index"]]
             last["error_index"] = sorted(set(prev_idxs) | set(cur_idxs))
@@ -342,10 +404,36 @@ PATCH_SYSTEM = """你是 TeX 讲义的局部纠错器。评审已经在下面这
 5. 括号、`\\begin{…}`/`\\end{…}`、`$`/`\\[` 必须自平衡，不能把环境改断；
 6. 只修评审指出的问题，不要顺手润色、不要改公式编号与图片引用；
 7. 修补 `proof_gap`（证明跳步）或 `missing_condition`（缺条件）时，补入的论证必须**逻辑自洽完整**（例如明确写出区间长度趋于 $0$、分母非零等关键过渡条件），避免补完后又留下新的次级小跳步；
-8. 修补 `formula_error`（公式错误）时，若提示中提供了【前文符号与定理账本】或【讲课文本证据（语音讲解/板书）】，请结合其中的记号约定与老师讲解核对下标、系数与符号，确保修正后的等式数学上成立且与全篇记号一致。
+8. 修补 `formula_error`（公式错误）时，若提示中提供了【前文符号与定理账本】或【讲课文本证据（语音讲解/板书）】，请结合其中的记号约定与老师讲解核对下标、系数与符号，确保修正后的等式数学上成立且与全篇记号一致；
+9. 若【待改区域】包含多步连续推导或相邻级联错误，请先定位**首个分歧点**，再把修正同步传播到本区域内受影响的下游推导行，确保整块内部首尾自洽。
 
 如果这段其实不需要改（例如评审结论不成立），输出
 {"start_line": 0, "end_line": 0, "quote": "", "replacement": "", "why": "不改的理由"}。"""
+
+
+def _category_repair_guidance(cand: dict, errors: list[dict]) -> list[str]:
+    """按候选区命中的错误类别生成专属修补指令（LEMMA Error-Type Grounded Repair）。"""
+    cats = {
+        str(errors[i].get("category") or "")
+        for i in (cand.get("errors") or [])
+        if 0 <= i < len(errors)
+    }
+    tips: list[str] = []
+    if "formula_error" in cats:
+        tips.append(
+            "- [formula_error 专修] 对照【讲课文本证据】与【前文符号账本】核对符号、下标、正负号与系数；"
+            "在 why 中用一句话给出修正后的特例代入或量纲验算依据；若含连续推导，同步传播修正到本块下游行。"
+        )
+    if "missing_condition" in cats:
+        tips.append(
+            "- [missing_condition 专修] 仅做最小化前提补齐（如分母非零、次数/定义域/收敛/可导条件），"
+            "不要改动原本正确的结论表述。"
+        )
+    if "proof_gap" in cats:
+        tips.append(
+            "- [proof_gap 专修] 补入缺失的关键过渡步骤或过渡等式，使上下两步严格衔接，避免留出新的次级跳步。"
+        )
+    return tips
 
 
 def build_messages(cand: dict, errors: list[dict], *,
@@ -384,6 +472,13 @@ def build_messages(cand: dict, errors: list[dict], *,
         "【已确认错误】",
         "\n".join(errs) if errs else "（无）",
     ]
+    cat_tips = _category_repair_guidance(cand, errors)
+    if cat_tips:
+        parts.extend([
+            "",
+            "【按错误类型的专项修补要求】",
+            "\n".join(cat_tips),
+        ])
     if symbol_ledger and str(symbol_ledger).strip():
         parts.extend([
             "",
@@ -501,8 +596,9 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
     replacement = patch.get("replacement")
     if not isinstance(replacement, str) or not replacement.strip():
         raise PatchError("replacement 为空")
-    if _LINENO_PREFIX.match(replacement.split("\n")[0]):
-        raise PatchError("replacement 里带了提示词行号前缀（模型在回抄输入）")
+    for rep_line in replacement.split("\n"):
+        if _LINENO_PREFIX.match(rep_line):
+            raise PatchError("replacement 里带了提示词行号前缀（模型在回抄输入）")
     low = replacement
     for token in _FORBIDDEN:
         if token in low:
@@ -513,12 +609,10 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
     for why in _balanced(replacement):
         raise PatchError("replacement 结构不完整：%s" % why)
     # 替换文本不能把只读上下文**搬进来**（否则等于悄悄扩大改动范围）。
-    # 只查「范围原文里没有、却出现在上下文里」的行：像 ``\begin{equation}``
-    # 这种范围内外都合法的行不该被误判。
+    # 只查「范围原文里没有、且具有语义内容」的上下文行，跳过短通用行与纯结构定界行。
     own = {_ws(x) for x in original.split("\n")}
     ctx = {_ws(x["text"]) for x in cand["context_before"] + cand["context_after"]}
-    ctx -= own
-    ctx.discard("")
+    ctx = {x for x in (ctx - own) if x and not _is_trivial_ctx_line(x)}
     for line in replacement.split("\n"):
         if _ws(line) in ctx:
             raise PatchError("replacement 抄进了只读上下文：%s" % _ws(line)[:80])

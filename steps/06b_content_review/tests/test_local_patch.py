@@ -797,8 +797,56 @@ class ReportScopeTest(unittest.TestCase):
             self.assertIn("不是完全平方", seen_prompts[0])
             self.assertIn("前文符号与定理账本", seen_prompts[0])
 
-    def test_sympy_precheck_blocks_false_formula_patch_and_triggers_retry(self):
-        """SymPy 确定性判定替换等式仍不成立时，应拦截并附带反证意见触发定向重试。"""
+    def test_validate_ignores_trivial_context_lines_and_blocks_multiline_lineno_prefix(self):
+        """上下文含短通用行/纯结构行时不得误杀，但抄入真实长句或次行带 L123| 前缀必须拦截。"""
+        body = (
+            "\\section{测试}\n"
+            "\\[\n"
+            "x_0 = 1\n"
+            "\\]\n"
+            "这是上下文里独有的一整句长说明文字，绝对不应该被搬进补丁。\n\n"
+            "由恒等式可得 $a^2 - b^2 = (a+b)^2$。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l_bad = _line_of(wd.notes, "(a+b)^2")
+            scan = CR.scan_notes(wd.notes)
+            plan = LP.plan_ranges(scan, [_err(line=l_bad, quote="a^2 - b^2 = (a+b)^2")])
+            cand = plan["candidates"][0]
+
+            # 1) 合法新增 \[ ... \]（上下文也有 \[ / \]），不应误判抄袭上下文
+            p = LP.validate(scan, cand, {
+                "start_line": l_bad, "end_line": l_bad,
+                "quote": cand["quote"],
+                "replacement": "由恒等式可得：\n\\[\na^2 - b^2 = (a-b)(a+b)\n\\]",
+                "why": "改为行间公式并修正右边",
+            })
+            self.assertIn("(a-b)(a+b)", p["replacement"])
+
+            # 2) 抄入上下文真实长句 → 必须拒绝
+            with self.assertRaises(LP.PatchError) as ctx_err:
+                LP.validate(scan, cand, {
+                    "start_line": l_bad, "end_line": l_bad,
+                    "quote": cand["quote"],
+                    "replacement": (
+                        "这是上下文里独有的一整句长说明文字，绝对不应该被搬进补丁。\n"
+                        "由恒等式可得 $a^2 - b^2 = (a-b)(a+b)$。"
+                    ),
+                    "why": "误搬上下文",
+                })
+            self.assertIn("只读上下文", str(ctx_err.exception))
+
+            # 3) 第 2 行带 L<行号>| 前缀 → 必须拒绝
+            with self.assertRaises(LP.PatchError) as prefix_err:
+                LP.validate(scan, cand, {
+                    "start_line": l_bad, "end_line": l_bad,
+                    "quote": cand["quote"],
+                    "replacement": "第一行正常\nL12|由恒等式可得 $a^2 - b^2 = (a-b)(a+b)$。",
+                    "why": "次行带行号前缀",
+                })
+            self.assertIn("行号前缀", str(prefix_err.exception))
+
+    def test_repair_failed_patches_stops_noop_duplicate_replacement(self):
+        """二次修补若与上一版未通过的 replacement 实质相同，应直接止损回滚。"""
         body = (
             "\\section{平方差}\n"
             "由恒等式可得 $a^2 - b^2 = (a+b)^2$。\n"
@@ -806,51 +854,139 @@ class ReportScopeTest(unittest.TestCase):
         with _Workdir(_notes(body)) as wd:
             l_bad = _line_of(wd.notes, "(a+b)^2")
             scan = CR.scan_notes(wd.notes)
-            calls: list[list[dict]] = []
+            orig = "由恒等式可得 $a^2 - b^2 = (a+b)^2$。"
+            prev_rep = "由恒等式可得 $a^2 - b^2 = (a-b)^2$。"
+            prepared = {
+                "applied": [{
+                    "start": l_bad, "end": l_bad, "quote": orig,
+                    "replacement": prev_rep, "why": "第一版", "errors": [0], "kind": "paragraph",
+                }],
+                "regions": [{"start": l_bad, "end": l_bad, "old_start": l_bad, "old_end": l_bad, "errors": [0]}],
+            }
+            focus = [{"lines": [{"line": l_bad, "text": prev_rep}]}]
+            errs = [_err(line=l_bad, quote="a^2 - b^2 = (a-b)^2")]
 
-            def fake_complete(msgs):
-                calls.append(msgs)
-                if len(calls) == 1:
+            def noop_complete(msgs):
+                return json.dumps({
+                    "start_line": l_bad, "end_line": l_bad,
+                    "quote": orig, "replacement": prev_rep, "why": "原样复读",
+                }, ensure_ascii=False)
+
+            clean, repaired, rolled = CR._repair_failed_patches(
+                prepared=prepared, scan=scan, focus_blocks=focus,
+                confirmed_errors=errs, complete=noop_complete,
+            )
+            self.assertEqual(clean, [])
+            self.assertEqual(repaired, [])
+            self.assertEqual(len(rolled), 1)
+            self.assertIn("实质相同", rolled[0]["reason"])
+
+    def test_prepare_local_patches_parallel_remote_preserves_order(self):
+        """远端 HTTP 多候选并发打补丁应保序产出且线程安全。"""
+        body = (
+            "\\section{多处}\n"
+            "第一式 $a^2-b^2=(a+b)^2$。\n\n"
+            "第二式 $c^2-d^2=(c+d)^2$。\n\n"
+            "第三式 $e^2-f^2=(e+f)^2$。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l1 = _line_of(wd.notes, "第一式")
+            l2 = _line_of(wd.notes, "第二式")
+            l3 = _line_of(wd.notes, "第三式")
+            scan = CR.scan_notes(wd.notes)
+            errs = [
+                _err(line=l1, quote="a^2-b^2=(a+b)^2"),
+                _err(line=l2, quote="c^2-d^2=(c+d)^2"),
+                _err(line=l3, quote="e^2-f^2=(e+f)^2"),
+            ]
+
+            def parallel_complete(msgs):
+                u = msgs[-1]["content"]
+                if f"\nL{l1}|第一式" in u:
+                    return json.dumps({"start_line": l1, "end_line": l1,
+                                       "quote": "第一式 $a^2-b^2=(a+b)^2$。",
+                                       "replacement": "第一式 $a^2-b^2=(a-b)(a+b)$。", "why": "fix1"})
+                if f"\nL{l2}|第二式" in u:
+                    return json.dumps({"start_line": l2, "end_line": l2,
+                                       "quote": "第二式 $c^2-d^2=(c+d)^2$。",
+                                       "replacement": "第二式 $c^2-d^2=(c-d)(c+d)$。", "why": "fix2"})
+                return json.dumps({"start_line": l3, "end_line": l3,
+                                   "quote": "第三式 $e^2-f^2=(e+f)^2$。",
+                                   "replacement": "第三式 $e^2-f^2=(e-f)(e+f)$。", "why": "fix3"})
+
+            parallel_complete.is_remote_http = True
+            prep = CR.prepare_local_patches(
+                notes_path=wd.notes, report={"confirmed_errors": errs},
+                scan=scan, complete=parallel_complete,
+            )
+            self.assertTrue(prep["performed"], prep.get("reason"))
+            self.assertEqual([p["start"] for p in prep["applied"]], [l1, l2, l3])
+
+    def test_cascade_merge_combines_adjacent_display_derivation_but_keeps_separate_paragraphs(self):
+        """同推导链内紧邻/近邻含行间公式的级联错误应合并为一个候选区；空行隔开的独立段落保持拆分。"""
+        body = (
+            "\\section{级联推导}\n"
+            "\\begin{equation}\n"
+            "a^2 - b^2 = (a+b)^2\n"
+            "\\end{equation}\n\n"
+            "由此立即推出 $a^2 - b^2 > 0$ 恒成立。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l1 = _line_of(wd.notes, "(a+b)^2")
+            l2 = _line_of(wd.notes, "由此立即推出")
+            scan = CR.scan_notes(wd.notes)
+            errs = [
+                _err(line=l1, quote="a^2 - b^2 = (a+b)^2"),
+                _err(line=l2, quote="a^2 - b^2 > 0"),
+            ]
+            plan = LP.plan_ranges(scan, errs)
+            self.assertEqual(len(plan["candidates"]), 1)
+            cand = plan["candidates"][0]
+            self.assertEqual(cand["kind"], "merged")
+            self.assertEqual(cand["errors"], [0, 1])
+
+    def test_category_repair_guidance_and_role_relabeling_retry(self):
+        """按错误类型注入专修指令，且重试时采用 Role-Relabeling（不含 assistant 角色）。"""
+        body = (
+            "\\section{平方差}\n"
+            "由恒等式可得 $a^2 - b^2 = (a+b)^2$。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l_bad = _line_of(wd.notes, "(a+b)^2")
+            scan = CR.scan_notes(wd.notes)
+            seen_msgs: list[list[dict]] = []
+
+            def retry_complete(msgs):
+                seen_msgs.append(msgs)
+                if len(seen_msgs) == 1:
+                    # 故意漏写正确 quote 触发校验失败与重试
                     return json.dumps({
                         "start_line": l_bad, "end_line": l_bad,
-                        "quote": "由恒等式可得 $a^2 - b^2 = (a+b)^2$。",
-                        "replacement": "由恒等式可得 $a^2 - b^2 = (a-b)^2$。",
-                        "why": "尝试修改",
+                        "quote": "写歪的引文",
+                        "replacement": "由恒等式可得 $a^2 - b^2 = (a-b)(a+b)$。",
+                        "why": "first try",
                     }, ensure_ascii=False)
                 return json.dumps({
                     "start_line": l_bad, "end_line": l_bad,
                     "quote": "由恒等式可得 $a^2 - b^2 = (a+b)^2$。",
                     "replacement": "由恒等式可得 $a^2 - b^2 = (a-b)(a+b)$。",
-                    "why": "修正为正确的平方差公式",
+                    "why": "取 a=2,b=1：左 3 右 3",
                 }, ensure_ascii=False)
 
-            fake_complete.is_remote_http = True
-
-            class _FakeSympy:
-                @staticmethod
-                def available():
-                    return True
-
-                @staticmethod
-                def verify_equality(text):
-                    if "(a-b)^2" in text:
-                        return {"status": "identity_false", "detail": "SymPy 反证差值 2*a*b - 2*b^2 != 0"}
-                    return {"status": "identity_holds", "detail": "ok"}
-
-            old_sympy = CR.SYMPY_CHK
-            CR.SYMPY_CHK = _FakeSympy
-            try:
-                rep = {"confirmed_errors": [_err(line=l_bad, quote="a^2 - b^2 = (a+b)^2")]}
-                prep = CR.prepare_local_patches(
-                    notes_path=wd.notes, report=rep, scan=scan, complete=fake_complete,
-                )
-            finally:
-                CR.SYMPY_CHK = old_sympy
-
+            retry_complete.is_remote_http = True
+            prep = CR.prepare_local_patches(
+                notes_path=wd.notes,
+                report={"confirmed_errors": [_err(line=l_bad, quote="a^2 - b^2 = (a+b)^2")]},
+                scan=scan, complete=retry_complete,
+            )
             self.assertTrue(prep["performed"], prep.get("reason"))
-            self.assertEqual(len(calls), 2)
-            self.assertIn("SymPy 恒等校验", calls[1][-1]["content"])
-            self.assertIn("(a-b)(a+b)", prep["applied"][0]["replacement"])
+            self.assertEqual(len(seen_msgs), 2)
+            # 1) 按错误类型专修要求出现在首次提示中
+            self.assertIn("formula_error 专修", seen_msgs[0][-1]["content"])
+            # 2) 重试提示不含 assistant 角色（Role-Relabeling 打破自我锚定）
+            roles = [m["role"] for m in seen_msgs[1]]
+            self.assertEqual(roles, ["system", "user"])
+            self.assertIn("待修正的外部草稿", seen_msgs[1][-1]["content"])
 
 
 if __name__ == "__main__":

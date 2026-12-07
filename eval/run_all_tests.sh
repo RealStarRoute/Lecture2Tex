@@ -33,7 +33,6 @@ echo "=== 06b_content_review ==="
 "$PY" -m unittest discover -s "steps/06b_content_review/tests" -p 'test_core.py' -t "steps/06b_content_review/tests"
 "$PY" -m unittest discover -s "steps/06b_content_review/tests" -p 'test_local_patch.py' -t "steps/06b_content_review/tests"
 "$PY" -m unittest discover -s "steps/06b_content_review/tests" -p 'test_pipeline.py' -t "steps/06b_content_review/tests"
-"$PY" -m unittest discover -s "steps/06b_content_review/tests" -p 'test_sympy_check.py' -t "steps/06b_content_review/tests"
 if command -v tectonic >/dev/null 2>&1 || [[ -x "$HOME/bin/tectonic" ]]; then
   "$PY" -m unittest discover -s "steps/06b_content_review/tests" -p 'test_run_sh.py' -t "steps/06b_content_review/tests"
 else

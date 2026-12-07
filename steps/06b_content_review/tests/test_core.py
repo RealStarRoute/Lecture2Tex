@@ -1057,3 +1057,60 @@ class MissingRequiredFieldsTest(unittest.TestCase):
                         "context": ledger}, complete=cap_complete, workflow="single")
             self.assertIn("前文已定义符号与定理摘要", seen["user"])
             self.assertIn("Cauchy 准则", seen["user"])
+
+    def test_decompose_then_judge_parallel_remote_preserves_lane_order(self):
+        """远端 HTTP 多路 judge 并发执行时，lanes 顺序与共识结果应与串行完全一致。"""
+        blk = {
+            "title": "平方差",
+            "lines": [{"line": 12, "text": "a^2 - b^2 = (a+b)^2"}],
+            "evidence": [],
+        }
+
+        def remote_complete(msgs):
+            sys_txt = msgs[0]["content"]
+            if "拆成" in sys_txt:
+                return json.dumps({"steps": [{"line": 12, "claim": "展开", "gap": False,
+                                              "uncertain": False, "note": ""}], "summary": "ok"})
+            return json.dumps({
+                "score": 2,
+                "findings": [{
+                    "line": 12, "quote": "a^2 - b^2 = (a+b)^2",
+                    "category": "formula_error",
+                    "reason": "右边应为 (a-b)(a+b)",
+                    "check": "取 a=1,b=2：左 -3 右 9",
+                    "confidence": "high",
+                }],
+                "summary": "公式错误",
+            }, ensure_ascii=False)
+
+        remote_complete.is_remote_http = True
+        res = PGL.review(blk, complete=remote_complete,
+                         workflow="decompose-then-judge", runs=3, focus=False)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual([ln["id"] for ln in res["lanes"]], ["judge-1", "judge-2", "judge-3"])
+        self.assertEqual(len(res["consensus"]), 1)
+        self.assertEqual(res["consensus"][0]["tex_line"], 12)
+
+    def test_multi_lane_judge_receives_complementary_perspectives(self):
+        """runs >= 2 时 judge-1 与 judge-2 应收到互补审计视角，runs == 1 时保持通用提示。"""
+        blk = {
+            "title": "平方差",
+            "lines": [{"line": 12, "text": "a^2 - b^2 = (a-b)(a+b)"}],
+            "evidence": [],
+        }
+        seen_sys: list[str] = []
+
+        def cap(msgs):
+            seen_sys.append(msgs[0]["content"])
+            return json.dumps({"score": 7, "findings": [], "summary": "ok"})
+
+        PGL.review(blk, complete=cap, workflow="repeat-and-aggregate", runs=2, focus=False)
+        self.assertEqual(len(seen_sys), 2)
+        self.assertIn("公式变形", seen_sys[0])
+        self.assertIn("定理前提", seen_sys[1])
+        self.assertNotEqual(seen_sys[0], seen_sys[1])
+
+        seen_single: list[str] = []
+        PGL.review(blk, complete=lambda m: (seen_single.append(m[0]["content"]) or json.dumps({"score": 7, "findings": [], "summary": "ok"})),
+                   workflow="single", focus=False)
+        self.assertNotIn("本路重点视角", seen_single[0])

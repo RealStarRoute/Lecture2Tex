@@ -589,13 +589,17 @@ def validate_verdict(obj: dict, block: dict) -> dict:
 # ═══════════════════════════════════════════════════════════════════════
 # 中文模板（独立编写；槽位用 ``{name}``，只用 str.replace 填充）
 # ═══════════════════════════════════════════════════════════════════════
-JUDGE_SYSTEM = """你是一位严谨的数学讲义审稿人。你会读到一份 LaTeX 讲义的**一个片段**，每一行前面标着它在原文件里的真实行号；可能还附上课堂板书/讲解的原始证据、参考解答或评分细则。
+JUDGE_SYSTEM = r"""你是一位严谨的数学讲义审稿人。你会读到一份 LaTeX 讲义的**一个片段**，每一行前面标着它在原文件里的真实行号；可能还附上课堂板书/讲解的原始证据、参考解答或评分细则。
 
 你的任务是找出**数学上确实站不住**的地方，而不是提改进建议。只报告这四类：
 - formula_error：公式算错、代数变形错误、等式本身不成立；
 - proof_gap：证明跳步——结论用到了一步没有写出来的推导；
 - missing_condition：缺少前提或条件（分母非零、收敛、定义域、可导等）；
 - source_conflict：讲义与板书/讲解证据互相矛盾。
+
+审稿方法（先推演验算，再下结论；禁止因行文流畅而脑补跳步）：
+- 对代数/分析公式：优先做**特例反向检验**（如代 $n=1,2$、$x=0,1$ 或二阶矩阵）核对正负号、系数与下标；
+- 对物理/工程公式：优先做**量纲一致性与极限情形检验**（如 $\theta\to 0$、低速/弱场极限）。
 
 不要报告：文风、排版、措辞、术语偏好、可有可无的中间步骤、你没有把握的猜测。
 不要把**教材常规四舍五入/有效数字近似**（如 $g\approx 9.8$、$c\approx 3\times 10^8$、$1\,\text{ly}\approx 9.46\times 10^{15}\,\text{m}$、$\pi\approx 3.14$）判为 `formula_error`；只在数量级错误、单位换算错误或超出舍入误差的算术错误时才报错。
@@ -615,6 +619,18 @@ JUDGE_SYSTEM = """你是一位严谨的数学讲义审稿人。你会读到一�
 {"score": 0到7的整数, "findings": [{"line": 12, "quote": "...", "category": "formula_error", "reason": "...", "check": "...", "confidence": "high", "evidence": {"src": "", "t": null}}], "summary": "一句话结论"}
 
 score 只表示整体印象：7 = 这段推导找不到可确认的问题；4 = 有小瑕疵但主线成立；0 = 核心结论是错的。score 不参与判定，判定只看 findings。"""
+
+_LANE_PERSPECTIVES = (
+    "\n\n【本路重点视角】优先严格逐项核查公式变形、正负号、下标、系数、量纲与特例数值代入，同时不遗漏明显逻辑漏洞。",
+    "\n\n【本路重点视角】优先严格核查定理前提、定义域/分母非零/收敛条件与相邻推导步之间的逻辑衔接，同时不遗漏明显公式算错。",
+)
+
+
+def _lane_system(base_system: str, lane_idx: int, total_runs: int) -> str:
+    """多路独立评审时附加轻度互补审计侧重点，降低同源盲区但不改变统一判定标准。"""
+    if total_runs < 2 or base_system != JUDGE_SYSTEM:
+        return base_system
+    return base_system + _LANE_PERSPECTIVES[(lane_idx - 1) % len(_LANE_PERSPECTIVES)]
 
 JUDGE_USER = """【片段位置】{where}
 【就近标题】{title}
@@ -729,7 +745,7 @@ FOCUS_SYSTEM = """你是一位严谨的数学讲义审稿人，现在做一次**
 6. 否定一条候选时写 `{"id": 2, "verdict": "reject", "why": "..."}`。
    若两条候选其实是同一个问题，可以都 reject 其中一条并说明「与候选#N 同根因」。
 7. **反证自查（防把对的改成错的）**：决定 `uphold` 前，必须先替原文辩护一次——
-   检查原文在**约去公因子**（如分子分母同含 $\sin\theta$ 等，像陀螺进动 $\omega_p=\frac{mgr\sin\theta}{J\omega\sin\theta}=\frac{mgr}{J\omega}$ 与 $\theta$ 无关）、
+   检查原文在**约去公因子**（如分子分母同含 $\\sin\\theta$ 等，像陀螺进动 $\\omega_p=\\frac{mgr\\sin\\theta}{J\\omega\\sin\\theta}=\\frac{mgr}{J\\omega}$ 与 $\\theta$ 无关）、
    **换取参考点/坐标系/符号约定**（如支点 vs 质心取力矩）、或**沿用课堂总结纲要/标准近似**时是否其实成立。
    只要存在合理的物理解释或数学等价变形使原文成立，一律 `reject`——**宁可漏过，绝不把对的改成错的**。
 
@@ -1631,6 +1647,35 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
         lanes.append(res)
         return res
 
+    def _eval_judge_lane(spec: tuple):
+        lane_id, system, user, independent, stage, official = spec
+        try:
+            res = _run_judge(complete, blk, lane=lane_id, system=system,
+                             user=user, independent=independent, stage=stage)
+            res["official"] = official
+            return res, None
+        except (CallFailure, ModelFormatError) as exc:
+            f = _failure(lane_id, stage, exc)
+            err_lane = {"id": lane_id, "kind": "judge", "independent": independent,
+                        "official": official, "status": "failed",
+                        "score": None, "findings": [],
+                        "rejected": [], "error": f}
+            return err_lane, f
+
+    def _run_judges_batch(specs: list[tuple]):
+        """远端 HTTP 多路 judge 并发执行（按原 lane 顺序写回）；本地/测试保持串行确定性。"""
+        if getattr(complete, "is_remote_http", False) and len(specs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            max_w = min(4, len(specs))
+            with ThreadPoolExecutor(max_workers=max_w) as pool:
+                results = list(pool.map(_eval_judge_lane, specs))
+        else:
+            results = [_eval_judge_lane(sp) for sp in specs]
+        for lane_obj, fail_obj in results:
+            if fail_obj is not None:
+                failures.append(fail_obj)
+            lanes.append(lane_obj)
+
     if status != "not_run":
         if workflow == "single":
             _judge("judge-1", user=_fill(
@@ -1639,11 +1684,14 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                 stage="judge")
 
         elif workflow == "repeat-and-aggregate":
-            for i in range(1, runs + 1):
-                _judge("judge-%d" % i, user=_fill(
-                    JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
-                    evidence=ev_text, reference=ref_text,
-                    steps=""), independent=True, stage="judge")
+            specs = [
+                ("judge-%d" % i, _lane_system(JUDGE_SYSTEM, i, runs),
+                 _fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
+                       evidence=ev_text, reference=ref_text, steps=""),
+                 True, "judge", True)
+                for i in range(1, runs + 1)
+            ]
+            _run_judges_batch(specs)
 
         elif workflow == "decompose-then-judge":
             steps_text = ""
@@ -1686,11 +1734,14 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                 failures.append(f)
                 trace["decompose"] = {"status": "failed", "error": f}
                 notes.append("推导步骤分解失败：评审仍按原文进行，但少了一层对照")
-            for i in range(1, runs + 1):
-                _judge("judge-%d" % i, user=_fill(
-                    JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
-                    evidence=ev_text, reference=ref_text, steps=steps_text),
-                    independent=True, stage="judge")
+            specs = [
+                ("judge-%d" % i, _lane_system(JUDGE_SYSTEM, i, runs),
+                 _fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
+                       evidence=ev_text, reference=ref_text, steps=steps_text),
+                 True, "judge", True)
+                for i in range(1, runs + 1)
+            ]
+            _run_judges_batch(specs)
 
         else:  # reflect-and-revise：终审（FINAL）是唯一正式判定，初审只留 trace
             initial = _judge("initial", user=_fill(

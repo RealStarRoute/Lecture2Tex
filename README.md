@@ -13,9 +13,9 @@
 这个项目反过来：**用"书写完成检测"算法还原老师一步步推导的过程**，
 把每一小步的板书连同时间戳原样保留下来，交给大模型编排成 LaTeX 讲义。
 
-> ⚠️ **注意**：**我们不做重型形式化证明器 / 自动推导链重建**。
+> ⚠️ **注意**：**我们不做符号计算验证 / 重型形式化证明器**，也不自己写"推导链重建"算法。
 > 推导的**顺序信息天然存在于时间轴中**——只需按时间排好、算好增量，交给 LLM 编排，并用**时间戳接地验证**保证可追溯性；
-> 在 ⑥b 内容校验（`steps/06b_content_review/`）中则引入了**多路独立评审 + 轻量本地 SymPy 确定性符号验算**（`sympy_check.py`，拦截恒等式误报，缺依赖自动降级）与最小单元局部纠错，以低成本守住数学公式准确性。
+> 在 ⑥b 内容校验（`steps/06b_content_review/`）中则通过**多路独立评审 + 前文符号与定理账本 + 最小单元局部纠错**守住数学内容准确性。
 
 **适合的赛道**：挑战杯"大挑"——**科技发明制作 B 类**（软件系统）。
 > ⚠️ 以当年《竞赛章程》为准，报名前核对一次。
@@ -53,7 +53,7 @@
 | **4** | **ASR 转写引擎** | ✅ **完成**：已全面切换至 **Qwen3-ASR 1.7B + ForcedAligner + 内置离线 Silero VAD**（旧 Whisper 代码已移除），支持中/英自动语种检测与板书术语热词注入 |
 | **5** | **API 辅助的 OCR × ASR 互证互补算法** | ✅ **完成**：⑤ 互证默认开启（术语召回 37%→9x%）；支持去重多时间窗（`time_spans`）嵌图对齐与无板书讲次 `--audio-only` 纯语音切节 |
 | **6** | **时间戳笔记与渐进式预览** | ✅ ⑥ 由代码注入（节时间条 + 时间锚点 + 图注 + 自动图号同步），并支持 ASR 大纲与逐节 KaTeX 流式预览 |
-| **7** | **调用 LLM 生成 tex、内容校验与编译** | ✅ ⑥ `json_to_tex.py`（+ `tex_clean.py`）出 tex；⑥b `content_review.py` 多路独立评审 + 本地 SymPy 符号验算 + 局部纠错；⑦ `tex_to_pdf.py` 本地编译（`\tag` 等源码缺陷无损修复） |
+| **7** | **调用 LLM 生成 tex、内容校验与编译** | ✅ ⑥ `json_to_tex.py`（+ `tex_clean.py`）出 tex；⑥b `content_review.py` 多路独立评审 + 局部纠错；⑦ `tex_to_pdf.py` 本地编译（`\tag` 等源码缺陷无损修复） |
 | **8** | **建立自检评测体系** | 🟢 已落地 5 维质量评分卡 `eval/quality_scorecard.py`、跨学科 06/06b 回归 `eval/bench_06b_regression.py`、手绘重绘消融 `eval/eval_tikz_critic.py` 与一键全链路测试 `eval/run_all_tests.sh`；详见 `eval/README.md` |
 | **9** | **非 API 调用处的离线自检脚本** | ✅ **已有：12/12 通过** |
 | **10** | **桌面客户端与 WebUI 工作台** | ✅ `client/`：Server + 独立 Worker 队列、本地 Vault 讲义库与视频联动阅读、考点提取、刷题/闪卡/错题本、本地 RAG 问答与 API 开销看板 |
@@ -96,7 +96,7 @@
 | `steps/04_pictures/` | ④ 板书手绘图提取与重绘 | `extract_pictures.py` → `filter_pictures.py` → `refine_figures.py` → `beautify.py` / `diagram_redraw.py`（Critic 闭环重绘） |
 | `steps/05_refine/` | ⑤ OCR×ASR 互证互补 **+ 按 ASR 嵌图** | `fuse.py` / `figures.py` / `align.py`：输出 `fuse.json`（含多时间窗嵌图与 0 板纯音频降级） |
 | `steps/06_json_to_tex/` | ⑥ JSON to TeX | `json_to_tex.py`（+ `tex_clean.py` / `figure_numbering.py` / `table_safety.py`）：输出带可点击时间戳与同步图号的 `notes.tex` |
-| `steps/06b_content_review/` | ⑥b 内容校验与局部纠错 | `content_review.py` + `proofgrader_lite.py` + `sympy_check.py` + `local_patch.py`：多路独立评审、SymPy 验算与最小单元局部补丁 |
+| `steps/06b_content_review/` | ⑥b 内容校验与局部纠错 | `content_review.py` + `proofgrader_lite.py` + `local_patch.py`：多路独立评审与最小单元局部补丁 |
 | `steps/07_tex_to_pdf/` | ⑦ TeX to PDF | `tex_to_pdf.py`：本地 Tectonic 编译 `notes.tex` → `build/notes.pdf`，`$$…\tag{}$$` 无损修复 |
 | `steps/08_test/` | 评测算法（**不在 `run.sh` 里**） | 针对各步骤建评测，只测性能、不干扰主流程 |
 
@@ -122,7 +122,7 @@
 | **`steps/03_ocr/ocr_paddle.py`** | 本地 **OCR 模块**（PaddleOCR-VL-1.6 封装） |
 | **`steps/02_asr/asr_qwen.py`** | **语音转写模块**（Qwen3-ASR 1.7B + ForcedAligner + 内置 Silero VAD） |
 | **`steps/01_wholeboard_capture/boardscan.py`** | **整板采集核心**（PPT/教室自动分流、擦板分页、去遮挡融合） |
-| **`steps/06b_content_review/README.md`** | **⑥b 内容校验与局部纠错**（ProofGrader Lite + SymPy 验算 + 局部补丁协议） |
+| **`steps/06b_content_review/README.md`** | **⑥b 内容校验与局部纠错**（ProofGrader Lite + 局部补丁协议） |
 | **`yolo26/reference/`** | 队友原始实现存档（`m12test.py` / `m3_lines.py` / `dbnet_detect.py` 等），**勿改** |
 | **`eval/quality_scorecard.py`** | 端到端 5 维质量评分卡（`quality_report.json`） |
 | **`eval/bench_06b_regression.py`** | 跨学科 06/06b 一键回归评测基准 |

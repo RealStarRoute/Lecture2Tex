@@ -144,7 +144,6 @@ ALL_STAGES: tuple[StageSpec, ...] = (
             "steps/06b_content_review/content_review.py",
             "steps/06b_content_review/proofgrader_lite.py",
             "steps/06b_content_review/local_patch.py",
-            "steps/06b_content_review/sympy_check.py",
         ),
     ),
     StageSpec(
