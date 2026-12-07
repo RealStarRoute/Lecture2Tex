@@ -2206,14 +2206,61 @@ def main(argv=None) -> int:
         workers = int(os.environ.get("TIER2_WORKERS", 6 if _api_key else 1))
     print("写稿   : %d 节，%d 路并发，模型 %s" % (len(segs), workers, args.model),
           flush=True)
+    # 渐进式实时预览：写稿前先落盘大纲骨架，每写完一节原子更新 notes.preview.json 供 WebUI 边写边看
+    import threading as _threading
+    _preview_lock = _threading.Lock()
+    _preview_path = d / "notes.preview.json"
+    _preview_sections = [
+        {
+            "index": idx + 1,
+            "label": seg.get("label", idx + 1),
+            "title": str((seg.get("_section") or {}).get("title") or f"第 {idx + 1} 节"),
+            "t_start": seg.get("t0"),
+            "t_end": seg.get("t1"),
+            "status": "pending",
+            "tex": "",
+        }
+        for idx, seg in enumerate(segs)
+    ]
+
+    def _flush_preview() -> None:
+        try:
+            done_n = sum(1 for s in _preview_sections if s["status"] == "done")
+            payload = {
+                "title": title,
+                "sections_total": len(_preview_sections),
+                "sections_done": done_n,
+                "updated_at": round(time.time(), 3),
+                "sections": _preview_sections,
+            }
+            tmp = _preview_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(_preview_path)
+        except OSError:
+            pass
+
+    _flush_preview()
+
+    def _write_one_with_preview(pair: tuple[int, dict]) -> tuple[str, list[str], bool]:
+        idx, seg = pair
+        txt_out, log_out, empty_out = _write_one(seg)
+        with _preview_lock:
+            _preview_sections[idx]["status"] = "done"
+            _preview_sections[idx]["tex"] = txt_out
+            m_sec = re.search(r"\\section\*?\{([^}]+)\}", txt_out)
+            if m_sec:
+                _preview_sections[idx]["title"] = m_sec.group(1).strip()
+            _flush_preview()
+        return txt_out, log_out, empty_out
+
     if workers > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(_write_one, segs))
+            results = list(pool.map(_write_one_with_preview, list(enumerate(segs))))
     else:
         results = []
-        for seg in segs:
-            results.append(_write_one(seg))
+        for idx, seg in enumerate(segs):
+            results.append(_write_one_with_preview((idx, seg)))
             print("\n".join(results[-1][1]), flush=True)
     for seg, (txt, log, empty) in zip(segs, results):
         if workers > 1:

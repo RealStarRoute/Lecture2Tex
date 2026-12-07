@@ -635,6 +635,21 @@ async function pollDetail(){
     }
     const hasNotesSummary=isNotes && j.files?.['summary.md'];
     $('tab-summary.md').style.display=hasNotesSummary?'':'none';
+    const liveTab=$('tab-live_preview');
+    if(liveTab){
+      const showLive=isNotes&&(j.status==='running'||j.files?.['notes.tex']||j.files?.['notes.pdf']);
+      liveTab.style.display=showLive?'':'none';
+      liveTab.disabled=!showLive;
+      if(showLive&&j.status==='running'&&!curRes&&!reviewBlocked){
+        showRes('live_preview',liveTab);
+      }else if(curRes==='live_preview'&&j.status==='running'){
+        const nowTs=Date.now();
+        if(!window._lastLivePoll||nowTs-window._lastLivePoll>=2800){
+          window._lastLivePoll=nowTs;
+          ensureLivePreview(true);
+        }
+      }
+    }
     if(j.status==='done' && !curRes){
       if(hasNotesSummary){
         showRes('summary.md',$('tab-summary.md'));
@@ -675,6 +690,7 @@ function showRes(name,btn){
 function ensureRes(name){
   if(!CUR) return;
   if(name==='content_review.md'){ensureReviewRes();return}
+  if(name==='live_preview'){ensureLivePreview(false);return}
   const htmlKey = (name==='summary.md' && resView==='render');
   const key = ck(name, htmlKey);
   if(resCache[key]!==undefined){renderRes(name);return}
@@ -1307,6 +1323,108 @@ function renderReviewReport(doc, md, j, rv){
     '<pre class="rv-raw">'+esc(md)+'</pre></details>':'';
   return '<div class="rv">'+head+sum+issueSec+pendingSec+patchSec+scopeSec+
     notCoveredSec+history+rawMd+'</div>';
+}
+
+/* ---- 渐进式实时预览：ASR 大纲 + ⑥ 逐节 KaTeX 渲染 ---- */
+function _texToPreviewHtml(tex){
+  let s=String(tex||'');
+  // 去掉时间戳宏，保留核心数学与中文内容
+  s=s.replace(/\\tsmarkcopy\{[^}]*\}\{((?:[^{}]|\{[^{}]*\})*)\}/g,'$1');
+  s=s.replace(/\\tstamp\{([^}]*)\}\{[^}]*\}/g,'<span style="color:#6e7781;font-size:11px"> [$1]</span>');
+  s=s.replace(/\\section\*?\{([^}]+)\}/g,'');
+  s=s.replace(/\\subsection\*?\{([^}]+)\}/g,'\n<h5>$1</h5>\n');
+  s=s.replace(/\\paragraph\{([^}]+)\}/g,'\n<strong>$1：</strong>');
+  s=s.replace(/\\begin\{(definition|theorem|lemma|proposition|corollary|example|proof|remark)\}(?:\[([^\]]*)\])?/g,
+    (_,env,t)=>`\n<div style="border-left:3px solid #0969da;padding:4px 10px;margin:6px 0;background:#f6f8fa"><strong>${esc(env+(t?' ('+t+')':''))}</strong><br>`);
+  s=s.replace(/\\end\{(definition|theorem|lemma|proposition|corollary|example|proof|remark)\}/g,'</div>\n');
+  s=s.replace(/\\adjustbox\{[^{}]*\}\{\\?\$\\displaystyle\s*/g,'$$');
+  s=s.replace(/\$\}/g,'$$');
+  s=s.replace(/\\begin\{center\}[\s\S]*?\\end\{center\}/g,'<div style="color:#57606a;font-size:12px;font-style:italic">[插图将在终版 PDF 中排版]</div>');
+  s=s.replace(/\\item\b/g,'<br>• ');
+  s=s.replace(/\\begin\{(itemize|enumerate)\}|\\end\{(itemize|enumerate)\}/g,'');
+  // 转义非占位 HTML 尖括号（保留上面生成的安全标签）
+  const safeTags=[];
+  s=s.replace(/<(\/?(?:h5|strong|div|br|span)(?:\s+style="[^"]*")?)>/g,(m)=>{
+    safeTags.push(m);return `@@TAG${safeTags.length-1}@@`;
+  });
+  s=esc(s).replace(/@@TAG(\d+)@@/g,(_,i)=>safeTags[Number(i)]);
+  return s.replace(/\n{2,}/g,'<br><br>').replace(/\n/g,' ');
+}
+
+function renderLivePreview(data){
+  const box=$('resBox');
+  if(!box) return;
+  $('restool').style.display='none';
+  box.className='res';
+  const secs=Array.isArray(data.sections)?data.sections:[];
+  const done=Number(data.sections_done)||0;
+  const total=Number(data.sections_total)||secs.length;
+  let banner='';
+  if(data.pdf_ready){
+    banner='<div style="padding:10px 12px;border-radius:8px;background:#dafbe1;border:1px solid #4ac26b;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between">'+
+      '<span>✅ <strong>终版 PDF 已就绪</strong>（以下为讲义章节预览）</span>'+
+      '<button type="button" onclick="openResultFile(\'notes.pdf\')">📄 打开终版 PDF</button></div>';
+  }else if(total>0){
+    banner=`<div style="padding:10px 12px;border-radius:8px;background:#ddf4ff;border:1px solid #54aeff;margin-bottom:12px">`+
+      `⚡ <strong>正在逐节生成讲义</strong>：已完成 <strong>${done} / ${total}</strong> 节（每完成一节自动刷新）</div>`;
+  }else if(data.asr_ready){
+    banner=`<div style="padding:10px 12px;border-radius:8px;background:#fff8c5;border:1px solid #d4a72c;margin-bottom:12px">`+
+      `⚡ <strong>语音转写已完成</strong>（共 ${data.transcript_total||0} 句），正在整理板书并生成讲义，下方可先浏览转写内容</div>`;
+  }else{
+    banner='<div style="padding:10px 12px;border-radius:8px;background:#f6f8fa;border:1px solid #d0d7de;margin-bottom:12px">'+
+      '⚡ 正在采集视频板书与语音转写，完成后将在此实时流出转写与讲义内容…</div>';
+  }
+  let body='';
+  if(secs.length){
+    body=secs.map(sec=>{
+      const span=(sec.t_start!=null&&sec.t_end!=null)?` <span style="font-size:11px;color:#57606a">[${fmtDur(sec.t_start)}–${fmtDur(sec.t_end)}]</span>`:'';
+      if(sec.status==='done'&&sec.tex){
+        return `<section class="lp-sec" style="margin-bottom:14px;padding:10px 12px;border:1px solid #e5e7eb;border-radius:8px">`+
+          `<h4 style="margin:0 0 8px 0">${sec.index}. ${esc(sec.title||'')}${span}</h4>`+
+          `<div class="lp-body" style="line-height:1.75;font-size:14px">${_texToPreviewHtml(sec.tex)}</div></section>`;
+      }
+      return `<section class="lp-sec lp-pending" style="margin-bottom:10px;padding:8px 12px;border:1px dashed #d0d7de;border-radius:8px;color:#57606a">`+
+        `⏳ ${sec.index}. ${esc(sec.title||'')}${span}（生成中…）</section>`;
+    }).join('');
+  }else if(data.asr_ready&&Array.isArray(data.transcript_preview)&&data.transcript_preview.length){
+    body='<div class="lp-asr" style="line-height:1.8;font-size:13px">'+
+      data.transcript_preview.map(u=>`<div style="margin-bottom:4px"><span style="color:#0969da;font-family:monospace;margin-right:8px">[${fmtDur(u.start||0)}]</span>${esc(u.text||'')}</div>`).join('')+
+      (data.transcript_total>data.transcript_preview.length?`<div style="color:#57606a;margin-top:8px">… 其余 ${data.transcript_total-data.transcript_preview.length} 句可在「转写全文」查看</div>`:'')+
+      '</div>';
+  }
+  box.innerHTML='<div class="lp-wrap">'+banner+body+'</div>';
+  if(typeof window.renderMathInElement==='function'){
+    try{
+      window.renderMathInElement(box,{
+        delimiters:[
+          {left:'$$',right:'$$',display:true},
+          {left:'$',right:'$',display:false},
+          {left:'\\(',right:'\\)',display:false},
+          {left:'\\[',right:'\\]',display:true}
+        ],
+        ignoredTags:['script','noscript','style','textarea','pre','code'],
+        throwOnError:false
+      });
+    }catch(_){}
+  }
+}
+
+function ensureLivePreview(silent){
+  if(!CUR) return;
+  const jid=CUR;
+  if(!silent){
+    const box=$('resBox');
+    if(box){box.className='res';box.innerHTML='<div class="empty">加载实时预览 …</div>'}
+  }
+  api(`/api/jobs/${encodeURIComponent(jid)}/live-preview`).then(data=>{
+    if(CUR!==jid||curRes!=='live_preview') return;
+    renderLivePreview(data||{});
+  }).catch(e=>{
+    if(!silent&&CUR===jid&&curRes==='live_preview'){
+      const box=$('resBox');
+      if(box) box.innerHTML='<div class="empty">实时预览加载失败：'+esc(e.message||String(e))+'</div>';
+    }
+  });
 }
 
 /* ---- 报告取数：JSON + Markdown 一起拿，只渲染当前任务/当前标签页 ---- */

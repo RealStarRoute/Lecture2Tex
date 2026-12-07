@@ -425,6 +425,70 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
                 conn.close()
         handler._json({"ok": True, "lines": len(new_lines), "attempt": attempt})
         return True
+    if action == "live-preview" and method == "GET":
+        # 渐进式实时预览：ASR 完成后先出转写大纲，⑥ 每写完一节实时吐出 KaTeX 可渲染片段
+        _, work_dir = _job_dirs(cfgmod.load(), jid, _queue_params(row))
+        pdf_ready = (work_dir / "build" / "notes.pdf").is_file()
+        asr_path = work_dir / "asr.json"
+        asr_ready = asr_path.is_file()
+        transcript_preview = []
+        transcript_total = 0
+        if asr_ready:
+            try:
+                adoc = json.loads(asr_path.read_text(encoding="utf-8"))
+                segs = adoc.get("segments") if isinstance(adoc, dict) else (adoc if isinstance(adoc, list) else [])
+                transcript_total = len(segs)
+                for s in segs[:80]:
+                    if isinstance(s, dict):
+                        transcript_preview.append({
+                            "start": s.get("start", 0),
+                            "end": s.get("end", 0),
+                            "text": str(s.get("text") or "").strip(),
+                        })
+            except Exception:
+                pass
+        sections = []
+        sections_total = 0
+        sections_done = 0
+        prev_path = work_dir / "notes.preview.json"
+        if prev_path.is_file():
+            try:
+                pdoc = json.loads(prev_path.read_text(encoding="utf-8"))
+                sections = pdoc.get("sections") or []
+                sections_total = int(pdoc.get("sections_total") or len(sections))
+                sections_done = int(pdoc.get("sections_done") or sum(1 for s in sections if s.get("status") == "done"))
+            except Exception:
+                pass
+        elif (work_dir / "notes.tex").is_file():
+            try:
+                import re as _re
+                ntxt = (work_dir / "notes.tex").read_text(encoding="utf-8", errors="replace")
+                m_doc = _re.search(r"\\begin\{document\}(.*)\\end\{document\}", ntxt, _re.S)
+                body = m_doc.group(1) if m_doc else ntxt
+                chunks = _re.split(r"(?=\\section\*?\{)", body)
+                idx_s = 0
+                for ch in chunks:
+                    m_t = _re.search(r"\\section\*?\{([^}]+)\}", ch)
+                    if m_t:
+                        idx_s += 1
+                        sections.append({
+                            "index": idx_s, "title": m_t.group(1).strip(),
+                            "status": "done", "tex": ch.strip(),
+                        })
+                sections_total = len(sections)
+                sections_done = len(sections)
+            except Exception:
+                pass
+        handler._json({
+            "pdf_ready": pdf_ready,
+            "asr_ready": asr_ready,
+            "transcript_total": transcript_total,
+            "transcript_preview": transcript_preview,
+            "sections_total": sections_total,
+            "sections_done": sections_done,
+            "sections": sections,
+        })
+        return True
     if action == "delete" and method == "POST":
         conn = _qconn()
         try:

@@ -611,6 +611,36 @@ class ReviewUiTest(unittest.TestCase):
         finally:
             page.close()
 
+    def test_progressive_live_preview_renders_sections_and_katex_while_running(self):
+        """运行中的讲义任务可实时预览已完成章节（含 KaTeX 数学渲染）与待生成大纲。"""
+        work = self.tmp / "liveprev"
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "notes.preview.json").write_text(json.dumps({
+            "title": "实数完备性",
+            "sections_total": 2,
+            "sections_done": 1,
+            "sections": [
+                {"index": 1, "title": "Cauchy 准则", "t_start": 0, "t_end": 300,
+                 "status": "done", "tex": r"\section{Cauchy 准则} 设 $|a_m-a_n|<\varepsilon$。"},
+                {"index": 2, "title": "闭区间套定理", "t_start": 300, "t_end": 600,
+                 "status": "pending", "tex": ""},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        self._job("实时预览测试", work=work, status="running", started_at=time.time() - 30,
+                  pipeline_step="6/7 JSON to TeX", report=None)
+        page = self._page()
+        try:
+            self._open(page, "实时预览测试")
+            res = page.locator("#resBox")
+            res.locator(".lp-wrap").wait_for()
+            txt = res.inner_text()
+            self.assertIn("已完成 1 / 2 节", txt)
+            self.assertIn("Cauchy 准则", txt)
+            self.assertIn("闭区间套定理", txt)
+            self.assertIn("生成中", txt)
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":
     unittest.main()
