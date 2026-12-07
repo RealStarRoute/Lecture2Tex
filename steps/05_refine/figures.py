@@ -113,8 +113,19 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
     units = list(getattr(bundle, "asr_units", []) or [])
     t0 = getattr(board, "t_start", None) if board is not None else None
     t1 = getattr(board, "t_done", None) if board is not None else None
+    board_spans = list(getattr(board, "time_spans", None) or []) if board is not None else []
 
-    cand = _units_in_board(units, t0, t1)
+    cand = []
+    if board_spans:
+        seen_u: set[str] = set()
+        for a, b in board_spans:
+            for u in _units_in_board(units, a, b):
+                if u.id not in seen_u:
+                    seen_u.add(u.id)
+                    cand.append(u)
+        cand.sort(key=lambda u: float(u.start))
+    if not cand:
+        cand = _units_in_board(units, t0, t1)
     unit = cand[0] if cand else _nearest_unit(units, t1)
     pic_t = _pick_picture_time(pic)
     t = None
