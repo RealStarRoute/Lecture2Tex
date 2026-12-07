@@ -132,7 +132,9 @@ def _step_refine(lec: Path, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _step_tex(lec: Path, cfg: dict[str, Any]) -> dict[str, Any]:
-    log_p = lec / "logs" / "tex.log"
+    log_p = lec / "logs" / "json_to_tex.log"
+    if not log_p.is_file():
+        log_p = lec / "logs" / "tex.log"
     calls = p_tok = c_tok = 0
     model = str(cfg["models"].get("athlete") or "DeepSeek-V4.1-Flash")
     if log_p.is_file():
@@ -160,9 +162,14 @@ def _step_review(lec: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     cr = _load_json(lec / "content_review.json")
     rv = (cr.get("coverage") or {}).get("review") or {}
     model = str(rv.get("model") or cfg["models"].get("judge") or "Qwen3.8-Max")
-    blocks = cr.get("blocks") or []
+    blocks = (
+        (cr.get("coverage") or {}).get("blocks")
+        or (cr.get("review") or {}).get("blocks")
+        or cr.get("blocks")
+        or []
+    )
     runs = int(rv.get("runs") or 2)
-    calls = sum(int(b.get("n_valid") or 0) + int(b.get("n_failed") or 0) for b in blocks)
+    calls = sum(int(b.get("n_valid") or 0) + int(b.get("n_failed") or 0) for b in blocks if isinstance(b, dict))
     if calls == 0 and blocks:
         calls = len(blocks) * runs
     # 估算块审稿 token（decompose-then-judge 每路约 2600 prompt / 700 completion）
