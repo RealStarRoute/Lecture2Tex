@@ -184,6 +184,11 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
         options = {"skip": skip}
         if audio_only:
             options["audio_only"] = True
+        if params.get("ignore_review_block"):
+            options["unblocked_review"] = True
+            if (work / "notes.tex").is_file() and (work / "notes.tex").stat().st_size > 20:
+                # 已有 notes.tex 且用户选择忽略剩余校验争议/手工微调后直接编 PDF
+                options["skip"] = "1,2,3,4,5,6,7,9"
         base_job_name = str(params.get("title") or job.get("title") or Path(media).stem).strip()
         if audio_only and base_job_name and "语音" not in base_job_name:
             base_job_name = f"{base_job_name}（仅语音）"

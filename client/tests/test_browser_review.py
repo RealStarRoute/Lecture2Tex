@@ -571,6 +571,46 @@ class ReviewUiTest(unittest.TestCase):
         finally:
             page.close()
 
+    def test_partial_commit_state_and_inline_edit_and_ignore_compile(self):
+        """部分提交显示警告而非已通过；支持在线修改出错行并重编，以及忽略剩余问题继续编译。"""
+        work = self.tmp / "hitl"
+        now = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime())
+        rep = initial_report(generated_at=now, sha="0" * 64)
+        rep["patch"] = {
+            "performed": True, "scope": "local_patch",
+            "committed": True, "partial_commit": True,
+            "committed_count": 3,
+            "commit_reason": "按区局部提交：已提交 3/4 处复查通过的补丁，回滚 1 处",
+            "applied": [], "refused": [],
+            "rolled_back": [{"range": [12, 12], "reason": "复查仍有错，回滚"}],
+        }
+        # 让 tex_line 指向 notes.tex 真实存在的第 1 行，便于测试在线编辑
+        rep["confirmed_errors"][0]["tex_line"] = 1
+        rep["confirmed_errors"][0]["tex_line_end"] = 1
+        jid = self._job("人机协同", work=work, status="failed", started_at=time.time() - 60,
+                        pipeline_step="6b/7 局部纠错", report=rep)
+        page = self._page()
+        try:
+            self._open(page, "人机协同")
+            st_text = page.locator("#dReviewState").inner_text()
+            self.assertIn("部分已提交", st_text)
+            self.assertNotIn("已通过", st_text)
+            page.get_by_role("button", name="🔍 内容校验报告（有问题）").click()
+            res = page.locator("#resBox")
+            res.locator(".rv-ignore-btn").wait_for()
+            res.locator(".rv-edit-btn").first.click()
+            ta = res.locator(".rv-edit-ta").first
+            ta.wait_for()
+            ta.fill("% edited line 1")
+            with page.expect_response(lambda r: f"/api/jobs/{jid}/edit-tex" in r.url and r.status == 200):
+                res.locator(".rv-save-btn").first.click()
+            first_line = (work / "notes.tex").read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(first_line, "% edited line 1")
+            with page.expect_response(lambda r: f"/api/jobs/{jid}/ignore-review" in r.url and r.status == 200):
+                res.locator(".rv-ignore-btn").click()
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":
     unittest.main()

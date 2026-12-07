@@ -1019,15 +1019,75 @@ function rvIssueHtml(it, idx){
     '<div class="rv-quote rv-counter">'+esc(counter)+'</div>');
   if(excerpt) more.push('<div class="rv-label">来源证据</div><div class="rv-quote">'+
     esc(excerpt)+(ev.clock?'（'+esc(rvTxt(ev.clock))+'）':'')+'</div>');
+  const lnNum=rvNum(o.tex_line);
+  const lnEnd=rvNum(o.tex_line_end)||lnNum;
+  const editBtn=(lnNum>0&&o.confirmed!==false)
+    ?('<button type="button" class="rv-edit-btn" style="margin-left:auto;font-size:11px;padding:2px 8px;cursor:pointer" '+
+      'onclick="rvEditTexLine(this,'+lnNum+','+lnEnd+')">✎ 修改此行并重编</button>')
+    :'';
   return '<div class="rv-item">'+
     '<div class="rv-item-top"><span class="rv-cat">'+esc(rvCatLabel(o))+'</span>'+
     (line?'<span class="rv-lines">'+esc(line)+'</span>':'')+
     (section?'<span class="rv-sec-name">'+esc(section)+'</span>':'')+
     (conf?'<span class="rv-conf">'+esc(conf==='high'?'高置信':conf==='low'?'低置信':conf)+'</span>':'')+
-    (votes>1?'<span class="rv-conf">'+votes+' 路一致</span>':'')+'</div>'+
+    (votes>1?'<span class="rv-conf">'+votes+' 路一致</span>':'')+
+    editBtn+'</div>'+
     (reason?'<p class="rv-reason">'+esc(reason)+'</p>':'')+
     (more.length?'<details class="rv-more"><summary>原文与核验</summary>'+more.join('')+'</details>':'')+
     '</div>';
+}
+
+async function rvIgnoreAndCompile(){
+  if(!CUR) return;
+  try{
+    const r=await api(`/api/jobs/${encodeURIComponent(CUR)}/ignore-review`,{method:'POST'});
+    if(r&&r.ok){toast('已忽略剩余校验争议，正在继续编译 PDF');refreshJobs()}
+    else toast('当前任务状态不支持继续编译',false);
+  }catch(e){toast(e.message||'操作失败',false)}
+}
+
+async function rvEditTexLine(btn, startLn, endLn){
+  if(!CUR||!startLn) return;
+  const item=btn.closest('.rv-item');
+  if(!item) return;
+  let box=item.querySelector('.rv-inline-edit');
+  if(box){box.remove();return}
+  let tex=resCache[ck('notes.tex')];
+  if(tex===undefined){
+    try{
+      const r=await api(`/api/jobs/${encodeURIComponent(CUR)}/result?name=notes.tex`);
+      tex=String((r&&r.content)||'');
+      resCache[ck('notes.tex')]=tex;
+    }catch(e){toast('无法读取 notes.tex：'+(e.message||e),false);return}
+  }
+  const lines=tex.split('\n');
+  const slice=lines.slice(Math.max(0,startLn-1), Math.min(lines.length,endLn)).join('\n');
+  box=document.createElement('div');
+  box.className='rv-inline-edit';
+  box.style.cssText='margin-top:8px;padding:8px;background:#fafbfc;border:1px solid #d0d7de;border-radius:6px';
+  box.innerHTML='<div style="font-size:12px;color:#57606a;margin-bottom:4px">编辑 notes.tex 第 '+startLn+(endLn>startLn?'–'+endLn:'')+' 行：</div>'+
+    '<textarea class="rv-edit-ta" rows="3" style="width:100%;font-family:monospace;font-size:12px;box-sizing:border-box"></textarea>'+
+    '<div style="margin-top:6px;display:flex;gap:8px">'+
+    '<button type="button" class="rv-save-btn">保存并重编 PDF</button>'+
+    '<button type="button" class="rv-cancel-btn">取消</button></div>';
+  box.querySelector('.rv-edit-ta').value=slice;
+  box.querySelector('.rv-cancel-btn').onclick=()=>box.remove();
+  box.querySelector('.rv-save-btn').onclick=async()=>{
+    const val=box.querySelector('.rv-edit-ta').value;
+    try{
+      const r=await api(`/api/jobs/${encodeURIComponent(CUR)}/edit-tex`,{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({start_line:startLn,end_line:endLn,replacement:val,recompile:true})
+      });
+      if(r&&r.ok){
+        delete resCache[ck('notes.tex')];
+        box.remove();
+        toast('已保存修改，正在重编 PDF');
+        refreshJobs();
+      }else toast('保存失败',false);
+    }catch(e){toast(e.message||'保存失败',false)}
+  };
+  item.appendChild(box);
 }
 
 function rvPatchHtml(p){
@@ -1144,12 +1204,17 @@ function renderReviewReport(doc, md, j, rv){
   if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
   if(rvTxt(doc.generated_at)) kv.push(['报告时间',rvTxt(doc.generated_at)]);
 
+  const ignoreBtn=(RV_BLOCKING.has(status)||status==='errors')
+    ?('<div class="rv-actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'+
+      '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile()">忽略剩余问题并继续编译 PDF</button>'+
+      '</div>')
+    :'';
   const sum='<div class="rv-sum '+cls+'">'+
     '<div class="rv-sum-main"><span class="rv-sum-title">'+esc(title)+'</span>'+
     '<span class="rv-flag '+patchCls+'">'+esc(patchFlag)+'</span></div>'+
     (kv.length?'<div class="rv-kv">'+kv.map(([k,v])=>
       '<span class="rv-k">'+esc(k)+'</span><span class="rv-v">'+esc(v)+'</span>').join('')+'</div>':'')+
-    '</div>';
+    ignoreBtn+'</div>';
 
   // 问题：本轮已修补时，顶层 confirmed_errors 会空 —— 原始问题在 attempts 快照里。
   // 快照优先取「全文评审」那一轮（full_document / 旧版没有 scope）：改动区域的复查

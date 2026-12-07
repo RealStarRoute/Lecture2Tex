@@ -594,7 +594,7 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
 
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
               keep_llm: bool = False, skip: str | None = None, *, audio_only: bool = False,
-              job_name: str | None = None) -> Path:
+              job_name: str | None = None, unblocked_review: bool = False) -> Path:
     """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
@@ -609,6 +609,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         env["LECTURE_API_JOB"] = str(job_name).strip()[:120]
     if skip:
         env["SKIP"] = skip
+    if unblocked_review:
+        env["CONTENT_REVIEW"] = "0"
     # 兼容旧客户端启动器留下的 CUDA 路径，防止与独立 ASR 环境冲突。
     if "VIDSUM_ORIG_LD_LIBRARY_PATH" in env:
         orig = env.pop("VIDSUM_ORIG_LD_LIBRARY_PATH")

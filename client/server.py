@@ -363,6 +363,68 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
             conn.close()
         handler._json({"ok": attempt is not None, "attempt": attempt})
         return True
+    if action == "ignore-review" and method == "POST":
+        # 用户在 WebUI 确认忽略剩余校验争议，直接继续编译 PDF
+        _, work_dir = _job_dirs(cfgmod.load(), jid, _queue_params(row))
+        old_pdf = work_dir / "build" / "notes.pdf"
+        if old_pdf.is_file():
+            try:
+                old_pdf.unlink()
+            except OSError:
+                pass
+        conn = _qconn()
+        try:
+            attempt = storemod.retry(conn, owner, jid,
+                                     allow_succeeded=True,
+                                     params_patch={"ignore_review_block": True})
+        finally:
+            conn.close()
+        handler._json({"ok": attempt is not None, "attempt": attempt})
+        return True
+    if action == "edit-tex" and method == "POST":
+        # 在线微调 notes.tex 指定行段，可选立即触发重编 PDF
+        body = handler._body()
+        _, work_dir = _job_dirs(cfgmod.load(), jid, _queue_params(row))
+        tex_path = work_dir / "notes.tex"
+        if not tex_path.is_file():
+            handler._json({"error": "找不到 notes.tex"}, 404)
+            return True
+        try:
+            start_ln = int(body.get("start_line") or body.get("line") or 0)
+            end_ln = int(body.get("end_line") or start_ln)
+        except (TypeError, ValueError):
+            handler._json({"error": "无效的行号参数"}, 400)
+            return True
+        replacement = body.get("replacement") if "replacement" in body else body.get("text")
+        if not isinstance(replacement, str):
+            handler._json({"error": "缺少替换文本"}, 400)
+            return True
+        raw_text = tex_path.read_text(encoding="utf-8")
+        lines = raw_text.split("\n")
+        if start_ln < 1 or end_ln < start_ln or end_ln > len(lines):
+            handler._json({"error": f"行号越界（有效范围 1–{len(lines)}）"}, 400)
+            return True
+        new_lines = lines[:start_ln - 1] + replacement.replace("\r\n", "\n").split("\n") + lines[end_ln:]
+        tmp = tex_path.with_suffix(".tex.edit.tmp")
+        tmp.write_text("\n".join(new_lines), encoding="utf-8")
+        tmp.replace(tex_path)
+        old_pdf = work_dir / "build" / "notes.pdf"
+        if old_pdf.is_file():
+            try:
+                old_pdf.unlink()
+            except OSError:
+                pass
+        attempt = None
+        if body.get("recompile", True):
+            conn = _qconn()
+            try:
+                attempt = storemod.retry(conn, owner, jid,
+                                         allow_succeeded=True,
+                                         params_patch={"ignore_review_block": True})
+            finally:
+                conn.close()
+        handler._json({"ok": True, "lines": len(new_lines), "attempt": attempt})
+        return True
     if action == "delete" and method == "POST":
         conn = _qconn()
         try:
