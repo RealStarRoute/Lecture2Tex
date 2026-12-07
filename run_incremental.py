@@ -216,41 +216,16 @@ def build_steps(
     use_content_review = True if content_review is None else content_review
 
     if not audio_only:
-        if os.environ.get("CAPTURE_ENGINE", "v2") == "v1":
-            steps.append(Step(
-                sid="1", name="整板采集（v1 旧引擎）",
-                code=["steps/01_wholeboard_capture/capture.py",
-                      "steps/01_wholeboard_capture/boardloc.py",
-                      "steps/01_wholeboard_capture/accum.py",
-                      "steps/01_wholeboard_capture/events.py",
-                      "steps/01_wholeboard_capture/edge_gate.py",
-                      "steps/01_wholeboard_capture/edge_identity.py",
-                      "steps/01_wholeboard_capture/page_dedup.py",
-                      "steps/01_wholeboard_capture/dedup_states.py",
-                      "steps/01_wholeboard_capture/weights.py"],
-                inputs=[], from_steps=[],
-                params={"engine": "v1", "fps": 1.5, "repair_sample_interval": 1.5,
-                        "repair_sample_limit": 12},
-                outputs=["boards.json", "boards"],
-                slow=True,
-                cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/capture.py"),
-                                  str(c.video), "--outdir", str(c.workdir),
-                                  "--repair-sample-interval", "1.5",
-                                  "--repair-sample-limit", "12"]
-                                 + ([] if os.environ.get("CAPTURE_DIAG") == "1"
-                                    else ["--no-post-analysis", "--no-diag"]), {})],
-            ))
-        else:
-            steps.append(Step(
-                sid="1", name=dag.stage_spec("capture").label + "（最慢）",
-                code=dag.stage_code_files("capture"),
-                inputs=[], from_steps=[],
-                params={"engine": "v2"},
-                outputs=["boards.json", "boards"],
-                slow=True,
-                cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/boardscan.py"),
-                                  str(c.video), "--outdir", str(c.workdir)], {})],
-            ))
+        steps.append(Step(
+            sid="1", name=dag.stage_spec("capture").label + "（最慢）",
+            code=dag.stage_code_files("capture"),
+            inputs=[], from_steps=[],
+            params={"engine": "v2"},
+            outputs=["boards.json", "boards"],
+            slow=True,
+            cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/boardscan.py"),
+                              str(c.video), "--outdir", str(c.workdir)], {})],
+        ))
 
         if use_filter_screen:
             steps.append(Step(

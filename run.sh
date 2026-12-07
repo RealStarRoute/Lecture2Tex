@@ -338,16 +338,8 @@ elif ! skip 1; then
   else
     say "1/7 整板采集"
   fi
-  if [[ "${CAPTURE_ENGINE:-v2}" == "v1" ]]; then
-    CAPTURE_EXTRA=()
-    [[ "${CAPTURE_DIAG:-0}" == "1" ]] || CAPTURE_EXTRA=(--no-post-analysis --no-diag)
-    "$PY" -u "$S/01_wholeboard_capture/capture.py" "$VID" \
-        --outdir "$V" --repair-sample-interval 1.5 --repair-sample-limit 12 "${CAPTURE_EXTRA[@]}" \
-        > "$V/logs/wholeboard_capture.log" 2>&1 &
-  else
-    "$PY" -u "$S/01_wholeboard_capture/boardscan.py" "$VID" --outdir "$V" \
-        > "$V/logs/wholeboard_capture.log" 2>&1 &
-  fi
+  "$PY" -u "$S/01_wholeboard_capture/boardscan.py" "$VID" --outdir "$V" \
+      > "$V/logs/wholeboard_capture.log" 2>&1 &
   CAPTURE_PID=$!
   ASR_PID=""
   if [[ "$CAN_PAR_12" == "1" ]]; then
