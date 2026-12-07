@@ -511,6 +511,81 @@ def _pending_entry(item: dict, section: str, block: dict) -> dict:
     }
 
 
+_UNDERLINE_CMD_RE = re.compile(r"\\(?:underline|uline|uuline|uwave|underbar)\s*\{")
+_BLANK_UNDERLINE_INNER_RE = re.compile(
+    r"^(?:\s|\\(?:hspace\*?\{[^{}]*\}|quad|qquad|enspace|thinspace|,|;|!|\s|phantom\{[^{}]*\}))*$"
+)
+_KEEP_UNDERLINE_INNER = frozenset({r"\lim", r"\int"})
+
+
+def _extract_brace_arg(text: str, open_idx: int) -> tuple[str, int] | None:
+    if open_idx >= len(text) or text[open_idx] != "{":
+        return None
+    depth = 0
+    i = open_idx
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:i], i
+        i += 1
+    return None
+
+
+def _find_unnecessary_underlines(block: dict) -> list[dict]:
+    """确定性扫描块内残留的不必要板书下划线（``\\underline{...}`` / ``\\uline{...}`` 等），
+    保留 ``\\underbrace`` 与下极限/下积分（``\\underline{\\lim}`` / ``\\underline{\\int}``）。"""
+    out: list[dict] = []
+    for row in block.get("lines") or []:
+        ln = int(row.get("line") or 0)
+        text = str(row.get("text") or "")
+        if not ln or text.lstrip().startswith("%") or not _UNDERLINE_CMD_RE.search(text):
+            continue
+        for m in _UNDERLINE_CMD_RE.finditer(text):
+            res = _extract_brace_arg(text, m.end() - 1)
+            if res is None:
+                continue
+            inner, close_idx = res
+            inner_s = inner.strip()
+            if inner_s in _KEEP_UNDERLINE_INNER:
+                continue
+            full_cmd = text[m.start():close_idx + 1]
+            if _BLANK_UNDERLINE_INNER_RE.fullmatch(inner_s):
+                reason = (
+                    "公式包含空白下划线占位（%s），属于板书横线/空缺 OCR 残片，影响讲义可读性，"
+                    "应结合上下文补全真实表达式或删除该残损公式。" % full_cmd
+                )
+                check = "将空白占位 %s 替换为真实数学表达式，或移除无法还原的残损公式行。" % full_cmd
+            else:
+                reason = (
+                    "板书强调下划线 %s 在印刷讲义中属于多余装饰，影响公式可读性，"
+                    "应去掉下划线命令仅保留内部表达式。" % full_cmd
+                )
+                check = "应将 %s 改为 %s。" % (full_cmd, inner)
+            out.append({
+                "tex_line": ln,
+                "tex_line_end": ln,
+                "quote": full_cmd[:300],
+                "category": "formula_error",
+                "category_label": PGL.CATEGORY_LABELS.get("formula_error", "公式算错/变形错误"),
+                "reason": reason,
+                "check": check,
+                "votes": 2,
+                "independent_votes": 2,
+                "lanes": ["deterministic"],
+                "provenance": "deterministic_check",
+                "agreement": "deterministic",
+            })
+            break  # 每行报一次即可，避免同行多次重复
+    return out
+
+
 def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                reference=None, rubric=None, progress=None,
                blocks: list[dict] | None = None) -> dict:
@@ -583,8 +658,17 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
         # 主节标题：写稿端按它匹配反馈，必须是 \section 层级
         section = block["title"] or scan["section_at"](
             block["lines"][0]["line"])["title"]
+        seen_det: set[int] = set()
         for item in res["consensus"]:
             confirmed.append(_error_entry(item, section, block))
+            if item.get("tex_line") is not None:
+                seen_det.add(int(item["tex_line"]))
+        det_hits = 0
+        if res["status"] != "not_run":
+            for item in _find_unnecessary_underlines(block):
+                if int(item["tex_line"]) not in seen_det:
+                    confirmed.append(_error_entry(item, section, block))
+                    det_hits += 1
         for item in res["pending"]:
             if len(pending) < MAX_PENDING:
                 pending.append(_pending_entry(item, section, block))
@@ -603,7 +687,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
             "evidence": len(evidence),
             "score": res["score"]["value"], "per_run": res["score"]["per_run"],
             "n_valid": res["score"]["n_valid"], "n_failed": res["score"]["n_failed"],
-            "consensus": len(res["consensus"]), "pending": len(res["pending"]),
+            "consensus": len(res["consensus"]) + det_hits, "pending": len(res["pending"]),
             "failures": len(res["failures"]),
             # 定点复核的逐块轨迹：候选数/成立数/否定数/是否失败
             "focus": res.get("focus") or {},

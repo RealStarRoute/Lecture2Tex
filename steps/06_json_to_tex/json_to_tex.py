@@ -1272,10 +1272,88 @@ _FRAC_DIVIDER_OCR_RE = re.compile(
 )
 
 
+_UNDERLINE_CMD_RE = re.compile(r"\\(?:underline|uline|uuline|uwave|underbar)\s*\{")
+_BLANK_UNDERLINE_INNER_RE = re.compile(
+    r"^(?:\s|\\(?:hspace\*?\{[^{}]*\}|quad|qquad|enspace|thinspace|,|;|!|\s|phantom\{[^{}]*\}))*$"
+)
+_KEEP_UNDERLINE_INNER = frozenset({r"\lim", r"\int"})
+
+
+def _extract_brace_arg(text: str, open_brace_idx: int) -> tuple[str, int] | None:
+    """从 ``text[open_brace_idx] == '{'`` 读取配平花括号参数，返回 ``(inner, close_idx)``。"""
+    if open_brace_idx >= len(text) or text[open_brace_idx] != "{":
+        return None
+    depth = 0
+    i = open_brace_idx
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_idx + 1:i], i
+        i += 1
+    return None
+
+
+def has_blank_underline(text: str) -> bool:
+    """判断文本是否包含空白下划线占位（如 ``\\underline{\\hspace{2cm}}``），多为 OCR 残片。"""
+    s = str(text or "")
+    for m in _UNDERLINE_CMD_RE.finditer(s):
+        res = _extract_brace_arg(s, m.end() - 1)
+        if res is not None and _BLANK_UNDERLINE_INNER_RE.fullmatch(res[0].strip()):
+            return True
+    return False
+
+
+def strip_emphasis_underlines(text: str) -> str:
+    """去掉板书强调性下划线（``\\underline{X}`` → ``X``），保留 ``\\underbrace``、
+    下极限/下积分（``\\underline{\\lim}`` / ``\\underline{\\int}``）以及空白占位符（供上游拒收）。"""
+    s = str(text or "")
+    if not _UNDERLINE_CMD_RE.search(s):
+        return s
+    # 反复展开直至无嵌套强调下划线
+    for _ in range(4):
+        out: list[str] = []
+        pos = 0
+        changed = False
+        while pos < len(s):
+            m = _UNDERLINE_CMD_RE.search(s, pos)
+            if not m:
+                out.append(s[pos:])
+                break
+            res = _extract_brace_arg(s, m.end() - 1)
+            if res is None:
+                out.append(s[pos:m.end()])
+                pos = m.end()
+                continue
+            inner, close_idx = res
+            inner_s = inner.strip()
+            if inner_s in _KEEP_UNDERLINE_INNER or _BLANK_UNDERLINE_INNER_RE.fullmatch(inner_s):
+                out.append(s[pos:close_idx + 1])
+                pos = close_idx + 1
+                continue
+            out.append(s[pos:m.start()])
+            out.append(inner)
+            pos = close_idx + 1
+            changed = True
+        s = "".join(out)
+        if not changed:
+            break
+    return s
+
+
 def _is_meaningful_formula(raw: str) -> bool:
     """过滤 OCR 噪声碎片、残缺表格行、黑板速记半句与无上下文杂碎，只保留完整独立的高价值公式。"""
     s = str(raw or "").strip()
     if not s:
+        return False
+    # 含空白下划线占位（如 `\frac{...}{\underline{\hspace{2cm}}}`），属板书空缺/OCR 残片
+    if has_blank_underline(s):
         return False
     # 脱离表格/矩阵环境的裸表格碎片（如 `+ & 0 & 1 \\`、`\hline`）
     if r"\hline" in s:
@@ -1522,6 +1600,7 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
     ready_items: list[tuple[str, float | None, str]] = []
     skipped = 0
     for raw, r_t in missing:
+        raw = strip_emphasis_underlines(raw)
         try:
             if "$" in raw and not any(x in raw for x in (r"\[", "$$")):
                 rows = [ln.rstrip().rstrip("\\\\").rstrip()
@@ -2157,6 +2236,7 @@ def main(argv=None) -> int:
         """对 LLM 产出的单节文本执行统一清理与防溢出排版。"""
         s = strip_fences(raw_txt)
         s = sanitize_llm_commands(s)
+        s = strip_emphasis_underlines(s)
         s = sanitize_section_titles(s)
         from table_safety import repair_tabular_columns
         s = repair_tabular_columns(s)

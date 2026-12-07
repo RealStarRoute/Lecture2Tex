@@ -659,6 +659,20 @@ class ReportScopeTest(unittest.TestCase):
             self.assertGreaterEqual(cand["end"], l_c2)
             self.assertIn("最小零化多项式", cand["quote"])
 
+    def test_find_unnecessary_underlines_flags_emphasis_and_blank_keeps_underbrace(self):
+        """06b 确定性检查应报出强调下划线与空白占位下划线，同时放行 \\underbrace 与 \\underline{\\lim}。"""
+        block = {
+            "lines": [
+                {"line": 776, "text": r"f_2(x)=\underline{g_1(x)\cdots g_s(x)}"},
+                {"line": 780, "text": r"\underbrace{a+\cdots+a}_{n} + \underline{\lim} a_n"},
+                {"line": 914, "text": r"f'L=\frac{g_1(x)\cdots g_l(x)}{\underline{\hspace{2cm}}}"},
+            ]
+        }
+        hits = CR._find_unnecessary_underlines(block)
+        self.assertEqual([h["tex_line"] for h in hits], [776, 914])
+        self.assertIn("强调下划线", hits[0]["reason"])
+        self.assertIn("空白下划线占位", hits[1]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,6 +106,39 @@ class FormulaFilterTest(unittest.TestCase):
             self.assertFalse(s.startswith("$") and s.endswith("$") and not s.startswith("$$"),
                              f"不应出现孤立行内公式段落: {s}")
 
+    def test_strip_emphasis_underlines_and_reject_blank_placeholder(self):
+        # 1) 强调性下划线（含嵌套花括号）全部剥离，保留内部表达式
+        self.assertEqual(
+            J2T.strip_emphasis_underlines(r"f_2(x)=\underline{g_1(x)\cdots g_s(x)}"),
+            r"f_2(x)=g_1(x)\cdots g_s(x)",
+        )
+        self.assertEqual(
+            J2T.strip_emphasis_underlines(r"$\underline{\mathbb{R}}\subseteq \mathbb{C}$"),
+            r"$\mathbb{R}\subseteq \mathbb{C}$",
+        )
+        # 2) \underbrace 与 \underline{\lim} 保留不动
+        self.assertEqual(
+            J2T.strip_emphasis_underlines(r"\underbrace{a+\cdots+a}_{n} + \underline{\lim}_{n\to\infty} a_n"),
+            r"\underbrace{a+\cdots+a}_{n} + \underline{\lim}_{n\to\infty} a_n",
+        )
+        # 3) 空白占位下划线（高等代数/3 L914）被 has_blank_underline 识别并被 _is_meaningful_formula 拒收
+        blank_eq = r"f'L=\frac{g_1(x)\cdots g_l(x)}{\underline{\hspace{2cm}}}"
+        self.assertTrue(J2T.has_blank_underline(blank_eq))
+        self.assertFalse(J2T._is_meaningful_formula(blank_eq))
+        # 4) repair_missing_formulas 自动脱掉 L776 的下划线并拒收 L914
+        seg = {
+            "t_start": 0.0, "t_end": 100.0,
+            "lines": [
+                {"is_latex": True, "text": r"f_2(x)=\underline{g_1(x)\cdots g_s(x)}", "t_first": 20.0},
+                {"is_latex": True, "text": blank_eq, "t_first": 50.0},
+            ],
+        }
+        txt = "\\section{分解}\n\n考虑多项式 $f_2(x)$ 与不可约因子 $g_1(x),\\dots,g_s(x)$。\n\n\\paragraph{本节小结}\n完。\n"
+        out, n = J2T.repair_missing_formulas(seg, txt)
+        self.assertEqual(n, 1)
+        self.assertIn(r"g_1(x)\cdots g_s(x)", out)
+        self.assertNotIn(r"\underline", out)
+
 
 if __name__ == "__main__":
     unittest.main()
