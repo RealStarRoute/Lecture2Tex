@@ -1253,165 +1253,21 @@ def _formula_tokens(s: str) -> set[str]:
     return out
 
 
-_STRONG_RELATION_RE = re.compile(
-    r"(?:=|<|>|\\neq|\\ne|\\equiv|\\approx|\\le|\\leq|\\ge|\\geq|"
-    r"\\iff|\\Rightarrow|\\Leftarrow|\\mapsto|\\xrightarrow|\\begin\{)"
+from tex_clean import (  # noqa: E402
+    MAX_BACKFILL_PER_SECTION,
+    has_blank_underline,
+    is_meaningful_formula as _tc_is_meaningful_formula,
+    strip_emphasis_underlines,
 )
-_LEADING_DANGLING_OP_RE = re.compile(
-    r"^(?:[=+\-]|\\(?:sim|approx|times|cdot|pm|mp|in|notin|subset|subseteq|to|rightarrow)\b)"
-)
-_QUANTIFIER_RE = re.compile(r"\\(?:exists|forall)\b")
-_EQ_PREDICATE_RE = re.compile(r"(?:=|<|>|\\neq|\\ne|\\equiv|\\le|\\leq|\\ge|\\geq|\\iff|\\Rightarrow)")
-_RICH_MATH_RE = re.compile(r"\\(?:d|t)?frac\b|\\(?:int|sum|prod|lim|sqrt|begin)\b")
-MAX_BACKFILL_PER_SECTION = 3
-_FRAC_ARG = r"(?:[^{}]|\{[^{}]*\})*"
-_FRAC_REL = r"(?:=|\\neq|\\ne|\\to|\\rightarrow|\\xrightarrow|\\mapsto|\\longmapsto|\\iff)"
-_FRAC_DIVIDER_OCR_RE = re.compile(
-    rf"\\(?:d|t)?frac\{{{_FRAC_ARG}{_FRAC_REL}{_FRAC_ARG}\}}"
-    rf"|\\(?:d|t)?frac\{{{_FRAC_ARG}\}}\{{{_FRAC_ARG}{_FRAC_REL}{_FRAC_ARG}\}}"
-)
-
-
-_UNDERLINE_CMD_RE = re.compile(r"\\(?:underline|uline|uuline|uwave|underbar)\s*\{")
-_BLANK_UNDERLINE_INNER_RE = re.compile(
-    r"^(?:\s|\\(?:hspace\*?\{[^{}]*\}|quad|qquad|enspace|thinspace|,|;|!|\s|phantom\{[^{}]*\}))*$"
-)
-_KEEP_UNDERLINE_INNER = frozenset({r"\lim", r"\int"})
-
-
-def _extract_brace_arg(text: str, open_brace_idx: int) -> tuple[str, int] | None:
-    """从 ``text[open_brace_idx] == '{'`` 读取配平花括号参数，返回 ``(inner, close_idx)``。"""
-    if open_brace_idx >= len(text) or text[open_brace_idx] != "{":
-        return None
-    depth = 0
-    i = open_brace_idx
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\" and i + 1 < len(text):
-            i += 2
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[open_brace_idx + 1:i], i
-        i += 1
-    return None
-
-
-def has_blank_underline(text: str) -> bool:
-    """判断文本是否包含空白下划线占位（如 ``\\underline{\\hspace{2cm}}``），多为 OCR 残片。"""
-    s = str(text or "")
-    for m in _UNDERLINE_CMD_RE.finditer(s):
-        res = _extract_brace_arg(s, m.end() - 1)
-        if res is not None and _BLANK_UNDERLINE_INNER_RE.fullmatch(res[0].strip()):
-            return True
-    return False
-
-
-def strip_emphasis_underlines(text: str) -> str:
-    """去掉板书强调性下划线（``\\underline{X}`` → ``X``），保留 ``\\underbrace``、
-    下极限/下积分（``\\underline{\\lim}`` / ``\\underline{\\int}``）以及空白占位符（供上游拒收）。"""
-    s = str(text or "")
-    if not _UNDERLINE_CMD_RE.search(s):
-        return s
-    # 反复展开直至无嵌套强调下划线
-    for _ in range(4):
-        out: list[str] = []
-        pos = 0
-        changed = False
-        while pos < len(s):
-            m = _UNDERLINE_CMD_RE.search(s, pos)
-            if not m:
-                out.append(s[pos:])
-                break
-            res = _extract_brace_arg(s, m.end() - 1)
-            if res is None:
-                out.append(s[pos:m.end()])
-                pos = m.end()
-                continue
-            inner, close_idx = res
-            inner_s = inner.strip()
-            if inner_s in _KEEP_UNDERLINE_INNER or _BLANK_UNDERLINE_INNER_RE.fullmatch(inner_s):
-                out.append(s[pos:close_idx + 1])
-                pos = close_idx + 1
-                continue
-            out.append(s[pos:m.start()])
-            out.append(inner)
-            pos = close_idx + 1
-            changed = True
-        s = "".join(out)
-        if not changed:
-            break
-    return s
 
 
 def _is_meaningful_formula(raw: str) -> bool:
-    """过滤 OCR 噪声碎片、残缺表格行、黑板速记半句与无上下文杂碎，只保留完整独立的高价值公式。"""
-    s = str(raw or "").strip()
-    if not s:
-        return False
-    # 含空白下划线占位（如 `\frac{...}{\underline{\hspace{2cm}}}`），属板书空缺/OCR 残片
-    if has_blank_underline(s):
-        return False
-    # 脱离表格/矩阵环境的裸表格碎片（如 `+ & 0 & 1 \\`、`\hline`）
-    if r"\hline" in s:
-        return False
-    if "&" in s and r"\begin{" not in s:
-        return False
-    # OCR 把黑板横线分隔符误识别成 \frac{等式/映射}{等式/映射}
-    if _FRAC_DIVIDER_OCR_RE.search(s):
-        return False
-    # OCR 明显语法残损（如 `|=`/`\mid=` 乱码、连续无运算符并排的两个 \mathbb 集合如 `\mathbb{Z}_p$ $\mathbb{Z}`）
-    if re.search(r"(?:\||\\mid)\s*=", s):
-        return False
-    if re.search(r"\\mathbb\{[A-Z]\}(?:_\{?[A-Za-z0-9]+\}?)?[\s$]+\\mathbb\{[A-Z]\}", s):
-        return False
-    # 一行内拼了多段无连接词的 `$...$ $...$` 零散草稿（如 `$(mvb)t$ $Q=It$`、`$pl$ $RIt^2$`、`$v_{10}$ $v_{20}$`）：
-    # 只要其中任一段不是完整等式/不等式（或以运算符开头），即判为杂碎草稿丢弃
-    if "\n" not in s and "$$" not in s:
-        inline_segs = re.findall(r"(?<!\\)\$([^$]+)(?<!\\)\$", s)
-        if len(inline_segs) >= 2:
-            outside = re.sub(r"(?<!\\)\$[^$]+(?<!\\)\$", " ", s).strip()
-            if len(re.findall(r"[\u4e00-\u9fff]", outside)) < 3:
-                if any(not _STRONG_RELATION_RE.search(seg)
-                       or _LEADING_DANGLING_OP_RE.match(seg.strip())
-                       for seg in inline_segs):
-                    return False
-    stripped = _SUFFIX_STRIP_RE.sub("", _PREFIX_STRIP_RE.sub("", s))
-    # 剥离外层定界符后检查首尾悬空运算符（如 `= 8.31\times 10^{-3}`、`$-G\frac{M_e m}{R_e}$`、`$\sim 10^{-6}\text{ m}$`）
-    inner_head = re.sub(r"^(?:\$\$|\$|\\\[)\s*", "", stripped).strip()
-    if _LEADING_DANGLING_OP_RE.match(inner_head):
-        return False
-    body = re.sub(r"[\$\s\{\}\(\)\[\]\\.,;:，。；：]", "", stripped)
-    if len(body) < 3:
-        return False
-    # 孤立的单变量赋常数（如 `$E_k=0$`、`$E_p=0$`、`$x=1$`），脱离上下文无意义
-    if re.fullmatch(r"\$?\s*(?:\\boxed\{)?[A-Za-z](?:_\{?[A-Za-z0-9]+\}?)?\s*=\s*-?[0-9]+(?:\.[0-9]+)?\}?\s*\$?", stripped):
-        return False
-    # 含 \exists/\forall 但无等式/不等式谓词的黑板速记（如 `A \exists g(x) \in R[x]`），缺结论不可独立成段
-    if _QUANTIFIER_RE.search(stripped) and not _EQ_PREDICATE_RE.search(stripped):
-        return False
-    # 必须包含强数学断言关系（等式/不等式/蕴含/映射/环境），不再把裸 `\in`/`\subset`/`\sim`/`\to` 单独当公式
-    if not _STRONG_RELATION_RE.search(stripped):
-        return False
-    # 末尾悬空等号、属于号或推导箭头（如 `$0=$`、`$e=1 \implies$`）
-    tail_clean = stripped.rstrip("$ ").rstrip()
-    if tail_clean.endswith(("=", r"\in", r"\subset", r"\subseteq", "+", "-",
-                            r"\to", r"\rightarrow", r"\implies", r"\Rightarrow", r"\iff")):
-        return False
-    # 明显重复自等 OCR 错认（如 `m = m = 0`、`m = m |= 0`）
-    if re.search(r"(?<![A-Za-z])([a-zA-Z])\s*=\s*\1(?:\s*=|\s*\|=)", stripped):
-        return False
-    # 过短的纯属于声明碎片（如 `m \in \mathbb{Z}^{>0}` / `a \in \mathbb{R}`），正文已用文字表述
-    if re.fullmatch(r"\$?\s*[a-zA-Z]\s*\\in\s*\\mathbb\{[A-Z]\}(?:\^\{?[^}\s]+\}?)?\s*\$?", stripped):
-        return False
-    # 有效符号数门槛：至少 2 个有效 token
-    toks = _formula_tokens(stripped)
-    if len(toks) < 2:
-        return False
-    return True
+    return _tc_is_meaningful_formula(
+        raw,
+        prefix_strip_re=_PREFIX_STRIP_RE,
+        suffix_strip_re=_SUFFIX_STRIP_RE,
+        formula_tokens_fn=_formula_tokens,
+    )
 
 
 def _alpha_skeleton(s: str) -> str:
