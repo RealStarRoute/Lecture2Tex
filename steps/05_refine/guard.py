@@ -319,14 +319,19 @@ def check_terms(text: str, path: str, source: str,
                 terms: list[dict], hotwords: set[str]) -> list[Finding]:
     """词级命中。长错形优先，且**被长错形覆盖的位置不再报短条目**。
 
-    否则「原相」命中后，里面的单字「相」会被再报一次（指向「像」），
-    一条错误刷出两条方向不同的建议。
+    单字且无上下文的歧义条目（如「相/向 → 像」，``apply=false`` 且 ``len(wrong) < min_len``）
+    在物理/数学课中会在「方向」「相对论」「相似矩阵」等正常高频词上每讲刷出数百条假告警，
+    淹没真正有效的审计信号，故默认跳过报告。
     """
     matches: list[tuple[int, int, dict]] = []
     for t in terms:
         if not _scope_ok(t, source):
             continue
+        min_len = int(t.get("min_len", 1) or 1)
+        apply_flag = bool(t.get("apply", False))
         for wrong in t.get("wrong", []):
+            if not apply_flag and len(wrong) < min_len:
+                continue
             for m in re.finditer(re.escape(wrong), text):
                 matches.append((m.start(), m.end(), t))
     matches.sort(key=lambda x: (-(x[1] - x[0]), x[0]))

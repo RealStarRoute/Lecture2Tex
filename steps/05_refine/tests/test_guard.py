@@ -73,11 +73,9 @@ class GuardAnalysisTest(unittest.TestCase):
         regressions = [f for f in report["findings"] if f["code"] == "hotword_regression"]
         # apply=true 的词条（影射 / 原相）必须报 high
         self.assertTrue(any(f["severity"] == "high" for f in regressions))
-        # apply=false 的单字条目（相）只报 medium，且说清原因
+        # apply=false 且短于 min_len 的单字歧义条目（相/向 → 像）不再刷屏污染审计报告
         single = [f for f in regressions if f["suggestion"] == "像"]
-        self.assertTrue(single)
-        self.assertTrue(all(f["severity"] == "medium" for f in single))
-        self.assertTrue(any("apply=false" in f["reason"] for f in single))
+        self.assertEqual(single, [])
         misreads = [f for f in report["findings"] if f["code"] == "ocr_misread"]
         self.assertTrue(misreads and all(f["severity"] == "high" for f in misreads))
 
