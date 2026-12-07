@@ -54,6 +54,7 @@ echo "=== client ==="
   tests.test_reader \
   tests.test_readonly \
   tests.test_review \
+  tests.test_routes_sse \
   tests.test_usage \
   tests.test_vault \
   tests.test_browser_queue \

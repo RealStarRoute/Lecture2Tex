@@ -35,22 +35,141 @@ class StageSpec:
     weight: float
     resource: str  # "gpu" | "api" | "cpu"
     artifacts: tuple[str, ...] = ()
+    sid: str = ""
+    code_files: tuple[str, ...] = ()
 
 
 ALL_STAGES: tuple[StageSpec, ...] = (
-    StageSpec("capture", "整板采集", 1, (), 0.24, "gpu", ("boards.json",)),
-    StageSpec("screen_filter", "幕布假板过滤", 1, ("capture",), 0.03, "cpu", ("boards.json",)),
-    StageSpec("ocr_pass1", "板级 OCR · 首轮", 3, ("screen_filter",), 0.08, "api", ("ocr.pass1.json",)),
-    StageSpec("asr", "ASR 转写", 2, ("ocr_pass1",), 0.16, "gpu", ("asr.json",)),
-    StageSpec("ocr_final", "板级 OCR · 终稿", 3, ("asr", "screen_filter"), 0.11, "api", ("ocr.json",)),
-    StageSpec("arbitrate", "OCR 视觉仲裁", 3, ("ocr_final",), 0.03, "api", ("ocr.json",)),
-    StageSpec("figures", "手绘图提取与精修", 4, ("screen_filter",), 0.08, "gpu", ("pictures.json",)),
-    StageSpec("refine", "OCR × ASR 互证 + 嵌图", 5, ("asr", "ocr_final", "figures"), 0.08, "api", ("fuse.json",)),
-    StageSpec("tex", "JSON to TeX", 7, ("refine",), 0.11, "api", ("notes.tex",)),
-    StageSpec("content_review", "内容校验与局部纠错", 9, ("tex",), 0.04, "api", ("content_review.json",)),
-    StageSpec("pdf", "TeX to PDF", 8, ("tex", "content_review"), 0.03, "cpu", ("build/notes.pdf",)),
-    StageSpec("scorecard", "端到端质量评分卡", None, ("pdf",), 0.01, "cpu", ("quality_report.json",)),
+    StageSpec(
+        "capture", "整板采集", 1, (), 0.24, "gpu", ("boards.json",),
+        sid="1",
+        code_files=(
+            "steps/01_wholeboard_capture/boardscan.py",
+            "steps/01_wholeboard_capture/boardloc.py",
+            "steps/01_wholeboard_capture/detect_board.py",
+            "steps/01_wholeboard_capture/weights.py",
+            "steps/01_wholeboard_capture/page_dedup.py",
+        ),
+    ),
+    StageSpec(
+        "screen_filter", "幕布假板过滤", 1, ("capture",), 0.03, "cpu", ("boards.json",),
+        sid="1b",
+        code_files=("eval/filter_screen_boards.py",),
+    ),
+    StageSpec(
+        "ocr_pass1", "板级 OCR · 首轮", 3, ("screen_filter",), 0.08, "api", ("ocr.pass1.json",),
+        sid="3a",
+        code_files=(
+            "steps/03_ocr/board_ocr.py",
+            "steps/03_ocr/board_regions.py",
+            "steps/03_ocr/board_structure.py",
+            "steps/03_ocr/api_base.py",
+            "steps/03_ocr/collect_board_ocr.py",
+        ),
+    ),
+    StageSpec(
+        "asr", "ASR 转写", 2, ("ocr_pass1",), 0.16, "gpu", ("asr.json",),
+        sid="2",
+        code_files=(
+            "steps/02_asr/asr_qwen.py",
+            "steps/02_asr/asr_common.py",
+            "steps/02_asr/asr_audio.py",
+        ),
+    ),
+    StageSpec(
+        "ocr_final", "板级 OCR · 终稿", 3, ("asr", "screen_filter"), 0.11, "api", ("ocr.json",),
+        sid="3",
+        code_files=(
+            "steps/03_ocr/board_ocr.py",
+            "steps/03_ocr/board_regions.py",
+            "steps/03_ocr/board_structure.py",
+            "steps/03_ocr/api_base.py",
+            "steps/03_ocr/collect_board_ocr.py",
+            "steps/03_ocr/arbitrate.py",
+        ),
+    ),
+    StageSpec(
+        "arbitrate", "OCR 视觉仲裁", 3, ("ocr_final",), 0.03, "api", ("ocr.json",),
+        sid="3b",
+        code_files=(
+            "steps/03_ocr/arbitrate.py",
+            "steps/03_ocr/collect_board_ocr.py",
+        ),
+    ),
+    StageSpec(
+        "figures", "手绘图提取与精修", 4, ("screen_filter",), 0.08, "gpu", ("pictures.json",),
+        sid="4",
+        code_files=(
+            "steps/04_pictures/extract_pictures.py",
+            "steps/04_pictures/filter_pictures.py",
+            "steps/04_pictures/refine_figures.py",
+            "steps/04_pictures/beautify.py",
+            "steps/04_pictures/diagram_redraw.py",
+            "steps/04_pictures/tikz_critic.py",
+            "steps/04_pictures/image_api.py",
+            "steps/04_pictures/ppt_cleaner.py",
+            "steps/04_pictures/ppt_edge_clean.py",
+            "steps/04_pictures/textdet_paddle.py",
+        ),
+    ),
+    StageSpec(
+        "refine", "OCR × ASR 互证 + 嵌图", 5, ("asr", "ocr_final", "figures"), 0.08, "api", ("fuse.json",),
+        sid="5",
+        code_files=(
+            "steps/05_refine/tune_ocr_asr.py",
+            "steps/05_refine/figures.py",
+            "steps/05_refine/ingest.py",
+            "steps/05_refine/align.py",
+            "steps/05_refine/fuse.py",
+            "steps/05_refine/guard.py",
+            "steps/05_refine/llm.py",
+        ),
+    ),
+    StageSpec(
+        "tex", "JSON to TeX", 7, ("refine",), 0.11, "api", ("notes.tex",),
+        sid="7",
+        code_files=(
+            "steps/06_json_to_tex/json_to_tex.py",
+            "steps/06_json_to_tex/plan.py",
+            "steps/06_json_to_tex/tex_clean.py",
+            "steps/06_json_to_tex/figure_numbering.py",
+            "steps/06_json_to_tex/table_safety.py",
+            "steps/06_json_to_tex/tex_commands.py",
+        ),
+    ),
+    StageSpec(
+        "content_review", "内容校验与局部纠错", 9, ("tex",), 0.04, "api", ("content_review.json",),
+        sid="9",
+        code_files=(
+            "steps/06b_content_review/content_review.py",
+            "steps/06b_content_review/proofgrader_lite.py",
+            "steps/06b_content_review/local_patch.py",
+            "steps/06b_content_review/sympy_check.py",
+        ),
+    ),
+    StageSpec(
+        "pdf", "TeX to PDF", 8, ("tex", "content_review"), 0.03, "cpu", ("build/notes.pdf",),
+        sid="8",
+        code_files=("steps/07_tex_to_pdf/tex_to_pdf.py",),
+    ),
+    StageSpec(
+        "scorecard", "端到端质量评分卡", None, ("pdf",), 0.01, "cpu", ("quality_report.json",),
+        sid="10",
+        code_files=("eval/quality_scorecard.py",),
+    ),
 )
+
+STAGE_BY_ID: dict[str, StageSpec] = {s.id: s for s in ALL_STAGES}
+
+
+def stage_spec(stage_id: str) -> StageSpec:
+    """按阶段 ID 返回唯一权威 StageSpec。"""
+    return STAGE_BY_ID[stage_id]
+
+
+def stage_code_files(stage_id: str) -> list[str]:
+    """返回指定阶段参与内容指纹计算的代码文件列表。"""
+    return list(STAGE_BY_ID[stage_id].code_files)
 
 
 def parse_skip(raw: str | None) -> set[int]:
@@ -172,9 +291,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-board", action="store_true", help="按 0 板采集后降级为纯音频模式规划")
     ap.add_argument("--audio-only", action="store_true", help="跳过采集与板书阶段，直接走纯音频讲义（对应 run.sh --audio-only）")
     ap.add_argument("--no-parallel", action="store_true", help="关闭阶段并行（对应 PARALLEL_PIPELINE=0）")
+    ap.add_argument("--incremental", action="store_true", help="改用基于内容哈希的增量执行（转发至 run_incremental）")
+    ap.add_argument("--plan", action="store_true", help="与 --incremental 配合：只列增量计划，不执行")
+    ap.add_argument("--why", action="store_true", help="与 --incremental 配合：逐条说明指纹变化原因")
+    ap.add_argument("--adopt", action="store_true", help="与 --incremental 配合：认领已有产物指纹")
     ap.add_argument("--dry-run", action="store_true", help="仅打印 DAG 执行计划 JSON")
     ap.add_argument("--events-file", type=Path, default=None, help="结构化 JSONL 事件输出路径")
     args = ap.parse_args(argv)
+
+    if args.incremental:
+        import run_incremental
+        inc_argv = [args.workdir, "--video", args.video]
+        if args.plan or args.dry_run:
+            inc_argv.append("--plan")
+        if args.why:
+            inc_argv.append("--why")
+        if args.adopt:
+            inc_argv.append("--adopt")
+        if args.skip:
+            inc_argv.extend(["--skip", args.skip])
+        if args.audio_only:
+            inc_argv.append("--audio-only")
+        return run_incremental.main(inc_argv)
 
     skip = parse_skip(args.skip)
     parallel = (not args.no_parallel) and (os.environ.get("PARALLEL_PIPELINE", "1") == "1")

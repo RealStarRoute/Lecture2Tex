@@ -52,6 +52,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pipeline_dag as dag
+
 HERE = Path(__file__).resolve().parent
 S = HERE / "steps"
 MANIFEST_NAME = "run_manifest.json"
@@ -199,62 +201,70 @@ class Ctx:
         return self._vhash
 
 
-def build_steps() -> list[Step]:
-    """步骤表。**必须和 run.sh 里的命令保持一致**（2026-10-17 板级换代后）。"""
-    W = "{V}"
+def build_steps(
+    *,
+    audio_only: bool = False,
+    filter_screen: bool | None = None,
+    content_review: bool | None = None,
+) -> list[Step]:
+    """根据 pipeline_dag.py 权威阶段定义构建增量步骤表（与 run.sh 对齐）。"""
     steps: list[Step] = []
+    use_filter_screen = (
+        os.environ.get("FILTER_SCREEN_BOARDS", "1") == "1"
+        if filter_screen is None else filter_screen
+    )
+    use_content_review = True if content_review is None else content_review
 
-    if os.environ.get("CAPTURE_ENGINE", "v2") == "v1":
-        steps.append(Step(
-            sid="1", name="整板采集（最慢）",
-            code=["steps/01_wholeboard_capture/capture.py",
-                  "steps/01_wholeboard_capture/boardloc.py",
-                  "steps/01_wholeboard_capture/accum.py",
-                  "steps/01_wholeboard_capture/events.py",
-                  "steps/01_wholeboard_capture/edge_gate.py",
-                  "steps/01_wholeboard_capture/edge_identity.py",
-                  "steps/01_wholeboard_capture/diagnostics.py",
-                  "steps/01_wholeboard_capture/page_dedup.py",
-                  "steps/01_wholeboard_capture/dedup_states.py",
-                  "steps/01_wholeboard_capture/report.py",
-                  "steps/01_wholeboard_capture/weights.py",
-                  "steps/01_wholeboard_capture/board_cut/cut_surface.py",
-                  "steps/01_wholeboard_capture/board_cut/board_edges.py",
-                  "steps/01_wholeboard_capture/board_cut/bands.py"],
-            inputs=[], from_steps=[],
-            params={"engine": "v1", "fps": 1.5, "repair_sample_interval": 1.5,
-                    "repair_sample_limit": 12},
-            outputs=["boards.json", "boards"],
-            slow=True,
-            cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/capture.py"),
-                              str(c.video), "--outdir", str(c.workdir),
-                              "--repair-sample-interval", "1.5",
-                              "--repair-sample-limit", "12"]
-                             # 与 run.sh 一致：收尾诊断（轨迹重绘/换位检测）默认跳过
-                             + ([] if os.environ.get("CAPTURE_DIAG") == "1"
-                                else ["--no-post-analysis", "--no-diag"]), {})],
-        ))
-    else:
-        # 与 run.sh 一致：默认 v2（boardscan.py）
-        steps.append(Step(
-            sid="1", name="整板采集（最慢）",
-            code=["steps/01_wholeboard_capture/boardscan.py",
-                  "steps/01_wholeboard_capture/boardloc.py",
-                  "steps/01_wholeboard_capture/detect_board.py",
-                  "steps/01_wholeboard_capture/weights.py"],
-            inputs=[], from_steps=[],
-            params={"engine": "v2"},
-            outputs=["boards.json", "boards"],
-            slow=True,
-            cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/boardscan.py"),
-                              str(c.video), "--outdir", str(c.workdir)], {})],
-        ))
+    if not audio_only:
+        if os.environ.get("CAPTURE_ENGINE", "v2") == "v1":
+            steps.append(Step(
+                sid="1", name="整板采集（v1 旧引擎）",
+                code=["steps/01_wholeboard_capture/capture.py",
+                      "steps/01_wholeboard_capture/boardloc.py",
+                      "steps/01_wholeboard_capture/accum.py",
+                      "steps/01_wholeboard_capture/events.py",
+                      "steps/01_wholeboard_capture/edge_gate.py",
+                      "steps/01_wholeboard_capture/edge_identity.py",
+                      "steps/01_wholeboard_capture/page_dedup.py",
+                      "steps/01_wholeboard_capture/dedup_states.py",
+                      "steps/01_wholeboard_capture/weights.py"],
+                inputs=[], from_steps=[],
+                params={"engine": "v1", "fps": 1.5, "repair_sample_interval": 1.5,
+                        "repair_sample_limit": 12},
+                outputs=["boards.json", "boards"],
+                slow=True,
+                cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/capture.py"),
+                                  str(c.video), "--outdir", str(c.workdir),
+                                  "--repair-sample-interval", "1.5",
+                                  "--repair-sample-limit", "12"]
+                                 + ([] if os.environ.get("CAPTURE_DIAG") == "1"
+                                    else ["--no-post-analysis", "--no-diag"]), {})],
+            ))
+        else:
+            steps.append(Step(
+                sid="1", name=dag.stage_spec("capture").label + "（最慢）",
+                code=dag.stage_code_files("capture"),
+                inputs=[], from_steps=[],
+                params={"engine": "v2"},
+                outputs=["boards.json", "boards"],
+                slow=True,
+                cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/boardscan.py"),
+                                  str(c.video), "--outdir", str(c.workdir)], {})],
+            ))
 
-    ocr_code = ["steps/03_ocr/board_ocr.py",
-                "steps/03_ocr/board_regions.py",
-                "steps/03_ocr/board_structure.py",
-                "steps/03_ocr/api_base.py",
-                "steps/03_ocr/collect_board_ocr.py"]
+        if use_filter_screen:
+            steps.append(Step(
+                sid="1b", name=dag.stage_spec("screen_filter").label,
+                code=dag.stage_code_files("screen_filter"),
+                inputs=[], from_steps=["1"],
+                params={"apply": True},
+                outputs=["boards.json", "boards"],
+                cmds=lambda c: [([c.py, "-u", str(HERE / "eval/filter_screen_boards.py"),
+                                  str(c.workdir), "--apply"], {})],
+            ))
+
+    board_dep = "1b" if (not audio_only and use_filter_screen) else "1"
+    ocr_code = dag.stage_code_files("ocr_pass1")
     ocr_params = {"mode": "whole", "ocr_backend": "api", "task": "board",
                   "think": False, "upscale": 2}
 
@@ -272,117 +282,102 @@ def build_steps() -> list[Step]:
             ]
         return make
 
-    # OCR 首轮辅助 Qwen 转写，终稿再用语音校对板书。
+    if not audio_only:
+        steps.append(Step(
+            sid="3a", name=dag.stage_spec("ocr_pass1").label + "（给 ASR 当上下文）",
+            code=ocr_code, inputs=["boards.json", "boards"], from_steps=[board_dep],
+            params=ocr_params, outputs=["board_ocr_pass1", "ocr.pass1.json"], slow=True,
+            cmds=ocr_cmds("board_ocr_pass1", "ocr.pass1.json", asr_ctx=False)))
+
+    asr_inputs = [] if audio_only else ["ocr.pass1.json"]
     steps.append(Step(
-        sid="3a", name="板级 OCR · 首轮（给 ASR 当上下文）",
-        code=ocr_code, inputs=["boards.json", "boards"], from_steps=["1"],
-        params=ocr_params, outputs=["board_ocr_pass1", "ocr.pass1.json"], slow=True,
-        cmds=ocr_cmds("board_ocr_pass1", "ocr.pass1.json", asr_ctx=False)))
-    steps.append(Step(
-        sid="2", name="ASR 转写（Qwen3-ASR）",
-        code=["steps/02_asr/asr_qwen.py", "steps/02_asr/asr_common.py"],
-        inputs=["ocr.pass1.json"],
+        sid="2", name=dag.stage_spec("asr").label + "（Qwen3-ASR）",
+        code=dag.stage_code_files("asr"),
+        inputs=asr_inputs,
+        from_steps=[] if audio_only else ["3a"],
         params={"backend": "qwen3-asr", "model": "Qwen/Qwen3-ASR-1.7B",
-                "aligner": "Qwen/Qwen3-ForcedAligner-0.6B"},
+                "aligner": "Qwen/Qwen3-ForcedAligner-0.6B",
+                "audio_only": audio_only},
         outputs=["asr.json", name_srt_placeholder],
         cmds=lambda c: [([asr_python(), "-u", str(S / "02_asr/asr_qwen.py"),
-                          str(c.video), "--ocr", str(c.workdir / "ocr.pass1.json"),
-                          "--batch-size", os.environ.get("ASR_BATCH", "16"),
-                          "--json", str(c.workdir / "asr.json"),
-                          "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
-    ))
-    final_ocr = ocr_cmds("board_ocr", "ocr.json", asr_ctx=True)
-
-    def final_cmds(c):
-        return final_ocr(c) + [
-            ([c.py, "-u", str(S / "03_ocr/arbitrate.py"),
-              str(c.workdir / "board_ocr_pass1"), str(c.workdir / "board_ocr"),
-              "--images", str(c.workdir / "boards")], {}),
-            ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"), str(c.workdir),
-              "--ocr-dir", str(c.workdir / "board_ocr"),
-              "--out", str(c.workdir / "ocr.json")], {}),
-        ]
-
-    steps.append(Step(
-        sid="3", name="板级 OCR · 终稿（讲话上下文）",
-        code=ocr_code + ["steps/03_ocr/arbitrate.py"],
-        inputs=["boards.json", "boards", "asr.json", "board_ocr_pass1"],
-        from_steps=["1"],
-        params={**ocr_params, "asr_context": True, "arbitrate": True},
-        outputs=["board_ocr", "ocr.json"], slow=True,
-        cmds=final_cmds))
-
-    # ④ 板书手绘图：整板图 → pictures/ + pictures.json（06 按时间戳嵌图的前提）。
-    # extract 的自动发现只认旧 board_state_N 命名，板图要显式传；只传主图
-    # （与 run.sh 的 board_images 一致：boards/ 里还有 _src/_ocr/_revealed/_ink 派生图）。
-    # ④b 精修（看图配说明/锚点 + 白底纸面图）与 run.sh 一致，FIG_REFINE=0 关闭。
-    fig_refine = os.environ.get("FIG_REFINE", "1") == "1"
-    fig_tikz = os.environ.get("FIG_TIKZ", "0") == "1"
-    fig_beautify = os.environ.get("FIG_BEAUTIFY", "1") == "1"
-
-    def _main_boards(v: Path) -> list[Path]:
-        return [p for p in sorted((v / "boards").glob("*.png"))
-                if not p.stem.endswith(("_src", "_ocr", "_revealed", "_ink"))]
-
-    steps.append(Step(
-        sid="4", name="板书手绘图提取" + (" + ④b 精修" if fig_refine else ""),
-        code=["steps/04_pictures/extract_pictures.py",
-              "steps/04_pictures/filter_pictures.py"]
-             + (["steps/04_pictures/refine_figures.py"] if fig_refine else [])
-             + (["steps/04_pictures/beautify.py", "steps/04_pictures/textdet_paddle.py"]
-                if fig_beautify else []),
-        inputs=["boards", "ocr.json"], from_steps=["3"],
-        params={"prune": True, "refine": fig_refine, "tikz": fig_tikz,
-                "beautify": fig_beautify},
-        outputs=["pictures.json", "pictures"],
-        slow=True,
-        cmds=lambda c: [
-            ([c.py, "-u", str(S / "04_pictures/extract_pictures.py"),
-              str(c.workdir)]
-             + sum([["--image", str(p)] for p in _main_boards(c.workdir)], [])
-             + ["--lines-json", "ocr.json"], {}),
-            ([c.py, "-u", str(S / "04_pictures/filter_pictures.py"),
-              str(c.workdir), "--prune"], {}),
-        ] + ([([c.py, "-u", str(S / "04_pictures/refine_figures.py"), str(c.workdir)]
-               + (["--tikz"] if fig_tikz else []), {})] if fig_refine else [])
-          + ([([c.py, "-u", str(S / "04_pictures/beautify.py"), str(c.workdir)], {})]
-             if fig_beautify else []),
+                          str(c.video)]
+                         + ([] if audio_only else ["--ocr", str(c.workdir / "ocr.pass1.json")])
+                         + ["--batch-size", os.environ.get("ASR_BATCH", "16"),
+                            "--json", str(c.workdir / "asr.json"),
+                            "--srt", str(c.workdir / (Path(c.name).stem + ".srt"))], {})],
     ))
 
-    # ⑤ 档1 板级素材稿 + 编译。硬切点检测在步骤内部做且有 cuts.json 缓存
-    # （沿用旧 5a/5b 拆分的约定：首跑慢、之后秒级），合成一步即可。
-    # ④.5 互证：run.sh 里是独立一步（有 REFINE_PROFILE 开关），步骤表必须对齐
-    # —— 旧表缺这一步，指纹机制会认为「档1 的输入没变」而静默跳过互证
-    # （手册 §5 明确警告过这种分叉）。
+    if not audio_only:
+        final_ocr = ocr_cmds("board_ocr", "ocr.json", asr_ctx=True)
+
+        def final_cmds(c):
+            return final_ocr(c) + [
+                ([c.py, "-u", str(S / "03_ocr/arbitrate.py"),
+                  str(c.workdir / "board_ocr_pass1"), str(c.workdir / "board_ocr"),
+                  "--images", str(c.workdir / "boards")], {}),
+                ([c.py, "-u", str(S / "03_ocr/collect_board_ocr.py"), str(c.workdir),
+                  "--ocr-dir", str(c.workdir / "board_ocr"),
+                  "--out", str(c.workdir / "ocr.json")], {}),
+            ]
+
+        steps.append(Step(
+            sid="3", name=dag.stage_spec("ocr_final").label + "（讲话上下文）",
+            code=dag.stage_code_files("ocr_final"),
+            inputs=["boards.json", "boards", "asr.json", "board_ocr_pass1"],
+            from_steps=[board_dep, "2"],
+            params={**ocr_params, "asr_context": True, "arbitrate": True},
+            outputs=["board_ocr", "ocr.json"], slow=True,
+            cmds=final_cmds))
+
+        fig_refine = os.environ.get("FIG_REFINE", "1") == "1"
+        fig_tikz = os.environ.get("FIG_TIKZ", "0") == "1"
+        fig_beautify = os.environ.get("FIG_BEAUTIFY", "1") == "1"
+
+        def _main_boards(v: Path) -> list[Path]:
+            return [p for p in sorted((v / "boards").glob("*.png"))
+                    if not p.stem.endswith(("_src", "_ocr", "_revealed", "_ink"))]
+
+        steps.append(Step(
+            sid="4", name=dag.stage_spec("figures").label,
+            code=dag.stage_code_files("figures"),
+            inputs=["boards", "ocr.json"], from_steps=["3"],
+            params={"prune": True, "refine": fig_refine, "tikz": fig_tikz,
+                    "beautify": fig_beautify},
+            outputs=["pictures.json", "pictures"],
+            slow=True,
+            cmds=lambda c: [
+                ([c.py, "-u", str(S / "04_pictures/extract_pictures.py"),
+                  str(c.workdir)]
+                 + sum([["--image", str(p)] for p in _main_boards(c.workdir)], [])
+                 + ["--lines-json", "ocr.json"], {}),
+                ([c.py, "-u", str(S / "04_pictures/filter_pictures.py"),
+                  str(c.workdir), "--prune"], {}),
+            ] + ([([c.py, "-u", str(S / "04_pictures/refine_figures.py"), str(c.workdir)]
+                   + (["--tikz"] if fig_tikz else []), {})] if fig_refine else [])
+              + ([([c.py, "-u", str(S / "04_pictures/beautify.py"), str(c.workdir)], {})]
+                 if fig_beautify else []),
+        ))
+
     steps.append(Step(
-        sid="5", name="OCR × ASR 互证 + 嵌图",
-        code=["steps/05_refine/tune_ocr_asr.py",
-              "steps/05_refine/figures.py",
-              "steps/05_refine/ingest.py",
-              "steps/05_refine/align.py",
-              "steps/05_refine/fuse.py",
-              "steps/05_refine/guard.py",
-              "steps/05_refine/llm.py"],
-        inputs=["asr.json", "boards.json", "board_ocr", "pictures.json"],
-        from_steps=["2", "3"],
-        params={"profile": "stub"},
+        sid="5", name=dag.stage_spec("refine").label,
+        code=dag.stage_code_files("refine"),
+        inputs=["asr.json"] if audio_only else ["asr.json", "boards.json", "board_ocr", "pictures.json"],
+        from_steps=["2"] if audio_only else ["2", "3", "4"],
+        params={"profile": "stub", "audio_only": audio_only},
         outputs=["fuse.json", "fuse.audit.json", "tune.json"],
         cmds=lambda c: [
             ([c.py, "-u", str(S / "05_refine/tune_ocr_asr.py"),
               str(c.workdir), "--profile", "stub",
-              "--video", str(c.video)], {}),
+              "--video", str(c.video)]
+             + (["--audio-only"] if audio_only else []), {}),
         ],
     ))
 
     steps.append(Step(
-        sid="7", name="JSON to TeX（带可点击时间戳）",
-        code=["steps/06_json_to_tex/json_to_tex.py",
-              "steps/06_json_to_tex/build_tex_boards.py",
-              "steps/06_json_to_tex/build_tex.py"],
+        sid="7", name=dag.stage_spec("tex").label + "（带可点击时间戳）",
+        code=dag.stage_code_files("tex"),
         inputs=["fuse.json", "@steps/06_json_to_tex/prompts/notes.zh.txt"],
         from_steps=["5"],
-        # 增量跑默认 --no-llm：不依赖 8080，结果可复现，便于判断「哪一步变了」。
-        # 真正调 API 的完整链路走 run.sh（7/8 JSON to TeX）。
         params={"out": "notes.tex", "no_llm": True},
         outputs=["notes.tex", "tier1.json"],
         cmds=lambda c: [([c.py, "-u", str(S / "06_json_to_tex/json_to_tex.py"),
@@ -390,16 +385,41 @@ def build_steps() -> list[Step]:
                           "--no-llm"], {})],
     ))
 
+    if use_content_review:
+        review_no_model = os.environ.get("CONTENT_REVIEW_NO_MODEL", "1") == "1"
+        steps.append(Step(
+            sid="9", name=dag.stage_spec("content_review").label,
+            code=dag.stage_code_files("content_review"),
+            inputs=["notes.tex", "fuse.json"],
+            from_steps=["7"],
+            params={"skip_model": review_no_model},
+            outputs=["content_review.json", "content_review.md"],
+            cmds=lambda c: [([c.py, "-u", str(S / "06b_content_review/content_review.py"),
+                              str(c.workdir)]
+                             + (["--skip-model"] if review_no_model else ["--api", "shared"]), {})],
+        ))
+
     steps.append(Step(
-        sid="8", name="Text to PDF（本地编译）",
-        code=["steps/07_tex_to_pdf/tex_to_pdf.py"],
+        sid="8", name=dag.stage_spec("pdf").label + "（本地编译）",
+        code=dag.stage_code_files("pdf"),
         inputs=["notes.tex"],
-        from_steps=["7"],
+        from_steps=["9"] if use_content_review else ["7"],
         params={"outdir": "build"},
         outputs=["build/notes.pdf"],
         cmds=lambda c: [([c.py, "-u", str(S / "07_tex_to_pdf/tex_to_pdf.py"),
                           str(c.workdir / "notes.tex"),
                           "--outdir", str(c.workdir / "build")], {})],
+    ))
+
+    steps.append(Step(
+        sid="10", name=dag.stage_spec("scorecard").label,
+        code=dag.stage_code_files("scorecard"),
+        inputs=["notes.tex", "build/notes.pdf"],
+        from_steps=["8"],
+        params={},
+        outputs=["quality_report.json"],
+        cmds=lambda c: [([c.py, "-u", str(HERE / "eval/quality_scorecard.py"),
+                          str(c.workdir)], {})],
     ))
     return steps
 
@@ -576,18 +596,19 @@ def pick_tectonic() -> str:
     return "tectonic"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="按内容指纹增量重跑流水线")
     ap.add_argument("workdir", help="工作目录，如 data/5")
     ap.add_argument("--video", required=True, help="视频文件名（相对 workdir），如 5.mp4")
     ap.add_argument("--plan", action="store_true", help="只列计划，不执行")
     ap.add_argument("--why", action="store_true", help="逐条说明为什么跑/跳过")
-    ap.add_argument("--skip", default="", help="逗号分隔要跳过的步骤号，如 2,4")
+    ap.add_argument("--skip", default="", help="逗号分隔要跳过的步骤号，如 1,2,9")
+    ap.add_argument("--audio-only", action="store_true", help="纯音频模式（跳过采集、OCR 与提图）")
     ap.add_argument("--adopt", action="store_true",
                     help="把**已有产出**认作「就是这些参数跑出来的」，只记指纹不执行。"
                          "给「先用 run.sh 跑过、现在想换成增量模式」用。"
                          "⚠️ 它信任现有文件，如果那些文件其实不是这些参数产的，会记错。")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     workdir = Path(args.workdir)
     if not workdir.is_dir():
@@ -595,7 +616,11 @@ def main() -> int:
         return 1
     video = workdir / args.video
     ctx = Ctx(workdir, video, args.video, pick_py(), pick_tectonic())
-    steps = build_steps()
+    skipset = {s.strip() for s in args.skip.split(",") if s.strip()}
+    steps = build_steps(
+        audio_only=args.audio_only,
+        content_review=("9" not in skipset),
+    )
     # 视频文件名要塞进第②步的 srt 产物名
     for st in steps:
         st.outputs = [o.replace(name_srt_placeholder, Path(args.video).stem + ".srt")
@@ -630,7 +655,6 @@ def main() -> int:
 
     todo = plan(ctx, steps, manifest, why=args.why)
 
-    skipset = {s.strip() for s in args.skip.split(",") if s.strip()}
     print(f"\n{'='*66}\n增量计划  {workdir}  视频 {args.video}\n{'='*66}")
     for row in todo:
         st = row["step"]

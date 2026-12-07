@@ -82,6 +82,36 @@ class PipelineDagTest(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertEqual(json.loads(lines[0])["stage"], "capture")
 
+    def test_all_stage_code_files_exist(self):
+        for st in dag.ALL_STAGES:
+            self.assertTrue(st.code_files, f"stage {st.id} missing code_files")
+            for rel in st.code_files:
+                self.assertTrue((dag.REPO / rel).is_file(), f"missing {rel} for stage {st.id}")
+
+    def test_run_incremental_shares_stage_specs_with_dag(self):
+        import run_incremental as inc
+        steps = inc.build_steps()
+        sids = [s.sid for s in steps]
+        for expected in ("1", "1b", "3a", "2", "3", "4", "5", "7", "9", "8", "10"):
+            self.assertIn(expected, sids)
+        by_sid = {s.sid: s for s in steps}
+        self.assertEqual(by_sid["9"].code, dag.stage_code_files("content_review"))
+        self.assertEqual(by_sid["7"].code, dag.stage_code_files("tex"))
+        self.assertEqual(by_sid["4"].code, dag.stage_code_files("figures"))
+
+        audio_steps = inc.build_steps(audio_only=True)
+        self.assertEqual([s.sid for s in audio_steps], ["2", "5", "7", "9", "8", "10"])
+
+        no_rev = inc.build_steps(content_review=False)
+        self.assertNotIn("9", [s.sid for s in no_rev])
+
+    def test_pipeline_dag_incremental_plan_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "1.mp4").write_bytes(b"fake-video")
+            rc = dag.main([str(p), "1.mp4", "--incremental", "--audio-only", "--plan"])
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,383 @@
+# -*- coding: utf-8 -*-
+"""讲义任务管理路由（队列 + 内存兼容）与 SSE 实时事件流（/api/jobs/{id}/stream）。"""
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from pathlib import Path
+
+from app import pipeline
+from app import store as storemod
+from app.utils import is_media_file
+
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted", "done", "error"})
+
+
+def _write_sse(handler, event: str, data: dict, event_id: int | None = None) -> bool:
+    """写一条标准 SSE 消息；对端断开返回 False。"""
+    lines = []
+    if event_id is not None:
+        lines.append(f"id: {event_id}")
+    lines.append(f"event: {event}")
+    lines.append("data: " + json.dumps(data, ensure_ascii=False))
+    payload = ("\n".join(lines) + "\n\n").encode("utf-8")
+    try:
+        handler.wfile.write(payload)
+        handler.wfile.flush()
+        return True
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+        return False
+
+
+def _write_sse_comment(handler, text: str = "keepalive") -> bool:
+    try:
+        handler.wfile.write(f": {text}\n\n".encode("utf-8"))
+        handler.wfile.flush()
+        return True
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+        return False
+
+
+def _start_sse(handler) -> None:
+    handler.close_connection = True
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+
+
+def _parse_after(handler, q: dict) -> int:
+    raw = q.get("after") or handler.headers.get("Last-Event-ID") or "0"
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _parse_timeout(q: dict) -> float:
+    raw = q.get("timeout") or "25"
+    try:
+        val = float(raw)
+    except ValueError:
+        val = 25.0
+    return max(0.2, min(val, 60.0))
+
+
+def _stream_queue_job(srv, handler, username: str, jid: str, q: dict) -> None:
+    """通过 SSE 推送持久化队列任务的状态与增量事件。"""
+    after = _parse_after(handler, q)
+    max_wait = _parse_timeout(q)
+    _start_sse(handler)
+
+    deadline = time.monotonic() + max_wait
+    last_sig = None
+    last_beat = time.monotonic()
+
+    while True:
+        conn = srv._qconn()
+        try:
+            row = storemod.get_job(conn, username, jid)
+            if row is None:
+                _write_sse(handler, "error", {"error": "任务不存在"})
+                return
+            evs, nxt = storemod.events_after(conn, username, jid, after)
+            stages = storemod.stages_of(conn, jid, row["attempt"])
+        finally:
+            conn.close()
+
+        snap = srv._queue_view(row, full=True)
+        snap["stages"] = stages
+        snap["events"] = evs
+        snap["next"] = nxt
+        sig = (snap.get("status"), snap.get("progress"), snap.get("stage"), nxt)
+
+        if sig != last_sig or evs:
+            if not _write_sse(handler, "state", snap, event_id=nxt):
+                return
+            last_sig = sig
+            after = nxt
+            last_beat = time.monotonic()
+
+        if snap.get("status") in TERMINAL_STATUSES:
+            _write_sse(handler, "done", {"status": snap.get("status"), "next": nxt}, event_id=nxt)
+            return
+
+        now = time.monotonic()
+        if now >= deadline:
+            _write_sse(handler, "timeout", {"next": after}, event_id=after)
+            return
+        if now - last_beat >= 10.0:
+            if not _write_sse_comment(handler):
+                return
+            last_beat = now
+        time.sleep(0.35)
+
+
+def _stream_memory_job(srv, handler, job, q: dict) -> None:
+    """通过 SSE 推送旧版内存 JobManager 任务的状态与增量事件。"""
+    after = _parse_after(handler, q)
+    max_wait = _parse_timeout(q)
+    _start_sse(handler)
+
+    deadline = time.monotonic() + max_wait
+    last_sig = None
+    last_beat = time.monotonic()
+
+    while True:
+        evs, nxt = job.events_after(after)
+        snap = job.to_dict()
+        snap["events"] = evs
+        snap["next"] = nxt
+        sig = (snap.get("status"), snap.get("progress"), snap.get("stage"), nxt)
+
+        if sig != last_sig or evs:
+            if not _write_sse(handler, "state", snap, event_id=nxt):
+                return
+            last_sig = sig
+            after = nxt
+            last_beat = time.monotonic()
+
+        if snap.get("status") in TERMINAL_STATUSES:
+            _write_sse(handler, "done", {"status": snap.get("status"), "next": nxt}, event_id=nxt)
+            return
+
+        now = time.monotonic()
+        if now >= deadline:
+            _write_sse(handler, "timeout", {"next": after}, event_id=after)
+            return
+        if now - last_beat >= 10.0:
+            if not _write_sse_comment(handler):
+                return
+            last_beat = now
+        time.sleep(0.35)
+
+
+def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
+             username: str, local_client: bool) -> bool:
+    if path == "/api/jobs":
+        if method == "GET":
+            jobs = srv.MGR.list()
+            if srv._queue_enabled():
+                conn = srv._qconn()
+                try:
+                    rows = storemod.list_jobs(conn, username)
+                finally:
+                    conn.close()
+                jobs += [srv._queue_view(r, full=False) for r in rows]
+                jobs.sort(key=lambda j: j.get("created") or 0, reverse=True)
+            handler._json({"jobs": jobs})
+            return True
+
+        if method == "POST":
+            body = handler._body()
+            media = (body.get("path") or "").strip()
+            if not media:
+                handler._json({"error": "缺少视频路径"}, 400)
+                return True
+            media = str(srv.cfgmod.project_path(media))
+            if not Path(media).is_file():
+                handler._json({"error": f"文件不存在: {media}"}, 400)
+                return True
+            if not is_media_file(media):
+                handler._json({"error": "不是支持的音视频格式"}, 400)
+                return True
+            mode = body.get("mode") or "summary"
+            if mode not in ("summary", "notes"):
+                handler._json({"error": f"未知任务类型: {mode}"}, 400)
+                return True
+            audio_only = mode == "summary" or body.get("input_source") == "audio"
+            ok, why = pipeline.available()
+            if not ok:
+                handler._json({"error": why}, 400)
+                return True
+            backend = body.get("backend") or srv.cfgmod.default_backend(cfg)
+            if backend not in ("local", "api"):
+                handler._json({"error": f"未知后端: {backend}"}, 400)
+                return True
+
+            from app import vault as vaultmod
+            req_course = (body.get("course") or "").strip()
+            work_dir = ""
+            detected = vaultmod.detect_vault_lecture_dir(Path(media))
+            if detected is not None:
+                vdir, vcname, _vno = detected
+                work_dir = str(vdir)
+                if not req_course:
+                    req_course = vcname
+            elif req_course:
+                try:
+                    ldir, cname, no = vaultmod.allocate_lecture_dir(req_course)
+                    ext = Path(media).suffix.lower() or ".mp4"
+                    dest_media = ldir / f"{no}{ext}"
+                    shutil.copy2(media, dest_media)
+                    media = str(dest_media)
+                    work_dir = str(ldir)
+                    req_course = cname
+                except (OSError, ValueError) as e:
+                    handler._json({"error": f"分配课程目录失败: {e}"}, 400)
+                    return True
+
+            title = body.get("title") or (
+                f"{req_course} · 第 {Path(work_dir).name} 讲"
+                if work_dir and Path(work_dir).name.isdigit() and req_course
+                else Path(media).stem
+            )
+            params = {
+                "mode": mode,
+                "backend": backend,
+                "summarize": bool(body.get("summarize")),
+                "language": body.get("language") or "auto",
+                "style": body.get("style") or "course",
+                "title": title,
+                "category": (body.get("category") or req_course).strip(),
+                "course": req_course,
+                "work_dir": srv.cfgmod.project_reference(work_dir),
+                "extra_request": (body.get("extra_request") or "").strip(),
+            }
+            if audio_only:
+                params = storemod.audio_notes_params(params)
+
+            if srv._queue_enabled():
+                conn = srv._qconn()
+                try:
+                    media_ref = srv.cfgmod.project_reference(media)
+                    up = storemod.register_upload(
+                        conn, username, Path(media).name, media_ref,
+                        Path(media).stat().st_size,
+                    )
+                    jid, how = storemod.create_job(
+                        conn, username, media_ref, params, upload_id=up,
+                        idem_key=handler.headers.get("Idempotency-Key"),
+                        title=params["title"],
+                    )
+                    row = storemod.get_job(conn, username, jid)
+                finally:
+                    conn.close()
+                if how == "exists":
+                    handler._json({"job": srv._queue_view(row), "idempotent": True})
+                    return True
+                handler._json({"job": srv._queue_view(row)}, 202)
+                return True
+
+            job = srv.MGR.create(media, params)
+            handler._json({"job": job.to_dict()})
+            return True
+
+    m = srv._match_job(path)
+    if not m:
+        return False
+
+    jid, action = m
+    if srv._queue_enabled():
+        conn = srv._qconn()
+        try:
+            qrow = storemod.get_job(conn, username, jid)
+        finally:
+            conn.close()
+        if qrow is not None:
+            if action == "stream" and method == "GET":
+                _stream_queue_job(srv, handler, username, jid, q)
+                return True
+            if srv._queue_route(handler, qrow, action, method, q):
+                return True
+            return False
+        if srv.MGR is None:
+            handler._json({"error": "任务不存在"}, 404)
+            return True
+
+    job = srv.MGR.get(jid) if srv.MGR is not None else None
+    if not job:
+        handler._json({"error": "任务不存在"}, 404)
+        return True
+
+    if action == "stream" and method == "GET":
+        _stream_memory_job(srv, handler, job, q)
+        return True
+
+    if action == "" and method == "GET":
+        after = int(q.get("after", "0") or 0)
+        evs, nxt = job.events_after(after)
+        d = job.to_dict()
+        if job.params.get("mode") == "notes":
+            try:
+                d["review"] = pipeline.read_review(
+                    job.lecture_work_dir() if hasattr(job, "lecture_work_dir")
+                    else job.out_dir / "work"
+                )
+            except Exception:
+                d["review"] = {
+                    "state": "unreadable", "label": "校验报告不可读",
+                    "has_json": False, "has_markdown": False,
+                    "blocking": False, "errors": 0, "attempts": 0,
+                }
+        d["events"] = evs
+        d["next"] = nxt
+        handler._json(d)
+        return True
+
+    if action == "resume" and method == "POST":
+        body = handler._body()
+        patch = {k: body[k] for k in ("language", "style", "extra_request") if k in body}
+        ok = srv.MGR.resume(jid, patch or None)
+        handler._json({"ok": ok})
+        return True
+
+    if method == "POST" and action in ("cancel", "resume", "delete"):
+        ok = getattr(srv.MGR, action)(jid)
+        handler._json({"ok": ok})
+        return True
+
+    if action == "meta" and method == "POST":
+        body = handler._body()
+        j2 = srv.MGR.set_meta(jid, body.get("title"), body.get("category"))
+        if not j2:
+            handler._json({"error": "任务不存在"}, 404)
+            return True
+        handler._json({"job": j2.to_dict(brief=True)})
+        return True
+
+    if action == "result" and method == "GET":
+        name = q.get("name", "summary.md")
+        if name not in srv.SAFE_RESULT_FILES:
+            handler._json({"error": "非法文件名"}, 400)
+            return True
+        f = job.result_path(name)
+        if f is None or not f.is_file():
+            handler._json({"error": "文件尚未生成"}, 404)
+            return True
+        handler._json({"name": name, "content": f.read_text(encoding="utf-8", errors="replace")})
+        return True
+
+    if action == "result-html" and method == "GET":
+        name = q.get("name", "summary.md")
+        if name not in srv.SAFE_RESULT_FILES:
+            handler._json({"error": "非法文件名"}, 400)
+            return True
+        f = job.result_path(name) or (job.out_dir / name)
+        if not f.exists():
+            handler._json({"error": "文件尚未生成"}, 404)
+            return True
+        if name in srv.REVIEW_TEXT_ONLY:
+            handler._json({"name": name, "content": f.read_text(encoding="utf-8", errors="replace")})
+            return True
+        from app.mdrender import render_md_to_html
+        html = render_md_to_html(f.read_text(encoding="utf-8", errors="replace"))
+        handler._json({"name": name, "html": html})
+        return True
+
+    if action == "file" and method == "GET":
+        name = q.get("name", "")
+        f = job.result_path(name)
+        if f is None:
+            handler._json({"error": "非法文件名"}, 400)
+            return True
+        if not f.exists():
+            handler._json({"error": "文件尚未生成"}, 404)
+            return True
+        handler._file(f, download_name=f"{job.title}_{name}")
+        return True
+
+    return False
