@@ -337,10 +337,15 @@ class CliBasicsTest(unittest.TestCase):
             self.assertFalse(rep["rewrite_allowed"])
 
     def test_unconfigured_endpoint_is_unavailable_but_writes_report(self):
+        from unittest import mock
         with Workdir() as wd:
             env_key = os.environ.pop("DEEPSEEK_API_KEY", None)
             try:
-                rc = run_cli(wd.path, "--api", "shared")
+                with mock.patch.object(
+                    CR.PGL, "resolve_endpoint",
+                    side_effect=CR.PGL.Unavailable("没有可用的审阅端点"),
+                ):
+                    rc = run_cli(wd.path, "--api", "shared")
             finally:
                 if env_key is not None:
                     os.environ["DEEPSEEK_API_KEY"] = env_key

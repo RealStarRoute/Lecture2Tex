@@ -129,7 +129,10 @@ ALL_STAGES: tuple[StageSpec, ...] = (
         "tex", "JSON to TeX", 7, ("refine",), 0.11, "api", ("notes.tex",),
         sid="7",
         code_files=(
+            "steps/figure_schema.py",
             "steps/06_json_to_tex/json_to_tex.py",
+            "steps/06_json_to_tex/figure_render.py",
+            "steps/06_json_to_tex/tex_preamble.py",
             "steps/06_json_to_tex/plan.py",
             "steps/06_json_to_tex/tex_clean.py",
             "steps/06_json_to_tex/figure_numbering.py",
@@ -143,6 +146,9 @@ ALL_STAGES: tuple[StageSpec, ...] = (
         code_files=(
             "steps/06b_content_review/content_review.py",
             "steps/06b_content_review/proofgrader_lite.py",
+            "steps/06b_content_review/pgl_prompts.py",
+            "steps/06b_content_review/pgl_adapter.py",
+            "steps/06b_content_review/pgl_errors.py",
             "steps/06b_content_review/local_patch.py",
         ),
     ),
