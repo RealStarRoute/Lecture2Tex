@@ -586,6 +586,72 @@ def _find_unnecessary_underlines(block: dict) -> list[dict]:
     return out
 
 
+_LEDGER_ENV_RE = re.compile(
+    r"\\begin\{(definition|theorem|lemma|proposition|corollary)\*?\}(?:\[([^\]]*)\])?"
+)
+_LEDGER_PREMISE_RE = re.compile(r"(?:设|记|令|定义|约定|假设)[^。；\n]{2,80}\$[^$\n]{1,60}\$")
+
+
+def build_symbol_ledger(scan: dict, before_line: int, *,
+                        max_entries: int = 12, max_chars: int = 1200) -> str:
+    """从全文前序行（``body_start <= line < before_line``）抽取已定义的定理/定义与核心符号前提，
+    作为只读跨块上下文注入 ⑥b 评审块，减少跨块引用导致的误报与 pending 噪音。"""
+    lines = scan.get("lines") or []
+    body_start = int(scan.get("body_start") or 1)
+    limit = min(len(lines), max(0, int(before_line) - 1))
+    if limit < body_start:
+        return ""
+
+    entries: list[str] = []
+    seen: set[str] = set()
+    i = body_start
+    while i <= limit:
+        raw = lines[i - 1].strip()
+        m = _LEDGER_ENV_RE.search(raw)
+        if m:
+            env, title = m.group(1), (m.group(2) or "").strip()
+            snippet_parts: list[str] = []
+            for k in range(i + 1, min(limit + 1, i + 4)):
+                nxt = lines[k - 1].strip()
+                if not nxt or nxt.startswith(r"\end{"):
+                    break
+                if nxt.startswith(r"\begin{"):
+                    continue
+                snippet_parts.append(nxt)
+                if len(" ".join(snippet_parts)) >= 90:
+                    break
+            body = re.sub(r"\\tsmarkcopy\{[^}]*\}\{([^}]*)\}", r"\1", " ".join(snippet_parts))
+            body = " ".join(body.split())[:110]
+            label = f"{env}·{title}" if title else env
+            entry = f"- L{i} [{label}] {body}" if body else f"- L{i} [{label}]"
+            if entry not in seen:
+                seen.add(entry)
+                entries.append(entry)
+        else:
+            clean = re.sub(r"\\tsmarkcopy\{[^}]*\}\{([^}]*)\}", r"\1", raw)
+            mp = _LEDGER_PREMISE_RE.search(clean)
+            if mp:
+                frag = " ".join(mp.group(0).split())[:100]
+                entry = f"- L{i} [记号/前提] {frag}"
+                if entry not in seen:
+                    seen.add(entry)
+                    entries.append(entry)
+        i += 1
+
+    if not entries:
+        return ""
+    # 优先保留最近的 max_entries 条，保证紧邻前文的前提不被挤掉
+    picked = entries[-max_entries:]
+    out: list[str] = []
+    used = 0
+    for item in picked:
+        if used + len(item) + 1 > max_chars:
+            break
+        out.append(item)
+        used += len(item) + 1
+    return "\n".join(out)
+
+
 def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                reference=None, rubric=None, progress=None,
                blocks: list[dict] | None = None) -> dict:
@@ -618,8 +684,9 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     def _eval_one(pair: tuple[int, dict]):
         i, block = pair
         evidence = attach_evidence(block, index)
+        ctx_ledger = build_symbol_ledger(scan, block["lines"][0]["line"]) if block.get("lines") else ""
         payload = {"title": block["title"], "lines": block["lines"],
-                   "evidence": evidence}
+                   "evidence": evidence, "context": ctx_ledger}
         try:
             res = PGL.review(payload, complete=complete,
                              workflow=cfg["workflow"], runs=cfg["runs"],

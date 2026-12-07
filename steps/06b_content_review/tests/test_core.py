@@ -1023,3 +1023,37 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         self.assertIsNotNone(hit2, why2)
         hit3, _ = PGL._match_evidence({"src": "ocr:B01L01", "t": "10:00"}, block["evidence"])
         self.assertIsNone(hit3)
+
+    def test_symbol_ledger_extracted_and_injected_as_readonly_context(self):
+        """跨块符号与定理账本应只提取 before_line 之前的定义/定理并注入评审提示。"""
+        import tempfile
+        import content_review as CR
+        tex = (
+            "\\documentclass{ctexart}\n\\begin{document}\n"
+            "\\section{第一节}\n"
+            "\\begin{theorem}[Cauchy 准则]\n"
+            "实数列收敛当且仅当它是柯西列。\n"
+            "\\end{theorem}\n"
+            "设 $f(x)$ 是首一不可约多项式，且 $\\deg f = n$。\n"
+            "\\section{第二节}\n"
+            "后续推导用到 $f(x)$。\n"
+            "\\end{document}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "notes.tex"
+            p.write_text(tex, encoding="utf-8")
+            scan = CR.scan_notes(p)
+            ledger = CR.build_symbol_ledger(scan, before_line=9)
+            self.assertIn("theorem·Cauchy 准则", ledger)
+            self.assertIn("\\deg f = n", ledger)
+            self.assertNotIn("后续推导", ledger)
+            seen = {}
+
+            def cap_complete(msgs):
+                seen["user"] = msgs[-1]["content"]
+                return json.dumps({"score": 7, "findings": [], "summary": "ok"})
+
+            PGL.review({"title": "第二节", "lines": [{"line": 9, "text": "后续推导用到 $f(x)$。"}],
+                        "context": ledger}, complete=cap_complete, workflow="single")
+            self.assertIn("前文已定义符号与定理摘要", seen["user"])
+            self.assertIn("Cauchy 准则", seen["user"])

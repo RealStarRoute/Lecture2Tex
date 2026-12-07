@@ -618,7 +618,7 @@ score 只表示整体印象：7 = 这段推导找不到可确认的问题；4 = 
 
 JUDGE_USER = """【片段位置】{where}
 【就近标题】{title}
-
+{context}
 【讲义原文（每行前的数字是原文件真实行号）】
 {body}
 {evidence}
@@ -768,6 +768,14 @@ def _evidence_text(block: dict) -> str:
                                     str(ev.get("kind") or "")) if x)
         rows.append("- %s：%s" % (head or "证据", str(ev.get("text") or "")[:240]))
     return "\n【板书/讲解证据】\n" + "\n".join(rows)
+
+
+def _context_text(block: dict) -> str:
+    ctx = str(block.get("context") or "").strip()
+    if not ctx:
+        return ""
+    return ("\n【前文已定义符号与定理摘要（只读上下文，不在此处报错，用于核对跨块前提与记号）】\n"
+            + ctx[:1500] + "\n")
 
 
 def _reference_text(reference, rubric) -> str:
@@ -1031,6 +1039,7 @@ def build_focus_messages(block: dict, clues: list[dict], *,
         "【片段位置】原文件第 %d–%d 行（共 %d 行）"
         % (block["lines"][0]["line"], block["lines"][-1]["line"], len(block["lines"])),
         "【就近标题】%s" % (block.get("title") or "（无）"),
+        _context_text(block).strip(),
         "",
         "【讲义原文（每行前的数字是原文件真实行号）】",
         rows,
@@ -1590,6 +1599,7 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
 
     blk = normalize_block(block)
     body = _body_text(blk)
+    ctx_text = _context_text(blk)
     ev_text = _evidence_text(blk)
     ref_text = _reference_text(reference, rubric)
     where, title = _where(blk), blk["title"] or "（无）"
@@ -1624,14 +1634,14 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
     if status != "not_run":
         if workflow == "single":
             _judge("judge-1", user=_fill(
-                JUDGE_USER, where=where, title=title, body=body,
+                JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
                 evidence=ev_text, reference=ref_text, steps=""), independent=False,
                 stage="judge")
 
         elif workflow == "repeat-and-aggregate":
             for i in range(1, runs + 1):
                 _judge("judge-%d" % i, user=_fill(
-                    JUDGE_USER, where=where, title=title, body=body,
+                    JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
                     evidence=ev_text, reference=ref_text,
                     steps=""), independent=True, stage="judge")
 
@@ -1678,13 +1688,13 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                 notes.append("推导步骤分解失败：评审仍按原文进行，但少了一层对照")
             for i in range(1, runs + 1):
                 _judge("judge-%d" % i, user=_fill(
-                    JUDGE_USER, where=where, title=title, body=body,
+                    JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
                     evidence=ev_text, reference=ref_text, steps=steps_text),
                     independent=True, stage="judge")
 
         else:  # reflect-and-revise：终审（FINAL）是唯一正式判定，初审只留 trace
             initial = _judge("initial", user=_fill(
-                JUDGE_USER, where=where, title=title, body=body,
+                JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
                 evidence=ev_text, reference=ref_text, steps=""),
                 independent=False, stage="judge", official=False)
             if initial is not None:
