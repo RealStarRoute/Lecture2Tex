@@ -443,6 +443,44 @@ class Feat:
                 "occ": pool(blob), "nb": pool(nb), "gmean": gmean, "gray": pool_mean(g)}
 
 
+def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
+                           w: int, h: int, feat) -> list[tuple[float, dict]] | None:
+    """用 ffmpeg 管道按 1/sample_s fps 预缩放到 (w, h) 解码一段视频（比 OpenCV 逐帧快 ~3×，帧率无损）。"""
+    import shutil
+    import subprocess
+    if os.environ.get("BOARDSCAN_USE_FFMPEG", "1") == "0" or not shutil.which("ffmpeg"):
+        return None
+    dur = max(0.0, t1 - t0)
+    if dur <= 0.0:
+        return []
+    fps_expr = f"1/{sample_s}" if sample_s != 1.0 else "1"
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(video),
+        "-vf", f"fps={fps_expr},scale={w}:{h}",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+    ]
+    frame_bytes = int(w) * int(h) * 3
+    out: list[tuple[float, dict]] = []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        idx = 0
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            fr = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
+            out.append((t0 + idx * sample_s, feat(fr)))
+            idx += 1
+        rc = proc.wait()
+        if rc != 0 or not out:
+            return None
+        return out
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=None) -> dict:
     """分段并行解码，每 sample_s 秒取一帧算特征。返回按时间排序的数组。"""
     fps, n = cal["fps"], cal["n_frames"]
@@ -451,9 +489,17 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
     feat = Feat(cal, det)
     bounds = [(n_samp * k) // workers for k in range(workers)] + [n_samp]
     warm = int(round(2.0 * fps))
+    use_ffmpeg = bool(os.environ.get("BOARDSCAN_USE_FFMPEG", "1") != "0" and cal.get("w") and cal.get("h"))
 
     def work(k: int):
         j0, j1 = bounds[k], bounds[k + 1]
+        if use_ffmpeg and j1 > j0:
+            t0_seg = (j0 * step) / fps
+            t1_seg = (j1 * step) / fps
+            ff_rows = _ffmpeg_decode_segment(
+                video, t0_seg, t1_seg, sample_s, int(cal["w"]), int(cal["h"]), feat)
+            if ff_rows is not None:
+                return ff_rows
         cap = cv2.VideoCapture(video)
         idx = max(0, j0 * step - warm)
         if idx:

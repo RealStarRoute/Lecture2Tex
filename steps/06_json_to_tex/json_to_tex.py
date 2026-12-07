@@ -1876,7 +1876,7 @@ def _fallback_section_tex(seg: dict, verify: bool = True) -> str:
             b = {**b, "text": cleaned}
         body = _fuse_block_tex(b, verify_formulas=verify)
         if body:
-            parts.append(body)
+            parts.append(strip_emphasis_underlines(body))
     if len(parts) == 1:
         parts.append(r"\textit{\small\color{gray}（本节没有可排的内容）}")
     return "\n\n".join(parts)
