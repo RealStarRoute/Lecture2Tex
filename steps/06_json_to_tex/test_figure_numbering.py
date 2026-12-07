@@ -55,6 +55,20 @@ class FigureNumberingTest(unittest.TestCase):
         fixed = fn.renumber_and_sync_figures(src)
         self.assertIn("如图 99 所示", fixed)
 
+    def test_syncs_post_figure_ref_tikz_and_adds_label(self):
+        src = "\n".join([
+            r"\section{刚体进动}",
+            r"\begin{center}",
+            r"\resizebox{.62\linewidth}{!}{\begin{tikzpicture}\end{tikzpicture}}",
+            r"\\[2pt]{\small\textbf{图 8}\quad 陀螺示意图}",
+            r"\end{center}",
+            r"由图 5 可见，进动方向垂直于角动量。",
+        ])
+        fixed = fn.renumber_and_sync_figures(src)
+        self.assertIn(r"\label{fig:1}", fixed)
+        self.assertIn("由图 1 可见", fixed)
+        self.assertEqual(fn.audit_figures(fixed)["adjacent_mismatches"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

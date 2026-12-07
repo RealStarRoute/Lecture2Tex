@@ -15,52 +15,67 @@ from __future__ import annotations
 import re
 
 _FIG_CAP_RE = re.compile(r"(\{\\small\\textbf\{图\s*)(\d+)(\}\\quad)")
-_ADJ_REF_RE = re.compile(r"(如图|见图)(\s*)(\d+)")
-_STOP_RE = re.compile(
+_ADJ_REF_RE = re.compile(r"(如图|见图|由图|从图|在图|结合图|参考图|对照图)(\s*)(\d+)")
+_POST_REF_RE = re.compile(r"(由图|从图|在图|结合图|对照图)(\s*)(\d+)")
+_STOP_UP_RE = re.compile(
     r"^\s*(?:\\(?:sub)*section\b|\\end\{center\}|\\end\{document\}|\\begin\{document\})"
+)
+_STOP_DOWN_RE = re.compile(
+    r"^\s*(?:\\(?:sub)*section\b|\\begin\{center\}|\\end\{document\}|\\paragraph\{本节小结\})"
 )
 
 
-def _find_figure_blocks(lines: list[str]) -> list[tuple[int, int, int]]:
-    """返回 [(block_start_idx, cap_line_idx, current_num), ...]。"""
-    blocks: list[tuple[int, int, int]] = []
+def _find_figure_blocks(lines: list[str]) -> list[tuple[int, int, int, int]]:
+    """返回 [(block_start_idx, cap_line_idx, block_end_idx, current_num), ...]。"""
+    blocks: list[tuple[int, int, int, int]] = []
     in_center = -1
     has_img = False
+    cap_hit: tuple[int, int] | None = None
     for idx, ln in enumerate(lines):
         s = ln.strip()
         if s == r"\begin{center}":
             in_center = idx
             has_img = False
+            cap_hit = None
         elif in_center >= 0:
-            if r"\includegraphics" in ln:
+            if r"\includegraphics" in ln or r"\resizebox" in ln:
                 has_img = True
             m = _FIG_CAP_RE.search(ln)
             if has_img and m:
-                blocks.append((in_center, idx, int(m.group(2))))
+                cap_hit = (idx, int(m.group(2)))
             if s == r"\end{center}":
+                if cap_hit is not None:
+                    blocks.append((in_center, cap_hit[0], idx, cap_hit[1]))
                 in_center = -1
                 has_img = False
+                cap_hit = None
     return blocks
 
 
 def renumber_and_sync_figures(src: str) -> str:
-    """按文档出现顺序重编图号，并同步修正紧邻前文中的「如图 X / 见图 X」。"""
+    """按文档出现顺序重编图号、注入 ``\\label{fig:K}`` 锚点，并同步紧邻前/后文中的「如图/见图/由图 X」。"""
     lines = src.split("\n")
     blocks = _find_figure_blocks(lines)
     if not blocks:
         return src
 
-    for new_num, (start_idx, cap_idx, _old_num) in enumerate(blocks, 1):
-        lines[cap_idx] = _FIG_CAP_RE.sub(
+    for new_num, (start_idx, cap_idx, end_idx, _old_num) in enumerate(blocks, 1):
+        cap_ln = _FIG_CAP_RE.sub(
             lambda m, k=new_num: f"{m.group(1)}{k}{m.group(3)}",
             lines[cap_idx],
             count=1,
         )
-        # 向上回溯最多 3 行非空正文，同步紧邻的「如图 M / 见图 M」
+        # 注入稳定的 \label{fig:K} 锚点（避免重复注入）
+        cap_ln = re.sub(r"\\label\{fig:\d+\}", "", cap_ln)
+        if r"\label{fig:" not in cap_ln:
+            cap_ln = cap_ln.rstrip() + f"\\label{{fig:{new_num}}}"
+        lines[cap_idx] = cap_ln
+
+        # 向上回溯最多 3 行非空正文，同步紧邻的「如图/见图/由图 M」
         seen_nonempty = 0
         for j in range(start_idx - 1, -1, -1):
             ln = lines[j]
-            if _STOP_RE.match(ln):
+            if _STOP_UP_RE.match(ln):
                 break
             if not ln.strip():
                 continue
@@ -73,22 +88,39 @@ def renumber_and_sync_figures(src: str) -> str:
             if seen_nonempty >= 3:
                 break
 
+        # 向下扫描最多 2 行非空正文（图后紧跟的「由图/从图/在图 M 可见」），不跨节/不抢占下一张图的前导句
+        seen_down = 0
+        for j in range(end_idx + 1, len(lines)):
+            ln = lines[j]
+            if _STOP_DOWN_RE.match(ln):
+                break
+            if not ln.strip():
+                continue
+            seen_down += 1
+            if _POST_REF_RE.search(ln):
+                lines[j] = _POST_REF_RE.sub(
+                    lambda m, k=new_num: f"{m.group(1)}{m.group(2)}{k}",
+                    ln,
+                )
+            if seen_down >= 2:
+                break
+
     return "\n".join(lines)
 
 
 def audit_figures(src: str) -> dict:
-    """检查文档中插图编号是否严格 1..N 递增，以及紧邻前文引用是否与图号一致。"""
+    """检查文档中插图编号是否严格 1..N 递增，以及紧邻前/后文引用是否与图号一致。"""
     lines = src.split("\n")
     blocks = _find_figure_blocks(lines)
-    nums = [n for _, _, n in blocks]
+    nums = [n for _, _, _, n in blocks]
     order_broken = nums != list(range(1, len(nums) + 1))
 
     mismatches: list[dict] = []
-    for start_idx, cap_idx, fig_num in blocks:
+    for start_idx, cap_idx, end_idx, fig_num in blocks:
         seen_nonempty = 0
         for j in range(start_idx - 1, -1, -1):
             ln = lines[j]
-            if _STOP_RE.match(ln):
+            if _STOP_UP_RE.match(ln):
                 break
             if not ln.strip():
                 continue
@@ -103,6 +135,25 @@ def audit_figures(src: str) -> dict:
                         "cap_line": cap_idx + 1,
                     })
             if seen_nonempty >= 3:
+                break
+        seen_down = 0
+        for j in range(end_idx + 1, len(lines)):
+            ln = lines[j]
+            if _STOP_DOWN_RE.match(ln):
+                break
+            if not ln.strip():
+                continue
+            seen_down += 1
+            for m in _POST_REF_RE.finditer(ln):
+                ref_num = int(m.group(3))
+                if ref_num != fig_num:
+                    mismatches.append({
+                        "line": j + 1,
+                        "ref": m.group(0),
+                        "expected_fig": fig_num,
+                        "cap_line": cap_idx + 1,
+                    })
+            if seen_down >= 2:
                 break
 
     return {
