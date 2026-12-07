@@ -142,6 +142,45 @@ class RoutesAndSseTest(unittest.TestCase):
         self.assertIn("state", names)
         self.assertEqual(names[-1], "timeout")
 
+    def test_sse_connection_cap_returns_503_and_releases(self):
+        from app.routes import jobs_routes
+
+        media = Path(self.td.name) / "cap.mp4"
+        media.write_bytes(b"fake-media")
+        conn = server._qconn()
+        try:
+            jid, _ = storemod.create_job(
+                conn, "sse_user", str(media), {"mode": "notes", "backend": "local"},
+                title="SSE 限流测试",
+            )
+        finally:
+            conn.close()
+
+        orig_max = jobs_routes.MAX_SSE_CONNS
+        orig_active = jobs_routes._SSE_ACTIVE
+        try:
+            jobs_routes.MAX_SSE_CONNS = 1
+            jobs_routes._SSE_ACTIVE = 1
+            st, ct, body = self._req("GET", f"/api/jobs/{jid}/stream?after=0&timeout=0.3")
+            self.assertEqual(st, 503)
+            self.assertIn("application/json", ct)
+            self.assertIn("上限", body)
+            # 释放槽位后可恢复正常流式推送
+            jobs_routes._SSE_ACTIVE = 0
+            st2, _, _ = self._req("GET", f"/api/jobs/{jid}/stream?after=0&timeout=0.3")
+            self.assertEqual(st2, 200)
+            self.assertEqual(jobs_routes._SSE_ACTIVE, 0)
+        finally:
+            jobs_routes.MAX_SSE_CONNS = orig_max
+            jobs_routes._SSE_ACTIVE = orig_active
+            conn2 = server._qconn()
+            try:
+                claimed = storemod.claim_next(conn2, "sse-cap-cleanup")
+                if claimed is not None:
+                    storemod.finish(conn2, claimed["id"], claimed["attempt"], "sse-cap-cleanup", "cancelled")
+            finally:
+                conn2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -12,6 +14,34 @@ from app import store as storemod
 from app.utils import is_media_file
 
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted", "done", "error"})
+MAX_SSE_CONNS = max(1, int(os.environ.get("LECTURE_SSE_MAX_CONNS", "16")))
+_SSE_LOCK = threading.Lock()
+_SSE_ACTIVE = 0
+
+
+def _try_acquire_sse() -> bool:
+    global _SSE_ACTIVE
+    with _SSE_LOCK:
+        if _SSE_ACTIVE >= MAX_SSE_CONNS:
+            return False
+        _SSE_ACTIVE += 1
+        return True
+
+
+def _release_sse() -> None:
+    global _SSE_ACTIVE
+    with _SSE_LOCK:
+        _SSE_ACTIVE = max(0, _SSE_ACTIVE - 1)
+
+
+def _reject_sse_busy(handler) -> None:
+    body = json.dumps({"error": "SSE 实时连接数已达上限，请回退轮询"}, ensure_ascii=False).encode("utf-8")
+    handler.send_response(503)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Retry-After", "2")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
 
 
 def _write_sse(handler, event: str, data: dict, event_id: int | None = None) -> bool:
@@ -68,6 +98,16 @@ def _parse_timeout(q: dict) -> float:
 
 def _stream_queue_job(srv, handler, username: str, jid: str, q: dict) -> None:
     """通过 SSE 推送持久化队列任务的状态与增量事件。"""
+    if not _try_acquire_sse():
+        _reject_sse_busy(handler)
+        return
+    try:
+        _stream_queue_job_inner(srv, handler, username, jid, q)
+    finally:
+        _release_sse()
+
+
+def _stream_queue_job_inner(srv, handler, username: str, jid: str, q: dict) -> None:
     after = _parse_after(handler, q)
     max_wait = _parse_timeout(q)
     _start_sse(handler)
@@ -118,6 +158,16 @@ def _stream_queue_job(srv, handler, username: str, jid: str, q: dict) -> None:
 
 def _stream_memory_job(srv, handler, job, q: dict) -> None:
     """通过 SSE 推送旧版内存 JobManager 任务的状态与增量事件。"""
+    if not _try_acquire_sse():
+        _reject_sse_busy(handler)
+        return
+    try:
+        _stream_memory_job_inner(srv, handler, job, q)
+    finally:
+        _release_sse()
+
+
+def _stream_memory_job_inner(srv, handler, job, q: dict) -> None:
     after = _parse_after(handler, q)
     max_wait = _parse_timeout(q)
     _start_sse(handler)

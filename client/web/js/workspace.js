@@ -1,6 +1,6 @@
 
 const $=id=>document.getElementById(id);
-let CFG=null, SYS=null, JOBS=[], CUR=null, evNext=0, resCache={}, pollT=null, resView='render', curRes=null, jobFilter='';
+let CFG=null, SYS=null, JOBS=[], CUR=null, evNext=0, resCache={}, pollT=null, jobES=null, jobESId=null, resView='render', curRes=null, jobFilter='';
 let curJob=null;        // 当前任务的详情快照（内容校验卡与报告渲染要用它的 started/attempt）
 // 结果缓存的有效期：换任务/换 attempt（重试）/报告重新生成都要立刻失效，
 // 否则重试后的新报告会被上一次的旧内容顶掉，看起来像“没更新”
@@ -492,7 +492,50 @@ async function refreshJobs(){
   }catch(e){}
 }
 function updateMeta(){ /* 由 pollDetail 统一刷新，列表轮询不再重复请求 */ }
+function closeJobStream(){
+  if(jobES){
+    try{ jobES.close(); }catch(e){}
+    jobES=null; jobESId=null;
+  }
+}
+function isTerminalJob(j){
+  return ['done','error','succeeded','failed','cancelled','interrupted'].includes(j?.status||'');
+}
+function startJobStream(jobId){
+  if(!jobId || CUR!==jobId || typeof EventSource==='undefined'){
+    if(CUR===jobId) pollT=setTimeout(pollDetail,800);
+    return;
+  }
+  if(jobES && jobESId===jobId) return;
+  closeJobStream();
+  clearTimeout(pollT);
+  const url=`/api/jobs/${encodeURIComponent(jobId)}/stream?after=${evNext}`;
+  let es;
+  try{ es=new EventSource(url); }catch(e){ pollT=setTimeout(pollDetail,800); return; }
+  jobES=es; jobESId=jobId;
+  es.addEventListener('state', ev=>{
+    if(CUR!==jobId || jobES!==es) return;
+    try{
+      const j=JSON.parse(ev.data);
+      applyJobDetail(j, jobId);
+    }catch(e){}
+  });
+  es.addEventListener('done', ()=>{
+    if(jobES===es) closeJobStream();
+  });
+  es.addEventListener('timeout', ()=>{
+    if(jobES===es) closeJobStream();
+    if(CUR===jobId) startJobStream(jobId);
+  });
+  es.addEventListener('error', ()=>{
+    if(jobES===es) closeJobStream();
+    if(CUR===jobId) pollT=setTimeout(pollDetail,1200);
+  });
+}
+window.addEventListener('beforeunload', closeJobStream);
 function selectJob(id){
+  closeJobStream();
+  clearTimeout(pollT);
   CUR=id; evNext=0; resCache={}; resView='render'; curRes=null;
   resEpoch=''; reviewAutoEpoch='';       // 换任务：上一次的尝试指纹与报告都不再适用
   curJob=null; reviewLoadTk='';
@@ -517,6 +560,20 @@ async function pollDetail(){
   try{
     const j=await api(`/api/jobs/${jobId}?after=${evNext}`);
     if(CUR!==jobId) return;
+    applyJobDetail(j, jobId);
+    if(CUR===jobId && !isTerminalJob(j)){
+      if(typeof EventSource!=='undefined'){
+        startJobStream(jobId);
+      }else{
+        pollT=setTimeout(pollDetail,800);
+      }
+    }
+    return;
+  }catch(e){}
+  if(CUR===jobId) pollT=setTimeout(pollDetail,1200);
+}
+function applyJobDetail(j, jobId){
+  if(CUR!==jobId) return;
     for(const ev of j.events||[]){
       if(ev.type!=='live') continue;  // 运行日志不再展示，仅处理 ASR 实时状态
       const box=$('asrLive');
@@ -670,8 +727,6 @@ async function pollDetail(){
       .filter(([n,ok])=>ok&&n!=='transcript.json'&&n!=='audio.wav'&&
         n!=='content_review.json'&&n!=='content_review.md')
       .map(([n])=>`<a href="/api/jobs/${j.id}/file?name=${n}" download><button>⬇ ${n}</button></a>`).join('');
-  }catch(e){}
-  if(CUR===jobId) pollT=setTimeout(pollDetail,800);
 }
 function openResultFile(name){
   if(!CUR) return;
@@ -797,7 +852,7 @@ function confirmRespec(){
 }
 async function deleteJob(){
   if(!CUR||!confirm('删除任务及其所有输出文件？'))return;
-  try{await api(`/api/jobs/${CUR}/delete`,{method:'POST'});CUR=null;$('detail').style.display='none';refreshJobs();toast('已删除')}
+  try{await api(`/api/jobs/${CUR}/delete`,{method:'POST'});closeJobStream();clearTimeout(pollT);CUR=null;$('detail').style.display='none';refreshJobs();toast('已删除')}
   catch(e){toast(e.message,false)}
 }
 
