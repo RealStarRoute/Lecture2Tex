@@ -515,8 +515,13 @@ def _wsl_path(path: Path, prefix: list[str]) -> str:
         if "-d" not in prefix or prefix[2].casefold() != unc[0].casefold():
             raise PipelineError("讲义仓库、输入视频和输出目录必须能由同一个 WSL 发行版访问")
         return unc[1]
+    raw = str(path)
+    # 标准 Windows 盘符路径（含中文目录如「高等代数」及尚未落盘的 .usage_*.jsonl）
+    # 直接转为 /mnt/<drive>/...，避免 wslpath -a 因目标文件不存在或中文编码报错。
+    if len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in ("\\", "/"):
+        return f"/mnt/{raw[0].lower()}/{raw[3:].replace(chr(92), '/')}"
     try:
-        result = subprocess.run([*prefix, "wslpath", "-a", "-u", str(path)],
+        result = subprocess.run([*prefix, "wslpath", "-a", "-u", raw],
                                 capture_output=True, timeout=15, check=True)
         return result.stdout.decode("utf-8").rstrip("\r\n")
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
