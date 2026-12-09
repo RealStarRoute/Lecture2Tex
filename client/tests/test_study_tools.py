@@ -98,7 +98,6 @@ class StudyToolsTest(unittest.TestCase):
         cheatsheet.CHEATSHEET_DIR = self.root / "out_cs"
         pdf_tools.BOOKLET_DIR = self.root / "out_bk"
         pdf_tools.STYLED_DIR = self.root / "out_st"
-        lecture_alerts._CACHE.clear()
         self._p_root = patch.object(vault, "vault_root", return_value=self.root)
         self._p_root.start()
 
@@ -144,15 +143,26 @@ class StudyToolsTest(unittest.TestCase):
         self.assertIn("left=1.0cm,right=1.0cm", tex_print)
         self.assertIn(r"\linespread{0.93}", tex_print)
 
-    def test_asr_classroom_alerts_extraction(self):
-        alerts = lecture_alerts.extract_lecture_alerts(self.l1)
-        kinds = [a["kind"] for a in alerts]
-        self.assertIn("homework", kinds)
-        self.assertIn("exam", kinds)
-        self.assertIn("admin", kinds)
-        # 作业应排在最前
-        self.assertEqual(alerts[0]["kind"], "homework")
-        self.assertEqual(alerts[0]["time_str"], "1:00:05")
+    def test_asr_classroom_alerts_distill_and_cache(self):
+        cands = lecture_alerts.extract_candidate_snippets(self.l1)
+        self.assertGreaterEqual(len(cands), 2)
+        # 未精炼时不返回原始 ASR 噪音
+        self.assertIsNone(lecture_alerts.get_cached_alerts(self.l1))
+
+        fake_reply = json.dumps([
+            {"kind": "homework", "time_sec": 3605.0, "text": "本周作业：习题 3.2、3.5，下周三前交"},
+            {"kind": "exam", "time_sec": 185.0, "text": "期末重点：Hadamard 不等式证明"},
+        ], ensure_ascii=False)
+        with patch.object(lecture_alerts.summarize, "resolve_summary_llm", return_value={"model": "mock"}), \
+             patch.object(lecture_alerts.summarize, "_chat", return_value=fake_reply) as mock_chat:
+            alerts = lecture_alerts.distill_lecture_alerts(self.l1, lecture_title="第 1 讲")
+            self.assertEqual(len(alerts), 2)
+            self.assertEqual(alerts[0]["kind"], "homework")
+            self.assertEqual(alerts[0]["time_str"], "1:00:05")
+            # 二次读取命中磁盘缓存，不再调 LLM
+            cached = lecture_alerts.distill_lecture_alerts(self.l1, lecture_title="第 1 讲")
+            self.assertEqual(len(cached), 2)
+            self.assertEqual(mock_chat.call_count, 1)
 
     def test_cheatsheet_generation_and_pitfalls(self):
         lecs = vault.list_lectures()

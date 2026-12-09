@@ -9,14 +9,16 @@ const hubState = {
   globalSearchTimer: null,
 };
 
-function renderAlertsHtml(alerts) {
+function renderAlertsHtml(lectureId, alerts) {
   if (!alerts || !alerts.length) return '';
-  const row = (a) => `
-    <div class="alert-line alert-${esc(a.kind)}">
+  const row = (a) => {
+    const jumpUrl = `/reader.html?vault=${encodeURIComponent(lectureId)}&tab=notes&t=${Math.floor(a.time_sec || 0)}`;
+    return `<div class="alert-line alert-${esc(a.kind)}">
       <span class="alert-tag">${esc(a.icon)} ${esc(a.label)}</span>
-      <span class="alert-ts">${esc(a.time_str)}</span>
+      <a class="alert-ts" href="${esc(jumpUrl)}" title="点击跳到原视频对应时刻">${esc(a.time_str)}</a>
       <span class="alert-txt">${esc(a.text)}</span>
     </div>`;
+  };
   const top = alerts.slice(0, 2).map(row).join('');
   const rest = alerts.slice(2);
   if (!rest.length) {
@@ -65,6 +67,7 @@ export async function loadCoursesHub() {
         count + (l.has_pdf ? 1 : 0) + (l.has_full_pdf && l.has_audio_pdf ? 1 : 0), 0);
       const vidCount = g.lectures.filter(x => x.has_video).length;
       const cards = g.lectures.map(l => {
+        const readUrl = `/reader.html?vault=${encodeURIComponent(l.id)}&tab=${l.has_pdf ? 'pdf' : 'notes'}` + (l.has_audio_pdf && !l.has_full_pdf ? '&variant=audio' : '');
         const pdfUrl = `/api/vault/lectures/${encodeURIComponent(l.id)}/pdf` + (l.has_audio_pdf && !l.has_full_pdf ? '?variant=audio' : '');
         const csHash = `#/cheatsheet?course=${encodeURIComponent(g.id)}&lecture=${encodeURIComponent(l.id)}`;
         const badges = [
@@ -73,19 +76,21 @@ export async function loadCoursesHub() {
           l.n_boards ? `<span class="badge">${l.n_boards} 板</span>` : '',
           l.has_audio_pdf && !l.has_full_pdf ? '<span class="badge">仅语音</span>' : '',
         ].filter(Boolean).join(' ');
-        const alertsHtml = renderAlertsHtml(hubState.alertsMap[l.id]);
-        return `<article class="lec-card">
+        const alertsHtml = renderAlertsHtml(l.id, hubState.alertsMap[l.id]);
+        return `<article class="lec-card" data-lec-card="${esc(l.id)}">
           <div class="lec-card-top">
             <strong class="lec-title">${esc(l.title)}</strong>
             <div class="lec-badges">${badges}</div>
           </div>
           <div class="lec-actions">
-            ${l.has_pdf ? `<a class="btn-link primary" href="${esc(pdfUrl)}" target="_blank">📄 打开 PDF</a>` : '<span class="sub">尚未编译 PDF</span>'}
+            <a class="btn-link primary" href="${esc(readUrl)}" title="讲义与视频时间戳联动阅读">📖 联动阅读</a>
+            ${l.has_pdf ? `<a class="btn-link" href="${esc(pdfUrl)}" target="_blank">📄 PDF</a>` : ''}
             <button type="button" class="btn-sm" data-styled-lec="${esc(l.id)}" data-styled-mode="ipad" title="右侧留 33% 空白与手写辅助线，适合 GoodNotes/Notability 批注">✏️ iPad 留白版</button>
             <button type="button" class="btn-sm" data-styled-lec="${esc(l.id)}" data-styled-mode="print" title="紧凑窄边距省纸排版，打印费直降约 35%">🖨 打印省纸版</button>
+            <button type="button" class="btn-sm" data-distill-lec="${esc(l.id)}" title="用大模型纠错凝练本讲的作业/考试/答疑提醒">📌 提炼提醒</button>
             <a class="btn-link" href="${esc(csHash)}">📑 速查卡</a>
           </div>
-          ${alertsHtml}
+          <div class="lec-alerts-slot">${alertsHtml}</div>
         </article>`;
       }).join('');
 
@@ -193,6 +198,28 @@ async function triggerStyledPdf(btn) {
   }
 }
 
+async function triggerDistillAlerts(btn) {
+  const lid = btn.dataset.distillLec;
+  if (!lid) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ 提炼中…';
+  try {
+    const res = await apiPost('/api/tools/alerts/distill', { lecture_id: lid, force: true });
+    const alerts = res.alerts || [];
+    hubState.alertsMap[lid] = alerts;
+    const card = btn.closest('.lec-card');
+    const slot = card?.querySelector('.lec-alerts-slot');
+    if (slot) slot.innerHTML = renderAlertsHtml(lid, alerts);
+    showToast(alerts.length ? `已提炼 ${alerts.length} 条干净课堂提醒` : '本讲未检测到明确作业/考试/事务提醒');
+  } catch (err) {
+    showToast(`提炼失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
 export function bindCoursesHub() {
   const box = $('courseList');
   if (!box) return;
@@ -207,6 +234,12 @@ export function bindCoursesHub() {
     if (st) {
       e.preventDefault();
       triggerStyledPdf(st);
+      return;
+    }
+    const dl = e.target.closest('[data-distill-lec]');
+    if (dl) {
+      e.preventDefault();
+      triggerDistillAlerts(dl);
     }
   });
 }

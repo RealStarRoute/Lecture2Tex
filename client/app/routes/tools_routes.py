@@ -121,14 +121,54 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             handler._file(target)
             return True
 
-    # --- 3. ASR 课堂作业/考试/事务提醒 ---
+    # --- 3. ASR 课堂作业/考试/事务提醒（已精炼缓存读取 + 按需 LLM 纠错提炼） ---
     if method == "GET" and path == "/api/tools/alerts":
         lid = (q.get("lecture") or "").strip()
         cid = (q.get("course") or "").strip()
         if lid:
-            handler._json({"lecture_id": lid, "alerts": alertmod.get_lecture_alerts(lid)})
+            from app import vault as vaultmod
+            ldir = vaultmod.resolve_lecture_dir(lid)
+            alerts = alertmod.get_cached_alerts(ldir) if ldir else None
+            handler._json({"lecture_id": lid, "distilled": alerts is not None, "alerts": alerts or []})
         else:
-            handler._json({"alerts": alertmod.get_all_lectures_alerts(cid or None)})
+            handler._json({"alerts": alertmod.get_all_cached_alerts(cid or None)})
+        return True
+
+    if method == "POST" and path == "/api/tools/alerts/distill":
+        from app import vault as vaultmod
+        body = handler._body()
+        lid = str(body.get("lecture_id") or "").strip()
+        cid = str(body.get("course_id") or "").strip()
+        force = bool(body.get("force", False))
+        try:
+            if lid:
+                ldir = vaultmod.resolve_lecture_dir(lid)
+                if ldir is None:
+                    handler._json({"error": "讲次不存在"}, 404)
+                    return True
+                meta = next((x for x in vaultmod.list_lectures() if x["id"] == lid), None)
+                alerts = alertmod.distill_lecture_alerts(
+                    ldir, lecture_title=(meta or {}).get("title") or lid, cfg=cfg, force=force
+                )
+                handler._json({"lecture_id": lid, "alerts": alerts})
+                return True
+            if cid:
+                lecs = [x for x in vaultmod.list_lectures() if x["course_id"] == cid or x["course"] == cid]
+                result_map = {}
+                for lec in lecs:
+                    ldir = vaultmod.resolve_lecture_dir(lec["id"])
+                    if ldir is None:
+                        continue
+                    alerts = alertmod.distill_lecture_alerts(
+                        ldir, lecture_title=lec["title"], cfg=cfg, force=force
+                    )
+                    if alerts:
+                        result_map[lec["id"]] = alerts
+                handler._json({"course_id": cid, "lectures": len(lecs), "alerts": result_map})
+                return True
+            handler._json({"error": "请指定 lecture_id 或 course_id"}, 400)
+        except Exception as exc:
+            handler._json({"error": f"提炼课堂提醒失败：{exc}"}, 400)
         return True
 
     # --- 4. 一页 A4 考前速查卡（Cheat Sheet PDF） ---
