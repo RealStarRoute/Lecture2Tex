@@ -95,16 +95,34 @@ def _clean_snippet(text: str, max_chars: int = 380) -> str:
             pos = cut.rfind("$")
             if pos >= 0:
                 cut = cut[:pos]
-        # 避免未闭合花括号
-        open_b = cut.count("{") - cut.count("}")
-        if open_b > 0:
-            cut = cut[:cut.rfind("{")] if cut.rfind("{") > 0 else cut
+        # 避免未闭合花括号（可能存在多层嵌套，循环剥离）
+        while cut.count("{") > cut.count("}"):
+            pos = cut.rfind("{")
+            if pos <= 0:
+                cut = ""
+                break
+            cut = cut[:pos]
+        # 避免截断在裸 \begin / \end / 残缺 LaTeX 命令或孤立反斜杠处（如 `\begin \ldots`）
+        while True:
+            trimmed = re.sub(r"(?:\\[a-zA-Z]+\*?|\\)\s*$", "", cut.rstrip())
+            if trimmed == cut.rstrip():
+                break
+            cut = trimmed
         s = cut.rstrip() + (" \\ldots" if cut.strip() else "")
     return s
 
 
+_ROMAN_ASCII = str.maketrans({
+    "Ⅰ": "I", "Ⅱ": "II", "Ⅲ": "III", "Ⅳ": "IV", "Ⅴ": "V", "Ⅵ": "VI",
+    "Ⅶ": "VII", "Ⅷ": "VIII", "Ⅸ": "IX", "Ⅹ": "X", "Ⅺ": "XI", "Ⅻ": "XII",
+    "ⅰ": "i", "ⅱ": "ii", "ⅲ": "iii", "ⅳ": "iv", "ⅴ": "v", "ⅵ": "vi",
+    "ⅶ": "vii", "ⅷ": "viii", "ⅸ": "ix", "ⅹ": "x", "ⅺ": "xi", "ⅻ": "xii",
+})
+
+
 def _tex_escape_plain(text: str) -> str:
-    """对纯文本做安全 TeX 转义（保留已有的 $...$ 数学段）。"""
+    """对纯文本做安全 TeX 转义（保留已有的 $...$ 数学段，规范化全角罗马数字）。"""
+    text = text.translate(_ROMAN_ASCII)
     parts = re.split(r"(\$[^$]+\$)", text)
     out = []
     for i, part in enumerate(parts):

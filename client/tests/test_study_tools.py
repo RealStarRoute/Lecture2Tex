@@ -176,6 +176,14 @@ class StudyToolsTest(unittest.TestCase):
         self.assertIn(r"\begin{multicols*}{3}", res["tex_preview"])
         self.assertIn("反例", res["tex_preview"])
 
+    def test_clean_snippet_strips_dangling_begin_and_normalizes_roman(self):
+        # 复现第 96 行 \begin{center 被截断成 \begin \ldots 触发 Missing \endcsname inserted
+        raw = "设存在不可约多项式 " + "a" * 30 + "\n\\begin{center}\n$f(x)=0$\n\\end{center}"
+        out = cheatsheet._clean_snippet(raw, max_chars=48)
+        self.assertNotIn(r"\begin \ldots", out)
+        self.assertFalse(out.rstrip().endswith(r"\begin"))
+        self.assertEqual(cheatsheet._tex_escape_plain("高等代数 Ⅰ · 第 2 讲"), "高等代数 I · 第 2 讲")
+
     def test_exam_mapper_and_heatmap(self):
         lecs = vault.list_lectures()
         cid = lecs[0]["course_id"]
