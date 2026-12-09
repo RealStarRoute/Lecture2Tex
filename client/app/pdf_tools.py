@@ -1,0 +1,477 @@
+# -*- coding: utf-8 -*-
+"""实用 PDF 后置工具：
+1. 整门课合订本 PDF（封面 + 可点击总目录 + 连续页码 + PDF 多级书签）
+2. iPad 右侧留白批注版 PDF & 打印省纸紧凑版 PDF（复用 notes.tex 重排编译）
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from . import config as cfgmod
+from . import pipeline, vault
+
+BOOKLET_DIR = cfgmod.ROOT / "outputs" / "booklets"
+STYLED_DIR = cfgmod.ROOT / "outputs" / "styled"
+
+
+def _safe_name(name: str) -> str:
+    s = re.sub(r'[\\/:*?"<>|]+', "_", name).strip(" .")
+    return s or "course"
+
+
+def _import_pymupdf():
+    try:
+        import pymupdf as fitz
+        return fitz
+    except ImportError:
+        try:
+            import fitz  # type: ignore
+            return fitz
+        except ImportError as exc:
+            raise RuntimeError("当前环境未安装 PyMuPDF（pymupdf），无法合成 PDF") from exc
+
+
+def build_course_booklet(
+    course_id: str,
+    lecture_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """将整门课（或选定讲次）的成稿 PDF 合并为带封面、可点击目录、书签与连续页码的合订本。"""
+    fitz = _import_pymupdf()
+
+    all_lecs = vault.list_lectures()
+    selected = [
+        x for x in all_lecs
+        if (x["course_id"] == course_id or x["course"] == course_id)
+    ]
+    if lecture_ids:
+        want = set(lecture_ids)
+        selected = [x for x in selected if x["id"] in want]
+
+    entries: list[dict[str, Any]] = []
+    for lec in selected:
+        ldir = vault.resolve_lecture_dir(lec["id"])
+        if ldir is None:
+            continue
+        pdf = vault._find_pdf(ldir)
+        if pdf is None or not pdf.is_file():
+            continue
+        entries.append({"lec": lec, "pdf": pdf})
+
+    if not entries:
+        raise ValueError("该课程下暂无已编译完成的 PDF 讲义，无法生成合订本")
+
+    course_name = entries[0]["lec"]["course"]
+    # 预先统计每讲页数与内部书签
+    total_content_pages = 0
+    lec_meta: list[dict[str, Any]] = []
+    for item in entries:
+        src = fitz.open(str(item["pdf"]))
+        try:
+            n_pages = len(src)
+            src_toc = src.get_toc(simple=True) or []
+        finally:
+            src.close()
+        if n_pages <= 0:
+            continue
+        lec_meta.append({
+            "title": item["lec"]["title"],
+            "no": item["lec"].get("no"),
+            "pdf": item["pdf"],
+            "pages": n_pages,
+            "toc": src_toc,
+        })
+        total_content_pages += n_pages
+
+    if not lec_meta:
+        raise ValueError("所选讲次的 PDF 均为空文件")
+
+    # 计算目录页数（每页最多排 26 讲）
+    per_toc_page = 26
+    toc_pages_count = max(1, (len(lec_meta) + per_toc_page - 1) // per_toc_page)
+    # 1-based 页码偏移：封面(1) + 目录(toc_pages_count)
+    content_start_1based = 1 + toc_pages_count + 1
+
+    # 构建新 PDF
+    out_doc = fitz.open()
+    a4_w, a4_h = 595.28, 841.89
+    accent = (0.55, 0.11, 0.14)  # 记学深红
+    dark = (0.14, 0.15, 0.18)
+    muted = (0.45, 0.47, 0.52)
+    soft_line = (0.85, 0.84, 0.82)
+
+    # --- 1. 学术风封面页 ---
+    cover = out_doc.new_page(width=a4_w, height=a4_h)
+    cover.draw_rect(fitz.Rect(0, 0, a4_w, 18), color=accent, fill=accent)
+    cover.draw_rect(fitz.Rect(56, 220, 120, 224), color=accent, fill=accent)
+    cover.insert_textbox(
+        fitz.Rect(56, 240, a4_w - 56, 360),
+        course_name,
+        fontsize=30,
+        fontname="china-ss",
+        color=dark,
+    )
+    cover.insert_text(
+        (56, 375),
+        "课程讲义合订本",
+        fontsize=16,
+        fontname="china-ss",
+        color=accent,
+    )
+    cover.draw_line((56, 405), (a4_w - 56, 405), color=soft_line, width=0.8)
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    meta_lines = (
+        f"收录讲次：共 {len(lec_meta)} 讲\n"
+        f"正文总页数：{total_content_pages} 页\n"
+        f"合订日期：{today_str}"
+    )
+    cover.insert_textbox(
+        fitz.Rect(56, 425, a4_w - 56, 520),
+        meta_lines,
+        fontsize=11.5,
+        fontname="china-ss",
+        color=muted,
+        lineheight=1.6,
+    )
+    cover.insert_text(
+        (56, a4_h - 56),
+        "由 记学 (Lecture2Tex) 自动整理与合订 · 支持侧边栏书签与目录点击跳转",
+        fontsize=9,
+        fontname="china-ss",
+        color=muted,
+    )
+
+    # --- 2. 预创建目录页占位 ---
+    for _ in range(toc_pages_count):
+        out_doc.new_page(width=a4_w, height=a4_h)
+
+    # --- 3. 逐讲拼接正文 + 收集书签 + 印制连续页码 ---
+    merged_toc: list[list[Any]] = [[1, "目录", 2]]
+    cur_page_1based = content_start_1based
+    toc_entries: list[tuple[str, int, int]] = []  # (title, abs_page_1based, content_page_no)
+    content_page_counter = 0
+
+    for meta in lec_meta:
+        start_abs = cur_page_1based
+        start_content_no = content_page_counter + 1
+        toc_entries.append((meta["title"], start_abs, start_content_no))
+        merged_toc.append([1, meta["title"], start_abs])
+
+        src = fitz.open(str(meta["pdf"]))
+        try:
+            out_doc.insert_pdf(src)
+        finally:
+            src.close()
+
+        # 继承该讲内部节书签（降一级挂在该讲下面）
+        for lvl, title, pno in meta["toc"]:
+            if not title or pno < 1 or pno > meta["pages"]:
+                continue
+            merged_toc.append([min(lvl + 1, 3), str(title).strip(), start_abs + pno - 1])
+
+        # 为刚插入的页面打统一底部页码
+        for offset in range(meta["pages"]):
+            content_page_counter += 1
+            page = out_doc[start_abs - 1 + offset]
+            pw, ph = page.rect.width, page.rect.height
+            # 右下角轻印连续页码，不遮盖原底栏居中文字
+            page.insert_text(
+                (pw - 62, ph - 22),
+                f"{content_page_counter} / {total_content_pages}",
+                fontsize=8.5,
+                fontname="helv",
+                color=muted,
+            )
+
+        cur_page_1based += meta["pages"]
+
+    # --- 4. 填充可点击总目录页（insert_pdf 后重新索引 Page 对象，避免旧引用失效） ---
+    for tp_idx in range(toc_pages_count):
+        tp = out_doc[1 + tp_idx]
+        tp.insert_text(
+            (56, 72),
+            "目 录" + (f"（续 {tp_idx + 1}）" if tp_idx > 0 else ""),
+            fontsize=18,
+            fontname="china-ss",
+            color=accent,
+        )
+        tp.draw_line((56, 86), (a4_w - 56, 86), color=accent, width=1.0)
+
+        chunk = toc_entries[tp_idx * per_toc_page : (tp_idx + 1) * per_toc_page]
+        y = 116.0
+        row_h = 25.0
+        for title, abs_pno, c_pno in chunk:
+            label = title if len(title) <= 38 else title[:37] + "…"
+            tp.insert_text((60, y), label, fontsize=11, fontname="china-ss", color=dark)
+            p_str = f"第 {c_pno} 页"
+            tp.insert_text((a4_w - 102, y), p_str, fontsize=10.5, fontname="china-ss", color=muted)
+            tp.draw_line((60, y + 6), (a4_w - 56, y + 6), color=(0.92, 0.91, 0.90), width=0.4)
+            # 添加可点击跳转链接（0-based 页码）
+            tp.insert_link({
+                "kind": fitz.LINK_GOTO,
+                "from": fitz.Rect(56, y - 13, a4_w - 56, y + 6),
+                "page": abs_pno - 1,
+            })
+            y += row_h
+
+    out_doc.set_toc(merged_toc)
+
+    BOOKLET_DIR.mkdir(parents=True, exist_ok=True)
+    sig = hashlib.sha1(
+        f"{course_name}|{[m['title'] for m in lec_meta]}|{total_content_pages}".encode("utf-8")
+    ).hexdigest()[:8]
+    fname = f"{_safe_name(course_name)}_讲义合订本.pdf"
+    out_path = BOOKLET_DIR / f"bk_{sig}" / fname
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_doc.save(str(out_path), garbage=3, deflate=True)
+    total_pages = len(out_doc)
+    out_doc.close()
+
+    return {
+        "ok": True,
+        "id": f"bk_{sig}",
+        "course": course_name,
+        "filename": fname,
+        "lectures": len(lec_meta),
+        "content_pages": total_content_pages,
+        "total_pages": total_pages,
+        "size_bytes": out_path.stat().st_size,
+        "pdf_path": str(out_path),
+        "pdf_url": f"/api/tools/booklet/bk_{sig}/{fname}",
+    }
+
+
+def resolve_booklet_file(bk_id: str, filename: str) -> Path | None:
+    if not re.fullmatch(r"bk_[0-9a-f]{8}", bk_id or ""):
+        return None
+    if not filename.endswith(".pdf") or "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    target = (BOOKLET_DIR / bk_id / filename).resolve()
+    try:
+        target.relative_to(BOOKLET_DIR.resolve())
+    except ValueError:
+        return None
+    return target if target.is_file() else None
+
+
+# ------------------------------------------------------------------ iPad / Print 排版变体 ---
+def _inject_style_tex(tex: str, style: str, ldir: Path) -> str:
+    """在 notes.tex 导言区注入 iPad 右侧留白批注版 / 打印省纸紧凑版几何与行距覆写。"""
+    # 让位于子目录的临时 .tex 也能正确解析 pictures/... 相对路径
+    # 用正斜杠绝对路径确保 XeLaTeX/Tectonic 跨平台可读（在 WSL 下会在编译前用相对 ../ 回退）
+    gpath = r"\graphicspath{{../}{./}}"
+
+    if style == "ipad":
+        inject_pre = (
+            "\n% === Lecture2Tex iPad 留白批注版 ===\n"
+            + gpath + "\n"
+            + r"\geometry{a4paper,left=1.2cm,right=6.8cm,top=1.5cm,bottom=1.7cm}" + "\n"
+            + r"\setlength{\parskip}{4pt}" + "\n"
+        )
+        inject_post = ""
+    elif style == "print":
+        inject_pre = (
+            "\n% === Lecture2Tex 打印省纸紧凑版 ===\n"
+            + gpath + "\n"
+            + r"\geometry{a4paper,left=1.0cm,right=1.0cm,top=1.05cm,bottom=1.25cm}" + "\n"
+            + r"\linespread{0.93}" + "\n"
+            + r"\setlength{\parskip}{2pt}" + "\n"
+        )
+        inject_post = (
+            "\n\\small\n"
+            "\\setlength{\\abovedisplayskip}{4pt}\n"
+            "\\setlength{\\belowdisplayskip}{4pt}\n"
+        )
+    else:
+        raise ValueError(f"不支持的排版模式：{style}（仅支持 ipad / print）")
+
+    m = re.search(r"\\begin\{document\}", tex)
+    if not m:
+        raise ValueError("notes.tex 缺少 \\begin{document}，无法重排")
+    return tex[:m.start()] + inject_pre + tex[m.start():m.end()] + inject_post + tex[m.end():]
+
+
+def _decorate_ipad_margin(pdf_path: Path) -> int:
+    """在 iPad 批注版 PDF 每页右侧留白区绘制浅灰竖线与极简「批注区」标识。"""
+    fitz = _import_pymupdf()
+    doc = fitz.open(str(pdf_path))
+    try:
+        n_pages = len(doc)
+        line_col = (0.86, 0.85, 0.83)
+        dot_col = (0.90, 0.89, 0.87)
+        lbl_col = (0.62, 0.63, 0.67)
+        for page in doc:
+            pw, ph = page.rect.width, page.rect.height
+            # 正文右边界约 21cm - 6.8cm = 14.2cm ≈ 402pt；竖线画在 410pt
+            sep_x = pw * 0.685
+            page.draw_line((sep_x, 34), (sep_x, ph - 34), color=line_col, width=0.7)
+            page.insert_text(
+                (sep_x + 12, 46),
+                "批注区 / Notes",
+                fontsize=8.5,
+                fontname="china-ss",
+                color=lbl_col,
+            )
+            # 极浅水平辅助线（间距 26pt），方便 GoodNotes 手写对齐
+            y = 72.0
+            while y < ph - 44:
+                page.draw_line((sep_x + 10, y), (pw - 22, y), color=dot_col, width=0.35, dashes="[2 3] 0")
+                y += 26.0
+        tmp_path = pdf_path.with_suffix(".tmp.pdf")
+        doc.save(str(tmp_path), garbage=3, deflate=True)
+    finally:
+        doc.close()
+    tmp_path.replace(pdf_path)
+    return n_pages
+
+
+def _compile_styled_tex(tex_path: Path, out_dir: Path) -> tuple[bool, str]:
+    repo_root = cfgmod.ROOT.parent
+    script = repo_root / "steps" / "07_tex_to_pdf" / "tex_to_pdf.py"
+    if not script.is_file():
+        return False, "未找到 tex_to_pdf.py"
+
+    if os.name == "nt":
+        prefix = pipeline._wsl_prefix(repo_root)
+        if not prefix or pipeline._wsl_unavailable(prefix):
+            return False, "WSL 不可用，无法重排编译 PDF"
+        wsl_script = pipeline._wsl_path(script, prefix)
+        wsl_tex = pipeline._wsl_path(tex_path, prefix)
+        wsl_out = pipeline._wsl_path(out_dir, prefix)
+        py = "/home/" + (os.environ.get("WSL_USER") or "lenovo") + "/venvs/scinote/bin/python"
+        cmd = [*prefix, "bash", "-lc",
+               f'PY="{py}"; [ -x "$PY" ] || PY="$HOME/venvs/scinote/bin/python"; [ -x "$PY" ] || PY=python3; '
+               f'"$PY" "{wsl_script}" "{wsl_tex}" --outdir "{wsl_out}"']
+    else:
+        py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
+        if not Path(py).is_file():
+            py = shutil.which("python3") or "python3"
+        cmd = [py, str(script), str(tex_path), "--outdir", str(out_dir)]
+
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        pdf_path = out_dir / f"{tex_path.stem}.pdf"
+        if r.returncode == 0 and pdf_path.is_file():
+            return True, ""
+        err = (r.stderr or r.stdout or "编译失败").strip()
+        return False, err[-400:]
+    except Exception as exc:
+        return False, str(exc)
+
+
+def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -> dict[str, Any]:
+    """基于单讲 notes.tex 编译 iPad 留白批注版（ipad）或打印省纸紧凑版（print）。"""
+    if style not in ("ipad", "print"):
+        raise ValueError("style 必须为 ipad 或 print")
+
+    all_lecs = vault.list_lectures()
+    meta = next((x for x in all_lecs if x["id"] == lecture_id), None)
+    ldir = vault.resolve_lecture_dir(lecture_id)
+    if meta is None or ldir is None:
+        raise ValueError("未找到指定讲次")
+
+    tex_path = ldir / "notes.tex"
+    if not tex_path.is_file():
+        raise ValueError("该讲次没有 notes.tex，无法重排（可能是旧版讲义）")
+
+    orig_tex = tex_path.read_text(encoding="utf-8", errors="replace")
+    styled_tex = _inject_style_tex(orig_tex, style, ldir)
+
+    # 写到 <ldir>/build/_styled_<style>.tex，确保 ../pictures/... 相对路径零拷贝直接可用
+    build_dir = ldir / "build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    tmp_tex = build_dir / f"_styled_{style}.tex"
+    tmp_tex.write_text(styled_tex, encoding="utf-8")
+
+    sig = hashlib.sha1(f"{lecture_id}|{style}|{tex_path.stat().st_mtime_ns}".encode("utf-8")).hexdigest()[:10]
+    out_dir = STYLED_DIR / f"st_{sig}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    suffix_cn = "iPad批注版" if style == "ipad" else "打印省纸版"
+    fname = f"{_safe_name(meta['title'])}_{suffix_cn}.pdf"
+    final_pdf = out_dir / fname
+
+    pages_orig = 0
+    orig_pdf = vault._find_pdf(ldir)
+    if orig_pdf and orig_pdf.is_file():
+        try:
+            fitz = _import_pymupdf()
+            with fitz.open(str(orig_pdf)) as d:
+                pages_orig = len(d)
+        except Exception:
+            pass
+
+    if not compile_pdf:
+        return {
+            "ok": True,
+            "id": f"st_{sig}",
+            "style": style,
+            "filename": fname,
+            "compiled": False,
+            "tex_path": str(tmp_tex),
+        }
+
+    ok, err = _compile_styled_tex(tmp_tex, out_dir)
+    compiled_pdf = out_dir / f"{tmp_tex.stem}.pdf"
+    # 清理临时 tex（保持 data/ 讲次目录整洁）
+    try:
+        tmp_tex.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    if not ok or not compiled_pdf.is_file():
+        raise RuntimeError(f"重排编译失败：{err}")
+
+    if final_pdf.exists():
+        final_pdf.unlink()
+    compiled_pdf.rename(final_pdf)
+
+    pages_styled = 0
+    if style == "ipad":
+        pages_styled = _decorate_ipad_margin(final_pdf)
+    else:
+        try:
+            fitz = _import_pymupdf()
+            with fitz.open(str(final_pdf)) as d:
+                pages_styled = len(d)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "id": f"st_{sig}",
+        "style": style,
+        "title": meta["title"],
+        "filename": fname,
+        "compiled": True,
+        "pages_orig": pages_orig,
+        "pages_styled": pages_styled,
+        "size_bytes": final_pdf.stat().st_size,
+        "pdf_path": str(final_pdf),
+        "pdf_url": f"/api/tools/styled/st_{sig}/{fname}",
+    }
+
+
+def resolve_styled_file(st_id: str, filename: str) -> Path | None:
+    if not re.fullmatch(r"st_[0-9a-f]{10}", st_id or ""):
+        return None
+    if not filename.endswith(".pdf") or "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    target = (STYLED_DIR / st_id / filename).resolve()
+    try:
+        target.relative_to(STYLED_DIR.resolve())
+    except ValueError:
+        return None
+    return target if target.is_file() else None

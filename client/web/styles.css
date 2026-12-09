@@ -710,3 +710,15 @@ label.check.mini{font-size:12.5px;border:1px solid var(--line);border-radius:7px
 .exam-q-text{margin:6px 0 10px;font-size:13.5px;line-height:1.55;color:var(--fg)}
 .em-matches{display:flex;flex-direction:column;gap:6px}
 .em-match{padding:8px 10px;border-radius:8px;background:var(--bg2);border-left:3px solid var(--acc);font-size:12.5px}
+
+/* ===== ASR 课堂作业/考试/事务提醒条 ===== */
+.lec-alerts{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line);display:flex;flex-direction:column;gap:4px}
+.alert-line{display:flex;align-items:baseline;gap:6px;font-size:12px;line-height:1.45;color:var(--fg2)}
+.alert-tag{flex:none;font-size:11px;font-weight:600;padding:1px 6px;border-radius:4px;background:var(--bg3);color:var(--fg2)}
+.alert-homework .alert-tag{background:#fff3e0;color:#b25e00}
+.alert-exam .alert-tag{background:#fdecea;color:#a81c22}
+.alert-admin .alert-tag{background:#e8f2fc;color:#1b5e9c}
+.alert-ts{flex:none;font-family:var(--mono);font-size:11px;color:var(--fg3)}
+.alert-txt{overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical}
+.alert-more summary{cursor:pointer;font-size:11.5px;color:var(--acc);margin-top:2px;user-select:none}
+.alert-more[open] .alert-line{margin-top:4px}

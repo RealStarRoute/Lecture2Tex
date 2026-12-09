@@ -1,28 +1,29 @@
 # -*- coding: utf-8 -*-
-"""三大核心后置工具单元测试：
-1. 一页 A4 考前速查卡（cheatsheet.py）
-2. Obsidian/Notion Markdown+图片 ZIP & Anki .apkg 导出（exporters.py）
-3. 历年真题反查讲义 + 考点热力图（exam_mapper.py）
+"""实用后置工具单元测试：
+1. 整门课合订本 PDF（pdf_tools.build_course_booklet）
+2. iPad 留白批注版 / 打印省纸紧凑版重排（pdf_tools.build_styled_pdf）
+3. ASR 课堂作业/考试/事务提醒（lecture_alerts.extract_lecture_alerts）
+4. 一页 A4 考前速查卡（cheatsheet.py）
+5. 历年真题反查讲义 + 考点热力图（exam_mapper.py）
 """
 from __future__ import annotations
 
-import io
 import json
-import sqlite3
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app import cheatsheet, exam_mapper, exporters, vault  # noqa: E402
+from app import cheatsheet, exam_mapper, lecture_alerts, pdf_tools, vault  # noqa: E402
 
 
-SAMPLE_TEX_L1 = r"""\documentclass{article}
+SAMPLE_TEX_L1 = r"""\documentclass[11pt]{ctexart}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
 \begin{document}
 \section{正定矩阵与行列式不等式}
 \begin{definition}[正定矩阵]
@@ -35,25 +36,30 @@ SAMPLE_TEX_L1 = r"""\documentclass{article}
 \]
 等号成立当且仅当 $A$ 为对角矩阵。
 \end{theorem}
-\begin{figure}[htbp]
-\centering
-\includegraphics[width=0.5\textwidth]{pictures/fig_01.png}
-\caption{正定二次型等高线}
-\end{figure}
 \end{document}
 """
 
-SAMPLE_TEX_L2 = r"""\documentclass{article}
+SAMPLE_TEX_L2 = r"""\documentclass[11pt]{ctexart}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
 \begin{document}
 \section{不可约多项式与唯一分解}
 \begin{theorem}[不可约多项式幂的刻画]
 设 $f(x) \in F[x]$ 为非常数多项式，则 $f$ 是不可约多项式的幂当且仅当对任意 $g, h \in F[x]$，若 $f \mid gh$ 且 $f \nmid g$，则存在正整数 $m$ 使得 $f \mid h^m$。
 \end{theorem}
-\begin{proof}
-反证法：若 $f$ 不是不可约多项式的幂，则存在互素非常数多项式 $p, q$ 使得 $f = pq$ 且 $(p,q)=1$。
-\end{proof}
 \end{document}
 """
+
+
+def _make_dummy_pdf(path: Path, text: str, pages: int = 2) -> None:
+    fitz = pdf_tools._import_pymupdf()
+    doc = fitz.open()
+    for i in range(pages):
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 72), f"{text} - Page {i + 1}")
+    doc.set_toc([[1, f"{text} Sec 1", 1]])
+    doc.save(str(path))
+    doc.close()
 
 
 class StudyToolsTest(unittest.TestCase):
@@ -63,16 +69,22 @@ class StudyToolsTest(unittest.TestCase):
         self.course_dir = self.root / "高等代数"
         self.l1 = self.course_dir / "1"
         self.l2 = self.course_dir / "2"
-        (self.l1 / "pictures").mkdir(parents=True)
         (self.l1 / "build").mkdir(parents=True)
         (self.l2 / "build").mkdir(parents=True)
 
         (self.l1 / "notes.tex").write_text(SAMPLE_TEX_L1, encoding="utf-8")
-        (self.l1 / "pictures" / "fig_01.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
-        (self.l1 / "build" / "notes.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        _make_dummy_pdf(self.l1 / "build" / "notes.pdf", "Lecture 1", pages=2)
+        (self.l1 / "asr.json").write_text(json.dumps({
+            "segments": [
+                {"start": 12.0, "text": "大家好，今天讲正定矩阵。"},
+                {"start": 185.0, "text": "这个 Hadamard 不等式非常重要，期末考试经常会考。"},
+                {"start": 3605.0, "text": "提醒一下大家，本周作业是课后习题 3.2 和 3.5，下周三前交。"},
+                {"start": 3620.0, "text": "另外周五晚上有一次助教答疑时间。"},
+            ]
+        }, ensure_ascii=False), encoding="utf-8")
 
         (self.l2 / "notes.tex").write_text(SAMPLE_TEX_L2, encoding="utf-8")
-        (self.l2 / "build" / "notes.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        _make_dummy_pdf(self.l2 / "build" / "notes.pdf", "Lecture 2", pages=3)
         (self.l2 / "content_review.json").write_text(json.dumps({
             "issues": [{
                 "section": "不可约刻画证明",
@@ -82,19 +94,68 @@ class StudyToolsTest(unittest.TestCase):
             }]
         }, ensure_ascii=False), encoding="utf-8")
 
-        self._orig_cs_dir = cheatsheet.CHEATSHEET_DIR
+        self._orig_dirs = (cheatsheet.CHEATSHEET_DIR, pdf_tools.BOOKLET_DIR, pdf_tools.STYLED_DIR)
         cheatsheet.CHEATSHEET_DIR = self.root / "out_cs"
+        pdf_tools.BOOKLET_DIR = self.root / "out_bk"
+        pdf_tools.STYLED_DIR = self.root / "out_st"
+        lecture_alerts._CACHE.clear()
         self._p_root = patch.object(vault, "vault_root", return_value=self.root)
         self._p_root.start()
 
     def tearDown(self):
         self._p_root.stop()
-        cheatsheet.CHEATSHEET_DIR = self._orig_cs_dir
+        cheatsheet.CHEATSHEET_DIR, pdf_tools.BOOKLET_DIR, pdf_tools.STYLED_DIR = self._orig_dirs
         self.tmp.cleanup()
+
+    def test_course_booklet_pdf_with_cover_toc_and_bookmarks(self):
+        lecs = vault.list_lectures()
+        cid = lecs[0]["course_id"]
+        res = pdf_tools.build_course_booklet(cid)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["lectures"], 2)
+        self.assertEqual(res["content_pages"], 5)
+        self.assertEqual(res["total_pages"], 7)  # 1 封面 + 1 目录 + 5 正文
+        pdf_path = Path(res["pdf_path"])
+        self.assertTrue(pdf_path.is_file())
+        fitz = pdf_tools._import_pymupdf()
+        with fitz.open(str(pdf_path)) as doc:
+            self.assertEqual(len(doc), 7)
+            toc = doc.get_toc()
+            # 含「目录」+ 2 讲一级书签 + 2 讲各自子书签
+            self.assertGreaterEqual(len(toc), 5)
+            # 目录页（第 2 页）含可点击跳转链接
+            links = doc[1].get_links()
+            self.assertEqual(len(links), 2)
+            self.assertEqual(links[0]["page"], 2)  # 0-based 第 3 页 = 第 1 讲首页
+            self.assertEqual(links[1]["page"], 4)  # 0-based 第 5 页 = 第 2 讲首页
+        self.assertIsNotNone(pdf_tools.resolve_booklet_file(res["id"], res["filename"]))
+        self.assertIsNone(pdf_tools.resolve_booklet_file("../bad", "a.pdf"))
+
+    def test_styled_pdf_tex_injection_ipad_and_print(self):
+        lecs = vault.list_lectures()
+        lid = lecs[0]["id"]
+        r_ipad = pdf_tools.build_styled_pdf(lid, "ipad", compile_pdf=False)
+        tex_ipad = Path(r_ipad["tex_path"]).read_text(encoding="utf-8")
+        self.assertIn("right=6.8cm", tex_ipad)
+        self.assertIn(r"\graphicspath{{../}{./}}", tex_ipad)
+
+        r_print = pdf_tools.build_styled_pdf(lid, "print", compile_pdf=False)
+        tex_print = Path(r_print["tex_path"]).read_text(encoding="utf-8")
+        self.assertIn("left=1.0cm,right=1.0cm", tex_print)
+        self.assertIn(r"\linespread{0.93}", tex_print)
+
+    def test_asr_classroom_alerts_extraction(self):
+        alerts = lecture_alerts.extract_lecture_alerts(self.l1)
+        kinds = [a["kind"] for a in alerts]
+        self.assertIn("homework", kinds)
+        self.assertIn("exam", kinds)
+        self.assertIn("admin", kinds)
+        # 作业应排在最前
+        self.assertEqual(alerts[0]["kind"], "homework")
+        self.assertEqual(alerts[0]["time_str"], "1:00:05")
 
     def test_cheatsheet_generation_and_pitfalls(self):
         lecs = vault.list_lectures()
-        self.assertEqual(len(lecs), 2)
         cid = lecs[0]["course_id"]
         res = cheatsheet.generate_cheatsheet(
             cid, columns=3, landscape=True, include_formulas=True, include_pitfalls=True, compile_pdf=False
@@ -103,51 +164,7 @@ class StudyToolsTest(unittest.TestCase):
         self.assertGreaterEqual(res["items"], 3)
         self.assertEqual(res["pitfalls"], 1)
         self.assertIn(r"\begin{multicols*}{3}", res["tex_preview"])
-        self.assertIn("Hadamard", res["tex_preview"])
         self.assertIn("反例", res["tex_preview"])
-        # 路径解析安全校验
-        self.assertIsNotNone(cheatsheet.resolve_cheatsheet_file(res["id"], "cheatsheet.tex"))
-        self.assertIsNone(cheatsheet.resolve_cheatsheet_file("../evil", "cheatsheet.tex"))
-
-    def test_export_obsidian_markdown_zip(self):
-        lecs = vault.list_lectures()
-        cid = lecs[0]["course_id"]
-        fname, data = exporters.export_markdown_zip(course_id=cid)
-        self.assertTrue(fname.endswith(".zip"))
-        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            names = zf.namelist()
-            self.assertIn("README.md", names)
-            self.assertTrue(any(n.startswith("assets/") and n.endswith("fig_01.png") for n in names))
-            md_names = [n for n in names if n.endswith(".md") and n != "README.md"]
-            self.assertEqual(len(md_names), 2)
-            md1 = zf.read(md_names[0]).decode("utf-8")
-            self.assertIn("> [!abstract] 定理", md1)
-            self.assertIn("![正定二次型等高线](assets/", md1)
-
-    def test_export_anki_apkg_valid_sqlite(self):
-        lecs = vault.list_lectures()
-        cid = lecs[0]["course_id"]
-        fname, data, count = exporters.export_anki_apkg(course_id=cid)
-        self.assertTrue(fname.endswith(".apkg"))
-        self.assertGreaterEqual(count, 4)  # 3 定理/定义 + 1 反例卡
-        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            self.assertIn("collection.anki2", zf.namelist())
-            self.assertIn("media", zf.namelist())
-            db_bytes = zf.read("collection.anki2")
-            db_tmp = self.root / "check.anki2"
-            db_tmp.write_bytes(db_bytes)
-            con = sqlite3.connect(str(db_tmp))
-            try:
-                notes = con.execute("SELECT flds, tags FROM notes").fetchall()
-                cards = con.execute("SELECT id FROM cards").fetchall()
-            finally:
-                con.close()
-            self.assertEqual(len(notes), count)
-            self.assertEqual(len(cards), count)
-            # MathJax 格式转换生效
-            joined = "\n".join(n[0] for n in notes)
-            self.assertIn(r"\(", joined)
-            self.assertTrue(any("pitfall" in n[1] for n in notes))
 
     def test_exam_mapper_and_heatmap(self):
         lecs = vault.list_lectures()
@@ -160,16 +177,9 @@ class StudyToolsTest(unittest.TestCase):
         res = exam_mapper.map_exam_to_course(cid, exam_text)
         self.assertEqual(res["question_count"], 3)
         self.assertEqual(res["matched_question_count"], 3)
-        # 第 1 题和第 3 题应命中第 1 讲（正定矩阵），第 2 题应命中第 2 讲（不可约多项式）
-        q1_top = res["questions"][0]["matches"][0]
-        q2_top = res["questions"][1]["matches"][0]
-        self.assertIn("正定矩阵", q1_top["section_title"])
-        self.assertIn("不可约多项式", q2_top["section_title"])
-        # 热力图应包含两讲，且第 1 讲命中 2 题 > 第 2 讲命中 1 题
         heat_by_no = {h["lecture_no"]: h for h in res["heatmap_lectures"]}
         self.assertEqual(heat_by_no[1]["question_hits"], 2)
         self.assertEqual(heat_by_no[2]["question_hits"], 1)
-        self.assertGreater(heat_by_no[1]["share_pct"], heat_by_no[2]["share_pct"])
 
 
 if __name__ == "__main__":

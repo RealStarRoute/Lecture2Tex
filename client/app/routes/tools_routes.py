@@ -1,29 +1,34 @@
 # -*- coding: utf-8 -*-
-"""核心课程与后置工具路由：
-- 课程列表 / 资料库 / 全局搜索（精简保留）
+"""核心课程与实用后置工具路由：
+- 课程列表 / 资料库 / 全局搜索
+- 整门课合订本 PDF（封面 + 可点击总目录 + 书签 + 连续页码）
+- iPad 右侧留白批注版 PDF & 打印省纸紧凑版 PDF
+- ASR 课堂作业/考试/事务提醒提取
 - 一页 A4 考前速查卡（Cheat Sheet PDF）
-- 生态导出（Obsidian/Notion Markdown+图片 .zip & Anki .apkg）
 - 历年真题反查讲义 + 考点热力图
 """
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import urllib.parse
 from pathlib import Path
 
 from app import cheatsheet as csmod
 from app import exam_mapper as emmod
-from app import exporters as expmod
+from app import lecture_alerts as alertmod
+from app import pdf_tools as pdfmod
 from app import readonly as readonlymod
 
 
-def _save_to_downloads(filename: str, data: bytes) -> Path:
+def _save_file_to_downloads(src: Path, filename: str) -> Path:
     dl_dir = Path.home() / "Downloads"
     if not dl_dir.is_dir():
         dl_dir = Path.home()
     target = dl_dir / filename
-    target.write_bytes(data)
+    if src.resolve() != target.resolve():
+        shutil.copy2(src, target)
     if os.name == "nt":
         try:
             subprocess.Popen(
@@ -33,18 +38,6 @@ def _save_to_downloads(filename: str, data: bytes) -> Path:
         except OSError:
             pass
     return target
-
-
-def _send_download(handler, filename: str, data: bytes, content_type: str, extra_headers: dict[str, str] | None = None):
-    quoted = urllib.parse.quote(filename)
-    handler.send_response(200)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quoted}")
-    handler.send_header("Content-Length", str(len(data)))
-    for k, v in (extra_headers or {}).items():
-        handler.send_header(k, v)
-    handler.end_headers()
-    handler.wfile.write(data)
 
 
 def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
@@ -72,7 +65,73 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         handler._json(readonlymod.search(q.get("q") or "", srv.MGR))
         return True
 
-    # --- 1. 一页 A4 考前速查卡（Cheat Sheet PDF） ---
+    # --- 1. 整门课合订本 PDF ---
+    if method == "POST" and path == "/api/tools/booklet":
+        body = handler._body()
+        course_id = str(body.get("course_id") or "").strip()
+        lecture_ids = body.get("lecture_ids")
+        if lecture_ids is not None and not isinstance(lecture_ids, list):
+            handler._json({"error": "lecture_ids 必须是列表"}, 400)
+            return True
+        try:
+            res = pdfmod.build_course_booklet(
+                course_id,
+                lecture_ids=[str(x) for x in lecture_ids] if lecture_ids else None,
+            )
+            if body.get("save") and local_client:
+                saved = _save_file_to_downloads(Path(res["pdf_path"]), res["filename"])
+                res["saved_path"] = str(saved)
+            handler._json(res)
+        except (ValueError, RuntimeError) as exc:
+            handler._json({"error": str(exc)}, 400)
+        return True
+
+    if method == "GET" and path.startswith("/api/tools/booklet/"):
+        parts = [urllib.parse.unquote(p) for p in path[len("/api/tools/booklet/"):].split("/") if p]
+        if len(parts) == 2:
+            target = pdfmod.resolve_booklet_file(parts[0], parts[1])
+            if target is None:
+                handler._json({"error": "合订本文件不存在"}, 404)
+                return True
+            handler._file(target)
+            return True
+
+    # --- 2. iPad 留白批注版 / 打印省纸紧凑版 PDF ---
+    if method == "POST" and path == "/api/tools/styled-pdf":
+        body = handler._body()
+        lecture_id = str(body.get("lecture_id") or "").strip()
+        style = str(body.get("style") or "").strip().lower()
+        try:
+            res = pdfmod.build_styled_pdf(lecture_id, style, compile_pdf=True)
+            if body.get("save") and local_client and res.get("pdf_path"):
+                saved = _save_file_to_downloads(Path(res["pdf_path"]), res["filename"])
+                res["saved_path"] = str(saved)
+            handler._json(res)
+        except (ValueError, RuntimeError) as exc:
+            handler._json({"error": str(exc)}, 400)
+        return True
+
+    if method == "GET" and path.startswith("/api/tools/styled/"):
+        parts = [urllib.parse.unquote(p) for p in path[len("/api/tools/styled/"):].split("/") if p]
+        if len(parts) == 2:
+            target = pdfmod.resolve_styled_file(parts[0], parts[1])
+            if target is None:
+                handler._json({"error": "重排 PDF 文件不存在"}, 404)
+                return True
+            handler._file(target)
+            return True
+
+    # --- 3. ASR 课堂作业/考试/事务提醒 ---
+    if method == "GET" and path == "/api/tools/alerts":
+        lid = (q.get("lecture") or "").strip()
+        cid = (q.get("course") or "").strip()
+        if lid:
+            handler._json({"lecture_id": lid, "alerts": alertmod.get_lecture_alerts(lid)})
+        else:
+            handler._json({"alerts": alertmod.get_all_lectures_alerts(cid or None)})
+        return True
+
+    # --- 4. 一页 A4 考前速查卡（Cheat Sheet PDF） ---
     if method == "POST" and path == "/api/tools/cheatsheet":
         body = handler._body()
         course_id = str(body.get("course_id") or "").strip()
@@ -105,44 +164,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             handler._file(target)
             return True
 
-    # --- 2. 生态导出：Obsidian/Notion ZIP & Anki .apkg ---
-    if method == "GET" and path == "/api/tools/export/markdown":
-        try:
-            fname, data = expmod.export_markdown_zip(
-                course_id=(q.get("course") or "").strip() or None,
-                lecture_id=(q.get("lecture") or "").strip() or None,
-            )
-            if q.get("save") == "1" and local_client:
-                saved = _save_to_downloads(fname, data)
-                handler._json({"ok": True, "filename": fname, "path": str(saved), "size_bytes": len(data)})
-            else:
-                _send_download(handler, fname, data, "application/zip")
-        except ValueError as exc:
-            handler._json({"error": str(exc)}, 400)
-        return True
-
-    if method == "GET" and path == "/api/tools/export/anki":
-        try:
-            fname, data, count = expmod.export_anki_apkg(
-                course_id=(q.get("course") or "").strip() or None,
-                lecture_id=(q.get("lecture") or "").strip() or None,
-            )
-            if q.get("save") == "1" and local_client:
-                saved = _save_to_downloads(fname, data)
-                handler._json({
-                    "ok": True, "filename": fname, "path": str(saved),
-                    "size_bytes": len(data), "card_count": count,
-                })
-            else:
-                _send_download(
-                    handler, fname, data, "application/octet-stream",
-                    extra_headers={"X-Card-Count": str(count)},
-                )
-        except ValueError as exc:
-            handler._json({"error": str(exc)}, 400)
-        return True
-
-    # --- 3. 历年真题反查讲义 + 考点热力图 ---
+    # --- 5. 历年真题反查讲义 + 考点热力图 ---
     if method == "POST" and path == "/api/tools/exam-map":
         body = handler._body()
         course_id = str(body.get("course_id") or "").strip()

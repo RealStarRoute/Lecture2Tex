@@ -1,24 +1,48 @@
-import { apiGet, esc, showToast } from './api.js';
+import { apiGet, apiPost, esc, showToast } from './api.js';
 
 const $ = (id) => document.getElementById(id);
 
 const hubState = {
   vaultLectures: [],
   localClient: false,
+  alertsMap: {},
   globalSearchTimer: null,
 };
+
+function renderAlertsHtml(alerts) {
+  if (!alerts || !alerts.length) return '';
+  const row = (a) => `
+    <div class="alert-line alert-${esc(a.kind)}">
+      <span class="alert-tag">${esc(a.icon)} ${esc(a.label)}</span>
+      <span class="alert-ts">${esc(a.time_str)}</span>
+      <span class="alert-txt">${esc(a.text)}</span>
+    </div>`;
+  const top = alerts.slice(0, 2).map(row).join('');
+  const rest = alerts.slice(2);
+  if (!rest.length) {
+    return `<div class="lec-alerts">${top}</div>`;
+  }
+  return `<div class="lec-alerts">${top}
+    <details class="alert-more">
+      <summary>展开其余 ${rest.length} 条课堂提醒</summary>
+      ${rest.map(row).join('')}
+    </details>
+  </div>`;
+}
 
 export async function loadCoursesHub() {
   const box = $('courseList');
   if (!box) return;
-  box.innerHTML = '<div class="ro-loading">正在加载本地讲义与课程…</div>';
+  box.innerHTML = '<div class="ro-loading">正在加载本地讲义与课堂提醒…</div>';
   try {
-    const [vdata, lib] = await Promise.all([
+    const [vdata, lib, alertsRes] = await Promise.all([
       apiGet('/api/vault/lectures'),
       apiGet('/api/library').catch(() => ({ items: [] })),
+      apiGet('/api/tools/alerts').catch(() => ({ alerts: {} })),
     ]);
     hubState.vaultLectures = vdata.lectures || [];
     hubState.localClient = Boolean(vdata.local_client);
+    hubState.alertsMap = alertsRes.alerts || {};
     const selectedCourse = $('courseSelect')?.value || '';
     const srcEl = $('coursesSource');
     if (srcEl) {
@@ -42,8 +66,6 @@ export async function loadCoursesHub() {
       const vidCount = g.lectures.filter(x => x.has_video).length;
       const cards = g.lectures.map(l => {
         const pdfUrl = `/api/vault/lectures/${encodeURIComponent(l.id)}/pdf` + (l.has_audio_pdf && !l.has_full_pdf ? '?variant=audio' : '');
-        const mdUrl = `/api/tools/export/markdown?lecture=${encodeURIComponent(l.id)}`;
-        const ankiUrl = `/api/tools/export/anki?lecture=${encodeURIComponent(l.id)}`;
         const csHash = `#/cheatsheet?course=${encodeURIComponent(g.id)}&lecture=${encodeURIComponent(l.id)}`;
         const badges = [
           l.has_video ? `<span class="badge ok">视频</span>` : '',
@@ -51,6 +73,7 @@ export async function loadCoursesHub() {
           l.n_boards ? `<span class="badge">${l.n_boards} 板</span>` : '',
           l.has_audio_pdf && !l.has_full_pdf ? '<span class="badge">仅语音</span>' : '',
         ].filter(Boolean).join(' ');
+        const alertsHtml = renderAlertsHtml(hubState.alertsMap[l.id]);
         return `<article class="lec-card">
           <div class="lec-card-top">
             <strong class="lec-title">${esc(l.title)}</strong>
@@ -58,15 +81,14 @@ export async function loadCoursesHub() {
           </div>
           <div class="lec-actions">
             ${l.has_pdf ? `<a class="btn-link primary" href="${esc(pdfUrl)}" target="_blank">📄 打开 PDF</a>` : '<span class="sub">尚未编译 PDF</span>'}
-            <button type="button" class="btn-sm" data-export-url="${esc(mdUrl)}" data-export-kind="Obsidian/Notion" title="导出 Obsidian / Notion 兼容 Markdown + 图片包">📦 Obsidian/Notion</button>
-            <button type="button" class="btn-sm" data-export-url="${esc(ankiUrl)}" data-export-kind="Anki" title="导出原生 Anki .apkg 闪卡（含公式与易错反例）">🃏 Anki</button>
+            <button type="button" class="btn-sm" data-styled-lec="${esc(l.id)}" data-styled-mode="ipad" title="右侧留 33% 空白与手写辅助线，适合 GoodNotes/Notability 批注">✏️ iPad 留白版</button>
+            <button type="button" class="btn-sm" data-styled-lec="${esc(l.id)}" data-styled-mode="print" title="紧凑窄边距省纸排版，打印费直降约 35%">🖨 打印省纸版</button>
             <a class="btn-link" href="${esc(csHash)}">📑 速查卡</a>
           </div>
+          ${alertsHtml}
         </article>`;
       }).join('');
 
-      const courseMdUrl = `/api/tools/export/markdown?course=${encodeURIComponent(g.id)}`;
-      const courseAnkiUrl = `/api/tools/export/anki?course=${encodeURIComponent(g.id)}`;
       parts.push(`<section class="card course-group-card">
         <div class="course-group-head">
           <div>
@@ -74,10 +96,9 @@ export async function loadCoursesHub() {
             <p class="sub">${g.lectures.length} 讲 · ${vidCount} 份视频 · ${pdfCount} 份成稿 PDF</p>
           </div>
           <div class="course-group-actions">
-            <a class="btn-link primary" href="#/cheatsheet?course=${encodeURIComponent(g.id)}">📑 一页 A4 速查卡</a>
+            ${pdfCount ? `<button type="button" class="primary" data-booklet-course="${esc(g.id)}">📘 整课合订本 PDF</button>` : ''}
+            <a class="btn-link" href="#/cheatsheet?course=${encodeURIComponent(g.id)}">📑 一页 A4 速查卡</a>
             <a class="btn-link" href="#/exam-map?course=${encodeURIComponent(g.id)}">🔥 真题反查</a>
-            <button type="button" data-export-url="${esc(courseMdUrl)}" data-export-kind="整课 Markdown">📦 整课 Markdown</button>
-            <button type="button" data-export-url="${esc(courseAnkiUrl)}" data-export-kind="整课 Anki">🃏 整课 Anki</button>
           </div>
         </div>
         <div class="lec-grid">${cards}</div>
@@ -115,44 +136,57 @@ export async function loadCoursesHub() {
   }
 }
 
-async function triggerExport(btn) {
-  const baseUrl = btn.dataset.exportUrl;
-  const kind = btn.dataset.exportKind || '文件';
-  if (!baseUrl) return;
+async function triggerBooklet(btn) {
+  const cid = btn.dataset.bookletCourse;
+  if (!cid) return;
   const orig = btn.textContent;
   btn.disabled = true;
-  btn.textContent = '⏳ 导出中…';
+  btn.textContent = '⏳ 正在合订 PDF…';
   try {
-    const url = hubState.localClient ? `${baseUrl}&save=1` : baseUrl;
-    const resp = await fetch(url);
-    const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    if (!resp.ok) {
-      let msg = `导出失败 (${resp.status})`;
-      try { const j = await resp.json(); if (j.error) msg = j.error; } catch (_) {}
-      throw new Error(msg);
-    }
-    if (ct.includes('application/json')) {
-      const data = await resp.json();
-      const kb = Math.max(1, Math.round((data.size_bytes || 0) / 1024));
-      const extra = data.card_count ? `（${data.card_count} 张卡 · ${kb} KB）` : `（${kb} KB）`;
-      showToast(`已导出到下载目录：${data.filename}${extra}`);
-    } else {
-      const blob = await resp.blob();
-      const disp = resp.headers.get('content-disposition') || '';
-      const m = disp.match(/filename\*=UTF-8''([^;]+)/i);
-      const fname = m ? decodeURIComponent(m[1]) : `${kind}.bin`;
-      const a = document.createElement('a');
-      const objUrl = URL.createObjectURL(blob);
-      a.href = objUrl;
-      a.download = fname;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-      showToast(`已开始下载：${fname}`);
+    const res = await apiPost('/api/tools/booklet', {
+      course_id: cid,
+      save: hubState.localClient,
+    });
+    const kb = Math.max(1, Math.round((res.size_bytes || 0) / 1024));
+    if (res.saved_path) {
+      showToast(`已合订 ${res.lectures} 讲（共 ${res.total_pages} 页 · ${kb} KB），已保存到下载目录：${res.filename}`);
+    } else if (res.pdf_url) {
+      window.open(res.pdf_url, '_blank');
+      showToast(`已合订 ${res.lectures} 讲（共 ${res.total_pages} 页 · ${kb} KB）`);
     }
   } catch (err) {
-    showToast(`导出失败：${err.message}`);
+    showToast(`合订失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function triggerStyledPdf(btn) {
+  const lid = btn.dataset.styledLec;
+  const mode = btn.dataset.styledMode;
+  if (!lid || !mode) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = mode === 'ipad' ? '⏳ 重排 iPad 版…' : '⏳ 重排省纸版…';
+  try {
+    const res = await apiPost('/api/tools/styled-pdf', {
+      lecture_id: lid,
+      style: mode,
+      save: hubState.localClient,
+    });
+    const kb = Math.max(1, Math.round((res.size_bytes || 0) / 1024));
+    const pageInfo = (res.pages_orig && res.pages_styled)
+      ? `${res.pages_orig} 页 → ${res.pages_styled} 页`
+      : `${res.pages_styled || '?'} 页`;
+    if (res.saved_path) {
+      showToast(`已生成 ${res.filename}（${pageInfo} · ${kb} KB），已保存到下载目录`);
+    } else if (res.pdf_url) {
+      window.open(res.pdf_url, '_blank');
+      showToast(`已生成 ${res.filename}（${pageInfo} · ${kb} KB）`);
+    }
+  } catch (err) {
+    showToast(`重排失败：${err.message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
@@ -163,10 +197,16 @@ export function bindCoursesHub() {
   const box = $('courseList');
   if (!box) return;
   box.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-export-url]');
-    if (btn) {
+    const bk = e.target.closest('[data-booklet-course]');
+    if (bk) {
       e.preventDefault();
-      triggerExport(btn);
+      triggerBooklet(bk);
+      return;
+    }
+    const st = e.target.closest('[data-styled-lec]');
+    if (st) {
+      e.preventDefault();
+      triggerStyledPdf(st);
     }
   });
 }
