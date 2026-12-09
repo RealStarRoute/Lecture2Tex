@@ -109,7 +109,7 @@ class StudyToolsTest(unittest.TestCase):
     def test_course_booklet_pdf_with_cover_toc_and_bookmarks(self):
         lecs = vault.list_lectures()
         cid = lecs[0]["course_id"]
-        res = pdf_tools.build_course_booklet(cid)
+        res = pdf_tools.build_course_booklet(cid, use_tex_front=False)
         self.assertTrue(res["ok"])
         self.assertEqual(res["lectures"], 2)
         self.assertEqual(res["content_pages"], 5)

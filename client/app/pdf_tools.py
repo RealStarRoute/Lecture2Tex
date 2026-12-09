@@ -38,11 +38,139 @@ def _import_pymupdf():
             raise RuntimeError("当前环境未安装 PyMuPDF（pymupdf），无法合成 PDF") from exc
 
 
+def _tex_escape_booklet(s: str) -> str:
+    out = s.replace("\\", r"\textbackslash{}")
+    for ch, rep in (
+        ("&", r"\&"), ("%", r"\%"), ("#", r"\#"),
+        ("_", r"\_"), ("{", r"\{"), ("}", r"\}"),
+        ("~", r"\textasciitilde{}"), ("^", r"\textasciicircum{}"),
+    ):
+        out = out.replace(ch, rep)
+    return out
+
+
+def _render_cover_toc_tex(
+    course_name: str,
+    toc_entries: list[tuple[int, str, int]],  # (idx_1based, title, content_page_no)
+    total_content_pages: int,
+    today_str: str,
+) -> str:
+    """用 ctexart 生成出版级学术风合订本封面 + 带点线引导符的总目录。"""
+    esc_course = _tex_escape_booklet(course_name)
+    rows = []
+    for idx, title, c_pno in toc_entries:
+        esc_title = _tex_escape_booklet(title)
+        rows.append(
+            rf"\noindent\makebox[2.2em][l]{{\color{{accent}}\bfseries {idx:02d}}}"
+            rf"{{\color{{ink}} {esc_title}}} "
+            rf"{{\color{{muted}}\dotfill}}\ "
+            rf"{{\color{{ink}}\bfseries {c_pno}}}\par\vspace{{6.5pt}}"
+        )
+    toc_body = "\n".join(rows)
+
+    return rf"""\documentclass[11pt]{{ctexart}}
+\usepackage[a4paper,left=2.6cm,right=2.4cm,top=2.4cm,bottom=2.4cm]{{geometry}}
+\usepackage{{xcolor}}
+\usepackage{{tikz}}
+\usepackage{{fancyhdr}}
+
+\definecolor{{accent}}{{HTML}}{{8C1D24}}
+\definecolor{{accentlight}}{{HTML}}{{F7F1EE}}
+\definecolor{{ink}}{{HTML}}{{1F2329}}
+\definecolor{{muted}}{{HTML}}{{6B7280}}
+\definecolor{{rulegray}}{{HTML}}{{D6D2CC}}
+
+\pagestyle{{empty}}
+\setlength{{\parindent}}{{0pt}}
+
+\begin{{document}}
+% ==================== 学术风封面 ====================
+\begin{{tikzpicture}}[remember picture, overlay]
+  % 左侧深红书脊色带
+  \fill[accent] (current page.north west) rectangle ([xshift=1.1cm]current page.south west);
+  % 书脊内侧细金/灰装饰线
+  \draw[rulegray, line width=0.6pt] ([xshift=1.35cm, yshift=-1.4cm]current page.north west) -- ([xshift=1.35cm, yshift=1.4cm]current page.south west);
+  % 顶部极浅学术底纹带
+  \fill[accentlight] ([xshift=1.1cm]current page.north west) rectangle ([yshift=-2.8cm]current page.north east);
+  \draw[accent, line width=0.8pt] ([xshift=1.1cm, yshift=-2.8cm]current page.north west) -- ([yshift=-2.8cm]current page.north east);
+\end{{tikzpicture}}
+
+\vspace*{{-0.5cm}}
+{{\small\color{{accent}}\textbf{{LECTURE2TEX \quad · \quad 记学讲义合订本}}}}
+\hfill
+{{\small\color{{muted}} {today_str}}}
+
+\vspace{{4.6cm}}
+\noindent\rule{{3.2cm}}{{2.2pt}}\par
+\vspace{{0.8cm}}
+{{\fontsize{{34}}{{44}}\selectfont\bfseries\color{{ink}} {esc_course}\par}}
+\vspace{{0.55cm}}
+{{\Large\color{{accent}} 课程讲义合订本\par}}
+\vspace{{0.5cm}}
+{{\normalsize\color{{muted}} 依据课堂板书、语音转写与学术校验整理汇编\par}}
+
+\vfill
+
+\noindent{{\color{{rulegray}}\rule{{\linewidth}}{{0.6pt}}}}\par
+\vspace{{0.55cm}}
+\begin{{tabular}}{{@{{}}p{{2.4cm}}l@{{}}}}
+  {{\color{{muted}} 收录讲次}} & {{\color{{ink}}\bfseries 共 {len(toc_entries)} 讲}} \\[5pt]
+  {{\color{{muted}} 正文页数}} & {{\color{{ink}}\bfseries 共 {total_content_pages} 页}} \\[5pt]
+  {{\color{{muted}} 合订日期}} & {{\color{{ink}} {today_str}}} \\[5pt]
+  {{\color{{muted}} 排版特性}} & {{\color{{ink}} 含侧边栏多级书签、可点击总目录与连续页码}} \\
+\end{{tabular}}
+
+\vspace{{1.2cm}}
+{{\footnotesize\color{{muted}} 由 \textbf{{\color{{accent}}记学 (Lecture2Tex)}} 自动生成与合订}}
+
+\newpage
+% ==================== 出版级总目录 ====================
+\pagestyle{{fancy}}
+\fancyhf{{}}
+\renewcommand{{\headrulewidth}}{{0pt}}
+\fancyfoot[C]{{\footnotesize\color{{muted}} — \quad 目 录 \quad —}}
+
+\vspace*{{-0.2cm}}
+{{\LARGE\bfseries\color{{accent}} 目 \quad 录}}
+\hfill
+{{\small\color{{muted}} {esc_course} · 共 {len(toc_entries)} 讲}}
+\par\vspace{{6pt}}
+\noindent{{\color{{accent}}\rule{{\linewidth}}{{1.2pt}}}}\par
+\vspace{{-9pt}}
+\noindent{{\color{{rulegray}}\rule{{\linewidth}}{{0.4pt}}}}\par
+\vspace{{16pt}}
+
+{toc_body}
+
+\end{{document}}
+"""
+
+
+def _build_cover_toc_pdf_tex(
+    course_name: str,
+    toc_entries: list[tuple[int, str, int]],
+    total_content_pages: int,
+    today_str: str,
+    work_dir: Path,
+) -> Path | None:
+    """尝试用 Tectonic 编译出版级封面+目录 PDF；失败返回 None 自动回退。"""
+    tex_src = _render_cover_toc_tex(course_name, toc_entries, total_content_pages, today_str)
+    tex_path = work_dir / "_booklet_front.tex"
+    tex_path.write_text(tex_src, encoding="utf-8")
+    ok, _ = _compile_styled_tex(tex_path, work_dir)
+    pdf_path = work_dir / "_booklet_front.pdf"
+    if ok and pdf_path.is_file():
+        return pdf_path
+    return None
+
+
 def build_course_booklet(
     course_id: str,
     lecture_ids: list[str] | None = None,
+    *,
+    use_tex_front: bool = True,
 ) -> dict[str, Any]:
-    """将整门课（或选定讲次）的成稿 PDF 合并为带封面、可点击目录、书签与连续页码的合订本。"""
+    """将整门课（或选定讲次）的成稿 PDF 合并为带出版级封面、可点击目录、书签与连续页码的合订本。"""
     fitz = _import_pymupdf()
 
     all_lecs = vault.list_lectures()
@@ -68,7 +196,6 @@ def build_course_booklet(
         raise ValueError("该课程下暂无已编译完成的 PDF 讲义，无法生成合订本")
 
     course_name = entries[0]["lec"]["course"]
-    # 预先统计每讲页数与内部书签
     total_content_pages = 0
     lec_meta: list[dict[str, Any]] = []
     for item in entries:
@@ -92,75 +219,71 @@ def build_course_booklet(
     if not lec_meta:
         raise ValueError("所选讲次的 PDF 均为空文件")
 
-    # 计算目录页数（每页最多排 26 讲）
-    per_toc_page = 26
-    toc_pages_count = max(1, (len(lec_meta) + per_toc_page - 1) // per_toc_page)
-    # 1-based 页码偏移：封面(1) + 目录(toc_pages_count)
-    content_start_1based = 1 + toc_pages_count + 1
-
-    # 构建新 PDF
-    out_doc = fitz.open()
-    a4_w, a4_h = 595.28, 841.89
-    accent = (0.55, 0.11, 0.14)  # 记学深红
-    dark = (0.14, 0.15, 0.18)
-    muted = (0.45, 0.47, 0.52)
-    soft_line = (0.85, 0.84, 0.82)
-
-    # --- 1. 学术风封面页 ---
-    cover = out_doc.new_page(width=a4_w, height=a4_h)
-    cover.draw_rect(fitz.Rect(0, 0, a4_w, 18), color=accent, fill=accent)
-    cover.draw_rect(fitz.Rect(56, 220, 120, 224), color=accent, fill=accent)
-    cover.insert_textbox(
-        fitz.Rect(56, 240, a4_w - 56, 360),
-        course_name,
-        fontsize=30,
-        fontname="china-ss",
-        color=dark,
-    )
-    cover.insert_text(
-        (56, 375),
-        "课程讲义合订本",
-        fontsize=16,
-        fontname="china-ss",
-        color=accent,
-    )
-    cover.draw_line((56, 405), (a4_w - 56, 405), color=soft_line, width=0.8)
+    BOOKLET_DIR.mkdir(parents=True, exist_ok=True)
+    sig = hashlib.sha1(
+        f"{course_name}|{[m['title'] for m in lec_meta]}|{total_content_pages}|v2".encode("utf-8")
+    ).hexdigest()[:8]
+    work_dir = BOOKLET_DIR / f"bk_{sig}"
+    work_dir.mkdir(parents=True, exist_ok=True)
     today_str = datetime.date.today().strftime("%Y-%m-%d")
-    meta_lines = (
-        f"收录讲次：共 {len(lec_meta)} 讲\n"
-        f"正文总页数：{total_content_pages} 页\n"
-        f"合订日期：{today_str}"
-    )
-    cover.insert_textbox(
-        fitz.Rect(56, 425, a4_w - 56, 520),
-        meta_lines,
-        fontsize=11.5,
-        fontname="china-ss",
-        color=muted,
-        lineheight=1.6,
-    )
-    cover.insert_text(
-        (56, a4_h - 56),
-        "由 记学 (Lecture2Tex) 自动整理与合订 · 支持侧边栏书签与目录点击跳转",
-        fontsize=9,
-        fontname="china-ss",
-        color=muted,
+
+    # 预先计算每讲的正文相对起始页码（1-based）
+    rel_entries: list[tuple[int, str, int]] = []
+    acc = 1
+    for idx, meta in enumerate(lec_meta, 1):
+        rel_entries.append((idx, meta["title"], acc))
+        acc += meta["pages"]
+
+    # 1. 优先用 XeLaTeX/Tectonic 生成出版级封面与目录
+    front_pdf = (
+        _build_cover_toc_pdf_tex(course_name, rel_entries, total_content_pages, today_str, work_dir)
+        if use_tex_front else None
     )
 
-    # --- 2. 预创建目录页占位 ---
-    for _ in range(toc_pages_count):
-        out_doc.new_page(width=a4_w, height=a4_h)
+    out_doc = fitz.open()
+    muted = (0.45, 0.47, 0.52)
 
-    # --- 3. 逐讲拼接正文 + 收集书签 + 印制连续页码 ---
+    if front_pdf is not None:
+        with fitz.open(str(front_pdf)) as fdoc:
+            front_pages_count = len(fdoc)
+            out_doc.insert_pdf(fdoc)
+        toc_pages_count = max(1, front_pages_count - 1)
+    else:
+        # 优雅兜底：无 Tectonic 环境（如 CI 单元测试）用 PyMuPDF 绘制精简封面与目录
+        a4_w, a4_h = 595.28, 841.89
+        accent = (0.55, 0.11, 0.14)
+        dark = (0.14, 0.15, 0.18)
+        soft_line = (0.85, 0.84, 0.82)
+        per_toc_page = 26
+        toc_pages_count = max(1, (len(lec_meta) + per_toc_page - 1) // per_toc_page)
+        front_pages_count = 1 + toc_pages_count
+
+        cover = out_doc.new_page(width=a4_w, height=a4_h)
+        cover.draw_rect(fitz.Rect(0, 0, 28, a4_h), color=accent, fill=accent)
+        cover.draw_rect(fitz.Rect(28, 0, a4_w, 72), color=(0.97, 0.95, 0.93), fill=(0.97, 0.95, 0.93))
+        cover.insert_text((56, 44), "LECTURE2TEX · 记学讲义合订本", fontsize=10, fontname="china-ss", color=accent)
+        cover.draw_rect(fitz.Rect(56, 215, 136, 218), color=accent, fill=accent)
+        cover.insert_textbox(fitz.Rect(56, 232, a4_w - 56, 340), course_name, fontsize=30, fontname="china-ss", color=dark)
+        cover.insert_text((56, 360), "课程讲义合订本", fontsize=15, fontname="china-ss", color=accent)
+        cover.draw_line((56, 392), (a4_w - 56, 392), color=soft_line, width=0.8)
+        cover.insert_textbox(
+            fitz.Rect(56, 412, a4_w - 56, 510),
+            f"收录讲次：共 {len(lec_meta)} 讲\n正文总页数：{total_content_pages} 页\n合订日期：{today_str}",
+            fontsize=11.5, fontname="china-ss", color=muted, lineheight=1.6,
+        )
+        for _ in range(toc_pages_count):
+            out_doc.new_page(width=a4_w, height=a4_h)
+
+    content_start_1based = front_pages_count + 1
     merged_toc: list[list[Any]] = [[1, "目录", 2]]
     cur_page_1based = content_start_1based
-    toc_entries: list[tuple[str, int, int]] = []  # (title, abs_page_1based, content_page_no)
+    toc_targets: list[tuple[int, str, int, int]] = []  # (idx, title, abs_page_1based, content_page_no)
     content_page_counter = 0
 
-    for meta in lec_meta:
+    for idx, meta in enumerate(lec_meta, 1):
         start_abs = cur_page_1based
         start_content_no = content_page_counter + 1
-        toc_entries.append((meta["title"], start_abs, start_content_no))
+        toc_targets.append((idx, meta["title"], start_abs, start_content_no))
         merged_toc.append([1, meta["title"], start_abs])
 
         src = fitz.open(str(meta["pdf"]))
@@ -169,18 +292,15 @@ def build_course_booklet(
         finally:
             src.close()
 
-        # 继承该讲内部节书签（降一级挂在该讲下面）
         for lvl, title, pno in meta["toc"]:
             if not title or pno < 1 or pno > meta["pages"]:
                 continue
             merged_toc.append([min(lvl + 1, 3), str(title).strip(), start_abs + pno - 1])
 
-        # 为刚插入的页面打统一底部页码
         for offset in range(meta["pages"]):
             content_page_counter += 1
             page = out_doc[start_abs - 1 + offset]
             pw, ph = page.rect.width, page.rect.height
-            # 右下角轻印连续页码，不遮盖原底栏居中文字
             page.insert_text(
                 (pw - 62, ph - 22),
                 f"{content_page_counter} / {total_content_pages}",
@@ -188,50 +308,63 @@ def build_course_booklet(
                 fontname="helv",
                 color=muted,
             )
-
         cur_page_1based += meta["pages"]
 
-    # --- 4. 填充可点击总目录页（insert_pdf 后重新索引 Page 对象，避免旧引用失效） ---
-    for tp_idx in range(toc_pages_count):
-        tp = out_doc[1 + tp_idx]
-        tp.insert_text(
-            (56, 72),
-            "目 录" + (f"（续 {tp_idx + 1}）" if tp_idx > 0 else ""),
-            fontsize=18,
-            fontname="china-ss",
-            color=accent,
-        )
-        tp.draw_line((56, 86), (a4_w - 56, 86), color=accent, width=1.0)
-
-        chunk = toc_entries[tp_idx * per_toc_page : (tp_idx + 1) * per_toc_page]
-        y = 116.0
-        row_h = 25.0
-        for title, abs_pno, c_pno in chunk:
-            label = title if len(title) <= 38 else title[:37] + "…"
-            tp.insert_text((60, y), label, fontsize=11, fontname="china-ss", color=dark)
-            p_str = f"第 {c_pno} 页"
-            tp.insert_text((a4_w - 102, y), p_str, fontsize=10.5, fontname="china-ss", color=muted)
-            tp.draw_line((60, y + 6), (a4_w - 56, y + 6), color=(0.92, 0.91, 0.90), width=0.4)
-            # 添加可点击跳转链接（0-based 页码）
-            tp.insert_link({
-                "kind": fitz.LINK_GOTO,
-                "from": fitz.Rect(56, y - 13, a4_w - 56, y + 6),
-                "page": abs_pno - 1,
-            })
-            y += row_h
+    # 3. 为总目录页挂接精准可点击跳转链接
+    if front_pdf is not None:
+        for idx, title, abs_pno, _ in toc_targets:
+            num_key = f"{idx:02d}"
+            linked = False
+            for tp_i in range(1, front_pages_count):
+                tp = out_doc[tp_i]
+                pw = tp.rect.width
+                # 用标题前 12 字或序号定位目录行
+                hits = tp.search_for(title[:12]) or tp.search_for(num_key)
+                if hits:
+                    r = hits[0]
+                    tp.insert_link({
+                        "kind": fitz.LINK_GOTO,
+                        "from": fitz.Rect(56, r.y0 - 3, pw - 56, r.y1 + 4),
+                        "page": abs_pno - 1,
+                    })
+                    linked = True
+                    break
+            if not linked:
+                # 保底：忽略未定位到的条目，侧边栏书签仍完整可用
+                pass
+    else:
+        a4_w = 595.28
+        accent = (0.55, 0.11, 0.14)
+        dark = (0.14, 0.15, 0.18)
+        per_toc_page = 26
+        for tp_idx in range(toc_pages_count):
+            tp = out_doc[1 + tp_idx]
+            tp.insert_text((56, 72), "目 录" + (f"（续 {tp_idx + 1}）" if tp_idx > 0 else ""), fontsize=18, fontname="china-ss", color=accent)
+            tp.draw_line((56, 86), (a4_w - 56, 86), color=accent, width=1.0)
+            chunk = toc_targets[tp_idx * per_toc_page : (tp_idx + 1) * per_toc_page]
+            y = 116.0
+            for idx, title, abs_pno, c_pno in chunk:
+                label = f"{idx:02d}  " + (title if len(title) <= 36 else title[:35] + "…")
+                tp.insert_text((60, y), label, fontsize=11, fontname="china-ss", color=dark)
+                tp.insert_text((a4_w - 92, y), f"第 {c_pno} 页", fontsize=10.5, fontname="china-ss", color=muted)
+                tp.draw_line((60, y + 6), (a4_w - 56, y + 6), color=(0.92, 0.91, 0.90), width=0.4)
+                tp.insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(56, y - 13, a4_w - 56, y + 6), "page": abs_pno - 1})
+                y += 25.0
 
     out_doc.set_toc(merged_toc)
 
-    BOOKLET_DIR.mkdir(parents=True, exist_ok=True)
-    sig = hashlib.sha1(
-        f"{course_name}|{[m['title'] for m in lec_meta]}|{total_content_pages}".encode("utf-8")
-    ).hexdigest()[:8]
     fname = f"{_safe_name(course_name)}_讲义合订本.pdf"
-    out_path = BOOKLET_DIR / f"bk_{sig}" / fname
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path = work_dir / fname
     out_doc.save(str(out_path), garbage=3, deflate=True)
     total_pages = len(out_doc)
     out_doc.close()
+
+    # 清理临时封面中间文件
+    for tmp_name in ("_booklet_front.tex", "_booklet_front.pdf"):
+        try:
+            (work_dir / tmp_name).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     return {
         "ok": True,
@@ -244,6 +377,7 @@ def build_course_booklet(
         "size_bytes": out_path.stat().st_size,
         "pdf_path": str(out_path),
         "pdf_url": f"/api/tools/booklet/bk_{sig}/{fname}",
+        "tex_front": front_pdf is not None,
     }
 
 
@@ -372,15 +506,41 @@ def _compile_styled_tex(tex_path: Path, out_dir: Path) -> tuple[bool, str]:
 
 
 def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -> dict[str, Any]:
-    """基于单讲 notes.tex 编译 iPad 留白批注版（ipad）或打印省纸紧凑版（print）。"""
-    if style not in ("ipad", "print"):
-        raise ValueError("style 必须为 ipad 或 print")
+    """导出单讲 PDF：标准阅读版（standard）、iPad 留白批注版（ipad）或打印省纸紧凑版（print）。"""
+    if style not in ("standard", "ipad", "print"):
+        raise ValueError("style 必须为 standard、ipad 或 print")
 
     all_lecs = vault.list_lectures()
     meta = next((x for x in all_lecs if x["id"] == lecture_id), None)
     ldir = vault.resolve_lecture_dir(lecture_id)
     if meta is None or ldir is None:
         raise ValueError("未找到指定讲次")
+
+    orig_pdf = vault._find_pdf(ldir)
+    if style == "standard":
+        if orig_pdf is None or not orig_pdf.is_file():
+            raise ValueError("该讲次尚未编译标准 PDF")
+        pages_orig = 0
+        try:
+            fitz = _import_pymupdf()
+            with fitz.open(str(orig_pdf)) as d:
+                pages_orig = len(d)
+        except Exception:
+            pass
+        fname = f"{_safe_name(meta['title'])}.pdf"
+        return {
+            "ok": True,
+            "id": "standard",
+            "style": "standard",
+            "title": meta["title"],
+            "filename": fname,
+            "compiled": True,
+            "pages_orig": pages_orig,
+            "pages_styled": pages_orig,
+            "size_bytes": orig_pdf.stat().st_size,
+            "pdf_path": str(orig_pdf),
+            "pdf_url": f"/api/vault/lectures/{lecture_id}/pdf",
+        }
 
     tex_path = ldir / "notes.tex"
     if not tex_path.is_file():

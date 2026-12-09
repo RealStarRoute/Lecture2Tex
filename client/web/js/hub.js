@@ -84,9 +84,14 @@ export async function loadCoursesHub() {
           </div>
           <div class="lec-actions">
             <a class="btn-link primary" href="${esc(readUrl)}" title="讲义与视频时间戳联动阅读">📖 联动阅读</a>
-            ${l.has_pdf ? `<a class="btn-link" href="${esc(pdfUrl)}" target="_blank">📄 PDF</a>` : ''}
-            <button type="button" class="btn-sm" data-styled-lec="${esc(l.id)}" data-styled-mode="ipad" title="右侧留 33% 空白与手写辅助线，适合 GoodNotes/Notability 批注">✏️ iPad 留白版</button>
-            <button type="button" class="btn-sm" data-styled-lec="${esc(l.id)}" data-styled-mode="print" title="紧凑窄边距省纸排版，打印费直降约 35%">🖨 打印省纸版</button>
+            <div class="export-dd">
+              <button type="button" class="btn-sm" data-export-toggle="1">⬇ 导出 PDF ▾</button>
+              <div class="export-menu" hidden>
+                ${l.has_pdf ? `<button type="button" data-styled-lec="${esc(l.id)}" data-styled-mode="standard">📄 标准阅读版 PDF</button>` : ''}
+                <button type="button" data-styled-lec="${esc(l.id)}" data-styled-mode="ipad">✏️ iPad 留白批注版</button>
+                <button type="button" data-styled-lec="${esc(l.id)}" data-styled-mode="print">🖨 打印省纸紧凑版</button>
+              </div>
+            </div>
             <button type="button" class="btn-sm" data-distill-lec="${esc(l.id)}" title="用大模型纠错凝练本讲的作业/考试/答疑提醒">📌 提炼提醒</button>
             <a class="btn-link" href="${esc(csHash)}">📑 速查卡</a>
           </div>
@@ -171,9 +176,14 @@ async function triggerStyledPdf(btn) {
   const lid = btn.dataset.styledLec;
   const mode = btn.dataset.styledMode;
   if (!lid || !mode) return;
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = mode === 'ipad' ? '⏳ 重排 iPad 版…' : '⏳ 重排省纸版…';
+  const dd = btn.closest('.export-dd');
+  const toggleBtn = dd?.querySelector('[data-export-toggle]');
+  const menu = dd?.querySelector('.export-menu');
+  if (menu) menu.hidden = true;
+  const targetBtn = toggleBtn || btn;
+  const orig = targetBtn.textContent;
+  targetBtn.disabled = true;
+  targetBtn.textContent = mode === 'standard' ? '⏳ 导出中…' : (mode === 'ipad' ? '⏳ 生成 iPad 版…' : '⏳ 生成省纸版…');
   try {
     const res = await apiPost('/api/tools/styled-pdf', {
       lecture_id: lid,
@@ -181,20 +191,20 @@ async function triggerStyledPdf(btn) {
       save: hubState.localClient,
     });
     const kb = Math.max(1, Math.round((res.size_bytes || 0) / 1024));
-    const pageInfo = (res.pages_orig && res.pages_styled)
+    const pageInfo = (res.pages_orig && res.pages_styled && res.pages_orig !== res.pages_styled)
       ? `${res.pages_orig} 页 → ${res.pages_styled} 页`
       : `${res.pages_styled || '?'} 页`;
     if (res.saved_path) {
-      showToast(`已生成 ${res.filename}（${pageInfo} · ${kb} KB），已保存到下载目录`);
+      showToast(`已导出 ${res.filename}（${pageInfo} · ${kb} KB）到下载目录`);
     } else if (res.pdf_url) {
       window.open(res.pdf_url, '_blank');
-      showToast(`已生成 ${res.filename}（${pageInfo} · ${kb} KB）`);
+      showToast(`已导出 ${res.filename}（${pageInfo} · ${kb} KB）`);
     }
   } catch (err) {
-    showToast(`重排失败：${err.message}`);
+    showToast(`导出失败：${err.message}`);
   } finally {
-    btn.disabled = false;
-    btn.textContent = orig;
+    targetBtn.disabled = false;
+    targetBtn.textContent = orig;
   }
 }
 
@@ -204,15 +214,21 @@ async function triggerDistillAlerts(btn) {
   const orig = btn.textContent;
   btn.disabled = true;
   btn.textContent = '⏳ 提炼中…';
+  const card = btn.closest('.lec-card');
+  const slot = card?.querySelector('.lec-alerts-slot');
+  if (slot) slot.innerHTML = '<div class="lec-alerts-empty">⏳ 正在扫描本讲语音并纠错提炼作业/考试提醒…</div>';
   try {
     const res = await apiPost('/api/tools/alerts/distill', { lecture_id: lid, force: true });
     const alerts = res.alerts || [];
     hubState.alertsMap[lid] = alerts;
-    const card = btn.closest('.lec-card');
-    const slot = card?.querySelector('.lec-alerts-slot');
-    if (slot) slot.innerHTML = renderAlertsHtml(lid, alerts);
+    if (slot) {
+      slot.innerHTML = alerts.length
+        ? renderAlertsHtml(lid, alerts)
+        : '<div class="lec-alerts-empty">✓ 已扫描本讲语音，未发现明确的作业、考试或调课通知。</div>';
+    }
     showToast(alerts.length ? `已提炼 ${alerts.length} 条干净课堂提醒` : '本讲未检测到明确作业/考试/事务提醒');
   } catch (err) {
+    if (slot) slot.innerHTML = `<div class="lec-alerts-empty err">提炼失败：${esc(err.message)}</div>`;
     showToast(`提炼失败：${err.message}`);
   } finally {
     btn.disabled = false;
@@ -224,6 +240,17 @@ export function bindCoursesHub() {
   const box = $('courseList');
   if (!box) return;
   box.addEventListener('click', (e) => {
+    const toggle = e.target.closest('[data-export-toggle]');
+    if (toggle) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dd = toggle.closest('.export-dd');
+      const menu = dd?.querySelector('.export-menu');
+      const wasOpen = menu && !menu.hidden;
+      document.querySelectorAll('.export-menu').forEach(m => { m.hidden = true; });
+      if (menu) menu.hidden = wasOpen;
+      return;
+    }
     const bk = e.target.closest('[data-booklet-course]');
     if (bk) {
       e.preventDefault();
@@ -240,6 +267,11 @@ export function bindCoursesHub() {
     if (dl) {
       e.preventDefault();
       triggerDistillAlerts(dl);
+    }
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.export-dd')) {
+      document.querySelectorAll('.export-menu').forEach(m => { m.hidden = true; });
     }
   });
 }
