@@ -494,7 +494,20 @@ async function refreshJobs(){
     else if(!CUR&&JOBS.length){selectJob(JOBS[0].id)}
   }catch(e){}
 }
-function updateMeta(){ /* 由 pollDetail 统一刷新，列表轮询不再重复请求 */ }
+function updateMeta(){
+  if(!CUR) return;
+  const item=JOBS.find(j=>j.id===CUR);
+  if(!item) return;
+  const changed=!curJob
+    || item.status!==curJob.status
+    || item.stage!==curJob.stage
+    || (item.attempt||1)!==(curJob.attempt||1)
+    || (item.started||0)!==(curJob.started||0)
+    || (item.finished||0)!==(curJob.finished||0)
+    || (item.error||'')!==(curJob.error||'');
+  const needStream=!isTerminalJob(item) && (!jobES || jobESId!==CUR);
+  if(changed || needStream) pollDetail();
+}
 function closeJobStream(){
   if(jobES){
     try{ jobES.close(); }catch(e){}
@@ -840,7 +853,7 @@ function renderRes(name){
 async function jobAction(act){
   if(!CUR)return;
   if(act==='cancel'&&!confirm('确认取消该任务？'))return;
-  try{await api(`/api/jobs/${CUR}/${act}`,{method:'POST'});toast(act==='cancel'?'已请求取消':'已从断点恢复');refreshJobs()}
+  try{await api(`/api/jobs/${CUR}/${act}`,{method:'POST'});toast(act==='cancel'?'已请求取消':'已从断点恢复');await refreshJobs();pollDetail()}
   catch(e){toast(e.message,false)}
 }
 function onResumeClick(){
@@ -1122,7 +1135,7 @@ async function rvIgnoreAndCompile(){
   if(!CUR) return;
   try{
     const r=await api(`/api/jobs/${encodeURIComponent(CUR)}/ignore-review`,{method:'POST'});
-    if(r&&r.ok){toast('已忽略剩余校验争议，正在继续编译 PDF');refreshJobs()}
+    if(r&&r.ok){toast('已忽略剩余校验争议，正在继续编译 PDF');await refreshJobs();pollDetail()}
     else toast('当前任务状态不支持继续编译',false);
   }catch(e){toast(e.message||'操作失败',false)}
 }
@@ -1164,7 +1177,8 @@ async function rvEditTexLine(btn, startLn, endLn){
         delete resCache[ck('notes.tex')];
         box.remove();
         toast('已保存修改，正在重编 PDF');
-        refreshJobs();
+        await refreshJobs();
+        pollDetail();
       }else toast('保存失败',false);
     }catch(e){toast(e.message||'保存失败',false)}
   };
@@ -1526,4 +1540,10 @@ loadCourseDirs().catch(()=>{});
 loadSys().catch(()=>{});
 refreshJobs().then(()=>{ if(JOBS.length&&!CUR) selectJob(JOBS[0].id); });
 setInterval(refreshJobs,2500);
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden){
+    refreshJobs();
+    if(CUR) pollDetail();
+  }
+});
 setInterval(loadSys,30000);

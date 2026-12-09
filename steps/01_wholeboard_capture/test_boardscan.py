@@ -801,3 +801,41 @@ class SpeedupTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["board_id"], 0)
         self.assertEqual(len(written_pngs), 1)
+
+    def test_render_page_aligns_vertically_shifted_sliding_blackboard(self):
+        class FakeFeat:
+            def __init__(self, cal):
+                pass
+            s = 1.0
+            med = np.array([50, 128, 128])
+            def masks(self, frame):
+                z = np.zeros(frame.shape[:2], np.uint8)
+                return frame, z, z, z, z, z
+
+        H, W = 180, 260
+        # 构造带清晰粉笔横/竖线的黑板
+        clean = np.full((H, W, 3), 50, np.uint8)
+        for y in (45, 90, 135):
+            clean[y:y + 3, 25:235] = 220
+        for x in (60, 120, 180):
+            clean[35:145, x:x + 3] = 220
+
+        # 底帧：中间一块被人挡住
+        f0 = clean.copy()
+        f0[75:115, 105:155] = 20
+        m0 = np.zeros((H, W), bool)
+        m0[75:115, 105:155] = True
+
+        # 补洞帧：黑板整体向上微移 10px（即内容在 y-10 处，需下移 +10px 对齐底帧）
+        f1 = np.full((H, W, 3), 50, np.uint8)
+        f1[:-10, :] = clean[10:, :]
+        m1 = np.zeros((H, W), bool)
+
+        page = {"rect": [6, 6, W - 6, H - 6], "mode": "classroom"}
+        with patch("render.Feat", FakeFeat):
+            out, valid = B.render_page(page, [0, 1], {0: f0, 1: f1}, {}, {0: m0, 1: m1})
+
+        # 被补洞区域中原来的 y=90 粉笔横线应对齐在原位置，无 10px 重影
+        self.assertTrue(valid[90, 130])
+        self.assertGreater(int(out[91, 130, 0]), 180)
+        self.assertLess(int(out[81, 130, 0]), 80)

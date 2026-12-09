@@ -399,13 +399,71 @@ def _blend_patch(out: np.ndarray, src: np.ndarray, take: np.ndarray, feather: in
     out[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
 
 
+def _estimate_shift(
+    src: np.ndarray,
+    dst: np.ndarray,
+    ref_mask: np.ndarray,
+    *,
+    max_shift: float = 36.0,
+) -> tuple[float, float, bool]:
+    """用相位相关估计补洞源帧 src 相对底帧 dst 的平移量 (dx, dy)。
+
+    返回 (dx, dy, usable)：
+    - 将 src 平移 (+dx, +dy) 即可与 dst 对齐；
+    - 若共同可见区纹理足够且位移超过 max_shift（推拉黑板被推走较远），usable=False 跳过该帧防止重影。
+    """
+    h, w = dst.shape[:2]
+    if h < 48 or w < 48 or int(ref_mask.sum()) < 600:
+        return 0.0, 0.0, True
+    gs = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gd = cv2.cvtColor(dst, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # 高通滤波：对齐粉笔笔画/板边纹理，忽略缓慢光照与曝光漂移
+    hs = gs - cv2.GaussianBlur(gs, (15, 15), 0)
+    hd = gd - cv2.GaussianBlur(gd, (15, 15), 0)
+    mask_f = ref_mask.astype(np.float32)
+    hs *= mask_f
+    hd *= mask_f
+    if float(np.std(hs)) < 1.5 or float(np.std(hd)) < 1.5:
+        return 0.0, 0.0, True
+    win = cv2.createHanningWindow((w, h), cv2.CV_32F)
+    (dx, dy), resp = cv2.phaseCorrelate(hs, hd, win)
+    if resp < 0.12:
+        return 0.0, 0.0, True
+    dist = float(np.hypot(dx, dy))
+    if dist < 0.75:
+        return 0.0, 0.0, True
+    if dist > max_shift:
+        return float(dx), float(dy), False
+    return float(dx), float(dy), True
+
+
+def _warp_shift_img(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    if dx == 0.0 and dy == 0.0:
+        return img
+    h, w = img.shape[:2]
+    M = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _warp_shift_mask(mask: np.ndarray, dx: float, dy: float, *, border_val: int = 1) -> np.ndarray:
+    if dx == 0.0 and dy == 0.0:
+        return mask
+    h, w = mask.shape[:2]
+    M = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+    warped = cv2.warpAffine(
+        mask.astype(np.uint8), M, (w, h),
+        flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=border_val,
+    )
+    return warped > 0
+
+
 def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal: dict,
                 person: dict[int, np.ndarray] | None = None,
                 sc: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """原分辨率无痕合成：干净底帧优先，被挡区域经曝光对齐+羽化融合由其他帧补齐。
+    """原分辨率无痕合成：干净底帧优先，被挡区域经平移配准+曝光对齐+羽化融合由其他帧补齐。
 
-    1. 第一轮用外扩人形+颜色掩码（含人影/手臂安全边）补齐主区域，并在粘贴前匹配曝光
-       与边界羽化，消除硬拼缝和半透明暗影；
+    1. 第一轮用外扩人形+颜色掩码（含人影/手臂安全边）补齐主区域，并在粘贴前估计推拉黑板
+       微小位移、匹配曝光与边界羽化，消除推拉重影、硬拼缝和半透明暗影；
     2. 第二轮用未外扩人形掩码 + 5px 边界保护从真实帧恢复安全边像素；
     3. 全部帧均不可见的像素保留观测原图，绝不涂抹纯色人影块。
     返回 (图, 看清过的像素掩码)。
@@ -425,6 +483,7 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
 
     out = None
     filled = None
+    shifts: dict[int, tuple[float, float, bool]] = {}
     for i in views:
         f = frames[i]
         crop = f[y0:y1, x0:x1]
@@ -438,7 +497,16 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
         occ = (cv2.dilate(occ, kpad)[y0:y1, x0:x1] > 0) | per
         if out is None:
             out, filled = crop.copy(), ~occ
+            shifts[i] = (0.0, 0.0, True)
         else:
+            ref0 = filled & ~occ & ~static
+            dx, dy, usable = _estimate_shift(crop, out, ref0)
+            shifts[i] = (dx, dy, usable)
+            if not usable:
+                continue
+            if dx != 0.0 or dy != 0.0:
+                crop = _warp_shift_img(crop, dx, dy)
+                occ = _warp_shift_mask(occ, dx, dy, border_val=1)
             take = ~filled & ~occ
             if take.any():
                 ref = filled & ~occ & ~static
@@ -452,10 +520,16 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
         for i in views:
             if i not in person:
                 continue
+            dx, dy, usable = shifts.get(i, (0.0, 0.0, True))
+            if not usable:
+                continue
             raw = cv2.dilate(person[i].astype(np.uint8), guard)[y0:y1, x0:x1] > 0
+            crop = frames[i][y0:y1, x0:x1]
+            if dx != 0.0 or dy != 0.0:
+                crop = _warp_shift_img(crop, dx, dy)
+                raw = _warp_shift_mask(raw, dx, dy, border_val=1)
             take = ~filled & ~raw
             if take.any():
-                crop = frames[i][y0:y1, x0:x1]
                 ref = filled & ~raw & ~static
                 crop_adj = _match_exposure(crop, out, ref)
                 _blend_patch(out, crop_adj, take, feather=5)

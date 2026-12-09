@@ -663,16 +663,22 @@ def main(argv=None) -> int:
     if args.image_redraw and args.redraw_mode != "tikz":
         from image_api import (
             ImageAPIClient,
+            ImageAPIConfigError,
             build_critic_vlm_client,
             build_fallback_client,
             describe_image_config,
             load_image_api_config,
         )
-        img_cfg = load_image_api_config(args.image_api_config)
-        print("④b 独立生图 API：%s" % describe_image_config(img_cfg))
-        img_client = ImageAPIClient(img_cfg)
-        fallback_img_client = build_fallback_client(img_cfg)
-        critic_vlm_client = build_critic_vlm_client(img_cfg)
+        try:
+            img_cfg = load_image_api_config(args.image_api_config)
+        except ImageAPIConfigError as exc:
+            print(f"⚠️ ④b 未配置独立生图 API（{exc}），自动关闭生图重绘，继续执行 VLM 复核与图注精修")
+            args.image_redraw = False
+        else:
+            print("④b 独立生图 API：%s" % describe_image_config(img_cfg))
+            img_client = ImageAPIClient(img_cfg)
+            fallback_img_client = build_fallback_client(img_cfg)
+            critic_vlm_client = build_critic_vlm_client(img_cfg)
     max_tokens = 12000 if args.think else 4096
 
     redraw_targets = (
