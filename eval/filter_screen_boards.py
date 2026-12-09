@@ -39,9 +39,8 @@ import cv2
 import numpy as np
 
 
-def color_fracs(path: Path) -> tuple[float, float, float, float]:
-    im = cv2.imread(str(path))
-    if im is None:
+def color_fracs_bgr(im: np.ndarray | None) -> tuple[float, float, float, float]:
+    if im is None or im.size == 0:
         return -1.0, -1.0, -1.0, -1.0
     hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[..., 0].astype(int), hsv[..., 1].astype(int), hsv[..., 2].astype(int)
@@ -50,6 +49,10 @@ def color_fracs(path: Path) -> tuple[float, float, float, float]:
     blue = (((H < 25) | (H > 110)) & (S > 60)).mean() * 100
     dark_neutral = ((V < 110) & (S < 120) & ~((H >= 35) & (H <= 85))).mean() * 100
     return green, bright, blue, dark_neutral
+
+
+def color_fracs(path: Path) -> tuple[float, float, float, float]:
+    return color_fracs_bgr(cv2.imread(str(path)))
 
 
 def is_screen(green: float, bright: float, blue: float, dark_neutral: float) -> bool:
@@ -109,11 +112,64 @@ def lecture_has_green_board(lecture: Path) -> bool:
     return False
 
 
-def classify_page(cls_model, path: Path) -> tuple[str, float]:
+def classify_page(cls_model, source: Path | np.ndarray) -> tuple[str, float]:
     """二分类：blackboard（保留）/ other（幕布、投屏、照片 → 删）。"""
-    r = cls_model.predict(str(path), imgsz=224, verbose=False)
+    inp = str(source) if isinstance(source, Path) else source
+    r = cls_model.predict(inp, imgsz=224, verbose=False)
     probs = r[0].probs
     return cls_model.names[probs.top1], float(probs.top1conf)
+
+
+def filter_rendered_boards(
+    boards: list[dict],
+    imgs: list[np.ndarray],
+    *,
+    cls_model=None,
+    cls_conf: float = 0.75,
+) -> tuple[list[int], list[str]]:
+    """内存态幕布假板过滤：在 boardscan 写盘前直接剔除假幕布页，避免先落盘再删文件。
+
+    返回 (保留的下标列表, 被剔除的标识/原因列表)。
+    """
+    if not boards:
+        return [], []
+    main_ppt = has_main_ppt(boards)
+    side_drop = {i for i, b in enumerate(boards) if is_side_ppt_screen(b, main_ppt)}
+
+    # 讲次级绿板保护：统计所有 classroom 页中绿板占比 >= 40% 的页数
+    fracs: dict[int, tuple[float, float, float, float]] = {}
+    green_votes = 0
+    for i, b in enumerate(boards):
+        if b.get("mode") != "classroom":
+            continue
+        f = color_fracs_bgr(imgs[i])
+        fracs[i] = f
+        if f[0] >= 40:
+            green_votes += 1
+    has_green = green_votes >= 2
+
+    keep_idx: list[int] = []
+    dropped: list[str] = []
+    for i, b in enumerate(boards):
+        tag = str(b.get("stem") or f"#{i}")
+        if i in side_drop:
+            dropped.append(f"{tag}(side_ppt)")
+            continue
+        if b.get("mode") != "classroom":
+            keep_idx.append(i)
+            continue
+        if has_green:
+            g, br, bl, dn = fracs[i]
+            if is_screen(g, br, bl, dn):
+                dropped.append(f"{tag}(screen_color)")
+                continue
+        elif cls_model is not None:
+            label, conf = classify_page(cls_model, imgs[i])
+            if label == "other" and conf >= cls_conf:
+                dropped.append(f"{tag}(cls:{conf:.2f})")
+                continue
+        keep_idx.append(i)
+    return keep_idx, dropped
 
 
 def main(argv=None) -> int:

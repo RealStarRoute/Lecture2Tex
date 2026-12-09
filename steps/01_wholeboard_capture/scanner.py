@@ -1,0 +1,374 @@
+"""阶段 ①-2：1 fps 粗扫特征提取、ffmpeg 预缩放管道、批量人形检测与 scan.npz 缓存。"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from calibrate import _is_sidebar_ppt_frame
+from scan_config import EDGE_SEGS, GRID, INK_THR, OCC_OPEN, SCAN_SCHEMA, TOPHAT_K, WS
+
+# ───────────────────────────────────────────────────────────── 2. 粗扫
+class Feat:
+    """一帧的粗扫特征提取器（无状态，可多线程）。"""
+
+    def __init__(self, cal: dict, det=None):
+        self.det = det
+        self._lock = threading.Lock()
+        self.ppt_layout = cal.get("ppt_layout")
+        W, H = cal["size"]
+        self.s = WS / W
+        self.hs = int(round(H * self.s))
+        self.med = np.array(cal["med"], np.float32)
+        self.mad = np.maximum(np.array(cal["mad"], np.float32), [8, 3, 3])
+        pad = 12                                   # 检测器的框常切掉板的上下沿
+        self.rois = [[max(0, int(round(r[0] * self.s))), max(0, int(round(r[1] * self.s)) - pad),
+                      min(WS, int(round(r[2] * self.s))), min(self.hs, int(round(r[3] * self.s)) + pad)]
+                     for r in cal["rois"]]
+        self.gh, self.gw = self.hs // GRID, WS // GRID
+        self.k_th = np.ones((TOPHAT_K, TOPHAT_K), np.uint8)
+        # 「非板面颜色的大块」= 遮挡物。开运算核要比最粗的粉笔笔画大：data/5 的黄粉笔在
+        # 960 宽下 5~8px，9×9 去不掉，整片字被当成遮挡、再被填成底色抹掉
+        self.k_occ = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (OCC_OPEN, OCC_OPEN))
+        self.k_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+
+    def masks(self, frame: np.ndarray):
+        if frame.shape[0] == self.hs and frame.shape[1] == WS:
+            small = frame
+        else:
+            small = cv2.resize(frame, (WS, self.hs), interpolation=cv2.INTER_AREA)
+        lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.int16)
+        d = np.abs(lab - self.med)
+        board = ((d[..., 1] < 3.5 * self.mad[1]) & (d[..., 2] < 3.5 * self.mad[2])
+                 & (d[..., 0] < 3 * self.mad[0]))
+        g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, self.k_th)
+        # 暗笔画 = 底帽：亮底（投影幕/白板）上的深色字。粉笔字是「亮笔画」（tophat），
+        # 幻灯片是「暗笔画」（bottom-hat）——两者极性相反，扫描时都存下来，
+        # 分页时按这块区域是板书还是幕布选用哪一种。
+        bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, self.k_th)
+        nb = (~board).astype(np.uint8)
+        blob = cv2.morphologyEx(nb, cv2.MORPH_OPEN, self.k_occ)
+        return small, board, th > INK_THR, blob > 0, g, bh > INK_THR
+
+    def _is_ppt_frame(self, g: np.ndarray) -> bool:
+        """明确属于 PPT 录屏帧（无真人遮挡黑板）时返回 True，用于跳过冗余人形检测。"""
+        if self.ppt_layout == "pip" and float((g > 175).mean()) >= 0.40:
+            return True
+        if self.ppt_layout == "sidebar" and _is_sidebar_ppt_frame(g)[0]:
+            return True
+        return False
+
+    def _person_from_detect(self, small: np.ndarray) -> np.ndarray:
+        m = np.zeros(small.shape[:2], bool)
+        dets = self.det.detect(small)
+        for b in dets:
+            if b.label == "person" and b.mask is not None:
+                m |= b.mask
+        return m
+
+    def person(self, small: np.ndarray) -> np.ndarray:
+        """检测器给的人形掩码（粗扫分辨率，外扩一圈）。颜色判不出穿得和板一个颜色的人
+        （data/5 灰板 + 深灰西装：人被当成「没字的板面」→ 字被挡 = 被擦，提前翻页）。"""
+        if self.det is None:
+            return np.zeros(small.shape[:2], bool)
+        with self._lock:                       # 检测器（GPU）不并发；解码/特征在各线程里
+            m = self._person_from_detect(small)
+        return cv2.dilate(m.astype(np.uint8), self.k_pad) > 0 if m.any() else m
+
+    def person_batch(self, smalls: list[np.ndarray]) -> list[np.ndarray]:
+        """批量获取多帧人形掩码（外扩一圈）；若检测器无批接口则自动回退逐帧 detect()。"""
+        if not smalls:
+            return []
+        if self.det is None:
+            return [np.zeros(s.shape[:2], bool) for s in smalls]
+        with self._lock:
+            if hasattr(self.det, "detect_person_masks_batch"):
+                raw_masks = self.det.detect_person_masks_batch(smalls, batch_size=len(smalls))
+            else:
+                raw_masks = [self._person_from_detect(s) for s in smalls]
+        return [
+            (cv2.dilate(m.astype(np.uint8), self.k_pad) > 0 if m.any() else m)
+            for m in raw_masks
+        ]
+
+    def _finalize(self, board: np.ndarray, ink: np.ndarray, blob: np.ndarray,
+                  g: np.ndarray, dark: np.ndarray, per_m: np.ndarray) -> dict:
+        blob = blob | per_m
+        nb = ~board
+        sy = np.abs(cv2.Sobel(g, cv2.CV_16S, 0, 1, ksize=3))
+        prof = []
+        for x0, y0, x1, y1 in self.rois:
+            sub = nb[y0:y1, x0:x1]
+            # 横边剖面：每行纵向梯度在各列上的**中位数**。文字的边稀疏 → 0；贯穿全宽的
+            # 板边哪怕只是一道暗沿也 > 0（data/2 实测噪声 4~9、板边 ≥ 100）；人挡不到
+            # 一半宽度时不受影响。
+            # 宽度分 8 段各取中位数，再取第 3 小的：要 ≥6/8 的宽度上都有这条边。人最多挡
+            # 两段；老师画的下划线到不了这个跨度（data/2 右下板一条跨半块板的横线曾被当成板边）。
+            sub_e = sy[y0:y1, x0:x1]
+            sw = sub_e.shape[1] // EDGE_SEGS
+            seg = np.median(sub_e[:, :sw * EDGE_SEGS].reshape(sub_e.shape[0], EDGE_SEGS, sw), axis=2)
+            edge = np.minimum(np.partition(seg, 2, axis=1)[:, 2] / 2, 255).astype(np.uint8)
+            prof.append((sub.mean(1).astype(np.float32), sub.mean(0).astype(np.float32), edge))
+        H4, W4 = self.gh * GRID, self.gw * GRID
+
+        def pool(m):
+            return m[:H4, :W4].reshape(self.gh, GRID, self.gw, GRID).sum((1, 3)).astype(np.uint8)
+
+        def pool_mean(m):
+            return m[:H4, :W4].reshape(self.gh, GRID, self.gw, GRID).mean((1, 3)).astype(np.uint8)
+        # 墨迹 = 亮的细笔画（话筒等暗的固定物不算）
+        # 画中画 PPT 混合课的 med/mad 按绿黑板标定，亮白 PPT 帧会被 ~board 全标成 blob；
+        # PPT 录屏帧上不存在真人遮挡，因此暗色文字网格（dark）不能被 ~blob 抹零。
+        dark_eff = dark if (self.ppt_layout == "pip" and float((g > 175).mean()) >= 0.40) else (dark & ~blob)
+        gmean = [float(g[y0:y1, x0:x1].mean()) for x0, y0, x1, y1 in self.rois]
+        return {"prof": prof, "ink": pool(ink & ~blob), "dark": pool(dark_eff),
+                "occ": pool(blob), "nb": pool(nb), "gmean": gmean, "gray": pool_mean(g)}
+
+    def __call__(self, frame: np.ndarray) -> dict:
+        small, board, ink, blob, g, dark = self.masks(frame)
+        skip_ppt = os.environ.get("BOARDSCAN_SKIP_PPT_PERSON", "1") != "0"
+        if skip_ppt and self._is_ppt_frame(g):
+            per_m = np.zeros(small.shape[:2], bool)
+        else:
+            per_m = self.person(small)
+        return self._finalize(board, ink, blob, g, dark, per_m)
+
+    def process_batch(self, frames: list[np.ndarray], prev_state: dict) -> list[dict]:
+        """批量提取特征 + 批量人形检测（自动跳过 PPT 帧与相邻静止帧的冗余 YOLO 推理）。"""
+        if not frames:
+            return []
+        skip_ppt = os.environ.get("BOARDSCAN_SKIP_PPT_PERSON", "1") != "0"
+        try:
+            static_thr = float(os.environ.get("BOARDSCAN_STATIC_THR", "1.5"))
+        except ValueError:
+            static_thr = 1.5
+
+        bases = [self.masks(fr) for fr in frames]
+        n = len(bases)
+        kinds: list[str] = ["zero"] * n
+        need_idx: list[int] = []
+
+        if self.det is not None:
+            ref_g = prev_state.get("g")
+            streak = int(prev_state.get("streak", 0))
+            for i, (_small, _board, _ink, _blob, g, _dark) in enumerate(bases):
+                if skip_ppt and self._is_ppt_frame(g):
+                    kinds[i] = "zero"
+                    ref_g = None
+                    streak = 0
+                elif (
+                    static_thr > 0.0
+                    and ref_g is not None
+                    and streak < 5
+                    and float(np.abs(g.astype(np.int16) - ref_g.astype(np.int16)).mean()) < static_thr
+                ):
+                    kinds[i] = "reuse"
+                    streak += 1
+                else:
+                    kinds[i] = "detect"
+                    need_idx.append(i)
+                    ref_g = g
+                    streak = 0
+            prev_state["g"] = ref_g
+            prev_state["streak"] = streak
+
+        det_masks = self.person_batch([bases[i][0] for i in need_idx]) if need_idx else []
+        det_iter = iter(det_masks)
+        last_mask = prev_state.get("mask")
+        out: list[dict] = []
+        for i, (small, board, ink, blob, g, dark) in enumerate(bases):
+            if kinds[i] == "zero":
+                per_m = np.zeros(small.shape[:2], bool)
+                last_mask = None
+            elif kinds[i] == "reuse" and last_mask is not None:
+                per_m = last_mask
+            else:
+                per_m = next(det_iter)
+                last_mask = per_m
+            out.append(self._finalize(board, ink, blob, g, dark, per_m))
+        prev_state["mask"] = last_mask
+        return out
+
+
+def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
+                           w: int, h: int, feat, *, batch_size: int = 16) -> list[tuple[float, dict]] | None:
+    """用 ffmpeg 管道按 1/sample_s fps 预缩放到 (w, h) 解码一段视频并批量提取特征。"""
+    import shutil
+    import subprocess
+    if os.environ.get("BOARDSCAN_USE_FFMPEG", "1") == "0" or not shutil.which("ffmpeg"):
+        return None
+    dur = max(0.0, t1 - t0)
+    if dur <= 0.0:
+        return []
+    fps_expr = f"1/{sample_s}" if sample_s != 1.0 else "1"
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(video),
+        "-vf", f"fps={fps_expr},scale={w}:{h}",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+    ]
+    frame_bytes = int(w) * int(h) * 3
+    bs = max(1, int(batch_size))
+    out: list[tuple[float, dict]] = []
+    prev_state: dict = {}
+    ts_buf: list[float] = []
+    fr_buf: list[np.ndarray] = []
+
+    def _flush():
+        if not fr_buf:
+            return
+        feats = feat.process_batch(fr_buf, prev_state) if hasattr(feat, "process_batch") else [feat(f) for f in fr_buf]
+        for ts_val, fv in zip(ts_buf, feats):
+            out.append((ts_val, fv))
+        ts_buf.clear()
+        fr_buf.clear()
+
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        idx = 0
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            fr = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
+            ts_buf.append(t0 + idx * sample_s)
+            fr_buf.append(fr)
+            idx += 1
+            if len(fr_buf) >= bs:
+                _flush()
+        _flush()
+        rc = proc.wait()
+        if rc != 0 or not out:
+            return None
+        return out
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _resolve_batch_size(det=None) -> int:
+    """解析人形检测批大小：显式环境变量优先；否则 CUDA 用 16，CPU 用 4 以避免内存翻倍与线程争用。"""
+    raw = os.environ.get("BOARDSCAN_BATCH_SIZE")
+    if raw is not None and raw.strip():
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    dev = getattr(det, "device", None)
+    if dev is not None and str(dev).lower().startswith("cpu"):
+        return 4
+    try:
+        import torch  # noqa: PLC0415
+        if torch.cuda.is_available():
+            return 16
+    except Exception:  # noqa: BLE001
+        pass
+    return 4
+
+
+def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=None) -> dict:
+    """分段并行解码，每 sample_s 秒取一帧算特征。返回按时间排序的数组。"""
+    fps, n = cal["fps"], cal["n_frames"]
+    step = max(1, int(round(sample_s * fps)))
+    n_samp = n // step
+    feat = Feat(cal, det)
+    bounds = [(n_samp * k) // workers for k in range(workers)] + [n_samp]
+    warm = int(round(2.0 * fps))
+    size = cal.get("size")
+    cal_w = int(cal.get("w") or (size[0] if size else 0))
+    cal_h = int(cal.get("h") or (size[1] if size else 0))
+    use_ffmpeg = bool(os.environ.get("BOARDSCAN_USE_FFMPEG", "1") != "0" and cal_w > 0 and cal_h > 0)
+    batch_size = _resolve_batch_size(det)
+
+    def work(k: int):
+        j0, j1 = bounds[k], bounds[k + 1]
+        if use_ffmpeg and j1 > j0:
+            t0_seg = (j0 * step) / fps
+            t1_seg = (j1 * step) / fps
+            # 直接在 ffmpeg 管道内缩放到粗扫尺寸 (WS, feat.hs)，省去 4× 管道拷贝与 Python resize
+            ff_rows = _ffmpeg_decode_segment(
+                video, t0_seg, t1_seg, sample_s, WS, int(feat.hs), feat, batch_size=batch_size)
+            if ff_rows is not None:
+                return ff_rows
+        cap = cv2.VideoCapture(video)
+        idx = max(0, j0 * step - warm)
+        if idx:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        out: list[tuple[float, dict]] = []
+        prev_state: dict = {}
+        ts_buf: list[float] = []
+        fr_buf: list[np.ndarray] = []
+
+        def _flush_cv():
+            if not fr_buf:
+                return
+            for ts_val, fv in zip(ts_buf, feat.process_batch(fr_buf, prev_state)):
+                out.append((ts_val, fv))
+            ts_buf.clear()
+            fr_buf.clear()
+
+        while True:
+            j, r = divmod(idx, step)
+            if j >= j1:
+                break
+            if r or j < j0:
+                if not cap.grab():
+                    break
+                idx += 1
+                continue
+            ok, fr = cap.read()
+            if not ok:
+                break
+            ts_buf.append(idx / fps)
+            fr_buf.append(fr)
+            if len(fr_buf) >= batch_size:
+                _flush_cv()
+            idx += 1
+        _flush_cv()
+        cap.release()
+        return out
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        parts = list(pool.map(work, range(workers)))
+    rows = [x for p in parts for x in p]
+    T = np.array([t for t, _ in rows], np.float32)
+    return {
+        "t": T,
+        "ink": np.stack([f["ink"] for _, f in rows]),
+        "dark": np.stack([f["dark"] for _, f in rows]),
+        "gmean": np.stack([np.array(f["gmean"], np.float32) for _, f in rows]),
+        "gray": np.stack([f["gray"] for _, f in rows]),
+        "occ": np.stack([f["occ"] for _, f in rows]),
+        "nb": np.stack([f["nb"] for _, f in rows]),
+        "rowp": [np.stack([f["prof"][i][0] for _, f in rows]) for i in range(len(feat.rois))],
+        "colp": [np.stack([f["prof"][i][1] for _, f in rows]) for i in range(len(feat.rois))],
+        "edge": [np.stack([f["prof"][i][2] for _, f in rows]) for i in range(len(feat.rois))],
+    }
+
+
+def save_scan(path: Path, cal: dict, sc: dict) -> None:
+    d = {"t": sc["t"], "ink": sc["ink"], "dark": sc["dark"], "gmean": sc["gmean"],
+         "gray": sc["gray"], "occ": sc["occ"], "nb": sc["nb"], "schema": np.int32(SCAN_SCHEMA)}
+    for i, (r, c, sp) in enumerate(zip(sc["rowp"], sc["colp"], sc["edge"])):
+        d[f"rowp{i}"], d[f"colp{i}"], d[f"edge{i}"] = r, c, sp
+    np.savez_compressed(path, cal=json.dumps(cal), **d)
+
+
+def load_scan(path: Path) -> tuple[dict, dict]:
+    z = np.load(path, allow_pickle=False)
+    cal = json.loads(str(z["cal"]))
+    k = len(cal["rois"])
+    if int(z["schema"]) not in (2, SCAN_SCHEMA):
+        raise ValueError("scan.npz 格式太旧，请重新粗扫")
+    return cal, {"t": z["t"], "ink": z["ink"], "dark": z["dark"], "gmean": z["gmean"],
+                 "gray": (z["gray"] if "gray" in z else None), "occ": z["occ"], "nb": z["nb"],
+                 "rowp": [z[f"rowp{i}"] for i in range(k)],
+                 "colp": [z[f"colp{i}"] for i in range(k)],
+                 "edge": [z[f"edge{i}"] for i in range(k)]}
+

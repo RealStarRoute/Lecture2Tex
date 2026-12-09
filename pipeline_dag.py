@@ -41,23 +41,22 @@ class StageSpec:
 
 ALL_STAGES: tuple[StageSpec, ...] = (
     StageSpec(
-        "capture", "整板采集", 1, (), 0.24, "gpu", ("boards.json",),
+        "capture", "整板采集", 1, (), 0.27, "gpu", ("boards.json",),
         sid="1",
         code_files=(
             "steps/01_wholeboard_capture/boardscan.py",
-            "steps/01_wholeboard_capture/boardloc.py",
+            "steps/01_wholeboard_capture/scan_config.py",
+            "steps/01_wholeboard_capture/calibrate.py",
+            "steps/01_wholeboard_capture/scanner.py",
+            "steps/01_wholeboard_capture/paginate.py",
+            "steps/01_wholeboard_capture/render.py",
             "steps/01_wholeboard_capture/detect_board.py",
             "steps/01_wholeboard_capture/weights.py",
-            "steps/01_wholeboard_capture/page_dedup.py",
+            "eval/filter_screen_boards.py",
         ),
     ),
     StageSpec(
-        "screen_filter", "幕布假板过滤", 1, ("capture",), 0.03, "cpu", ("boards.json",),
-        sid="1b",
-        code_files=("eval/filter_screen_boards.py",),
-    ),
-    StageSpec(
-        "ocr_pass1", "板级 OCR · 首轮", 3, ("screen_filter",), 0.08, "api", ("ocr.pass1.json",),
+        "ocr_pass1", "板级 OCR · 首轮", 3, ("capture",), 0.08, "api", ("ocr.pass1.json",),
         sid="3a",
         code_files=(
             "steps/03_ocr/board_ocr.py",
@@ -77,7 +76,7 @@ ALL_STAGES: tuple[StageSpec, ...] = (
         ),
     ),
     StageSpec(
-        "ocr_final", "板级 OCR · 终稿", 3, ("asr", "screen_filter"), 0.11, "api", ("ocr.json",),
+        "ocr_final", "板级 OCR · 终稿", 3, ("asr", "capture"), 0.11, "api", ("ocr.json",),
         sid="3",
         code_files=(
             "steps/03_ocr/board_ocr.py",
@@ -97,7 +96,7 @@ ALL_STAGES: tuple[StageSpec, ...] = (
         ),
     ),
     StageSpec(
-        "figures", "手绘图提取与精修", 4, ("screen_filter",), 0.08, "gpu", ("pictures.json",),
+        "figures", "手绘图提取与精修", 4, ("capture",), 0.08, "gpu", ("pictures.json",),
         sid="4",
         code_files=(
             "steps/04_pictures/extract_pictures.py",
@@ -213,9 +212,7 @@ def build_plan(
     for st in ALL_STAGES:
         if st.skip_code is not None and st.skip_code in skip:
             continue
-        if audio_only and st.id in ("capture", "screen_filter"):
-            continue
-        if st.id == "screen_filter" and not filter_screen:
+        if audio_only and st.id == "capture":
             continue
         if st.id == "ocr_pass1" and not effective_two_pass:
             continue
@@ -227,10 +224,10 @@ def build_plan(
             continue
         active.append(st)
 
-    # 非两轮模式下，ASR 不依赖 ocr_pass1，放在 capture/screen_filter 之后、ocr_final 之前
+    # 非两轮模式下，ASR 不依赖 ocr_pass1，放在 capture 之后、ocr_final 之前
     if not effective_two_pass:
         order_ids = [
-            "capture", "screen_filter", "asr", "ocr_final",
+            "capture", "asr", "ocr_final",
             "figures", "refine", "tex", "content_review", "pdf", "scorecard",
         ]
         by_id = {s.id: s for s in active}

@@ -14,8 +14,7 @@ class PipelineDagTest(unittest.TestCase):
     def test_two_pass_order_and_monotonic_progress(self):
         plan = dag.build_plan(two_pass=True, no_board=False)
         ids = [s["id"] for s in plan]
-        self.assertLess(ids.index("capture"), ids.index("screen_filter"))
-        self.assertLess(ids.index("screen_filter"), ids.index("ocr_pass1"))
+        self.assertLess(ids.index("capture"), ids.index("ocr_pass1"))
         self.assertLess(ids.index("ocr_pass1"), ids.index("asr"))
         self.assertLess(ids.index("asr"), ids.index("ocr_final"))
         self.assertLess(ids.index("ocr_final"), ids.index("arbitrate"))
@@ -41,7 +40,7 @@ class PipelineDagTest(unittest.TestCase):
     def test_audio_only_skips_capture_and_board_stages(self):
         plan = dag.build_plan(two_pass=True, audio_only=True)
         ids = [s["id"] for s in plan]
-        for skipped in ("capture", "screen_filter", "ocr_pass1", "ocr_final", "arbitrate", "figures"):
+        for skipped in ("capture", "ocr_pass1", "ocr_final", "arbitrate", "figures"):
             self.assertNotIn(skipped, ids)
         self.assertEqual(ids, ["asr", "refine", "tex", "content_review", "pdf", "scorecard"])
 
@@ -92,7 +91,7 @@ class PipelineDagTest(unittest.TestCase):
         import run_incremental as inc
         steps = inc.build_steps()
         sids = [s.sid for s in steps]
-        for expected in ("1", "1b", "3a", "2", "3", "4", "5", "7", "9", "8", "10"):
+        for expected in ("1", "3a", "2", "3", "4", "5", "7", "9", "8", "10"):
             self.assertIn(expected, sids)
         by_sid = {s.sid: s for s in steps}
         self.assertEqual(by_sid["9"].code, dag.stage_code_files("content_review"))

@@ -220,25 +220,15 @@ def build_steps(
             sid="1", name=dag.stage_spec("capture").label + "（最慢）",
             code=dag.stage_code_files("capture"),
             inputs=[], from_steps=[],
-            params={"engine": "v2"},
+            params={"engine": "v2", "filter_screen": use_filter_screen},
             outputs=["boards.json", "boards"],
             slow=True,
             cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/boardscan.py"),
-                              str(c.video), "--outdir", str(c.workdir)], {})],
+                              str(c.video), "--outdir", str(c.workdir)]
+                             + ([] if use_filter_screen else ["--no-filter-screen"]), {})],
         ))
 
-        if use_filter_screen:
-            steps.append(Step(
-                sid="1b", name=dag.stage_spec("screen_filter").label,
-                code=dag.stage_code_files("screen_filter"),
-                inputs=[], from_steps=["1"],
-                params={"apply": True},
-                outputs=["boards.json", "boards"],
-                cmds=lambda c: [([c.py, "-u", str(HERE / "eval/filter_screen_boards.py"),
-                                  str(c.workdir), "--apply"], {})],
-            ))
-
-    board_dep = "1b" if (not audio_only and use_filter_screen) else "1"
+    board_dep = "1"
     ocr_code = dag.stage_code_files("ocr_pass1")
     ocr_params = {"mode": "whole", "ocr_backend": "api", "task": "board",
                   "think": False, "upscale": 2}

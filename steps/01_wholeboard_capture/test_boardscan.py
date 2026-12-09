@@ -27,10 +27,10 @@ class CalibrationTest(unittest.TestCase):
         cap = Mock()
         cap.get.side_effect = lambda prop: 30 if prop == B.cv2.CAP_PROP_FRAME_COUNT else 10
         cap.read.return_value = (True, np.zeros((32, 48, 3), np.uint8))
-        detector = Mock()
+        detector = Mock(spec=["detect"])
         detector.detect.return_value = []
         with tempfile.TemporaryDirectory() as tmp, \
-                patch("boardloc.load_detector", return_value=detector), \
+                patch("detect_board.load_detector", return_value=detector), \
                 patch.object(B.cv2, "VideoCapture", return_value=cap):
             self.assertEqual(B.main([str(Path(tmp) / "oral.mp4"), "--outdir", tmp]), 0)
             manifest = json.loads((Path(tmp) / "boards.json").read_text(encoding="utf-8"))
@@ -394,8 +394,8 @@ class SplitPanelBlankTest(unittest.TestCase):
         p = {"roi": 0, "band": 0, "i0": 2, "i1": 3,
              "rect": [0, 0, 320, 240], "t0": 2, "t1": 3}
         # Isolate split filtering from the unrelated layout/bbox detectors.
-        with patch.object(B, "layout_modes", return_value=np.array([True, True, False, False])), \
-             patch.object(B, "classroom_board_bbox", return_value=p["rect"]):
+        with patch("paginate.layout_modes", return_value=np.array([True, True, False, False])), \
+             patch("paginate.classroom_board_bbox", return_value=p["rect"]):
             out = B.apply_layout_modes({}, {"gray": gray}, [p])
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["rect"], [0, 0, 320, 118])
@@ -417,7 +417,7 @@ class ClassroomFusionTest(unittest.TestCase):
         mask = np.zeros((80, 100), bool)
         mask[38:43, 48:53] = True
         page = {"rect": [10, 10, 90, 70], "mode": "classroom"}
-        with patch.object(B, "Feat", FakeFeat):
+        with patch("render.Feat", FakeFeat):
             out, valid = B.render_page(page, [0], {0: frame}, {}, {0: mask})
         expected = frame[4:76, 4:96]
         np.testing.assert_array_equal(out, expected)
@@ -439,7 +439,7 @@ class ClassroomFusionTest(unittest.TestCase):
         m0 = np.zeros((120, 160), bool)
         m0[40:80, 60:100] = True
         page = {"rect": [10, 10, 150, 110], "mode": None}
-        with patch.object(B, "Feat", FakeFeat):
+        with patch("render.Feat", FakeFeat):
             out1, valid1 = B.render_page(page, [0], {0: f0}, {}, {0: m0})
         self.assertFalse(valid1[55, 75])
         # 保留观测原像素，而不是填成 feat.med 底色（~50）
@@ -448,7 +448,7 @@ class ClassroomFusionTest(unittest.TestCase):
         # 2) 多帧补洞时，若补洞帧整体偏暗（自动曝光波动），融合后亮度应对齐底帧
         f1 = np.full((120, 160, 3), 60, np.uint8)
         m1 = np.zeros((120, 160), bool)
-        with patch.object(B, "Feat", FakeFeat):
+        with patch("render.Feat", FakeFeat):
             out2, valid2 = B.render_page(page, [0, 1], {0: f0, 1: f1}, {}, {0: m0, 1: m1})
         self.assertTrue(valid2[55, 75])
         # 补洞区亮度已匹配底帧（80），不应停留在未对齐的 60
@@ -604,3 +604,200 @@ class PipAndHybridLayoutTest(unittest.TestCase):
         # 宽扁横板不应被纵向腰斩
         for p in late_cls:
             self.assertGreaterEqual(p["rect"][3] - p["rect"][1], 140)
+
+
+class SpeedupTest(unittest.TestCase):
+    def _sample_cal(self, ppt_layout=None):
+        return {
+            "size": [1920, 1080],
+            "rois": [[0, 0, 1920, 1080]],
+            "med": [60.0, 128.0, 128.0],
+            "mad": [10.0, 5.0, 5.0],
+            "fps": 10.0,
+            "n_frames": 40,
+            "has_ppt": ppt_layout is not None,
+            "ppt_layout": ppt_layout,
+            "pip_box": ([1440, 0, 1920, 272] if ppt_layout == "pip" else None),
+            "has_blackboard": True,
+        }
+
+    def test_scan_uses_ffmpeg_with_cal_size_and_scaled_dims(self):
+        cal = self._sample_cal()
+        feat_ref = B.Feat(cal)
+        dummy_feat = feat_ref(np.zeros((feat_ref.hs, B.WS, 3), np.uint8))
+        calls = []
+
+        def fake_ffmpeg(video, t0, t1, sample_s, w, h, feat, *, batch_size=16):
+            calls.append((w, h, batch_size))
+            return [(t0, dummy_feat)]
+
+        with patch("scanner._ffmpeg_decode_segment", side_effect=fake_ffmpeg), \
+                patch.object(B.cv2, "VideoCapture", side_effect=AssertionError("不应回退 OpenCV")):
+            sc = B.scan("dummy.mp4", cal, sample_s=1.0, workers=1, det=None)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], (B.WS, feat_ref.hs))
+        self.assertEqual(len(sc["t"]), 1)
+
+    def test_feat_masks_skips_resize_for_prescaled_frame(self):
+        cal = self._sample_cal()
+        feat = B.Feat(cal)
+        prescaled = np.full((feat.hs, B.WS, 3), 80, np.uint8)
+        with patch.object(B.cv2, "resize", side_effect=AssertionError("预缩放帧不应再次 resize")):
+            small, board, ink, blob, g, dark = feat.masks(prescaled)
+        self.assertIs(small, prescaled)
+        self.assertEqual(board.shape, (feat.hs, B.WS))
+        self.assertEqual(g.shape, (feat.hs, B.WS))
+        self.assertEqual(ink.shape, (feat.hs, B.WS))
+        self.assertEqual(blob.shape, (feat.hs, B.WS))
+        self.assertEqual(dark.shape, (feat.hs, B.WS))
+
+    def test_process_batch_skips_ppt_and_static_frames_and_batches_classroom(self):
+        cal = self._sample_cal(ppt_layout="pip")
+        det = Mock()
+
+        def fake_batch(imgs, batch_size=16):
+            return [np.zeros(im.shape[:2], bool) for im in imgs]
+
+        det.detect_person_masks_batch.side_effect = fake_batch
+        feat = B.Feat(cal, det=det)
+
+        ppt_fr = np.full((feat.hs, B.WS, 3), 230, np.uint8)
+        cls_a = np.full((feat.hs, B.WS, 3), 50, np.uint8)
+        cls_b = np.full((feat.hs, B.WS, 3), 90, np.uint8)
+        # 1 张 PPT + 7 张相同教室帧（第 1 张检、2~6 复用 5 次、第 7 张强制复检）+ 1 张变化教室帧
+        frames = [ppt_fr] + [cls_a] * 7 + [cls_b]
+        state = {}
+        res = feat.process_batch(frames, state)
+        self.assertEqual(len(res), len(frames))
+        det.detect_person_masks_batch.assert_called_once()
+        passed_imgs = det.detect_person_masks_batch.call_args.args[0]
+        self.assertEqual(len(passed_imgs), 3)
+
+        # 检测器仅实现逐帧 detect() 时自动回退
+        legacy_det = Mock(spec=["detect"])
+        legacy_det.detect.return_value = []
+        feat_legacy = B.Feat(cal, det=legacy_det)
+        feat_legacy.process_batch([ppt_fr, cls_a, cls_b], {})
+        self.assertEqual(legacy_det.detect.call_count, 2)
+
+    def test_deliver_skips_person_detection_for_ppt_pages(self):
+        cal = self._sample_cal(ppt_layout="sidebar")
+        sc = {"t": np.array([0.0, 1.0, 2.0], np.float32)}
+        pages = [
+            {"mode": "ppt", "i0": 0, "i1": 1, "t0": 0.0, "t1": 1.0,
+             "rect": [0, 0, 400, 300], "roi": 0, "band": 0, "cause": "slide", "cells": 100},
+            {"mode": "classroom", "i0": 1, "i1": 2, "t0": 1.0, "t1": 2.0,
+             "rect": [0, 0, 400, 300], "roi": 0, "band": 0, "cause": "erase", "cells": 100},
+        ]
+        fr1 = np.full((1080, 1920, 3), 220, np.uint8)
+        fr2 = np.full((1080, 1920, 3), 60, np.uint8)
+        det = Mock()
+        det.detect_person_masks_batch.side_effect = (
+            lambda imgs, batch_size=16: [np.zeros(im.shape[:2], bool) for im in imgs]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("render.paginate", return_value=pages), \
+                patch("render.pick_views", return_value=[2]), \
+                patch("render.read_frames", return_value={1: fr1, 2: fr2}), \
+                patch("render.render_page", return_value=(fr2[:100, :100], np.ones((100, 100), bool))), \
+                patch("render.dedup", return_value=[0, 1]), \
+                patch("render.write_board_manifest"), \
+                patch.object(B.cv2, "imwrite", return_value=True):
+            B.deliver("dummy.mp4", cal, sc, Path(tmp), det=det, filter_screen=False)
+
+        det.detect_person_masks_batch.assert_called_once()
+        passed = det.detect_person_masks_batch.call_args.args[0]
+        self.assertEqual(len(passed), 1)
+        self.assertIs(passed[0], fr2)
+
+        # 纯 PPT 页时不触发任何人形检测
+        det_ppt = Mock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("render.paginate", return_value=[pages[0]]), \
+                patch("render.read_frames", return_value={1: fr1}), \
+                patch("render.dedup", return_value=[0]), \
+                patch("render.write_board_manifest"), \
+                patch.object(B.cv2, "imwrite", return_value=True):
+            B.deliver("dummy.mp4", cal, sc, Path(tmp), det=det_ppt, filter_screen=False)
+        det_ppt.detect_person_masks_batch.assert_not_called()
+
+    def test_read_frames_uses_grab_for_nearby_and_set_for_far(self):
+        cap = Mock()
+        cap.grab.return_value = True
+        dummy_frame = np.zeros((16, 16, 3), np.uint8)
+        cap.read.return_value = (True, dummy_frame)
+        cal = {"fps": 10.0}
+        t = np.arange(200, dtype=np.float32)
+
+        with patch.object(B.cv2, "VideoCapture", return_value=cap):
+            out = B.read_frames("dummy.mp4", cal, t, [0, 3, 5, 100])
+
+        self.assertEqual(sorted(out.keys()), [0, 3, 5, 100])
+        self.assertEqual(cap.set.call_count, 2)
+        self.assertEqual(cap.set.call_args_list[0].args, (B.cv2.CAP_PROP_POS_FRAMES, 0))
+        self.assertEqual(cap.set.call_args_list[1].args, (B.cv2.CAP_PROP_POS_FRAMES, 1000))
+        self.assertEqual(cap.grab.call_count, 29 + 19)
+        cap.release.assert_called_once()
+
+    def test_resolve_batch_size_adapts_cpu_vs_env(self):
+        det_cpu = Mock(device="cpu")
+        with patch.dict(B.os.environ, {}, clear=False):
+            B.os.environ.pop("BOARDSCAN_BATCH_SIZE", None)
+            self.assertEqual(B._resolve_batch_size(det_cpu), 4)
+        with patch.dict(B.os.environ, {"BOARDSCAN_BATCH_SIZE": "12"}, clear=False):
+            self.assertEqual(B._resolve_batch_size(det_cpu), 12)
+
+    def test_calibrate_downscales_and_maps_rois_back_to_original_coords(self):
+        cap = Mock()
+        cap.get.side_effect = lambda prop: 1000 if prop == B.cv2.CAP_PROP_FRAME_COUNT else 25.0
+        # 1920x1080 绿色黑板测试帧
+        frame = np.full((1080, 1920, 3), (60, 100, 55), np.uint8)
+        cap.read.return_value = (True, frame)
+
+        seen_shapes = []
+
+        def fake_detect_batch(imgs, batch_size=16, compute_occlusion=False):
+            seen_shapes.extend([im.shape[:2] for im in imgs])
+            out = []
+            for im in imgs:
+                h, w = im.shape[:2]
+                m = np.zeros((h, w), bool)
+                m[100:400, 100:800] = True
+                board = Mock(is_board=True, label="blackboard", mask=m, bbox=(100, 100, 800, 400))
+                out.append([board])
+            return out
+
+        det = Mock()
+        det.detect_batch.side_effect = fake_detect_batch
+        with patch.object(B.cv2, "VideoCapture", return_value=cap):
+            cal = B.calibrate("dummy.mp4", det, k=4)
+
+        self.assertIsNotNone(cal)
+        self.assertEqual(cal["size"], [1920, 1080])
+        self.assertEqual(len(seen_shapes), 4)
+        self.assertTrue(all(sh == (540, 960) for sh in seen_shapes))
+        self.assertEqual(cal["rois"], [[200, 200, 1600, 800]])
+
+    def test_deliver_filters_screen_boards_in_memory_before_writing(self):
+        cal = self._sample_cal(ppt_layout="sidebar")
+        sc = {"t": np.array([0.0, 1.0, 2.0], np.float32)}
+        pages = [
+            # 主屏全高 PPT 页
+            {"mode": "ppt", "i0": 0, "i1": 1, "t0": 0.0, "t1": 1.0,
+             "rect": [0, 0, 720, 540], "roi": 0, "band": 0, "cause": "slide", "cells": 200},
+            # 右栏翻拍假 PPT 页（应被内存态幕布过滤剔除，不写盘）
+            {"mode": "ppt", "i0": 1, "i1": 2, "t0": 1.0, "t1": 2.0,
+             "rect": [600, 20, 940, 260], "roi": 1, "band": 0, "cause": "slide", "cells": 120},
+        ]
+        fr = np.full((1080, 1920, 3), 220, np.uint8)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("render.paginate", return_value=pages), \
+                patch("render.read_frames", return_value={1: fr, 2: fr}), \
+                patch("render.dedup", return_value=[0, 1]):
+            rows = B.deliver("dummy.mp4", cal, sc, Path(tmp), det=None, filter_screen=True)
+            written_pngs = list((Path(tmp) / "boards").glob("*.png"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["board_id"], 0)
+        self.assertEqual(len(written_pngs), 1)

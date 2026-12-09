@@ -353,25 +353,7 @@ elif ! skip 1; then
   fi
 fi
 
-# ── ①b 幕布假板过滤（默认开启；FILTER_SCREEN_BOARDS=0 关闭）─────────────
-# 过滤照片栏拍到的投影幕布/投屏桌面/讲台照；有二分类权重时同时覆盖黑蓝板讲次。
-if [[ "$AUDIO_ONLY" == "0" ]] && ! skip 1 && [[ "${FILTER_SCREEN_BOARDS:-1}" == "1" ]] && [[ -f "$V/boards.json" ]]; then
-  FSB_ARGS=("$V" --apply)
-  for _cls_cand in "${SCREEN_CLS_MODEL:-}" \
-                   "$ROOT/models/blackboard_cls.pt" \
-                   "$ROOT/runs/cls/blackboard_v1/weights/best.pt"; do
-    if [[ -n "$_cls_cand" && -f "$_cls_cand" ]]; then
-      FSB_ARGS+=(--classifier "$_cls_cand")
-      break
-    fi
-  done
-  if "$PY" -u "$ROOT/eval/filter_screen_boards.py" "${FSB_ARGS[@]}" \
-      >> "$V/logs/wholeboard_capture.log" 2>&1; then
-    tail -2 "$V/logs/wholeboard_capture.log"
-  else
-    echo "  ⚠️ 幕布假板过滤失败（保留原 boards.json）；详见 $V/logs/wholeboard_capture.log"
-  fi
-fi
+# 注：幕布假板过滤已内置进 boardscan.py（受 FILTER_SCREEN_BOARDS / SCREEN_CLS_MODEL 控制），无需再起子进程。
 
 # ── ③ 板级 OCR：整板图 → 每板的区域 LaTeX（board_ocr/*.board_ocr.json）─
 # 大型数学对象（矩阵/行列式/方程组）为识别单位；spotted 区域分组后整组识别。

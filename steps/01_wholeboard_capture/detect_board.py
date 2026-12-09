@@ -261,19 +261,11 @@ class BoardDetector:
 
     # ------------------------------------------------------------ 检测
 
-    def detect(self, image: str | Path | np.ndarray) -> list[Board]:
-        """检测一帧，返回所有目标（按面积从大到小）。"""
-        results = self.model.predict(
-            image, conf=self.conf, imgsz=self.imgsz, verbose=self.verbose)
-        if not results:
-            return []
-        r = results[0]
+    def _result_to_boards(self, r, *, compute_occlusion: bool = True) -> list[Board]:
         if r.boxes is None or len(r.boxes) == 0:
             return []
-
         h, w = r.orig_shape
         masks = self._upscale_masks(r, h, w)
-
         boards: list[Board] = []
         for i, box in enumerate(r.boxes):
             label = self.classes[int(box.cls)] if int(box.cls) < len(self.classes) \
@@ -289,10 +281,90 @@ class BoardDetector:
                 mask=masks[i],
                 occlusion=0.0,
             ))
-
-        self._compute_occlusion(boards)
+        if compute_occlusion:
+            self._compute_occlusion(boards)
         boards.sort(key=lambda b: b.area, reverse=True)
         return boards
+
+    def detect(self, image: str | Path | np.ndarray, *, compute_occlusion: bool = True) -> list[Board]:
+        """检测一帧，返回所有目标（按面积从大到小）。"""
+        results = self.model.predict(
+            image, conf=self.conf, imgsz=self.imgsz, verbose=self.verbose)
+        if not results:
+            return []
+        return self._result_to_boards(results[0], compute_occlusion=compute_occlusion)
+
+    def detect_batch(
+        self,
+        images: list[np.ndarray],
+        *,
+        batch_size: int = 16,
+        compute_occlusion: bool = False,
+    ) -> list[list[Board]]:
+        """批量检测多帧（供校准等阶段使用），默认跳过耗时的轮廓/凸包遮挡计算。"""
+        if not images:
+            return []
+        bs = max(1, int(batch_size))
+        out: list[list[Board]] = []
+        for start in range(0, len(images), bs):
+            chunk = images[start:start + bs]
+            results = self.model.predict(
+                chunk,
+                conf=self.conf,
+                imgsz=self.imgsz,
+                batch=len(chunk),
+                verbose=self.verbose,
+            )
+            for r in results:
+                out.append(self._result_to_boards(r, compute_occlusion=compute_occlusion))
+        return out
+
+    def detect_person_masks_batch(
+        self,
+        images: Sequence[np.ndarray],
+        *,
+        batch_size: int = 16,
+    ) -> list[np.ndarray]:
+        """批量仅提取每帧的 ``person`` 并集掩码（与原图同尺寸 bool）。
+
+        相比逐帧调用 :meth:`detect`：
+        1. GPU 侧按 ``batch_size`` 合并推理，消除单帧 kernel 启动开销；
+        2. 跳过非 ``person`` 目标（黑板/白板/幕布）的掩码放大；
+        3. 跳过粗扫/渲染不需要的 ``findContours`` + ``convexHull`` 遮挡计算。
+        """
+        import cv2
+
+        if not images:
+            return []
+        bs = max(1, int(batch_size))
+        person_cls = self.classes.index("person") if "person" in self.classes else -1
+        out: list[np.ndarray] = []
+
+        for start in range(0, len(images), bs):
+            chunk = list(images[start:start + bs])
+            results = self.model.predict(
+                chunk, conf=self.conf, imgsz=self.imgsz, verbose=self.verbose
+            )
+            for img, r in zip(chunk, results):
+                h, w = img.shape[:2]
+                if r.boxes is None or len(r.boxes) == 0 or r.masks is None:
+                    out.append(np.zeros((h, w), bool))
+                    continue
+                cls_ids = r.boxes.cls.cpu().numpy().astype(int)
+                if person_cls >= 0:
+                    p_idx = np.where(cls_ids == person_cls)[0]
+                else:
+                    p_idx = np.array([
+                        i for i, cid in enumerate(cls_ids)
+                        if cid < len(self.classes) and self.classes[cid] == "person"
+                    ], dtype=int)
+                if len(p_idx) == 0:
+                    out.append(np.zeros((h, w), bool))
+                    continue
+                raw = r.masks.data[p_idx].cpu().numpy()
+                union_low = (raw > 0.5).any(axis=0).astype(np.uint8)
+                out.append(cv2.resize(union_low, (w, h), interpolation=cv2.INTER_NEAREST) > 0)
+        return out
 
     @staticmethod
     def _upscale_masks(r: Any, h: int, w: int) -> np.ndarray:
@@ -393,6 +465,12 @@ class BoardDetector:
         self.model = None       # type: ignore[assignment]
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def load_detector(weights: str | None = None, device: str | None = None) -> BoardDetector:
+    """加载默认 YOLOE 检测器（自动通过 weights.find() 定位权重）。"""
+    from weights import find as find_weights
+    return BoardDetector(weights=find_weights(weights), device=device, verbose=False)
 
 
 # ---------------------------------------------------------------- 命令行
