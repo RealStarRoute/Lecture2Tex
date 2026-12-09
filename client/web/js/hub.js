@@ -1,9 +1,10 @@
-import { apiGet, esc } from './api.js';
+import { apiGet, esc, showToast } from './api.js';
 
 const $ = (id) => document.getElementById(id);
 
 const hubState = {
   vaultLectures: [],
+  localClient: false,
   globalSearchTimer: null,
 };
 
@@ -17,6 +18,7 @@ export async function loadCoursesHub() {
       apiGet('/api/library').catch(() => ({ items: [] })),
     ]);
     hubState.vaultLectures = vdata.lectures || [];
+    hubState.localClient = Boolean(vdata.local_client);
     const selectedCourse = $('courseSelect')?.value || '';
     const srcEl = $('coursesSource');
     if (srcEl) {
@@ -56,8 +58,8 @@ export async function loadCoursesHub() {
           </div>
           <div class="lec-actions">
             ${l.has_pdf ? `<a class="btn-link primary" href="${esc(pdfUrl)}" target="_blank">📄 打开 PDF</a>` : '<span class="sub">尚未编译 PDF</span>'}
-            <a class="btn-link" href="${esc(mdUrl)}" title="导出 Obsidian / Notion 兼容 Markdown + 图片包">📦 Obsidian/Notion</a>
-            <a class="btn-link" href="${esc(ankiUrl)}" title="导出原生 Anki .apkg 闪卡（含公式与易错反例）">🃏 Anki</a>
+            <button type="button" class="btn-sm" data-export-url="${esc(mdUrl)}" data-export-kind="Obsidian/Notion" title="导出 Obsidian / Notion 兼容 Markdown + 图片包">📦 Obsidian/Notion</button>
+            <button type="button" class="btn-sm" data-export-url="${esc(ankiUrl)}" data-export-kind="Anki" title="导出原生 Anki .apkg 闪卡（含公式与易错反例）">🃏 Anki</button>
             <a class="btn-link" href="${esc(csHash)}">📑 速查卡</a>
           </div>
         </article>`;
@@ -74,8 +76,8 @@ export async function loadCoursesHub() {
           <div class="course-group-actions">
             <a class="btn-link primary" href="#/cheatsheet?course=${encodeURIComponent(g.id)}">📑 一页 A4 速查卡</a>
             <a class="btn-link" href="#/exam-map?course=${encodeURIComponent(g.id)}">🔥 真题反查</a>
-            <a class="btn-link" href="${esc(courseMdUrl)}">📦 整课 Markdown</a>
-            <a class="btn-link" href="${esc(courseAnkiUrl)}">🃏 整课 Anki</a>
+            <button type="button" data-export-url="${esc(courseMdUrl)}" data-export-kind="整课 Markdown">📦 整课 Markdown</button>
+            <button type="button" data-export-url="${esc(courseAnkiUrl)}" data-export-kind="整课 Anki">🃏 整课 Anki</button>
           </div>
         </div>
         <div class="lec-grid">${cards}</div>
@@ -113,8 +115,60 @@ export async function loadCoursesHub() {
   }
 }
 
+async function triggerExport(btn) {
+  const baseUrl = btn.dataset.exportUrl;
+  const kind = btn.dataset.exportKind || '文件';
+  if (!baseUrl) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ 导出中…';
+  try {
+    const url = hubState.localClient ? `${baseUrl}&save=1` : baseUrl;
+    const resp = await fetch(url);
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok) {
+      let msg = `导出失败 (${resp.status})`;
+      try { const j = await resp.json(); if (j.error) msg = j.error; } catch (_) {}
+      throw new Error(msg);
+    }
+    if (ct.includes('application/json')) {
+      const data = await resp.json();
+      const kb = Math.max(1, Math.round((data.size_bytes || 0) / 1024));
+      const extra = data.card_count ? `（${data.card_count} 张卡 · ${kb} KB）` : `（${kb} KB）`;
+      showToast(`已导出到下载目录：${data.filename}${extra}`);
+    } else {
+      const blob = await resp.blob();
+      const disp = resp.headers.get('content-disposition') || '';
+      const m = disp.match(/filename\*=UTF-8''([^;]+)/i);
+      const fname = m ? decodeURIComponent(m[1]) : `${kind}.bin`;
+      const a = document.createElement('a');
+      const objUrl = URL.createObjectURL(blob);
+      a.href = objUrl;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+      showToast(`已开始下载：${fname}`);
+    }
+  } catch (err) {
+    showToast(`导出失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
 export function bindCoursesHub() {
-  // 课程讲义卡片全部使用语义化直链，无需复杂事件代理
+  const box = $('courseList');
+  if (!box) return;
+  box.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-export-url]');
+    if (btn) {
+      e.preventDefault();
+      triggerExport(btn);
+    }
+  });
 }
 
 export function bindGlobalSearch() {

@@ -7,12 +7,32 @@
 """
 from __future__ import annotations
 
+import os
+import subprocess
 import urllib.parse
+from pathlib import Path
 
 from app import cheatsheet as csmod
 from app import exam_mapper as emmod
 from app import exporters as expmod
 from app import readonly as readonlymod
+
+
+def _save_to_downloads(filename: str, data: bytes) -> Path:
+    dl_dir = Path.home() / "Downloads"
+    if not dl_dir.is_dir():
+        dl_dir = Path.home()
+    target = dl_dir / filename
+    target.write_bytes(data)
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                ["explorer.exe", f"/select,{target}"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            pass
+    return target
 
 
 def _send_download(handler, filename: str, data: bytes, content_type: str, extra_headers: dict[str, str] | None = None):
@@ -92,7 +112,11 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 course_id=(q.get("course") or "").strip() or None,
                 lecture_id=(q.get("lecture") or "").strip() or None,
             )
-            _send_download(handler, fname, data, "application/zip")
+            if q.get("save") == "1" and local_client:
+                saved = _save_to_downloads(fname, data)
+                handler._json({"ok": True, "filename": fname, "path": str(saved), "size_bytes": len(data)})
+            else:
+                _send_download(handler, fname, data, "application/zip")
         except ValueError as exc:
             handler._json({"error": str(exc)}, 400)
         return True
@@ -103,10 +127,17 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 course_id=(q.get("course") or "").strip() or None,
                 lecture_id=(q.get("lecture") or "").strip() or None,
             )
-            _send_download(
-                handler, fname, data, "application/octet-stream",
-                extra_headers={"X-Card-Count": str(count)},
-            )
+            if q.get("save") == "1" and local_client:
+                saved = _save_to_downloads(fname, data)
+                handler._json({
+                    "ok": True, "filename": fname, "path": str(saved),
+                    "size_bytes": len(data), "card_count": count,
+                })
+            else:
+                _send_download(
+                    handler, fname, data, "application/octet-stream",
+                    extra_headers={"X-Card-Count": str(count)},
+                )
         except ValueError as exc:
             handler._json({"error": str(exc)}, 400)
         return True
