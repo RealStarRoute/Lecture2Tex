@@ -36,16 +36,19 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
     if method == "GET" and path == "/api/config":
         safe = json.loads(json.dumps(cfg, ensure_ascii=False))
         safe["llm"]["api_key"] = srv.cfgmod.mask_key(safe["llm"].get("api_key", ""))
+        if isinstance(safe.get("image_api"), dict):
+            safe["image_api"]["api_key"] = srv.cfgmod.mask_key(safe["image_api"].get("api_key", ""))
         handler._json(safe)
         return True
 
     if method == "POST" and path == "/api/config":
         body = handler._body()
         cur = srv.cfgmod.load()
-        for section in ("server", "asr", "llm"):
+        for section in ("server", "asr", "llm", "image_api"):
             if section in body and isinstance(body[section], dict):
+                cur.setdefault(section, {})
                 for k, v in body[section].items():
-                    if section == "llm" and k == "api_key":
+                    if section in ("llm", "image_api") and k == "api_key":
                         # 空串/掩码值表示不修改
                         if v and "****" not in v:
                             cur[section][k] = v.strip()
@@ -62,7 +65,11 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                         continue
                     cur[section][k] = v
         srv.cfgmod.save(cur)
-        handler._json({"ok": True, "key_masked": srv.cfgmod.mask_key(cur["llm"].get("api_key", ""))})
+        handler._json({
+            "ok": True,
+            "key_masked": srv.cfgmod.mask_key(cur["llm"].get("api_key", "")),
+            "image_key_masked": srv.cfgmod.mask_key((cur.get("image_api") or {}).get("api_key", "")),
+        })
         return True
 
     if method == "POST" and path == "/api/test-llm":

@@ -375,14 +375,7 @@
   <div class="mbox">
     <header2><span>设置</span><button onclick="closeModal('mSettings')">✕</button></header2>
     <div class="mbody">
-      <h2 style="color:var(--acc2);font-size:13px">大模型 API 配置</h2>
-      <label>来源</label>
-      <select id="sProvider">
-        <option value="auto">自动（配了 API Key 走云端 API，否则本地模型）</option>
-        <option value="api">云端 API（兼容 OpenAI 格式：DeepSeek / OpenAI / GLM / Qwen / Gemini 等）</option>
-        <option value="local">本地模型（llama-server，离线；任务开始时自动拉起）</option>
-      </select>
-      <h2 style="color:var(--acc2);font-size:13px;margin-top:14px">API 设置（支持所有 OpenAI 兼容接口）</h2>
+      <h2 style="color:var(--acc2);font-size:13px">大模型 API 配置（支持所有 OpenAI 兼容接口）</h2>
       <label>API Key（留空或含 **** 表示不修改）</label>
       <input id="sKey" type="password" placeholder="粘贴 API Key（sk-... 等）">
       <div class="formgrid">
@@ -396,6 +389,14 @@
         <div><label>输出单价（元 / 百万 token，可选）</label><input id="sPriceOut" type="number" step="0.01" min="0" placeholder="留空按内置价目表"></div>
       </div>
       <div style="margin-top:10px"><button onclick="testLLM()">🔍 测试大模型连接（先保存设置）</button><div class="testout" id="testOut"></div></div>
+
+      <h2 style="color:var(--acc2);font-size:13px;margin-top:22px">生图 API 配置（可选，用于黑板手绘图重绘）</h2>
+      <label>生图 API Key（留空或含 **** 表示不修改）</label>
+      <input id="sImgKey" type="password" placeholder="粘贴生图 API Key（未填则跳过重绘，保留美化原图）">
+      <div class="formgrid">
+        <div><label>生图模型名称（可选）</label><input id="sImgModel" placeholder="留空使用默认模型"></div>
+        <div><label>生图接口地址（Base URL，可选）</label><input id="sImgBase" placeholder="留空使用默认接口地址"></div>
+      </div>
 
       <h2 style="color:var(--acc2);font-size:13px;margin-top:22px">本地语音识别（Qwen3-ASR）</h2>
       <div class="formgrid">

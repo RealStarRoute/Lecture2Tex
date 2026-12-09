@@ -543,7 +543,8 @@ def _wsl_environment(env: dict[str, str]) -> None:
     names = ("SKIP", "START_LLM", "ASR_BATCH",
              "LECTURE_API_JOB", "LECTURE_USAGE_DB",
              "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
-             "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL")
+             "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL",
+             "IMAGE_API_KEY", "IMAGE_API_BASE_URL", "IMAGE_API_MODEL")
     entries = [entry for entry in env.get("WSLENV", "").split(":")
                if entry and entry.split("/")[0] not in names]
     entries.extend(name + "/u" for name in names if name in env)
@@ -624,8 +625,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         else:
             env.pop("LD_LIBRARY_PATH", None)
     windows = os.name == "nt"
+    cfg = cfgmod.load()
     if backend == "api":
-        cfg = cfgmod.load()
         source = cfgmod.notes_api_source(cfg)
         if source is None:
             raise PipelineError("请在客户端设置中填写 API 地址、模型和密钥，然后重试讲义任务")
@@ -634,6 +635,13 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             env.update(DEEPSEEK_API_KEY=llm["api_key"].strip(),
                        DEEPSEEK_BASE_URL=llm["base_url"].strip(),
                        DEEPSEEK_MODEL=llm["model"].strip())
+    img_cfg = cfg.get("image_api") or {}
+    if str(img_cfg.get("api_key") or "").strip():
+        env["IMAGE_API_KEY"] = str(img_cfg["api_key"]).strip()
+    if str(img_cfg.get("base_url") or "").strip():
+        env["IMAGE_API_BASE_URL"] = str(img_cfg["base_url"]).strip()
+    if str(img_cfg.get("model") or "").strip():
+        env["IMAGE_API_MODEL"] = str(img_cfg["model"]).strip()
     usage_jsonl: Path | None = None
     if windows:
         prefix = _wsl_prefix(REPO)

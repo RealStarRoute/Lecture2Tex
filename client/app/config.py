@@ -33,6 +33,11 @@ DEFAULTS = {
         "price_prompt": None,      # 可选：自定义输入单价（元 / 百万 token），留空则走内置价目表
         "price_completion": None,  # 可选：自定义输出单价（元 / 百万 token），留空则走内置价目表
     },
+    "image_api": {
+        "api_key": "",             # 可选：④b 手绘图重绘独立生图密钥（也可走环境变量 IMAGE_API_KEY）
+        "base_url": "",            # 可选：留空使用 steps/04_pictures/image_api.py 默认地址
+        "model": "",               # 可选：留空使用默认生图模型
+    },
     "outputs_dir": "outputs",
     "upload": {
         "max_gb": 20,            # 上传文件大小上限（GB）
@@ -76,6 +81,14 @@ def load() -> dict:
         if v:
             cfg["llm"]["model"] = v
             break
+    for field, env_var in (
+        ("api_key", "IMAGE_API_KEY"),
+        ("base_url", "IMAGE_API_BASE_URL"),
+        ("model", "IMAGE_API_MODEL"),
+    ):
+        v = os.environ.get(env_var, "").strip()
+        if v:
+            cfg["image_api"][field] = v
     return cfg
 
 

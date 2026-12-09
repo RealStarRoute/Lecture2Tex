@@ -57,12 +57,18 @@ function syncNotesBackend(chosen=false){
 async function openSettings(){
   CFG=await api('/api/config');
   $('sKey').value=''; $('sKey').placeholder=CFG.llm.api_key?('已配置 '+CFG.llm.api_key):'粘贴 API Key（支持任意 OpenAI 兼容接口）';
-  $('sProvider').value=(CFG.llm.provider==='glm'?'api':(CFG.llm.provider||'auto'));
   $('sModel').value=CFG.llm.model; $('sBase').value=CFG.llm.base_url;
   $('sTemp').value=CFG.llm.temperature; $('sChunk').value=CFG.llm.chunk_chars;
   $('sWorkers').value=CFG.llm.max_workers; $('sTimeout').value=CFG.llm.timeout;
   if($('sPriceIn')) $('sPriceIn').value=(CFG.llm.price_prompt!=null && CFG.llm.price_prompt!=='')?CFG.llm.price_prompt:'';
   if($('sPriceOut')) $('sPriceOut').value=(CFG.llm.price_completion!=null && CFG.llm.price_completion!=='')?CFG.llm.price_completion:'';
+  const img=CFG.image_api||{};
+  if($('sImgKey')){
+    $('sImgKey').value='';
+    $('sImgKey').placeholder=img.api_key?('已配置 '+img.api_key):'粘贴生图 API Key（未填则跳过重绘，保留美化原图）';
+  }
+  if($('sImgModel')) $('sImgModel').value=img.model||'';
+  if($('sImgBase')) $('sImgBase').value=img.base_url||'';
   $('sPrompt').value=CFG.asr.initial_prompt||'';
   $('mSettings').classList.add('open');
 }
@@ -70,13 +76,18 @@ async function saveSettings(){
   try{
     const pinRaw=$('sPriceIn')?$('sPriceIn').value.trim():'';
     const poutRaw=$('sPriceOut')?$('sPriceOut').value.trim():'';
-    const body={llm:{provider:$('sProvider').value,model:$('sModel').value.trim(),base_url:$('sBase').value.trim(),
+    const body={llm:{model:$('sModel').value.trim(),base_url:$('sBase').value.trim(),
       temperature:parseFloat($('sTemp').value)||0.6, chunk_chars:parseInt($('sChunk').value)||6000,
       max_workers:parseInt($('sWorkers').value)||2, timeout:parseInt($('sTimeout').value)||600,
       price_prompt:pinRaw===''?null:parseFloat(pinRaw),
       price_completion:poutRaw===''?null:parseFloat(poutRaw)},
+      image_api:{
+        model:$('sImgModel')?$('sImgModel').value.trim():'',
+        base_url:$('sImgBase')?$('sImgBase').value.trim():'',
+      },
       asr:{initial_prompt:$('sPrompt').value.trim()}};
     const k=$('sKey').value.trim(); if(k) body.llm.api_key=k;
+    const ik=$('sImgKey')?$('sImgKey').value.trim():''; if(ik) body.image_api.api_key=ik;
     await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     toast('设置已保存'); closeModal('mSettings'); loadSys();
   }catch(e){toast('保存失败: '+e.message,false)}
@@ -501,10 +512,7 @@ function updateMeta(){
   const changed=!curJob
     || item.status!==curJob.status
     || item.stage!==curJob.stage
-    || (item.attempt||1)!==(curJob.attempt||1)
-    || (item.started||0)!==(curJob.started||0)
-    || (item.finished||0)!==(curJob.finished||0)
-    || (item.error||'')!==(curJob.error||'');
+    || (item.attempt!==undefined && item.attempt!==curJob.attempt);
   const needStream=!isTerminalJob(item) && (!jobES || jobESId!==CUR);
   if(changed || needStream) pollDetail();
 }
@@ -640,12 +648,11 @@ function applyJobDetail(j, jobId){
       // 报告签名变了 → 上一份缓存（尤其校验报告）不能再当这次的结论
       resCache={};
       const staleView=curRes&&curRes!=='transcript.txt'&&curRes!=='transcript.srt';
-      if(attemptChanged&&staleView){
+      if(attemptChanged&&staleView&&curRes!=='content_review.md'){
         curRes=null; $('resBox').className='res';
         $('resBox').innerHTML='<div class="empty">等待本次任务的结果 …</div>';
       }else if(staleView&&curRes==='content_review.md'){
-        // 用户正看着报告、报告又被重写了（初审 → 补丁后终审）：立刻重取，
-        // 不能让画面停在已经过时的旧正文上（旧请求的回包也会被新键挡掉）。
+        // 用户正看着报告、报告又被重写了（初审 → 补丁后终审）：原地重取，不先清屏打断操作
         refreshReview=true;
       }
     }
