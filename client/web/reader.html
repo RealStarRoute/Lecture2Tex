@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>本地讲义 · 记学</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css" />
+  <style>
+    .reader-bar { display:flex; align-items:center; gap:10px; flex:1; flex-wrap:wrap; }
+    .reader-bar select { width:auto; min-width:220px; max-width:340px; }
+    .reader-tabs { display:flex; gap:6px; align-items:center; }
+    .reader-tabs button.active { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
+    .reader-main { display:grid; grid-template-columns:44% 56%; gap:16px; padding:16px 20px; max-width:1600px; margin:0 auto; height:calc(100vh - 58px); }
+    .reader-main.no-video { grid-template-columns:1fr; }
+    .reader-left { display:flex; flex-direction:column; gap:12px; min-height:0; }
+    .reader-left video { width:100%; max-height:56vh; border-radius:var(--radius); background:#000; box-shadow:var(--shadow); }
+    .reader-right { overflow-y:auto; padding-right:4px; }
+    .sec-card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px; margin-bottom:14px; box-shadow:var(--shadow); }
+    .sec-card h2 { font-size:15px; font-weight:700; margin-bottom:10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; color:var(--fg); }
+    .ts-chip { display:inline-block; background:var(--acc2-soft); color:var(--acc2); border:1px solid #c7e0f4; border-radius:6px; padding:1px 7px; font-size:12px; font-family:var(--mono); cursor:pointer; }
+    .ts-chip:hover { background:var(--acc2); color:#fff; border-color:var(--acc2); }
+    .blk { padding:7px 0; border-top:1px dashed var(--line); font-size:14px; line-height:1.75; color:var(--fg); }
+    .blk.formula { background:var(--bg3); padding:8px 12px; border-radius:8px; border-top:none; margin:6px 0; }
+    .blk img, .board-grid img { max-width:100%; border-radius:8px; margin-top:8px; border:1px solid var(--line); background:#fff; }
+    .board-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:12px; }
+    .board-card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:10px; box-shadow:var(--shadow); font-size:12px; }
+    .pdf-frame { width:100%; height:calc(100vh - 96px); border:1px solid var(--line); border-radius:var(--radius); background:#fff; }
+    .pdf-toolbar { display:flex; align-items:center; gap:8px; margin-bottom:10px; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px 12px; position:sticky; top:0; z-index:4; box-shadow:var(--shadow); }
+    .pdf-page-wrap { position:relative; margin:0 auto 14px; background:#fff; border:1px solid var(--line); border-radius:8px; box-shadow:var(--shadow); overflow:hidden; }
+    .pdf-page-wrap canvas { display:block; width:100%; height:auto; }
+    .pdf-page-placeholder { display:flex; align-items:center; justify-content:center; color:var(--fg2); font-size:13px; background:var(--bg3); width:100%; height:100%; min-height:inherit; }
+    .pdf-overlay { position:absolute; inset:0; pointer-events:none; }
+    .pdf-ts-hit { position:absolute; pointer-events:auto; cursor:pointer; border-radius:3px; background:transparent; border:1px solid transparent; transition:.12s; }
+    .pdf-ts-hit:hover { background:rgba(178,34,34,.15); border-color:var(--acc); }
+    .reader-tools { display:flex; gap:7px; align-items:center; flex-wrap:wrap; }
+    .reader-tools input { width:140px; }
+    .reader-tools input[type=number] { width:76px; }
+    .reader-tools select { width:auto; }
+    #pdfFindStatus { color:var(--fg2); font-size:12px; }
+    .q-card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:12px 14px; font-size:13px; color:var(--fg2); box-shadow:var(--shadow); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 class="brand-heading"><a href="/#/courses" class="brand-logo" aria-label="记学"><span class="brand-ji">记</span><span class="brand-xue">学</span></a><span class="brand-sub">· 本地讲义</span></h1>
+    <div class="reader-bar">
+      <span class="badge ok" id="modeBadge">本地数据</span>
+      <select id="vaultSelect" style="display:none" title="切换讲次"></select>
+    </div>
+    <div class="reader-tabs">
+      <button id="tab-notes" class="active">交互讲义</button>
+      <button id="tab-pdf" style="display:none">成稿 PDF</button>
+      <button id="tab-boards">板图墙 (<span id="board-count">0</span>)</button>
+      <button id="unlink-lecture" hidden>移除关联</button>
+      <button id="btn-cache" style="display:none" title="点击清理视频转封装缓存">缓存</button>
+      <button onclick="location.href='/#/courses'">返回工作台</button>
+    </div>
+  </header>
+  <main class="reader-main" id="layout">
+    <section class="reader-left" id="leftPane">
+      <video id="player" controls preload="metadata"></video>
+      <div class="q-card" id="quality-box">正在加载讲义数据…</div>
+    </section>
+    <section class="reader-right" id="content"></section>
+  </main>
+  <img src="/assets/img/pku_seal.svg" alt="" class="pku-watermark" aria-hidden="true">
+  <script defer src="/assets/vendor/katex/katex.min.js"></script>
+  <script defer src="/assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="/assets/vendor/pdfjs/pdf.min.js"></script>
+  <script>
+    const fmt = (s) => {
+      if (typeof s !== "number" || Number.isNaN(s)) return "--:--";
+      const t = Math.max(0, Math.floor(s));
+      const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+      return h > 0 ? `${h}:${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}` : `${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}`;
+    };
+    const qs = new URLSearchParams(location.search);
+    const jobId = qs.get("job");
+    let vaultId = qs.get("vault");
+    const player = document.getElementById("player");
+    const content = document.getElementById("content");
+    const qbox = document.getElementById("quality-box");
+    const layout = document.getElementById("layout");
+    const leftPane = document.getElementById("leftPane");
+    const vaultSelect = document.getElementById("vaultSelect");
+    const tabPdf = document.getElementById("tab-pdf");
+    const initTabParam = (qs.get("tab") || "").toLowerCase();
+    const initSeekParam = qs.get("t") !== null && qs.get("t") !== "" ? Number(qs.get("t")) : null;
+    let DATA = null;
+    let currentTab = initTabParam === "pdf" ? "tab-pdf" : (initTabParam === "boards" ? "tab-boards" : "tab-notes");
+    let loadSeq = 0;
+    let pdfSeq = 0;
+    let pdfObserver = null;
+    let pendingSeek = null;
+    let readingKey = "";
+    let reading = {};
+    let lastSavedTime = 0;
+    let pdfZoom = 1;
+    let localVault = false;
+    let saveQueue = Promise.resolve();
+
+    function readProgress(key) {
+      try { return JSON.parse(localStorage.getItem(key) || "{}") || {}; }
+      catch (_) { return {}; }
+    }
+
+    function saveProgress() {
+      if (!readingKey) return;
+      try { localStorage.setItem(readingKey, JSON.stringify(reading)); }
+      catch (_) {}
+      if (localVault) {
+        const body = JSON.stringify({ key:readingKey, state:reading });
+        saveQueue = saveQueue.then(() => fetch("/api/vault/reading-state", {
+          method:"POST", headers:{"Content-Type":"application/json"}, body,
+          keepalive: new Blob([body]).size <= 64 * 1024,
+        })).catch(() => {});
+      }
+    }
+
+    function saveVideoPosition(force = false) {
+      if (player.readyState < 1 || !DATA?.media_url) return;
+      const now = Math.floor(player.currentTime);
+      if (!force && Math.abs(now - lastSavedTime) < 5) return;
+      reading.seconds = player.ended ? 0 : now;
+      lastSavedTime = now;
+      saveProgress();
+    }
+
+    player.addEventListener("timeupdate", () => saveVideoPosition());
+    player.addEventListener("pause", () => saveVideoPosition(true));
+    player.addEventListener("seeked", () => saveVideoPosition(true));
+    window.addEventListener("pagehide", () => saveVideoPosition(true));
+
+    function currentPdfPage() {
+      const top = content.getBoundingClientRect().top + 45;
+      const visible = [...content.querySelectorAll(".pdf-page-wrap")].find(el => el.getBoundingClientRect().bottom > top);
+      return Number(visible?.dataset.pno || 1);
+    }
+
+    function jumpPdfPage(page) {
+      const wrap = content.querySelector(`.pdf-page-wrap[data-pno="${Number(page)}"]`);
+      if (wrap) content.scrollTop += wrap.getBoundingClientRect().top - content.getBoundingClientRect().top - 48;
+    }
+
+    function stopPdfObserver() {
+      if (pdfObserver) {
+        pdfObserver.disconnect();
+        pdfObserver = null;
+      }
+    }
+
+    player.addEventListener("loadedmetadata", () => {
+      if (pendingSeek !== null) {
+        const target = pendingSeek;
+        pendingSeek = null;
+        player.currentTime = Math.max(0, target);
+        player.play().catch(() => {});
+      } else if (Number.isFinite(reading.seconds) && reading.seconds > 0 && reading.seconds < player.duration) {
+        player.currentTime = reading.seconds;
+      }
+    });
+
+    function seek(sec) {
+      if (typeof sec !== "number" || !DATA?.media_url) return;
+      if (player.readyState >= 1) {
+        pendingSeek = null;
+        player.currentTime = Math.max(0, sec);
+        player.play().catch(() => {});
+      } else {
+        pendingSeek = Math.max(0, sec);
+      }
+    }
+
+    function renderMathIn(el) {
+      if (typeof window.renderMathInElement === "function") {
+        try {
+          window.renderMathInElement(el, {
+            delimiters: [
+              { left: "$$", right: "$$", display: true },
+              { left: "$", right: "$", display: false },
+            ],
+            throwOnError: false,
+          });
+        } catch (_) {}
+      }
+    }
+
+    function setActiveTab(id) {
+      if (id !== "tab-pdf") stopPdfObserver();
+      currentTab = id;
+      for (const bid of ["tab-notes", "tab-pdf", "tab-boards"]) {
+        document.getElementById(bid).classList.toggle("active", bid === id);
+      }
+    }
+
+    function renderNotes() {
+      setActiveTab("tab-notes");
+      content.innerHTML = "";
+      if (!DATA || !DATA.sections.length) {
+        content.innerHTML = '<div class="sec-card">暂无 fuse.json 结构化讲义数据（可切换到「成稿 PDF」或「板图墙」查看）。</div>';
+        return;
+      }
+      for (const sec of DATA.sections) {
+        const el = document.createElement("div");
+        el.className = "sec-card";
+        const spans = (sec.time_spans && sec.time_spans.length ? sec.time_spans : (sec.t_start != null ? [[sec.t_start, sec.t_end]] : []));
+        const chips = spans.map(([a, b]) => `<span class="ts-chip" data-t="${a}">${fmt(a)}–${fmt(b)}</span>`).join(" ");
+        el.innerHTML = `<h2><span>${sec.title}</span>${chips}</h2>`;
+        for (const it of sec.items) {
+          const row = document.createElement("div");
+          row.className = "blk " + (it.kind || "");
+          const tchip = it.t != null ? `<span class="ts-chip" data-t="${it.t}">${fmt(it.t)}</span> ` : "";
+          const img = it.image_url ? `<div><img src="${it.image_url}" loading="lazy" /></div>` : "";
+          const safeTxt = (it.text || "").replace(/</g, "&lt;");
+          row.innerHTML = `${tchip}<span>${safeTxt}</span>${img}`;
+          el.appendChild(row);
+        }
+        content.appendChild(el);
+      }
+      renderMathIn(content);
+    }
+
+    function parseTsSeconds(text) {
+      const m = String(text || "").match(/\b(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\b/);
+      if (!m) return null;
+      const h = m[1] ? Number(m[1]) : 0, min = Number(m[2]), sec = Number(m[3]);
+      if (sec >= 60 || (m[1] && min >= 60)) return null;
+      return h * 3600 + min * 60 + sec;
+    }
+
+    async function renderPdf() {
+      const myLoadSeq = loadSeq;
+      const myPdfSeq = ++pdfSeq;
+      const stale = () => myLoadSeq !== loadSeq || myPdfSeq !== pdfSeq;
+      stopPdfObserver();
+      setActiveTab("tab-pdf");
+      if (!DATA?.pdf_url) {
+        content.innerHTML = '<div class="sec-card">该讲次尚未生成 PDF。</div>';
+        return;
+      }
+      if (!window.pdfjsLib) {
+        content.innerHTML = `<iframe class="pdf-frame" src="${DATA.pdf_url}"></iframe>`;
+        return;
+      }
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        "/assets/vendor/pdfjs/pdf.worker.min.js";
+      content.innerHTML = `<div class="pdf-toolbar reader-tools">
+        <label class="sub" for="pdfPageNumber">页码</label><input id="pdfPageNumber" type="number" min="1" value="1">
+        <button id="pdfGo">跳转</button>
+        <select id="pdfZoom" aria-label="PDF 缩放"><option value="0.8">80%</option><option value="1">适合宽度</option><option value="1.25">125%</option><option value="1.5">150%</option></select>
+        <input id="pdfQuery" type="search" placeholder="搜索 PDF 文字" aria-label="搜索 PDF">
+        <button id="pdfFind">查找</button><button id="pdfNextHit" disabled>下一处</button>
+        <span id="pdfFindStatus" role="status"></span><span id="pdfStat" class="sub">正在加载 PDF…</span>
+        <a href="${DATA.pdf_url}" target="_blank" rel="noopener">打开原 PDF</a>
+      </div><div id="pdfPages"></div>`;
+      const pagesBox = document.getElementById("pdfPages");
+      const stat = document.getElementById("pdfStat");
+      try {
+        const pdf = await window.pdfjsLib.getDocument({
+          url: DATA.pdf_url,
+          withCredentials: true,
+          cMapUrl: "/assets/vendor/pdfjs/cmaps/",
+          cMapPacked: true,
+          standardFontDataUrl: "/assets/vendor/pdfjs/standard_fonts/",
+        }).promise;
+        if (stale()) return;
+
+        const targetW = Math.max(240, Math.min(820, content.clientWidth - 24)) * pdfZoom;
+        const input = document.getElementById("pdfPageNumber");
+        input.max = pdf.numPages;
+        const zoom = document.getElementById("pdfZoom");
+        zoom.value = String(pdfZoom);
+        zoom.onchange = async () => {
+          const page = currentPdfPage();
+          pdfZoom = Number(zoom.value);
+          await renderPdf();
+          jumpPdfPage(page);
+        };
+        const go = () => jumpPdfPage(Math.min(pdf.numPages, Math.max(1, Number(input.value) || 1)));
+        document.getElementById("pdfGo").onclick = go;
+        input.onkeydown = event => { if (event.key === "Enter") go(); };
+        const search = document.getElementById("pdfQuery");
+        const status = document.getElementById("pdfFindStatus");
+        const next = document.getElementById("pdfNextHit");
+        let hits = [], hitIndex = 0, searchVersion = 0;
+        const showHit = () => {
+          if (!hits.length) return;
+          input.value = hits[hitIndex];
+          jumpPdfPage(hits[hitIndex]);
+          status.textContent = `命中 ${hits.length} 页 · 第 ${hits[hitIndex]} 页`;
+        };
+        const find = async () => {
+          const version = ++searchVersion;
+          const query = search.value.toLowerCase().replace(/\s+/g, "");
+          hits = [];
+          next.disabled = true;
+          if (!query) { status.textContent = ""; return; }
+          status.textContent = "正在搜索…";
+          try {
+            const found = [];
+            for (let n = 1; n <= pdf.numPages; n++) {
+              const page = await pdf.getPage(n);
+              const tc = await page.getTextContent();
+              if (stale() || version !== searchVersion) return;
+              const text = tc.items.map(item => item.str || "").join("").toLowerCase().replace(/\s+/g, "");
+              if (text.includes(query)) found.push(n);
+            }
+            hits = found;
+            hitIndex = 0;
+            next.disabled = hits.length < 2;
+            if (hits.length) showHit();
+            else status.textContent = "没有匹配的文本";
+          } catch (_) {
+            if (!stale() && version === searchVersion) status.textContent = "无法搜索此 PDF 的文本";
+          }
+        };
+        document.getElementById("pdfFind").onclick = find;
+        search.onkeydown = event => { if (event.key === "Enter") find(); };
+        next.onclick = () => {
+          hitIndex = (hitIndex + 1) % hits.length;
+          showHit();
+        };
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const firstPage = await pdf.getPage(1);
+        if (stale()) return;
+        const firstScale = targetW / firstPage.getViewport({ scale: 1 }).width;
+        const firstVp = firstPage.getViewport({ scale: firstScale });
+        const estW = Math.round(firstVp.width);
+        const estH = Math.round(firstVp.height);
+
+        let renderedPages = 0;
+        let totalHits = 0;
+        const updateStat = () => {
+          if (stale()) return;
+          stat.textContent = DATA?.media_url
+            ? `共 ${pdf.numPages} 页 · 已渲染 ${renderedPages}/${pdf.numPages} 页 · 已识别 ${totalHits} 处可点击时间戳`
+            : `共 ${pdf.numPages} 页 · 已渲染 ${renderedPages}/${pdf.numPages} 页`;
+        };
+        updateStat();
+
+        const wraps = [];
+        for (let pno = 1; pno <= pdf.numPages; pno++) {
+          const wrap = document.createElement("div");
+          wrap.className = "pdf-page-wrap";
+          wrap.dataset.pno = String(pno);
+          wrap.style.width = `${estW}px`;
+          wrap.style.minHeight = `${estH}px`;
+          wrap.innerHTML = `<div class="pdf-page-placeholder">第 ${pno} / ${pdf.numPages} 页（滚动到此处自动渲染）</div>`;
+          pagesBox.appendChild(wrap);
+          wraps.push(wrap);
+        }
+
+        const renderSinglePage = async (pno, wrap) => {
+          if (stale() || wrap.dataset.state === "rendering" || wrap.dataset.state === "done") return;
+          wrap.dataset.state = "rendering";
+          try {
+            const page = pno === 1 ? firstPage : await pdf.getPage(pno);
+            if (stale()) return;
+            const baseVp = page.getViewport({ scale: 1 });
+            const scale = targetW / baseVp.width;
+            const vp = page.getViewport({ scale });
+            const renderVp = page.getViewport({ scale: scale * dpr });
+
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.round(renderVp.width);
+            canvas.height = Math.round(renderVp.height);
+            const overlay = document.createElement("div");
+            overlay.className = "pdf-overlay";
+
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport: renderVp }).promise;
+            if (stale()) return;
+
+            wrap.style.width = `${Math.round(vp.width)}px`;
+            wrap.style.minHeight = "";
+            wrap.innerHTML = "";
+            wrap.appendChild(canvas);
+            wrap.appendChild(overlay);
+            wrap.dataset.state = "done";
+            renderedPages++;
+
+            if (DATA?.media_url) {
+              const placedRects = [];
+              const addHit = (x1, y1, x2, y2, sec, dedup = false) => {
+                const left = Math.min(x1, x2), right = Math.max(x1, x2);
+                const top = Math.min(y1, y2), bottom = Math.max(y1, y2);
+                const w = right - left, h = bottom - top;
+                if (w < 6 || h < 6) return;
+                if (dedup) {
+                  const cx = (left + right) / 2, cy = (top + bottom) / 2;
+                  for (const [rl, rt, rr, rb] of placedRects) {
+                    if (cx >= rl - 4 && cx <= rr + 4 && cy >= rt - 4 && cy <= rb + 4) return;
+                  }
+                }
+                placedRects.push([left, top, right, bottom]);
+                const btn = document.createElement("div");
+                btn.className = "pdf-ts-hit";
+                btn.style.left = `${(left / vp.width) * 100}%`;
+                btn.style.top = `${(top / vp.height) * 100}%`;
+                btn.style.width = `${(w / vp.width) * 100}%`;
+                btn.style.height = `${(h / vp.height) * 100}%`;
+                btn.title = `▶ 点击跳转到视频 ${fmt(sec)}`;
+                btn.onclick = () => seek(sec);
+                overlay.appendChild(btn);
+                totalHits++;
+              };
+
+              // 优先使用 PDF 原生 Link 注释（LaTeX 生成的精确矩形，0 像素错位）
+              const annots = await page.getAnnotations();
+              if (stale()) return;
+              for (const a of annots) {
+                const uri = a.url || a.unsafeUrl || "";
+                const sec = parseTsSeconds(uri);
+                if (sec === null || !a.rect) continue;
+                const r = vp.convertToViewportRectangle(a.rect);
+                addHit(r[0], r[1], r[2], r[3], sec, false);
+              }
+              // 仅对未被原生 Link 覆盖的独立 [MM:SS] 文本补充热区
+              const tc = await page.getTextContent();
+              if (stale()) return;
+              for (const item of tc.items) {
+                const s = String(item.str || "").trim();
+                if (!/^\[?\d{1,2}:\d{2}(?::\d{2})?\]?$/.test(s)) continue;
+                const sec = parseTsSeconds(s);
+                if (sec === null) continue;
+                const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
+                const fontH = Math.max(10, Math.abs(tx[3]) || Math.hypot(tx[2], tx[3]) || 12);
+                const w = Math.max(22, (item.width || 24) * scale);
+                addHit(tx[4], tx[5] - fontH, tx[4] + w, tx[5] + fontH * 0.15, sec, true);
+              }
+            }
+            updateStat();
+          } catch (_) {
+            if (!stale()) wrap.dataset.state = "";
+          }
+        };
+
+        // 首屏先渲染前 2 页，其余页通过 IntersectionObserver 懒渲染（视口前后 900px 预加载）
+        for (let i = 0; i < Math.min(2, wraps.length); i++) {
+          await renderSinglePage(i + 1, wraps[i]);
+          if (stale()) return;
+        }
+        if ("IntersectionObserver" in window) {
+          pdfObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const wrap = entry.target;
+              const pno = Number(wrap.dataset.pno);
+              if (pdfObserver) pdfObserver.unobserve(wrap);
+              renderSinglePage(pno, wrap);
+            }
+          }, { root: content, rootMargin: "900px 0px" });
+          for (let i = 2; i < wraps.length; i++) {
+            pdfObserver.observe(wraps[i]);
+          }
+        } else {
+          for (let i = 2; i < wraps.length; i++) {
+            await renderSinglePage(i + 1, wraps[i]);
+            if (stale()) return;
+          }
+        }
+      } catch (err) {
+        if (stale()) return;
+        content.innerHTML = `<div class="sec-card">PDF.js 渲染失败（${err.message}），已降级为内置预览：</div><iframe class="pdf-frame" src="${DATA.pdf_url}"></iframe>`;
+      }
+    }
+
+    function renderBoards() {
+      setActiveTab("tab-boards");
+      content.innerHTML = "";
+      const grid = document.createElement("div");
+      grid.className = "board-grid";
+      for (const b of (DATA?.boards || [])) {
+        const card = document.createElement("div");
+        card.className = "board-card";
+        const t = b.t_start ?? b.t_done;
+        card.innerHTML = `<div style="margin-bottom:6px"><strong>${b.stem}</strong> <span class="badge">${b.mode}</span> ${t != null ? `<span class="ts-chip" data-t="${t}">${fmt(t)}</span>` : ""}</div><img src="${b.image_url}" loading="lazy" />`;
+        grid.appendChild(card);
+      }
+      content.appendChild(grid);
+    }
+
+    content.addEventListener("click", (e) => {
+      const chip = e.target.closest(".ts-chip");
+      if (chip) seek(Number(chip.dataset.t));
+    });
+    document.getElementById("tab-notes").onclick = renderNotes;
+    tabPdf.onclick = renderPdf;
+    document.getElementById("tab-boards").onclick = renderBoards;
+
+    function renderQualityInfo(d, prefix = "") {
+      if (d.quality) {
+        const q = d.quality;
+        qbox.innerHTML = `${prefix}质量评分卡：<strong>${q.healthy ? "✅ OK" : "⚠️ " + (q.alerts || []).join(", ")}</strong> · 板数 ${q.boards?.total ?? 0}（多时段 ${q.boards?.multi_time_span ?? 0}） · 入稿图 ${q.pictures?.placed_in_tex ?? 0} · autoheal ${q.tex_pdf?.autoheal ?? 0}`;
+      } else {
+        qbox.textContent = `${prefix}${d.title || ""}（${d.video_name || "无视频"}）· 已加载 ${d.sections.length} 节讲义、${d.boards.length} 张板图。`;
+      }
+    }
+
+    function loadPayload(url, initSec = null) {
+      saveVideoPosition(true);
+      const seq = ++loadSeq;
+      readingKey = "";
+      stopPdfObserver();
+      pendingSeek = (typeof initSec === "number" && !Number.isNaN(initSec) && initSec >= 0) ? initSec : null;
+      // 切讲次立刻停掉并清空上一讲视频，防止串台/后台出声
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+      qbox.textContent = "正在加载讲义数据…";
+      fetch(url, { credentials: "same-origin" })
+        .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
+        .then(async (d) => {
+          if (seq !== loadSeq) return;
+          const key = "lecture2tex-reading:" + url;
+          let previous = readProgress(key);
+          if (localVault) {
+            try {
+              await saveQueue;
+              const response = await fetch("/api/vault/reading-state?key=" + encodeURIComponent(key));
+              if (response.ok) {
+                const stored = await response.json();
+                if (Object.hasOwn(stored, "seconds")) previous = stored;
+              }
+            } catch (_) {}
+          }
+          if (seq !== loadSeq) return;
+          DATA = d;
+          readingKey = key;
+          reading = previous;
+          lastSavedTime = reading.seconds || 0;
+          document.getElementById("board-count").textContent = String((d.boards || []).length);
+          const hasVid = Boolean(d.media_url);
+          leftPane.style.display = hasVid ? "" : "none";
+          layout.classList.toggle("no-video", !hasVid);
+          tabPdf.style.display = d.pdf_url ? "" : "none";
+
+          if (hasVid) {
+            if (d.prepare_media_url && !d.video_ready) {
+              qbox.textContent = `正在首次无损转封装 ${d.title}（${d.video_name}），约需 10–30 秒，完成后自动加载（之后永久秒开）…`;
+              fetch(d.prepare_media_url, { credentials: "same-origin" })
+                .then(async (r) => {
+                  const body = await r.json().catch(() => ({}));
+                  if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+                  return body;
+                })
+                .then((m) => {
+                  if (seq !== loadSeq) return;
+                  if (m.ready && m.media_url) {
+                    player.src = m.media_url;
+                    player.load();
+                    renderQualityInfo(d, "视频已就绪 · ");
+                  }
+                })
+                .catch((e) => {
+                  if (seq !== loadSeq) return;
+                  qbox.textContent = `视频准备失败：${e.message}`;
+                });
+            } else {
+              player.src = d.media_url;
+              player.load();
+              renderQualityInfo(d);
+            }
+          } else {
+            renderQualityInfo(d);
+          }
+
+          if (d.pdf_url && (currentTab === "tab-pdf" || !d.sections.length)) {
+            renderPdf();
+          } else if (currentTab === "tab-boards") {
+            renderBoards();
+          } else {
+            renderNotes();
+          }
+        })
+        .catch((err) => {
+          if (seq !== loadSeq) return;
+          qbox.textContent = `加载失败：${err.message}`;
+        });
+    }
+
+    async function boot() {
+      if (jobId) {
+        document.getElementById("modeBadge").textContent = "任务产物";
+        loadPayload(`/api/jobs/${encodeURIComponent(jobId)}/reader`);
+        return;
+      }
+      const resp = await fetch("/api/vault/lectures", { credentials: "same-origin" });
+      if (!resp.ok) { qbox.textContent = `无法读取本地讲义库（HTTP ${resp.status}）`; return; }
+      const vdata = await resp.json();
+      localVault = Boolean(vdata.local_client);
+      document.getElementById("modeBadge").textContent = vdata.local_client ? "本地客户端" : "Vault 讲义库";
+      const list = vdata.lectures || [];
+      if (vdata.local_client) {
+        const post = async (route, body) => {
+          const response = await fetch(route, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || "操作失败");
+          return result;
+        };
+        document.getElementById("unlink-lecture").onclick = async () => {
+          if (!confirm("移除此讲义关联？原 PDF 和视频文件会保留。")) return;
+          try {
+            await post("/api/vault/unlink", { id: vaultSelect.value });
+            location.search = "";
+          } catch (err) {
+            qbox.textContent = err.message;
+          }
+        };
+      }
+      if (!list.length) {
+        qbox.textContent = `本地目录（${vdata.vault_dir}）暂无已生成讲义。`;
+        return;
+      }
+      vaultSelect.replaceChildren(...list.map(x => new Option(
+        x.title + (x.has_video ? " · 视频" : "") + (x.has_pdf ? " · PDF" : ""), x.id)));
+      const updateUnlink = () => {
+        document.getElementById("unlink-lecture").hidden =
+          !vdata.local_client || !list.find(item => item.id === vaultSelect.value)?.linked;
+      };
+      vaultSelect.style.display = "";
+      if (!vaultId || !list.some((x) => x.id === vaultId)) vaultId = list[0].id;
+      vaultSelect.value = vaultId;
+      updateUnlink();
+      vaultSelect.onchange = () => {
+        vaultId = vaultSelect.value;
+        updateUnlink();
+        history.replaceState(null, "", `?vault=${encodeURIComponent(vaultId)}`);
+        loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader`);
+      };
+      const btnCache = document.getElementById("btn-cache");
+      const refreshCacheBadge = () => {
+        fetch("/api/vault/cache", { credentials: "same-origin" })
+          .then((r) => r.ok ? r.json() : null)
+          .then((c) => {
+            if (!c) return;
+            btnCache.style.display = "";
+            btnCache.textContent = c.count ? `缓存 ${c.total_gb}GB` : "缓存 0GB";
+            btnCache.title = `视频转封装缓存：${c.count} 个文件 / ${c.total_gb} GB（上限 ${c.max_gb} GB），点击清理`;
+          })
+          .catch(() => {});
+      };
+      btnCache.onclick = () => {
+        if (!confirm("确定清理视频转封装缓存？（不会影响原始课程视频，下次播放 MPEG-TS 课程会重新无损转封装）")) return;
+        fetch("/api/vault/cache/clear", { method: "POST", credentials: "same-origin" })
+          .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
+          .then((res) => {
+            refreshCacheBadge();
+            qbox.textContent = `已清理 ${res.removed || 0} 个缓存文件，释放 ${res.freed_gb || 0} GB。`;
+          })
+          .catch((e) => { qbox.textContent = `清理缓存失败：${e.message}`; });
+      };
+      refreshCacheBadge();
+      const variant = qs.get("vault") === vaultId && qs.get("variant") === "audio" ? "?variant=audio" : "";
+      loadPayload(`/api/vault/lectures/${encodeURIComponent(vaultId)}/reader${variant}`, initSeekParam);
+    }
+    boot();
+  </script>
+</body>
+</html>
