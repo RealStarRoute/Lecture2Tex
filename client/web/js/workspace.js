@@ -546,7 +546,7 @@ function selectJob(id){
   for(const b of $('detail').querySelectorAll('.tabs button')){
     b.disabled=true;
     b.classList.remove('active');
-    if(!b.id.startsWith('tab-transcript.')) b.style.display='none';
+    b.style.display='none';
   }
   $('resBox').className='res';
   $('resBox').innerHTML='<div class="empty">完成后可在此查看结果</div>';
@@ -712,8 +712,6 @@ function applyJobDetail(j, jobId){
         showRes('summary.md',$('tab-summary.md'));
       }else if(isNotes&&!isAudioNotes){
         $('resBox').textContent='可打开讲义 PDF，或选择讲义 TeX 查看源码。';
-      }else if(j.files?.['transcript.txt']){
-        showRes('transcript.txt',$('tab-transcript.txt'));
       }else if(isAudioNotes&&j.files?.['notes.tex']){
         showRes('notes.tex',$('tab-notes.tex'));
       }else if(j.files?.['summary.tex']){
@@ -1444,7 +1442,7 @@ function renderLivePreview(data){
   }else if(data.asr_ready&&Array.isArray(data.transcript_preview)&&data.transcript_preview.length){
     body='<div class="lp-asr" style="line-height:1.8;font-size:13px">'+
       data.transcript_preview.map(u=>`<div style="margin-bottom:4px"><span style="color:#0969da;font-family:monospace;margin-right:8px">[${fmtDur(u.start||0)}]</span>${esc(u.text||'')}</div>`).join('')+
-      (data.transcript_total>data.transcript_preview.length?`<div style="color:#57606a;margin-top:8px">… 其余 ${data.transcript_total-data.transcript_preview.length} 句可在「转写全文」查看</div>`:'')+
+      (data.transcript_total>data.transcript_preview.length?`<div style="color:#57606a;margin-top:8px">… 其余 ${data.transcript_total-data.transcript_preview.length} 句（共 ${data.transcript_total} 句）</div>`:'')+
       '</div>';
   }
   box.innerHTML='<div class="lp-wrap">'+banner+body+'</div>';

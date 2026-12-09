@@ -174,7 +174,9 @@ PY=${PY:-$(command -v python3)}
 if [[ -f "$S/config_center.py" ]]; then
   _cfg_env="$("$PY" "$S/config_center.py" --shell-defaults 2>/dev/null || true)"
   if [[ -n "$_cfg_env" ]]; then
-    if [[ "$TEX_BACKEND" != "api" ]]; then
+    # 本地后端，或已通过 DEEPSEEK_MODEL 指定共用网关模型（且未单独配 TIER2_API）时，
+    # 不注入 lecture2tex.json 的默认中转模型名，让 ⑥/⑥b 自动继承 DEEPSEEK_MODEL。
+    if [[ "$TEX_BACKEND" != "api" ]] || { [[ -n "${DEEPSEEK_MODEL:-}" ]] && [[ -z "${TIER2_API:-}" ]]; }; then
       _cfg_env="$(printf '%s\n' "$_cfg_env" | grep -vE 'TIER2_MODEL|CONTENT_REVIEW_MODEL' || true)"
     fi
     eval "$_cfg_env"
