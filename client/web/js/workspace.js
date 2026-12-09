@@ -1392,7 +1392,11 @@ function _texToPreviewHtml(tex){
   s=s.replace(/\\end\{(definition|theorem|lemma|proposition|corollary|example|proof|remark)\}/g,'</div>\n');
   s=s.replace(/\\adjustbox\{[^{}]*\}\{\\?\$\\displaystyle\s*/g,'$$');
   s=s.replace(/\$\}/g,'$$');
-  s=s.replace(/\\begin\{center\}[\s\S]*?\\end\{center\}/g,'<div style="color:#57606a;font-size:12px;font-style:italic">[插图将在终版 PDF 中排版]</div>');
+  s=s.replace(/\\begin\{center\}([\s\S]*?)\\end\{center\}/g,(_,inner)=>{
+    if(/\\includegraphics|\\begin\{tikzpicture\}/.test(inner))
+      return '<div style="color:#57606a;font-size:12px;font-style:italic">[插图将在终版 PDF 中排版]</div>';
+    return inner;
+  });
   s=s.replace(/\\item\b/g,'<br>• ');
   s=s.replace(/\\begin\{(itemize|enumerate)\}|\\end\{(itemize|enumerate)\}/g,'');
   // 转义非占位 HTML 尖括号（保留上面生成的安全标签）

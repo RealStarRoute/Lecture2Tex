@@ -321,14 +321,16 @@ def plan_ranges(scan: dict, errors: list[dict], *,
             last = merged[-1]
             new_start, new_end = _snap_to_units(scan, last["start"], max(last["end"], cand["end"]))
             new_start, new_end = _clamp_body(scan, new_start, new_end)
-            last["start"] = new_start
-            last["end"] = new_end
-            last["kind"] = "merged"
-            last["has_display"] = bool(last.get("has_display") or cand.get("has_display"))
-            prev_idxs = last["error_index"] if isinstance(last["error_index"], list) else [last["error_index"]]
-            cur_idxs = cand["error_index"] if isinstance(cand["error_index"], list) else [cand["error_index"]]
-            last["error_index"] = sorted(set(prev_idxs) | set(cur_idxs))
-            continue
+            # 非重叠级联吸附单元后若超出 max_lines，则放弃合并各自独立修补，避免合并后双双被拒
+            if (new_end - new_start + 1) <= max_lines or cand["start"] <= last["end"]:
+                last["start"] = new_start
+                last["end"] = new_end
+                last["kind"] = "merged"
+                last["has_display"] = bool(last.get("has_display") or cand.get("has_display"))
+                prev_idxs = last["error_index"] if isinstance(last["error_index"], list) else [last["error_index"]]
+                cur_idxs = cand["error_index"] if isinstance(cand["error_index"], list) else [cand["error_index"]]
+                last["error_index"] = sorted(set(prev_idxs) | set(cur_idxs))
+                continue
         merged.append(dict(cand, error_index=[cand["error_index"]])
                       if isinstance(cand["error_index"], int) else cand)
 
