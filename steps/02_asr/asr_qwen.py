@@ -361,9 +361,10 @@ def _decode_audio(path: Path | str):
     return np.frombuffer(result.stdout, dtype="<f4").copy()
 
 
-def speech_chunks(audio: Any) -> list[Chunk]:
+def speech_chunks(audio: Any, spans: Sequence[dict] | None = None) -> list[Chunk]:
     """VAD 找语音段，再合并成 ≤CHUNK_MAX_S 的块；超长的单段在最静处硬切。"""
-    spans = _speech_spans(audio)
+    if spans is None:
+        spans = _speech_spans(audio)
     segs = [Chunk(s["start"] / SR, s["end"] / SR) for s in spans]
 
     # 超长段先切开（连续讲话不停顿时会出现）
@@ -508,17 +509,36 @@ class QwenASR:
         import torch
         from qwen_asr import Qwen3ASRModel
 
-        kw = dict(dtype=torch.bfloat16, device_map=self.device)
-        self._model = Qwen3ASRModel.from_pretrained(
-            _local_or_repo(self.model_name),
-            forced_aligner=_local_or_repo(self.aligner_name),
-            forced_aligner_kwargs=kw if self.aligner_name else None,
-            max_inference_batch_size=self.batch_size,
-            max_new_tokens=384,
-            **kw,
-        )
+        attn_impl = os.environ.get("ASR_ATTN_IMPL", "sdpa").strip()
+        kw: dict[str, Any] = dict(dtype=torch.bfloat16, device_map=self.device)
+        if attn_impl:
+            kw["attn_implementation"] = attn_impl
+        try:
+            self._model = Qwen3ASRModel.from_pretrained(
+                _local_or_repo(self.model_name),
+                forced_aligner=_local_or_repo(self.aligner_name),
+                forced_aligner_kwargs=dict(kw) if self.aligner_name else None,
+                max_inference_batch_size=self.batch_size,
+                max_new_tokens=384,
+                **kw,
+            )
+        except (TypeError, ValueError) as exc:
+            if not attn_impl:
+                raise
+            print(f"[Qwen3-ASR] attn_implementation={attn_impl} 不可用，回退默认实现: {exc}")
+            kw.pop("attn_implementation", None)
+            self._model = Qwen3ASRModel.from_pretrained(
+                _local_or_repo(self.model_name),
+                forced_aligner=_local_or_repo(self.aligner_name),
+                forced_aligner_kwargs=dict(kw) if self.aligner_name else None,
+                max_inference_batch_size=self.batch_size,
+                max_new_tokens=384,
+                **kw,
+            )
         _last_position_logits(self._model)
-        print(f"[Qwen3-ASR] 模型={self.model_name} 对齐器={self.aligner_name} 设备={self.device}")
+        used_attn = kw.get("attn_implementation", "default")
+        print(f"[Qwen3-ASR] 模型={self.model_name} 对齐器={self.aligner_name} "
+              f"设备={self.device} 注意力={used_attn}")
         return self
 
     def unload(self) -> None:
@@ -559,11 +579,12 @@ class QwenASR:
         try:
             audio = _decode_audio(path)
             duration = len(audio) / SR
+            # 单遍 Silero VAD：同一组语音区间同时用于响度归一与切块，避免全片重复跑两遍 VAD
+            spans = _speech_spans(audio)
             if normalize:
-                spans = _speech_spans(audio, pad_ms=400, silence_ms=2000)
                 audio, gain = _normalize_loudness(audio, speech_spans=spans)
                 print(f"[Qwen3-ASR] 响度归一 {gain:+.1f} dB")
-            chunks = speech_chunks(audio)
+            chunks = speech_chunks(audio, spans=spans)
         finally:
             loader.join()
         if load_err:
@@ -624,19 +645,35 @@ class QwenASR:
         segments: list[Segment] = []
         if m.forced_aligner is not None:
             tok = m.forced_aligner.aligner_processor
-            todo = [i for i, t in enumerate(texts) if t.strip()]
-            for j in range(0, len(todo), self.batch_size):
-                idx = todo[j:j + self.batch_size]
+            # 按块时长排序 + 更大批对齐（ForcedAligner 0.6B 非自回归单次 forward），
+            # 减少长短块混批 padding 浪费；对齐完按原始时间顺序重组。
+            raw_align_bs = os.environ.get("ASR_ALIGN_BATCH", "").strip()
+            try:
+                align_bs = int(raw_align_bs) if raw_align_bs else 0
+            except ValueError:
+                align_bs = 0
+            if align_bs <= 0:
+                align_bs = max(self.batch_size, 32)
+            todo = sorted(
+                (i for i, t in enumerate(texts) if t.strip()),
+                key=lambda i: chunks[i].dur,
+            )
+            chunk_segs: dict[int, list[Segment]] = {}
+            for j in range(0, len(todo), align_bs):
+                idx = todo[j:j + align_bs]
                 batch_langs = [langs[i] for i in idx]
                 aligned = m.forced_aligner.align(
                     audio=[wavs[i] for i in idx], text=[texts[i] for i in idx],
                     language=batch_langs)
                 for i, al in zip(idx, aligned):
                     chunk_lang = langs[i]
-                    segments.extend(sentences_with_times(
+                    chunk_segs[i] = sentences_with_times(
                         texts[i], al.items,
                         lambda s, _lg=chunk_lang: tok.encode_timestamp(s, _lg)[0],
-                        chunks[i].start, chunks[i]))
+                        chunks[i].start, chunks[i])
+            for i in range(len(chunks)):
+                if i in chunk_segs:
+                    segments.extend(chunk_segs[i])
         else:
             for c, t in zip(chunks, texts):
                 if t.strip():
