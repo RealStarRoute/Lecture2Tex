@@ -531,7 +531,7 @@ def _wsl_path(path: Path, prefix: list[str]) -> str:
 def _wsl_unavailable(prefix: list[str]) -> bool:
     try:
         probe = subprocess.run([*prefix, "/bin/true"], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=4,
+                               stderr=subprocess.DEVNULL, timeout=15,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired):
         return True

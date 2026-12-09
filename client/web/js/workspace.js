@@ -475,10 +475,13 @@ async function refreshJobs(){
     box.innerHTML='';
     for(const j of shown){
       const el=document.createElement('div');el.className='jitem'+(CUR===j.id?' active':'');
-      const pct=Math.round(weight(j.stage,j.progress,j)*100);
+      const revWait=isReviewBlockedJob(j);
+      const pct=revWait?95:Math.round(weight(j.stage,j.progress,j)*100);
+      const stCls=revWait?'review_wait':j.stage;
+      const stLbl=revWait?'待确认':j.stage_label;
       const eta=(j.status==='running'&&j.eta>0)?('剩 '+fmtRemain(j.eta)):'';
       el.innerHTML=`<div class="t" title="双击重命名">${esc(j.title)}</div>
-        <div class="m"><span class="chip" title="点击设置分类">${esc(j.category||'未分类')}</span><span class="st ${j.stage}">${j.stage_label}</span><span>${fmtTime(j.created)}</span><span style="margin-left:auto">${j.status==='done'?'✓':(eta||pct+'%')}</span></div>
+        <div class="m"><span class="chip" title="点击设置分类">${esc(j.category||'未分类')}</span><span class="st ${stCls}">${stLbl}</span><span>${fmtTime(j.created)}</span><span style="margin-left:auto">${j.status==='done'?'✓':(eta||pct+'%')}</span></div>
         <div class="minibar"><i style="width:${j.status==='done'?100:pct}%"></i></div>`;
       const chip=el.querySelector('.chip'); const cc=catColor(j.category);
       chip.style.background=cc.bg; chip.style.color=cc.fg;
@@ -497,6 +500,12 @@ function closeJobStream(){
     try{ jobES.close(); }catch(e){}
     jobES=null; jobESId=null;
   }
+}
+function isReviewBlockedJob(j){
+  if(!j || j.status!=='error') return false;
+  const st=j.review?.state||'';
+  if(['errors','errors_after_patch','patch_refused','errors_no_rewrite','partial_commit'].includes(st)) return true;
+  return /内容校验未通过|仍有共识问题/.test(String(j.error||''));
 }
 function isTerminalJob(j){
   return ['done','error','succeeded','failed','cancelled','interrupted'].includes(j?.status||'');
@@ -587,14 +596,17 @@ function applyJobDetail(j, jobId){
     $('dTitle').textContent=j.title; $('dPath').textContent=j.media_path;
     const dc=$('dCat'); dc.textContent=j.category||'未分类';
     const cc=catColor(j.category); dc.style.background=cc.bg; dc.style.color=cc.fg;
-    const st=$('dStatus'); st.textContent=j.stage_label; st.className='st '+j.stage;
-    const pct=Math.round(weight(j.stage,j.progress,j)*100);
+    const revWait=isReviewBlockedJob(j);
+    const st=$('dStatus'); st.textContent=revWait?'待确认':j.stage_label; st.className='st '+(revWait?'review_wait':j.stage);
+    const pct=revWait?95:Math.round(weight(j.stage,j.progress,j)*100);
     $('dBar').style.width=(j.status==='done'?100:pct)+'%';
     $('dPct').textContent=(j.status==='done'?'100%':pct+'%')+
       (j.status==='running'&&j.eta>0?(' · 剩约 '+fmtRemain(j.eta)):'');
-    $('dStage').textContent=j.status==='running'?('阶段：'+j.stage_label+(j.stage==='pipeline'&&j.pipeline_step?' · '+j.pipeline_step:'')):(j.status==='done'?'全部完成':'');
+    $('dStage').textContent=j.status==='running'?('阶段：'+j.stage_label+(j.stage==='pipeline'&&j.pipeline_step?' · '+j.pipeline_step:'')):(j.status==='done'?'全部完成':(revWait?'已完成 95% · 待人工确认后编译 PDF':''));
     if(j.stage!=='transcribing') $('asrLive').style.display='none';
-    $('dErr').style.display=j.error?'block':'none'; $('dErr').textContent=j.error;
+    const dErr=$('dErr');
+    dErr.className='errbox'+(revWait?' warn':'');
+    dErr.style.display=j.error?'block':'none'; dErr.textContent=j.error;
     const ex=(j.params&&j.params.extra_request)||'';
     $('dReq').style.display=ex?'block':'none';
     $('dReq').innerHTML=ex?`<b>本任务附加要求：</b>${esc(ex)}`:'';
