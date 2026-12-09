@@ -1,0 +1,468 @@
+# -*- coding: utf-8 -*-
+"""一页 A4 考前速查卡（Cheat Sheet PDF）生成器。
+
+从单讲或整门课的 notes.tex（及可选 content_review.json）抽取核心定义、定理、
+公式与易错反例，生成紧凑双栏/三栏 A4 LaTeX 并调用 tectonic 编译出 PDF。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from . import config as cfgmod
+from . import pipeline, vault
+
+CHEATSHEET_DIR = cfgmod.ROOT / "outputs" / "cheatsheets"
+
+# 识别核心数学/物理环境（排除 proof / example / figure 等占篇幅环境）
+_CORE_ENV_RE = re.compile(
+    r"\\begin\{(definition|theorem|proposition|lemma|corollary|remark|axiom|property|law)\}"
+    r"(?:\[([^\]]*)\])?"
+    r"(.*?)\\end\{\1\}",
+    re.S,
+)
+
+_ENV_CN = {
+    "definition": "定义",
+    "theorem": "定理",
+    "proposition": "命题",
+    "lemma": "引理",
+    "corollary": "推论",
+    "remark": "注",
+    "axiom": "公理",
+    "property": "性质",
+    "law": "定律",
+}
+
+_SECTION_RE = re.compile(r"\\(sub)?section\*?\{([^}]+)\}")
+_DISPLAY_MATH_RE = re.compile(
+    r"(\\\[.*?\\\]|\\begin\{(?:equation|align|gather)\*?\}.*?\\end\{(?:equation|align|gather)\*?\}|\$\$.*?\$\$)",
+    re.S,
+)
+_BOLD_THEOREM_RE = re.compile(
+    r"(?:\\textbf\{|\\paragraph\{)\s*((?:定理|定义|命题|引理|推论|性质|公式|判别法|法则)[^}]{0,40})\}([^\n]{10,420})"
+)
+
+
+def _strip_doc_body(tex: str) -> str:
+    m = re.search(r"\\begin\{document\}(.*)\\end\{document\}", tex, re.S)
+    body = m.group(1) if m else tex
+    # 去掉目录、标题页和纯注释行
+    body = re.sub(r"\\(maketitle|tableofcontents)\b", "", body)
+    lines = [ln for ln in body.splitlines() if not ln.lstrip().startswith("%")]
+    return "\n".join(lines)
+
+
+def _clean_snippet(text: str, max_chars: int = 380) -> str:
+    s = text.strip()
+    # 去掉插图、大表格与 label/ref 噪音
+    s = re.sub(r"\\begin\{(?:figure|table|tabular|tikzpicture)\*?\}.*?\\end\{(?:figure|table|tabular|tikzpicture)\*?\}", "", s, flags=re.S)
+    s = re.sub(r"\\label\{[^}]*\}", "", s)
+    s = re.sub(r"\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}", "", s)
+    s = re.sub(r"\\adjustbox\{[^}]*\}\{", "{", s)
+    s = re.sub(r"\\vspace\*?\{[^}]*\}", "", s)
+    s = re.sub(r"\\newpage|\\clearpage", "", s)
+    # 压缩多余空行
+    s = re.sub(r"\n{2,}", "\n", s).strip()
+    if len(s) > max_chars:
+        cut = s[:max_chars]
+        # 避免截断在未闭合的 \begin{...} 环境内部（如 pmatrix / align / itemize）
+        stack: list[tuple[str, int]] = []
+        for m in re.finditer(r"\\(begin|end)\{([^}]+)\}", cut):
+            if m.group(1) == "begin":
+                stack.append((m.group(2), m.start()))
+            elif stack and stack[-1][0] == m.group(2):
+                stack.pop()
+        if stack:
+            cut = cut[:stack[0][1]]
+        # 避免截断在未闭合的 \[ ... \] 展示公式内部
+        if cut.count(r"\[") > cut.count(r"\]"):
+            pos = cut.rfind(r"\[")
+            if pos >= 0:
+                cut = cut[:pos]
+        # 避免截断在未闭合的 $$...$$ 或 $...$ 内部
+        if cut.count("$$") % 2 == 1:
+            pos = cut.rfind("$$")
+            if pos >= 0:
+                cut = cut[:pos]
+        if cut.count("$") % 2 == 1:
+            pos = cut.rfind("$")
+            if pos >= 0:
+                cut = cut[:pos]
+        # 避免未闭合花括号
+        open_b = cut.count("{") - cut.count("}")
+        if open_b > 0:
+            cut = cut[:cut.rfind("{")] if cut.rfind("{") > 0 else cut
+        s = cut.rstrip() + (" \\ldots" if cut.strip() else "")
+    return s
+
+
+def _tex_escape_plain(text: str) -> str:
+    """对纯文本做安全 TeX 转义（保留已有的 $...$ 数学段）。"""
+    parts = re.split(r"(\$[^$]+\$)", text)
+    out = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            out.append(part)
+        else:
+            p = part.replace("\\", r"\textbackslash{}")
+            for ch, rep in (
+                ("&", r"\&"), ("%", r"\%"), ("#", r"\#"),
+                ("_", r"\_"), ("{", r"\{"), ("}", r"\}"),
+                ("~", r"\textasciitilde{}"), ("^", r"\textasciicircum{}"),
+            ):
+                p = p.replace(ch, rep)
+            out.append(p)
+    return "".join(out)
+
+
+def extract_lecture_essentials(
+    ldir: Path,
+    lecture_title: str,
+    *,
+    include_formulas: bool = True,
+    include_pitfalls: bool = True,
+    max_items: int = 14,
+) -> dict[str, Any]:
+    """从单讲目录提取适合速查卡的核心条目、关键公式与 ⑥b 易错反例。"""
+    tex_path = ldir / "notes.tex"
+    items: list[dict[str, str]] = []
+    formulas: list[str] = []
+    pitfalls: list[dict[str, str]] = []
+
+    if tex_path.is_file():
+        body = _strip_doc_body(tex_path.read_text(encoding="utf-8", errors="replace"))
+        # 1. 提取结构化数学环境（定理/定义/命题/引理/推论/性质）
+        for m in _CORE_ENV_RE.finditer(body):
+            env = m.group(1)
+            opt = (m.group(2) or "").strip()
+            content = _clean_snippet(m.group(3), max_chars=340)
+            if len(content) < 8:
+                continue
+            label = _ENV_CN.get(env, env)
+            title = f"{label}（{opt}）" if opt else label
+            items.append({"kind": env, "title": title, "body": content})
+            if len(items) >= max_items:
+                break
+
+        # 2. 若结构化环境较少，补充 \textbf{定理/定义...} 或按 \section 摘取核心段落
+        if len(items) < 4:
+            for m in _BOLD_THEOREM_RE.finditer(body):
+                title = m.group(1).strip()
+                content = _clean_snippet(m.group(2), max_chars=260)
+                if len(content) >= 8:
+                    items.append({"kind": "theorem", "title": title, "body": content})
+                if len(items) >= max_items:
+                    break
+
+        if len(items) < 3:
+            # 兜底：按 \section 切分，每节取首段核心内容
+            sec_splits = list(_SECTION_RE.finditer(body))
+            for idx, m in enumerate(sec_splits):
+                if m.group(1):  # 优先一级 section
+                    continue
+                sec_title = m.group(2).strip()
+                start = m.end()
+                end = sec_splits[idx + 1].start() if idx + 1 < len(sec_splits) else len(body)
+                chunk = body[start:end]
+                # 去掉 proof 环境
+                chunk = re.sub(r"\\begin\{proof\}.*?\\end\{proof\}", "", chunk, flags=re.S)
+                snippet = _clean_snippet(chunk, max_chars=280)
+                if len(snippet) >= 12:
+                    items.append({"kind": "section", "title": sec_title, "body": snippet})
+                if len(items) >= max_items:
+                    break
+
+        # 3. 提取独立展示公式（去重，过滤过长矩阵块）
+        if include_formulas:
+            seen_f: set[str] = set()
+            for m in _DISPLAY_MATH_RE.finditer(body):
+                raw = m.group(1).strip()
+                if len(raw) < 12 or len(raw) > 260:
+                    continue
+                if any(tok in raw for tok in (r"\begin{tikzpicture}", r"\includegraphics", r"\begin{array}")):
+                    continue
+                norm = re.sub(r"\s+", "", raw)
+                if norm in seen_f:
+                    continue
+                seen_f.add(norm)
+                # 统一转为 \[ ... \]
+                inner = raw
+                if inner.startswith("$$") and inner.endswith("$$"):
+                    inner = r"\[" + inner[2:-2].strip() + r"\]"
+                elif inner.startswith(r"\begin{equation"):
+                    inner = re.sub(r"^\\begin\{equation\*?\}", r"\\[", inner)
+                    inner = re.sub(r"\\end\{equation\*?\}$", r"\\]", inner)
+                    inner = re.sub(r"\\label\{[^}]*\}", "", inner)
+                    inner = re.sub(r"\\tag\{[^}]*\}", "", inner)
+                elif inner.startswith(r"\begin{align"):
+                    inner = re.sub(r"\\label\{[^}]*\}", "", inner)
+                    inner = re.sub(r"\\tag\{[^}]*\}", "", inner)
+                    if not inner.startswith(r"\begin{align*}"):
+                        inner = inner.replace(r"\begin{align}", r"\begin{align*}").replace(r"\end{align}", r"\end{align*}")
+                formulas.append(inner)
+                if len(formulas) >= 6:
+                    break
+
+    # 4. 提取 ⑥b 校验报告中的易错点 / 反例（高价值防坑提示）
+    if include_pitfalls:
+        rev_path = ldir / "content_review.json"
+        if rev_path.is_file():
+            try:
+                rev = json.loads(rev_path.read_text(encoding="utf-8", errors="replace"))
+                for issue in (rev.get("issues") or [])[:6]:
+                    desc = str(issue.get("description") or issue.get("reason") or "").strip()
+                    ce = str(issue.get("counterexample") or "").strip()
+                    if not desc:
+                        continue
+                    pitfalls.append({
+                        "title": str(issue.get("section") or issue.get("category") or "易错提示").strip(),
+                        "desc": desc[:160],
+                        "counterexample": ce[:160],
+                    })
+                    if len(pitfalls) >= 3:
+                        break
+            except Exception:
+                pass
+
+    return {
+        "lecture": lecture_title,
+        "items": items,
+        "formulas": formulas,
+        "pitfalls": pitfalls,
+    }
+
+
+def render_cheatsheet_tex(
+    course_name: str,
+    extracted: list[dict[str, Any]],
+    *,
+    columns: int = 3,
+    landscape: bool = True,
+    font_size: str = "scriptsize",
+) -> str:
+    """将提取结果渲染为紧凑 A4 多栏 LaTeX 源码。"""
+    cols = 2 if columns == 2 else 3
+    orient = "landscape," if landscape else ""
+    fs = font_size if font_size in ("tiny", "scriptsize", "footnotesize", "small") else "scriptsize"
+
+    header = rf"""\documentclass[9pt]{{article}}
+\usepackage[{orient}a4paper,margin=0.75cm,bottom=1.0cm]{{geometry}}
+\usepackage{{xeCJK}}
+\usepackage{{amsmath,amssymb,amsthm,mathtools}}
+\usepackage{{multicol}}
+\usepackage{{xcolor}}
+\usepackage{{enumitem}}
+\usepackage{{fancyhdr}}
+\usepackage{{needspace}}
+
+\definecolor{{accent}}{{HTML}}{{8C1D24}}
+\definecolor{{softbg}}{{HTML}}{{F8F4F0}}
+\definecolor{{warnbg}}{{HTML}}{{FFF7E6}}
+\definecolor{{warnfg}}{{HTML}}{{8A5300}}
+
+\setlength{{\columnsep}}{{0.45cm}}
+\setlength{{\columnseprule}}{{0.4pt}}
+\def\columnseprulecolor{{\color{{black!18}}}}
+\setlength{{\parindent}}{{0pt}}
+\setlength{{\parskip}}{{2.5pt}}
+\setlength{{\abovedisplayskip}}{{3pt}}
+\setlength{{\belowdisplayskip}}{{3pt}}
+\setlist{{nosep,leftmargin=1.1em}}
+
+\pagestyle{{fancy}}
+\fancyhf{{}}
+\renewcommand{{\headrulewidth}}{{0pt}}
+\fancyfoot[L]{{\tiny\color{{black!55}} {_tex_escape_plain(course_name)} · 考前速查卡（Cheat Sheet）}}
+\fancyfoot[R]{{\tiny\color{{black!55}} 由 记学 (Lecture2Tex) 自动整理 · 第 \thepage\ 页}}
+
+\newcommand{{\cslec}}[1]{{%
+  \needspace{{3\baselineskip}}%
+  \vspace{{3pt}}%
+  \noindent\colorbox{{accent}}{{\parbox{{\dimexpr\linewidth-2\fboxsep}}{{\bfseries\color{{white}} #1}}}}%
+  \vspace{{2pt}}\par%
+}}
+\newcommand{{\csitem}}[2]{{%
+  \noindent\textbf{{\color{{accent}}#1：}} #2\par\vspace{{1.5pt}}%
+}}
+\newcommand{{\cspitfall}}[2]{{%
+  \noindent\colorbox{{warnbg}}{{\parbox{{\dimexpr\linewidth-2\fboxsep}}{{\color{{warnfg}}\textbf{{⚠ #1：}} #2}}}}\par\vspace{{1.5pt}}%
+}}
+
+\begin{{document}}
+\{fs}
+\begin{{center}}
+  {{\large\bfseries\color{{accent}} {_tex_escape_plain(course_name)} \quad 考前速查卡}}
+  \hfill {{\tiny 共涵盖 {len(extracted)} 讲 · 开卷/期末速览版}}
+\end{{center}}
+\vspace{{-6pt}}
+\hrule height 0.8pt
+\vspace{{4pt}}
+
+\begin{{multicols*}}{{{cols}}}
+"""
+
+    body_parts: list[str] = []
+    for lec in extracted:
+        if not lec["items"] and not lec["formulas"] and not lec["pitfalls"]:
+            continue
+        body_parts.append(rf"\cslec{{{_tex_escape_plain(lec['lecture'])}}}")
+        for it in lec["items"]:
+            title = _tex_escape_plain(it["title"])
+            # body 本身已是 LaTeX，保留公式与排版
+            body_parts.append(rf"\csitem{{{title}}}{{{it['body']}}}")
+        if lec["formulas"] and len(lec["items"]) < 5:
+            body_parts.append(r"\textbf{\color{accent}核心公式：}")
+            for f in lec["formulas"][:4]:
+                body_parts.append(f)
+        for p in lec["pitfalls"]:
+            desc = _tex_escape_plain(p["desc"])
+            if p.get("counterexample"):
+                desc += r"；\textit{反例：}" + _tex_escape_plain(p["counterexample"])
+            body_parts.append(rf"\cspitfall{{{_tex_escape_plain(p['title'])}}}{{{desc}}}")
+
+    if not body_parts:
+        body_parts.append(r"所选讲次暂无可抽取的 \texttt{notes.tex} 内容，请先生成讲义。")
+
+    footer = "\n\\end{multicols*}\n\\end{document}\n"
+    return header + "\n".join(body_parts) + footer
+
+
+def _compile_tex_to_pdf(tex_path: Path) -> tuple[bool, str]:
+    """调用 steps/07_tex_to_pdf/tex_to_pdf.py 编译速查卡 PDF（自动兼容 WSL/Linux）。"""
+    repo_root = cfgmod.ROOT.parent
+    script = repo_root / "steps" / "07_tex_to_pdf" / "tex_to_pdf.py"
+    if not script.is_file():
+        return False, "未找到 tex_to_pdf.py"
+
+    out_dir = tex_path.parent
+    if os.name == "nt":
+        prefix = pipeline._wsl_prefix(repo_root)
+        if not prefix or pipeline._wsl_unavailable(prefix):
+            return False, "WSL 不可用，已生成 .tex 源码，可手动用 XeLaTeX/Tectonic 编译"
+        wsl_script = pipeline._wsl_path(script, prefix)
+        wsl_tex = pipeline._wsl_path(tex_path, prefix)
+        wsl_out = pipeline._wsl_path(out_dir, prefix)
+        py = "/home/" + (os.environ.get("WSL_USER") or "lenovo") + "/venvs/scinote/bin/python"
+        cmd = [*prefix, "bash", "-lc",
+               f'PY="{py}"; [ -x "$PY" ] || PY="$HOME/venvs/scinote/bin/python"; [ -x "$PY" ] || PY=python3; '
+               f'"$PY" "{wsl_script}" "{wsl_tex}" --outdir "{wsl_out}"']
+    else:
+        py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
+        if not Path(py).is_file():
+            py = shutil.which("python3") or "python3"
+        cmd = [py, str(script), str(tex_path), "--outdir", str(out_dir)]
+
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        pdf_path = out_dir / f"{tex_path.stem}.pdf"
+        if r.returncode == 0 and pdf_path.is_file():
+            return True, ""
+        err = (r.stderr or r.stdout or "编译失败").strip()
+        return False, err[-400:]
+    except Exception as exc:
+        return False, str(exc)
+
+
+def generate_cheatsheet(
+    course_id: str,
+    lecture_ids: list[str] | None = None,
+    *,
+    columns: int = 3,
+    landscape: bool = True,
+    include_formulas: bool = True,
+    include_pitfalls: bool = True,
+    compile_pdf: bool = True,
+) -> dict[str, Any]:
+    """为指定课程（或指定讲次列表）生成 A4 考前速查卡。"""
+    all_lecs = vault.list_lectures()
+    selected = [
+        x for x in all_lecs
+        if (x["course_id"] == course_id or x["course"] == course_id)
+    ]
+    if lecture_ids:
+        want = set(lecture_ids)
+        selected = [x for x in selected if x["id"] in want]
+    if not selected:
+        raise ValueError("未找到所选课程或讲次的本地讲义")
+
+    course_name = selected[0]["course"]
+    # 多讲时每讲条目上限自动收紧，确保能压进 1–2 页 A4
+    per_lec_max = 16 if len(selected) <= 2 else (8 if len(selected) <= 6 else 5)
+    extracted = []
+    for lec in selected:
+        ldir = vault.resolve_lecture_dir(lec["id"])
+        if ldir is None:
+            continue
+        extracted.append(
+            extract_lecture_essentials(
+                ldir,
+                lec["title"],
+                include_formulas=include_formulas,
+                include_pitfalls=include_pitfalls,
+                max_items=per_lec_max,
+            )
+        )
+
+    tex_src = render_cheatsheet_tex(
+        course_name,
+        extracted,
+        columns=columns,
+        landscape=landscape,
+    )
+
+    sig = hashlib.sha1(
+        f"{course_name}|{[x['id'] for x in selected]}|{columns}|{landscape}|{include_formulas}|{include_pitfalls}".encode("utf-8")
+    ).hexdigest()[:10]
+    out_dir = CHEATSHEET_DIR / f"cs_{sig}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tex_path = out_dir / "cheatsheet.tex"
+    tex_path.write_text(tex_src, encoding="utf-8")
+
+    compiled = False
+    compile_error = ""
+    if compile_pdf:
+        compiled, compile_error = _compile_tex_to_pdf(tex_path)
+
+    total_items = sum(len(x["items"]) for x in extracted)
+    total_formulas = sum(len(x["formulas"]) for x in extracted)
+    total_pitfalls = sum(len(x["pitfalls"]) for x in extracted)
+
+    return {
+        "id": f"cs_{sig}",
+        "course": course_name,
+        "lectures": len(extracted),
+        "items": total_items,
+        "formulas": total_formulas,
+        "pitfalls": total_pitfalls,
+        "compiled": compiled,
+        "compile_error": compile_error,
+        "pdf_url": f"/api/tools/cheatsheet/cs_{sig}/cheatsheet.pdf" if compiled else "",
+        "tex_url": f"/api/tools/cheatsheet/cs_{sig}/cheatsheet.tex",
+        "tex_preview": tex_src[:4000],
+    }
+
+
+def resolve_cheatsheet_file(cs_id: str, filename: str) -> Path | None:
+    if not re.fullmatch(r"cs_[0-9a-f]{10}", cs_id or ""):
+        return None
+    if filename not in ("cheatsheet.pdf", "cheatsheet.tex"):
+        return None
+    target = (CHEATSHEET_DIR / cs_id / filename).resolve()
+    try:
+        target.relative_to(CHEATSHEET_DIR.resolve())
+    except ValueError:
+        return None
+    return target if target.is_file() else None

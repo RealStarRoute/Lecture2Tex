@@ -188,17 +188,6 @@ class VaultClientTest(unittest.TestCase):
         self.assertEqual(self._get(base + "/reader")[0], 404)
         self.assertTrue(pdf.is_file() and video.is_file())
 
-    def test_reader_html_no_stale_vault_id_in_load_payload(self):
-        html = (Path(__file__).resolve().parent.parent / "web" / "reader.html").read_text(encoding="utf-8")
-        self.assertIn("vaultId = vaultSelect.value;", html)
-        self.assertNotIn("cdn.jsdelivr.net", html)
-        self.assertIn("/assets/vendor/pdfjs/pdf.min.js", html)
-        self.assertIn("/assets/vendor/katex/katex.min.css", html)
-        start = html.index("function loadPayload(")
-        end = html.index("async function boot()", start)
-        load_body = html[start:end]
-        self.assertNotIn("vaultId", load_body)
-
     def test_media_cache_lru_prune_and_clear_endpoints(self):
         import time
         from app import vault as vaultmod

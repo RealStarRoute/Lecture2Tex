@@ -31,12 +31,9 @@
       <h1 class="brand-heading"><a href="#/courses" class="brand-logo brand-logo-lg" aria-label="记学"><span class="brand-ji">记</span><span class="brand-xue">学</span></a></h1>
     </div>
     <a href="#/courses" data-route="courses">📚 课程讲义</a>
-    <a href="#/knowledge" data-route="knowledge">🧠 知识中心</a>
-    <a href="#/qa" data-route="qa">🤖 有问必答</a>
-    <a href="#/practice" data-route="practice">📝 刷题复盘</a>
+    <a href="#/cheatsheet" data-route="cheatsheet">📑 考前速查卡</a>
+    <a href="#/exam-map" data-route="exam-map">🔥 真题热力图</a>
     <a href="#/workspace" data-route="workspace">🎬 视频加工</a>
-    <hr style="border:none;border-top:1px solid var(--line);margin:8px 4px">
-    <a href="/reader.html">📖 独立阅读器</a>
     <div class="sidebar-quote" id="sidebarQuote" title="轻点换一句" role="button" tabindex="0">
       <p class="quote-text" id="quoteText"></p>
       <div class="quote-foot"><span class="quote-author" id="quoteAuthor"></span><span class="quote-hint">↻</span></div>
@@ -183,100 +180,94 @@
       <div class="page-head">
         <div>
           <h2>课程讲义</h2>
-          <p class="sub">统一管理本地讲义库与视频加工产物，每讲均可一键联动阅读、提取考点、向 AI 提问或刷题。</p>
+          <p class="sub">集中管理每门课的出版级 PDF 讲义，一键导出 Obsidian/Notion、Anki 闪卡，或直达考前速查卡与真题反查。</p>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <span class="ro-badge" id="coursesSource"></span>
-          <a class="btn-link primary" href="/reader.html">📖 打开独立阅读器</a>
+          <a class="btn-link primary" href="#/workspace">🎬 上传新课程视频</a>
         </div>
       </div>
       <div id="courseList" class="hub-courses-wrap"><div class="ro-loading">加载中…</div></div>
     </section>
 
-    <section class="page" id="page-knowledge" data-page="knowledge" hidden>
-      <div class="page-head exam-head">
+    <section class="page" id="page-cheatsheet" data-page="cheatsheet" hidden>
+      <div class="page-head">
         <div>
-          <h2>知识中心</h2>
-          <p class="sub">把同一门课的全部讲义自然积累并归纳为一页：核心考点、公式速查、章节脉络全部直通视频与 AI。</p>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="primary" id="hubExtractCourse">⚡ 从本课本地讲义一键归纳考点</button>
-          <button type="button" id="examImportToggle" aria-controls="examImportPanel" aria-expanded="false">📤 导入外部 PDF/ZIP</button>
-          <button type="button" id="hubExportBrief">📄 导出考前速览</button>
+          <h2>一页 A4 考前速查卡（Cheat Sheet）</h2>
+          <p class="sub">从单讲或整门课的讲义源码自动抽取核心定义、定理、公式与 ⑥b 易错反例，一键编译紧凑双栏/三栏 A4 开卷 PDF。</p>
         </div>
       </div>
-      <section class="card exam-import" id="examImportPanel" aria-label="从外部讲义提取考点" hidden>
-        <form id="examImportForm">
-          <label class="exam-import-field">
-            <span>课程名称</span>
-            <input id="examImportCourse" list="examImportCourses" placeholder="选择或输入课程名称" required maxlength="120">
-          </label>
-          <datalist id="examImportCourses"></datalist>
-          <label class="exam-drop" id="examDrop">
-            <input id="examImportFile" type="file" accept=".pdf,.zip" aria-label="选择讲义 PDF 或 ZIP" required>
-            <strong id="examFileName">选择文件或拖到这里</strong>
-            <span id="examFileHint">带文本层的 PDF 或 ZIP · 最大 64 MB</span>
-          </label>
-          <label class="exam-ai-option">
-            <input id="examImportAi" type="checkbox">
-            <span><strong>AI 精简</strong><span class="sub">仅发送候选片段，每批最多保留 16 条（不勾选则本地秒级全量提取）。</span></span>
-          </label>
-          <div class="exam-import-actions">
-            <span class="sub">提取结果会归入对应课程的知识中心。</span>
-            <button type="submit" class="primary">提取考点</button>
+      <div class="card">
+        <div class="formgrid">
+          <div>
+            <label for="csCourse">选择课程</label>
+            <select id="csCourse"><option value="">加载中…</option></select>
           </div>
-        </form>
-        <p id="examImportStatus" role="status"></p>
-        <ul id="examImportSkipped" hidden></ul>
-      </section>
-      <div class="toolbar" style="margin-bottom:12px">
-        <select id="hubCourse" aria-label="选择课程"><option value="">加载中…</option></select>
-        <select id="hubScope" aria-label="考点范围">
-          <option value="core">核心考点优先</option>
-          <option value="all">显示全部考点</option>
-        </select>
-        <input id="hubSearch" type="search" placeholder="在本课考点、公式、章节中快速筛选…">
+          <div>
+            <label for="csLayout">排版密度</label>
+            <select id="csLayout">
+              <option value="3-land">横向三栏（A4 单页装最多 · 开卷推荐）</option>
+              <option value="2-port">纵向双栏（清晰护眼 · 适合背诵）</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-top:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+            <label style="margin:0">涵盖讲次（不勾选则默认整门课）</label>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn-sm" id="csSelectAll">全选</button>
+              <button type="button" class="btn-sm" id="csSelectNone">清空</button>
+            </div>
+          </div>
+          <div id="csLectureList" class="cs-lec-grid"></div>
+        </div>
+        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-top:14px">
+          <label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="csFormulas" checked style="width:auto"> 包含关键展示公式</label>
+          <label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="csPitfalls" checked style="width:auto"> 包含 ⑥b 校验抓出的易错反例</label>
+          <button type="button" class="primary" id="csGenerateBtn" style="margin-left:auto">⚡ 生成 A4 速查卡 PDF</button>
+        </div>
       </div>
-      <div id="hubBody"><div class="ro-loading">加载中…</div></div>
+      <div id="csResult" class="card" hidden></div>
     </section>
 
-    <section class="page" id="page-qa" data-page="qa" hidden>
+    <section class="page" id="page-exam-map" data-page="exam-map" hidden>
       <div class="page-head">
         <div>
-          <h2>有问必答</h2>
-          <p class="sub">基于本地讲义与考点库的 AI 课程助教，每条回答自动附可点击的视频/PDF 溯源出处。</p>
-        </div>
-        <span class="badge" id="qaStatusBadge">检测模型配置中…</span>
-      </div>
-      <div class="toolbar" style="margin-bottom:12px">
-        <select id="qaCourse" aria-label="限定课程"><option value="">全部课程</option></select>
-        <select id="qaVault" aria-label="限定讲次"><option value="">不限具体讲次</option></select>
-        <button type="button" id="qaClear" style="margin-left:auto">清空历史</button>
-      </div>
-      <div id="qaList" class="qa-list"></div>
-      <div class="card qa-composer">
-        <textarea id="qaInput" rows="3" placeholder="输入你的课程问题（例如：质心运动定理的适用条件是什么？为什么这里角动量守恒？按 Ctrl+Enter 发送）"></textarea>
-        <div class="qa-composer-foot">
-          <span class="sub">自动检索本地讲义与考点作为依据 · 支持 LaTeX 公式</span>
-          <button type="button" class="primary" id="qaSend">发送提问</button>
+          <h2>历年真题反查讲义 &amp; 考点热力图</h2>
+          <p class="sub">粘贴历年期末真题/作业题，或直接上传试卷 PDF，秒级定位每道题对应的讲次章节，并统计整门课高频考点分布。</p>
         </div>
       </div>
-    </section>
-
-    <section class="page" id="page-practice" data-page="practice" hidden>
-      <div class="page-head">
-        <div><h2>刷题复盘</h2><p class="sub">直接基于本地讲义或考点出题、组卷、闪卡与错题本；错题可一键回跳原视频与让 AI 讲错因。</p></div>
-        <label class="inline-label">课程 <select id="practiceCourse"></select></label>
+      <div class="card">
+        <div class="formgrid">
+          <div>
+            <label for="emCourse">目标课程</label>
+            <select id="emCourse"><option value="">加载中…</option></select>
+          </div>
+          <div>
+            <label for="emFile">上传真题试卷（可选 · 支持 PDF / TXT / MD）</label>
+            <input type="file" id="emFile" accept=".pdf,.txt,.md,.tex">
+          </div>
+        </div>
+        <label for="emText" style="margin-top:12px">或直接粘贴多道真题 / 作业题（自动按题号切分）</label>
+        <textarea id="emText" rows="6" placeholder="例如：&#10;1. 设 f(x) 为数域 F 上的非常数多项式，证明：f 为不可约多项式的幂当且仅当……&#10;2. 设 A 为 n 阶正定矩阵，证明 Hadamard 不等式 det(A) <= a_11 ... a_nn。"></textarea>
+        <div style="display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-top:12px">
+          <span class="sub" id="emStatus" style="margin-right:auto"></span>
+          <button type="button" class="primary" id="emRunBtn">🔥 反查讲义并生成热力图</button>
+        </div>
       </div>
-      <div class="tabs" id="practiceTabs">
-        <button data-ptab="bank" class="active">题库</button>
-        <button data-ptab="generate">生成题目</button>
-        <button data-ptab="check">质量检测</button>
-        <button data-ptab="quiz">组卷测验</button>
-        <button data-ptab="flash">闪卡</button>
-        <button data-ptab="wrong">错题本</button>
+      <div id="emOutput" hidden>
+        <div class="card">
+          <div class="panel-heading">
+            <div><h3>整门课讲次考点热力图</h3><span class="sub" id="emHeatMeta"></span></div>
+          </div>
+          <div id="emHeatBars"></div>
+          <div id="emHotSections" style="margin-top:14px"></div>
+        </div>
+        <div class="card">
+          <div class="panel-heading"><div><h3>逐题反查定位</h3><span class="sub">点击讲次按钮可直接打开对应 PDF 讲义复习</span></div></div>
+          <div id="emQuestions"></div>
+        </div>
       </div>
-      <div id="practiceBody" class="practice-body"><div class="ro-loading">加载中…</div></div>
     </section>
 
     <section class="page" id="page-usage" data-page="usage" hidden>

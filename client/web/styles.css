@@ -688,3 +688,25 @@ label.check.mini{font-size:12.5px;border:1px solid var(--line);border-radius:7px
 /* ---- 右下角北大校徽水印 ---- */
 .pku-watermark{position:fixed;right:24px;bottom:20px;width:112px;height:112px;opacity:.16;pointer-events:none;user-select:none;z-index:2;filter:drop-shadow(0 2px 6px rgba(158,28,32,.12))}
 @media(max-width:700px){.pku-watermark{width:76px;height:76px;right:12px;bottom:12px;opacity:.13}}
+
+/* ===== 后置工具：A4 速查卡 & 真题考点热力图 ===== */
+.cs-lec-grid{display:flex;flex-wrap:wrap;gap:8px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg2)}
+.cs-lec-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:12.5px;cursor:pointer;margin:0}
+.cs-lec-chip input{width:auto;margin:0}
+.heat-row{display:grid;grid-template-columns:180px 1fr 100px;gap:8px 12px;align-items:center;padding:8px 0;border-bottom:1px dashed var(--line)}
+.heat-row:last-child{border-bottom:none}
+.heat-label{display:flex;align-items:center;gap:6px;font-size:13px;min-width:0}
+.heat-label strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.heat-track{height:12px;background:var(--bg3);border-radius:6px;overflow:hidden}
+.heat-track i{display:block;height:100%;border-radius:6px;transition:width .4s}
+.heat-track i.hot-high{background:linear-gradient(90deg,#b8252a,#e0533c)}
+.heat-track i.hot-mid{background:linear-gradient(90deg,#d9822b,#f0a830)}
+.heat-track i.hot-low{background:linear-gradient(90deg,#6c8ebf,#96b5db)}
+.heat-val{font-size:12px;color:var(--fg2);font-family:var(--mono);text-align:right}
+.heat-secs{grid-column:2 / 4;display:flex;flex-wrap:wrap;gap:6px}
+.hot-sec-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:8px}
+.hot-sec-chip{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg2);font-size:12.5px}
+.exam-q-card{border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px;background:var(--card)}
+.exam-q-text{margin:6px 0 10px;font-size:13.5px;line-height:1.55;color:var(--fg)}
+.em-matches{display:flex;flex-direction:column;gap:6px}
+.em-match{padding:8px 10px;border-radius:8px;background:var(--bg2);border-left:3px solid var(--acc);font-size:12.5px}

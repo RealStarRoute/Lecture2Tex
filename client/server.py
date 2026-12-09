@@ -24,11 +24,7 @@ from app import auth
 from app import pipeline
 from app import upload as uploadmod
 from app import store as storemod
-from app import exam_extract
 from app import readonly as readonlymod
-from app import knowledge as knowledgemod
-from app import generate as generatemod
-from app import practice as practicemod
 from app import usage as usagemod
 from app import routes as routesmod
 from app.summarize import LLMAuthError, _chat, resolve_summary_llm

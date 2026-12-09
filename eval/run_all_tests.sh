@@ -44,16 +44,13 @@ run_suite "07_tex_to_pdf" "steps/07_tex_to_pdf/tests" "steps/07_tex_to_pdf/tests
 echo "=== client ==="
 (cd client && "$PY" -m unittest \
   tests.test_auth \
-  tests.test_exam_extract \
   tests.test_integration \
-  tests.test_knowledge_generate \
-  tests.test_practice \
-  tests.test_qa_and_hub \
   tests.test_queue \
   tests.test_reader \
   tests.test_readonly \
   tests.test_review \
   tests.test_routes_sse \
+  tests.test_study_tools \
   tests.test_usage \
   tests.test_vault \
   tests.test_browser_queue \

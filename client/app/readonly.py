@@ -9,7 +9,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from . import exam_extract, vault
+from . import vault
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -56,30 +56,6 @@ def courses(mgr) -> dict:
     if vault_courses and out["source"] == "empty":
         out["source"] = "vault"
 
-    try:
-        imported_courses, _ = exam_extract.imported(DATA, timeout=0.25)
-    except sqlite3.OperationalError as exc:
-        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            # 讲义目录和任务分类可以独立展示，考点库的锁不应阻断课程列表。
-            return out
-        raise
-    if imported_courses and out["source"] in ("empty", "demo", "vault"):
-        out["source"] = "mixed" if out["courses"] else "pdf"
-    for imported_course in imported_courses:
-        current = by_id.get(imported_course["id"]) or by_name.get(imported_course.get("name"))
-        if current is None:
-            out["courses"].append(imported_course)
-            by_id[imported_course["id"]] = imported_course
-            if imported_course.get("name"):
-                by_name[imported_course["name"]] = imported_course
-        else:
-            existing_ids = {l.get("id") for l in current.get("lectures", [])}
-            for imp_lec in imported_course["lectures"]:
-                vid = imp_lec.get("vault_id")
-                if vid and vid in existing_ids:
-                    continue
-                current.setdefault("lectures", []).append(imp_lec)
     return out
 
 
@@ -116,12 +92,8 @@ def _courses(mgr) -> dict:
 
 def exam_points(course=None, importance=None, mastery=None, q=None) -> dict:
     data = _read("exam_points.json", {"source": "empty", "points": []})
-    _, extracted = exam_extract.imported(DATA)
     pts = data.get("points", [])
     source = data.get("source", "file")
-    if extracted:
-        pts = ([] if source == "demo" else pts) + extracted
-        source = "pdf" if len(pts) == len(extracted) else "mixed"
     q = (q or "").strip().lower()
 
     def keep(p: dict) -> bool:
@@ -361,7 +333,6 @@ def export_course_brief(course_id: str | None = None, mgr=None, use_llm: bool = 
 
 def health(mgr) -> dict:
     """课程健康度：任务状态、缺产物、空讲与高频考点覆盖。"""
-    from . import knowledge
     jobs = _job_map(mgr)
     data = courses(mgr)
     out = []
@@ -380,9 +351,10 @@ def health(mgr) -> dict:
             elif jid and status == "done" and missing:
                 issues.append(f"{lec.get('title') or lec.get('id')}：缺少 {', '.join(missing)}")
             lectures.append({**lec, "status": status, "missing": missing})
-        syllabus = knowledge.syllabus(course.get("id")).get("courses", [])
-        covered = syllabus[0].get("covered_count", 0) if syllabus else 0
-        total = syllabus[0].get("lecture_count", len(lectures)) if syllabus else len(lectures)
+        pts = exam_points(course=course.get("id")).get("points", [])
+        covered_ids = {p.get("lecture_id") for p in pts if p.get("lecture_id")}
+        covered = sum(1 for l in lectures if l.get("id") in covered_ids)
+        total = len(lectures)
         if total and covered < total:
             issues.append(f"有 {total - covered} 讲还没有考点覆盖")
         score = max(0, 100 - 18 * len(issues))
