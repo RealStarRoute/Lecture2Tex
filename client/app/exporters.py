@@ -119,16 +119,24 @@ def _tex_to_markdown(
     body = env_pat.sub(_repl_env, body)
 
     # 5. 展示公式统一为 $$...$$
+    def _clean_eq(m: re.Match) -> str:
+        inner = re.sub(r"\\label\{[^}]*\}", "", m.group(1)).strip()
+        return f"\n$$\n{inner}\n$$\n"
+
+    def _clean_align(m: re.Match) -> str:
+        inner = re.sub(r"\\label\{[^}]*\}", "", m.group(2)).strip()
+        return "\n$$\n\\begin{aligned}\n" + inner + "\n\\end{aligned}\n$$\n"
+
     body = re.sub(r"\\\[(.*?)\\\]", lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", body, flags=re.S)
     body = re.sub(
         r"\\begin\{equation\*?\}(.*?)\\end\{equation\*?\}",
-        lambda m: f"\n$$\n{re.sub(r'\\label\{[^}]*\}', '', m.group(1)).strip()}\n$$\n",
+        _clean_eq,
         body,
         flags=re.S,
     )
     body = re.sub(
         r"\\begin\{(align|gather)\*?\}(.*?)\\end\{\1\*?\}",
-        lambda m: f"\n$$\n\\begin{{aligned}}\n{re.sub(r'\\label\{[^}]*\}', '', m.group(2)).strip()}\n\\end{{aligned}}\n$$\n",
+        _clean_align,
         body,
         flags=re.S,
     )
