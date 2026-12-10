@@ -15,7 +15,7 @@ from typing import Any
 import requests
 
 from . import config as cfgmod
-from . import pku_sync, transcribe, vault
+from . import pipeline, pku_sync, transcribe, vault
 
 _LOCK = threading.Lock()
 # 内存中的下载任务状态：key = f"{pku_course_id}:{video_id}"
@@ -91,32 +91,105 @@ def _download_mp4(url: str, dest: Path, jwt: str, key: str) -> None:
     tmp.replace(dest)
 
 
-def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
-    ffmpeg = transcribe._find_ffmpeg()
-    if not (Path(ffmpeg).is_file() or shutil.which(ffmpeg)):
-        raise RuntimeError("未找到 ffmpeg，无法下载 HLS (.m3u8) 课堂实录")
-    tmp = dest.with_suffix(".part.mp4")
+def _parse_hms(s: str) -> float:
+    parts = s.strip().split(":")
+    if len(parts) != 3:
+        return 0.0
+    try:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except ValueError:
+        return 0.0
+
+
+def _build_ffmpeg_hls_cmd(url: str, dest_tmp: Path, jwt: str) -> list[str]:
+    """构造 FFmpeg 拉取 HLS (.m3u8) 的命令：优先本机 ffmpeg，Windows 无本机版则自动走 WSL ffmpeg。"""
     hdr = "Referer: https://onlineroomse.pku.edu.cn/\r\n"
     if jwt:
         hdr += f"Authorization: Bearer {jwt}\r\n"
-    cmd = [
-        ffmpeg, "-nostdin", "-y", "-v", "warning",
+    common_args = [
+        "-nostdin", "-y", "-v", "info", "-stats",
+        "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+        "-allowed_extensions", "ALL",
         "-headers", hdr,
         "-i", url,
         "-c", "copy", "-bsf:a", "aac_adtstoasc",
-        str(tmp),
     ]
-    _update_task(key, status="downloading", progress=0.25, msg="正在用 FFmpeg 无损拉取 HLS 课堂实录…")
+    ffmpeg = transcribe._find_ffmpeg()
+    if Path(ffmpeg).is_file() or shutil.which(ffmpeg):
+        return [ffmpeg, *common_args, str(dest_tmp)]
+
+    if os.name == "nt":
+        prefix = pipeline._wsl_prefix(cfgmod.ROOT.parent)
+        if prefix and not pipeline._wsl_unavailable(prefix):
+            wsl_out = pipeline._wsl_path(dest_tmp, prefix)
+            # 在 WSL 内按 PATH -> ~/.local/bin/ffmpeg -> ~/bin/ffmpeg 顺次查找
+            import shlex
+            args_q = " ".join(shlex.quote(a) for a in [*common_args, wsl_out])
+            bash_cmd = (
+                'FF="$(command -v ffmpeg || true)"; '
+                '[ -x "$FF" ] || FF="$HOME/.local/bin/ffmpeg"; '
+                '[ -x "$FF" ] || FF="$HOME/bin/ffmpeg"; '
+                '[ -x "$FF" ] || { echo "NO_WSL_FFMPEG" >&2; exit 127; }; '
+                f'exec "$FF" {args_q}'
+            )
+            return [*prefix, "bash", "-lc", bash_cmd]
+
+    raise RuntimeError("未找到 ffmpeg（本机及 WSL 均未安装），无法下载 HLS (.m3u8) 课堂实录")
+
+
+def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
+    tmp = dest.with_suffix(".part.mp4")
+    cmd = _build_ffmpeg_hls_cmd(url, tmp, jwt)
+    _update_task(key, status="downloading", progress=0.08, msg="正在用 FFmpeg 无损拉取 HLS 课堂实录…")
     proc = subprocess.Popen(
         cmd,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    _, stderr = proc.communicate(timeout=1800)
+    tail_lines: list[str] = []
+    total_dur = 0.0
+    last_report = 0.0
+    assert proc.stderr is not None
+    # FFmpeg 进度用 \r 刷新，逐字符或按行读取更新真实进度条
+    buf = ""
+    while True:
+        ch = proc.stderr.read(256)
+        if not ch:
+            break
+        buf += ch
+        parts = re.split(r"[\r\n]+", buf)
+        buf = parts.pop()
+        for line in parts:
+            s = line.strip()
+            if not s:
+                continue
+            tail_lines.append(s)
+            if len(tail_lines) > 40:
+                del tail_lines[:20]
+            if total_dur <= 0:
+                dm = re.search(r"Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)", s)
+                if dm:
+                    total_dur = _parse_hms(dm.group(1))
+            tm = re.search(r"time=(\d+:\d+:\d+(?:\.\d+)?)", s)
+            if tm:
+                now = time.time()
+                if now - last_report >= 0.8:
+                    cur_t = _parse_hms(tm.group(1))
+                    pct = min(0.98, max(0.1, cur_t / total_dur)) if total_dur > 0 else 0.45
+                    cur_min = int(cur_t // 60)
+                    tot_min = int(total_dur // 60) if total_dur > 0 else 0
+                    msg = f"正在拉取课堂实录 {cur_min} / {tot_min} 分钟…" if tot_min else f"正在拉取课堂实录（已下 {cur_min} 分钟）…"
+                    _update_task(key, status="downloading", progress=round(pct, 3), msg=msg)
+                    last_report = now
+
+    proc.wait(timeout=1800)
     if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 1024:
-        raise RuntimeError(f"FFmpeg 拉流失败：{(stderr or '')[-300:]}")
+        err_tail = "\n".join(tail_lines[-8:])
+        raise RuntimeError(f"FFmpeg 拉流失败：{err_tail[-320:]}")
     if dest.exists():
         dest.unlink()
     tmp.replace(dest)
