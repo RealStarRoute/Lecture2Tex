@@ -136,6 +136,10 @@
           sub_title: item.sub_title || '',
           lecturer_name: item.lecturer_name || '',
         };
+        // 既支持顶层播放器窗口直接回调 pywebview.api，也支持 iframe 嵌套播放器经 top frame 中继转发
+        if (window !== window.top) {
+          try { window.top.postMessage({ type: '__l2t_stream_captured__', payload: captured }, '*'); } catch (_) {}
+        }
         const api = await waitPyApi(3000);
         if (api && typeof api.pku_stream_captured === 'function') {
           api.pku_stream_captured(captured);
@@ -209,6 +213,16 @@
   }
 
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
+
+  // 若 playVideo.action 通过 iframe 嵌套 onlineroomse 播放器，顶层窗口接收中继消息并上报 Python
+  window.addEventListener('message', async (ev) => {
+    if (ev.data && ev.data.type === '__l2t_stream_captured__' && ev.data.payload) {
+      const api = await waitPyApi(3000);
+      if (api && typeof api.pku_stream_captured === 'function') {
+        api.pku_stream_captured(ev.data.payload);
+      }
+    }
+  });
 
   // 在 document-start 阶段尽早隐藏旧版课堂实录表格，彻底消除闪烁（安全处理 documentElement 尚未创建的时机）
   if (/videoList\.action/i.test(HREF)) {
