@@ -121,6 +121,75 @@ class AsrQwenHelpersTest(unittest.TestCase):
         self.assertEqual([s.text for s in tr.segments], ["长句。", "短句。"])
         self.assertLess(tr.segments[0].start, tr.segments[1].start)
 
+    def test_effective_batch_size_caps_on_8gb_gpu_only(self):
+        # 8–10 GiB 卡：长上下文或超长块降为 8，短上下文/短块可跑 16
+        self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, max_dur=28.0, max_ctx_chars=800), 8)
+        self.assertEqual(asr_qwen._effective_batch_size(16, 10.0, max_dur=10.0, max_ctx_chars=500), 8)
+        self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, max_dur=15.0, max_ctx_chars=120), 16)
+        self.assertEqual(asr_qwen._effective_batch_size(4, 7.93, max_dur=28.0, max_ctx_chars=800), 4)
+        self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, strict=True), 16)
+        self.assertEqual(asr_qwen._effective_batch_size(16, 16.0), 16)
+        self.assertEqual(asr_qwen._effective_batch_size(16, None), 16)
+
+    def test_pack_batches_adapts_to_chunk_weight_on_8gb_gpu(self):
+        # 前 16 块轻负载（10s, 50字）→ 1 批 16；后 10 块重负载（28s, 800字）→ 8 + 2
+        chunks = [asr_qwen.Chunk(0.0, 10.0)] * 16 + [asr_qwen.Chunk(0.0, 28.0)] * 10
+        ctxs = ["短上下文"] * 16 + ["长" * 800] * 10
+        batches = asr_qwen._pack_batches(list(range(26)), chunks, lambda i: ctxs[i], 16, 7.93)
+        self.assertEqual([len(b) for b in batches], [16, 8, 2])
+
+    def test_staged_aligner_unloads_asr_before_loading_aligner(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        audio = np.full(16000 * 12, 0.05, dtype=np.float32)
+        spans = [
+            {"start": 0, "end": 16000 * 4},
+            {"start": 16000 * 6, "end": 16000 * 9},
+        ]
+        events: list[str] = []
+
+        class FakeAligner:
+            class aligner_processor:
+                @staticmethod
+                def encode_timestamp(s, lang):
+                    return (list(s), None)
+
+            def align(self, audio, text, language):
+                events.append(f"align:{len(text)}")
+                return [
+                    SimpleNamespace(items=[SimpleNamespace(start_time=0.0, end_time=1.0) for _ in t])
+                    for t in text
+                ]
+
+        fake_model = Mock()
+        fake_model.forced_aligner = None
+        fake_model.transcribe.side_effect = lambda audio, context, language: (
+            events.append(f"asr:{len(audio)}") or [
+                SimpleNamespace(text=f"句{i}。", language="Chinese") for i in range(len(audio))
+            ]
+        )
+
+        asr = asr_qwen.QwenASR(batch_size=8, staged_aligner=True)
+        asr._model = fake_model
+        asr._total_gib = 7.93
+
+        def fake_load_aligner():
+            # 验证加载对齐器时 ASR 主模型已先卸载释放显存
+            self.assertIsNone(asr._model)
+            events.append("load_aligner")
+            return FakeAligner()
+
+        with patch.object(asr_qwen, "_decode_audio", return_value=audio), \
+                patch.object(asr_qwen, "_speech_spans", return_value=spans), \
+                patch.object(asr_qwen, "_release_cuda_memory", side_effect=lambda: events.append("release")), \
+                patch.object(asr, "_load_aligner", side_effect=fake_load_aligner):
+            tr = asr.transcribe("dummy.mp4", normalize=False)
+
+        self.assertEqual(events, ["asr:2", "release", "load_aligner", "align:2", "release"])
+        self.assertEqual(len(tr.segments), 2)
+        self.assertLess(tr.segments[0].start, tr.segments[1].start)
+
 
 if __name__ == "__main__":
     unittest.main()

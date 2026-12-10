@@ -491,67 +491,166 @@ except ImportError:                                     # 纯 CPU 单测环境
     _LastPositionHead = object  # type: ignore[misc,assignment]
 
 
+def _cuda_total_gib(device: str) -> float | None:
+    """查询目标 CUDA 设备总显存（GiB）；非 CUDA 或无 GPU 环境返回 None。"""
+    if not str(device).startswith("cuda"):
+        return None
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        return torch.cuda.get_device_properties(device).total_memory / (2 ** 30)
+    except Exception:
+        return None
+
+
+def _effective_batch_size(requested: int, total_gib: float | None, *, strict: bool = False,
+                          max_dur: float = 30.0, max_ctx_chars: int = 800) -> int:
+    """按显存容量与本批音频/板书上下文负载动态限批，防止 8–10 GiB 卡触发 WDDM 共享内存换页。
+
+    实测 RTX 5060 (7.93 GiB) 分阶段加载 ASR-1.7B（常驻 3.83 GiB）：
+    - 短上下文（≤300 字）可稳跑 bs=16（峰值 ~5.7 GiB，吞吐最高）；
+    - 长板书上下文（>300 字）配 bs=16 峰值达 8.11 GiB 触发换页（108.5s），
+      降到 bs=8 峰值仅 6.20 GiB（35.4s，比原双模型常驻 bs=16 的 157.1s 快 4.44×）。
+    """
+    bs = max(1, int(requested))
+    if strict or total_gib is None or total_gib > 10.0:
+        return bs
+    if max_ctx_chars > 300 or max_dur > 22.0:
+        return min(bs, 8)
+    return min(bs, 16)
+
+
+def _pack_batches(idx: list[int], chunks: Sequence[Chunk], ctx_of: Callable[[int], str],
+                  requested_bs: int, total_gib: float | None, *, strict: bool = False) -> list[list[int]]:
+    """按单批最大时长与最大上下文长度动态切批（保持 idx 原顺序）。"""
+    batches: list[list[int]] = []
+    pos = 0
+    n = len(idx)
+    while pos < n:
+        cur: list[int] = []
+        max_dur = 0.0
+        max_ctx = 0
+        while pos < n:
+            i = idx[pos]
+            cand_dur = max(max_dur, chunks[i].dur)
+            cand_ctx = max(max_ctx, len(ctx_of(i)))
+            limit = _effective_batch_size(
+                requested_bs, total_gib, strict=strict, max_dur=cand_dur, max_ctx_chars=cand_ctx,
+            )
+            if cur and len(cur) >= limit:
+                break
+            cur.append(i)
+            max_dur = cand_dur
+            max_ctx = cand_ctx
+            pos += 1
+            if len(cur) >= limit:
+                break
+        batches.append(cur)
+    return batches
+
+
+def _release_cuda_memory() -> None:
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ 主类
 class QwenASR:
     """Qwen3-ASR + ForcedAligner 的封装，接口对齐 WhisperASR（load/transcribe/unload）。"""
 
     def __init__(self, model: str = DEFAULT_MODEL, aligner: str | None = DEFAULT_ALIGNER,
-                 batch_size: int = 8, device: str = "cuda:0") -> None:
+                 batch_size: int = 8, device: str = "cuda:0",
+                 staged_aligner: bool | None = None) -> None:
         self.model_name = model
         self.aligner_name = aligner
         self.batch_size = batch_size
         self.device = device
+        if staged_aligner is None:
+            env_staged = os.environ.get("ASR_STAGED_LOAD", "1").strip().lower()
+            self.staged_aligner = env_staged not in ("0", "false", "no", "off")
+        else:
+            self.staged_aligner = bool(staged_aligner)
         self._model = None
+        self._eff_batch_size = max(1, int(batch_size))
+        self._total_gib: float | None = None
 
-    def load(self) -> "QwenASR":
-        if self._model is not None:
-            return self
+    def _model_kwargs(self) -> tuple[dict[str, Any], str]:
         import torch
-        from qwen_asr import Qwen3ASRModel
 
         attn_impl = os.environ.get("ASR_ATTN_IMPL", "sdpa").strip()
         kw: dict[str, Any] = dict(dtype=torch.bfloat16, device_map=self.device)
         if attn_impl:
             kw["attn_implementation"] = attn_impl
+        return kw, attn_impl
+
+    def _load_aligner(self) -> Any:
+        """单独加载 ForcedAligner（在 ASR 卸载后执行，峰值显存仅 ~1.8 GiB）。"""
+        from qwen_asr import Qwen3ForcedAligner
+
+        kw, attn_impl = self._model_kwargs()
+        try:
+            return Qwen3ForcedAligner.from_pretrained(_local_or_repo(self.aligner_name), **kw)
+        except (TypeError, ValueError) as exc:
+            if not attn_impl:
+                raise
+            print(f"[Qwen3-ASR] 对齐器 attn_implementation={attn_impl} 不可用，回退默认实现: {exc}")
+            kw.pop("attn_implementation", None)
+            return Qwen3ForcedAligner.from_pretrained(_local_or_repo(self.aligner_name), **kw)
+
+    def load(self) -> "QwenASR":
+        if self._model is not None:
+            return self
+        from qwen_asr import Qwen3ASRModel
+
+        self._total_gib = _cuda_total_gib(self.device)
+        strict_bs = os.environ.get("ASR_BATCH_STRICT", "").strip() == "1"
+        self._eff_batch_size = max(1, int(self.batch_size))
+        if not strict_bs and self._total_gib is not None and self._total_gib <= 10.0 and self._eff_batch_size > 8:
+            print(f"[Qwen3-ASR] 检测到 {self._total_gib:.1f} GiB 显存，启用长上下文自适应限批 "
+                  f"（≤{min(self._eff_batch_size, 16)} / 重负载自动降为 8，设 ASR_BATCH_STRICT=1 可强制覆盖）")
+
+        kw, attn_impl = self._model_kwargs()
+        attach_aligner = bool(self.aligner_name) and not self.staged_aligner
+        load_kw = dict(
+            forced_aligner=_local_or_repo(self.aligner_name) if attach_aligner else None,
+            forced_aligner_kwargs=dict(kw) if attach_aligner else None,
+            max_inference_batch_size=self._eff_batch_size,
+            max_new_tokens=384,
+        )
         try:
             self._model = Qwen3ASRModel.from_pretrained(
-                _local_or_repo(self.model_name),
-                forced_aligner=_local_or_repo(self.aligner_name),
-                forced_aligner_kwargs=dict(kw) if self.aligner_name else None,
-                max_inference_batch_size=self.batch_size,
-                max_new_tokens=384,
-                **kw,
+                _local_or_repo(self.model_name), **load_kw, **kw,
             )
         except (TypeError, ValueError) as exc:
             if not attn_impl:
                 raise
             print(f"[Qwen3-ASR] attn_implementation={attn_impl} 不可用，回退默认实现: {exc}")
             kw.pop("attn_implementation", None)
+            if attach_aligner:
+                load_kw["forced_aligner_kwargs"] = dict(kw)
             self._model = Qwen3ASRModel.from_pretrained(
-                _local_or_repo(self.model_name),
-                forced_aligner=_local_or_repo(self.aligner_name),
-                forced_aligner_kwargs=dict(kw) if self.aligner_name else None,
-                max_inference_batch_size=self.batch_size,
-                max_new_tokens=384,
-                **kw,
+                _local_or_repo(self.model_name), **load_kw, **kw,
             )
         _last_position_logits(self._model)
         used_attn = kw.get("attn_implementation", "default")
-        print(f"[Qwen3-ASR] 模型={self.model_name} 对齐器={self.aligner_name} "
-              f"设备={self.device} 注意力={used_attn}")
+        stage_tag = "分阶段加载" if (self.aligner_name and self.staged_aligner) else "同驻加载"
+        print(f"[Qwen3-ASR] 模型={self.model_name} 对齐器={self.aligner_name}（{stage_tag}） "
+              f"设备={self.device} 注意力={used_attn} 批大小={self._eff_batch_size}")
         return self
 
     def unload(self) -> None:
-        import gc
-
         self._model = None
-        gc.collect()
-        try:
-            import torch
-
-            torch.cuda.empty_cache()
-        except Exception:
-            pass
+        _release_cuda_memory()
 
     def __enter__(self) -> "QwenASR":
         return self.load()
@@ -621,13 +720,18 @@ class QwenASR:
                 out_pairs.append((r.text, det or "Chinese"))
             return out_pairs
 
+        eff_bs = getattr(self, "_eff_batch_size", self.batch_size) or self.batch_size
+        strict_bs = os.environ.get("ASR_BATCH_STRICT", "").strip() == "1"
+
         def run(idx: list[int], ctx_of: Callable[[int], str]) -> None:
-            for k in range(0, len(idx), self.batch_size):
-                b = idx[k:k + self.batch_size]
+            batches = _pack_batches(idx, chunks, ctx_of, eff_bs, self._total_gib, strict=strict_bs)
+            done = 0
+            for b in batches:
                 for i, (t, det_lang) in zip(b, transcribe_batch(b, ctx_of)):
                     texts[i] = t
                     langs[i] = det_lang
-                print(f"  转写 {min(k + self.batch_size, len(idx))}/{len(idx)} 块", flush=True)
+                done += len(b)
+                print(f"  转写 {done}/{len(idx)} 块", flush=True)
 
         run(order, lambda i: ctxs[i])
         echo = [i for i in order if echoes_context(texts[i], ctxs[i])]
@@ -643,41 +747,57 @@ class QwenASR:
         t_asr = time.time() - t0
 
         segments: list[Segment] = []
-        if m.forced_aligner is not None:
-            tok = m.forced_aligner.aligner_processor
-            # 按块时长排序 + 更大批对齐（ForcedAligner 0.6B 非自回归单次 forward），
-            # 减少长短块混批 padding 浪费；对齐完按原始时间顺序重组。
-            raw_align_bs = os.environ.get("ASR_ALIGN_BATCH", "").strip()
-            try:
-                align_bs = int(raw_align_bs) if raw_align_bs else 0
-            except ValueError:
-                align_bs = 0
-            if align_bs <= 0:
-                align_bs = max(self.batch_size, 32)
-            todo = sorted(
-                (i for i, t in enumerate(texts) if t.strip()),
-                key=lambda i: chunks[i].dur,
-            )
-            chunk_segs: dict[int, list[Segment]] = {}
-            for j in range(0, len(todo), align_bs):
-                idx = todo[j:j + align_bs]
-                batch_langs = [langs[i] for i in idx]
-                aligned = m.forced_aligner.align(
-                    audio=[wavs[i] for i in idx], text=[texts[i] for i in idx],
-                    language=batch_langs)
-                for i, al in zip(idx, aligned):
-                    chunk_lang = langs[i]
-                    chunk_segs[i] = sentences_with_times(
-                        texts[i], al.items,
-                        lambda s, _lg=chunk_lang: tok.encode_timestamp(s, _lg)[0],
-                        chunks[i].start, chunks[i])
-            for i in range(len(chunks)):
-                if i in chunk_segs:
-                    segments.extend(chunk_segs[i])
-        else:
-            for c, t in zip(chunks, texts):
-                if t.strip():
-                    segments.append(Segment(start=c.start, end=c.end, text=t.strip()))
+        aligner_obj = getattr(m, "forced_aligner", None)
+        staged_loaded = False
+        if aligner_obj is None and self.aligner_name and self.staged_aligner:
+            # 先彻底释放 1.7B 转写模型显存，再单独加载 0.6B 对齐器，峰值显存直降 ~3.8 GiB
+            self._model = None
+            m = None
+            _release_cuda_memory()
+            aligner_obj = self._load_aligner()
+            staged_loaded = True
+
+        try:
+            if aligner_obj is not None:
+                tok = aligner_obj.aligner_processor
+                # 按块时长排序 + 批量对齐（ForcedAligner 0.6B 非自回归单次 forward），
+                # 减少长短块混批 padding 浪费；8G 显存卡默认限批 16 防 WDDM 换页。
+                raw_align_bs = os.environ.get("ASR_ALIGN_BATCH", "").strip()
+                try:
+                    align_bs = int(raw_align_bs) if raw_align_bs else 0
+                except ValueError:
+                    align_bs = 0
+                if align_bs <= 0:
+                    total_gib = self._total_gib
+                    align_bs = 16 if (total_gib is not None and total_gib <= 10.0) else max(eff_bs, 32)
+                todo = sorted(
+                    (i for i, t in enumerate(texts) if t.strip()),
+                    key=lambda i: chunks[i].dur,
+                )
+                chunk_segs: dict[int, list[Segment]] = {}
+                for j in range(0, len(todo), align_bs):
+                    idx = todo[j:j + align_bs]
+                    batch_langs = [langs[i] for i in idx]
+                    aligned = aligner_obj.align(
+                        audio=[wavs[i] for i in idx], text=[texts[i] for i in idx],
+                        language=batch_langs)
+                    for i, al in zip(idx, aligned):
+                        chunk_lang = langs[i]
+                        chunk_segs[i] = sentences_with_times(
+                            texts[i], al.items,
+                            lambda s, _lg=chunk_lang: tok.encode_timestamp(s, _lg)[0],
+                            chunks[i].start, chunks[i])
+                for i in range(len(chunks)):
+                    if i in chunk_segs:
+                        segments.extend(chunk_segs[i])
+            else:
+                for c, t in zip(chunks, texts):
+                    if t.strip():
+                        segments.append(Segment(start=c.start, end=c.end, text=t.strip()))
+        finally:
+            if staged_loaded:
+                aligner_obj = None
+                _release_cuda_memory()
         print(f"[Qwen3-ASR] 转写 {t_asr:.0f}s，对齐 {time.time() - t0 - t_asr:.0f}s，"
               f"{len(segments)} 句")
 
