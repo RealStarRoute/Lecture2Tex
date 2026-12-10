@@ -1026,45 +1026,6 @@ class ReportScopeTest(unittest.TestCase):
                     "why": "bad env",
                 })
 
-    def test_quote_allows_long_line_substring_and_minor_escape_diff_but_rejects_drift(self):
-        """超长单行仅引出错子句或轻微转义差异时应放行，但明显漂移的引文仍必须拒绝。"""
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "notes.tex"
-            long_line = (
-                "\\tsmarkcopy{42:25}{本节用全微分与代入求导两种方法处理隐函数求导问题。}"
-                "\\tsmarkcopy{42:25}{对圆方程 $x^2+y^2-1=0$，得 $y\\neq 0$ 时 $\\dfrac{dy}{dx}=-\\dfrac{x}{y}$。}"
-                "\\tsmarkcopy{42:27}{对 $-y^3+2e^y=x^2$，全微分给出 $f'(x)=\\dfrac{x}{e^y-y}$。}"
-            )
-            src = "\\documentclass{ctexart}\n\\begin{document}\n" + long_line + "\n\\end{document}\n"
-            p.write_text(src, encoding="utf-8")
-            scan = CR.scan_notes(p)
-            cand = {
-                "start": 3, "end": 3, "quote": long_line,
-                "errors": [0], "kind": "paragraph",
-                "context_before": [], "context_after": [],
-            }
-            fixed = long_line.replace("\\dfrac{x}{e^y-y}", "\\dfrac{2x}{2e^y-3y^2}")
-            # 1) 只引了超长行里出错的那一句（长子串）→ 放行
-            res1 = LP.validate(scan, cand, {
-                "start_line": 3, "end_line": 3,
-                "quote": "对 $-y^3+2e^y=x^2$，全微分给出 $f'(x)=\\dfrac{x}{e^y-y}$。",
-                "replacement": fixed, "why": "fix derivative",
-            })
-            self.assertEqual(res1["start"], 3)
-            # 2) 全行抄写但少了个反斜杠/时间戳包裹（高相似度）→ 放行
-            res2 = LP.validate(scan, cand, {
-                "start_line": 3, "end_line": 3,
-                "quote": long_line.replace("\\dfrac", "\\frac"),
-                "replacement": fixed, "why": "fix derivative",
-            })
-            self.assertEqual(res2["start"], 3)
-            # 3) 完全不相关的漂移引文 → 仍必须拒绝
-            with self.assertRaises(LP.PatchError):
-                LP.validate(scan, cand, {
-                    "start_line": 3, "end_line": 3,
-                    "quote": "这是一段完全无关的漂移引文，用来验证防漂移门禁仍在生效。",
-                    "replacement": fixed, "why": "drifted",
-                })
 
 
 if __name__ == "__main__":

@@ -571,39 +571,6 @@ def _aligned(scan: dict, cand: dict, start: int, end: int) -> bool:
     return _split_multi_unit(scan, start, end) is None
 
 
-_TSMARK_WRAP_RE = re.compile(r"\\tsmarkcopy\{[^}]*\}\{")
-
-
-def _strip_ts_wrappers(text: str) -> str:
-    """仅用于 quote 相似度比对：去掉 \\tsmarkcopy{mm:ss}{ 外壳，避免长行时间戳影响匹配。"""
-    return _TSMARK_WRAP_RE.sub("", text).replace("}", "")
-
-
-def _quote_matches_original(quote: object, original: str) -> bool:
-    """校验模型引文是否锚定在目标原文上，防漂移同时容忍超长行子串引文与极微转义差异。"""
-    if not isinstance(quote, str) or not quote.strip():
-        return False
-    if _ws(quote) == _ws(original):
-        return True
-    orig_compact = re.sub(r"\s+", "", original)
-    quote_compact = re.sub(r"\s+", "", quote)
-    if not orig_compact or not quote_compact:
-        return False
-    if quote_compact == orig_compact:
-        return True
-    # 超长单行含多个 \tsmarkcopy 句子时，模型常只引出错的那一句：长子串（>=12 字符）直接放行
-    if len(quote_compact) >= 12 and quote_compact in orig_compact:
-        return True
-    from difflib import SequenceMatcher
-    if SequenceMatcher(None, quote_compact, orig_compact).ratio() >= 0.88:
-        return True
-    q_plain = _strip_ts_wrappers(quote_compact)
-    o_plain = _strip_ts_wrappers(orig_compact)
-    if len(q_plain) >= 12 and q_plain in o_plain:
-        return True
-    return bool(q_plain and o_plain) and SequenceMatcher(None, q_plain, o_plain).ratio() >= 0.90
-
-
 def validate(scan: dict, cand: dict, patch: dict) -> dict:
     """校验一条模型补丁；不合法抛 :class:`PatchError`（调用方保留原稿）。"""
     if not isinstance(patch, dict):
@@ -626,7 +593,12 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
         raise PatchError("范围 %s–%s 不包含可改正文单元" % (start, end))
     original = "\n".join(scan["lines"][start - 1:end])
     quote = patch.get("quote")
-    if not _quote_matches_original(quote, original):
+    orig_compact = re.sub(r"\s+", "", original)
+    quote_ok = isinstance(quote, str) and (
+        _ws(quote) == _ws(original)
+        or (bool(orig_compact) and re.sub(r"\s+", "", quote) == orig_compact)
+    )
+    if not quote_ok:
         raise PatchError("引文与原文不逐字一致（拒绝按漂移后的位置改稿）")
     replacement = patch.get("replacement")
     if not isinstance(replacement, str) or not replacement.strip():
