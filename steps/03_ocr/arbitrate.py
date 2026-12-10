@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -198,11 +199,14 @@ def main(argv=None) -> int:
     ap.add_argument("--upscale", type=float, default=2.0)
     ap.add_argument("--api-model", default=None)
     ap.add_argument("--workers", type=int, default=6)
-    # 默认开思考：这里只回一小段 JSON，不会像整板转写那样把预算烧空；
-    # data/1 实测关思考时它会把对的 |a_m-a_n| 改成 |a_n-a_m|、□ 改成 \boxed{证}，
-    # 开思考两次重跑只改了真错的那几处（N+2,N+3、两处上下极限写反、多余的 ∀）。
+    # 默认关思考：实测在 DeepSeek-V4.1-Flash 上开思考会频繁吃满 8192 token 上限
+    # 导致截断空回、耗时 50–70s/板且白烧 ~¥0.4/讲；关思考后 8s 跑完且准确率更稳。
+    # 如需对特定模型开思考，可显式传 --think 或设环境变量 ARBITRATE_THINK=1。
+    default_think = os.environ.get("ARBITRATE_THINK", "0") == "1"
+    ap.add_argument("--think", dest="think", action="store_true", default=default_think,
+                    help="仲裁时开启思考模式（默认关闭）")
     ap.add_argument("--no-think", dest="think", action="store_false",
-                    help="仲裁时关思考（默认开）")
+                    help="仲裁时关闭思考模式（默认关闭，保留兼容）")
     args = ap.parse_args(argv)
 
     from api_base import APIClient, load_api_config
