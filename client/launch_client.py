@@ -114,6 +114,9 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
     bridge_js = f"window.__L2T_LOCAL_BASE__ = {json.dumps(base)};\n"
     if bridge_path.is_file():
         bridge_js += bridge_path.read_text(encoding="utf-8", errors="replace")
+    dialogs_path = CLIENT / "web" / "js" / "pku_dialogs.js"
+    if dialogs_path.is_file():
+        bridge_js += "\n" + dialogs_path.read_text(encoding="utf-8-sig")
     art_js = art_path.read_text(encoding="utf-8", errors="replace") if art_path.is_file() else ""
     return bridge_js, art_js
 
