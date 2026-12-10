@@ -86,6 +86,20 @@ class PkuHomeLayoutTest(unittest.TestCase):
         self.assertEqual(res["course_category"]["_12_1"], "外语课")
         self.assertEqual(res["course_category"]["_13_1"], "专业课")
 
+    def test_clean_course_name_strips_pku_hyphenated_prefix(self):
+        self.assertEqual(
+            pku_sync.clean_course_name("26271-00001-00132301-200****100-00-1: 数学分析 (I)"),
+            "数学分析 (I)",
+        )
+        self.assertEqual(
+            pku_sync.clean_course_name("26271-s-00607-20260701-2006195036-11: 北京大学本科生军训视频课程"),
+            "北京大学本科生军训视频课程",
+        )
+        self.assertEqual(
+            pku_sync.clean_course_name("26271-00041-04130030-w20****109-00-1: 太极拳"),
+            "太极拳",
+        )
+
     def test_category_add_delete_and_replay_status_merge(self):
         layout = pku_sync.add_home_category("实验课")
         self.assertIn("实验课", layout["categories"])

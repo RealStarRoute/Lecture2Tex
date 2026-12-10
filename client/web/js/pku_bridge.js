@@ -1602,6 +1602,8 @@
   // ======================== 7. 教学网首页：自动分类、拖拽移动、字典序与「回放，启动！」 ========================
   function cleanHomeCourseName(raw) {
     let s = String(raw || '').trim();
+    // 隐藏北大教学网课程序号前缀（如 26271-00001-00132301-200****100-00-1: 或 26271-s-00607-...-11: ）
+    s = s.replace(/^\s*[A-Za-z0-9*._]+(?:-[A-Za-z0-9*._]+)+\s*[:：]\s*/, '');
     s = s.replace(/[（(]\s*\d{2,4}\s*[-–—]\s*\d{2,4}\s*学年[^)）]*[)）]/g, '');
     s = s.replace(/[（(]\s*\d{4}\s*[-–—]\s*\d{4}[^)）]*[)）]/g, '');
     s = s.replace(/^\s*\d{6,10}\s*[-_.\s]+/, '');
@@ -1929,6 +1931,58 @@
       }
     });
 
+    const fetchDocFollow = async (url, maxHops = 2) => {
+      let cur = url;
+      for (let hop = 0; hop <= maxHops; hop++) {
+        const got = await fetchDoc(cur);
+        if (!got || !got.doc) return null;
+        // 若 Blackboard 返回 launchLink 中转页（meta refresh 或 window.location 跳转），自动跟踪同源跳转
+        const html = got.doc.documentElement?.innerHTML || '';
+        const meta = got.doc.querySelector('meta[http-equiv="refresh" i]');
+        let nextUrl = '';
+        if (meta) {
+          const m = (meta.getAttribute('content') || '').match(/url\s*=\s*['"]?([^'">\s]+)/i);
+          if (m) nextUrl = absUrl(m[1], got.finalUrl);
+        }
+        if (!nextUrl && html.length < 4000) {
+          const jm = html.match(/(?:window|top|self)?\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i);
+          if (jm && !/^javascript:/i.test(jm[1])) nextUrl = absUrl(jm[1], got.finalUrl);
+        }
+        if (nextUrl && nextUrl !== cur && nextUrl !== got.finalUrl) {
+          try {
+            if (new URL(nextUrl).origin === location.origin) {
+              cur = nextUrl;
+              continue;
+            }
+          } catch (_) {}
+        }
+        return got;
+      }
+      return null;
+    };
+
+    const probeSingleCourseReplay = async (cid) => {
+      const urls = [
+        `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cid)}&mode=view`,
+        `${location.origin}/webapps/blackboard/content/launchLink.jsp?course_id=${encodeURIComponent(cid)}&tool_id=_1761_1&tool_type=TOOL&mode=view&mode=reset`,
+      ];
+      for (const u of urls) {
+        try {
+          const got = await fetchDocFollow(u, 2);
+          if (!got || !got.doc) continue;
+          const vids = parseVideoListDoc(got.doc, got.finalUrl);
+          if (vids.length > 0) return { has_replay: true, video_count: vids.length };
+          const playLinks = got.doc.querySelectorAll('a[href*="playVideo.action"]').length;
+          if (playLinks > 0) return { has_replay: true, video_count: playLinks };
+          // 如果页面明确渲染了实录列表容器且确实为空，无需再试备用地址
+          if (got.doc.querySelector('#listContainer_databody, table.inventory, #listContainer')) {
+            return { has_replay: false, video_count: 0 };
+          }
+        } catch (_) {}
+      }
+      return { has_replay: false, video_count: 0 };
+    };
+
     const probeAllReplays = async (force = false) => {
       if (state.probingReplays) return;
       const nowSec = Date.now() / 1000;
@@ -1948,17 +2002,16 @@
       const worker = async () => {
         while (idx < need.length) {
           const cur = need[idx++];
-          try {
-            const vUrl = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cur.pku_course_id)}&mode=view`;
-            const got = await fetchDoc(vUrl);
-            const vids = got ? parseVideoListDoc(got.doc, got.finalUrl) : [];
-            updates[cur.pku_course_id] = { has_replay: vids.length > 0, video_count: vids.length };
-            state.layout.replay_status = {
-              ...(state.layout.replay_status || {}),
-              [cur.pku_course_id]: { has_replay: vids.length > 0, video_count: vids.length, checked_at: Date.now() / 1000 },
-            };
-          } catch (_) {
-            updates[cur.pku_course_id] = { has_replay: false, video_count: 0 };
+          const res = await probeSingleCourseReplay(cur.pku_course_id);
+          updates[cur.pku_course_id] = res;
+          state.layout.replay_status = {
+            ...(state.layout.replay_status || {}),
+            [cur.pku_course_id]: { ...res, checked_at: Date.now() / 1000 },
+          };
+          // 每探测完一门课立即刷新并增量落盘，无需等全部 15 门完成即可秒亮「▶ 回放，启动！」
+          renderBoard();
+          if (res.has_replay && typeof api.pku_update_home_replays === 'function') {
+            api.pku_update_home_replays({ [cur.pku_course_id]: res }).catch(() => {});
           }
         }
       };
@@ -2013,57 +2066,105 @@
     setTimeout(() => obs.disconnect(), 15000);
   }
 
-  // ======================== 8. 课程左边栏：仅检测 9 个目标栏目，空内容隐藏 + 底部展开开关 ========================
+  // ======================== 8. 课程左边栏：仅检测 9 个目标栏目，空内容/系统无用栏隐藏 + 底部展开开关 ========================
   const PRUNABLE_SIDEBAR_ITEMS = new Set([
     '课堂实录', '课程作业', '答疑讨论', '口语训练',
     '协作小组', '学习日志', '个人成绩', '教学工具', '系统帮助',
   ]);
+  // 教学工具 / 系统帮助 属于每门课千篇一律的 Blackboard 系统固定入口，无课程实质内容，默认折叠进底部开关
+  const ALWAYS_COLLAPSE_SIDEBAR_ITEMS = new Set(['教学工具', '系统帮助']);
 
-  const EMPTY_PAGE_PATTERNS = /没有要显示的|没有可用|暂无(?:内容|记录|数据|通知|作业|成绩|讨论|小组|日志)|未找到任何|无内容|还没有(?:任何|创建|发布)|Nothing to display|No items found|no content|There are no/i;
+  const EMPTY_PAGE_PATTERNS = /没有要显示的|没有可用|暂无(?:内容|记录|数据|通知|作业|成绩|讨论|小组|日志)|未找到(?:任何)?|无内容|无项目|还没有(?:任何|创建|发布)|当前没有|Nothing to display|No items found|no content|There are no|not available/i;
+
+  async function fetchSidebarDoc(url, maxHops = 2) {
+    let cur = url;
+    for (let hop = 0; hop <= maxHops; hop++) {
+      const parsed = new URL(cur, location.href);
+      if (parsed.origin !== location.origin) return { crossOrigin: true, doc: null, finalUrl: parsed.href };
+      const got = await fetchDoc(parsed.href);
+      if (!got || !got.doc) return { crossOrigin: false, doc: null, finalUrl: parsed.href };
+      const html = got.doc.documentElement?.innerHTML || '';
+      const meta = got.doc.querySelector('meta[http-equiv="refresh" i]');
+      let nextUrl = '';
+      if (meta) {
+        const m = (meta.getAttribute('content') || '').match(/url\s*=\s*['"]?([^'">\s]+)/i);
+        if (m) nextUrl = absUrl(m[1], got.finalUrl);
+      }
+      if (!nextUrl && html.length < 4000) {
+        const jm = html.match(/(?:window|top|self)?\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i);
+        if (jm && !/^javascript:/i.test(jm[1])) nextUrl = absUrl(jm[1], got.finalUrl);
+      }
+      if (nextUrl && nextUrl !== cur && nextUrl !== got.finalUrl) {
+        cur = nextUrl;
+        continue;
+      }
+      return { crossOrigin: false, doc: got.doc, finalUrl: got.finalUrl };
+    }
+    return { crossOrigin: false, doc: null, finalUrl: cur };
+  }
 
   async function probeSidebarItemIsEmpty(label, url) {
+    if (ALWAYS_COLLAPSE_SIDEBAR_ITEMS.has(label)) return true;
     try {
-      const parsed = new URL(url, location.href);
-      if (parsed.origin !== location.origin) return false; // 跨域链接（如外部帮助页）保守不误藏
-      const got = await fetchDoc(parsed.href);
-      if (!got || !got.doc) return false;
+      const got = await fetchSidebarDoc(url, 2);
+      if (!got) return false;
+      if (got.crossOrigin) {
+        // 口语训练等外链工具若无本地数据，在非外语课里多为占位入口；保守起见仅对口语训练默认收起
+        return label === '口语训练';
+      }
       const doc = got.doc;
+      if (!doc) return false;
 
       if (label === '课堂实录') {
-        return parseVideoListDoc(doc, got.finalUrl).length === 0;
+        const vids = parseVideoListDoc(doc, got.finalUrl);
+        if (vids.length > 0) return false;
+        return doc.querySelectorAll('a[href*="playVideo.action"]').length === 0;
       }
 
       const main = doc.querySelector('#containerdiv, #contentPanel, #content, main') || doc.body;
       if (!main) return false;
+      const text = (main.textContent || '').replace(/\s+/g, ' ').trim();
 
       if (label === '课程作业') {
-        const items = main.querySelectorAll('#content_listContainer > li');
-        if (items.length > 0) return false;
-        if (main.querySelector('#content_listContainer')) return true;
-        return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+        return main.querySelectorAll('#content_listContainer > li, a[href*="uploadAssignment"]').length === 0;
       }
 
       if (label === '答疑讨论') {
-        const rows = main.querySelectorAll('tbody#listContainer_databody tr:not(.noItems), .dbThread, .forumRow');
-        if (rows.length > 0) return false;
-        if (main.querySelector('tbody#listContainer_databody, #listContainer_databody')) return true;
-        return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+        const hasThreads = main.querySelectorAll(
+          'tbody#listContainer_databody tr:not(.noItems), .dbThread, .forumRow, a[href*="listThreads"], a[href*="message_frame"]'
+        ).length > 0;
+        return !hasThreads;
       }
 
       if (label === '个人成绩') {
-        const rows = main.querySelectorAll('.grades_wrapper .sortable_item_row, .gradeTableNew .row.gradable_item_row, #grades_wrapper .sortable_item_row, tbody[id*="databody"] tr:not(.noItems)');
-        if (rows.length > 0) return false;
-        if (main.querySelector('.grades_wrapper, #grades_wrapper')) return true;
-        return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+        const hasGrades = main.querySelectorAll(
+          '.grades_wrapper .sortable_item_row, .gradeTableNew .gradable_item_row, #grades_wrapper .sortable_item_row, #grades_wrapper .calculatedRow, tbody[id*="databody"] tr:not(.noItems)'
+        ).length > 0;
+        return !hasGrades;
       }
 
-      // 口语训练 / 协作小组 / 学习日志 / 教学工具 / 系统帮助
-      const richCount = main.querySelectorAll(
-        '#content_listContainer > li, tbody[id*="databody"] tr:not(.noItems), .groupItem, .blog_entry, .journalEntry, .toolItem, ul.item_list > li, .portletList-img > li'
-      ).length;
-      if (richCount > 0) return false;
-      if (main.querySelector('#content_listContainer, tbody[id*="databody"]')) return true;
-      return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+      if (label === '协作小组') {
+        const hasGroups = main.querySelectorAll(
+          'tbody[id*="databody"] tr:not(.noItems), #content_listContainer > li, .groupItem, a[href*="groupHomepage"]'
+        ).length > 0;
+        return !hasGroups;
+      }
+
+      if (label === '学习日志') {
+        const hasJournals = main.querySelectorAll(
+          'tbody[id*="databody"] tr:not(.noItems), #content_listContainer > li, .blog_entry, .journalEntry, a[href*="viewJournal"], a[href*="viewBlog"]'
+        ).length > 0;
+        return !hasJournals;
+      }
+
+      if (label === '口语训练') {
+        const hasTasks = main.querySelectorAll(
+          '#content_listContainer > li, tbody[id*="databody"] tr:not(.noItems), .task-item, .assignment-item'
+        ).length > 0;
+        return !hasTasks;
+      }
+
+      return EMPTY_PAGE_PATTERNS.test(text);
     } catch (_) {
       return false;
     }
@@ -2089,7 +2190,7 @@
     }
     if (!targets.length) return;
 
-    const cacheKey = `__l2t_nav_empty_${cid}`;
+    const cacheKey = `__l2t_nav_empty_v2_${cid}`;
     let emptyMap = null;
     if (!forceReprobe) {
       try {
