@@ -549,15 +549,11 @@ if [[ "${REFINE:-1}" == "1" ]] && ! skip 5; then
   else
     say "5/7 OCR × ASR 互证 + 嵌图"
   fi
-  # --OCRapi selects the same shared API configuration for cross-validation.
-  # Keep the historical offline stub as the default for --OCRlocal; users can
-  # explicitly request the local llama-server with REFINE_PROFILE=local.
+  # 默认走离线确定性 stub（完整保留去重、幻觉过滤、嵌图、切节与 fuse.json 生成，
+  # 省去 ⑤ 阶段 ~60 次低收益 LLM 互证调用）；如需开启 LLM 互证可显式设
+  # REFINE_PROFILE=api 或 REFINE_PROFILE=local。
   if [[ -z "${REFINE_PROFILE:-}" ]]; then
-    if [[ "$OCR_BACKEND" == "api" ]]; then
-      REFINE_PROFILE=api
-    else
-      REFINE_PROFILE=stub
-    fi
+    REFINE_PROFILE=stub
   fi
   # 把上一轮成品挪开：互证失败时 ⑥ 应明确失败，而不是悄悄读旧 fuse.json。
   if [ -f "$V/fuse.json" ]; then
