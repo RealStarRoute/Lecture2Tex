@@ -198,9 +198,12 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
     if isinstance(payload.get("nav_links"), list):
         rec["nav_links"] = payload["nav_links"][:40]
 
-    # 合并课堂实录列表（保留既有本地绑定字段）
+    # 合并课堂实录列表（保留既有本地绑定字段，即使教学网新增实录导致 row_N 索引偏移也不脱钩）
     if isinstance(payload.get("videos"), list):
-        old_by_key = {_video_key(v): v for v in (rec.get("videos") or [])}
+        old_list = rec.get("videos") or []
+        old_by_key = {_video_key(v): v for v in old_list}
+        old_by_title = {str(v.get("title") or "").strip(): v for v in old_list if str(v.get("title") or "").strip()}
+        old_by_date = {str(v.get("date") or "").strip(): v for v in old_list if str(v.get("date") or "").strip()}
         merged_videos: list[dict[str, Any]] = []
         seen: set[str] = set()
         for raw_v in payload["videos"]:
@@ -210,11 +213,18 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
             if vk in seen:
                 continue
             seen.add(vk)
-            prev = old_by_key.get(vk, {})
+            raw_title = str(raw_v.get("title") or "").strip()
+            raw_date = str(raw_v.get("date") or "").strip()
+            prev = (
+                old_by_key.get(vk)
+                or (old_by_title.get(raw_title) if raw_title else None)
+                or (old_by_date.get(raw_date) if raw_date else None)
+                or {}
+            )
             merged_videos.append({
                 "video_id": vk,
-                "title": str(raw_v.get("title") or prev.get("title") or "").strip(),
-                "date": str(raw_v.get("date") or prev.get("date") or "").strip(),
+                "title": raw_title or str(prev.get("title") or "").strip(),
+                "date": raw_date or str(prev.get("date") or "").strip(),
                 "teacher": str(raw_v.get("teacher") or prev.get("teacher") or "").strip(),
                 "play_url": str(raw_v.get("play_url") or prev.get("play_url") or "").strip(),
                 "vault_lecture_id": prev.get("vault_lecture_id") or "",
@@ -251,24 +261,51 @@ def bind_video_to_lecture(
         save_course_record(rec)
 
 
-def _scan_local_pku_bindings(course_name: str, local_lecs: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    """扫描本地 data/<课程名>/*/pku_meta.json，建立 video_id -> local lecture 映射。"""
-    out: dict[str, dict[str, Any]] = {}
+def _scan_local_pku_bindings(
+    course_name: str,
+    local_lecs: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """扫描本地 data/<课程名>/*/pku_meta.json 及日期目录名，建立 (by_vid, by_title, by_date) 稳定映射。"""
+    by_vid: dict[str, dict[str, Any]] = {}
+    by_title: dict[str, dict[str, Any]] = {}
+    by_date: dict[str, dict[str, Any]] = {}
     lecs = local_lecs if local_lecs is not None else vault.list_lectures(course_name=course_name)
     for lec in lecs:
         ldir = vault.resolve_lecture_dir(lec["id"])
         if ldir is None:
             continue
+        dir_date = vault.extract_date_from_name(ldir.name)
+        if dir_date and dir_date not in by_date:
+            by_date[dir_date] = lec
         meta_p = ldir / "pku_meta.json"
         if meta_p.is_file():
             try:
                 m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
                 vid = str(m.get("video_id") or "").strip()
                 if vid:
-                    out[vid] = lec
+                    by_vid[vid] = lec
+                title = str(m.get("title") or "").strip()
+                if title and title not in by_title:
+                    by_title[title] = lec
+                mdate = vault.extract_date_from_name(
+                    str(m.get("lecture_date") or m.get("date") or m.get("title") or "")
+                )
+                if mdate and mdate not in by_date:
+                    by_date[mdate] = lec
             except Exception:
                 pass
-    return out
+    return by_vid, by_title, by_date
+
+
+def _video_sort_key(v: dict[str, Any], orig_idx: int) -> tuple[int, str, int]:
+    """按时间正序排序键：有日期的按 YYYY-MM-DD HH:MM:SS 升序排在前，无日期的按原表倒序保底。"""
+    raw_date = str(v.get("date") or "").strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}", raw_date):
+        return (0, raw_date, -orig_idx)
+    extracted = vault.extract_date_from_name(str(v.get("title") or raw_date))
+    if extracted:
+        return (0, extracted, -orig_idx)
+    return (1, str(v.get("title") or ""), -orig_idx)
 
 
 def build_course_view(
@@ -282,22 +319,36 @@ def build_course_view(
     local_course = rec.get("local_course") or clean_course_name(rec.get("raw_name") or pku_course_id)
     local_lecs = vault.list_lectures(course_name=local_course)
     local_by_id = {x["id"]: x for x in local_lecs}
-    pku_bindings = _scan_local_pku_bindings(local_course, local_lecs)
+    by_vid, by_title, by_date = _scan_local_pku_bindings(local_course, local_lecs)
 
     jobs_map = jobs_by_id or {}
     dl_map = downloads_by_key or {}
 
+    raw_videos = list(rec.get("videos") or [])
+    indexed_videos = sorted(
+        enumerate(raw_videos),
+        key=lambda pair: _video_sort_key(pair[1], pair[0]),
+    )
+
     matched_local_ids: set[str] = set()
     video_cards: list[dict[str, Any]] = []
 
-    for v in rec.get("videos") or []:
+    for _, v in indexed_videos:
         vk = _video_key(v)
-        lec = pku_bindings.get(vk) or local_by_id.get(v.get("vault_lecture_id") or "")
-        if lec is None and v.get("date"):
-            # 兜底按日期片段匹配本地讲次标题
-            date_tok = v["date"][:10]
+        v_title = str(v.get("title") or "").strip()
+        v_date = vault.extract_date_from_name(str(v.get("date") or v_title))
+        lec = by_vid.get(vk) or local_by_id.get(v.get("vault_lecture_id") or "")
+        if lec is None and v_title:
+            cand = by_title.get(v_title)
+            if cand is not None and cand["id"] not in matched_local_ids:
+                lec = cand
+        if lec is None and v_date:
+            cand = by_date.get(v_date)
+            if cand is not None and cand["id"] not in matched_local_ids:
+                lec = cand
+        if lec is None and v_date:
             for cand in local_lecs:
-                if cand["id"] not in matched_local_ids and date_tok and date_tok in (cand.get("title") or ""):
+                if cand["id"] not in matched_local_ids and v_date in (cand.get("title") or ""):
                     lec = cand
                     break
         if lec is not None:
@@ -309,7 +360,7 @@ def build_course_view(
 
         video_cards.append({
             "video_id": vk,
-            "title": v.get("title") or (lec["title"] if lec else "未命名实录"),
+            "title": v_title or (lec["title"] if lec else "未命名实录"),
             "date": v.get("date") or "",
             "teacher": v.get("teacher") or "",
             "play_url": v.get("play_url") or "",
@@ -318,7 +369,7 @@ def build_course_view(
             "job": job,
         })
 
-    # 将本地已有、但未绑定到某条实录的讲义也附在下方（例如用户之前手工跑好的高代/数分讲义）
+    # 保留未匹配讲次供后端/API 使用（课堂实录界面不再重复展示底部本地区块）
     extra_local = [x for x in local_lecs if x["id"] not in matched_local_ids]
 
     # 仅读取本课相关讲次的已精炼课堂提醒缓存，省去前端二次 HTTP 请求与全盘扫描
@@ -345,8 +396,7 @@ def build_course_view(
         "materials": rec.get("materials") or [],
         "stats": {
             "video_count": len(video_cards),
-            "generated_count": sum(1 for c in video_cards if c["local_lecture"] and c["local_lecture"].get("has_pdf"))
-            + sum(1 for x in extra_local if x.get("has_pdf")),
+            "generated_count": sum(1 for c in video_cards if c["local_lecture"] and c["local_lecture"].get("has_pdf")),
             "announcement_count": len(rec.get("announcements") or []),
             "assignment_count": len(rec.get("assignments") or []),
             "material_count": len(rec.get("materials") or []),

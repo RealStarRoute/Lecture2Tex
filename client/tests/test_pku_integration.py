@@ -79,10 +79,28 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertEqual(view["stats"]["announcement_count"], 1)
         self.assertEqual(view["stats"]["assignment_count"], 1)
         self.assertEqual(view["stats"]["material_count"], 1)
-        # v_001 应自动关联到本地已有讲义（带 PDF），v_002 为未生成
+        # 实录按时间正序排列：较早的 v_002 (2026-12-02) 在前，v_001 (2026-12-07) 在后
+        self.assertEqual([v["video_id"] for v in view["videos"]], ["v_002", "v_001"])
+        self.assertIsNone(view["videos"][0]["local_lecture"])
+        self.assertIsNotNone(view["videos"][1]["local_lecture"])
+        self.assertTrue(view["videos"][1]["local_lecture"]["has_pdf"])
+
+    def test_date_dir_matches_even_when_row_index_shifts(self):
+        # 预置日期目录，即使教学网新增实录导致 row_N 索引变化也能通过日期稳定匹配
+        d_sep = self.root / "数学分析" / "2026-09-07"
+        (d_sep / "build").mkdir(parents=True)
+        (d_sep / "build" / "notes.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        pku_sync.upsert_course_list([{"pku_course_id": "_100708_1", "raw_name": "数学分析 (I)"}])
+        pku_sync.merge_course_payload("_100708_1", {
+            "videos": [
+                {"video_id": "row_99_2026-09-07第5-6节", "title": "2026-09-07第5-6节", "date": "2026-09-07 13:00:00"},
+            ],
+        })
+        view = pku_sync.build_course_view("_100708_1")
+        self.assertEqual(len(view["videos"]), 1)
         self.assertIsNotNone(view["videos"][0]["local_lecture"])
+        self.assertEqual(view["videos"][0]["local_lecture"]["id"], "数学分析__2026-09-07")
         self.assertTrue(view["videos"][0]["local_lecture"]["has_pdf"])
-        self.assertIsNone(view["videos"][1]["local_lecture"])
 
     def test_stream_download_and_auto_enqueue(self):
         pku_sync.upsert_course_list([{
@@ -115,7 +133,7 @@ class PkuIntegrationTest(unittest.TestCase):
                 is_hls=False,
                 enqueue_fn=fake_enqueue,
             )
-            self.assertEqual(st["vault_lecture_id"], "数学分析__2")
+            self.assertEqual(st["vault_lecture_id"], "数学分析__2026-12-02")
             for _ in range(80):
                 snap = pku_downloader.get_downloads_snapshot().get("_100708_1:v_002", {})
                 if snap.get("status") == "enqueued" and snap.get("job_id"):
@@ -126,7 +144,7 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertEqual(enqueued[0][2], "数学分析")
         snap = pku_downloader.get_downloads_snapshot()["_100708_1:v_002"]
         self.assertEqual(snap["job_id"], "job-pku-999")
-        self.assertTrue((self.root / "数学分析" / "2" / "pku_meta.json").is_file())
+        self.assertTrue((self.root / "数学分析" / "2026-12-02" / "pku_meta.json").is_file())
 
     def test_launch_client_loads_pku_art_and_bridge_scripts(self):
         bridge_js, art_js = launch_client._load_pku_scripts("http://127.0.0.1:8322")
@@ -295,7 +313,7 @@ class PkuIntegrationTest(unittest.TestCase):
                         playlist_base_url=stream_url,
                         enqueue_fn=enq_fn,
                     )
-                    self.assertEqual(st["vault_lecture_id"], "数学分析__2")
+                    self.assertEqual(st["vault_lecture_id"], "数学分析__2026-12-09")
 
                     # 等待下载 + 本地解密封装 + SQLite 入队完成
                     snap = {}
@@ -313,7 +331,7 @@ class PkuIntegrationTest(unittest.TestCase):
                 self.assertEqual(key_hits, [])
 
                 # 校验落地 MP4 是标准 ISO-BMFF (ftyp) 文件且非空
-                mp4_path = self.root / "数学分析" / "2" / "2.mp4"
+                mp4_path = self.root / "数学分析" / "2026-12-09" / "2026-12-09.mp4"
                 self.assertTrue(mp4_path.is_file())
                 hdr = mp4_path.read_bytes()[:16]
                 self.assertEqual(hdr[4:8], b"ftyp", f"封装出的文件不是标准 MP4: {hdr!r}")
@@ -329,17 +347,17 @@ class PkuIntegrationTest(unittest.TestCase):
                     self.assertEqual(params.get("course"), "数学分析")
                     self.assertEqual(
                         cfgmod.project_path(params["work_dir"]).resolve(),
-                        (self.root / "数学分析" / "2").resolve(),
+                        (self.root / "数学分析" / "2026-12-09").resolve(),
                     )
 
-                    # 验证 worker 领取并原地执行时，确实把 PDF 写到 data/数学分析/2/build/notes.pdf
+                    # 验证 worker 领取并原地执行时，确实把 PDF 写到 data/数学分析/2026-12-09/build/notes.pdf
                     claimed = store.claim_next(conn, "test-worker")
                     self.assertIsNotNone(claimed)
                     self.assertEqual(claimed["id"], jid)
 
                     def fake_run_notes(media, work, backend, cancel, on_log, on_stage, **opts):
                         self.assertEqual(backend, "api")
-                        self.assertEqual(Path(work).resolve(), (self.root / "数学分析" / "2").resolve())
+                        self.assertEqual(Path(work).resolve(), (self.root / "数学分析" / "2026-12-09").resolve())
                         pdf_out = Path(work) / "build" / "notes.pdf"
                         pdf_out.parent.mkdir(parents=True, exist_ok=True)
                         pdf_out.write_bytes(b"%PDF-1.4\n%%EOF\n")
@@ -362,7 +380,7 @@ class PkuIntegrationTest(unittest.TestCase):
                 self.assertIsNotNone(card["local_lecture"])
                 self.assertTrue(card["local_lecture"]["has_pdf"])
                 self.assertEqual(card["job"]["status"], "done")
-                self.assertEqual(view["stats"]["generated_count"], 2)
+                self.assertEqual(view["stats"]["generated_count"], 1)
 
                 # 校验失败任务后 clear_stale_enqueued 允许重试而不死锁
                 pku_downloader.clear_stale_enqueued("_999_1:v_hls_01", active_job_ids=set())

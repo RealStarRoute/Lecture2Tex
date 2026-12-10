@@ -52,28 +52,56 @@ def _update_task(key: str, **fields: Any) -> dict[str, Any]:
         return dict(cur)
 
 
-def _allocate_lecture_dir(course_name: str, video_id: str) -> tuple[Path, int]:
-    """为课程分配讲次目录：若已绑定过该 video_id 则复用，否则按 1,2,3... 顺延分配。"""
+def _allocate_lecture_dir(
+    course_name: str,
+    video_id: str,
+    *,
+    date: str = "",
+    title: str = "",
+) -> tuple[Path, str]:
+    """为课程分配讲次目录：
+    1. 若已有子目录（日期目录或数字目录）的 pku_meta.json 绑定过该 video_id 或同标题，直接复用；
+    2. 若实录带日期（YYYY-MM-DD），优先按日期命名目录（同日冲突自动顺延 _2/_3），与磁磁盘日期排序一致；
+    3. 否则按 1, 2, 3... 顺延分配。
+    """
     cdir = vault.vault_root() / course_name
     cdir.mkdir(parents=True, exist_ok=True)
     max_no = 0
+    clean_title = str(title or "").strip()
+    date_tag = vault.extract_date_from_name(str(date or "")) or vault.extract_date_from_name(clean_title)
+
     for child in sorted(cdir.iterdir()):
-        if not child.is_dir() or not child.name.isdigit():
+        if not child.is_dir() or child.name.startswith("."):
             continue
-        no = int(child.name)
-        max_no = max(max_no, no)
+        if child.name.isdigit():
+            max_no = max(max_no, int(child.name))
         meta_p = child / "pku_meta.json"
         if meta_p.is_file():
             try:
                 m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
-                if str(m.get("video_id") or "") == video_id:
-                    return child, no
+                if (
+                    str(m.get("video_id") or "") == video_id
+                    or (clean_title and str(m.get("title") or "").strip() == clean_title)
+                ):
+                    return child, child.name
             except Exception:
                 pass
+
+    if date_tag:
+        seq = 1
+        while True:
+            tag = date_tag if seq == 1 else f"{date_tag}_{seq}"
+            ldir = cdir / tag
+            if not ldir.exists():
+                ldir.mkdir(parents=True, exist_ok=True)
+                return ldir, tag
+            seq += 1
+
     next_no = max_no + 1
-    ldir = cdir / str(next_no)
+    tag = str(next_no)
+    ldir = cdir / tag
     ldir.mkdir(parents=True, exist_ok=True)
-    return ldir, next_no
+    return ldir, tag
 
 
 def _download_mp4(url: str, dest: Path, jwt: str, key: str) -> None:
@@ -386,9 +414,10 @@ def start_stream_download_and_enqueue(
 
     rec = pku_sync.load_course_record(pku_course_id)
     course_name = rec.get("local_course") or pku_sync.clean_course_name(rec.get("raw_name") or pku_course_id)
-    ldir, lec_no = _allocate_lecture_dir(course_name, video_id)
-    video_path = ldir / f"{lec_no}.mp4"
-    vault_lid = f"{course_name}__{lec_no}"
+    ldir, lec_tag = _allocate_lecture_dir(course_name, video_id, date=date, title=title)
+    video_path = ldir / f"{lec_tag}.mp4"
+    vault_lid = f"{course_name}__{lec_tag}"
+    lecture_date = vault.extract_date_from_name(str(date or "")) or vault.extract_date_from_name(str(title or "")) or ""
 
     # 写入绑定元数据
     (ldir / "pku_meta.json").write_text(
@@ -399,7 +428,8 @@ def start_stream_download_and_enqueue(
             "date": date,
             "teacher": teacher,
             "play_url": play_url,
-            "lecture_no": lec_no,
+            "lecture_date": lecture_date,
+            "lecture_tag": lec_tag,
             "synced_at": round(time.time(), 1),
         }, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -435,9 +465,11 @@ def start_stream_download_and_enqueue(
                 else:
                     _download_mp4(stream_url, video_path, jwt, key)
             _update_task(key, status="downloading", progress=0.99, msg="视频已就绪，正在加入讲义生成队列…")
+            lec_label = lec_tag if vault.is_date_lecture_name(lec_tag) else f"第 {lec_tag} 讲"
+            job_title = f"{course_name} · {lec_label}" + (f"（{title}）" if title and lec_label not in title else "")
             enq_kwargs = {
                 "media_path": cfgmod.project_reference(video_path),
-                "title": f"{course_name} · 第 {lec_no} 讲" + (f"（{title}）" if title else ""),
+                "title": job_title,
                 "category": course_name,
             }
             try:

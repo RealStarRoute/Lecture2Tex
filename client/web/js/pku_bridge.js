@@ -1137,16 +1137,6 @@
             ${vids.length ? vids.map(v => renderVideoCard(v, localCid)).join('') : '<div class="l2t-sub">当前课程暂无课堂实录记录</div>'}
           </div>
         </section>
-        ${extras.length ? `
-          <section class="l2t-card">
-            <div class="l2t-head">
-              <div>
-                <h2 style="font-size:17px">本课本地已有讲义（${extras.length} 讲）</h2>
-                <p class="l2t-sub">本地目录 <code>data/${esc(view.local_course)}/</code> 中已生成的讲义，可直接联动阅读或导出</p>
-              </div>
-            </div>
-            <div class="l2t-grid">${extras.map(l => renderGenCard(l.title, '', l, localCid)).join('')}</div>
-          </section>` : ''}
       `;
 
       const hasActive = panelState.capturingIds.size > 0 || vids.some(v => {
