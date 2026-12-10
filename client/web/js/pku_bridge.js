@@ -2076,79 +2076,110 @@
 
   const EMPTY_PAGE_PATTERNS = /找不到条目|没有要显示的|没有可用|暂无训练任务|暂无(?:内容|记录|数据|通知|作业|成绩|讨论|小组|日志)|未找到(?:任何)?|无内容|无项目|还没有(?:任何|创建|发布)|当前没有|Nothing to display|No items found|no content|There are no|not available/i;
 
-  async function fetchSidebarDoc(url, maxHops = 2) {
+  async function fetchSidebarDoc(url, maxHops = 3) {
     let cur = url;
     for (let hop = 0; hop <= maxHops; hop++) {
-      const parsed = new URL(cur, location.href);
-      if (parsed.origin !== location.origin) return { crossOrigin: true, doc: null, finalUrl: parsed.href };
-      const got = await fetchDoc(parsed.href);
-      if (!got || !got.doc) return { crossOrigin: false, doc: null, finalUrl: parsed.href };
-      const html = got.doc.documentElement?.innerHTML || '';
-      const meta = got.doc.querySelector('meta[http-equiv="refresh" i]');
+      let parsed;
+      try { parsed = new URL(cur, location.href); } catch (_) { return { crossOrigin: false, doc: null, finalUrl: cur, status: 0, err: 'bad_url' }; }
+      if (parsed.origin !== location.origin) return { crossOrigin: true, doc: null, finalUrl: parsed.href, status: 0, err: 'cross_origin' };
+      let resp;
+      try {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+        resp = await fetch(parsed.href, { credentials: 'include', signal: ctrl ? ctrl.signal : undefined });
+        if (timer) clearTimeout(timer);
+      } catch (err) {
+        // 302 跳转到跨域外链（如口语训练/外部 LTI）时浏览器 fetch 会直接抛 TypeError
+        return { crossOrigin: true, doc: null, finalUrl: parsed.href, status: 0, err: String(err?.message || err) };
+      }
+      const finalUrl = resp.url || parsed.href;
+      try {
+        if (new URL(finalUrl).origin !== location.origin) {
+          return { crossOrigin: true, doc: null, finalUrl, status: resp.status, err: 'redirect_cross_origin' };
+        }
+      } catch (_) {}
+      if (!resp.ok) return { crossOrigin: false, doc: null, finalUrl, status: resp.status, err: `http_${resp.status}` };
+      const html = await resp.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+
+      // 跟踪 Blackboard launchLink.jsp 可能返回的中转页（meta refresh / location.replace / location.href / iframe）
       let nextUrl = '';
+      const meta = doc.querySelector('meta[http-equiv="refresh" i]');
       if (meta) {
         const m = (meta.getAttribute('content') || '').match(/url\s*=\s*['"]?([^'">\s]+)/i);
-        if (m) nextUrl = absUrl(m[1], got.finalUrl);
+        if (m) nextUrl = absUrl(m[1], finalUrl);
       }
-      if (!nextUrl && html.length < 4000) {
-        const jm = html.match(/(?:window|top|self)?\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i);
-        if (jm && !/^javascript:/i.test(jm[1])) nextUrl = absUrl(jm[1], got.finalUrl);
+      if (!nextUrl) {
+        const jm = html.match(/(?:window|top|self|document)?\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i)
+          || html.match(/location\.replace\(\s*['"]([^'"]+)['"]\s*\)/i);
+        if (jm && !/^javascript:/i.test(jm[1]) && !jm[1].startsWith('#') && /\/webapps\//i.test(jm[1])) {
+          nextUrl = absUrl(jm[1], finalUrl);
+        }
       }
-      if (nextUrl && nextUrl !== cur && nextUrl !== got.finalUrl) {
+      if (!nextUrl && !doc.querySelector('#containerdiv, #contentPanel, #content_listContainer, #listContainer_databody')) {
+        const ifr = doc.querySelector('iframe[src], frame[src]');
+        if (ifr) {
+          const s = ifr.getAttribute('src') || '';
+          if (s && !/^javascript:/i.test(s) && !/^about:/i.test(s)) nextUrl = absUrl(s, finalUrl);
+        }
+      }
+      if (nextUrl && nextUrl !== cur && nextUrl !== finalUrl) {
         cur = nextUrl;
         continue;
       }
-      return { crossOrigin: false, doc: got.doc, finalUrl: got.finalUrl };
+      return { crossOrigin: false, doc, finalUrl, status: resp.status, err: '' };
     }
-    return { crossOrigin: false, doc: null, finalUrl: cur };
+    return { crossOrigin: false, doc: null, finalUrl: cur, status: 0, err: 'max_hops' };
   }
 
   async function probeSidebarItemIsEmpty(label, url) {
-    if (ALWAYS_COLLAPSE_SIDEBAR_ITEMS.has(label)) return true;
+    if (ALWAYS_COLLAPSE_SIDEBAR_ITEMS.has(label)) return { empty: true, why: 'system_tool' };
     try {
-      const got = await fetchSidebarDoc(url, 2);
-      if (!got) return false;
+      const got = await fetchSidebarDoc(url, 3);
+      if (!got) return { empty: false, why: 'no_resp' };
       if (got.crossOrigin) {
-        return label === '口语训练';
+        // 口语训练跳转到外链平台时无本地课程任务，默认收起
+        return { empty: label === '口语训练', why: got.err || 'cross_origin' };
       }
       const doc = got.doc;
-      if (!doc) return false;
+      if (!doc) return { empty: false, why: got.err || `status_${got.status}` };
 
       if (label === '课堂实录') {
         const vids = parseVideoListDoc(doc, got.finalUrl);
-        if (vids.length > 0) return false;
-        return doc.querySelectorAll('a[href*="playVideo.action"]').length === 0;
+        if (vids.length > 0) return { empty: false, why: `videos=${vids.length}` };
+        const nPlay = doc.querySelectorAll('a[href*="playVideo.action"]').length;
+        return { empty: nPlay === 0, why: `playLinks=${nPlay}` };
       }
 
-      const main = doc.querySelector('#containerdiv, #contentPanel, #content, main') || doc.body;
-      if (!main) return false;
-      const text = (main.textContent || '').replace(/\s+/g, ' ').trim();
+      const main = doc.querySelector('#contentPanel, #containerdiv, #content, main') || doc.body;
+      const bodyText = ((main || doc.body)?.textContent || '').replace(/\s+/g, ' ').trim();
 
       // 优先命中明确空状态提示（如「找不到条目。」「暂无训练任务，可进行自主学习」「没有要显示的内容。」）
-      if (EMPTY_PAGE_PATTERNS.test(text)) return true;
+      if (EMPTY_PAGE_PATTERNS.test(bodyText)) return { empty: true, why: 'empty_text' };
 
       if (label === '课程作业') {
-        return main.querySelectorAll('#content_listContainer > li, a[href*="uploadAssignment"]').length === 0;
+        const n = (main || doc).querySelectorAll('#content_listContainer > li, a[href*="uploadAssignment"]').length;
+        return { empty: n === 0, why: `hw=${n}` };
       }
 
       if (label === '答疑讨论') {
-        const hasThreads = main.querySelectorAll(
-          'tbody#listContainer_databody tr:not(.noItems), .dbThread, .forumRow, a[href*="listThreads"], a[href*="message_frame"]'
-        ).length > 0;
-        return !hasThreads;
+        const n = (main || doc).querySelectorAll(
+          'a[href*="listThreads"], a[href*="forum_id="], a[href*="message_frame"], .dbThread, .forumRow'
+        ).length;
+        return { empty: n === 0, why: `forums=${n}` };
       }
 
       if (label === '个人成绩') {
-        const hasGrades = main.querySelectorAll(
-          '.grades_wrapper .sortable_item_row, .gradeTableNew .gradable_item_row, #grades_wrapper .sortable_item_row, #grades_wrapper .calculatedRow, tbody[id*="databody"] tr:not(.noItems)'
-        ).length > 0;
-        return !hasGrades;
+        const n = (main || doc).querySelectorAll(
+          '.grades_wrapper .sortable_item_row, .gradeTableNew .gradable_item_row, #grades_wrapper .sortable_item_row, #grades_wrapper .calculatedRow'
+        ).length;
+        return { empty: n === 0, why: `grades=${n}` };
       }
 
       if (label === '协作小组') {
         // 过滤北大教务系统自动创建的「X班(系统) / CREATE BY BDJIAOWU」占位小组，只有真正人工创建的协作小组才算有内容
-        const rows = Array.from(main.querySelectorAll(
-          'tbody[id*="databody"] tr:not(.noItems), #content_listContainer > li, .groupItem, #listContainer_databody > tr'
+        const rows = Array.from((main || doc).querySelectorAll(
+          'tbody[id*="databody"] tr:not(.noItems), #content_listContainer > li, .groupItem, #listContainer_databody > tr, #pageList > li, .buildList > li'
         ));
         const realGroups = rows.filter(el => {
           const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -2156,26 +2187,26 @@
           if (/CREATE\s+BY\s+BDJIAOWU|\(\s*系统\s*\)|（\s*系统\s*）/i.test(t)) return false;
           return true;
         });
-        return realGroups.length === 0;
+        return { empty: realGroups.length === 0, why: `groups=${realGroups.length}/${rows.length}` };
       }
 
       if (label === '学习日志') {
-        const hasJournals = main.querySelectorAll(
-          'tbody[id*="databody"] tr:not(.noItems), #content_listContainer > li, .blog_entry, .journalEntry, a[href*="viewJournal"], a[href*="viewBlog"]'
-        ).length > 0;
-        return !hasJournals;
+        const n = (main || doc).querySelectorAll(
+          'a[href*="journal_id="], a[href*="viewJournal"], a[href*="viewBlog"], .blog_entry, .journalEntry'
+        ).length;
+        return { empty: n === 0, why: `journals=${n}` };
       }
 
       if (label === '口语训练') {
-        const hasTasks = main.querySelectorAll(
+        const n = (main || doc).querySelectorAll(
           '#content_listContainer > li, tbody[id*="databody"] tr:not(.noItems), .task-item, .assignment-item'
-        ).length > 0;
-        return !hasTasks;
+        ).length;
+        return { empty: n === 0, why: `oral=${n}` };
       }
 
-      return false;
-    } catch (_) {
-      return false;
+      return { empty: false, why: 'unknown' };
+    } catch (err) {
+      return { empty: false, why: 'err:' + String(err?.message || err) };
     }
   }
 
@@ -2195,14 +2226,16 @@
       const label = (a.textContent || '').trim().replace(/\s*\(空\)\s*$/, '').trim();
       if (!PRUNABLE_SIDEBAR_ITEMS.has(label)) continue;
       seenLi.add(li);
+      // 即便用户刚好点进了一个空栏目，也依然计入待隐藏列表（仅不阻断当前页浏览）
       const isActive = li.classList.contains('active') || href === location.href;
       targets.push({ li, a, label, href, isActive });
     }
     if (!targets.length || !detectedCid) return;
     const cid = detectedCid;
 
-    const cacheKey = `__l2t_nav_empty_v3_${cid}`;
+    const cacheKey = `__l2t_nav_empty_v4_${cid}`;
     let emptyMap = null;
+    let debugMap = {};
     if (!forceReprobe) {
       try {
         const raw = sessionStorage.getItem(cacheKey);
@@ -2210,15 +2243,17 @@
           const parsed = JSON.parse(raw);
           if (parsed && parsed.ts && (Date.now() - parsed.ts) < 1800000 && parsed.map) {
             emptyMap = parsed.map;
+            debugMap = parsed.debug || {};
           }
         }
       } catch (_) {}
     }
 
+    let probingNow = false;
     const applyVisibility = (map, expanded = false) => {
       let hiddenCount = 0;
       for (const t of targets) {
-        const isEmpty = Boolean(map[t.label]) && !t.isActive;
+        const isEmpty = Boolean(map[t.label]);
         t.li.querySelectorAll('.l2t-nav-empty-tag').forEach(el => el.remove());
         if (isEmpty) {
           hiddenCount += 1;
@@ -2243,12 +2278,13 @@
 
       const oldToggle = document.getElementById('l2tEmptyNavToggle');
       if (oldToggle) oldToggle.remove();
-      if (hiddenCount > 0) {
+      if (hiddenCount > 0 || probingNow) {
+        const dbgTip = Object.entries(debugMap).map(([k, v]) => `${k}:${v}`).join(' | ');
         const li = document.createElement('li');
         li.id = 'l2tEmptyNavToggle';
         li.innerHTML = `
-          <button type="button" data-nav-expand="1">${expanded ? `收起空栏目 (${hiddenCount}) ▴` : `展开空栏目 (${hiddenCount}) ▾`}</button>
-          <button type="button" data-nav-reprobe="1" title="重新检测空栏目">↻</button>
+          <button type="button" data-nav-expand="1">${probingNow ? `检测空栏目中 (${hiddenCount})…` : (expanded ? `收起空栏目 (${hiddenCount}) ▴` : `展开空栏目 (${hiddenCount}) ▾`)}</button>
+          <button type="button" data-nav-reprobe="1" title="${esc(dbgTip ? `重新检测空栏目（${dbgTip}）` : '重新检测空栏目')}">↻</button>
         `;
         li.querySelector('[data-nav-expand]')?.addEventListener('click', () => {
           applyVisibility(map, !expanded);
@@ -2270,9 +2306,11 @@
     for (const t of targets) {
       if (ALWAYS_COLLAPSE_SIDEBAR_ITEMS.has(t.label)) {
         freshMap[t.label] = true;
+        debugMap[t.label] = 'system_tool';
       }
     }
-    if (Object.keys(freshMap).length) applyVisibility(freshMap, false);
+    probingNow = true;
+    applyVisibility(freshMap, false);
 
     // 并发探测剩余栏目内容状态并写入会话缓存
     const needProbe = targets.filter(t => !ALWAYS_COLLAPSE_SIDEBAR_ITEMS.has(t.label));
@@ -2281,13 +2319,17 @@
     const worker = async () => {
       while (idx < needProbe.length) {
         const t = needProbe[idx++];
-        freshMap[t.label] = await probeSidebarItemIsEmpty(t.label, t.href);
+        const r = await probeSidebarItemIsEmpty(t.label, t.href);
+        freshMap[t.label] = Boolean(r.empty);
+        debugMap[t.label] = `${r.empty ? '空' : '留'}(${r.why})`;
         if (freshMap[t.label]) applyVisibility(freshMap, false);
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, needProbe.length) }, worker));
+    probingNow = false;
+    window.__L2T_NAV_DEBUG__ = { cid, map: freshMap, debug: debugMap };
     try {
-      sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), map: freshMap }));
+      sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), map: freshMap, debug: debugMap }));
     } catch (_) {}
     applyVisibility(freshMap, false);
   }
