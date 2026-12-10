@@ -115,6 +115,60 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountPlayerBack);
     else mountPlayerBack();
 
+    const handleSubInfoJson = async (text, authHeader) => {
+      try {
+        const auth = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
+        const data = JSON.parse(text || '{}');
+        const item = data?.list?.[0];
+        if (!item || !item.sub_content) return;
+        const film = JSON.parse(item.sub_content);
+        const pb = film.save_playback || {};
+        const contents = pb.contents;
+        const first = Array.isArray(contents) ? (contents[0]?.preview || contents[0]) : contents;
+        const streamUrl = typeof first === 'string' ? first : '';
+        if (!streamUrl) return;
+        const isHls = pb.is_m3u8 === 'yes' || /\.m3u8(?:$|\?)/i.test(streamUrl);
+        const captured = {
+          stream_url: streamUrl,
+          jwt: auth,
+          is_hls: isHls,
+          course_name: item.title || '',
+          sub_title: item.sub_title || '',
+          lecturer_name: item.lecturer_name || '',
+        };
+        const api = await waitPyApi(3000);
+        if (api && typeof api.pku_stream_captured === 'function') {
+          api.pku_stream_captured(captured);
+        }
+        const tryMount = setInterval(() => {
+          const footer = document.querySelector('.course-info__wrap .course-info__footer');
+          if (!footer || document.getElementById('l2tPlayerGenBtn')) {
+            if (document.getElementById('l2tPlayerGenBtn')) clearInterval(tryMount);
+            return;
+          }
+          clearInterval(tryMount);
+          const btn = document.createElement('button');
+          btn.id = 'l2tPlayerGenBtn';
+          btn.type = 'button';
+          btn.textContent = '⚡ 一键生成讲义 PDF';
+          btn.style.cssText = 'margin-left:10px;padding:6px 14px;border:none;border-radius:8px;background:#8c1d24;color:#fff;font-weight:600;cursor:pointer;font-size:13px;';
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            btn.textContent = '⏳ 已提交后台下载生成…';
+            const a = await waitPyApi(3000);
+            if (a && typeof a.pku_stream_captured === 'function') {
+              await a.pku_stream_captured({ ...captured, trigger_direct: true });
+              showToast('已开始后台下载并生成讲义 PDF');
+            }
+          });
+          footer.appendChild(btn);
+        }, 600);
+        setTimeout(() => clearInterval(tryMount), 15000);
+      } catch (err) {
+        console.warn('[L2T] stream parse error:', err);
+      }
+    };
+
     const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
     const origSend = XMLHttpRequest.prototype.send;
     const hdrMap = new WeakMap();
@@ -127,62 +181,30 @@
     };
 
     XMLHttpRequest.prototype.send = function () {
-      this.addEventListener('load', async function () {
+      this.addEventListener('load', function () {
         if (!this.responseURL || !this.responseURL.includes('get-sub-info-by-auth-data')) return;
-        try {
-          const auth = (hdrMap.get(this)?.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
-          const data = JSON.parse(this.responseText || '{}');
-          const item = data?.list?.[0];
-          if (!item || !item.sub_content) return;
-          const film = JSON.parse(item.sub_content);
-          const pb = film.save_playback || {};
-          const contents = pb.contents;
-          const first = Array.isArray(contents) ? (contents[0]?.preview || contents[0]) : contents;
-          const streamUrl = typeof first === 'string' ? first : '';
-          if (!streamUrl) return;
-          const isHls = pb.is_m3u8 === 'yes' || /\.m3u8(?:$|\?)/i.test(streamUrl);
-          const captured = {
-            stream_url: streamUrl,
-            jwt: auth,
-            is_hls: isHls,
-            course_name: item.title || '',
-            sub_title: item.sub_title || '',
-            lecturer_name: item.lecturer_name || '',
-          };
-          const api = await waitPyApi(3000);
-          if (api && typeof api.pku_stream_captured === 'function') {
-            api.pku_stream_captured(captured);
-          }
-          const tryMount = setInterval(() => {
-            const footer = document.querySelector('.course-info__wrap .course-info__footer');
-            if (!footer || document.getElementById('l2tPlayerGenBtn')) {
-              if (document.getElementById('l2tPlayerGenBtn')) clearInterval(tryMount);
-              return;
-            }
-            clearInterval(tryMount);
-            const btn = document.createElement('button');
-            btn.id = 'l2tPlayerGenBtn';
-            btn.type = 'button';
-            btn.textContent = '⚡ 一键生成讲义 PDF';
-            btn.style.cssText = 'margin-left:10px;padding:6px 14px;border:none;border-radius:8px;background:#8c1d24;color:#fff;font-weight:600;cursor:pointer;font-size:13px;';
-            btn.addEventListener('click', async () => {
-              btn.disabled = true;
-              btn.textContent = '⏳ 已提交后台下载生成…';
-              const a = await waitPyApi(3000);
-              if (a && typeof a.pku_stream_captured === 'function') {
-                await a.pku_stream_captured({ ...captured, trigger_direct: true });
-                showToast('已开始后台下载并生成讲义 PDF');
-              }
-            });
-            footer.appendChild(btn);
-          }, 600);
-          setTimeout(() => clearInterval(tryMount), 15000);
-        } catch (err) {
-          console.warn('[L2T] stream parse error:', err);
-        }
+        handleSubInfoJson(this.responseText, hdrMap.get(this)?.get('authorization') || '');
       });
       return origSend.apply(this, arguments);
     };
+
+    if (typeof window.fetch === 'function') {
+      const origFetch = window.fetch;
+      window.fetch = function (input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const p = origFetch.apply(this, arguments);
+        if (url.includes('get-sub-info-by-auth-data')) {
+          let auth = '';
+          try {
+            const h = init && init.headers;
+            if (h && typeof h.get === 'function') auth = h.get('authorization') || h.get('Authorization') || '';
+            else if (h && typeof h === 'object') auth = h.authorization || h.Authorization || '';
+          } catch (_) {}
+          p.then((resp) => resp.clone().text().then((txt) => handleSubInfoJson(txt, auth))).catch(() => {});
+        }
+        return p;
+      };
+    }
     return;
   }
 
@@ -914,10 +936,8 @@
         panelState.capturingIds.add(vid);
         refreshPanel();
         try {
-          const html = await (await fetch(playUrl, { credentials: 'include' })).text();
-          const m = html.match(/https?:\/\/onlineroomse\.pku\.edu\.cn\/player[^"'<\s]+/i);
-          const playerUrl = m ? m[0].replace(/&amp;/g, '&') : playUrl;
-          const res = await api.pku_capture_stream(playerUrl, {
+          // 直接把 playVideo.action 交给隐藏 WebView2 窗口（原生跟随 302 跳转并带完整登录态，不走易被 CORS 拦的 fetch）
+          const res = await api.pku_capture_stream(playUrl, {
             pku_course_id: cid,
             video_id: vid,
             title: gen.dataset.genTitle || '',

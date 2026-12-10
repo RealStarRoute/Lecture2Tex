@@ -327,16 +327,33 @@ class DesktopActions:
 
         cap_win = None
         try:
+            # 先用空 HTML 启动隐藏窗口，确保 document-start XHR/fetch 钩子在播放器脚本加载前注册完毕！
             cap_win = webview.create_window(
                 "正在解析教学网视频流…",
-                str(player_url),
+                html="<!doctype html><html><body></body></html>",
                 js_api=self,
                 width=640,
                 height=420,
                 hidden=True,
             )
-            _attach_pku_injector(cap_win, self._base, include_art=False)
-            got = ev.wait(timeout=22.0)
+            reg_state = _attach_pku_injector(cap_win, self._base, include_art=False)
+            nav_started = {"done": False}
+
+            def _nav_to_player():
+                if nav_started["done"]:
+                    return
+                nav_started["done"] = True
+                for _ in range(20):
+                    if reg_state["done"]:
+                        break
+                    time.sleep(0.05)
+                try:
+                    cap_win.load_url(str(player_url))
+                except Exception:
+                    pass
+
+            cap_win.events.loaded += lambda: threading.Thread(target=_nav_to_player, daemon=True).start()
+            got = ev.wait(timeout=25.0)
             with self._cap_lock:
                 res = self._cap_result
                 self._cap_event = None
