@@ -569,6 +569,16 @@
       .l2t-badge{font-size:11px;padding:2px 7px;border-radius:6px;background:#f0eee9;color:#575d66;font-weight:600}
       .l2t-badge.ok{background:#e9f7ef;color:#1b7a43}
       .l2t-badge.busy{background:#fff4e5;color:#b26a00}
+      .l2t-badge.warn-btn{background:#fef3c7;border:1px solid #f59e0b;color:#92400e;cursor:pointer;transition:.15s}
+      .l2t-badge.warn-btn:hover{background:#fde68a;border-color:#d97706;color:#78350f}
+      .l2t-rev-item{border:1px solid #e5e2dc;border-radius:10px;padding:12px 14px;background:#faf8f5;margin-bottom:10px}
+      .l2t-rev-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;font-size:12.5px}
+      .l2t-rev-q{display:inline-block;background:#dc2626;color:#fff;font-weight:700;border-radius:5px;padding:1px 6px;font-size:11.5px}
+      .l2t-rev-meta{color:#6b7280;font-size:12px}
+      .l2t-rev-txt{font-size:12.5px;color:#374151;line-height:1.5;margin:4px 0}
+      .l2t-rev-ctx{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#9ca3af;white-space:pre-wrap;word-break:break-all;margin:2px 0}
+      .l2t-rev-inp{width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;padding:6px 9px;border:1px solid #d6d2cc;border-radius:7px;background:#fff;color:#1f2329;margin:4px 0;box-sizing:border-box}
+      .l2t-rev-inp:focus{border-color:#8c1d24;outline:none}
       .l2t-lec-btns{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
       .l2t-dd{position:relative;display:inline-block}
       .l2t-menu{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:168px;background:#fff;border:1px solid #d6d2cc;
@@ -1014,6 +1024,9 @@
       const rUrl = readerUrl(lec.id, lec.has_pdf, lec.has_audio_pdf, lec.has_full_pdf);
       const csUrl = `${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}&lecture=${encodeURIComponent(lec.id)}`;
       const badges = [
+        lec.review_warnings > 0
+          ? `<button type="button" class="l2t-badge warn-btn" data-review-lec="${esc(lec.id)}" data-review-title="${esc(title)}" title="PDF 中已用红下划线与 ?N 标出待确认疑点，点击核对或一键消除红标">⚠ ${lec.review_warnings} 处待确认</button>`
+          : '',
         lec.has_pdf ? `<span class="l2t-badge ok">PDF ${lec.pdf_kb}KB</span>` : '',
         lec.n_boards ? `<span class="l2t-badge">${lec.n_boards} 板</span>` : '',
       ].filter(Boolean).join('');
@@ -1245,6 +1258,101 @@
         }
         return;
       }
+      const revBtn = e.target.closest('[data-review-lec]');
+      if (revBtn) {
+        e.preventDefault(); e.stopPropagation();
+        const lid = revBtn.dataset.reviewLec;
+        const lecTitle = revBtn.dataset.reviewTitle || lid;
+        const mask = document.getElementById('l2tFloatModalMask');
+        if (!mask || typeof api.pku_get_review_items !== 'function') {
+          showToast('当前环境不支持在线核对，请前往工作台查看');
+          return;
+        }
+        const closeRevModal = () => { mask.hidden = true; mask.innerHTML = ''; };
+        mask.hidden = false;
+        mask.innerHTML = `<div class="l2t-modal">
+          <div class="l2t-modal-head"><strong>⚠ 内容校验待确认疑点 · ${esc(lecTitle)}</strong><button type="button" class="l2t-btn" id="l2tRevClose">✕</button></div>
+          <div class="l2t-modal-body"><div class="l2t-sub">正在读取标红疑点与 TeX 源码…</div></div>
+        </div>`;
+        mask.querySelector('#l2tRevClose')?.addEventListener('click', closeRevModal);
+
+        const data = await api.pku_get_review_items(lid);
+        if (!data || data.error) {
+          mask.querySelector('.l2t-modal-body').innerHTML = `<div style="color:#b91c1c">读取失败：${esc(data?.error || '未知错误')}</div>`;
+          return;
+        }
+        const items = data.items || [];
+        const rowsHtml = items.length ? items.map(it => `
+          <div class="l2t-rev-item">
+            <div class="l2t-rev-head">
+              <span class="l2t-rev-q">?${esc(it.index)}</span>
+              <strong>${esc(it.category_label || '待确认疑点')}</strong>
+              <span class="l2t-rev-meta">${it.tex_line ? `第 ${it.tex_line} 行` : ''}${it.section ? ` · ${esc(it.section)}` : ''}</span>
+            </div>
+            ${it.reason ? `<div class="l2t-rev-txt"><strong>疑点说明：</strong>${esc(it.reason)}</div>` : ''}
+            ${it.check ? `<div class="l2t-rev-txt"><strong>复核线索：</strong>${esc(it.check)}</div>` : ''}
+            ${it.editable ? `
+              <div style="margin-top:6px">
+                ${it.context_before ? `<div class="l2t-rev-ctx">L${it.tex_line - 1}: ${esc(it.context_before)}</div>` : ''}
+                <input type="text" class="l2t-rev-inp" data-edit-line="${it.tex_line}" data-orig-val="${esc(it.source_line)}" value="${esc(it.source_line)}" />
+                ${it.context_after ? `<div class="l2t-rev-ctx">L${it.tex_line + 1}: ${esc(it.context_after)}</div>` : ''}
+              </div>
+            ` : (it.quote ? `<div class="l2t-rev-ctx">原文：${esc(it.quote)}</div>` : '')}
+          </div>
+        `).join('') : '<div class="l2t-sub">当前没有待确认的标红条目，可直接消除红标重编干净版 PDF。</div>';
+
+        mask.innerHTML = `<div class="l2t-modal">
+          <div class="l2t-modal-head">
+            <strong>⚠ 内容校验待确认疑点 · ${esc(lecTitle)}</strong>
+            <button type="button" class="l2t-btn" id="l2tRevClose">✕</button>
+          </div>
+          <div class="l2t-modal-body">
+            <div class="l2t-sub" style="margin-bottom:10px">以下疑点已在当前 PDF 中用红色下划线与红色问号（?1~?${items.length || 1}）标出；正式 <code>notes.tex</code> 保持干净。可直接修改对应行并重编，或确认无误后一键消除红标。</div>
+            ${rowsHtml}
+            <div id="l2tRevErr" style="color:#b91c1c;font-size:12.5px;margin-top:6px"></div>
+          </div>
+          <div class="l2t-modal-foot">
+            <button type="button" class="l2t-btn" id="l2tRevCancel">关闭</button>
+            <button type="button" class="l2t-btn" id="l2tRevCleanOnly">✓ 确认无误，消除红标并重编干净版</button>
+            <button type="button" class="l2t-btn primary" id="l2tRevSaveCompile">💾 保存修改并重编干净版 PDF</button>
+          </div>
+        </div>`;
+        mask.querySelector('#l2tRevClose')?.addEventListener('click', closeRevModal);
+        mask.querySelector('#l2tRevCancel')?.addEventListener('click', closeRevModal);
+
+        const doRecompile = async (withEdits, btnEl) => {
+          const errBox = mask.querySelector('#l2tRevErr');
+          if (errBox) errBox.textContent = '';
+          const edits = [];
+          if (withEdits) {
+            mask.querySelectorAll('.l2t-rev-inp[data-edit-line]').forEach(inp => {
+              const ln = Number(inp.dataset.editLine);
+              if (ln > 0 && inp.value !== inp.dataset.origVal) {
+                edits.push({ line: ln, text: inp.value });
+              }
+            });
+          }
+          const origTxt = btnEl.textContent;
+          const allBtns = mask.querySelectorAll('.l2t-modal-foot button');
+          allBtns.forEach(b => { b.disabled = true; });
+          btnEl.textContent = '⏳ 正在编译干净版 PDF…';
+          try {
+            const res = await api.pku_recompile_clean(lid, edits);
+            if (!res || res.error || !res.ok) throw new Error(res?.error || '重编失败');
+            closeRevModal();
+            showToast(`已重编干净版 PDF（${res.pdf_kb || 0} KB）${res.edited_lines ? `，已保存 ${res.edited_lines} 处修订` : ''}，红标已消除`);
+            await refreshPanel();
+          } catch (err) {
+            if (errBox) errBox.textContent = '重编失败：' + (err.message || err);
+            allBtns.forEach(b => { b.disabled = false; });
+            btnEl.textContent = origTxt;
+          }
+        };
+        mask.querySelector('#l2tRevCleanOnly')?.addEventListener('click', (ev) => doRecompile(false, ev.currentTarget));
+        mask.querySelector('#l2tRevSaveCompile')?.addEventListener('click', (ev) => doRecompile(true, ev.currentTarget));
+        return;
+      }
+
       const bk = e.target.closest('[data-bk-course]');
       if (bk) {
         const orig = bk.textContent;

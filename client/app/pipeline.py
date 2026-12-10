@@ -117,6 +117,7 @@ REVIEW_STATE_LABEL = {
     "pass": "校验通过（未发现共识问题）",
     "reused": "复用已通过的校验报告",
     "patched": "已局部纠错，复查通过后提交",
+    "annotated": "已标红生成 PDF（仍有待确认疑点）",
     # 下面这些只说「校验本身怎样」，不推断磁盘上有没有 PDF：
     # CONTENT_REVIEW=0 时有过共识问题也照样编译，由任务状态说明结果。
     "errors": "仍有共识问题（未通过校验）",
@@ -181,6 +182,7 @@ def read_review(work: Path) -> dict:
     """
     out: dict = {"state": "missing", "label": REVIEW_STATE_LABEL["missing"],
                  "blocking": False, "stale": False,
+                 "annotated": False, "annotated_count": 0,
                  "has_json": False, "has_markdown": False, "committed": False,
                  "partial_commit": False,
                  "errors": 0, "pending": 0, "attempts": 0, "generated_at": "",
@@ -239,6 +241,20 @@ def read_review(work: Path) -> dict:
         state = "failed"
     else:
         state = "unreadable"
+
+    ann_path = Path(work) / ".review_annotated.json"
+    if state == "errors" and ann_path.is_file():
+        try:
+            ann_doc = json.loads(ann_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            ann_doc = None
+        if isinstance(ann_doc, dict) and ann_doc.get("notes_sha256") == current_sha:
+            ann_cnt = _as_int(ann_doc.get("count"))
+            if ann_cnt > 0:
+                state = "annotated"
+                out["annotated"] = True
+                out["annotated_count"] = ann_cnt
+
     out.update({"state": state,
                 "label": REVIEW_STATE_LABEL.get(state, REVIEW_STATE_LABEL["failed"]),
                 "blocking": state in REVIEW_BLOCKING})

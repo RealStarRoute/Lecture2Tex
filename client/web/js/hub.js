@@ -73,6 +73,9 @@ export async function loadCoursesHub() {
         const pdfUrl = `/api/vault/lectures/${encodeURIComponent(l.id)}/pdf` + (l.has_audio_pdf && !l.has_full_pdf ? '?variant=audio' : '');
         const csHash = `#/cheatsheet?course=${encodeURIComponent(g.id)}&lecture=${encodeURIComponent(l.id)}`;
         const badges = [
+          l.review_warnings > 0
+            ? `<button type="button" class="badge warn-btn" data-review-lec="${esc(l.id)}" data-review-title="${esc(l.title)}" title="PDF 中已用红下划线与 ?N 标出待确认疑点，点击核对或一键消除红标">⚠ ${l.review_warnings} 处待确认</button>`
+            : '',
           l.has_video ? `<span class="badge ok">视频</span>` : '',
           l.has_pdf ? `<span class="badge ok">PDF ${l.pdf_kb}KB</span>` : '',
           l.n_boards ? `<span class="badge">${l.n_boards} 板</span>` : '',
@@ -270,10 +273,108 @@ async function triggerDistillAlerts(btn) {
   }
 }
 
+async function openReviewModal(lid, lecTitle) {
+  let mask = document.getElementById('hubReviewModalMask');
+  if (!mask) {
+    mask = document.createElement('div');
+    mask.id = 'hubReviewModalMask';
+    mask.className = 'rev-modal-mask';
+    mask.addEventListener('click', (e) => {
+      if (e.target === mask) { mask.hidden = true; mask.innerHTML = ''; }
+    });
+    document.body.appendChild(mask);
+  }
+  const close = () => { mask.hidden = true; mask.innerHTML = ''; };
+  mask.hidden = false;
+  mask.innerHTML = `<div class="rev-modal">
+    <div class="rev-modal-head"><strong>⚠ 内容校验待确认疑点 · ${esc(lecTitle)}</strong><button type="button" class="btn-sm" id="hubRevClose">✕</button></div>
+    <div class="rev-modal-body"><div class="ro-loading">正在读取标红疑点与 TeX 源码…</div></div>
+  </div>`;
+  mask.querySelector('#hubRevClose')?.addEventListener('click', close);
+
+  try {
+    const data = await apiGet(`/api/tools/review-items?lecture_id=${encodeURIComponent(lid)}`);
+    const items = data.items || [];
+    const rowsHtml = items.length ? items.map(it => `
+      <div class="rev-item">
+        <div class="rev-item-head">
+          <span class="rev-q">?${esc(it.index)}</span>
+          <strong>${esc(it.category_label || '待确认疑点')}</strong>
+          <span class="rev-meta">${it.tex_line ? `第 ${it.tex_line} 行` : ''}${it.section ? ` · ${esc(it.section)}` : ''}</span>
+        </div>
+        ${it.reason ? `<div class="rev-txt"><strong>疑点说明：</strong>${esc(it.reason)}</div>` : ''}
+        ${it.check ? `<div class="rev-txt"><strong>复核线索：</strong>${esc(it.check)}</div>` : ''}
+        ${it.editable ? `
+          <div style="margin-top:6px">
+            ${it.context_before ? `<div class="rev-ctx">L${it.tex_line - 1}: ${esc(it.context_before)}</div>` : ''}
+            <input type="text" class="rev-inp" data-edit-line="${it.tex_line}" data-orig-val="${esc(it.source_line)}" value="${esc(it.source_line)}" />
+            ${it.context_after ? `<div class="rev-ctx">L${it.tex_line + 1}: ${esc(it.context_after)}</div>` : ''}
+          </div>
+        ` : (it.quote ? `<div class="rev-ctx">原文：${esc(it.quote)}</div>` : '')}
+      </div>
+    `).join('') : '<div class="ro-empty">当前没有待确认的标红条目，可直接消除红标重编干净版 PDF。</div>';
+
+    mask.innerHTML = `<div class="rev-modal">
+      <div class="rev-modal-head"><strong>⚠ 内容校验待确认疑点 · ${esc(lecTitle)}</strong><button type="button" class="btn-sm" id="hubRevClose">✕</button></div>
+      <div class="rev-modal-body">
+        <p class="sub" style="margin:0 0 10px">以下疑点已在当前 PDF 中用红色下划线与红色问号标出；正式 <code>notes.tex</code> 保持干净未改动。可直接修订对应源码行并重编，或确认无误后一键消除红标。</p>
+        ${rowsHtml}
+        <div id="hubRevErr" class="rev-err"></div>
+      </div>
+      <div class="rev-modal-foot">
+        <button type="button" class="btn-sm" id="hubRevCancel">关闭</button>
+        <button type="button" class="btn-sm" id="hubRevCleanOnly">✓ 确认无误，消除红标并重编干净版</button>
+        <button type="button" class="primary" id="hubRevSaveCompile">💾 保存修改并重编干净版 PDF</button>
+      </div>
+    </div>`;
+    mask.querySelector('#hubRevClose')?.addEventListener('click', close);
+    mask.querySelector('#hubRevCancel')?.addEventListener('click', close);
+
+    const runClean = async (withEdits, btnEl) => {
+      const errEl = mask.querySelector('#hubRevErr');
+      if (errEl) errEl.textContent = '';
+      const edits = [];
+      if (withEdits) {
+        mask.querySelectorAll('.rev-inp[data-edit-line]').forEach(inp => {
+          const ln = Number(inp.dataset.editLine);
+          if (ln > 0 && inp.value !== inp.dataset.origVal) {
+            edits.push({ line: ln, text: inp.value });
+          }
+        });
+      }
+      const allBtns = mask.querySelectorAll('.rev-modal-foot button');
+      const orig = btnEl.textContent;
+      allBtns.forEach(b => { b.disabled = true; });
+      btnEl.textContent = '⏳ 正在编译干净版 PDF…';
+      try {
+        const res = await apiPost('/api/tools/recompile-clean', { lecture_id: lid, edits });
+        close();
+        showToast(`已重编干净版 PDF（${res.pdf_kb || 0} KB）${res.edited_lines ? `，已保存 ${res.edited_lines} 处修订` : ''}，红标已消除`);
+        await loadCoursesHub();
+      } catch (err) {
+        if (errEl) errEl.textContent = `重编失败：${err.message}`;
+        allBtns.forEach(b => { b.disabled = false; });
+        btnEl.textContent = orig;
+      }
+    };
+    mask.querySelector('#hubRevCleanOnly')?.addEventListener('click', (ev) => runClean(false, ev.currentTarget));
+    mask.querySelector('#hubRevSaveCompile')?.addEventListener('click', (ev) => runClean(true, ev.currentTarget));
+  } catch (err) {
+    const body = mask.querySelector('.rev-modal-body');
+    if (body) body.innerHTML = `<div class="ro-err">读取待确认疑点失败：${esc(err.message)}</div>`;
+  }
+}
+
 export function bindCoursesHub() {
   const box = $('courseList');
   if (!box) return;
   box.addEventListener('click', (e) => {
+    const rev = e.target.closest('[data-review-lec]');
+    if (rev) {
+      e.preventDefault();
+      openReviewModal(rev.dataset.reviewLec, rev.dataset.reviewTitle || rev.dataset.reviewLec);
+      return;
+    }
     const toggle = e.target.closest('[data-export-toggle]');
     if (toggle) {
       e.preventDefault();

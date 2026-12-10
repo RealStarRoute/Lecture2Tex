@@ -121,6 +121,32 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             handler._file(target)
             return True
 
+    # --- 2b. 内容校验标红疑点查询 & 修订/消除红标重编干净版 PDF ---
+    if method == "GET" and path == "/api/tools/review-items":
+        lid = (q.get("lecture_id") or q.get("lecture") or "").strip()
+        if not lid:
+            handler._json({"error": "请指定 lecture_id"}, 400)
+            return True
+        try:
+            handler._json(pdfmod.get_review_annotations(lid))
+        except ValueError as exc:
+            handler._json({"error": str(exc)}, 404)
+        return True
+
+    if method == "POST" and path == "/api/tools/recompile-clean":
+        body = handler._body()
+        lid = str(body.get("lecture_id") or "").strip()
+        edits = body.get("edits")
+        if not lid:
+            handler._json({"error": "请指定 lecture_id"}, 400)
+            return True
+        try:
+            res = pdfmod.recompile_clean_pdf(lid, edits=edits, compile_pdf=True)
+            handler._json(res)
+        except (ValueError, RuntimeError) as exc:
+            handler._json({"error": str(exc)}, 400)
+        return True
+
     # --- 3. ASR 课堂作业/考试/事务提醒（已精炼缓存读取 + 按需 LLM 纠错提炼） ---
     if method == "GET" and path == "/api/tools/alerts":
         lid = (q.get("lecture") or "").strip()

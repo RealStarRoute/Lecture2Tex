@@ -270,6 +270,7 @@ class RunShBase(unittest.TestCase):
         env = dict(os.environ)
         for k in ("TIER2_API", "TIER2_API_KEY", "TIER2_MODEL",
                   "CONTENT_REVIEW", "CONTENT_REWRITE", "CONTENT_REVIEW_NO_MODEL",
+                  "CONTENT_REVIEW_ANNOTATE",
                   "CONTENT_REVIEW_MODEL", "CONTENT_REVIEW_WORKFLOW",
                   "CONTENT_REVIEW_RUNS", "CONTENT_REVIEW_AGGREGATE",
                   "CONTENT_REVIEW_BLOCK_LINES", "CONTENT_REVIEW_BLOCK_CHARS",
@@ -340,7 +341,8 @@ class CompileBreakpointTest(RunShBase):
         old.write_bytes(b"%PDF-1.5 old-previous-build\n")
         self._old_pass_report(notes)                 # 旧版本「通过」报告
         res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7",
-                          env=self.env(CONTENT_REWRITE="0"))
+                          env=self.env(CONTENT_REWRITE="0",
+                                       CONTENT_REVIEW_ANNOTATE="0"))
         out = res.stdout + res.stderr
         self.assertNotEqual(res.returncode, 0, out[-3000:])
         self.assertIn("不编译新 PDF", out, out[-3000:])
@@ -481,7 +483,8 @@ class LocalPatchLoopTest(RunShBase):
             old.parent.mkdir(parents=True, exist_ok=True)
             old.write_bytes(b"%PDF-1.5 old\n")
             before = (self.work / "notes.tex").read_bytes()
-            res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7")
+            res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7",
+                              env=self.env(CONTENT_REVIEW_ANNOTATE="0"))
         finally:
             MockWriter.mode = "fix"
         out = res.stdout + res.stderr
@@ -497,6 +500,32 @@ class LocalPatchLoopTest(RunShBase):
         self.assertFalse(rep["patch"]["committed"])
         self.assertTrue(rep["confirmed_errors"][0]["evidence"]["src"])
         self.assertTrue((self.work / "content_review.md").is_file())
+
+    def test_persistent_error_annotates_and_compiles_by_default(self):
+        """默认（CONTENT_REVIEW_ANNOTATE=1）：仍有疑点时在临时副本标红并继续生成 PDF，正式 notes.tex 零改动。"""
+        MockWriter.mode = "always_bad"
+        try:
+            self.write_notes(BAD_BODY)
+            before = (self.work / "notes.tex").read_bytes()
+            res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7")
+        finally:
+            MockWriter.mode = "fix"
+        out = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 0, out[-4000:])
+        self.assertIn("内容校验状态：annotated", out, out[-4000:])
+        # 正式 TeX 保持 100% 干净未改动
+        self.assertEqual((self.work / "notes.tex").read_bytes(), before)
+        # 临时红标副本与侧车元数据均已生成
+        ann_tex = self.work / "notes.annotated.tex"
+        ann_meta = self.work / ".review_annotated.json"
+        self.assertTrue(ann_tex.is_file())
+        self.assertTrue(ann_meta.is_file())
+        self.assertIn(r"\lreviewblock{1}", ann_tex.read_text(encoding="utf-8"))
+        meta = json.loads(ann_meta.read_text(encoding="utf-8"))
+        self.assertEqual(meta["count"], 1)
+        if self.cache:
+            pdfs = list((self.work / "build").glob("*.pdf"))
+            self.assertTrue(pdfs, "未生成带标红的 PDF")
 
 
 class PostPatchUnavailableTest(RunShBase):
@@ -551,7 +580,8 @@ class DegradeTest(RunShBase):
 
     def test_content_rewrite_0_reports_only(self):
         self.write_notes(BAD_BODY)
-        res = self.run_sh("--TEXapi", env=self.env(CONTENT_REWRITE="0"))
+        res = self.run_sh("--TEXapi", env=self.env(CONTENT_REWRITE="0",
+                                                   CONTENT_REVIEW_ANNOTATE="0"))
         out = res.stdout + res.stderr
         self.assertIn("errors_no_rewrite", out, out[-3000:])
         self.assertNotEqual(res.returncode, 0, out[-3000:])

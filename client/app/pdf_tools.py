@@ -635,3 +635,177 @@ def resolve_styled_file(st_id: str, filename: str) -> Path | None:
     except ValueError:
         return None
     return target if target.is_file() else None
+
+
+def _compile_notes_clean(notes_tex: Path, out_dir: Path) -> tuple[bool, str]:
+    """用 steps/07_tex_to_pdf/tex_to_pdf.py 编译干净版 notes.tex 到 build/ 目录。"""
+    repo_root = cfgmod.ROOT.parent
+    script = repo_root / "steps" / "07_tex_to_pdf" / "tex_to_pdf.py"
+    if not script.is_file():
+        return False, "未找到 tex_to_pdf.py"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        prefix = pipeline._wsl_prefix(repo_root)
+        if not prefix or pipeline._wsl_unavailable(prefix):
+            return False, "WSL 不可用，无法重编干净版 PDF"
+        wsl_script = pipeline._wsl_path(script, prefix)
+        wsl_tex = pipeline._wsl_path(notes_tex, prefix)
+        wsl_out = pipeline._wsl_path(out_dir, prefix)
+        py = "/home/" + (os.environ.get("WSL_USER") or "lenovo") + "/venvs/scinote/bin/python"
+        cmd = [*prefix, "bash", "-lc",
+               f'PY="{py}"; [ -x "$PY" ] || PY="$HOME/venvs/scinote/bin/python"; [ -x "$PY" ] || PY=python3; '
+               f'"$PY" "{wsl_script}" "{wsl_tex}" --outdir "{wsl_out}"']
+    else:
+        py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
+        if not Path(py).is_file():
+            py = shutil.which("python3") or "python3"
+        cmd = [py, str(script), str(notes_tex), "--outdir", str(out_dir)]
+
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if r.returncode == 0:
+            return True, ""
+        err = (r.stderr or r.stdout or "编译失败").strip()
+        return False, err[-400:]
+    except Exception as exc:
+        return False, str(exc)
+
+
+def get_review_annotations(lecture_id: str) -> dict[str, Any]:
+    """读取讲次的待确认疑点清单（.review_annotated.json）并附带 notes.tex 对应源码行上下文。"""
+    import json as _json
+
+    ldir = vault.resolve_lecture_dir(lecture_id)
+    if ldir is None:
+        raise ValueError("未找到指定讲次")
+    content = vault.lecture_content_dir(ldir)
+    ann_path = content / ".review_annotated.json"
+    notes_path = content / "notes.tex"
+    notes_lines = (
+        notes_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if notes_path.is_file() else []
+    )
+
+    ann_doc: dict[str, Any] = {}
+    if ann_path.is_file():
+        try:
+            loaded = _json.loads(ann_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                ann_doc = loaded
+        except (OSError, ValueError):
+            ann_doc = {}
+
+    raw_items = ann_doc.get("items") if isinstance(ann_doc.get("items"), list) else []
+    enriched: list[dict[str, Any]] = []
+    n_lines = len(notes_lines)
+    for pos, raw in enumerate(raw_items, start=1):
+        if not isinstance(raw, dict):
+            continue
+        ln = int(raw.get("tex_line") or 0)
+        src_line = notes_lines[ln - 1] if 1 <= ln <= n_lines else ""
+        ctx_before = notes_lines[ln - 2] if 2 <= ln <= n_lines else ""
+        ctx_after = notes_lines[ln] if 1 <= ln < n_lines else ""
+        enriched.append({
+            "index": int(raw.get("index") or pos),
+            "tex_line": ln,
+            "anchor_line": int(raw.get("anchor_line") or ln),
+            "mode": str(raw.get("mode") or "block"),
+            "section": str(raw.get("section") or ""),
+            "category": str(raw.get("category") or ""),
+            "category_label": str(raw.get("category_label") or raw.get("category") or "待确认疑点"),
+            "quote": str(raw.get("quote") or ""),
+            "reason": str(raw.get("reason") or ""),
+            "check": str(raw.get("check") or ""),
+            "source_line": src_line,
+            "context_before": ctx_before,
+            "context_after": ctx_after,
+            "editable": 1 <= ln <= n_lines,
+        })
+
+    return {
+        "ok": True,
+        "lecture_id": lecture_id,
+        "annotated": bool(ann_path.is_file() and enriched),
+        "count": len(enriched),
+        "state": str(ann_doc.get("state") or ""),
+        "annotated_at": str(ann_doc.get("annotated_at") or ""),
+        "has_notes_tex": notes_path.is_file(),
+        "items": enriched,
+    }
+
+
+def recompile_clean_pdf(
+    lecture_id: str,
+    edits: list[dict[str, Any]] | None = None,
+    *,
+    compile_pdf: bool = True,
+) -> dict[str, Any]:
+    """可选地将用户对 notes.tex 的逐行修订写盘，再编译干净版 PDF 并移除红色标注产物。"""
+    ldir = vault.resolve_lecture_dir(lecture_id)
+    if ldir is None:
+        raise ValueError("未找到指定讲次")
+    content = vault.lecture_content_dir(ldir)
+    notes_path = content / "notes.tex"
+    if not notes_path.is_file():
+        raise ValueError("该讲次缺少 notes.tex，无法重编干净版 PDF")
+
+    orig_text = notes_path.read_text(encoding="utf-8", errors="replace")
+    lines = orig_text.splitlines()
+    applied = 0
+    if edits:
+        if not isinstance(edits, list):
+            raise ValueError("edits 必须是列表")
+        for item in edits:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ln = int(item.get("line") or 0)
+            except (TypeError, ValueError):
+                raise ValueError("行号必须是正整数")
+            if ln < 1 or ln > len(lines):
+                raise ValueError(f"行号 {ln} 超出 notes.tex 范围（1–{len(lines)}）")
+            new_text = str(item.get("text") if item.get("text") is not None else "")
+            if "\n" in new_text or "\r" in new_text:
+                raise ValueError(f"第 {ln} 行修订内容不支持换行符，请单行修改")
+            if lines[ln - 1] != new_text:
+                lines[ln - 1] = new_text
+                applied += 1
+
+    if applied > 0:
+        updated_text = "\n".join(lines) + ("\n" if orig_text.endswith("\n") else "")
+        if r"\begin{document}" not in updated_text or r"\end{document}" not in updated_text:
+            raise ValueError("修订破坏了 document 环境结构，已拒绝保存")
+        tmp_notes = content / "notes.tex.edit.tmp"
+        tmp_notes.write_text(updated_text, encoding="utf-8")
+        os.replace(tmp_notes, notes_path)
+
+    build_dir = content / "build"
+    if compile_pdf:
+        ok, err = _compile_notes_clean(notes_path, build_dir)
+        if not ok:
+            raise RuntimeError(f"重编干净版 PDF 失败：{err}")
+
+    # 编译成功后清除临时标红 TeX 与侧车元数据，角标随之消失
+    for stale_name in ("notes.annotated.tex", ".review_annotated.json"):
+        try:
+            (content / stale_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    pdf = vault.find_built_pdf(content)
+    pdf_kb = round(pdf.stat().st_size / 1024, 1) if (pdf and pdf.is_file()) else 0.0
+    return {
+        "ok": True,
+        "lecture_id": lecture_id,
+        "edited_lines": applied,
+        "compiled": compile_pdf,
+        "pdf_kb": pdf_kb,
+        "review_warnings": 0,
+    }

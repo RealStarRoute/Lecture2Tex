@@ -292,6 +292,27 @@ class DesktopActions:
         except Exception as exc:
             return {"error": str(exc)}
 
+    def pku_get_review_items(self, lecture_id):
+        try:
+            qs = urllib.parse.quote(str(lecture_id or ""), safe="")
+            return _get_local_json(self._base, f"/api/tools/review-items?lecture_id={qs}")
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_recompile_clean(self, lecture_id, edits=None):
+        try:
+            payload = {"lecture_id": lecture_id}
+            if edits:
+                payload["edits"] = edits
+            return _post_local_json(
+                self._base,
+                "/api/tools/recompile-clean",
+                payload,
+                timeout=180,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def pku_get_usage(self, days="30"):
         try:
             qs = f"?days={urllib.parse.quote(str(days), safe='')}" if days else ""

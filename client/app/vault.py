@@ -779,6 +779,25 @@ def _cached_healthy(path: Path) -> Any:
     return val
 
 
+def _cached_review_warnings(path: Path) -> int:
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    key = f"revann:{path}"
+    hit = _JSON_META_CACHE.get(key)
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return int(hit[2])
+    doc = _load_json(path)
+    try:
+        cnt = int(doc.get("count") or 0) if doc else 0
+    except (TypeError, ValueError):
+        cnt = 0
+    cnt = max(0, cnt)
+    _JSON_META_CACHE[key] = (st.st_mtime_ns, st.st_size, cnt)
+    return cnt
+
+
 def list_lectures(root: Path | None = None, *, course_name: str | None = None) -> list[dict[str, Any]]:
     """扫描 Vault 目录下 1–2 层深度的所有讲次目录，返回结构化摘要列表。
 
@@ -834,6 +853,7 @@ def list_lectures(root: Path | None = None, *, course_name: str | None = None) -
         content = d / AUDIO_NOTES_DIR if audio_pdf and not full_pdf else d
         n_boards = _cached_boards_count(content / "boards.json")
         healthy = _cached_healthy(content / "quality_report.json")
+        review_warnings = _cached_review_warnings(content / ".review_annotated.json") if pdf else 0
         items.append({
             "id": lid,
             "rel_path": rel,
@@ -851,6 +871,7 @@ def list_lectures(root: Path | None = None, *, course_name: str | None = None) -
             "has_fuse": (content / "fuse.json").is_file(),
             "n_boards": n_boards,
             "healthy": healthy,
+            "review_warnings": review_warnings,
             "reader_url": f"/reader.html?vault={quote(lid)}",
         })
     return items

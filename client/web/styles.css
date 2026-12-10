@@ -733,3 +733,23 @@ label.check.mini{font-size:12.5px;border:1px solid var(--line);border-radius:7px
 .lec-alerts-empty.err{color:var(--err)}
 .btn-sm.amber{background:#fef3c7;border-color:#f59e0b;color:#92400e}
 .btn-sm.amber:hover{background:#fde68a;border-color:#d97706;color:#78350f}
+
+/* ===== 内容校验标红疑点角标与核对弹窗 ===== */
+.badge.warn-btn{background:#fef3c7;border:1px solid #f59e0b;color:#92400e;cursor:pointer;font-weight:600;transition:.15s}
+.badge.warn-btn:hover{background:#fde68a;border-color:#d97706;color:#78350f}
+.rev-modal-mask{position:fixed;inset:0;background:rgba(15,20,30,.45);z-index:1200;display:flex;align-items:center;justify-content:center;padding:20px}
+.rev-modal-mask[hidden]{display:none}
+.rev-modal{background:var(--card);color:var(--fg);border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.22);width:min(840px,94vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line)}
+.rev-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--bg2)}
+.rev-modal-head strong{font-size:15.5px;color:var(--acc)}
+.rev-modal-body{padding:16px 18px;overflow:auto;flex:1}
+.rev-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--line);background:var(--bg2);flex-wrap:wrap}
+.rev-item{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg3);margin-bottom:10px}
+.rev-item-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;font-size:13px}
+.rev-q{display:inline-block;background:#dc2626;color:#fff;font-weight:700;border-radius:5px;padding:1px 6px;font-size:11.5px}
+.rev-meta{color:var(--fg2);font-size:12px}
+.rev-txt{font-size:12.5px;color:var(--fg);line-height:1.5;margin:4px 0}
+.rev-ctx{font-family:var(--mono);font-size:11.5px;color:var(--fg3);white-space:pre-wrap;word-break:break-all;margin:2px 0}
+.rev-inp{width:100%;font-family:var(--mono);font-size:12.5px;padding:6px 9px;border:1px solid var(--line2);border-radius:7px;background:var(--card);color:var(--fg);margin:4px 0;box-sizing:border-box}
+.rev-inp:focus{border-color:var(--acc);outline:none}
+.rev-err{color:var(--err);font-size:12.5px;margin-top:6px}

@@ -807,12 +807,34 @@ if ! skip 9; then
   fi
   echo "  内容校验状态：$REVIEW_STATE（报告 $V/content_review.json）"
 
+  TEX_TO_COMPILE="$V/notes.tex"
+  CONTENT_REVIEW_ANNOTATE=${CONTENT_REVIEW_ANNOTATE:-1}
+
   case "$REVIEW_STATE" in
+    pass|reused|patched)
+      "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --clear >/dev/null 2>&1 || true
+      ;;
     errors|errors_after_patch|patch_refused|errors_no_rewrite)
       [[ "$REVIEW_STATE" == "errors_no_rewrite" ]] && \
         echo "  ⚠️ CONTENT_REWRITE=0 / CONTENT_PATCH=0：只报告，不自动改稿" >&2
       if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
+        "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --clear >/dev/null 2>&1 || true
         echo "  ⚠️ CONTENT_REVIEW=0：仍有共识问题，按降级策略继续编译（见报告）"
+      elif [[ "$CONTENT_REVIEW_ANNOTATE" == "1" ]]; then
+        set +e
+        "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" \
+            --out "$V/notes.annotated.tex" --state "$REVIEW_STATE"
+        ANN_RC=$?
+        set -e
+        if [[ "$ANN_RC" == "0" && -f "$V/notes.annotated.tex" ]]; then
+          TEX_TO_COMPILE="$V/notes.annotated.tex"
+          REVIEW_STATE="annotated"
+          echo "  ⚠️ 讲义仍有待确认疑点：已在临时副本标红（红色下划线 + ?N）并继续编译 PDF；原 notes.tex 保持干净未改动"
+          echo "  内容校验状态：$REVIEW_STATE（报告 $V/content_review.json）"
+        else
+          "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --clear >/dev/null 2>&1 || true
+          echo "  ⚠️ 标红副本生成失败或无条目，回退编译干净版 notes.tex" >&2
+        fi
       else
         echo "❌ 讲义仍有共识通过的可重写问题：本次不编译新 PDF（旧 PDF 原样保留）" >&2
         echo "   复核入口：$V/content_review.json / content_review.md（含每次尝试的定位与依据）" >&2
@@ -858,14 +880,30 @@ if ! skip 9; then
 fi
 
 # ── ⑦ Text to PDF：本地编译，内容/格式零改动 ──────────────────────────
+TEX_TO_COMPILE="${TEX_TO_COMPILE:-$V/notes.tex}"
 if ! skip 8; then
   say "7/7 TeX to PDF（本地编译）"
-  "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$V/notes.tex" \
-      --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {
-        echo "⚠️ PDF 编译失败；详见 $V/logs/tex_to_pdf.log" >&2
-        tail -n 12 "$V/logs/tex_to_pdf.log" >&2
-        exit 1
-      }
+  if [[ "$TEX_TO_COMPILE" != "$V/notes.tex" ]]; then
+    if ! "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$TEX_TO_COMPILE" \
+        --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1; then
+      echo "  ⚠️ 带红标副本编译失败，清理红标并回退编译干净版 notes.tex" >&2
+      tail -n 8 "$V/logs/tex_to_pdf.log" >&2 || true
+      "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --clear >/dev/null 2>&1 || true
+      "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$V/notes.tex" \
+          --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {
+            echo "⚠️ PDF 编译失败；详见 $V/logs/tex_to_pdf.log" >&2
+            tail -n 12 "$V/logs/tex_to_pdf.log" >&2
+            exit 1
+          }
+    fi
+  else
+    "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$V/notes.tex" \
+        --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {
+          echo "⚠️ PDF 编译失败；详见 $V/logs/tex_to_pdf.log" >&2
+          tail -n 12 "$V/logs/tex_to_pdf.log" >&2
+          exit 1
+        }
+  fi
   tail -5 "$V/logs/tex_to_pdf.log"
 fi
 

@@ -220,7 +220,7 @@ def resolve_pdf_name(tex: Path, pdf_name: str | None = None) -> str:
         clean = Path(str(pdf_name).strip()).name
         if clean:
             return clean if clean.lower().endswith(".pdf") else f"{clean}.pdf"
-    if tex.stem == "notes":
+    if tex.stem in ("notes", "notes.annotated"):
         parent = tex.parent
         candidates = [parent.name]
         if parent.name in ("_audio_notes", "audio-only") and parent.parent != parent:
