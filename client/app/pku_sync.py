@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import vault
+from . import lecture_alerts, vault
 
 
 def sync_root() -> Path:
@@ -323,6 +323,15 @@ def build_course_view(
     # 将本地已有、但未绑定到某条实录的讲义也附在下方（例如用户之前手工跑好的高代/数分讲义）
     extra_local = [x for x in local_lecs if x["id"] not in matched_local_ids]
 
+    # 仅读取本课相关讲次的已精炼课堂提醒缓存，省去前端二次 HTTP 请求与全盘扫描
+    course_alerts: dict[str, list[dict[str, Any]]] = {}
+    for lec in local_lecs:
+        ldir = vault.resolve_lecture_dir(lec["id"])
+        if ldir is not None:
+            cached = lecture_alerts.get_cached_alerts(ldir)
+            if cached:
+                course_alerts[lec["id"]] = cached
+
     return {
         "pku_course_id": pku_course_id,
         "raw_name": rec.get("raw_name") or local_course,
@@ -332,6 +341,7 @@ def build_course_view(
         "updated_at": rec.get("updated_at") or 0,
         "videos": video_cards,
         "extra_local_lectures": extra_local,
+        "alerts": course_alerts,
         "announcements": rec.get("announcements") or [],
         "assignments": rec.get("assignments") or [],
         "materials": rec.get("materials") or [],

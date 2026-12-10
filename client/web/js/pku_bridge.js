@@ -53,12 +53,16 @@
     return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null;
   }
 
-  async function waitPyApi(timeoutMs = 6000) {
-    const t0 = Date.now();
-    while (!pyApi() && Date.now() - t0 < timeoutMs) {
-      await new Promise(r => setTimeout(r, 80));
-    }
-    return pyApi();
+  function waitPyApi(timeoutMs = 5000) {
+    const cur = pyApi();
+    if (cur) return Promise.resolve(cur);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => { if (!done) { done = true; clearInterval(iv); clearTimeout(to); resolve(v); } };
+      window.addEventListener('pywebviewready', () => finish(pyApi()), { once: true });
+      const iv = setInterval(() => { const a = pyApi(); if (a) finish(a); }, 30);
+      const to = setTimeout(() => finish(pyApi()), timeoutMs);
+    });
   }
 
   function showToast(msg) {
@@ -80,6 +84,9 @@
 
   // ======================== 2. onlineroomse 视频流捕获 ========================
   if (/onlineroomse\.pku\.edu\.cn\/player/i.test(HREF)) {
+    // 禁止 PKU-Art 在播放器页 3 秒后触发强制整页重载循环，消除原视频加载卡顿
+    try { sessionStorage.setItem('PKU_ART_DIRECT_DOWNLOAD_RELOAD_ATTEMPTS', '3'); } catch (_) {}
+
     const mountPlayerBack = () => {
       if (document.getElementById('l2tPlayerBackBtn') || !document.body) return;
       const b = document.createElement('button');
@@ -88,9 +95,20 @@
       b.textContent = '← 返回课堂实录';
       b.style.cssText = 'position:fixed;top:12px;left:16px;z-index:99999;padding:6px 14px;border:1px solid #d6d2cc;' +
         'border-radius:999px;background:#fff;color:#8c1d24;font-weight:700;font-size:12.5px;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.12);';
-      b.addEventListener('click', () => {
-        if (history.length > 1) history.back();
-        else location.href = 'https://course.pku.edu.cn/';
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        b.textContent = '返回中…';
+        try {
+          const a = await waitPyApi(1000);
+          const target = a && typeof a.pku_get_last_videolist === 'function'
+            ? await a.pku_get_last_videolist()
+            : '';
+          if (target && /^https:\/\/course\.pku\.edu\.cn\//i.test(target)) {
+            location.replace(target);
+            return;
+          }
+        } catch (_) {}
+        location.replace('https://course.pku.edu.cn/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1');
       });
       document.body.appendChild(b);
     };
@@ -604,6 +622,9 @@
 
     const api = await waitPyApi(5000);
     if (!api) return;
+    if (typeof api.pku_set_last_videolist === 'function') {
+      api.pku_set_last_videolist(location.href).catch(() => {});
+    }
     // 先在后台同步当前实录表，同时立刻渲染已有视图，不阻塞首屏
     const syncFirst = api.pku_sync_course(cid, { raw_name: rawName, videos, nav_links: navLinks }).catch(() => {});
 
@@ -732,16 +753,16 @@
       </article>`;
     }
 
-    async function refreshPanel() {
-      const view = await api.pku_get_course_view(cid);
+    const cacheKey = '__l2t_view_cache_' + cid;
+
+    function renderViewObject(view) {
       if (!view || view.error) {
         panel.innerHTML = `<div class="l2t-card">加载课堂实录失败：${esc(view?.error || '未知错误')}</div>`;
         return;
       }
       const localCid = view.local_course_id || view.local_course;
-      const alRes = await api.pku_get_alerts(localCid);
       panelState.view = view;
-      panelState.alertsMap = alRes?.alerts || {};
+      panelState.alertsMap = view.alerts || panelState.alertsMap || {};
       const st = view.stats || {};
       const anns = view.announcements || [];
       const asgns = view.assignments || [];
@@ -801,6 +822,20 @@
       clearTimeout(panelState.pollTimer);
       if (hasActive) panelState.pollTimer = setTimeout(refreshPanel, 2500);
     }
+
+    async function refreshPanel() {
+      const view = await api.pku_get_course_view(cid);
+      if (view && !view.error) {
+        try { sessionStorage.setItem(cacheKey, JSON.stringify(view)); } catch (_) {}
+      }
+      renderViewObject(view);
+    }
+
+    // 返回或再次进入课堂实录时，先从 sessionStorage 5ms 同步首帧渲染，零白屏等待
+    try {
+      const cachedRaw = sessionStorage.getItem(cacheKey);
+      if (cachedRaw) renderViewObject(JSON.parse(cachedRaw));
+    } catch (_) {}
 
     panel.addEventListener('click', async (e) => {
       const tgl = e.target.closest('[data-exp-toggle]');
@@ -923,7 +958,7 @@
     if (/videoList\.action/i.test(HREF)) {
       takeoverVideoListPage();
     } else if (/portal\/execute\/tabs/i.test(HREF) || location.pathname === '/' || /tabAction/i.test(HREF)) {
-      setTimeout(crawlHomeCourses, 900);
+      setTimeout(crawlHomeCourses, 2500);
     }
   }
 

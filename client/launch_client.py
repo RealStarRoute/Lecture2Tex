@@ -150,6 +150,10 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
             return False
 
     def _on_loaded():
+        # 一旦 document-start 持久脚本注册成功，WebView2 会在每个新文档自动执行，
+        # 这里直接 0ms 返回，彻底消除每次点击/跳转时的 IPC 阻塞延迟！
+        if registered["done"]:
+            return
         _try_register_doc_start()
         try:
             url = win.get_current_url() or ""
@@ -159,7 +163,6 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
         if not host.endswith("pku.edu.cn"):
             return
         try:
-            # 若 document-start 已成功执行，此处仅做极轻量的布尔检查（<1ms），不重复发送大脚本
             has_bridge = win.evaluate_js("Boolean(window.__L2T_PKU_BRIDGE_LOADED__)")
             if not has_bridge:
                 win.evaluate_js(bridge_js)
@@ -171,6 +174,7 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
             pass
 
     win.events.loaded += _on_loaded
+    return registered
 
 
 class DesktopActions:
@@ -180,10 +184,19 @@ class DesktopActions:
 
     def __init__(self, base: str = "http://127.0.0.1:8322"):
         self._base = base
+        self._last_videolist_url = PKU_HOME_URL
         self._cap_lock = threading.Lock()
         self._cap_event: threading.Event | None = None
         self._cap_result: dict | None = None
         self._cap_meta: dict | None = None
+
+    def pku_set_last_videolist(self, url):
+        if isinstance(url, str) and url.startswith("https://course.pku.edu.cn/"):
+            self._last_videolist_url = url
+        return True
+
+    def pku_get_last_videolist(self):
+        return self._last_videolist_url or PKU_HOME_URL
 
     def choose_file(self):
         return _pick_path(self._window)
@@ -447,14 +460,18 @@ def main(argv: list[str] | None = None) -> int:
                     "记学 × 北大教学网", html=_PKU_BOOT_HTML, js_api=actions,
                     width=1400, height=880, min_size=(960, 640),
                 )
-                _attach_pku_injector(actions._window, base, include_art=True)
+                reg_state = _attach_pku_injector(actions._window, base, include_art=True)
                 booted = {"done": False}
 
                 def _boot_to_pku():
                     if booted["done"]:
                         return
                     booted["done"] = True
-                    time.sleep(0.18)
+                    # 等待 CoreWebView2 完成 document-start 持久注册（通常 <50ms，最多 0.8s），确保首屏即零闪烁
+                    for _ in range(16):
+                        if reg_state["done"]:
+                            break
+                        time.sleep(0.05)
                     try:
                         actions._window.load_url(PKU_HOME_URL)
                     except Exception:
