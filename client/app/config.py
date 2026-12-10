@@ -177,11 +177,12 @@ def runtime_dir() -> Path:
 
 
 def db_dir() -> Path:
-    """SQLite 数据库目录：本地盘直接放 data/.lecture2tex/；Windows 经 \\\\wsl.localhost 访问 9P 时
-    SQLite 无法加文件锁，自动落到本地用户目录并由 data/.lecture2tex/.epoch 同步清空状态。
+    """SQLite 数据库目录：原生本地盘直接放 data/.lecture2tex/；跨 9P 挂载（Windows \\\\wsl.localhost\\
+    或 WSL /mnt/<drive>/）时 SQLite 无法加文件锁，自动落到本地用户目录并由 data/.lecture2tex/.epoch 同步清空状态。
     """
     rdir = runtime_dir()
-    if str(rdir).startswith("\\\\"):
+    s = str(rdir)
+    if s.startswith("\\\\") or (os.name != "nt" and s.startswith("/mnt/")):
         return Path.home() / "lecture2tex-webui"
     return rdir
 
