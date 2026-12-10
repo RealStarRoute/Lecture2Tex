@@ -253,14 +253,53 @@ async function openMergeCourse(){
   }catch(e){ toast('合并失败: '+e.message,false); }
 }
 
-/* ---------------- upload（本机文件 → 服务器） ---------------- */
+/* ---------------- upload（本机文件 → 服务器，支持单文件与多文件批量入队） ---------------- */
 const UP_MEDIA_EXTS=['mp4','mkv','ts','flv','avi','mov','wmv','webm','m4v','mpg','mpeg','3gp','rmvb','rm','vob','m2ts','mts','mp3','wav','m4a','aac','flac','ogg','opus','wma'];
 let upXHR=null;
+let upBatchRunning=false;
+let upBatchAborted=false;
 function upMediaOk(name){const m=name.match(/\.([^.]+)$/);return !!m&&UP_MEDIA_EXTS.includes(m[1].toLowerCase())}
-function pickLocalFile(){ if(!upXHR) $('fileInput').click() }
-function cancelUpload(){ if(upXHR) upXHR.abort() }
+function pickLocalFile(){ if(!upXHR && !upBatchRunning) $('fileInput').click() }
+function cancelUpload(){
+  upBatchAborted=true;
+  if(upXHR) upXHR.abort();
+}
+function uploadSingleFile(file, course, batchPrefix=''){
+  if(file.size > 8*1024*1024) return uploadFileChunked(file, course, batchPrefix);
+  return new Promise((resolve,reject)=>{
+    const x=new XMLHttpRequest(), t0=Date.now();
+    upXHR=x;
+    $('upRow').style.display='block'; $('upBar').style.width='0%';
+    $('upText').textContent=`${batchPrefix}上传中：${file.name} → data/${course}/（${fmtSize(file.size)}）`;
+    x.open('POST','/api/upload?course='+encodeURIComponent(course));
+    x.setRequestHeader('X-Upload-Course',encodeURIComponent(course));
+    x.responseType='json';
+    x.upload.onprogress=e=>{
+      if(!e.lengthComputable)return;
+      const pct=Math.round(e.loaded/e.total*100), el=(Date.now()-t0)/1000;
+      const sp=el>0?e.loaded/el:0, remain=sp>0?(e.total-e.loaded)/sp:0;
+      $('upBar').style.width=pct+'%';
+      $('upText').textContent=`${batchPrefix}上传中 ${pct}% · ${fmtSize(e.loaded)}/${fmtSize(e.total)} · ${fmtSize(sp)}/s${remain?' · 剩余约 '+fmtRemain(remain):''}`;
+    };
+    x.onload=()=>{
+      const r=x.response;
+      if(x.status===200&&r&&r.path){
+        $('upBar').style.width='100%';
+        resolve(r);
+      }else{
+        reject(new Error((r&&r.error)||('HTTP '+x.status)));
+      }
+    };
+    x.onerror=()=>reject(new Error('网络中断'));
+    x.onabort=()=>reject(new Error('已取消'));
+    x.addEventListener('loadend',()=>{ if(upXHR===x) upXHR=null });
+    const fd=new FormData();
+    fd.append('file',file,file.name);
+    x.send(fd);
+  });
+}
 function uploadFile(file){
-  if(upXHR) return toast('已有上传在进行中',false);
+  if(upXHR || upBatchRunning) return toast('已有上传在进行中',false);
   if(!upMediaOk(file.name)) return toast('不支持的文件类型：'+file.name,false);
   const course=selectedCourseName();
   if(!course){
@@ -268,49 +307,25 @@ function uploadFile(file){
     $('newCourseName')?.focus();
     return;
   }
-  if(file.size > 8*1024*1024) return uploadFileChunked(file, course);
-  const x=new XMLHttpRequest(), t0=Date.now();
-  upXHR=x;
-  $('upRow').style.display='block'; $('upBar').style.width='0%';
-  $('upText').textContent=`上传中：${file.name} → data/${course}/（${fmtSize(file.size)}）`;
-  x.open('POST','/api/upload?course='+encodeURIComponent(course));
-  x.setRequestHeader('X-Upload-Course',encodeURIComponent(course));
-  x.responseType='json';
-  x.upload.onprogress=e=>{
-    if(!e.lengthComputable)return;
-    const pct=Math.round(e.loaded/e.total*100), el=(Date.now()-t0)/1000;
-    const sp=el>0?e.loaded/el:0, remain=sp>0?(e.total-e.loaded)/sp:0;
-    $('upBar').style.width=pct+'%';
-    $('upText').textContent=`上传中 ${pct}% · ${fmtSize(e.loaded)}/${fmtSize(e.total)} · ${fmtSize(sp)}/s${remain?' · 剩余约 '+fmtRemain(remain):''}`;
-  };
-  x.onload=()=>{
-    const r=x.response;
-    if(x.status===200&&r&&r.path){
-      $('upBar').style.width='100%';
-      const destNote=r.course&&r.lecture_no?`data/${r.course}/${r.lecture_no}/${r.saved_name||r.name}`:r.name;
-      $('upText').textContent=`已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
-      $('mediaPath').value=r.path;
-      loadCourseDirs(r.course||course);
-      toast(`已保存到 data/${r.course||course}/${r.lecture_no||''}`);
-    }else{
-      const msg=(r&&r.error)||('HTTP '+x.status);
-      $('upText').textContent='上传失败：'+msg;
-      toast('上传失败：'+msg,false);
-    }
-  };
-  x.onerror=()=>{ $('upText').textContent='上传失败：网络中断'; toast('上传失败：网络中断',false) };
-  x.onabort=()=>{ $('upRow').style.display='none'; toast('已取消上传',false) };
-  x.addEventListener('loadend',()=>{ if(upXHR===x) upXHR=null });
-  const fd=new FormData();
-  fd.append('file',file,file.name);
-  x.send(fd);
+  upBatchAborted=false;
+  uploadSingleFile(file, course).then(r=>{
+    const tag=r.lecture_tag||r.lecture_no||'';
+    const destNote=r.course&&tag?`data/${r.course}/${tag}/${r.saved_name||r.name}`:r.name;
+    $('upText').textContent=`已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
+    $('mediaPath').value=r.path;
+    loadCourseDirs(r.course||course);
+    toast(`已保存到 data/${r.course||course}/${tag}`);
+  }).catch(e=>{
+    if(String(e.message)==='已取消'){ $('upRow').style.display='none'; toast('已取消上传',false); }
+    else { $('upText').textContent='上传失败：'+e.message; toast('上传失败：'+e.message,false); }
+  });
 }
-function uploadFileChunked(file, course=''){
+function uploadFileChunked(file, course='', batchPrefix=''){
   const chunkSize=16*1024*1024, total=file.size;
   const uid=('u'+Date.now()+Math.random().toString(16).slice(2)).replace(/[^A-Za-z0-9_-]/g,'').slice(0,40);
   const t0=Date.now();
   $('upRow').style.display='block'; $('upBar').style.width='0%';
-  $('upText').textContent=`上传中：${file.name}${course?' → data/'+course+'/':''}（${fmtSize(total)}）`;
+  $('upText').textContent=`${batchPrefix}上传中：${file.name}${course?' → data/'+course+'/':''}（${fmtSize(total)}）`;
   let offset=0, aborted=false;
   function put(start){
     return new Promise((resolve,reject)=>{
@@ -327,7 +342,7 @@ function uploadFileChunked(file, course=''){
         const done=start+(e.loaded||0), pct=Math.round(done/total*100);
         const el=(Date.now()-t0)/1000, sp=el>0?done/el:0, remain=sp>0?(total-done)/sp:0;
         $('upBar').style.width=pct+'%';
-        $('upText').textContent=`上传中 ${pct}% · ${fmtSize(done)}/${fmtSize(total)} · ${fmtSize(sp)}/s${remain?' · 剩余约 '+fmtRemain(remain):''}`;
+        $('upText').textContent=`${batchPrefix}上传中 ${pct}% · ${fmtSize(done)}/${fmtSize(total)} · ${fmtSize(sp)}/s${remain?' · 剩余约 '+fmtRemain(remain):''}`;
       };
       x.onload=()=>{
         const r=x.response||{};
@@ -341,39 +356,105 @@ function uploadFileChunked(file, course=''){
       x.send(file.slice(start, Math.min(total,start+chunkSize)));
     });
   }
-  (async()=>{
-    while(offset < total && !aborted){
+  return (async()=>{
+    while(offset < total && !aborted && !upBatchAborted){
       let r=null, err=null;
-      for(let n=0;n<3 && !aborted;n++){
+      for(let n=0;n<3 && !aborted && !upBatchAborted;n++){
         try{ r=await put(offset); err=null; break }
         catch(e){ err=e; if(String(e.message)==='已取消') break; await new Promise(z=>setTimeout(z,800*(n+1))) }
       }
-      if(aborted) return;
+      if(aborted || upBatchAborted) throw new Error('已取消');
       if(!r) throw err||new Error('上传失败');
       if(typeof r.offset==='number') offset=r.offset;
       if(r.complete){
         $('upBar').style.width='100%';
-        const destNote=r.course&&r.lecture_no?`data/${r.course}/${r.lecture_no}/${r.saved_name||r.name}`:r.name;
-        $('upText').textContent=`已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
-        $('mediaPath').value=r.path;
-        loadCourseDirs(r.course||course);
-        toast(`已保存到 data/${r.course||course}/${r.lecture_no||''}`);
-        return;
+        return r;
       }
     }
-  })().catch(e=>{
-    if(String(e.message)==='已取消'){ $('upRow').style.display='none'; toast('已取消上传',false); }
-    else { $('upText').textContent='上传失败：'+e.message; toast('上传失败：'+e.message,false); }
-  });
+    throw new Error('已取消');
+  })();
+}
+async function createJobForPath(p, course){
+  const audio=$('mode').value==='audio';
+  return api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({path:p,mode:'notes',backend:$('backend').value,
+                         input_source:audio?'audio':undefined,
+                         course:course||selectedCourseName(),
+                         summarize:!audio&&$('alsoSum').checked,
+                         language:$('lang').value,style:$('style').value,
+                         extra_request:$('extraReq').value.trim()})});
+}
+async function uploadFiles(fileList){
+  const files=Array.from(fileList||[]);
+  if(!files.length) return;
+  if(files.length===1){ uploadFile(files[0]); return; }
+  if(upXHR || upBatchRunning) return toast('已有上传在进行中',false);
+  const course=selectedCourseName();
+  if(!course){
+    toast('请先选择已有课程，或输入要新建的课程名（中/英文）',false);
+    $('newCourseName')?.focus();
+    return;
+  }
+  if($('backend').value==='api' && SYS && !SYS.notes_api){
+    toast('请先配置讲义 API',false);
+    await openSettings();
+    return;
+  }
+  const bad=files.filter(f=>!upMediaOk(f.name));
+  const valid=files.filter(f=>upMediaOk(f.name))
+    .sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true,sensitivity:'base'}));
+  if(bad.length) toast(`已跳过 ${bad.length} 个不支持的文件`,false);
+  if(!valid.length) return;
+
+  upBatchRunning=true;
+  upBatchAborted=false;
+  let queued=0, failed=0, firstJobId=null;
+  try{
+    for(let i=0;i<valid.length;i++){
+      if(upBatchAborted) break;
+      const f=valid[i];
+      const prefix=`[${i+1}/${valid.length}] `;
+      try{
+        const r=await uploadSingleFile(f, course, prefix);
+        if(upBatchAborted) break;
+        $('upText').textContent=`${prefix}上传完成，正在加入队列：${f.name}`;
+        const jr=await createJobForPath(r.path, r.course||course);
+        queued++;
+        if(!firstJobId && jr && jr.job && jr.job.id) firstJobId=jr.job.id;
+        loadCourseDirs(r.course||course);
+        await refreshJobs();
+        if(!CUR && firstJobId) selectJob(firstJobId);
+      }catch(e){
+        if(String(e.message)==='已取消' || upBatchAborted) break;
+        failed++;
+        toast(`${prefix}${f.name} 失败：${e.message}`,false);
+      }
+    }
+    if(upBatchAborted){
+      $('upRow').style.display='none';
+      toast(queued?`已取消剩余上传（已入队 ${queued} 个任务）`:'已取消批量上传',false);
+    }else{
+      $('upBar').style.width='100%';
+      const msg=failed
+        ?`批量完成：已入队 ${queued}/${valid.length} 个任务（失败 ${failed} 个）`
+        :`批量完成：已顺序上传并入队 ${queued} 个任务`;
+      $('upText').textContent=msg;
+      toast(msg, failed===0);
+      if(firstJobId && !CUR) selectJob(firstJobId);
+    }
+  }finally{
+    upBatchRunning=false;
+    upBatchAborted=false;
+  }
 }
 
 function setupUpload(){
   const z=$('dropZone'), fi=$('fileInput');
   z.addEventListener('click',()=>pickLocalFile());
-  fi.addEventListener('change',e=>{ const f=e.target.files[0]; if(f) uploadFile(f); e.target.value=''; });
+  fi.addEventListener('change',e=>{ if(e.target.files&&e.target.files.length) uploadFiles(e.target.files); e.target.value=''; });
   ['dragenter','dragover'].forEach(ev=>z.addEventListener(ev,e=>{e.preventDefault();z.classList.add('drag')}));
   ['dragleave','drop'].forEach(ev=>z.addEventListener(ev,e=>{e.preventDefault();z.classList.remove('drag')}));
-  z.addEventListener('drop',e=>{ const f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0]; if(f) uploadFile(f) });
+  z.addEventListener('drop',e=>{ if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files) });
   // 拖拽没对准上传区时，别让浏览器直接打开本地文件
   ['dragover','drop'].forEach(ev=>window.addEventListener(ev,e=>e.preventDefault()));
   $('btnUpCancel').addEventListener('click',cancelUpload);
@@ -430,14 +511,7 @@ async function startJob(){
       await openSettings();
       return;
     }
-    const audio=$('mode').value==='audio';
-    const r=await api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({path:p,mode:'notes',backend:$('backend').value,
-                           input_source:audio?'audio':undefined,
-                           course:selectedCourseName(),
-                           summarize:!audio&&$('alsoSum').checked,
-                           language:$('lang').value,style:$('style').value,
-                           extra_request:$('extraReq').value.trim()})});
+    const r=await createJobForPath(p, selectedCourseName());
     toast('任务已创建'); $('mediaPath').value=''; $('extraReq').value='';
     loadCourseDirs();
     await refreshJobs(); selectJob(r.job.id);

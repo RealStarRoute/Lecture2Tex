@@ -57,21 +57,21 @@
           <input id="newCourseName" class="grow" placeholder="输入自定义课程名（中/英文，如：高等代数）" oninput="updateCourseHint()" style="min-width:190px">
           <button type="button" onclick="openMergeCourse()" title="把一个课程目录的讲次顺序合并到另一个课程">🔀 合并课程</button>
         </div>
-        <div class="hint" id="courseSaveHint" style="margin-top:4px">上传后视频、中间产物与 PDF 将统一保存到 data/&lt;课程名&gt;/1/，讲次自动递增编号；浏览选择已在 data/ 内的视频将原地运行不重复拷贝。</div>
+        <div class="hint" id="courseSaveHint" style="margin-top:4px">上传后视频、中间产物与 PDF 将统一保存到 data/&lt;课程名&gt;/YYYY-MM-DD/（同日自动顺延 _2、_3）；浏览选择已在 data/ 内的视频将原地运行不重复拷贝。</div>
       </div>
-      <div id="dropZone" class="dropzone" title="点击选择本机的音视频文件">
-        <div>📤 <b>拖拽音视频文件到此处</b>，或点击选择</div>
-        <div class="hint">上传到服务器后自动填入下方路径 · mp4 / mkv / ts / mov / mp3 等</div>
+      <div id="dropZone" class="dropzone" title="点击选择一个或多个本机音视频文件">
+        <div>📤 <b>拖拽一个或多个音视频文件到此处</b>，或点击选择</div>
+        <div class="hint">单文件上传后填入路径；多文件顺序上传并自动批量入队生成 · mp4 / mkv / ts / mov / mp3 等</div>
       </div>
-      <input type="file" id="fileInput" hidden
+      <input type="file" id="fileInput" hidden multiple
              accept=".mp4,.mkv,.ts,.flv,.avi,.mov,.wmv,.webm,.m4v,.mpg,.mpeg,.3gp,.rmvb,.rm,.vob,.m2ts,.mts,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma">
       <div class="progwrap" id="upRow" style="display:none">
         <div class="progbar"><i id="upBar"></i></div>
-        <div class="stageinfo"><span id="upText"></span><button id="btnUpCancel" style="padding:1px 10px;font-size:12px">取消</button></div>
+        <div class="stageinfo" style="gap:8px;align-items:center"><span id="upText" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><button id="btnUpCancel" style="padding:2px 10px;font-size:12px;white-space:nowrap;flex-shrink:0">取消</button></div>
       </div>
       <label>或填写音视频文件路径</label>
       <div class="row">
-        <input id="mediaPath" class="grow" placeholder="data/课程名/1/1.ts" spellcheck="false">
+        <input id="mediaPath" class="grow" placeholder="data/课程名/2026-12-10/2026-12-10.mp4" spellcheck="false">
         <button onclick="openBrowser()">浏览</button>
       </div>
       <div class="formgrid">

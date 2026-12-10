@@ -172,8 +172,18 @@ def data_root() -> Path:
 
 
 def runtime_dir() -> Path:
-    """所有运行期状态数据（队列/用量/账号库、输出、上传、缓存）统一放在 data/.lecture2tex/。"""
+    """所有运行期状态数据（输出、上传、缓存、阅读进度）统一放在 data/.lecture2tex/。"""
     return data_root() / ".lecture2tex"
+
+
+def db_dir() -> Path:
+    """SQLite 数据库目录：本地盘直接放 data/.lecture2tex/；Windows 经 \\\\wsl.localhost 访问 9P 时
+    SQLite 无法加文件锁，自动落到本地用户目录并由 data/.lecture2tex/.epoch 同步清空状态。
+    """
+    rdir = runtime_dir()
+    if str(rdir).startswith("\\\\"):
+        return Path.home() / "lecture2tex-webui"
+    return rdir
 
 
 def outputs_dir(cfg: dict) -> Path:

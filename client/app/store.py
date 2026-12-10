@@ -85,17 +85,60 @@ CREATE TABLE IF NOT EXISTS job_events (
   payload_json TEXT NOT NULL,
   created_at   REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_events_job ON job_events(job_id, id);
 """
 
 
 def db_path() -> Path:
-    """队列数据库路径：统一放在 data/.lecture2tex/queue.sqlite3，`WEBUI_QUEUE_DB` 可覆盖。"""
+    """队列数据库路径：本地盘放 data/.lecture2tex/queue.sqlite3（UNC 路径自动退回本地盘），`WEBUI_QUEUE_DB` 可覆盖。"""
     env = os.environ.get("WEBUI_QUEUE_DB", "").strip()
     if env:
         return Path(env)
     from . import config as cfgmod
-    return cfgmod.runtime_dir() / "queue.sqlite3"
+    return cfgmod.db_dir() / "queue.sqlite3"
+
+
+def _sync_data_epoch(conn: sqlite3.Connection) -> None:
+    """绑定 data/.lecture2tex/.epoch：清空 data/ 后自动清掉过期的任务队列记录。"""
+    if os.environ.get("WEBUI_QUEUE_DB", "").strip():
+        return
+    try:
+        from . import config as cfgmod
+        epoch_file = cfgmod.runtime_dir() / ".epoch"
+        if epoch_file.is_file():
+            disk_epoch = epoch_file.read_text(encoding="utf-8").strip()
+        else:
+            disk_epoch = ""
+        row = conn.execute("SELECT v FROM meta WHERE k='data_epoch'").fetchone()
+        db_epoch = row[0] if row else ""
+        if not disk_epoch:
+            disk_epoch = uuid.uuid4().hex
+            epoch_file.parent.mkdir(parents=True, exist_ok=True)
+            epoch_file.write_text(disk_epoch, encoding="utf-8")
+            if db_epoch != disk_epoch:
+                conn.executescript(
+                    "DELETE FROM job_events; DELETE FROM job_stages; DELETE FROM jobs; DELETE FROM uploads;"
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES('data_epoch', ?)",
+                    (disk_epoch,),
+                )
+                conn.commit()
+        elif db_epoch != disk_epoch:
+            conn.executescript(
+                "DELETE FROM job_events; DELETE FROM job_stages; DELETE FROM jobs; DELETE FROM uploads;"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(k, v) VALUES('data_epoch', ?)",
+                (disk_epoch,),
+            )
+            conn.commit()
+    except OSError:
+        pass
 
 
 def connect(path: Path | str | None = None) -> sqlite3.Connection:
@@ -103,17 +146,16 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    if str(p).startswith("\\\\"):
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
         conn.execute("PRAGMA journal_mode=DELETE")
-    else:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError:
-            conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(_SCHEMA)
+    if path is None:
+        _sync_data_epoch(conn)
     return conn
 
 

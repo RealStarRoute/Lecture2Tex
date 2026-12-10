@@ -10,7 +10,7 @@ from http.cookies import SimpleCookie
 
 from . import config as _cfgmod
 
-DB = _cfgmod.runtime_dir() / "auth.sqlite3"
+DB = _cfgmod.db_dir() / "auth.sqlite3"
 TTL = 604800
 
 def connect():

@@ -185,7 +185,7 @@ def db_path() -> Path:
     if qdb:
         return Path(qdb).expanduser().parent / "usage.sqlite3"
     from . import config as cfgmod
-    return cfgmod.runtime_dir() / "usage.sqlite3"
+    return cfgmod.db_dir() / "usage.sqlite3"
 
 
 def connect() -> sqlite3.Connection:
