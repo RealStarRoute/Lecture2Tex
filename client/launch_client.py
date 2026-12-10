@@ -20,7 +20,14 @@ from urllib.request import ProxyHandler, Request, build_opener
 CLIENT = Path(__file__).resolve().parent
 REPO = CLIENT.parent
 EXPECTED_API_REV = 5
-PKU_HOME_URL = "https://course.pku.edu.cn/"
+PKU_HOME_URL = "https://course.pku.edu.cn/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"
+_PKU_BOOT_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:#faf8f5;
+font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#8c1d24}
+.box{text-align:center}.t{font-size:20px;font-weight:700;letter-spacing:1px}
+.s{margin-top:8px;font-size:13px;color:#6b7280}
+</style></head><body><div class="box"><div class="t">记学 × 北大教学网</div>
+<div class="s">正在载入 PKU-Art 增强内核并直达个人课程页…</div></div></body></html>"""
 OPENER = build_opener(ProxyHandler({}))
 
 
@@ -425,14 +432,35 @@ def main(argv: list[str] | None = None) -> int:
             if not shutil.which("ffmpeg", path=env.get("PATH")):
                 print("缺少 FFmpeg。阅读原生 MP4/PDF 可用，抽取音频/拉取 HLS 视频流需要安装 FFmpeg。", file=sys.stderr)
 
-            start_url = (base + page) if (args.classic or args.page) else PKU_HOME_URL
-            title = "记学 · 学习工作台" if (args.classic or args.page) else "记学 × 北大教学网"
+            use_classic = bool(args.classic or args.page)
             actions = DesktopActions(base=base)
-            actions._window = webview.create_window(
-                title, start_url, js_api=actions,
-                width=1400, height=880, min_size=(960, 640),
-            )
-            _attach_pku_injector(actions._window, base, include_art=True)
+            if use_classic:
+                actions._window = webview.create_window(
+                    "记学 · 学习工作台", base + page, js_api=actions,
+                    width=1400, height=880, min_size=(960, 640),
+                )
+                _attach_pku_injector(actions._window, base, include_art=True)
+            else:
+                # 先用 5ms 本地启动页初始化 CoreWebView2 并注册 document-start 脚本，再立刻直跳已登录课程首页，
+                # 彻底跳过旧版登录欢迎页的漫长等待与老界面闪烁。
+                actions._window = webview.create_window(
+                    "记学 × 北大教学网", html=_PKU_BOOT_HTML, js_api=actions,
+                    width=1400, height=880, min_size=(960, 640),
+                )
+                _attach_pku_injector(actions._window, base, include_art=True)
+                booted = {"done": False}
+
+                def _boot_to_pku():
+                    if booted["done"]:
+                        return
+                    booted["done"] = True
+                    time.sleep(0.18)
+                    try:
+                        actions._window.load_url(PKU_HOME_URL)
+                    except Exception:
+                        pass
+
+                actions._window.events.loaded += lambda: threading.Thread(target=_boot_to_pku, daemon=True).start()
             profile_dir = runtime / "webview_profile"
             profile_dir.mkdir(parents=True, exist_ok=True)
             webview.start(private_mode=False, storage_path=str(profile_dir))
