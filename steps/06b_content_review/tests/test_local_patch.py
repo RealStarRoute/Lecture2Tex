@@ -1210,6 +1210,52 @@ class DelimitedAndSubstringPatchTest(unittest.TestCase):
             expected_line = self.LONG_LINE[:pos] + rep + self.LONG_LINE[pos + len(q):]
             self.assertEqual(new_raw.decode("utf-8").split("\n")[2], expected_line)
 
+    def test_center_adjustbox_scanned_as_single_atomic_unit(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "notes.tex"
+            src = (
+                "\\documentclass{ctexart}\n"
+                "\\begin{document}\n"
+                "\\begin{center}\n"
+                "\\adjustbox{max width=\\linewidth}{$\\displaystyle\n"
+                "\\sum_{i=1}^n a_i b_i \\leq 1\n"
+                "$}\n"
+                "\\end{center}\n"
+                "\\end{document}\n"
+            )
+            p.write_text(src, encoding="utf-8")
+            scan = CR.scan_notes(p)
+            self.assertEqual(scan["units"], [{"start": 3, "end": 7}])
+
+    def test_self_balanced_patch_on_unclosed_slice_rejected_by_full_doc_balance(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "notes.tex"
+            src = (
+                "\\documentclass{ctexart}\n"
+                "\\begin{document}\n"
+                "\\begin{quote}\n"
+                "第一句有错 $1+1=3$。\n"
+                "\\end{quote}\n"
+                "\\end{document}\n"
+            )
+            p.write_text(src, encoding="utf-8")
+            scan = CR.scan_notes(p)
+            orig = "\n".join(scan["lines"][2:4])  # L3-L4: 含 \begin{quote} 但不含 L5 \end{quote}
+            cand = {
+                "start": 3, "end": 4, "quote": orig,
+                "errors": [0], "kind": "paragraph",
+                "context_before": [], "context_after": [],
+            }
+            # 若模型在替换段末尾自行补了 \end{quote}，局部自配平但会导致整篇出现重复 \end{quote}
+            with self.assertRaises(LP.PatchError) as ctx:
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 4,
+                    "quote": orig,
+                    "replacement": "\\begin{quote}\n第一句已改 $1+1=2$。\n\\end{quote}",
+                    "why": "self-closed outer env",
+                })
+            self.assertIn("整篇配平失败", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

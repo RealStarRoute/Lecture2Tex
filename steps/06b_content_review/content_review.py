@@ -100,7 +100,7 @@ MAX_PENDING = 200
 _DISPLAY_OPEN = re.compile(r"\\begin\{(equation\*?|align\*?|gather\*?|flalign\*?|"
                            r"multline\*?|eqnarray\*?|displaymath|math|array|cases|"
                            r"matrix|pmatrix|bmatrix|vmatrix|Vmatrix|smallmatrix|"
-                           r"split|aligned|gathered)\}")
+                           r"split|aligned|gathered|center)\}")
 #: 写稿端 ``fit_width`` 的产物：``\adjustbox{max width=\linewidth}{$\displaystyle
 #: …$}``。**独立行开启**、以 ``$}`` 收尾，中间常含 ``\begin{aligned}`` 等环境；
 #: 真实讲义里大量出现，必须整块当原子单元，不能按行切开。

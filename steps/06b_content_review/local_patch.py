@@ -691,22 +691,22 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
         raise PatchError("replacement 长度异常（%d 字符，原文 %d）"
                          % (len(replacement), len(original)))
     bal_rep = _balanced(replacement)
-    if bal_rep:
-        # 若切窗刚好贴在外层环境边界（如 enumerate 的 \end{enumerate}），
-        # 原文切片自身同样存在该边界不配对；改为校验替换后整篇文档是否配平。
-        bal_orig = _balanced(original)
-        if bal_orig and set(bal_rep) <= set(bal_orig):
-            patched_lines = (
-                list(scan["lines"][:start - 1])
-                + replacement.rstrip("\n").split("\n")
-                + list(scan["lines"][end:])
-            )
-            full_after = _balanced("\n".join(patched_lines))
-            full_before = _balanced("\n".join(scan["lines"]))
-            if not (set(full_after) - set(full_before)):
-                bal_rep = []
-        for why in bal_rep:
-            raise PatchError("replacement 结构不完整：%s" % why)
+    bal_orig = _balanced(original)
+    if bal_rep or bal_orig:
+        # 若切窗贴在外层环境边界（如 enumerate / center），无论局部是否自配平，
+        # 都必须校验拼接后的整篇文档配平，防止局部自补 \end{...} 导致整篇出现重复闭合。
+        patched_lines = (
+            list(scan["lines"][:start - 1])
+            + replacement.rstrip("\n").split("\n")
+            + list(scan["lines"][end:])
+        )
+        full_after = _balanced("\n".join(patched_lines))
+        full_before = _balanced("\n".join(scan["lines"]))
+        new_full_errs = [w for w in full_after if w not in set(full_before)]
+        if new_full_errs:
+            raise PatchError("replacement 结构不完整（整篇配平失败）：%s" % new_full_errs[0])
+        if bal_rep and not (bal_orig and set(bal_rep) <= set(bal_orig)):
+            raise PatchError("replacement 结构不完整：%s" % bal_rep[0])
     # 替换文本不能把只读上下文**搬进来**（否则等于悄悄扩大改动范围）。
     # 只查「范围原文里没有、且具有语义内容」的上下文行，跳过短通用行与纯结构定界行。
     own = {_ws(x) for x in original.split("\n")}
