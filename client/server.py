@@ -661,6 +661,14 @@ class Handler(BaseHTTPRequestHandler):
             o = urllib.parse.urlparse(origin)
             return _local_host(o.hostname or "") and \
                 o.port == self.server.server_address[1]
+        # 仅放行顶层 HTML 页面的 GET 导航（例如内置教学网页面点击「联动阅读 / 记学工作台」跳转）；
+        # 所有 /api/* 与 POST 请求依然严格执行同源校验。
+        if (self.command == "GET"
+                and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                and self.headers.get("Sec-Fetch-Dest") == "document"):
+            p = self.path.split("?", 1)[0]
+            if p in ("/", "/index.html", "/reader.html", "/pku_course.html", "/login"):
+                return True
         return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
 
     def _is_upload(self) -> bool:
