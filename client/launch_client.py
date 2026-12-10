@@ -89,11 +89,28 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
 
 def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
     bridge_js, art_js = _load_pku_scripts(base)
+    art_wrapped = (
+        "function __l2tRunArt(){\n"
+        "  if (window.__L2T_PKU_ART_RAN__) return;\n"
+        "  if (!document.head && !document.documentElement) return;\n"
+        "  window.__L2T_PKU_ART_RAN__ = true;\n"
+        "  try {\n" + art_js + "\n  } catch (e) { console.error('[L2T Art]', e); }\n"
+        "}\n"
+        "if (document.head || document.documentElement) { __l2tRunArt(); }\n"
+        "else {\n"
+        "  var __o = new MutationObserver(function(){\n"
+        "    if (document.head || document.documentElement) { __o.disconnect(); __l2tRunArt(); }\n"
+        "  });\n"
+        "  __o.observe(document, { childList: true, subtree: true });\n"
+        "  document.addEventListener('DOMContentLoaded', function(){ __o.disconnect(); __l2tRunArt(); }, { once: true });\n"
+        "}\n"
+    ) if (include_art and art_js) else ""
+
     combined_doc_start = (
         "(function(){\n"
         "  if (!location.hostname || !location.hostname.endsWith('pku.edu.cn')) return;\n"
-        + bridge_js + "\n"
-        + (art_js if include_art else "")
+        "  try {\n" + bridge_js + "\n  } catch (e) { console.error('[L2T Bridge]', e); }\n"
+        + art_wrapped
         + "\n})();"
     )
     registered = {"done": False}
@@ -117,7 +134,6 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
                 except Exception:
                     pass
 
-            # 必须用非阻塞 BeginInvoke，绝不能在后台线程调同步 Invoke（会与 WinForms UI 线程 GIL 死锁）
             if getattr(wv, "InvokeRequired", False):
                 wv.BeginInvoke(Action(_do_add))
             else:
@@ -127,10 +143,7 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
             return False
 
     def _on_loaded():
-        was_registered = registered["done"]
         _try_register_doc_start()
-        if was_registered:
-            return
         try:
             url = win.get_current_url() or ""
         except Exception:
@@ -139,12 +152,14 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
         if not host.endswith("pku.edu.cn"):
             return
         try:
-            already = win.evaluate_js("Boolean(window.__L2T_PKU_BRIDGE_LOADED__)")
-            if already:
-                return
-            win.evaluate_js(bridge_js)
+            # 若 document-start 已成功执行，此处仅做极轻量的布尔检查（<1ms），不重复发送大脚本
+            has_bridge = win.evaluate_js("Boolean(window.__L2T_PKU_BRIDGE_LOADED__)")
+            if not has_bridge:
+                win.evaluate_js(bridge_js)
             if include_art and art_js:
-                win.evaluate_js(art_js)
+                has_art = win.evaluate_js("Boolean(window.__L2T_PKU_ART_RAN__)")
+                if not has_art:
+                    win.evaluate_js(art_wrapped)
         except Exception:
             pass
 

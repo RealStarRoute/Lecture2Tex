@@ -153,12 +153,25 @@
 
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
 
-  // 在 document-start 阶段立刻隐藏旧版课堂实录表格，彻底消除闪烁
+  // 在 document-start 阶段尽早隐藏旧版课堂实录表格，彻底消除闪烁（安全处理 documentElement 尚未创建的时机）
   if (/videoList\.action/i.test(HREF)) {
-    const preHide = document.createElement('style');
-    preHide.id = 'l2tPreHide';
-    preHide.textContent = '#containerdiv,#listContainer,#pageTitleDiv{display:none!important}';
-    (document.head || document.documentElement).appendChild(preHide);
+    const injectPreHide = () => {
+      if (document.getElementById('l2tPreHide')) return true;
+      const root = document.head || document.documentElement;
+      if (!root) return false;
+      const preHide = document.createElement('style');
+      preHide.id = 'l2tPreHide';
+      preHide.textContent = '#containerdiv,#listContainer,#pageTitleDiv{display:none!important}';
+      root.appendChild(preHide);
+      return true;
+    };
+    if (!injectPreHide()) {
+      const obs = new MutationObserver(() => {
+        if (injectPreHide()) obs.disconnect();
+      });
+      obs.observe(document, { childList: true, subtree: true });
+      document.addEventListener('DOMContentLoaded', () => { obs.disconnect(); injectPreHide(); }, { once: true });
+    }
   }
 
   // ======================== 3. 顶部「记学工作台」胶囊 ========================
