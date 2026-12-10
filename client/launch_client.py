@@ -104,25 +104,29 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
         try:
             native = getattr(win, "native", None)
             wv = getattr(native, "webview", None) if native is not None else None
-            core = getattr(wv, "CoreWebView2", None) if wv is not None else None
-            if core is None:
+            if wv is None:
                 return False
             from System import Action  # type: ignore
 
             def _do_add():
-                core.AddScriptToExecuteOnDocumentCreatedAsync(combined_doc_start)
+                try:
+                    core = getattr(wv, "CoreWebView2", None)
+                    if core is not None and not registered["done"]:
+                        core.AddScriptToExecuteOnDocumentCreatedAsync(combined_doc_start)
+                        registered["done"] = True
+                except Exception:
+                    pass
 
+            # 必须用非阻塞 BeginInvoke，绝不能在后台线程调同步 Invoke（会与 WinForms UI 线程 GIL 死锁）
             if getattr(wv, "InvokeRequired", False):
-                wv.Invoke(Action(_do_add))
+                wv.BeginInvoke(Action(_do_add))
             else:
                 _do_add()
-            registered["done"] = True
-            return True
+            return registered["done"]
         except Exception:
             return False
 
     def _on_loaded():
-        # 优先注册 Edge WebView2 document-start 持久脚本：后续每次跳转在首帧绘制前执行，零闪烁、零延迟
         was_registered = registered["done"]
         _try_register_doc_start()
         if was_registered:
@@ -135,7 +139,6 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
         if not host.endswith("pku.edu.cn"):
             return
         try:
-            # 仅对首次加载（注册完成前那一次）兜底注入一次；若已在 document-start 注入则直接跳过
             already = win.evaluate_js("Boolean(window.__L2T_PKU_BRIDGE_LOADED__)")
             if already:
                 return
@@ -146,15 +149,6 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
             pass
 
     win.events.loaded += _on_loaded
-
-    # 启动后尽快在后台轮询注册 document-start（不等首次页面完全加载完）
-    def _early_reg():
-        for _ in range(40):
-            if _try_register_doc_start():
-                break
-            time.sleep(0.1)
-
-    threading.Thread(target=_early_reg, daemon=True).start()
 
 
 class DesktopActions:
