@@ -200,10 +200,31 @@
       #l2tCapsuleBar{position:fixed;top:12px;right:156px;z-index:99990;display:flex;align-items:center;gap:6px;
         background:#fff;border:1px solid #d6d2cc;border-radius:999px;padding:4px 10px;box-shadow:0 4px 14px rgba(0,0,0,.08);
         font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;font-size:12.5px}
-      #l2tCapsuleBar a{text-decoration:none;color:#333;padding:4px 9px;border-radius:999px;cursor:pointer;font-weight:600;font-size:12px}
-      #l2tCapsuleBar a:hover{background:#f7f1ee;color:#8c1d24}
+      #l2tCapsuleBar a,#l2tCapsuleBar button{text-decoration:none;border:none;background:transparent;color:#333;padding:4px 9px;border-radius:999px;cursor:pointer;font-weight:600;font-size:12px}
+      #l2tCapsuleBar a:hover,#l2tCapsuleBar button:hover{background:#f7f1ee;color:#8c1d24}
       #l2tCapsuleBar a.l2t-brand{background:#8c1d24;color:#fff!important}
       #l2tCapsuleBar a.l2t-brand:hover{background:#a3252c;color:#fff!important}
+      .l2t-modal-mask{position:fixed;inset:0;background:rgba(15,20,30,.45);z-index:99995;display:flex;align-items:center;justify-content:center;padding:20px;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+      .l2t-modal-mask[hidden]{display:none}
+      .l2t-modal{background:#fff;color:#1f2329;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.24);width:min(880px,94vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden}
+      .l2t-modal.narrow{width:min(620px,94vw)}
+      .l2t-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid #e5e2dc;background:#faf8f5}
+      .l2t-modal-head strong{font-size:16px;color:#8c1d24}
+      .l2t-modal-body{padding:16px 18px;overflow:auto;flex:1;font-size:13px}
+      .l2t-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid #e5e2dc;background:#faf8f5}
+      .l2t-stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:14px}
+      .l2t-stat{background:#faf8f5;border:1px solid #e5e2dc;border-radius:10px;padding:12px}
+      .l2t-stat b{display:block;font-size:20px;color:#8c1d24;margin-bottom:4px}
+      .l2t-stat span{font-size:11.5px;color:#6b7280}
+      .l2t-tbl{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
+      .l2t-tbl th,.l2t-tbl td{padding:6px 8px;border-bottom:1px solid #eee;text-align:left}
+      .l2t-tbl th{color:#6b7280;font-weight:600;background:#faf8f5}
+      .l2t-tbl td.num{text-align:right;font-family:monospace}
+      .l2t-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+      .l2t-form-grid .full{grid-column:1 / -1}
+      .l2t-field label{display:block;font-size:12px;color:#4b5563;margin-bottom:4px;font-weight:600}
+      .l2t-field input{width:100%;padding:7px 10px;border:1px solid #d6d2cc;border-radius:8px;font-size:13px;box-sizing:border-box;background:#fff;color:#1f2329}
+      .l2t-field input:focus{border-color:#8c1d24;outline:none}
 
       #l2tCoursePanel{clear:both!important;display:block!important;width:100%!important;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#1f2329;padding:8px 0 32px}
       #l2tCoursePanel *{box-sizing:border-box;float:none!important}
@@ -254,14 +275,160 @@
 
     const bar = document.createElement('div');
     bar.id = 'l2tCapsuleBar';
-    const ret = encodeURIComponent(location.href);
     bar.innerHTML = `
       <a class="l2t-brand" href="${LOCAL_BASE}/index.html#/courses">记学 · 全部讲义</a>
       <a href="${LOCAL_BASE}/index.html#/workspace">🎬 本地加工</a>
-      <a href="${LOCAL_BASE}/index.html#/usage">📊 用量</a>
-      <a href="${LOCAL_BASE}/index.html#/workspace?settings=1&return_url=${ret}">⚙ 设置</a>
+      <button type="button" id="l2tOpenUsageBtn">📊 用量</button>
+      <button type="button" id="l2tOpenSettingsBtn">⚙ 设置</button>
     `;
     document.body.appendChild(bar);
+
+    // 独立浮窗容器（用量看板 & 设置，完全不依赖记学工作台页面）
+    const mask = document.createElement('div');
+    mask.id = 'l2tFloatModalMask';
+    mask.className = 'l2t-modal-mask';
+    mask.hidden = true;
+    document.body.appendChild(mask);
+
+    const closeModal = () => { mask.hidden = true; mask.innerHTML = ''; };
+    mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+
+    const fmtYuan = (v) => {
+      const n = Number(v) || 0;
+      if (n === 0) return '¥0.00';
+      return n < 0.01 ? '¥' + n.toFixed(4) : '¥' + n.toFixed(2);
+    };
+    const fmtTok = (p, c) => {
+      const t = (Number(p) || 0) + (Number(c) || 0);
+      if (t >= 1e6) return (t / 1e6).toFixed(2) + 'M tok';
+      if (t >= 1e3) return (t / 1e3).toFixed(1) + 'k tok';
+      return t + ' tok';
+    };
+
+    async function openUsageModal(days = '30') {
+      mask.hidden = false;
+      mask.innerHTML = `<div class="l2t-modal">
+        <div class="l2t-modal-head">
+          <strong>📊 API 用量看板</strong>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="l2tUsageDays" style="padding:4px 8px;border:1px solid #d6d2cc;border-radius:6px;font-size:12px">
+              <option value="7" ${days === '7' ? 'selected' : ''}>最近 7 天</option>
+              <option value="30" ${days === '30' ? 'selected' : ''}>最近 30 天</option>
+              <option value="90" ${days === '90' ? 'selected' : ''}>最近 90 天</option>
+              <option value="all" ${days === 'all' ? 'selected' : ''}>全部</option>
+            </select>
+            <button type="button" class="l2t-btn" id="l2tModalClose">✕ 关闭</button>
+          </div>
+        </div>
+        <div class="l2t-modal-body" id="l2tUsageBody">正在加载用量统计…</div>
+      </div>`;
+      mask.querySelector('#l2tModalClose').onclick = closeModal;
+      mask.querySelector('#l2tUsageDays').onchange = (e) => openUsageModal(e.target.value);
+
+      const api = await waitPyApi(4000);
+      const ov = api ? await api.pku_get_usage(days) : { error: '桥接未就绪' };
+      const body = mask.querySelector('#l2tUsageBody');
+      if (!ov || ov.error) {
+        body.innerHTML = `<div style="color:#b91c1c">加载失败：${esc(ov?.error || '未知错误')}</div>`;
+        return;
+      }
+      const cards = ov.summary_cards || {};
+      const mkCard = (label, it) => `<div class="l2t-stat"><b>${fmtYuan(it?.cost_cny)}</b><span>${esc(label)} · ${(it?.ok || 0).toLocaleString()} 次 · ${fmtTok(it?.prompt_tokens, it?.completion_tokens)}</span></div>`;
+      const stages = (ov.by_stage || []).map(s =>
+        `<tr><td>${esc(s.stage)}</td><td class="num">${s.requests}</td><td class="num">${fmtTok(s.prompt_tokens, s.completion_tokens)}</td><td class="num"><b>${fmtYuan(s.cost_cny)}</b></td></tr>`
+      ).join('');
+      const videos = (ov.videos || []).slice(0, 12).map(v =>
+        `<tr><td>${esc(v.job)}</td><td class="num">${v.requests}</td><td class="num">${fmtTok(v.prompt_tokens, v.completion_tokens)}</td><td class="num"><b>${fmtYuan(v.cost_cny)}</b></td></tr>`
+      ).join('');
+      const recent = (ov.recent || []).slice(0, 12).map(r =>
+        `<tr><td>${esc(String(r.iso || '').slice(5, 16))}</td><td>${esc(r.job || '')}</td><td>${esc(r.stage || '')}</td><td>${esc(r.model || '')}</td><td class="num">${fmtYuan(r.cost_cny)}</td></tr>`
+      ).join('');
+
+      body.innerHTML = `
+        <div class="l2t-stat-grid">
+          ${mkCard('累计合计', cards.all_time || ov.totals)}
+          ${mkCard('本月费用', cards.month)}
+          ${mkCard('本周费用', cards.week)}
+          ${mkCard('今日费用', cards.today)}
+        </div>
+        ${stages ? `<h4 style="margin:10px 0 4px;color:#8c1d24">各阶段费用</h4><table class="l2t-tbl"><thead><tr><th>阶段</th><th class="num">次数</th><th class="num">Token</th><th class="num">费用</th></tr></thead><tbody>${stages}</tbody></table>` : ''}
+        ${videos ? `<h4 style="margin:14px 0 4px;color:#8c1d24">各视频 / 任务费用（Top 12）</h4><table class="l2t-tbl"><thead><tr><th>任务</th><th class="num">次数</th><th class="num">Token</th><th class="num">费用</th></tr></thead><tbody>${videos}</tbody></table>` : ''}
+        ${recent ? `<h4 style="margin:14px 0 4px;color:#8c1d24">最近调用</h4><table class="l2t-tbl"><thead><tr><th>时间</th><th>任务</th><th>阶段</th><th>模型</th><th class="num">费用</th></tr></thead><tbody>${recent}</tbody></table>` : ''}
+      `;
+    }
+
+    async function openSettingsModal() {
+      mask.hidden = false;
+      mask.innerHTML = `<div class="l2t-modal narrow">
+        <div class="l2t-modal-head"><strong>⚙ API 与模型设置</strong><button type="button" class="l2t-btn" id="l2tModalClose">✕ 关闭</button></div>
+        <div class="l2t-modal-body" id="l2tSetBody">正在读取配置…</div>
+        <div class="l2t-modal-foot">
+          <button type="button" class="l2t-btn" id="l2tTestLlmBtn" style="margin-right:auto">🔍 测试大模型连接</button>
+          <button type="button" class="l2t-btn" id="l2tSetCancel">取消</button>
+          <button type="button" class="l2t-btn primary" id="l2tSetSave">保存配置</button>
+        </div>
+      </div>`;
+      mask.querySelector('#l2tModalClose').onclick = closeModal;
+      mask.querySelector('#l2tSetCancel').onclick = closeModal;
+
+      const api = await waitPyApi(4000);
+      const cfg = api ? await api.pku_get_config() : { error: '桥接未就绪' };
+      const body = mask.querySelector('#l2tSetBody');
+      if (!cfg || cfg.error) {
+        body.innerHTML = `<div style="color:#b91c1c">读取配置失败：${esc(cfg?.error || '未知错误')}</div>`;
+        return;
+      }
+      const llm = cfg.llm || {};
+      const img = cfg.image_api || {};
+      const asr = cfg.asr || {};
+      body.innerHTML = `
+        <div class="l2t-form-grid">
+          <div class="l2t-field full"><label>大模型 API Key（留空或含 **** 表示不修改）</label><input id="fLlmKey" type="password" value="${esc(llm.api_key || '')}" placeholder="sk-..."></div>
+          <div class="l2t-field"><label>模型名称</label><input id="fLlmModel" value="${esc(llm.model || '')}" placeholder="DeepSeek-V4.1-Flash"></div>
+          <div class="l2t-field"><label>接口地址 (Base URL)</label><input id="fLlmBase" value="${esc(llm.base_url || '')}" placeholder="https://.../v1"></div>
+          <div class="l2t-field"><label>输入单价（元/百万 tok，可选）</label><input id="fPriceIn" type="number" step="0.01" value="${esc(llm.price_prompt ?? '')}"></div>
+          <div class="l2t-field"><label>输出单价（元/百万 tok，可选）</label><input id="fPriceOut" type="number" step="0.01" value="${esc(llm.price_completion ?? '')}"></div>
+          <div class="l2t-field full" style="margin-top:6px"><label>手绘图重绘 API Key（可选，留空不修改）</label><input id="fImgKey" type="password" value="${esc(img.api_key || '')}" placeholder="生图 API Key"></div>
+          <div class="l2t-field"><label>生图模型</label><input id="fImgModel" value="${esc(img.model || '')}"></div>
+          <div class="l2t-field"><label>生图 Base URL</label><input id="fImgBase" value="${esc(img.base_url || '')}"></div>
+          <div class="l2t-field full"><label>本地语音识别术语提示词（可选）</label><input id="fAsrPrompt" value="${esc(asr.prompt || '')}" placeholder="高等代数、域、同构…"></div>
+        </div>
+        <div id="l2tTestOut" style="margin-top:10px;font-size:12.5px;color:#4b5563"></div>
+      `;
+
+      mask.querySelector('#l2tSetSave').onclick = async () => {
+        const btn = mask.querySelector('#l2tSetSave');
+        btn.disabled = true; btn.textContent = '保存中…';
+        const res = await api.pku_save_config({
+          llm: {
+            api_key: mask.querySelector('#fLlmKey').value,
+            model: mask.querySelector('#fLlmModel').value.trim(),
+            base_url: mask.querySelector('#fLlmBase').value.trim(),
+            price_prompt: mask.querySelector('#fPriceIn').value,
+            price_completion: mask.querySelector('#fPriceOut').value,
+          },
+          image_api: {
+            api_key: mask.querySelector('#fImgKey').value,
+            model: mask.querySelector('#fImgModel').value.trim(),
+            base_url: mask.querySelector('#fImgBase').value.trim(),
+          },
+          asr: { prompt: mask.querySelector('#fAsrPrompt').value.trim() },
+        });
+        btn.disabled = false; btn.textContent = '保存配置';
+        if (res && !res.error) { showToast('配置已保存'); closeModal(); }
+        else showToast('保存失败：' + (res?.error || '未知错误'));
+      };
+
+      mask.querySelector('#l2tTestLlmBtn').onclick = async () => {
+        const out = mask.querySelector('#l2tTestOut');
+        out.textContent = '⏳ 正在测试大模型连接…';
+        const res = await api.pku_test_llm();
+        out.textContent = res?.ok ? `✅ 连接正常（模型：${res.model || 'OK'}，回复：${res.reply || '正常'}）` : `❌ 连接失败：${res?.error || '未知错误'}`;
+      };
+    }
+
+    document.getElementById('l2tOpenUsageBtn')?.addEventListener('click', () => openUsageModal('30'));
+    document.getElementById('l2tOpenSettingsBtn')?.addEventListener('click', openSettingsModal);
   }
 
   // ======================== 4. 教学网元数据爬虫（全量静默同步） ========================

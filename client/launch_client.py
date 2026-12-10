@@ -239,6 +239,31 @@ class DesktopActions:
         except Exception as exc:
             return {"error": str(exc)}
 
+    def pku_get_usage(self, days="30"):
+        try:
+            qs = f"?days={urllib.parse.quote(str(days), safe='')}" if days else ""
+            return _get_local_json(self._base, f"/api/usage/overview{qs}")
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_get_config(self):
+        try:
+            return _get_local_json(self._base, "/api/config")
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_save_config(self, payload):
+        try:
+            return _post_local_json(self._base, "/api/config", payload or {})
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_test_llm(self):
+        try:
+            return _post_local_json(self._base, "/api/test-llm", {})
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def pku_stream_captured(self, info):
         """接收 onlineroomse 播放器页捕获到的视频流直链与 JWT。"""
         if not isinstance(info, dict):
