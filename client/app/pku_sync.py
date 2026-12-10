@@ -298,14 +298,14 @@ def _scan_local_pku_bindings(
 
 
 def _video_sort_key(v: dict[str, Any], orig_idx: int) -> tuple[int, str, int]:
-    """按时间正序排序键：有日期的按 YYYY-MM-DD HH:MM:SS 升序排在前，无日期的按原表倒序保底。"""
+    """按时间倒序排序键（新课在前）：配合 reverse=True，有日期的按 YYYY-MM-DD HH:MM:SS 降序排在前。"""
     raw_date = str(v.get("date") or "").strip()
     if re.match(r"^\d{4}-\d{2}-\d{2}", raw_date):
-        return (0, raw_date, -orig_idx)
+        return (1, raw_date, -orig_idx)
     extracted = vault.extract_date_from_name(str(v.get("title") or raw_date))
     if extracted:
-        return (0, extracted, -orig_idx)
-    return (1, str(v.get("title") or ""), -orig_idx)
+        return (1, extracted, -orig_idx)
+    return (0, str(v.get("title") or ""), -orig_idx)
 
 
 def build_course_view(
@@ -328,6 +328,7 @@ def build_course_view(
     indexed_videos = sorted(
         enumerate(raw_videos),
         key=lambda pair: _video_sort_key(pair[1], pair[0]),
+        reverse=True,
     )
 
     matched_local_ids: set[str] = set()

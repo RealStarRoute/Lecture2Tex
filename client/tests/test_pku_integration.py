@@ -79,11 +79,11 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertEqual(view["stats"]["announcement_count"], 1)
         self.assertEqual(view["stats"]["assignment_count"], 1)
         self.assertEqual(view["stats"]["material_count"], 1)
-        # 实录按时间正序排列：较早的 v_002 (2026-12-02) 在前，v_001 (2026-12-07) 在后
-        self.assertEqual([v["video_id"] for v in view["videos"]], ["v_002", "v_001"])
-        self.assertIsNone(view["videos"][0]["local_lecture"])
-        self.assertIsNotNone(view["videos"][1]["local_lecture"])
-        self.assertTrue(view["videos"][1]["local_lecture"]["has_pdf"])
+        # 实录按时间倒序排列：最新的 v_001 (2026-12-07) 在前，较早的 v_002 (2026-12-02) 在后
+        self.assertEqual([v["video_id"] for v in view["videos"]], ["v_001", "v_002"])
+        self.assertIsNotNone(view["videos"][0]["local_lecture"])
+        self.assertTrue(view["videos"][0]["local_lecture"]["has_pdf"])
+        self.assertIsNone(view["videos"][1]["local_lecture"])
 
     def test_date_dir_matches_even_when_row_index_shifts(self):
         # 预置日期目录，即使教学网新增实录导致 row_N 索引变化也能通过日期稳定匹配
