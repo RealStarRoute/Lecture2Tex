@@ -59,6 +59,12 @@ def _pick_path(window, folder=False):
     return paths[0] if paths else ""
 
 
+def _get_local_json(base: str, path: str) -> dict:
+    req = Request(base + path, method="GET", headers={"Origin": base})
+    with OPENER.open(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
 def _post_local_json(base: str, path: str, payload: dict) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = Request(
@@ -141,6 +147,41 @@ class DesktopActions:
             return _post_local_json(self._base, f"/api/pku/sync/course/{cid}", payload or {})
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def pku_get_course_view(self, course_id):
+        try:
+            cid = urllib.parse.quote(str(course_id or ""), safe="")
+            return _get_local_json(self._base, f"/api/pku/course/{cid}")
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_get_alerts(self):
+        try:
+            return _get_local_json(self._base, "/api/tools/alerts")
+        except Exception as exc:
+            return {"alerts": {}, "error": str(exc)}
+
+    def pku_build_booklet(self, course_id):
+        try:
+            return _post_local_json(self._base, "/api/tools/booklet", {"course_id": course_id, "save": True})
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_styled_pdf(self, lecture_id, style):
+        try:
+            return _post_local_json(self._base, "/api/tools/styled-pdf", {
+                "lecture_id": lecture_id, "style": style, "save": True,
+            })
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_distill_alerts(self, lecture_id):
+        try:
+            return _post_local_json(self._base, "/api/tools/alerts/distill", {
+                "lecture_id": lecture_id, "force": True,
+            })
+        except Exception as exc:
+            return {"error": str(exc)}
 
     def pku_stream_captured(self, info):
         """接收 onlineroomse 播放器页捕获到的视频流直链与 JWT。"""

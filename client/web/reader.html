@@ -55,7 +55,7 @@
       <button id="tab-boards">板图墙 (<span id="board-count">0</span>)</button>
       <button id="unlink-lecture" hidden>移除关联</button>
       <button id="btn-cache" style="display:none" title="点击清理视频转封装缓存">缓存</button>
-      <button onclick="location.href='/#/courses'">返回工作台</button>
+      <button id="btn-back" onclick="location.href='/#/courses'">返回工作台</button>
     </div>
   </header>
   <main class="reader-main" id="layout">
@@ -77,6 +77,14 @@
       return h > 0 ? `${h}:${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}` : `${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}`;
     };
     const qs = new URLSearchParams(location.search);
+    const returnUrl = qs.get("return_url") || "";
+    if (/^https:\/\/course\.pku\.edu\.cn\//i.test(returnUrl)) {
+      const backBtn = document.getElementById("btn-back");
+      if (backBtn) {
+        backBtn.textContent = "← 返回课堂实录";
+        backBtn.onclick = () => { location.href = returnUrl; };
+      }
+    }
     const jobId = qs.get("job");
     let vaultId = qs.get("vault");
     const player = document.getElementById("player");

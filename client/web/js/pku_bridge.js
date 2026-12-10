@@ -1,9 +1,9 @@
 // Lecture2Tex (记学) × PKU-Art 桌面内置浏览器桥接脚本
-// 运行在 pywebview (Edge WebView2) 注入上下文中：
+// 直接通过 pywebview.api 原生桥接渲染，彻底规避 HTTPS->127.0.0.1 iframe 拦截：
 // 1. 为 PKU-Art 提供 GM_* 兼容层
-// 2. 在教学网右上角注入「记学工作台 / 设置 / 用量」快捷胶囊与抽屉
+// 2. 教学网右上角注入「记学工作台 / 本地加工 / 用量 / 设置」快捷胶囊
 // 3. 登录后静默爬取全部课程元数据（实录列表 / 通知 / 作业 / 课件目录）
-// 4. 在「课堂实录」(videoList.action) 右侧原地接管为记学课程讲义卡片界面
+// 4. 在「课堂实录」(videoList.action) 保留左侧栏，右侧原生 DOM 原地渲染记学课程讲义卡片界面
 // 5. 在 onlineroomse.pku.edu.cn/player 捕获视频流直链与 JWT 供后台下载生成 PDF
 (function () {
   'use strict';
@@ -20,16 +20,12 @@
       try {
         const v = localStorage.getItem('__pku_art_gm_' + key);
         return v === null ? defVal : JSON.parse(v);
-      } catch (_) {
-        return defVal;
-      }
+      } catch (_) { return defVal; }
     };
   }
   if (typeof window.GM_setValue !== 'function') {
     window.GM_setValue = function (key, val) {
-      try {
-        localStorage.setItem('__pku_art_gm_' + key, JSON.stringify(val));
-      } catch (_) {}
+      try { localStorage.setItem('__pku_art_gm_' + key, JSON.stringify(val)); } catch (_) {}
     };
   }
   if (typeof window.GM_addValueChangeListener !== 'function') {
@@ -48,11 +44,16 @@
     };
   }
 
+  function esc(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
   function pyApi() {
     return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null;
   }
 
-  async function waitPyApi(timeoutMs = 5000) {
+  async function waitPyApi(timeoutMs = 6000) {
     const t0 = Date.now();
     while (!pyApi() && Date.now() - t0 < timeoutMs) {
       await new Promise(r => setTimeout(r, 80));
@@ -60,12 +61,28 @@
     return pyApi();
   }
 
+  function showToast(msg) {
+    let el = document.getElementById('l2tBridgeToast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'l2tBridgeToast';
+      el.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:99999;' +
+        'background:#1f2329;color:#fff;padding:10px 18px;border-radius:10px;font-size:13px;' +
+        'box-shadow:0 8px 24px rgba(0,0,0,.22);max-width:80vw;transition:opacity .2s;';
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.opacity = '1';
+    el.style.display = 'block';
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { el.style.opacity = '0'; setTimeout(() => { el.style.display = 'none'; }, 220); }, 3600);
+  }
+
   // ======================== 2. onlineroomse 视频流捕获 ========================
   if (/onlineroomse\.pku\.edu\.cn\/player/i.test(HREF)) {
     const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
     const origSend = XMLHttpRequest.prototype.send;
     const hdrMap = new WeakMap();
-    let captured = null;
 
     XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
       let m = hdrMap.get(this);
@@ -89,7 +106,7 @@
           const streamUrl = typeof first === 'string' ? first : '';
           if (!streamUrl) return;
           const isHls = pb.is_m3u8 === 'yes' || /\.m3u8(?:$|\?)/i.test(streamUrl);
-          captured = {
+          const captured = {
             stream_url: streamUrl,
             jwt: auth,
             is_hls: isHls,
@@ -101,152 +118,144 @@
           if (api && typeof api.pku_stream_captured === 'function') {
             api.pku_stream_captured(captured);
           }
-          injectPlayerGenButton(captured);
+          const tryMount = setInterval(() => {
+            const footer = document.querySelector('.course-info__wrap .course-info__footer');
+            if (!footer || document.getElementById('l2tPlayerGenBtn')) {
+              if (document.getElementById('l2tPlayerGenBtn')) clearInterval(tryMount);
+              return;
+            }
+            clearInterval(tryMount);
+            const btn = document.createElement('button');
+            btn.id = 'l2tPlayerGenBtn';
+            btn.type = 'button';
+            btn.textContent = '⚡ 一键生成讲义 PDF';
+            btn.style.cssText = 'margin-left:10px;padding:6px 14px;border:none;border-radius:8px;background:#8c1d24;color:#fff;font-weight:600;cursor:pointer;font-size:13px;';
+            btn.addEventListener('click', async () => {
+              btn.disabled = true;
+              btn.textContent = '⏳ 已提交后台下载生成…';
+              const a = await waitPyApi(3000);
+              if (a && typeof a.pku_stream_captured === 'function') {
+                await a.pku_stream_captured({ ...captured, trigger_direct: true });
+                showToast('已开始后台下载并生成讲义 PDF');
+              }
+            });
+            footer.appendChild(btn);
+          }, 600);
+          setTimeout(() => clearInterval(tryMount), 15000);
         } catch (err) {
           console.warn('[L2T] stream parse error:', err);
         }
       });
       return origSend.apply(this, arguments);
     };
-
-    function injectPlayerGenButton(info) {
-      const tryMount = setInterval(() => {
-        const footer = document.querySelector('.course-info__wrap .course-info__footer');
-        if (!footer || document.getElementById('l2tPlayerGenBtn')) {
-          if (document.getElementById('l2tPlayerGenBtn')) clearInterval(tryMount);
-          return;
-        }
-        clearInterval(tryMount);
-        const btn = document.createElement('button');
-        btn.id = 'l2tPlayerGenBtn';
-        btn.type = 'button';
-        btn.textContent = '⚡ 一键生成讲义 PDF';
-        btn.style.cssText = 'margin-left:10px;padding:6px 14px;border:none;border-radius:8px;background:#8c1d24;color:#fff;font-weight:600;cursor:pointer;font-size:13px;';
-        btn.addEventListener('click', async () => {
-          btn.disabled = true;
-          btn.textContent = '⏳ 已提交后台下载生成…';
-          const api = await waitPyApi(3000);
-          if (api && typeof api.pku_stream_captured === 'function') {
-            await api.pku_stream_captured({ ...info, trigger_direct: true });
-          }
-        });
-        footer.appendChild(btn);
-      }, 600);
-      setTimeout(() => clearInterval(tryMount), 15000);
-    }
     return;
   }
 
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
 
-  // ======================== 3. 顶部「记学工作台」胶囊 + 滑出抽屉 ========================
+  // ======================== 3. 顶部「记学工作台」胶囊 ========================
   function mountTopCapsule() {
     if (document.getElementById('l2tCapsuleBar')) return;
     const style = document.createElement('style');
+    style.id = 'l2tBridgeStyles';
     style.textContent = `
       #l2tCapsuleBar{position:fixed;top:12px;right:156px;z-index:99990;display:flex;align-items:center;gap:6px;
         background:#fff;border:1px solid #d6d2cc;border-radius:999px;padding:4px 10px;box-shadow:0 4px 14px rgba(0,0,0,.08);
         font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;font-size:12.5px}
-      #l2tCapsuleBar button{border:none;background:transparent;color:#333;padding:4px 9px;border-radius:999px;cursor:pointer;font-weight:600;font-size:12px}
-      #l2tCapsuleBar button:hover{background:#f7f1ee;color:#8c1d24}
-      #l2tCapsuleBar .l2t-brand{background:#8c1d24;color:#fff!important}
-      #l2tCapsuleBar .l2t-brand:hover{background:#a3252c;color:#fff!important}
-      #l2tDrawerMask{position:fixed;inset:0;background:rgba(15,20,30,.36);z-index:99995;display:none}
-      #l2tDrawer{position:fixed;top:0;right:0;width:min(1140px,92vw);height:100vh;background:#faf8f5;
-        box-shadow:-12px 0 36px rgba(0,0,0,.18);z-index:99996;display:none;flex-direction:column}
-      #l2tDrawerHead{display:flex;align-items:center;gap:10px;padding:10px 16px;background:#fff;border-bottom:1px solid #e5e2dc}
-      #l2tDrawerHead strong{color:#8c1d24;font-size:15px}
-      #l2tDrawerHead button{border:1px solid #d6d2cc;background:#fff;border-radius:7px;padding:4px 10px;cursor:pointer;font-size:12.5px}
-      #l2tDrawerHead button:hover{border-color:#8c1d24;color:#8c1d24}
-      #l2tDrawerFrame{flex:1;width:100%;border:none;background:#faf8f5}
+      #l2tCapsuleBar a{text-decoration:none;color:#333;padding:4px 9px;border-radius:999px;cursor:pointer;font-weight:600;font-size:12px}
+      #l2tCapsuleBar a:hover{background:#f7f1ee;color:#8c1d24}
+      #l2tCapsuleBar a.l2t-brand{background:#8c1d24;color:#fff!important}
+      #l2tCapsuleBar a.l2t-brand:hover{background:#a3252c;color:#fff!important}
+
+      #l2tCoursePanel{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#1f2329;padding:8px 0 32px}
+      #l2tCoursePanel *{box-sizing:border-box}
+      .l2t-card{background:#fff;border:1px solid #e5e2dc;border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:0 2px 10px rgba(0,0,0,.04)}
+      .l2t-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+      .l2t-head h2{margin:0;font-size:20px;color:#1f2329;font-weight:700}
+      .l2t-sub{font-size:12.5px;color:#6b7280;margin:4px 0 0}
+      .l2t-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+      .l2t-btn{display:inline-flex;align-items:center;gap:4px;padding:6px 12px;border-radius:8px;border:1px solid #d6d2cc;
+        background:#fff;color:#2b2f36;font-size:12.5px;font-weight:600;cursor:pointer;text-decoration:none;transition:.15s}
+      .l2t-btn:hover{border-color:#8c1d24;color:#8c1d24;background:#fdf8f6}
+      .l2t-btn.primary{background:#8c1d24;border-color:#8c1d24;color:#fff!important}
+      .l2t-btn.primary:hover{background:#a3252c}
+      .l2t-btn:disabled{opacity:.55;cursor:not-allowed}
+      .l2t-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
+      .l2t-lec{border:1px solid #e5e2dc;border-radius:12px;padding:14px 16px;background:#fcfbf9;display:flex;flex-direction:column;gap:10px;transition:.15s}
+      .l2t-lec:hover{border-color:#d1b4b6;box-shadow:0 4px 14px rgba(140,29,36,.06)}
+      .l2t-lec-top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+      .l2t-lec-title{font-size:14.5px;font-weight:700;color:#1f2329;line-height:1.35}
+      .l2t-badges{display:flex;gap:4px;flex-wrap:wrap;flex-shrink:0}
+      .l2t-badge{font-size:11px;padding:2px 7px;border-radius:6px;background:#f0eee9;color:#575d66;font-weight:600}
+      .l2t-badge.ok{background:#e9f7ef;color:#1b7a43}
+      .l2t-badge.busy{background:#fff4e5;color:#b26a00}
+      .l2t-lec-btns{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+      .l2t-dd{position:relative;display:inline-block}
+      .l2t-menu{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:168px;background:#fff;border:1px solid #d6d2cc;
+        border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.14);padding:4px;display:flex;flex-direction:column;gap:2px}
+      .l2t-menu[hidden]{display:none}
+      .l2t-menu button{text-align:left;border:none;background:transparent;padding:7px 10px;border-radius:6px;font-size:12.5px;color:#1f2329;cursor:pointer;white-space:nowrap}
+      .l2t-menu button:hover{background:#f7f1ee;color:#8c1d24}
+      .l2t-prog{margin-top:2px}
+      .l2t-progbar{height:6px;background:#ece9e2;border-radius:3px;overflow:hidden}
+      .l2t-progbar i{display:block;height:100%;background:linear-gradient(90deg,#8c1d24,#d84b4f);transition:width .35s}
+      .l2t-progmeta{display:flex;justify-content:space-between;font-size:11.5px;color:#6b7280;margin-top:4px}
+      .l2t-alerts{border-top:1px dashed #e5e2dc;padding-top:8px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:#4b5563}
+      .l2t-alert-row{display:flex;align-items:baseline;gap:6px;line-height:1.45}
+      .l2t-alert-tag{flex:none;font-size:11px;font-weight:600;padding:1px 6px;border-radius:4px;background:#f0eee9}
+      .l2t-alert-ts{flex:none;font-family:monospace;font-size:11px;color:#8c1d24;text-decoration:none}
+      .l2t-alert-ts:hover{text-decoration:underline}
+      .l2t-meta-drawer{margin-bottom:14px;padding-top:10px;border-top:1px dashed #e5e2dc;display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
+      .l2t-meta-drawer[hidden]{display:none}
+      .l2t-meta-box{background:#faf8f5;border:1px solid #e5e2dc;border-radius:8px;padding:10px 12px;max-height:220px;overflow:auto;font-size:12px}
+      .l2t-meta-box h4{margin:0 0 6px;font-size:12.5px;color:#8c1d24}
+      .l2t-meta-box ul{margin:0;padding-left:16px;color:#4b5563;line-height:1.55}
     `;
     document.head.appendChild(style);
 
     const bar = document.createElement('div');
     bar.id = 'l2tCapsuleBar';
+    const ret = encodeURIComponent(location.href);
     bar.innerHTML = `
-      <button type="button" class="l2t-brand" data-l2t-route="#/courses">记学 · 全部讲义</button>
-      <button type="button" data-l2t-route="#/workspace">🎬 本地加工</button>
-      <button type="button" data-l2t-route="#/usage">📊 用量</button>
-      <button type="button" data-l2t-settings="1">⚙ 设置</button>
+      <a class="l2t-brand" href="${LOCAL_BASE}/index.html#/courses">记学 · 全部讲义</a>
+      <a href="${LOCAL_BASE}/index.html#/workspace">🎬 本地加工</a>
+      <a href="${LOCAL_BASE}/index.html#/usage">📊 用量</a>
+      <a href="${LOCAL_BASE}/index.html#/workspace?settings=1&return_url=${ret}">⚙ 设置</a>
     `;
     document.body.appendChild(bar);
-
-    const mask = document.createElement('div');
-    mask.id = 'l2tDrawerMask';
-    const drawer = document.createElement('div');
-    drawer.id = 'l2tDrawer';
-    drawer.innerHTML = `
-      <div id="l2tDrawerHead">
-        <strong>记学 (Lecture2Tex) 工作台</strong>
-        <button type="button" data-l2t-route="#/courses">📚 全部讲义</button>
-        <button type="button" data-l2t-route="#/cheatsheet">📑 速查卡</button>
-        <button type="button" data-l2t-route="#/exam-map">🔥 真题热力图</button>
-        <button type="button" data-l2t-route="#/workspace">🎬 视频加工</button>
-        <button type="button" data-l2t-route="#/usage">📊 用量看板</button>
-        <button type="button" id="l2tDrawerClose" style="margin-left:auto">✕ 返回教学网</button>
-      </div>
-      <iframe id="l2tDrawerFrame" src="about:blank"></iframe>
-    `;
-    document.body.appendChild(mask);
-    document.body.appendChild(drawer);
-
-    const openDrawer = (hash, openSettings = false) => {
-      mask.style.display = 'block';
-      drawer.style.display = 'flex';
-      const frame = document.getElementById('l2tDrawerFrame');
-      const targetUrl = `${LOCAL_BASE}/index.html${hash || '#/courses'}`;
-      if (frame.src !== targetUrl) frame.src = targetUrl;
-      if (openSettings) {
-        setTimeout(() => {
-          try { frame.contentWindow?.openSettings?.(); } catch (_) {}
-        }, 450);
-      }
-    };
-    const closeDrawer = () => {
-      mask.style.display = 'none';
-      drawer.style.display = 'none';
-    };
-
-    mask.addEventListener('click', closeDrawer);
-    document.getElementById('l2tDrawerClose')?.addEventListener('click', closeDrawer);
-    document.addEventListener('click', (e) => {
-      const rBtn = e.target.closest('[data-l2t-route]');
-      if (rBtn) { e.preventDefault(); openDrawer(rBtn.dataset.l2tRoute, false); return; }
-      const sBtn = e.target.closest('[data-l2t-settings]');
-      if (sBtn) { e.preventDefault(); openDrawer('#/workspace', true); }
-    });
   }
 
   // ======================== 4. 教学网元数据爬虫（全量静默同步） ========================
   function parseCourseIdFromUrl(u) {
-    try {
-      const m = String(u || '').match(/[?&]course_id=([^&]+)/i);
-      return m ? decodeURIComponent(m[1]) : '';
-    } catch (_) {
-      return '';
-    }
+    const s = decodeURIComponent(String(u || ''));
+    // 优先提取标准 Blackboard course key（如 _100708_1）
+    const mKey = s.match(/course_id=(_\d+_\d+)/i) || s.match(/key=(_\d+_\d+)/i) || s.match(/[?&]id=(_\d+_\d+)/i);
+    if (mKey) return mKey[1];
+    const mFallback = s.match(/[?&]course_id=([^&]+)/i);
+    return mFallback ? mFallback[1] : '';
   }
 
-  function absUrl(href) {
-    try { return new URL(href, location.origin).href; } catch (_) { return href || ''; }
+  function absUrl(href, baseHref) {
+    try { return new URL(href, baseHref || location.href).href; } catch (_) { return href || ''; }
   }
 
-  function parseVideoListDoc(doc) {
+  function parseVideoListDoc(doc, baseHref) {
     const videos = [];
     const rows = doc.querySelectorAll('#listContainer_databody > tr, table.inventory tbody > tr');
     rows.forEach((tr, idx) => {
       const cells = Array.from(tr.querySelectorAll('td, th')).map(c => c.textContent.trim().replace(/\s+/g, ' '));
       const a = tr.querySelector('a[href*="playVideo"], a[href*="video"], a');
-      const title = cells[0] || '';
+      const title = (cells[0] || '').replace(/^名称\s*[:：]\s*/, '');
       if (!title || title === '名称') return;
-      const playUrl = a ? absUrl(a.getAttribute('href') || '') : '';
+      const dateStr = (cells[1] || '').replace(/^时间\s*[:：]\s*/, '');
+      const teacher = (cells[2] || '').replace(/^教师\s*[:：]\s*/, '');
+      const playUrl = a ? absUrl(a.getAttribute('href') || '', baseHref) : '';
       const vidMatch = playUrl.match(/(?:videoId|id|sub_id|courseVideoId)=([^&]+)/i);
       videos.push({
         video_id: vidMatch ? vidMatch[1] : `row_${idx}_${title.slice(0, 24)}`,
         title,
-        date: cells[1] || '',
-        teacher: cells[2] || '',
+        date: dateStr,
+        teacher,
         play_url: playUrl,
       });
     });
@@ -264,7 +273,7 @@
     return out;
   }
 
-  function parseMaterialsDoc(doc) {
+  function parseMaterialsDoc(doc, baseHref) {
     const out = [];
     const seen = new Set();
     doc.querySelectorAll('#content_listContainer a[href]').forEach(a => {
@@ -272,7 +281,7 @@
       if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
       const name = a.textContent.trim().replace(/\s+/g, ' ');
       if (!name || name.length > 140) return;
-      const url = absUrl(href);
+      const url = absUrl(href, baseHref);
       if (seen.has(url)) return;
       seen.add(url);
       if (href.includes('/bbcswebdav/') || href.includes('listContent') || /\.(pdf|ppt|pptx|doc|docx|zip|rar|tex)$/i.test(name)) {
@@ -282,13 +291,13 @@
     return out;
   }
 
-  function parseAssignmentsDoc(doc) {
+  function parseAssignmentsDoc(doc, baseHref) {
     const out = [];
     doc.querySelectorAll('#content_listContainer > li').forEach(li => {
       const a = li.querySelector('h3 a[href], .item a[href]');
       const title = (a?.textContent || li.querySelector('h3')?.textContent || '').trim().replace(/\s+/g, ' ');
       if (!title) return;
-      const url = a ? absUrl(a.getAttribute('href') || '') : '';
+      const url = a ? absUrl(a.getAttribute('href') || '', baseHref) : '';
       const txt = li.textContent || '';
       const dueM = txt.match(/(?:截止|到期|Due)[^0-9]{0,6}(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[^\n]{0,12})/i);
       out.push({ title, url, due: dueM ? dueM[1].trim() : '' });
@@ -300,46 +309,42 @@
     const r = await fetch(url, { credentials: 'include' });
     if (!r.ok) return null;
     const html = await r.text();
-    return new DOMParser().parseFromString(html, 'text/html');
+    return { doc: new DOMParser().parseFromString(html, 'text/html'), finalUrl: r.url || url };
   }
 
-  async function syncSingleCourseDeep(cid, rawName, navLinks) {
+  async function syncSingleCourseDeep(cid, rawName, navLinks, onSynced) {
     const api = await waitPyApi(4000);
     if (!api || typeof api.pku_sync_course !== 'function') return;
     const payload = { raw_name: rawName, nav_links: navLinks };
 
-    // 1. 课堂实录
     try {
-      const vDoc = await fetchDoc(`${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cid)}&mode=view`);
-      if (vDoc) {
-        const videos = parseVideoListDoc(vDoc);
+      const vUrl = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cid)}&mode=view`;
+      const got = await fetchDoc(vUrl);
+      if (got) {
+        const videos = parseVideoListDoc(got.doc, got.finalUrl);
         if (videos.length) payload.videos = videos;
       }
     } catch (_) {}
 
-    // 2. 从左侧导航按名称抓取通知 / 作业 / 教参课件
     for (const ln of (navLinks || [])) {
       const t = ln.title || '';
       if (!ln.url) continue;
       try {
         if (/通知|公告/.test(t) && !payload.announcements) {
-          const d = await fetchDoc(ln.url);
-          if (d) payload.announcements = parseAnnouncementsDoc(d);
+          const got = await fetchDoc(ln.url);
+          if (got) payload.announcements = parseAnnouncementsDoc(got.doc);
         } else if (/作业/.test(t) && !payload.assignments) {
-          const d = await fetchDoc(ln.url);
-          if (d) payload.assignments = parseAssignmentsDoc(d);
+          const got = await fetchDoc(ln.url);
+          if (got) payload.assignments = parseAssignmentsDoc(got.doc, got.finalUrl);
         } else if (/教参|课件|讲义|资料|教学内容/.test(t) && !payload.materials) {
-          const d = await fetchDoc(ln.url);
-          if (d) payload.materials = parseMaterialsDoc(d);
+          const got = await fetchDoc(ln.url);
+          if (got) payload.materials = parseMaterialsDoc(got.doc, got.finalUrl);
         }
       } catch (_) {}
     }
 
     await api.pku_sync_course(cid, payload);
-    const frame = document.getElementById('l2tCourseFrame');
-    if (frame?.contentWindow) {
-      frame.contentWindow.postMessage({ type: 'l2t:course_synced', course_id: cid }, '*');
-    }
+    if (typeof onSynced === 'function') onSynced();
   }
 
   async function crawlHomeCourses() {
@@ -348,8 +353,8 @@
     const links = document.querySelectorAll('a[href*="course_id="], a[href*="launcher?type=Course"]');
     const map = new Map();
     links.forEach(a => {
-      const href = absUrl(a.getAttribute('href') || '');
-      const cid = parseCourseIdFromUrl(href) || (href.match(/[?&]id=([^&]+)/i)?.[1] || '');
+      const href = absUrl(a.getAttribute('href') || '', location.href);
+      const cid = parseCourseIdFromUrl(href);
       const name = a.textContent.trim().replace(/\s+/g, ' ');
       if (cid && name && name.length >= 2 && !map.has(cid)) {
         map.set(cid, { pku_course_id: cid, raw_name: name, url: href });
@@ -359,23 +364,22 @@
     if (!list.length) return;
     await api.pku_sync_courses(list);
 
-    // 静默后台逐课增量同步（每个会话只全量跑一次）
     if (sessionStorage.getItem('__l2t_home_crawled__')) return;
     sessionStorage.setItem('__l2t_home_crawled__', '1');
     for (const c of list.slice(0, 16)) {
       try {
-        const cDoc = await fetchDoc(c.url);
-        const navLinks = cDoc ? Array.from(cDoc.querySelectorAll('#courseMenuPalette_contents a[href]')).map(a => ({
+        const got = await fetchDoc(c.url);
+        const navLinks = got ? Array.from(got.doc.querySelectorAll('#courseMenuPalette_contents a[href]')).map(a => ({
           title: a.textContent.trim(),
-          url: absUrl(a.getAttribute('href') || ''),
+          url: absUrl(a.getAttribute('href') || '', got.finalUrl),
         })) : [];
         await syncSingleCourseDeep(c.pku_course_id, c.raw_name, navLinks);
-        await new Promise(r => setTimeout(r, 350));
+        await new Promise(r => setTimeout(r, 300));
       } catch (_) {}
     }
   }
 
-  // ======================== 5. 「课堂实录」右侧原地接管 ========================
+  // ======================== 5. 「课堂实录」右侧原生 DOM 原地接管 ========================
   async function takeoverVideoListPage() {
     if (!/videoList\.action/i.test(HREF)) return;
     const cid = parseCourseIdFromUrl(HREF);
@@ -388,78 +392,311 @@
     ).trim();
     const navLinks = Array.from(document.querySelectorAll('#courseMenuPalette_contents a[href]')).map(a => ({
       title: a.textContent.trim(),
-      url: absUrl(a.getAttribute('href') || ''),
+      url: absUrl(a.getAttribute('href') || '', location.href),
     }));
-    const videos = parseVideoListDoc(document);
+    const videos = parseVideoListDoc(document, location.href);
 
-    const api = await waitPyApi(4000);
-    if (api && typeof api.pku_sync_course === 'function') {
-      await api.pku_sync_course(cid, { raw_name: rawName, videos, nav_links: navLinks });
-    }
+    const api = await waitPyApi(5000);
+    if (!api) return;
+    await api.pku_sync_course(cid, { raw_name: rawName, videos, nav_links: navLinks });
 
-    // 保留左侧栏，原地替换右侧 #containerdiv 为记学课程讲义面板
-    const contentPanel = document.querySelector('#contentPanel') || document.querySelector('#content');
+    const contentPanel = document.querySelector('#content') || document.querySelector('#contentPanel');
     const origContainer = document.querySelector('#containerdiv') || document.querySelector('#listContainer');
-    if (!contentPanel || document.getElementById('l2tCourseFrame')) return;
+    if (!contentPanel || document.getElementById('l2tCoursePanel')) return;
 
     if (origContainer) origContainer.style.display = 'none';
     const titleBar = document.querySelector('#pageTitleDiv');
     if (titleBar) titleBar.style.display = 'none';
 
-    const iframe = document.createElement('iframe');
-    iframe.id = 'l2tCourseFrame';
-    iframe.src = `${LOCAL_BASE}/pku_course.html?course_id=${encodeURIComponent(cid)}`;
-    iframe.style.cssText = 'width:100%;min-height:calc(100vh - 150px);border:none;border-radius:12px;background:transparent;display:block;';
-    contentPanel.appendChild(iframe);
+    const panel = document.createElement('div');
+    panel.id = 'l2tCoursePanel';
+    contentPanel.prepend(panel);
 
-    // 后台继续补齐本课的通知 / 作业 / 课件
-    syncSingleCourseDeep(cid, rawName, navLinks).catch(() => {});
+    const panelState = {
+      view: null,
+      alertsMap: {},
+      capturingIds: new Set(),
+      metaOpen: false,
+      pollTimer: null,
+    };
 
-    // 处理嵌入页面发出的指令
-    window.addEventListener('message', async (e) => {
-      const msg = e.data || {};
-      if (msg.type === 'l2t:toggle_orig_table') {
-        if (origContainer) {
-          const showingOrig = origContainer.style.display !== 'none';
-          origContainer.style.display = showingOrig ? 'none' : '';
-          iframe.style.minHeight = showingOrig ? 'calc(100vh - 150px)' : '420px';
-        }
+    function readerUrl(lid, hasPdf, hasAudioPdf, hasFullPdf, sec) {
+      const tab = hasPdf ? 'pdf' : 'notes';
+      const variant = (hasAudioPdf && !hasFullPdf) ? '&variant=audio' : '';
+      const tParam = sec != null ? `&t=${Math.floor(sec)}` : '';
+      return `${LOCAL_BASE}/reader.html?vault=${encodeURIComponent(lid)}&tab=${tab}${variant}${tParam}&return_url=${encodeURIComponent(location.href)}`;
+    }
+
+    function renderAlerts(lid, alerts) {
+      if (!alerts || !alerts.length) return '';
+      const rows = alerts.slice(0, 3).map(a => {
+        const jump = readerUrl(lid, false, false, true, a.time_sec || 0);
+        return `<div class="l2t-alert-row">
+          <span class="l2t-alert-tag">${esc(a.icon)} ${esc(a.label)}</span>
+          <a class="l2t-alert-ts" href="${esc(jump)}">${esc(a.time_str)}</a>
+          <span>${esc(a.text)}</span>
+        </div>`;
+      }).join('');
+      return `<div class="l2t-alerts">${rows}</div>`;
+    }
+
+    function renderGenCard(title, sub, lec, localCid, playUrl = '') {
+      const rUrl = readerUrl(lec.id, lec.has_pdf, lec.has_audio_pdf, lec.has_full_pdf);
+      const csUrl = `${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}&lecture=${encodeURIComponent(lec.id)}`;
+      const badges = [
+        lec.has_pdf ? `<span class="l2t-badge ok">PDF ${lec.pdf_kb}KB</span>` : '',
+        lec.n_boards ? `<span class="l2t-badge">${lec.n_boards} 板</span>` : '',
+      ].filter(Boolean).join('');
+      return `<article class="l2t-lec" data-lec-card="${esc(lec.id)}">
+        <div class="l2t-lec-top">
+          <div>
+            <div class="l2t-lec-title">${esc(title)}</div>
+            ${sub ? `<div class="l2t-sub">${esc(sub)}</div>` : ''}
+          </div>
+          <div class="l2t-badges">${badges}</div>
+        </div>
+        <div class="l2t-lec-btns">
+          <a class="l2t-btn primary" href="${esc(rUrl)}">📖 联动阅读</a>
+          <div class="l2t-dd">
+            <button type="button" class="l2t-btn" data-exp-toggle="1">⬇ 导出 PDF ▾</button>
+            <div class="l2t-menu" hidden>
+              ${lec.has_pdf ? `<button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="standard">📄 标准阅读版 PDF</button>` : ''}
+              <button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="ipad">✏️ iPad 留白批注版</button>
+              <button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="print">🖨 打印省纸紧凑版</button>
+            </div>
+          </div>
+          <button type="button" class="l2t-btn" data-distill-lec="${esc(lec.id)}">📌 提炼提醒</button>
+          <a class="l2t-btn" href="${esc(csUrl)}">📑 速查卡</a>
+          ${playUrl ? `<a class="l2t-btn" href="${esc(playUrl)}" target="_blank">▶ 原视频</a>` : ''}
+        </div>
+        <div class="l2t-alerts-slot">${renderAlerts(lec.id, panelState.alertsMap[lec.id])}</div>
+      </article>`;
+    }
+
+    function renderVideoCard(v, localCid) {
+      const lec = v.local_lecture;
+      const sub = [v.date, v.teacher].filter(Boolean).join(' · ');
+      if (lec && lec.has_pdf) {
+        return renderGenCard(v.title || lec.title, sub, lec, localCid, v.play_url);
+      }
+      const dl = v.download;
+      const job = v.job;
+      const cap = panelState.capturingIds.has(v.video_id);
+      let busy = false;
+      let progHtml = '';
+      if (cap) {
+        busy = true;
+        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:12%"></i></div><div class="l2t-progmeta"><span>正在解析教学网视频流地址…</span><span>解析中</span></div></div>`;
+      } else if (dl && dl.status === 'downloading') {
+        busy = true;
+        const pct = Math.max(5, Math.round((dl.progress || 0) * 100));
+        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:${pct}%"></i></div><div class="l2t-progmeta"><span>${esc(dl.msg || '正在下载视频…')}</span><span>${pct}%</span></div></div>`;
+      } else if (job && ['queued', 'running'].includes(job.status)) {
+        busy = true;
+        const pct = Math.max(5, Math.round((job.progress || 0) * 100));
+        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:${pct}%"></i></div><div class="l2t-progmeta"><span>${esc(job.pipeline_step || job.stage_label || '生成讲义中…')}</span><span>${pct}%</span></div></div>`;
+      } else if (dl && dl.status === 'enqueued' && (!job || !['done', 'succeeded', 'error', 'failed'].includes(job.status))) {
+        busy = true;
+        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:15%"></i></div><div class="l2t-progmeta"><span>${esc(dl.msg || '已入队等待生成讲义…')}</span><span>排队中</span></div></div>`;
+      } else if ((dl && dl.status === 'error') || (job && ['error', 'failed'].includes(job.status))) {
+        const err = (dl && dl.error) || (job && job.error) || '生成中断';
+        progHtml = `<div class="l2t-alerts" style="color:#b91c1c">⚠ ${esc(err.slice(0, 120))}</div>`;
+      }
+      return `<article class="l2t-lec">
+        <div class="l2t-lec-top">
+          <div>
+            <div class="l2t-lec-title">${esc(v.title)}</div>
+            ${sub ? `<div class="l2t-sub">${esc(sub)}</div>` : ''}
+          </div>
+          <div class="l2t-badges"><span class="l2t-badge ${busy ? 'busy' : ''}">${busy ? '处理中' : '未生成讲义'}</span></div>
+        </div>
+        <div class="l2t-lec-btns">
+          <button type="button" class="l2t-btn primary" ${busy ? 'disabled' : ''}
+            data-gen-vid="${esc(v.video_id)}" data-gen-title="${esc(v.title)}"
+            data-gen-date="${esc(v.date)}" data-gen-teacher="${esc(v.teacher)}"
+            data-gen-play="${esc(v.play_url)}">
+            ${busy ? '⏳ 处理中…' : '🎬 一键生成讲义 PDF'}
+          </button>
+          ${v.play_url ? `<a class="l2t-btn" href="${esc(v.play_url)}" target="_blank">▶ 观看原视频</a>` : ''}
+        </div>
+        ${progHtml}
+      </article>`;
+    }
+
+    async function refreshPanel() {
+      const [view, alRes] = await Promise.all([
+        api.pku_get_course_view(cid),
+        api.pku_get_alerts(),
+      ]);
+      if (!view || view.error) {
+        panel.innerHTML = `<div class="l2t-card">加载课堂实录失败：${esc(view?.error || '未知错误')}</div>`;
         return;
       }
-      if (msg.type === 'l2t:open_url' && msg.url) {
-        window.open(msg.url, '_blank');
+      panelState.view = view;
+      panelState.alertsMap = alRes?.alerts || {};
+      const st = view.stats || {};
+      const localCid = view.local_course_id || view.local_course;
+      const anns = view.announcements || [];
+      const asgns = view.assignments || [];
+      const mats = view.materials || [];
+      const vids = view.videos || [];
+      const extras = view.extra_local_lectures || [];
+
+      panel.innerHTML = `
+        <section class="l2t-card">
+          <div class="l2t-head">
+            <div>
+              <h2>${esc(view.clean_name || view.raw_name || cid)}</h2>
+              <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 已生成讲义 ${st.generated_count || 0} 份 · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
+            </div>
+            <div class="l2t-actions">
+              ${st.generated_count > 0 ? `<button type="button" class="l2t-btn primary" data-bk-course="${esc(localCid)}">📘 整课合订本 PDF</button>` : ''}
+              <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}">📑 一页 A4 速查卡</a>
+              <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/exam-map?course=${encodeURIComponent(localCid)}">🔥 真题热力图</a>
+              <button type="button" class="l2t-btn" data-toggle-meta="1">📋 通知/作业/课件</button>
+              <button type="button" class="l2t-btn" data-toggle-orig="1">原始表格</button>
+            </div>
+          </div>
+          <div class="l2t-meta-drawer" ${panelState.metaOpen ? '' : 'hidden'}>
+            <div class="l2t-meta-box">
+              <h4>📢 课程通知（${anns.length}）</h4>
+              ${anns.length ? `<ul>${anns.slice(0, 12).map(a => `<li><strong>${esc(a.title)}</strong> ${esc(a.date || '')}</li>`).join('')}</ul>` : '<div class="l2t-sub">暂无通知</div>'}
+            </div>
+            <div class="l2t-meta-box">
+              <h4>📝 课程作业（${asgns.length}）</h4>
+              ${asgns.length ? `<ul>${asgns.slice(0, 12).map(a => `<li>${a.url ? `<a href="${esc(a.url)}">${esc(a.title)}</a>` : esc(a.title)} ${esc(a.due || '')}</li>`).join('')}</ul>` : '<div class="l2t-sub">暂无作业</div>'}
+            </div>
+            <div class="l2t-meta-box">
+              <h4>📂 教参课件（${mats.length}）</h4>
+              ${mats.length ? `<ul>${mats.slice(0, 16).map(m => `<li>${m.url ? `<a href="${esc(m.url)}" target="_blank">${esc(m.name)}</a>` : esc(m.name)}</li>`).join('')}</ul>` : '<div class="l2t-sub">暂无课件</div>'}
+            </div>
+          </div>
+          <div class="l2t-grid">
+            ${vids.length ? vids.map(v => renderVideoCard(v, localCid)).join('') : '<div class="l2t-sub">当前课程暂无课堂实录记录</div>'}
+          </div>
+        </section>
+        ${extras.length ? `
+          <section class="l2t-card">
+            <div class="l2t-head">
+              <div>
+                <h2 style="font-size:17px">本课本地已有讲义（${extras.length} 讲）</h2>
+                <p class="l2t-sub">本地目录 <code>data/${esc(view.local_course)}/</code> 中已生成的讲义，可直接联动阅读或导出</p>
+              </div>
+            </div>
+            <div class="l2t-grid">${extras.map(l => renderGenCard(l.title, '', l, localCid)).join('')}</div>
+          </section>` : ''}
+      `;
+
+      const hasActive = panelState.capturingIds.size > 0 || vids.some(v =>
+        (v.download && ['downloading', 'enqueued'].includes(v.download.status)) ||
+        (v.job && ['queued', 'running'].includes(v.job.status))
+      );
+      clearTimeout(panelState.pollTimer);
+      if (hasActive) panelState.pollTimer = setTimeout(refreshPanel, 2500);
+    }
+
+    panel.addEventListener('click', async (e) => {
+      const tgl = e.target.closest('[data-exp-toggle]');
+      if (tgl) {
+        e.preventDefault(); e.stopPropagation();
+        const menu = tgl.closest('.l2t-dd')?.querySelector('.l2t-menu');
+        const open = menu && !menu.hidden;
+        panel.querySelectorAll('.l2t-menu').forEach(m => { m.hidden = true; });
+        if (menu) menu.hidden = open;
         return;
       }
-      if (msg.type === 'l2t:capture_and_generate') {
+      if (!e.target.closest('.l2t-dd')) {
+        panel.querySelectorAll('.l2t-menu').forEach(m => { m.hidden = true; });
+      }
+      if (e.target.closest('[data-toggle-meta]')) {
+        panelState.metaOpen = !panelState.metaOpen;
+        const d = panel.querySelector('.l2t-meta-drawer');
+        if (d) d.hidden = !panelState.metaOpen;
+        return;
+      }
+      if (e.target.closest('[data-toggle-orig]')) {
+        if (origContainer) origContainer.style.display = origContainer.style.display === 'none' ? '' : 'none';
+        return;
+      }
+      const bk = e.target.closest('[data-bk-course]');
+      if (bk) {
+        const orig = bk.textContent;
+        bk.disabled = true; bk.textContent = '⏳ 正在合订 PDF…';
         try {
-          const playUrl = msg.play_url;
-          if (!playUrl) throw new Error('该实录缺少播放链接');
-          // 先拉取 playVideo.action 解析 onlineroomse 播放器地址
+          const res = await api.pku_build_booklet(bk.dataset.bkCourse);
+          if (res.error) throw new Error(res.error);
+          showToast(`已合订 ${res.lectures} 讲（${res.total_pages} 页）到下载目录：${res.filename}`);
+        } catch (err) { showToast('合订失败：' + err.message); }
+        finally { bk.disabled = false; bk.textContent = orig; }
+        return;
+      }
+      const st = e.target.closest('[data-styled-lec]');
+      if (st) {
+        const dd = st.closest('.l2t-dd');
+        const menu = dd?.querySelector('.l2t-menu');
+        if (menu) menu.hidden = true;
+        const btn = dd?.querySelector('[data-exp-toggle]') || st;
+        const orig = btn.textContent;
+        btn.disabled = true; btn.textContent = '⏳ 导出中…';
+        try {
+          const res = await api.pku_styled_pdf(st.dataset.styledLec, st.dataset.styledMode);
+          if (res.error) throw new Error(res.error);
+          showToast(`已导出 ${res.filename} 到下载目录`);
+        } catch (err) { showToast('导出失败：' + err.message); }
+        finally { btn.disabled = false; btn.textContent = orig; }
+        return;
+      }
+      const dl = e.target.closest('[data-distill-lec]');
+      if (dl) {
+        const lid = dl.dataset.distillLec;
+        const orig = dl.textContent;
+        dl.disabled = true; dl.textContent = '⏳ 提炼中…';
+        const slot = dl.closest('.l2t-lec')?.querySelector('.l2t-alerts-slot');
+        if (slot) slot.innerHTML = '<div class="l2t-alerts">⏳ 正在扫描语音并纠错提炼…</div>';
+        try {
+          const res = await api.pku_distill_alerts(lid);
+          if (res.error) throw new Error(res.error);
+          const al = res.alerts || [];
+          panelState.alertsMap[lid] = al;
+          if (slot) slot.innerHTML = al.length ? renderAlerts(lid, al) : '<div class="l2t-alerts">✓ 已扫描本讲语音，未发现明确作业/考试/调课通知。</div>';
+          showToast(al.length ? `已提炼 ${al.length} 条课堂提醒` : '本讲未检测到明确作业/考试提醒');
+        } catch (err) {
+          if (slot) slot.innerHTML = `<div class="l2t-alerts" style="color:#b91c1c">提炼失败：${esc(err.message)}</div>`;
+        } finally { dl.disabled = false; dl.textContent = orig; }
+        return;
+      }
+      const gen = e.target.closest('[data-gen-vid]');
+      if (gen) {
+        const vid = gen.dataset.genVid;
+        const playUrl = gen.dataset.genPlay;
+        panelState.capturingIds.add(vid);
+        refreshPanel();
+        try {
           const html = await (await fetch(playUrl, { credentials: 'include' })).text();
           const m = html.match(/https?:\/\/onlineroomse\.pku\.edu\.cn\/player[^"'<\s]+/i);
           const playerUrl = m ? m[0].replace(/&amp;/g, '&') : playUrl;
-          const a = await waitPyApi(3000);
-          if (!a || typeof a.pku_capture_stream !== 'function') {
-            throw new Error('桌面桥接未就绪');
-          }
-          const res = await a.pku_capture_stream(playerUrl, {
-            pku_course_id: msg.pku_course_id,
-            video_id: msg.video_id,
-            title: msg.title,
-            date: msg.date,
-            teacher: msg.teacher,
+          const res = await api.pku_capture_stream(playerUrl, {
+            pku_course_id: cid,
+            video_id: vid,
+            title: gen.dataset.genTitle || '',
+            date: gen.dataset.genDate || '',
+            teacher: gen.dataset.genTeacher || '',
             play_url: playUrl,
           });
-          if (res && res.ok) {
-            iframe.contentWindow?.postMessage({ type: 'l2t:capture_started', video_id: msg.video_id, msg: res.msg }, '*');
-          } else {
-            iframe.contentWindow?.postMessage({ type: 'l2t:capture_failed', video_id: msg.video_id, error: (res && res.error) || '解析超时' }, '*');
-          }
+          panelState.capturingIds.delete(vid);
+          if (res && res.ok) showToast(res.msg || '已开始后台下载并生成讲义 PDF');
+          else showToast('解析视频流失败：' + ((res && res.error) || '请先点击一次「观看原视频」'));
         } catch (err) {
-          iframe.contentWindow?.postMessage({ type: 'l2t:capture_failed', video_id: msg.video_id, error: String(err.message || err) }, '*');
+          panelState.capturingIds.delete(vid);
+          showToast('解析视频流失败：' + err.message);
         }
+        refreshPanel();
       }
     });
+
+    await refreshPanel();
+    // 后台补全通知 / 作业 / 课件后静默刷新统计
+    syncSingleCourseDeep(cid, rawName, navLinks, refreshPanel).catch(() => {});
   }
 
   function boot() {

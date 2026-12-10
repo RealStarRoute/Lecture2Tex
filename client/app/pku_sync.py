@@ -38,15 +38,28 @@ def clean_course_name(raw_name: str) -> str:
     return s or "北大课程"
 
 
+_COURSE_ALIASES = {
+    "信物": "信息科学中的物理学",
+    "高代": "高等代数",
+    "数分": "数学分析",
+    "高数": "高等数学",
+}
+
+
 def _match_local_course_dir(clean_name: str) -> tuple[str, str]:
-    """若本地 data/ 已有同名或前缀匹配课程目录，优先复用其 course_id 与目录名。"""
+    """若本地 data/ 已有同名、别名或前缀匹配课程目录，优先复用其 course_id 与目录名。"""
     norm_target = re.sub(r"[\s()（）【】\[\]IⅠⅡⅢ上下123]+", "", clean_name).lower()
     existing = vault.list_course_dirs()
     # 1. 精确匹配
     for c in existing:
         if c["name"] == clean_name:
             return c["name"], c["name"]
-    # 2. 去括号/罗马数字后匹配（如「数学分析 (I)」匹配已有「数学分析」）
+    # 2. 常见课程简称别名匹配（如 data/信物 ↔ 信息科学中的物理学（上））
+    for c in existing:
+        alias_full = _COURSE_ALIASES.get(c["name"])
+        if alias_full and alias_full in clean_name:
+            return c["name"], c["name"]
+    # 3. 去括号/罗马数字后匹配（如「数学分析 (I)」匹配已有「数学分析」）
     for c in existing:
         norm_c = re.sub(r"[\s()（）【】\[\]IⅠⅡⅢ上下123]+", "", c["name"]).lower()
         if norm_c and norm_target and (norm_c == norm_target or norm_c in norm_target or norm_target in norm_c):
