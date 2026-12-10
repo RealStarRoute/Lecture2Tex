@@ -12,13 +12,19 @@ try {
   for (const [width,height] of [[1280,720],[800,600],[600,400]]) {
     const html = `<!doctype html><html><head><meta charset="utf-8"><style>
       #content>div,#content>div>div,#content>div>div>div {height:fit-content;min-height:100vh;padding:0}
-      .lb-wrapper {position:absolute;width:650px;top:0;left:25%;background:white}
-      .lb-header,.lb-footer {padding:12px}.lb-content {padding:10px}
+      .lb-wrapper {position:fixed;inset:0;width:100vw;height:100vh;background:transparent}
+      .lb-content.CookieConsent {overflow:auto;height:100vh}
+      #content {width:445px;margin:auto}.privacyPolicyContainer {position:relative}
+      .consent-title,.consent-footer {padding:12px}.consent-message {padding:10px}
       [hidden]{display:none!important}
-    </style></head><body><div id="content">
-    <div class="lb-wrapper" role="dialog" id="privacy"><div class="lb-header">隐私、Cookie 和使用条款</div>
-    <div class="lb-content">${'<p>Blackboard 隐私政策和 Cookie 使用条款。</p>'.repeat(50)}</div>
-    <div class="lb-footer"><button id="confirm" onclick="window.accepted=true">确定</button></div></div></div>
+    </style></head><body><div class="lb-overlay"></div>
+    <div class="lb-wrapper lb-wrapper-absolute" role="dialog" id="nativeShell">
+    <div class="lb-content CookieConsent"><div id="content"><div id="containerdiv" class="container privacyPolicyContainer clearfix">
+    <div role="dialog" aria-labelledby="dialog-consent-title" aria-describedby="dialog-consent-message" id="privacy">
+    <h1 class="consent-title" id="dialog-consent-title">隐私、Cookie 和使用条款</h1>
+    <div class="consent-message" id="dialog-consent-message">${'<p>Blackboard 隐私政策和 Cookie 使用条款。</p>'.repeat(50)}</div>
+    <div class="consent-footer"><button id="confirm" onclick="window.accepted=true">确定</button></div>
+    </div></div></div></div></div>
     <div role="dialog" id="other">普通课程对话框</div>
     <div role="dialog" hidden id="hidden">Privacy Cookie Terms</div>
     <script>window.accepted=false;window.beforeHeight=document.getElementById('privacy').getBoundingClientRect().height;</script>
@@ -30,14 +36,19 @@ try {
     setTimeout(()=>{
       const d=document.getElementById('privacy'), r=d.getBoundingClientRect();
       const b=document.getElementById('confirm').getBoundingClientRect();
-      const c=d.querySelector('.lb-content');
+      const title=document.getElementById('dialog-consent-title').getBoundingClientRect();
+      const c=d.querySelector('.consent-message');
       const result={viewport:[innerWidth,innerHeight],before:beforeHeight,
         fits:r.top>=0&&r.left>=0&&r.bottom<=innerHeight+1&&r.right<=innerWidth+1,
+        centered:Math.abs(r.x+r.width/2-innerWidth/2)<2&&Math.abs(r.y+r.height/2-innerHeight/2)<2,
+        titleFits:title.top>=r.top&&title.bottom<=r.bottom,
         buttonFits:b.top>=r.top&&b.bottom<=r.bottom+1,
         scrolls:c.scrollHeight>c.clientHeight&&getComputedStyle(c).overflowY==='auto',
         untouched:!document.getElementById('other').classList.contains('l2t-privacy-dialog'),
         hiddenUntouched:!document.getElementById('hidden').classList.contains('l2t-privacy-dialog'),
+        shellUntouched:!document.getElementById('nativeShell').classList.contains('l2t-privacy-dialog'),
         late:late.classList.contains('l2t-privacy-dialog'),
+        managed:document.querySelectorAll('#nativeShell.l2t-privacy-dialog, #privacy.l2t-privacy-dialog').length,
         styles:document.querySelectorAll('#l2t-privacy-dialog-style').length,accepted:window.accepted};
       const out=document.createElement('pre');out.id='result';out.textContent=JSON.stringify(result);document.body.appendChild(out);
     },100);
@@ -50,7 +61,8 @@ try {
     const match=r.stdout.match(/<pre id="result">([^<]+)<\/pre>/);assert.ok(match,'No browser result: '+r.stderr);
     const data=JSON.parse(match[1]);
     assert.ok(data.before>data.viewport[1],'Fixture must reproduce overflowing dialog');
-    for(const name of ['fits','buttonFits','scrolls','untouched','hiddenUntouched','late']) assert.equal(data[name],true,JSON.stringify(data));
+    for(const name of ['fits','centered','titleFits','buttonFits','scrolls','untouched','hiddenUntouched','shellUntouched','late']) assert.equal(data[name],true,JSON.stringify(data));
+    assert.equal(data.managed,1,'Nested native dialog must be laid out only once');
     assert.equal(data.styles,1,'Repeated injection must be idempotent');
     assert.equal(data.accepted,false,'Must never auto-accept terms');
     console.log('PASS',width,height,JSON.stringify(data));

@@ -24,12 +24,15 @@
       min-height:0!important; height:auto!important;
       box-sizing:border-box!important;
     }
+    body .${marker} .consent-message,
     body .${marker} .lb-content,
     body .${marker} .ui-dialog-content {
       flex:1 1 auto!important; min-height:0!important;
       max-height:calc(100vh - 180px)!important;
       overflow:auto!important; padding:8px!important;
     }
+    body .${marker} .consent-title,
+    body .${marker} .consent-footer,
     body .${marker} .lb-header,
     body .${marker} .lb-footer,
     body .${marker} .ui-dialog-titlebar,
@@ -46,7 +49,14 @@
       style.id = 'l2t-privacy-dialog-style'; style.textContent = css;
       (document.head || document.documentElement).appendChild(style);
     }
-    for (const dialog of document.querySelectorAll('.lb-wrapper, .ui-dialog, [role="dialog"]')) {
+    // The Blackboard lightbox shell is a full-screen layer, not the consent card.
+    // Its CookieConsent content embeds another #content/#containerdiv tree.
+    // Center only the innermost semantic dialog, never its full-screen ancestors.
+    for (const dialog of document.querySelectorAll('[role="dialog"], .ui-dialog')) {
+      if (dialog.querySelector('[role="dialog"]')) {
+        dialog.classList.remove(marker);
+        continue;
+      }
       if (dialog.classList.contains(marker) || !dialog.getClientRects().length) continue;
       const text = dialog.textContent || '';
       if (/(隐私|privacy)/i.test(text) && /cookie/i.test(text) && /(条款|terms)/i.test(text)) {
