@@ -732,7 +732,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/login" and method == "GET":
             return self._file(WEB_DIR / "login.html")
         if not username and not path.startswith("/assets/"):
-            if path in ("/", "/index.html", "/reader.html") and method == "GET":
+            if path in ("/", "/index.html", "/reader.html", "/pku_course.html") and method == "GET":
                 self.send_response(302)
                 self.send_header("Location", "/login")
                 self.send_header("Content-Length", "0")
@@ -748,6 +748,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._file(WEB_DIR / "index.html")
         if method == "GET" and path == "/reader.html":
             return self._file(WEB_DIR / "reader.html")
+        if method == "GET" and path == "/pku_course.html":
+            return self._file(WEB_DIR / "pku_course.html")
 
         if method == "GET" and path.startswith("/assets/"):
             rel = path[len("/assets/"):]

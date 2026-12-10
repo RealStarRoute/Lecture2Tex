@@ -1,0 +1,199 @@
+# -*- coding: utf-8 -*-
+"""北大教学网课堂实录流下载器（MP4 直下 / HLS m3u8 无损转封装）+ 自动入队生成讲义。"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from . import config as cfgmod
+from . import pku_sync, transcribe, vault
+
+_LOCK = threading.Lock()
+# 内存中的下载任务状态：key = f"{pku_course_id}:{video_id}"
+_TASKS: dict[str, dict[str, Any]] = {}
+
+
+def get_downloads_snapshot() -> dict[str, dict[str, Any]]:
+    with _LOCK:
+        return {k: dict(v) for k, v in _TASKS.items()}
+
+
+def _update_task(key: str, **fields: Any) -> dict[str, Any]:
+    with _LOCK:
+        cur = _TASKS.setdefault(key, {"key": key, "status": "queued", "progress": 0.0, "msg": ""})
+        cur.update(fields)
+        cur["updated_at"] = round(time.time(), 1)
+        return dict(cur)
+
+
+def _allocate_lecture_dir(course_name: str, video_id: str) -> tuple[Path, int]:
+    """为课程分配讲次目录：若已绑定过该 video_id 则复用，否则按 1,2,3... 顺延分配。"""
+    cdir = vault.vault_root() / course_name
+    cdir.mkdir(parents=True, exist_ok=True)
+    max_no = 0
+    for child in sorted(cdir.iterdir()):
+        if not child.is_dir() or not child.name.isdigit():
+            continue
+        no = int(child.name)
+        max_no = max(max_no, no)
+        meta_p = child / "pku_meta.json"
+        if meta_p.is_file():
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
+                if str(m.get("video_id") or "") == video_id:
+                    return child, no
+            except Exception:
+                pass
+    next_no = max_no + 1
+    ldir = cdir / str(next_no)
+    ldir.mkdir(parents=True, exist_ok=True)
+    return ldir, next_no
+
+
+def _download_mp4(url: str, dest: Path, jwt: str, key: str) -> None:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Referer": "https://onlineroomse.pku.edu.cn/",
+    }
+    if jwt:
+        headers["Authorization"] = f"Bearer {jwt}"
+    tmp = dest.with_suffix(".mp4.part")
+    with requests.get(url, headers=headers, stream=True, timeout=(20, 60)) as resp:
+        resp.raise_for_status()
+        total = int(resp.headers.get("Content-Length") or "0")
+        got = 0
+        last_report = 0.0
+        with tmp.open("wb") as f:
+            for chunk in resp.iter_content(chunk_size=512 * 1024):
+                if not chunk:
+                    continue
+                f.write(chunk)
+                got += len(chunk)
+                now = time.time()
+                if now - last_report >= 0.4:
+                    pct = min(0.99, got / total) if total > 0 else 0.35
+                    mb = got / (1024 * 1024)
+                    tot_mb = total / (1024 * 1024) if total > 0 else 0
+                    msg = f"正在下载教学网视频 {mb:.1f} / {tot_mb:.1f} MB" if tot_mb else f"正在下载教学网视频 {mb:.1f} MB"
+                    _update_task(key, status="downloading", progress=round(pct, 3), msg=msg)
+                    last_report = now
+    if dest.exists():
+        dest.unlink()
+    tmp.replace(dest)
+
+
+def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
+    ffmpeg = transcribe._find_ffmpeg()
+    if not (Path(ffmpeg).is_file() or shutil.which(ffmpeg)):
+        raise RuntimeError("未找到 ffmpeg，无法下载 HLS (.m3u8) 课堂实录")
+    tmp = dest.with_suffix(".part.mp4")
+    hdr = "Referer: https://onlineroomse.pku.edu.cn/\r\n"
+    if jwt:
+        hdr += f"Authorization: Bearer {jwt}\r\n"
+    cmd = [
+        ffmpeg, "-nostdin", "-y", "-v", "warning",
+        "-headers", hdr,
+        "-i", url,
+        "-c", "copy", "-bsf:a", "aac_adtstoasc",
+        str(tmp),
+    ]
+    _update_task(key, status="downloading", progress=0.25, msg="正在用 FFmpeg 无损拉取 HLS 课堂实录…")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    _, stderr = proc.communicate(timeout=1800)
+    if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 1024:
+        raise RuntimeError(f"FFmpeg 拉流失败：{(stderr or '')[-300:]}")
+    if dest.exists():
+        dest.unlink()
+    tmp.replace(dest)
+
+
+def start_stream_download_and_enqueue(
+    *,
+    pku_course_id: str,
+    video_id: str,
+    title: str,
+    date: str,
+    teacher: str,
+    play_url: str,
+    stream_url: str,
+    jwt: str,
+    is_hls: bool,
+    enqueue_fn,
+) -> dict[str, Any]:
+    """后台下载教学网视频流到 data/<课程名>/<讲次>/ 并自动调用 enqueue_fn 入队生成讲义。"""
+    key = f"{pku_course_id}:{video_id}"
+    with _LOCK:
+        prev = _TASKS.get(key)
+        if prev and prev.get("status") in ("downloading", "enqueued"):
+            return dict(prev)
+
+    rec = pku_sync.load_course_record(pku_course_id)
+    course_name = rec.get("local_course") or pku_sync.clean_course_name(rec.get("raw_name") or pku_course_id)
+    ldir, lec_no = _allocate_lecture_dir(course_name, video_id)
+    video_path = ldir / f"{lec_no}.mp4"
+    vault_lid = f"{course_name}__{lec_no}"
+
+    # 写入绑定元数据
+    (ldir / "pku_meta.json").write_text(
+        json.dumps({
+            "pku_course_id": pku_course_id,
+            "video_id": video_id,
+            "title": title,
+            "date": date,
+            "teacher": teacher,
+            "play_url": play_url,
+            "lecture_no": lec_no,
+            "synced_at": round(time.time(), 1),
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    pku_sync.bind_video_to_lecture(pku_course_id, video_id, vault_lid)
+
+    state = _update_task(
+        key,
+        status="downloading",
+        progress=0.05,
+        msg="准备下载教学网课堂实录…",
+        vault_lecture_id=vault_lid,
+        video_path=str(video_path),
+        job_id="",
+        error="",
+    )
+
+    def _worker():
+        try:
+            # 若本地已有完整视频文件（>1MB）直接复用，避免重复下载
+            if not (video_path.is_file() and video_path.stat().st_size > 1024 * 1024):
+                if is_hls or re.search(r"\.m3u8(?:$|\?)", stream_url, re.I):
+                    _download_hls_ffmpeg(stream_url, video_path, jwt, key)
+                else:
+                    _download_mp4(stream_url, video_path, jwt, key)
+            _update_task(key, status="enqueued", progress=1.0, msg="视频已就绪，已加入讲义生成队列")
+            job_id = enqueue_fn(
+                media_path=cfgmod.project_reference(video_path),
+                title=f"{course_name} · 第 {lec_no} 讲" + (f"（{title}）" if title else ""),
+                category=course_name,
+            )
+            pku_sync.bind_video_to_lecture(pku_course_id, video_id, vault_lid, job_id=job_id)
+            _update_task(key, status="enqueued", progress=1.0, job_id=job_id, msg="正在生成讲义 PDF…")
+        except Exception as exc:
+            _update_task(key, status="error", error=str(exc), msg=f"下载失败：{exc}")
+
+    t = threading.Thread(target=_worker, name=f"pku-dl-{video_id[:8]}", daemon=True)
+    t.start()
+    return state

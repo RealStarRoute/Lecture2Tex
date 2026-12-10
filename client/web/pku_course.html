@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>课堂实录 · 记学</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/styles.css">
+<style>
+  body{margin:0;padding:14px 18px 28px;background:var(--bg);min-height:100vh}
+  .pku-wrap{max-width:1240px;margin:0 auto}
+  .pku-subbar{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--card);border:1px solid var(--line);border-radius:10px 10px 0 0;border-bottom:none}
+  .pku-subframe{width:100%;height:calc(100vh - 86px);border:1px solid var(--line);border-radius:0 0 10px 10px;background:#fff;display:block}
+  .pku-meta-drawer{margin-top:12px;border-top:1px dashed var(--line);padding-top:10px}
+  .pku-meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+  .pku-meta-box{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;max-height:240px;overflow:auto}
+  .pku-meta-box h4{margin:0 0 6px;font-size:12.5px;color:var(--acc)}
+  .pku-meta-box ul{margin:0;padding-left:16px;font-size:12px;color:var(--fg2);line-height:1.55}
+  .pku-meta-box li{margin-bottom:4px}
+  .lec-prog{margin-top:8px}
+  .lec-prog .progbar{height:6px;background:var(--bg3);border-radius:3px;overflow:hidden}
+  .lec-prog .progbar i{display:block;height:100%;background:linear-gradient(90deg,#9e1c20,#d84b4f);transition:width .35s}
+  .lec-prog .sub{display:flex;justify-content:space-between;font-size:11.5px;margin-top:4px;color:var(--fg2)}
+</style>
+</head>
+<body>
+<div class="pku-wrap" id="mainView">
+  <section class="card course-group-card">
+    <div class="course-group-head">
+      <div>
+        <h3 id="pkuCourseTitle">正在加载课堂实录…</h3>
+        <p class="sub" id="pkuCourseStats">正在同步北大教学网实录与本地讲义库…</p>
+      </div>
+      <div class="course-group-actions">
+        <button type="button" class="primary" id="btnBooklet" hidden>📘 整课合订本 PDF</button>
+        <button type="button" id="btnCheatsheet">📑 一页 A4 速查卡</button>
+        <button type="button" id="btnExamMap">🔥 真题热力图</button>
+        <button type="button" id="btnMetaToggle">📋 通知 / 作业 / 课件</button>
+        <button type="button" id="btnOrigTable" title="临时切换查看教学网原始表格">原始表格</button>
+      </div>
+    </div>
+    <div id="pkuMetaDrawer" class="pku-meta-drawer" hidden></div>
+    <div id="pkuVideoGrid" class="lec-grid" style="margin-top:12px"><div class="ro-loading">加载中…</div></div>
+  </section>
+
+  <section class="card course-group-card" id="extraLocalCard" hidden>
+    <div class="course-group-head">
+      <div>
+        <h3>本课其余本地已生成讲义</h3>
+        <p class="sub">之前已在本地生成的同课程讲义，均可直接联动阅读或导出</p>
+      </div>
+    </div>
+    <div id="extraLocalGrid" class="lec-grid" style="margin-top:12px"></div>
+  </section>
+</div>
+
+<div class="pku-wrap" id="subViewWrap" hidden>
+  <div class="pku-subbar">
+    <button type="button" class="primary" id="btnSubBack">← 返回课堂实录</button>
+    <strong id="subViewTitle" style="font-size:14px"></strong>
+    <span class="sub" style="margin-left:auto">记学 · 嵌入式视图</span>
+  </div>
+  <iframe id="subViewFrame" class="pku-subframe"></iframe>
+</div>
+
+<div class="toast" id="toast"></div>
+<script type="module" src="/assets/js/pku_course.js"></script>
+</body>
+</html>

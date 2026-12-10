@@ -45,6 +45,7 @@ echo "=== client ==="
 (cd client && "$PY" -m unittest \
   tests.test_auth \
   tests.test_integration \
+  tests.test_pku_integration \
   tests.test_queue \
   tests.test_reader \
   tests.test_readonly \

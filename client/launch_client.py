@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""启动本地工作台和任务 Worker，关闭窗口时停止本次启动的进程。"""
+"""启动本地工作台和任务 Worker，内置 Edge WebView2 浏览 PKU-Art 增强版北大教学网。"""
 from __future__ import annotations
 
 import argparse
@@ -12,12 +12,15 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
-from urllib.request import ProxyHandler, build_opener
+import urllib.parse
+from urllib.request import ProxyHandler, Request, build_opener
 
 CLIENT = Path(__file__).resolve().parent
 REPO = CLIENT.parent
 EXPECTED_API_REV = 5
+PKU_HOME_URL = "https://course.pku.edu.cn/"
 OPENER = build_opener(ProxyHandler({}))
 
 
@@ -56,9 +59,63 @@ def _pick_path(window, folder=False):
     return paths[0] if paths else ""
 
 
+def _post_local_json(base: str, path: str, payload: dict) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = Request(
+        base + path,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json", "Origin": base},
+    )
+    with OPENER.open(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def _load_pku_scripts(base: str) -> tuple[str, str]:
+    bridge_path = CLIENT / "web" / "js" / "pku_bridge.js"
+    art_path = CLIENT / "web" / "vendor" / "pku_art.user.js"
+    bridge_js = f"window.__L2T_LOCAL_BASE__ = {json.dumps(base)};\n"
+    if bridge_path.is_file():
+        bridge_js += bridge_path.read_text(encoding="utf-8", errors="replace")
+    art_js = art_path.read_text(encoding="utf-8", errors="replace") if art_path.is_file() else ""
+    return bridge_js, art_js
+
+
+def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
+    bridge_js, art_js = _load_pku_scripts(base)
+
+    def _on_loaded():
+        try:
+            url = win.get_current_url() or ""
+        except Exception:
+            return
+        host = urllib.parse.urlparse(url).hostname or ""
+        if not host.endswith("pku.edu.cn"):
+            return
+        try:
+            win.evaluate_js(bridge_js)
+        except Exception:
+            pass
+        if include_art and art_js:
+            try:
+                win.evaluate_js(art_js)
+            except Exception:
+                pass
+
+    win.events.loaded += _on_loaded
+
+
 class DesktopActions:
-    # pywebview 只应向 JavaScript 暴露两个操作方法。
+    """暴露给 pywebview 前端的本地原生桥接接口。"""
     _window = None
+    _base = "http://127.0.0.1:8322"
+
+    def __init__(self, base: str = "http://127.0.0.1:8322"):
+        self._base = base
+        self._cap_lock = threading.Lock()
+        self._cap_event: threading.Event | None = None
+        self._cap_result: dict | None = None
+        self._cap_meta: dict | None = None
 
     def choose_file(self):
         return _pick_path(self._window)
@@ -72,12 +129,110 @@ class DesktopActions:
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return True
 
+    def pku_sync_courses(self, courses):
+        try:
+            return _post_local_json(self._base, "/api/pku/sync/courses", {"courses": courses or []})
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_sync_course(self, course_id, payload):
+        try:
+            cid = urllib.parse.quote(str(course_id or ""), safe="")
+            return _post_local_json(self._base, f"/api/pku/sync/course/{cid}", payload or {})
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_stream_captured(self, info):
+        """接收 onlineroomse 播放器页捕获到的视频流直链与 JWT。"""
+        if not isinstance(info, dict):
+            return {"ok": False}
+        with self._cap_lock:
+            if self._cap_event is not None:
+                self._cap_result = dict(info)
+                self._cap_event.set()
+                return {"ok": True}
+        # 若用户在真实播放器页面直接点击了「一键生成讲义 PDF」
+        if info.get("trigger_direct") and info.get("stream_url"):
+            try:
+                cid = info.get("course_name") or "北大课程"
+                vid = hashlib.sha1(
+                    f"{info.get('course_name')}|{info.get('sub_title')}|{info.get('stream_url')}".encode("utf-8")
+                ).hexdigest()[:12]
+                return _post_local_json(self._base, "/api/pku/generate", {
+                    "pku_course_id": cid,
+                    "video_id": vid,
+                    "title": info.get("sub_title") or info.get("course_name") or "课堂实录",
+                    "date": "",
+                    "teacher": info.get("lecturer_name") or "",
+                    "play_url": "",
+                    "stream_url": info["stream_url"],
+                    "jwt": info.get("jwt") or "",
+                    "is_hls": bool(info.get("is_hls", False)),
+                })
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": True}
+
+    def pku_capture_stream(self, player_url, meta):
+        """打开隐藏 WebView2 窗口复用登录态捕获教学网视频流直链，并自动下载入队生成讲义。"""
+        import webview
+
+        ev = threading.Event()
+        with self._cap_lock:
+            self._cap_event = ev
+            self._cap_result = None
+            self._cap_meta = dict(meta or {})
+
+        cap_win = None
+        try:
+            cap_win = webview.create_window(
+                "正在解析教学网视频流…",
+                str(player_url),
+                js_api=self,
+                width=640,
+                height=420,
+                hidden=True,
+            )
+            _attach_pku_injector(cap_win, self._base, include_art=False)
+            got = ev.wait(timeout=22.0)
+            with self._cap_lock:
+                res = self._cap_result
+                self._cap_event = None
+                self._cap_result = None
+        finally:
+            if cap_win is not None:
+                try:
+                    cap_win.destroy()
+                except Exception:
+                    pass
+
+        if not got or not res or not res.get("stream_url"):
+            return {"ok": False, "error": "未能自动解析到视频流地址，请先点击「观看原视频」加载一次"}
+
+        payload = {
+            "pku_course_id": (meta or {}).get("pku_course_id") or "",
+            "video_id": (meta or {}).get("video_id") or "",
+            "title": (meta or {}).get("title") or res.get("sub_title") or "",
+            "date": (meta or {}).get("date") or "",
+            "teacher": (meta or {}).get("teacher") or res.get("lecturer_name") or "",
+            "play_url": (meta or {}).get("play_url") or str(player_url),
+            "stream_url": res["stream_url"],
+            "jwt": res.get("jwt") or "",
+            "is_hls": bool(res.get("is_hls", False)),
+        }
+        try:
+            out = _post_local_json(self._base, "/api/pku/generate", payload)
+            return {"ok": True, "msg": "已获取视频流，开始后台下载并生成讲义 PDF", "data": out}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Lecture2TeX 原生桌面客户端")
+    parser = argparse.ArgumentParser(description="Lecture2TeX × PKU-Art 原生桌面客户端")
     parser.add_argument("--vault", default=str(REPO / "data"))
     parser.add_argument("--port", type=int, default=8322)
-    parser.add_argument("--page", default="/")
+    parser.add_argument("--page", default="")
+    parser.add_argument("--classic", action="store_true", help="打开经典本地工作台而非北大教学网")
     parser.add_argument("--no-window", action="store_true")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
@@ -103,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     if ffmpeg.is_file():
         env["PATH"] = str(ffmpeg.parent) + os.pathsep + env.get("PATH", "")
     creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    page = "/" + args.page.lstrip("/")
+    page = "/" + args.page.lstrip("/") if args.page else "/"
     with ExitStack() as cleanup:
         for port in range(args.port, min(args.port + 30, 65536)):
             if not _port_in_use(port):
@@ -146,13 +301,19 @@ def main(argv: list[str] | None = None) -> int:
                 except KeyboardInterrupt:
                     return 0
             if not shutil.which("ffmpeg", path=env.get("PATH")):
-                print("缺少 FFmpeg。阅读原生 MP4/PDF 可用，抽取音频需要安装 FFmpeg。", file=sys.stderr)
-            actions = DesktopActions()
+                print("缺少 FFmpeg。阅读原生 MP4/PDF 可用，抽取音频/拉取 HLS 视频流需要安装 FFmpeg。", file=sys.stderr)
+
+            start_url = (base + page) if (args.classic or args.page) else PKU_HOME_URL
+            title = "记学 · 学习工作台" if (args.classic or args.page) else "记学 × 北大教学网"
+            actions = DesktopActions(base=base)
             actions._window = webview.create_window(
-                "Lecture2TeX · 学习工作台", base + page, js_api=actions,
-                width=1360, height=860, min_size=(900, 620),
+                title, start_url, js_api=actions,
+                width=1400, height=880, min_size=(960, 640),
             )
-            webview.start()
+            _attach_pku_injector(actions._window, base, include_art=True)
+            profile_dir = runtime / "webview_profile"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            webview.start(private_mode=False, storage_path=str(profile_dir))
             return 0
 
 
