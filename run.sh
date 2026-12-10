@@ -45,6 +45,14 @@ if [[ "$GENTLE_MODE" != "0" ]]; then
   if [[ -z "${SCAN_WORKERS:-}" ]]; then
     if (( _TOTAL_CPUS <= 8 )); then SCAN_WORKERS=1; else SCAN_WORKERS=2; fi
   fi
+  if [[ -z "${BOARDSCAN_RENDER_MAX_FRAMES:-}" ]]; then
+    _MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    if [[ -n "$_MEM_KB" ]] && (( _MEM_KB <= 10485760 )); then
+      export BOARDSCAN_RENDER_MAX_FRAMES=16
+    else
+      export BOARDSCAN_RENDER_MAX_FRAMES=24
+    fi
+  fi
   export FFMPEG_THREADS="${FFMPEG_THREADS:-2}"
   if [[ -z "${ASR_BATCH:-}" ]]; then
     _VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc '0-9' || true)"

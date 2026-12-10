@@ -1,6 +1,7 @@
 """阶段 ①-4：内容去重、多视角无痕精修渲染、内存态幕布过滤与 boards.json 写出。"""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sys
@@ -96,20 +97,14 @@ def _merge_time_spans(spans: list[tuple[float, float]], gap: float = 2.0) -> lis
     return merged
 
 
-def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -> list[int]:
-    """空板丢掉；同一 ROI 里页 A ⊆ 页 B（B 更全）→ 丢 A。返回保留页的下标。
-
-    推拉前后的同一页、板被遮住时的局部视图、擦到一半的残留，都是别的页的子集。
-    宁可多留不可漏：A 只在「A 的字都在 B 里」且「B 比 A 多出来的不少于 A 比 B 多出来的」
-    时才丢（两份几乎一样时，留看清像素更多的那份）。笔画数不能直接比——人身上的亮边、
-    被挡住没补上的地方都会让它失真。
-    """
-    # 幻灯片不能按粉笔的亮笔画去重：白底黑字时 tophat 基本为空，动画中间态
-    # 因而会被当成不同页。幻灯片直接使用分页时保存的暗色内容网格。
-    S = [p.get("grid") if p.get("cause") == "slide" and p.get("grid") is not None
-         else strokes(im, v) for p, im, v in zip(pages, imgs, valids)]
+def _dedup_core(
+    pages: list[dict],
+    S: list[np.ndarray],
+    seen: list[float],
+    img_widths: list[int],
+) -> list[int]:
+    """去重核心逻辑（接收已提取的笔画网格、可见率与图像宽度，便于低内存流式渲染复用）。"""
     n = [int(m.sum()) for m in S]
-    seen = [float(v.mean()) for v in valids]
     N = len(pages)
     keep = [n[i] >= MIN_STROKE_FRAC * S[i].size for i in range(N)]
     for i in range(N):
@@ -139,7 +134,7 @@ def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -
                     best = min(best, 1.0 - inter / max(1, int(a.sum())))
                 cache[(i, j)] = best
             else:
-                dx = int(round((pages[j]["rect"][0] - pages[i]["rect"][0]) * imgs[i].shape[1]
+                dx = int(round((pages[j]["rect"][0] - pages[i]["rect"][0]) * img_widths[i]
                                / max(1, pages[i]["rect"][2] - pages[i]["rect"][0])))
                 cache[(i, j)] = lost_frac(S[i], S[j], dx)
         return cache[(i, j)]
@@ -204,6 +199,32 @@ def dedup(pages: list[dict], imgs: list[np.ndarray], valids: list[np.ndarray]) -
     for k in kept:
         pages[k]["time_spans"] = _merge_time_spans(grouped[k])
     return kept
+
+
+def dedup(
+    pages: list[dict],
+    imgs: list[np.ndarray],
+    valids: list[np.ndarray],
+    *,
+    precomputed: tuple[list[np.ndarray], list[float], list[int]] | None = None,
+) -> list[int]:
+    """空板丢掉；同一 ROI 里页 A ⊆ 页 B（B 更全）→ 丢 A。返回保留页的下标。
+
+    推拉前后的同一页、板被遮住时的局部视图、擦到一半的残留，都是别的页的子集。
+    宁可多留不可漏：A 只在「A 的字都在 B 里」且「B 比 A 多出来的不少于 A 比 B 多出来的」
+    时才丢（两份几乎一样时，留看清像素更多的那份）。笔画数不能直接比——人身上的亮边、
+    被挡住没补上的地方都会让它失真。
+    """
+    if precomputed is not None:
+        S, seen, img_widths = precomputed
+        return _dedup_core(pages, S, seen, img_widths)
+    # 幻灯片不能按粉笔的亮笔画去重：白底黑字时 tophat 基本为空，动画中间态
+    # 因而会被当成不同页。幻灯片直接使用分页时保存的暗色内容网格。
+    S = [p.get("grid") if p.get("cause") == "slide" and p.get("grid") is not None
+         else strokes(im, v) for p, im, v in zip(pages, imgs, valids)]
+    seen = [float(v.mean()) for v in valids]
+    img_widths = [int(im.shape[1]) for im in imgs]
+    return _dedup_core(pages, S, seen, img_widths)
 
 
 
@@ -594,6 +615,54 @@ def _find_screen_cls_model(override: str | None = None) -> Path | None:
     return None
 
 
+def _resolve_render_max_frames() -> int:
+    raw = os.environ.get("BOARDSCAN_RENDER_MAX_FRAMES", "").strip()
+    if raw:
+        try:
+            return max(4, int(raw))
+        except ValueError:
+            pass
+    return 24
+
+
+def _encode_png_fast(img: np.ndarray) -> bytes:
+    ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        raise RuntimeError("PNG 编码失败")
+    return buf.tobytes()
+
+
+def _decode_png(buf: bytes) -> np.ndarray:
+    arr = np.frombuffer(buf, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("PNG 解码失败")
+    return img
+
+
+def _chunk_pages_by_frames(
+    pages: list[dict],
+    views: list[list[int]],
+    max_frames: int,
+) -> list[list[int]]:
+    """按唯一帧数上限把待渲染页分成小批次，避免一次性把数百张 1080p 帧全部读进内存。"""
+    chunks: list[list[int]] = []
+    cur: list[int] = []
+    cur_frames: set[int] = set()
+    for idx, v in enumerate(views):
+        v_set = set(v)
+        if cur and len(cur_frames | v_set) > max_frames:
+            chunks.append(cur)
+            cur = [idx]
+            cur_frames = set(v_set)
+        else:
+            cur.append(idx)
+            cur_frames |= v_set
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def deliver(
     video: str,
     cal: dict,
@@ -606,6 +675,8 @@ def deliver(
 ) -> list[dict]:
     t0 = time.time()
     pages = paginate(cal, sc)
+    # rect 无序（x1<=x0 或 y1<=y0）的页渲染是空图，写盘会崩——在读帧前直接过滤
+    pages = [p for p in pages if p["rect"][2] > p["rect"][0] and p["rect"][3] > p["rect"][1]]
     views = []
     for p in pages:
         if p.get("mode") == "ppt":
@@ -614,78 +685,107 @@ def deliver(
             views.append([min(p["i1"], len(sc["t"]) - 1)])
         else:
             views.append(pick_views(p, sc))
-    frames = read_frames(video, cal, sc["t"], [i for v in views for i in v])
-    person = {}
-    if det is not None:
-        # 仅对非 PPT 教室页所用帧跑全分辨率人形检测，避免对全部 PPT 页白跑 YOLO
-        cls_ids = sorted({
-            i for p, v in zip(pages, views)
-            if p.get("mode") != "ppt"
-            for i in v if i in frames
-        })
-        if cls_ids:
-            if hasattr(det, "detect_person_masks_batch"):
-                bs = _resolve_batch_size(det)
-                masks = det.detect_person_masks_batch([frames[i] for i in cls_ids], batch_size=bs)
-                for i, m in zip(cls_ids, masks):
-                    person[i] = m
-            else:
-                for i in cls_ids:
-                    f = frames[i]
-                    m = np.zeros(f.shape[:2], bool)
-                    for b in det.detect(f):
-                        if b.label == "person" and b.mask is not None:
-                            m |= b.mask
-                    person[i] = m
-    views = [[i for i in v if i in frames] for v in views]
-    ok = [k for k, v in enumerate(views) if v]
-    pages, views = [pages[k] for k in ok], [views[k] for k in ok]
-    # rect 无序（x1<=x0 或 y1<=y0）的页渲染是空图，写盘会崩——直接丢
-    okr = [k for k, p in enumerate(pages)
-           if p["rect"][2] > p["rect"][0] and p["rect"][3] > p["rect"][1]]
-    pages, views = [pages[k] for k in okr], [views[k] for k in okr]
-    rend = []
+
+    max_chunk_frames = _resolve_render_max_frames()
+    chunks = _chunk_pages_by_frames(pages, views, max_chunk_frames)
+    bs = _resolve_batch_size(det) if det is not None else 4
     feat = Feat(cal)
     scale = 1.0 / feat.s
-    for p, v in zip(pages, views):
-        if p.get("mode") == "ppt" and v:
-            f = frames[v[0]]
-            H, W = f.shape[:2]
-            x0, y0, x1, y1 = [int(round(t * scale)) for t in p["rect"]]
-            x0, x1 = max(0, x0), min(W, x1)
-            y0, y1 = max(0, y0), min(H, y1)
-            crop = f[y0:y1, x0:x1].copy()
-            if p.get("pip_box"):
-                crop = erase_pip_region(crop, p["pip_box"], crop_origin=(x0, y0))
-            rend.append((crop, np.ones(crop.shape[:2], np.uint8)))
-        else:
-            rend.append(render_page(p, v, frames, cal, person, sc))
-    imgs, valids = [r[0] for r in rend], [r[1] for r in rend]
-    kept = dedup(pages, imgs, valids)
+
+    # 流式分批渲染：每批只驻留 <= max_chunk_frames 张原分辨率帧与对应人形掩码，
+    # 渲染完成后立刻提取去重特征并将裁片无损压缩为内存 PNG 字节，峰值内存下降 70%+。
+    ok_pages: list[dict] = []
+    ok_views: list[list[int]] = []
+    png_bufs: list[bytes] = []
+    S: list[np.ndarray] = []
+    seen_list: list[float] = []
+    img_widths: list[int] = []
+
+    for chunk_idxs in chunks:
+        chunk_frame_ids = sorted({i for k in chunk_idxs for i in views[k]})
+        frames = read_frames(video, cal, sc["t"], chunk_frame_ids)
+        person: dict[int, np.ndarray] = {}
+        if det is not None:
+            # 仅对非 PPT 教室页所用帧跑全分辨率人形检测，避免对全部 PPT 页白跑 YOLO
+            cls_ids = sorted({
+                i for k in chunk_idxs
+                if pages[k].get("mode") != "ppt"
+                for i in views[k] if i in frames
+            })
+            if cls_ids:
+                if hasattr(det, "detect_person_masks_batch"):
+                    masks = det.detect_person_masks_batch([frames[i] for i in cls_ids], batch_size=bs)
+                    for i, m in zip(cls_ids, masks):
+                        person[i] = m
+                else:
+                    for i in cls_ids:
+                        f = frames[i]
+                        m = np.zeros(f.shape[:2], bool)
+                        for b in det.detect(f):
+                            if b.label == "person" and b.mask is not None:
+                                m |= b.mask
+                        person[i] = m
+
+        for k in chunk_idxs:
+            p = pages[k]
+            v = [i for i in views[k] if i in frames]
+            if not v:
+                continue
+            if p.get("mode") == "ppt":
+                f = frames[v[0]]
+                H, W = f.shape[:2]
+                x0, y0, x1, y1 = [int(round(t * scale)) for t in p["rect"]]
+                x0, x1 = max(0, x0), min(W, x1)
+                y0, y1 = max(0, y0), min(H, y1)
+                im = f[y0:y1, x0:x1].copy()
+                if p.get("pip_box"):
+                    im = erase_pip_region(im, p["pip_box"], crop_origin=(x0, y0))
+                valid = np.ones(im.shape[:2], np.uint8)
+            else:
+                im, valid = render_page(p, v, frames, cal, person, sc)
+
+            s_mask = (p.get("grid") if p.get("cause") == "slide" and p.get("grid") is not None
+                      else strokes(im, valid))
+            ok_pages.append(p)
+            ok_views.append(v)
+            S.append(s_mask)
+            seen_list.append(float(valid.mean()))
+            img_widths.append(int(im.shape[1]))
+            png_bufs.append(_encode_png_fast(im))
+            del im, valid
+
+        del frames, person
+        gc.collect()
+
+    pages, views = ok_pages, ok_views
+    kept = dedup(pages, [], [], precomputed=(S, seen_list, img_widths))
+    del S, seen_list, img_widths
     if os.environ.get("BOARDSCAN_DEBUG"):           # 去重前的全部页，调去重用
         (out / "raw").mkdir(exist_ok=True)
-        for k, (p, im) in enumerate(zip(pages, imgs)):
-            cv2.imwrite(str(out / "raw" / f"p{k:03d}.png"), im)
+        for k, buf in enumerate(png_bufs):
+            (out / "raw" / f"p{k:03d}.png").write_bytes(buf)
         (out / "raw" / "pages.json").write_text(json.dumps(
             [{"k": k, "roi": p["roi"], "band": p["band"], "t0": p["t0"], "t1": p["t1"],
               "cause": p["cause"], "cells": p["cells"], "dup_of": p.get("dup_of"),
               "lost": p.get("dup_lost"), "kept": k in kept, "image": f"p{k:03d}.png"}
              for k, p in enumerate(pages)], indent=1), encoding="utf-8")
     print(f"[分页] {len(pages)} 页 → 去重后 {len(kept)} 页", flush=True)
-    rows, kept_imgs, count = [], [], {}
+    rows, kept_bufs, count = [], [], {}
     for k in kept:
         p, v = pages[k], views[k]
         key = (p["roi"], p["band"])
         n = count.get(key, 0)
         count[key] = n + 1
         stem = f"b{p['roi']:02d}e{p['band']:02d}_s{n:02d}"
-        kept_imgs.append(imgs[k])
+        kept_bufs.append(png_bufs[k])
         rows.append({"stem": stem, "image": f"boards/{stem}.png", "board_id": p["roi"],
                      "mode": p.get("mode"), "t_start": p["t0"], "t_done": p["t1"],
                      "time_spans": p.get("time_spans") or [[round(float(p["t0"]), 3), round(float(p["t1"]), 3)]],
                      "t_picked": float(sc["t"][v[0]]),
                      "cause": p["cause"], "cells": p["cells"], "views": len(v),
                      "rect": p["rect"], "keep": True})
+    del png_bufs
+    gc.collect()
 
     do_filter = (os.environ.get("FILTER_SCREEN_BOARDS", "1") != "0") if filter_screen is None else bool(filter_screen)
     if do_filter and rows:
@@ -699,17 +799,19 @@ def deliver(
                     cls_model = YOLO(str(cls_path))
                 except Exception as exc:  # noqa: BLE001
                     print(f"[幕布过滤] 加载二分类权重失败，回退绿板启发式: {exc}", flush=True)
+            kept_imgs = [_decode_png(b) for b in kept_bufs]
             keep_idx, dropped = fsb.filter_rendered_boards(rows, kept_imgs, cls_model=cls_model)
+            del kept_imgs
             if dropped:
                 print(f"[幕布过滤] 剔除 {len(dropped)} 页 → {dropped}", flush=True)
             rows = [rows[i] for i in keep_idx]
-            kept_imgs = [kept_imgs[i] for i in keep_idx]
+            kept_bufs = [kept_bufs[i] for i in keep_idx]
 
     (out / "boards").mkdir(exist_ok=True)
     for old in (out / "boards").glob("*.png"):
         old.unlink()
-    for r, im in zip(rows, kept_imgs):
-        cv2.imwrite(str(out / r["image"]), im)
+    for r, buf in zip(rows, kept_bufs):
+        (out / r["image"]).write_bytes(buf)
     write_board_manifest(out, video, rows)
     print(f"[分页+精修] {time.time() - t0:.1f}s  {len(rows)} 页", flush=True)
     return rows
