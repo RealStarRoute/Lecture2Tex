@@ -588,7 +588,7 @@ def _wsl_unavailable(prefix: list[str]) -> bool:
 
 def _wsl_environment(env: dict[str, str]) -> None:
     # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
-    names = ("SKIP", "START_LLM", "ASR_BATCH",
+    names = ("SKIP", "START_LLM", "ASR_BATCH", "GENTLE_MODE", "SCAN_WORKERS", "FFMPEG_THREADS",
              "LECTURE_API_JOB", "LECTURE_USAGE_DB",
              "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL",
@@ -719,12 +719,15 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         _wsl_environment(env)
     on_log(("通过 WSL 运行主流水线" if windows else "运行主流水线") + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
            + " ".join(cmd[1:]))
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if windows and env.get("GENTLE_MODE", "1") != "0":
+        creationflags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000)
     try:
         proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
                                 encoding="utf-8", errors="replace",
                                 start_new_session=not windows,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                creationflags=creationflags)
     except OSError as exc:
         raise PipelineError(f"无法启动讲义流水线：{exc}") from exc
     wsl_pid = None

@@ -27,6 +27,39 @@
 #   CONTENT_PATCH=0：只报告，连局部补丁也不打（等价于旧的只报告模式）。
 set -euo pipefail
 
+# ─────────────────────────────────────────────── 硬件自适应防卡顿调度
+# 默认开启 GENTLE_MODE=1：按本机 CPU 核数与显存动态分配线程/批大小，
+# 并把流水线进程降为低 CPU/IO 优先级，确保前台桌面、浏览器与鼠标不卡顿。
+# 如需满血跑分，可设 GENTLE_MODE=0 或显式指定 SCAN_WORKERS / ASR_BATCH。
+GENTLE_MODE="${GENTLE_MODE:-1}"
+if [[ "$GENTLE_MODE" != "0" ]]; then
+  _TOTAL_CPUS="$(nproc 2>/dev/null || echo 4)"
+  _BUDGET=$(( _TOTAL_CPUS / 3 ))
+  (( _BUDGET < 2 )) && _BUDGET=2
+  (( _BUDGET > 6 )) && _BUDGET=6
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$_BUDGET}"
+  export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$_BUDGET}"
+  export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$_BUDGET}"
+  export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-$_BUDGET}"
+  export TORCH_NUM_THREADS="${TORCH_NUM_THREADS:-$_BUDGET}"
+  if [[ -z "${SCAN_WORKERS:-}" ]]; then
+    if (( _TOTAL_CPUS <= 8 )); then SCAN_WORKERS=1; else SCAN_WORKERS=2; fi
+  fi
+  export FFMPEG_THREADS="${FFMPEG_THREADS:-2}"
+  if [[ -z "${ASR_BATCH:-}" ]]; then
+    _VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc '0-9' || true)"
+    if [[ -n "$_VRAM_MB" ]] && (( _VRAM_MB >= 14000 )); then
+      ASR_BATCH=8
+    elif [[ -n "$_VRAM_MB" ]] && (( _VRAM_MB >= 8000 )); then
+      ASR_BATCH=6
+    else
+      ASR_BATCH=4
+    fi
+  fi
+  renice -n 10 -p $$ >/dev/null 2>&1 || true
+  command -v ionice >/dev/null 2>&1 && ionice -c 2 -n 6 -p $$ >/dev/null 2>&1 || true
+fi
+
 # ─────────────────────────────────────────────── llama-server 生命周期
 # 以前是「只起不关」：跑完档2 那个 8G 显存的进程一直挂着。后果很实际 ——
 # 显存被占着，下一次跑第①步的 YOLOE/DBNet 没显存可用。
@@ -341,6 +374,7 @@ elif ! skip 1; then
     say "1/7 整板采集"
   fi
   "$PY" -u "$S/01_wholeboard_capture/boardscan.py" "$VID" --outdir "$V" \
+      --workers "${SCAN_WORKERS:-4}" \
       > "$V/logs/wholeboard_capture.log" 2>&1 &
   CAPTURE_PID=$!
   ASR_PID=""

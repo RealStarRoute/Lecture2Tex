@@ -207,10 +207,14 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
     if dur <= 0.0:
         return []
     fps_expr = f"1/{sample_s}" if sample_s != 1.0 else "1"
+    thr_env = os.environ.get("FFMPEG_THREADS", "").strip()
+    thr = int(thr_env) if (thr_env.isdigit() and int(thr_env) > 0) else 2
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-threads", str(thr),
         "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(video),
         "-vf", f"fps={fps_expr},scale={w}:{h}",
+        "-threads", str(thr),
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
     ]
     frame_bytes = int(w) * int(h) * 3
@@ -293,7 +297,8 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
             t1_seg = (j1 * step) / fps
             # 直接在 ffmpeg 管道内缩放到粗扫尺寸 (WS, feat.hs)，省去 4× 管道拷贝与 Python resize
             ff_rows = _ffmpeg_decode_segment(
-                video, t0_seg, t1_seg, sample_s, WS, int(feat.hs), feat, batch_size=batch_size)
+                video, t0_seg, t1_seg, sample_s, WS, int(feat.hs), feat,
+                batch_size=batch_size)
             if ff_rows is not None:
                 return ff_rows
         cap = cv2.VideoCapture(video)
