@@ -133,7 +133,40 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertIn("__L2T_LOCAL_BASE__", bridge_js)
         self.assertIn("takeoverVideoListPage", bridge_js)
         self.assertIn("prefetchHlsPayload", bridge_js)
+        self.assertIn("mountIaaaCredBar", bridge_js)
         self.assertIn("PKU-Art", art_js)
+
+    def test_iaaa_cred_vault_dpapi_roundtrip_and_origin_guard(self):
+        from types import SimpleNamespace
+        from app import cred_vault
+
+        cred_file = self.root / "pku_cred.dpapi"
+        res = cred_vault.save_cred("2300012345", "SuperSecret!99", path=cred_file)
+        self.assertTrue(res["ok"])
+        self.assertTrue(cred_file.is_file())
+        if os.name == "nt":
+            # Windows DPAPI 密文中绝不能出现明文密码
+            self.assertNotIn(b"SuperSecret!99", cred_file.read_bytes())
+
+        loaded = cred_vault.load_cred(path=cred_file)
+        self.assertTrue(loaded["saved"])
+        self.assertEqual(loaded["username"], "2300012345")
+        self.assertEqual(loaded["password"], "SuperSecret!99")
+
+        # 校验 DesktopActions 域名隔离：非 iaaa.pku.edu.cn 一律拒绝读写凭据
+        actions = launch_client.DesktopActions()
+        with patch.object(cred_vault, "default_cred_path", return_value=cred_file):
+            actions._window = SimpleNamespace(get_current_url=lambda: "https://course.pku.edu.cn/webapps/portal")
+            self.assertFalse(actions.pku_load_saved_cred()["saved"])
+            self.assertFalse(actions.pku_save_cred("u", "p")["ok"])
+
+            actions._window = SimpleNamespace(get_current_url=lambda: "https://iaaa.pku.edu.cn/iaaa/oauth.jsp?appID=blackboard")
+            got = actions.pku_load_saved_cred()
+            self.assertTrue(got["saved"])
+            self.assertEqual(got["username"], "2300012345")
+            self.assertEqual(got["password"], "SuperSecret!99")
+            self.assertTrue(actions.pku_clear_cred()["ok"])
+            self.assertFalse(actions.pku_load_saved_cred()["saved"])
 
     def test_e2e_aes128_hls_prefetch_remux_enqueue_and_worker_inplace(self):
         """端到端真实回归：

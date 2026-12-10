@@ -334,6 +334,144 @@
     return;
   }
 
+  // ======================== 2b. 北大 IAAA 登录页本机加密记住密码 ========================
+  if (/^iaaa\.pku\.edu\.cn$/i.test(HOST)) {
+    const findInputs = () => {
+      const passEl = document.querySelector('#password, input[name="password"], input[type="password"]');
+      let userEl = document.querySelector('#user_name, input[name="userName"], input[name="user_name"], input[name="username"]');
+      if (!userEl && passEl) {
+        const form = passEl.closest('form') || document;
+        const cands = Array.from(form.querySelectorAll('input[type="text"], input[type="tel"], input:not([type])'));
+        userEl = cands.find((el) => el.offsetParent !== null) || cands[0] || null;
+      }
+      const submitBtn = document.querySelector('#logon_button, input[type="submit"], button[type="submit"]');
+      return { userEl, passEl, submitBtn };
+    };
+
+    const setInputVal = (el, val) => {
+      if (!el) return;
+      el.value = val;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const mountIaaaCredBar = async () => {
+      if (document.getElementById('l2tIaaaCredBar')) return;
+      const { userEl, passEl, submitBtn } = findInputs();
+      if (!userEl || !passEl) return;
+
+      const bar = document.createElement('div');
+      bar.id = 'l2tIaaaCredBar';
+      bar.style.cssText = 'margin:10px auto 6px;padding:8px 12px;border-radius:10px;background:#faf6f5;' +
+        'border:1px solid #e6d5d6;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;' +
+        'font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:12.5px;color:#374151;' +
+        'max-width:340px;box-sizing:border-box;';
+      bar.innerHTML = `
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:#8c1d24;margin:0;user-select:none">
+          <input type="checkbox" id="l2tRememberPwd" style="width:15px;height:15px;accent-color:#8c1d24;cursor:pointer;margin:0">
+          <span>记住学号与密码（本机加密）</span>
+        </label>
+        <button type="button" id="l2tClearPwdBtn" hidden
+          style="border:1px solid #d6d2cc;background:#fff;color:#6b7280;border-radius:6px;padding:2px 8px;font-size:11.5px;cursor:pointer">
+          清除已保存
+        </button>
+        <div id="l2tCredHint" style="width:100%;font-size:11.5px;color:#6b7280;display:none"></div>
+      `;
+
+      // 优先插在登录按钮正上方或密码框所在容器后；兜底固定悬浮于页面左下角
+      const anchor = submitBtn?.parentElement || passEl.parentElement;
+      if (anchor && anchor.parentElement) {
+        anchor.parentElement.insertBefore(bar, submitBtn ? anchor : anchor.nextSibling);
+      } else if (document.body) {
+        bar.style.position = 'fixed';
+        bar.style.bottom = '18px';
+        bar.style.left = '18px';
+        bar.style.zIndex = '99999';
+        bar.style.boxShadow = '0 6px 20px rgba(0,0,0,.15)';
+        document.body.appendChild(bar);
+      }
+
+      const chk = bar.querySelector('#l2tRememberPwd');
+      const clrBtn = bar.querySelector('#l2tClearPwdBtn');
+      const hint = bar.querySelector('#l2tCredHint');
+      const setHint = (msg, ok = true) => {
+        if (!hint) return;
+        hint.textContent = msg;
+        hint.style.color = ok ? '#1b7a43' : '#6b7280';
+        hint.style.display = msg ? 'block' : 'none';
+      };
+
+      const api = await waitPyApi(4000);
+      if (!api || typeof api.pku_load_saved_cred !== 'function') return;
+
+      try {
+        const saved = await api.pku_load_saved_cred();
+        if (saved && saved.saved && saved.username && saved.password) {
+          setInputVal(userEl, saved.username);
+          setInputVal(passEl, saved.password);
+          chk.checked = true;
+          clrBtn.hidden = false;
+          setHint('✓ 已自动填入本机 DPAPI 加密保存的账号密码，点击登录即可');
+        }
+      } catch (_) {}
+
+      const persistCurrent = () => {
+        const u = (userEl.value || '').trim();
+        const p = passEl.value || '';
+        if (chk.checked && u && p) {
+          api.pku_save_cred(u, p).catch(() => {});
+        } else if (!chk.checked) {
+          api.pku_clear_cred().catch(() => {});
+        }
+      };
+
+      if (submitBtn) {
+        submitBtn.addEventListener('click', persistCurrent, true);
+      }
+      const form = passEl.closest('form');
+      if (form) {
+        form.addEventListener('submit', persistCurrent, true);
+      }
+      passEl.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') persistCurrent();
+      }, true);
+      chk.addEventListener('change', () => {
+        if (!chk.checked) {
+          api.pku_clear_cred().catch(() => {});
+          clrBtn.hidden = true;
+          setHint('已取消记住密码', false);
+        } else if (userEl.value.trim() && passEl.value) {
+          api.pku_save_cred(userEl.value.trim(), passEl.value).then((r) => {
+            if (r && r.ok) {
+              clrBtn.hidden = false;
+              setHint('✓ 已使用 Windows 本机密钥加密保存');
+            }
+          }).catch(() => {});
+        }
+      });
+      clrBtn.addEventListener('click', async () => {
+        await api.pku_clear_cred().catch(() => {});
+        chk.checked = false;
+        clrBtn.hidden = true;
+        setInputVal(passEl, '');
+        setHint('已清除本机保存的账号密码', false);
+      });
+    };
+
+    const bootIaaa = () => {
+      mountIaaaCredBar();
+      const obs = new MutationObserver(() => {
+        if (!document.getElementById('l2tIaaaCredBar')) mountIaaaCredBar();
+        else obs.disconnect();
+      });
+      if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+      setTimeout(() => obs.disconnect(), 10000);
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootIaaa);
+    else bootIaaa();
+    return;
+  }
+
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
 
   // 若 playVideo.action 通过 iframe 嵌套 onlineroomse 播放器，顶层窗口接收中继消息并上报 Python

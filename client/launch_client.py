@@ -316,6 +316,42 @@ class DesktopActions:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def _is_iaaa_page(self) -> bool:
+        try:
+            url = self._window.get_current_url() if self._window is not None else ""
+            host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+            return host == "iaaa.pku.edu.cn"
+        except Exception:
+            return False
+
+    def pku_load_saved_cred(self):
+        """仅在北大 IAAA 登录页返回本机 DPAPI 加密保存的学号与密码，其他域名一律拒绝。"""
+        if not self._is_iaaa_page():
+            return {"saved": False, "username": "", "password": ""}
+        try:
+            from app import cred_vault
+            return cred_vault.load_cred()
+        except Exception:
+            return {"saved": False, "username": "", "password": ""}
+
+    def pku_save_cred(self, username, password):
+        if not self._is_iaaa_page():
+            return {"ok": False, "error": "仅允许在北大 IAAA 登录页保存凭据"}
+        try:
+            from app import cred_vault
+            return cred_vault.save_cred(username, password)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_clear_cred(self):
+        if not self._is_iaaa_page():
+            return {"ok": False, "error": "仅允许在北大 IAAA 登录页清除凭据"}
+        try:
+            from app import cred_vault
+            return cred_vault.clear_cred()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def pku_stream_captured(self, info):
         """接收 onlineroomse 播放器页捕获到的视频流直链与 JWT。"""
         if not isinstance(info, dict):
