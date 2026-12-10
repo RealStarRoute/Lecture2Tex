@@ -24,6 +24,7 @@ from . import config as cfgmod
 from . import pipeline, pku_sync, transcribe, vault
 
 _LOCK = threading.Lock()
+_REMUX_LOCK = threading.Lock()
 # 内存中的下载任务状态：key = f"{pku_course_id}:{video_id}"
 _TASKS: dict[str, dict[str, Any]] = {}
 
@@ -351,29 +352,31 @@ def _download_hls_ffmpeg(
             for fut in concurrent.futures.as_completed(futs):
                 fut.result()
 
-        # 纯本地离线解密 + 无损转封装为 MP4（不走任何网络，通常 2–5 秒完成）
-        _update_task(key, status="downloading", progress=0.93, msg="分片下载完成，正在本地解密封装 MP4…")
+        # 纯本地离线解密 + 无损转封装为 MP4（加串行锁避免多讲同时封装互抢磁盘/9P 带宽）
+        _update_task(key, status="downloading", progress=0.93, msg="分片下载完成，等待本地解密封装 MP4…")
         last_err_text = ""
         remux_ok = False
-        for use_bsf in (True, False):
-            cmd = _build_local_remux_cmd(local_m3u8, tmp_mp4, use_aac_bsf=use_bsf)
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size >= 1024:
-                remux_ok = True
-                break
-            last_err_text = (res.stderr or res.stdout or "封装失败").strip()
-            try:
-                tmp_mp4.unlink(missing_ok=True)
-            except OSError:
-                pass
+        with _REMUX_LOCK:
+            _update_task(key, status="downloading", progress=0.95, msg="正在本地解密封装 MP4…")
+            for use_bsf in (True, False):
+                cmd = _build_local_remux_cmd(local_m3u8, tmp_mp4, use_aac_bsf=use_bsf)
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=300,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size >= 1024:
+                    remux_ok = True
+                    break
+                last_err_text = (res.stderr or res.stdout or "封装失败").strip()
+                try:
+                    tmp_mp4.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if not remux_ok:
             raise RuntimeError(f"本地封装 MP4 失败：{last_err_text[-300:]}")
         if dest.exists():

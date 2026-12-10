@@ -210,6 +210,7 @@ class DesktopActions:
         self._base = base
         self._last_videolist_url = PKU_HOME_URL
         self._cap_lock = threading.Lock()
+        self._cap_serial = threading.Lock()
         self._cap_event: threading.Event | None = None
         self._cap_result: dict | None = None
         self._cap_meta: dict | None = None
@@ -388,78 +389,83 @@ class DesktopActions:
         return {"ok": True}
 
     def pku_capture_stream(self, player_url, meta):
-        """打开隐藏 WebView2 窗口复用登录态捕获教学网视频流直链，并自动下载入队生成讲义。"""
+        """打开隐藏 WebView2 窗口复用登录态捕获教学网视频流直链，并自动下载入队生成讲义。
+
+        使用 _cap_serial 串行锁：用户连续快速点击多节「一键生成讲义 PDF」时自动按序逐个解析，
+        绝不互相覆盖 _cap_event 导致前一条解析超时失败。
+        """
         import webview
 
-        ev = threading.Event()
-        with self._cap_lock:
-            self._cap_event = ev
-            self._cap_result = None
-            self._cap_meta = dict(meta or {})
-
-        cap_win = None
-        try:
-            # 子窗口在 create_window() 内即同步触发首次加载，绝不能等 events.loaded 才注册/跳转；
-            # 必须立刻轮询 CoreWebView2 用非阻塞 BeginInvoke 注册 document-start 钩子，再直接 load_url。
-            cap_win = webview.create_window(
-                "正在解析教学网视频流…",
-                html="<!doctype html><html><body></body></html>",
-                js_api=self,
-                width=640,
-                height=420,
-                hidden=True,
-            )
-            bridge_js, _ = _load_pku_scripts(self._base)
-            cap_doc_start = (
-                "(function(){\n"
-                "  if (!location.hostname || !location.hostname.endsWith('pku.edu.cn')) return;\n"
-                "  try {\n" + bridge_js + "\n  } catch (e) { console.error('[L2T Cap]', e); }\n"
-                "\n})();"
-            )
-            reg_ok = {"done": False}
-            if os.name == "nt":
-                try:
-                    from System import Action  # type: ignore
-
-                    for _ in range(60):
-                        native = getattr(cap_win, "native", None)
-                        wv = getattr(native, "webview", None) if native is not None else None
-                        if wv is not None:
-                            def _add(w=wv):
-                                try:
-                                    core = getattr(w, "CoreWebView2", None)
-                                    if core is not None and not reg_ok["done"]:
-                                        core.AddScriptToExecuteOnDocumentCreatedAsync(cap_doc_start)
-                                        reg_ok["done"] = True
-                                except Exception:
-                                    pass
-                            if getattr(wv, "InvokeRequired", False):
-                                wv.BeginInvoke(Action(_add))
-                            else:
-                                _add()
-                        if reg_ok["done"]:
-                            break
-                        time.sleep(0.05)
-                except Exception as exc:
-                    print(f"[L2T capture] doc_start reg err: {exc}", file=sys.stderr, flush=True)
-            else:
-                _attach_pku_injector(cap_win, self._base, include_art=False)
-
-            print(f"[L2T capture] reg_ok={reg_ok['done']} loading={str(player_url)[:120]}", file=sys.stderr, flush=True)
-            cap_win.load_url(str(player_url))
-            got = ev.wait(timeout=25.0)
+        with self._cap_serial:
+            ev = threading.Event()
             with self._cap_lock:
-                res = self._cap_result
-                self._cap_event = None
+                self._cap_event = ev
                 self._cap_result = None
-            n_keys = len(res.get("aes_keys") or {}) if isinstance(res, dict) else 0
-            print(f"[L2T capture] got={got} has_url={bool(res and res.get('stream_url'))} aes_keys={n_keys}", file=sys.stderr, flush=True)
-        finally:
-            if cap_win is not None:
-                try:
-                    cap_win.destroy()
-                except Exception:
-                    pass
+                self._cap_meta = dict(meta or {})
+
+            cap_win = None
+            try:
+                # 子窗口在 create_window() 内即同步触发首次加载，绝不能等 events.loaded 才注册/跳转；
+                # 必须立刻轮询 CoreWebView2 用非阻塞 BeginInvoke 注册 document-start 钩子，再直接 load_url。
+                cap_win = webview.create_window(
+                    "正在解析教学网视频流…",
+                    html="<!doctype html><html><body></body></html>",
+                    js_api=self,
+                    width=640,
+                    height=420,
+                    hidden=True,
+                )
+                bridge_js, _ = _load_pku_scripts(self._base)
+                cap_doc_start = (
+                    "(function(){\n"
+                    "  if (!location.hostname || !location.hostname.endsWith('pku.edu.cn')) return;\n"
+                    "  try {\n" + bridge_js + "\n  } catch (e) { console.error('[L2T Cap]', e); }\n"
+                    "\n})();"
+                )
+                reg_ok = {"done": False}
+                if os.name == "nt":
+                    try:
+                        from System import Action  # type: ignore
+
+                        for _ in range(60):
+                            native = getattr(cap_win, "native", None)
+                            wv = getattr(native, "webview", None) if native is not None else None
+                            if wv is not None:
+                                def _add(w=wv):
+                                    try:
+                                        core = getattr(w, "CoreWebView2", None)
+                                        if core is not None and not reg_ok["done"]:
+                                            core.AddScriptToExecuteOnDocumentCreatedAsync(cap_doc_start)
+                                            reg_ok["done"] = True
+                                    except Exception:
+                                        pass
+                                if getattr(wv, "InvokeRequired", False):
+                                    wv.BeginInvoke(Action(_add))
+                                else:
+                                    _add()
+                            if reg_ok["done"]:
+                                break
+                            time.sleep(0.05)
+                    except Exception as exc:
+                        print(f"[L2T capture] doc_start reg err: {exc}", file=sys.stderr, flush=True)
+                else:
+                    _attach_pku_injector(cap_win, self._base, include_art=False)
+
+                print(f"[L2T capture] reg_ok={reg_ok['done']} loading={str(player_url)[:120]}", file=sys.stderr, flush=True)
+                cap_win.load_url(str(player_url))
+                got = ev.wait(timeout=25.0)
+                with self._cap_lock:
+                    res = self._cap_result
+                    self._cap_event = None
+                    self._cap_result = None
+                n_keys = len(res.get("aes_keys") or {}) if isinstance(res, dict) else 0
+                print(f"[L2T capture] got={got} has_url={bool(res and res.get('stream_url'))} aes_keys={n_keys}", file=sys.stderr, flush=True)
+            finally:
+                if cap_win is not None:
+                    try:
+                        cap_win.destroy()
+                    except Exception:
+                        pass
 
         if not got or not res or not res.get("stream_url"):
             return {"ok": False, "error": "未能自动解析到视频流地址，请先点击「观看原视频」加载一次"}
