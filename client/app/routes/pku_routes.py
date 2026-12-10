@@ -12,7 +12,7 @@ from app import store as storemod
 
 def _jobs_by_id(srv, username: str) -> dict[str, dict]:
     out: dict[str, dict] = {}
-    if srv._use_queue():
+    if srv._queue_enabled():
         conn = srv._qconn()
         try:
             for row in storemod.list_jobs(conn, username):
@@ -36,7 +36,7 @@ def _make_enqueue_fn(srv, cfg: dict, username: str):
             "notes_backend": notes_backend,
             "also_summarize": False,
         }
-        if srv._use_queue():
+        if srv._queue_enabled():
             conn = srv._qconn()
             try:
                 job, _ = storemod.create_job(conn, username, media_path, params, title=title)

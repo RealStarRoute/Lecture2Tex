@@ -153,6 +153,14 @@
 
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
 
+  // 在 document-start 阶段立刻隐藏旧版课堂实录表格，彻底消除闪烁
+  if (/videoList\.action/i.test(HREF)) {
+    const preHide = document.createElement('style');
+    preHide.id = 'l2tPreHide';
+    preHide.textContent = '#containerdiv,#listContainer,#pageTitleDiv{display:none!important}';
+    (document.head || document.documentElement).appendChild(preHide);
+  }
+
   // ======================== 3. 顶部「记学工作台」胶囊 ========================
   function mountTopCapsule() {
     if (document.getElementById('l2tCapsuleBar')) return;
@@ -398,12 +406,15 @@
 
     const api = await waitPyApi(5000);
     if (!api) return;
-    await api.pku_sync_course(cid, { raw_name: rawName, videos, nav_links: navLinks });
+    // 先在后台同步当前实录表，同时立刻渲染已有视图，不阻塞首屏
+    const syncFirst = api.pku_sync_course(cid, { raw_name: rawName, videos, nav_links: navLinks }).catch(() => {});
 
     const contentPanel = document.querySelector('#content') || document.querySelector('#contentPanel');
     const origContainer = document.querySelector('#containerdiv') || document.querySelector('#listContainer');
     if (!contentPanel || document.getElementById('l2tCoursePanel')) return;
 
+    const preHideEl = document.getElementById('l2tPreHide');
+    if (preHideEl) preHideEl.remove();
     if (origContainer) origContainer.style.display = 'none';
     const titleBar = document.querySelector('#pageTitleDiv');
     if (titleBar) titleBar.style.display = 'none';
@@ -694,6 +705,7 @@
       }
     });
 
+    await syncFirst;
     await refreshPanel();
     // 后台补全通知 / 作业 / 课件后静默刷新统计
     syncSingleCourseDeep(cid, rawName, navLinks, refreshPanel).catch(() => {});

@@ -89,8 +89,44 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
 
 def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
     bridge_js, art_js = _load_pku_scripts(base)
+    combined_doc_start = (
+        "(function(){\n"
+        "  if (!location.hostname || !location.hostname.endsWith('pku.edu.cn')) return;\n"
+        + bridge_js + "\n"
+        + (art_js if include_art else "")
+        + "\n})();"
+    )
+    registered = {"done": False}
+
+    def _try_register_doc_start() -> bool:
+        if registered["done"] or os.name != "nt":
+            return registered["done"]
+        try:
+            native = getattr(win, "native", None)
+            wv = getattr(native, "webview", None) if native is not None else None
+            core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+            if core is None:
+                return False
+            from System import Action  # type: ignore
+
+            def _do_add():
+                core.AddScriptToExecuteOnDocumentCreatedAsync(combined_doc_start)
+
+            if getattr(wv, "InvokeRequired", False):
+                wv.Invoke(Action(_do_add))
+            else:
+                _do_add()
+            registered["done"] = True
+            return True
+        except Exception:
+            return False
 
     def _on_loaded():
+        # 优先注册 Edge WebView2 document-start 持久脚本：后续每次跳转在首帧绘制前执行，零闪烁、零延迟
+        was_registered = registered["done"]
+        _try_register_doc_start()
+        if was_registered:
+            return
         try:
             url = win.get_current_url() or ""
         except Exception:
@@ -99,16 +135,26 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
         if not host.endswith("pku.edu.cn"):
             return
         try:
+            # 仅对首次加载（注册完成前那一次）兜底注入一次；若已在 document-start 注入则直接跳过
+            already = win.evaluate_js("Boolean(window.__L2T_PKU_BRIDGE_LOADED__)")
+            if already:
+                return
             win.evaluate_js(bridge_js)
+            if include_art and art_js:
+                win.evaluate_js(art_js)
         except Exception:
             pass
-        if include_art and art_js:
-            try:
-                win.evaluate_js(art_js)
-            except Exception:
-                pass
 
     win.events.loaded += _on_loaded
+
+    # 启动后尽快在后台轮询注册 document-start（不等首次页面完全加载完）
+    def _early_reg():
+        for _ in range(40):
+            if _try_register_doc_start():
+                break
+            time.sleep(0.1)
+
+    threading.Thread(target=_early_reg, daemon=True).start()
 
 
 class DesktopActions:
