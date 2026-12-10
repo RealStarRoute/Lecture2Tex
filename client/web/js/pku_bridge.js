@@ -2074,7 +2074,7 @@
   // 教学工具 / 系统帮助 属于每门课千篇一律的 Blackboard 系统固定入口，无课程实质内容，默认折叠进底部开关
   const ALWAYS_COLLAPSE_SIDEBAR_ITEMS = new Set(['教学工具', '系统帮助']);
 
-  const EMPTY_PAGE_PATTERNS = /没有要显示的|没有可用|暂无(?:内容|记录|数据|通知|作业|成绩|讨论|小组|日志)|未找到(?:任何)?|无内容|无项目|还没有(?:任何|创建|发布)|当前没有|Nothing to display|No items found|no content|There are no|not available/i;
+  const EMPTY_PAGE_PATTERNS = /找不到条目|没有要显示的|没有可用|暂无训练任务|暂无(?:内容|记录|数据|通知|作业|成绩|讨论|小组|日志)|未找到(?:任何)?|无内容|无项目|还没有(?:任何|创建|发布)|当前没有|Nothing to display|No items found|no content|There are no|not available/i;
 
   async function fetchSidebarDoc(url, maxHops = 2) {
     let cur = url;
@@ -2109,7 +2109,6 @@
       const got = await fetchSidebarDoc(url, 2);
       if (!got) return false;
       if (got.crossOrigin) {
-        // 口语训练等外链工具若无本地数据，在非外语课里多为占位入口；保守起见仅对口语训练默认收起
         return label === '口语训练';
       }
       const doc = got.doc;
@@ -2124,6 +2123,9 @@
       const main = doc.querySelector('#containerdiv, #contentPanel, #content, main') || doc.body;
       if (!main) return false;
       const text = (main.textContent || '').replace(/\s+/g, ' ').trim();
+
+      // 优先命中明确空状态提示（如「找不到条目。」「暂无训练任务，可进行自主学习」「没有要显示的内容。」）
+      if (EMPTY_PAGE_PATTERNS.test(text)) return true;
 
       if (label === '课程作业') {
         return main.querySelectorAll('#content_listContainer > li, a[href*="uploadAssignment"]').length === 0;
@@ -2144,10 +2146,17 @@
       }
 
       if (label === '协作小组') {
-        const hasGroups = main.querySelectorAll(
-          'tbody[id*="databody"] tr:not(.noItems), #content_listContainer > li, .groupItem, a[href*="groupHomepage"]'
-        ).length > 0;
-        return !hasGroups;
+        // 过滤北大教务系统自动创建的「X班(系统) / CREATE BY BDJIAOWU」占位小组，只有真正人工创建的协作小组才算有内容
+        const rows = Array.from(main.querySelectorAll(
+          'tbody[id*="databody"] tr:not(.noItems), #content_listContainer > li, .groupItem, #listContainer_databody > tr'
+        ));
+        const realGroups = rows.filter(el => {
+          const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!t) return false;
+          if (/CREATE\s+BY\s+BDJIAOWU|\(\s*系统\s*\)|（\s*系统\s*）/i.test(t)) return false;
+          return true;
+        });
+        return realGroups.length === 0;
       }
 
       if (label === '学习日志') {
@@ -2164,7 +2173,7 @@
         return !hasTasks;
       }
 
-      return EMPTY_PAGE_PATTERNS.test(text);
+      return false;
     } catch (_) {
       return false;
     }
@@ -2173,24 +2182,26 @@
   async function pruneEmptyCourseSidebar(forceReprobe = false) {
     const menu = document.querySelector('#courseMenuPalette_contents');
     if (!menu) return;
-    const cid = parseCourseIdFromUrl(location.href);
-    if (!cid) return;
 
-    const allLis = Array.from(menu.querySelectorAll(':scope > li')).filter(li => li.id !== 'l2tEmptyNavToggle');
+    const seenLi = new Set();
     const targets = [];
-    for (const li of allLis) {
-      const a = li.querySelector('a[href]');
-      if (!a) continue;
+    let detectedCid = parseCourseIdFromUrl(location.href);
+    const links = Array.from(menu.querySelectorAll('a[href]'));
+    for (const a of links) {
+      const li = a.closest('li');
+      if (!li || li.id === 'l2tEmptyNavToggle' || seenLi.has(li)) continue;
+      const href = absUrl(a.getAttribute('href') || '', location.href);
+      if (!detectedCid) detectedCid = parseCourseIdFromUrl(href);
       const label = (a.textContent || '').trim().replace(/\s*\(空\)\s*$/, '').trim();
       if (!PRUNABLE_SIDEBAR_ITEMS.has(label)) continue;
-      const href = absUrl(a.getAttribute('href') || '', location.href);
-      // 不隐藏当前正在浏览的栏目
+      seenLi.add(li);
       const isActive = li.classList.contains('active') || href === location.href;
       targets.push({ li, a, label, href, isActive });
     }
-    if (!targets.length) return;
+    if (!targets.length || !detectedCid) return;
+    const cid = detectedCid;
 
-    const cacheKey = `__l2t_nav_empty_v2_${cid}`;
+    const cacheKey = `__l2t_nav_empty_v3_${cid}`;
     let emptyMap = null;
     if (!forceReprobe) {
       try {
@@ -2213,6 +2224,7 @@
           hiddenCount += 1;
           if (expanded) {
             t.li.classList.remove('l2t-nav-hidden');
+            t.li.style.removeProperty('display');
             t.li.classList.add('l2t-nav-dimmed');
             const tag = document.createElement('span');
             tag.className = 'l2t-nav-empty-tag';
@@ -2220,10 +2232,12 @@
             t.a.appendChild(tag);
           } else {
             t.li.classList.add('l2t-nav-hidden');
+            t.li.style.setProperty('display', 'none', 'important');
             t.li.classList.remove('l2t-nav-dimmed');
           }
         } else {
           t.li.classList.remove('l2t-nav-hidden', 'l2t-nav-dimmed');
+          t.li.style.removeProperty('display');
         }
       }
 
@@ -2251,29 +2265,54 @@
       return;
     }
 
-    // 并发探测 9 个目标栏目内容状态并写入会话缓存
+    // 帧 0 立刻隐藏「教学工具 / 系统帮助」，其余栏目边测边藏、零闪烁
     const freshMap = {};
+    for (const t of targets) {
+      if (ALWAYS_COLLAPSE_SIDEBAR_ITEMS.has(t.label)) {
+        freshMap[t.label] = true;
+      }
+    }
+    if (Object.keys(freshMap).length) applyVisibility(freshMap, false);
+
+    // 并发探测剩余栏目内容状态并写入会话缓存
+    const needProbe = targets.filter(t => !ALWAYS_COLLAPSE_SIDEBAR_ITEMS.has(t.label));
     let idx = 0;
     const concurrency = 4;
     const worker = async () => {
-      while (idx < targets.length) {
-        const t = targets[idx++];
+      while (idx < needProbe.length) {
+        const t = needProbe[idx++];
         freshMap[t.label] = await probeSidebarItemIsEmpty(t.label, t.href);
+        if (freshMap[t.label]) applyVisibility(freshMap, false);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(concurrency, needProbe.length) }, worker));
     try {
       sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), map: freshMap }));
     } catch (_) {}
     applyVisibility(freshMap, false);
   }
 
+  function watchCourseSidebar() {
+    const run = () => {
+      const m = document.querySelector('#courseMenuPalette_contents');
+      if (m && m.querySelector('a[href]')) {
+        pruneEmptyCourseSidebar(false).catch(() => {});
+        return true;
+      }
+      return false;
+    };
+    if (run()) return;
+    const obs = new MutationObserver(() => {
+      if (run()) obs.disconnect();
+    });
+    if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => obs.disconnect(), 10000);
+  }
+
   function boot() {
     mountTopCapsule();
     mountFastNavigation();
-    if (document.querySelector('#courseMenuPalette_contents')) {
-      pruneEmptyCourseSidebar(false).catch(() => {});
-    }
+    watchCourseSidebar();
     if (/videoList\.action/i.test(HREF)) {
       takeoverVideoListPage(HREF, { spaMode: false });
     } else if (/portal\/execute\/tabs/i.test(HREF) || location.pathname === '/' || /tabAction/i.test(HREF)) {
