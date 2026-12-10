@@ -69,6 +69,64 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         handler._json(syncmod.load_index())
         return True
 
+    if method == "GET" and path == "/api/pku/home/layout":
+        handler._json(syncmod.get_home_layout_view())
+        return True
+
+    if method == "POST" and path == "/api/pku/home/classify":
+        body = handler._body()
+        if not isinstance(body, dict) or not isinstance(body.get("courses"), list):
+            handler._json({"error": "courses 必须是列表"}, 400)
+            return True
+        try:
+            res = syncmod.classify_home_courses(
+                body["courses"],
+                cfg=cfg,
+                force=bool(body.get("force", False)),
+            )
+            handler._json(res)
+        except Exception as exc:
+            handler._json({"error": f"课程自动分类失败：{exc}"}, 400)
+        return True
+
+    if method == "POST" and path == "/api/pku/home/category":
+        body = handler._body()
+        if not isinstance(body, dict):
+            handler._json({"error": "请求体无效"}, 400)
+            return True
+        action = str(body.get("action") or "add").strip().lower()
+        name = str(body.get("name") or "").strip()
+        try:
+            if action == "delete":
+                handler._json(syncmod.delete_home_category(name))
+            else:
+                handler._json(syncmod.add_home_category(name))
+        except ValueError as exc:
+            handler._json({"error": str(exc)}, 400)
+        return True
+
+    if method == "POST" and path == "/api/pku/home/move":
+        body = handler._body()
+        if not isinstance(body, dict):
+            handler._json({"error": "请求体无效"}, 400)
+            return True
+        try:
+            handler._json(syncmod.move_home_course(
+                str(body.get("pku_course_id") or "").strip(),
+                str(body.get("category") or "").strip(),
+            ))
+        except ValueError as exc:
+            handler._json({"error": str(exc)}, 400)
+        return True
+
+    if method == "POST" and path == "/api/pku/home/replays":
+        body = handler._body()
+        if not isinstance(body, dict) or not isinstance(body.get("replays"), dict):
+            handler._json({"error": "replays 必须是对象"}, 400)
+            return True
+        handler._json(syncmod.update_replay_status(body["replays"]))
+        return True
+
     if method == "POST" and path == "/api/pku/sync/courses":
         body = handler._body()
         courses = body.get("courses") if isinstance(body, dict) else None

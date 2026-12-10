@@ -403,3 +403,304 @@ def build_course_view(
             "material_count": len(rec.get("materials") or []),
         },
     }
+
+
+# ======================== 教学网首页课程分类与回放状态持久化 ========================
+
+DEFAULT_HOME_CATEGORIES: tuple[str, ...] = (
+    "专业课",
+    "思政课",
+    "通识课",
+    "体育课",
+    "外语课",
+    "其他",
+)
+
+_CLASSIFY_SYSTEM = (
+    "你是北京大学教务与课程分类助手。下面给出一组北大教学网课程名称（每条含 id 和课程名），"
+    "请你把每门课归入允许的分类之一。\n"
+    "分类参考标准：\n"
+    "- 思政课：习近平新时代中国特色社会主义思想概论、马克思主义基本原理、毛泽东思想和中国特色社会主义理论体系概论、"
+    "中国近现代史纲要、思想道德与法治、形势与政策、党史、社会主义发展史、四史、军事理论等；\n"
+    "- 体育课：体育、太极、游泳、网球、羽毛球、篮球、足球、乒乓球、击剑、健美操、体能、武术、户外、瑜伽、体测等；\n"
+    "- 外语课：大学英语、英语听说/读写/学术英语、日语、法语、德语、俄语、西班牙语、韩语、阿拉伯语等外语语言类课程；\n"
+    "- 专业课：数学、物理、化学、生物、计算机、信科、电子、微电子、经济、金融、法学、中文、历史、哲学、医学、"
+    "工学、社会学、新闻、信管等院系核心与专业选修/实验/研讨课程（含高等代数、数学分析、高等数学、程序设计、数据结构、"
+    "信息科学中的物理学、大学物理、线性代数、概率统计、计算概论等）；\n"
+    "- 通识课：全校公选课、核心通识课、艺术鉴赏、音乐、电影、心理健康、创新创业、写作与沟通、导论类跨学科通识课等；\n"
+    "- 其他：不属于以上类别的课程、科研训练、讲座、新生研讨或教务通知页。\n"
+    "请严格只输出一个 JSON 对象，键为课程 id，值为允许分类列表中的确切字符串，不要 Markdown 代码块或任何多余文字。"
+)
+
+_RULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("思政课", re.compile(
+        r"习近平|马克思|毛泽东|毛概|马原|近现代史|思修|思想道德|法治|形势与政策|社会主义|中国特色社会主义|党史|军事理论|国防教育",
+        re.I,
+    )),
+    ("体育课", re.compile(
+        r"体育|游泳|网球|羽毛球|乒乓球|篮球|足球|排球|太极|武术|击剑|健美|瑜伽|体能|跑步|定向越野|滑冰|滑雪|棒垒球|射箭|体测|健身",
+        re.I,
+    )),
+    ("外语课", re.compile(
+        r"英语|日语|法语|德语|俄语|西班牙语|韩语|朝鲜语|阿拉伯语|意大利语|葡萄牙语|外语|二外|English|Japanese|French|German",
+        re.I,
+    )),
+    ("通识课", re.compile(
+        r"通识|艺术|音乐|电影|戏剧|美术|书法|摄影|心理健康|美学|鉴赏|写作与沟通|创新创业|职业规划|礼仪|导赏",
+        re.I,
+    )),
+)
+
+
+def _home_layout_path() -> Path:
+    return sync_root() / "home_layout.json"
+
+
+def _normalize_layout(doc: dict[str, Any] | None) -> dict[str, Any]:
+    raw = doc if isinstance(doc, dict) else {}
+    cats_raw = raw.get("categories") if isinstance(raw.get("categories"), list) else []
+    cats: list[str] = []
+    # 先放入除「其他」外的默认分类，再保留用户自定义分类，最后放「其他」
+    for c in [x for x in DEFAULT_HOME_CATEGORIES if x != "其他"] + [str(x).strip() for x in cats_raw]:
+        if c and c != "其他" and c not in cats:
+            cats.append(c)
+    if "其他" in DEFAULT_HOME_CATEGORIES and "其他" not in cats:
+        cats.append("其他")
+    cat_set = set(cats)
+    cc_raw = raw.get("course_category") if isinstance(raw.get("course_category"), dict) else {}
+    course_category = {
+        str(k): str(v) for k, v in cc_raw.items()
+        if str(k).strip() and str(v).strip() in cat_set
+    }
+    mo_raw = raw.get("manual_overrides") if isinstance(raw.get("manual_overrides"), list) else []
+    manual_overrides = sorted({str(x).strip() for x in mo_raw if str(x).strip() in course_category})
+    rp_raw = raw.get("replay_status") if isinstance(raw.get("replay_status"), dict) else {}
+    replay_status: dict[str, dict[str, Any]] = {}
+    for k, v in rp_raw.items():
+        if not str(k).strip() or not isinstance(v, dict):
+            continue
+        replay_status[str(k)] = {
+            "has_replay": bool(v.get("has_replay")),
+            "video_count": int(v.get("video_count") or 0),
+            "checked_at": float(v.get("checked_at") or 0.0),
+        }
+    return {
+        "categories": cats,
+        "default_categories": list(DEFAULT_HOME_CATEGORIES),
+        "course_category": course_category,
+        "manual_overrides": manual_overrides,
+        "replay_status": replay_status,
+        "updated_at": float(raw.get("updated_at") or 0.0),
+    }
+
+
+def load_home_layout() -> dict[str, Any]:
+    p = _home_layout_path()
+    if p.is_file():
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            return _normalize_layout(doc)
+        except Exception:
+            pass
+    return _normalize_layout(None)
+
+
+def save_home_layout(layout: dict[str, Any]) -> dict[str, Any]:
+    norm = _normalize_layout(layout)
+    norm["updated_at"] = round(time.time(), 1)
+    _home_layout_path().write_text(
+        json.dumps(norm, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return norm
+
+
+def get_home_layout_view() -> dict[str, Any]:
+    """返回首页布局配置，并自动融合 index.json 中已同步的课堂实录视频计数。"""
+    layout = load_home_layout()
+    idx = load_index()
+    replays = dict(layout["replay_status"])
+    for cid, meta in (idx.get("courses") or {}).items():
+        vc = int((meta or {}).get("video_count") or 0)
+        if vc > 0:
+            prev = replays.get(cid) or {}
+            replays[cid] = {
+                "has_replay": True,
+                "video_count": max(vc, int(prev.get("video_count") or 0)),
+                "checked_at": max(float((meta or {}).get("updated_at") or 0.0), float(prev.get("checked_at") or 0.0)),
+            }
+    layout["replay_status"] = replays
+    return layout
+
+
+def _rule_classify_course(name: str, allowed: list[str]) -> str:
+    clean = clean_course_name(name)
+    for cat, pat in _RULE_PATTERNS:
+        if cat in allowed and pat.search(clean):
+            return cat
+    if "专业课" in allowed:
+        return "专业课"
+    return allowed[-1] if allowed else "其他"
+
+
+def _parse_json_object(raw: str) -> dict[str, str]:
+    s = (raw or "").strip()
+    m = re.search(r"\{.*\}", s, re.S)
+    if not m:
+        return {}
+    try:
+        parsed = json.loads(m.group(0))
+        if isinstance(parsed, dict):
+            return {str(k).strip(): str(v).strip() for k, v in parsed.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def classify_home_courses(
+    courses: list[dict[str, Any]],
+    *,
+    cfg: dict[str, Any] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """对教学网首页尚未分类的课程调用大模型自动分类并永久缓存，尊重用户手动移动结果。"""
+    from . import config as cfgmod
+    from . import summarize
+
+    layout = load_home_layout()
+    allowed = layout["categories"]
+    allowed_set = set(allowed)
+    manual_set = set(layout["manual_overrides"])
+    cc = dict(layout["course_category"])
+
+    pending: list[tuple[str, str]] = []
+    for item in courses or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("pku_course_id") or item.get("course_id") or item.get("id") or "").strip()
+        name = str(item.get("name") or item.get("raw_name") or "").strip()
+        if not cid or not name:
+            continue
+        if cid in manual_set:
+            continue
+        if not force and cid in cc and cc[cid] in allowed_set:
+            continue
+        pending.append((cid, clean_course_name(name)))
+
+    used_llm = False
+    llm_error = ""
+    if pending:
+        llm_map: dict[str, str] = {}
+        try:
+            llm_cfg = dict(summarize.resolve_summary_llm(cfg or cfgmod.load()))
+            llm_cfg["temperature"] = 0.0
+            llm_cfg["_usage_job"] = "教学网首页课程分类"
+            llm_cfg["_usage_stage"] = "课程自动分类"
+            cats_str = "、".join(allowed)
+            lines = [f'- id="{cid}" | 课程名="{cname}"' for cid, cname in pending]
+            user_msg = (
+                f"允许的分类列表（必须严格从中选择）：{cats_str}\n"
+                f"待分类课程：\n" + "\n".join(lines)
+            )
+            reply = summarize._chat(
+                llm_cfg,
+                [
+                    {"role": "system", "content": _CLASSIFY_SYSTEM},
+                    {"role": "user", "content": user_msg},
+                ],
+                None,
+            )
+            llm_map = _parse_json_object(reply)
+            if llm_map:
+                used_llm = True
+        except Exception as exc:
+            llm_error = str(exc)
+
+        for cid, cname in pending:
+            picked = llm_map.get(cid, "")
+            if picked not in allowed_set:
+                picked = _rule_classify_course(cname, allowed)
+            cc[cid] = picked
+
+        layout["course_category"] = cc
+        layout = save_home_layout(layout)
+
+    view = get_home_layout_view()
+    view["classified_count"] = len(pending)
+    view["used_llm"] = used_llm
+    if llm_error:
+        view["llm_fallback_reason"] = llm_error[:160]
+    return view
+
+
+def add_home_category(name: str) -> dict[str, Any]:
+    clean = re.sub(r"\s+", " ", str(name or "")).strip()
+    if not clean:
+        raise ValueError("分类名称不能为空")
+    if len(clean) > 24:
+        raise ValueError("分类名称过长（最多 24 个字符）")
+    layout = load_home_layout()
+    if clean not in layout["categories"]:
+        # 插在「其他」之前更符合阅读习惯
+        cats = list(layout["categories"])
+        if "其他" in cats:
+            cats.insert(cats.index("其他"), clean)
+        else:
+            cats.append(clean)
+        layout["categories"] = cats
+        save_home_layout(layout)
+    return get_home_layout_view()
+
+
+def delete_home_category(name: str) -> dict[str, Any]:
+    clean = str(name or "").strip()
+    if not clean:
+        raise ValueError("缺少分类名称")
+    if clean in DEFAULT_HOME_CATEGORIES:
+        raise ValueError(f"默认分类「{clean}」不可删除")
+    layout = load_home_layout()
+    if clean not in layout["categories"]:
+        return get_home_layout_view()
+    layout["categories"] = [c for c in layout["categories"] if c != clean]
+    fallback = "其他" if "其他" in layout["categories"] else layout["categories"][0]
+    for cid, cat in list(layout["course_category"].items()):
+        if cat == clean:
+            layout["course_category"][cid] = fallback
+    save_home_layout(layout)
+    return get_home_layout_view()
+
+
+def move_home_course(pku_course_id: str, category: str) -> dict[str, Any]:
+    cid = str(pku_course_id or "").strip()
+    cat = str(category or "").strip()
+    if not cid or not cat:
+        raise ValueError("缺少课程 ID 或目标分类")
+    layout = load_home_layout()
+    if cat not in layout["categories"]:
+        raise ValueError(f"目标分类「{cat}」不存在")
+    layout["course_category"][cid] = cat
+    overrides = set(layout["manual_overrides"])
+    overrides.add(cid)
+    layout["manual_overrides"] = sorted(overrides)
+    save_home_layout(layout)
+    return get_home_layout_view()
+
+
+def update_replay_status(replays: dict[str, Any]) -> dict[str, Any]:
+    layout = load_home_layout()
+    now = round(time.time(), 1)
+    changed = False
+    for cid, info in (replays or {}).items():
+        k = str(cid or "").strip()
+        if not k or not isinstance(info, dict):
+            continue
+        vc = int(info.get("video_count") or 0)
+        has_r = bool(info.get("has_replay", vc > 0))
+        layout["replay_status"][k] = {
+            "has_replay": has_r,
+            "video_count": vc,
+            "checked_at": now,
+        }
+        changed = True
+    if changed:
+        save_home_layout(layout)
+    return get_home_layout_view()

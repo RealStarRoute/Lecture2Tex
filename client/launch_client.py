@@ -258,6 +258,53 @@ class DesktopActions:
         except Exception as exc:
             return {"error": str(exc)}
 
+    def pku_get_home_layout(self):
+        try:
+            return _get_local_json(self._base, "/api/pku/home/layout")
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_classify_home_courses(self, courses, force=False):
+        try:
+            return _post_local_json(
+                self._base,
+                "/api/pku/home/classify",
+                {"courses": courses or [], "force": bool(force)},
+                timeout=60,
+            )
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_manage_home_category(self, action, name):
+        try:
+            return _post_local_json(
+                self._base,
+                "/api/pku/home/category",
+                {"action": str(action or "add"), "name": str(name or "")},
+            )
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_move_home_course(self, pku_course_id, category):
+        try:
+            return _post_local_json(
+                self._base,
+                "/api/pku/home/move",
+                {"pku_course_id": str(pku_course_id or ""), "category": str(category or "")},
+            )
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_update_home_replays(self, replays):
+        try:
+            return _post_local_json(
+                self._base,
+                "/api/pku/home/replays",
+                {"replays": replays or {}},
+            )
+        except Exception as exc:
+            return {"error": str(exc)}
+
     def pku_get_alerts(self, course_id=""):
         try:
             qs = f"?course={urllib.parse.quote(str(course_id), safe='')}" if course_id else ""

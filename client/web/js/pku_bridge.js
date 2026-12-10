@@ -600,6 +600,50 @@
       .l2t-meta-box{background:#faf8f5;border:1px solid #e5e2dc;border-radius:8px;padding:10px 12px;max-height:220px;overflow:auto;font-size:12px}
       .l2t-meta-box h4{margin:0 0 6px;font-size:12.5px;color:#8c1d24}
       .l2t-meta-box ul{margin:0;padding-left:16px;color:#4b5563;line-height:1.55}
+
+      /* 教学网首页：自动分类、拖拽整理与「回放，启动！」 */
+      #l2tHomeCourseBoard{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#1f2329;padding:4px 0 10px}
+      #l2tHomeCourseBoard *{box-sizing:border-box}
+      .l2t-home-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid #ece8e1}
+      .l2t-home-bar-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+      .l2t-home-bar-title{font-size:14px;font-weight:700;color:#8c1d24}
+      .l2t-home-hint{font-size:11.5px;color:#6b7280}
+      .l2t-home-bar-ops{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+      .l2t-home-btn{border:1px solid #d6d2cc;background:#fff;color:#2b2f36;border-radius:7px;padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;transition:.15s}
+      .l2t-home-btn:hover{border-color:#8c1d24;color:#8c1d24;background:#fdf8f6}
+      .l2t-home-btn.primary{background:#8c1d24;border-color:#8c1d24;color:#fff}
+      .l2t-home-btn.primary:hover{background:#a3252c}
+      .l2t-cat-list{display:flex;flex-direction:column;gap:10px}
+      .l2t-cat-group{border:1px solid #e5e2dc;border-radius:10px;background:#fcfbf9;overflow:hidden;transition:border-color .15s,box-shadow .15s,background .15s}
+      .l2t-cat-group.is-dragover{border-color:#8c1d24;background:#fdf4f4;box-shadow:0 0 0 2px rgba(140,29,36,.18)}
+      .l2t-cat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:#f7f4ef;border-bottom:1px solid #ece8e1;user-select:none}
+      .l2t-cat-head-left{display:flex;align-items:center;gap:7px;cursor:pointer;flex:1;min-width:0}
+      .l2t-cat-name{font-size:13px;font-weight:700;color:#1f2329}
+      .l2t-cat-cnt{font-size:11px;padding:1px 7px;border-radius:999px;background:#eae5dd;color:#575d66;font-weight:600}
+      .l2t-cat-del{border:none;background:transparent;color:#9ca3af;font-size:13px;cursor:pointer;padding:2px 6px;border-radius:5px}
+      .l2t-cat-del:hover{background:#fee2e2;color:#b91c1c}
+      .l2t-cat-body{padding:10px 12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;min-height:44px}
+      .l2t-cat-body.is-collapsed{display:none}
+      .l2t-cat-empty{grid-column:1 / -1;font-size:12px;color:#9ca3af;text-align:center;padding:8px 0;border:1px dashed #e2ddd5;border-radius:8px}
+      .l2t-home-course{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 11px;border:1px solid #e5e2dc;border-radius:9px;background:#fff;cursor:grab;transition:.15s}
+      .l2t-home-course:hover{border-color:#c9a6a8;box-shadow:0 3px 10px rgba(140,29,36,.07)}
+      .l2t-home-course.is-dragging{opacity:.45;cursor:grabbing}
+      .l2t-home-course-main{display:flex;align-items:flex-start;gap:6px;min-width:0;flex:1}
+      .l2t-drag-grip{color:#b5afa6;font-size:12px;line-height:1.4;flex:none;user-select:none}
+      .l2t-home-course-info{min-width:0;flex:1}
+      .l2t-home-course-link{display:block;font-size:13px;font-weight:600;color:#1f2329!important;text-decoration:none!important;line-height:1.4;word-break:break-word}
+      .l2t-home-course-link:hover{color:#8c1d24!important;text-decoration:underline!important}
+      .l2t-home-course-sub{font-size:11px;color:#6b7280;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .l2t-replay-btn{flex:none;display:inline-flex;align-items:center;gap:3px;padding:4px 9px;border-radius:999px;background:linear-gradient(180deg,#a8232a,#8c1d24);color:#fff!important;font-size:11.5px;font-weight:700;text-decoration:none!important;white-space:nowrap;box-shadow:0 2px 6px rgba(140,29,36,.22);transition:.15s}
+      .l2t-replay-btn:hover{background:linear-gradient(180deg,#bd2931,#77161c);transform:translateY(-1px)}
+
+      /* 课程内左边栏空栏目折叠 */
+      .l2t-nav-hidden{display:none!important}
+      .l2t-nav-dimmed a{opacity:.52}
+      .l2t-nav-empty-tag{font-size:10px;color:#9ca3af;margin-left:4px}
+      #l2tEmptyNavToggle{list-style:none;margin:8px 6px 4px;padding:6px 8px;border-top:1px dashed rgba(140,29,36,.2);display:flex;align-items:center;justify-content:space-between;gap:4px}
+      #l2tEmptyNavToggle button{border:none;background:transparent;color:#7b7f87;font-size:11.5px;cursor:pointer;padding:2px 4px;border-radius:5px}
+      #l2tEmptyNavToggle button:hover{background:rgba(140,29,36,.08);color:#8c1d24}
     `;
     document.head.appendChild(style);
 
@@ -1555,12 +1599,584 @@
     });
   }
 
+  // ======================== 7. 教学网首页：自动分类、拖拽移动、字典序与「回放，启动！」 ========================
+  function cleanHomeCourseName(raw) {
+    let s = String(raw || '').trim();
+    s = s.replace(/[（(]\s*\d{2,4}\s*[-–—]\s*\d{2,4}\s*学年[^)）]*[)）]/g, '');
+    s = s.replace(/[（(]\s*\d{4}\s*[-–—]\s*\d{4}[^)）]*[)）]/g, '');
+    s = s.replace(/^\s*\d{6,10}\s*[-_.\s]+/, '');
+    return s.replace(/\s+/g, ' ').trim() || String(raw || '').trim();
+  }
+
+  function extractHomeCourseList() {
+    // 优先在「我的课程」portlet 内查找课程列表，兼容不同学期分组
+    const lists = Array.from(document.querySelectorAll('ul.courseListing, ul.portletList-img.courseListing'));
+    let hostContainer = null;
+    const map = new Map();
+
+    const harvestFromRoot = (root) => {
+      root.querySelectorAll('li').forEach(li => {
+        const a = li.querySelector('a[href*="launcher?type=Course"], a[href*="course_id="]');
+        if (!a) return;
+        const href = absUrl(a.getAttribute('href') || '', location.href);
+        const cid = parseCourseIdFromUrl(href);
+        const rawName = (a.textContent || '').trim().replace(/\s+/g, ' ');
+        if (!cid || !rawName || rawName.length < 2 || map.has(cid)) return;
+        const infoEl = li.querySelector('.courseInformation, .name');
+        const teacher = infoEl ? (infoEl.textContent || '').replace(/^教师[：:]\s*/, '').trim().replace(/\s+/g, ' ') : '';
+        map.set(cid, {
+          pku_course_id: cid,
+          raw_name: rawName,
+          clean_name: cleanHomeCourseName(rawName),
+          url: href,
+          teacher: teacher && teacher !== rawName ? teacher : '',
+        });
+      });
+    };
+
+    if (lists.length) {
+      hostContainer = lists[0].closest('.collapsible') || lists[0].parentElement;
+      lists.forEach(ul => harvestFromRoot(ul));
+    } else {
+      const links = document.querySelectorAll('a[href*="launcher?type=Course"], a[href*="course_id="]');
+      links.forEach(a => {
+        const href = absUrl(a.getAttribute('href') || '', location.href);
+        const cid = parseCourseIdFromUrl(href);
+        const rawName = (a.textContent || '').trim().replace(/\s+/g, ' ');
+        if (!cid || !rawName || rawName.length < 2 || map.has(cid)) return;
+        if (!hostContainer) hostContainer = a.closest('.collapsible, .portlet, ul')?.parentElement || a.closest('ul')?.parentElement;
+        map.set(cid, {
+          pku_course_id: cid,
+          raw_name: rawName,
+          clean_name: cleanHomeCourseName(rawName),
+          url: href,
+          teacher: '',
+        });
+      });
+    }
+    return { hostContainer, origLists: lists, courses: Array.from(map.values()) };
+  }
+
+  async function mountHomeCourseOrganizer() {
+    if (document.getElementById('l2tHomeCourseBoard')) return;
+    const found = extractHomeCourseList();
+    if (!found.hostContainer || !found.courses.length) return;
+
+    const { hostContainer, origLists, courses } = found;
+    const api = await waitPyApi(5000);
+    if (!api || typeof api.pku_get_home_layout !== 'function') return;
+
+    // 隐藏原版平铺课程列表（保留「原始列表」切换按钮）
+    const origEls = origLists.length ? origLists : [];
+    const origTermHeads = Array.from(hostContainer.querySelectorAll('.termHeading, h3.termHeading, .courseRole'));
+    const hiddenOriginals = [...origEls, ...origTermHeads];
+    let showOriginal = false;
+    const setOrigVisible = (vis) => {
+      showOriginal = vis;
+      hiddenOriginals.forEach(el => { el.style.display = vis ? '' : 'none'; });
+    };
+    setOrigVisible(false);
+
+    const board = document.createElement('div');
+    board.id = 'l2tHomeCourseBoard';
+    hostContainer.prepend(board);
+
+    const state = {
+      layout: {
+        categories: ['专业课', '思政课', '通识课', '体育课', '外语课', '其他'],
+        default_categories: ['专业课', '思政课', '通识课', '体育课', '外语课', '其他'],
+        course_category: {},
+        manual_overrides: [],
+        replay_status: {},
+      },
+      collapsed: new Set(),
+      classifying: false,
+      probingReplays: false,
+      draggingCid: '',
+      addingCat: false,
+      confirmDelCat: '',
+    };
+
+    const renderBoard = () => {
+      const cats = state.layout.categories || [];
+      const defaults = new Set(state.layout.default_categories || ['专业课', '思政课', '通识课', '体育课', '外语课', '其他']);
+      const cc = state.layout.course_category || {};
+      const replays = state.layout.replay_status || {};
+
+      const buckets = new Map();
+      cats.forEach(c => buckets.set(c, []));
+      const fallbackCat = buckets.has('其他') ? '其他' : (cats[0] || '其他');
+      if (!buckets.has(fallbackCat)) buckets.set(fallbackCat, []);
+
+      for (const c of courses) {
+        const assigned = cc[c.pku_course_id];
+        const target = (assigned && buckets.has(assigned)) ? assigned : fallbackCat;
+        buckets.get(target).push(c);
+      }
+
+      // 每个分类内部严格按课程名字典序排列
+      for (const list of buckets.values()) {
+        list.sort((a, b) => a.clean_name.localeCompare(b.clean_name, 'zh-Hans-CN'));
+      }
+
+      const statusBits = [];
+      if (state.classifying) statusBits.push('✨ 正在智能分类…');
+      if (state.probingReplays) statusBits.push('🎬 正在检测课堂实录…');
+      const hintText = statusBits.length ? statusBits.join(' · ') : '按字典序排列 · 拖拽卡片可移动到其他分类';
+
+      const groupsHtml = cats.map(cat => {
+        const list = buckets.get(cat) || [];
+        const isCollapsed = state.collapsed.has(cat);
+        const canDel = !defaults.has(cat);
+        const cardsHtml = list.length ? list.map(c => {
+          const rp = replays[c.pku_course_id];
+          const hasReplay = Boolean(rp && rp.has_replay);
+          const vc = rp ? Number(rp.video_count || 0) : 0;
+          const replayHref = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(c.pku_course_id)}&mode=view`;
+          return `<div class="l2t-home-course" draggable="true" data-home-cid="${esc(c.pku_course_id)}">
+            <div class="l2t-home-course-main">
+              <span class="l2t-drag-grip" title="按住拖拽到其他分类">⋮⋮</span>
+              <div class="l2t-home-course-info">
+                <a class="l2t-home-course-link" href="${esc(c.url)}">${esc(c.clean_name)}</a>
+                ${c.teacher ? `<div class="l2t-home-course-sub">${esc(c.teacher)}</div>` : ''}
+              </div>
+            </div>
+            ${hasReplay ? `<a class="l2t-replay-btn" href="${esc(replayHref)}" title="直达记学增强版课堂实录${vc ? `（共 ${vc} 讲）` : ''}">▶ 回放，启动！</a>` : ''}
+          </div>`;
+        }).join('') : `<div class="l2t-cat-empty">暂无课程，可将课程卡片拖到此处</div>`;
+
+        return `<section class="l2t-cat-group" data-cat-drop="${esc(cat)}">
+          <div class="l2t-cat-head">
+            <div class="l2t-cat-head-left" data-cat-toggle="${esc(cat)}">
+              <span>${isCollapsed ? '▸' : '▾'}</span>
+              <span class="l2t-cat-name">${esc(cat)}</span>
+              <span class="l2t-cat-cnt">${list.length}</span>
+            </div>
+            ${canDel ? (
+              state.confirmDelCat === cat
+                ? `<span style="display:inline-flex;gap:4px;align-items:center"><button type="button" class="l2t-home-btn primary" style="padding:2px 7px;font-size:11px" data-cat-del-ok="${esc(cat)}">确认删除</button><button type="button" class="l2t-home-btn" style="padding:2px 7px;font-size:11px" data-cat-del-no="1">取消</button></span>`
+                : `<button type="button" class="l2t-cat-del" data-cat-del="${esc(cat)}" title="删除自定义分类（课程将移至「其他」）">✕</button>`
+            ) : ''}
+          </div>
+          <div class="l2t-cat-body ${isCollapsed ? 'is-collapsed' : ''}">${cardsHtml}</div>
+        </section>`;
+      }).join('');
+
+      board.innerHTML = `
+        <div class="l2t-home-bar">
+          <div class="l2t-home-bar-left">
+            <span class="l2t-home-bar-title">📚 课程智能分类</span>
+            <span class="l2t-home-hint">${esc(hintText)}</span>
+          </div>
+          <div class="l2t-home-bar-ops">
+            ${state.addingCat ? `
+              <input type="text" id="l2tNewCatInput" placeholder="新分类名（如：双学位）" maxlength="24" style="padding:4px 8px;border:1px solid #8c1d24;border-radius:7px;font-size:12px;width:155px;outline:none" />
+              <button type="button" class="l2t-home-btn primary" data-home-add-ok="1">确定</button>
+              <button type="button" class="l2t-home-btn" data-home-add-cancel="1">取消</button>
+            ` : `<button type="button" class="l2t-home-btn primary" data-home-add-cat="1">＋ 新建分类</button>`}
+            <button type="button" class="l2t-home-btn" data-home-reprobe="1" ${state.probingReplays ? 'disabled' : ''}>↻ 检测回放</button>
+            <button type="button" class="l2t-home-btn" data-home-toggle-orig="1">${showOriginal ? '隐藏原始列表' : '原始列表'}</button>
+          </div>
+        </div>
+        <div class="l2t-cat-list">${groupsHtml}</div>
+      `;
+    };
+
+    const submitNewCategory = async () => {
+      const inp = board.querySelector('#l2tNewCatInput');
+      const name = (inp?.value || '').trim();
+      if (!name) {
+        state.addingCat = false;
+        renderBoard();
+        return;
+      }
+      const res = await api.pku_manage_home_category('add', name);
+      state.addingCat = false;
+      if (res && !res.error) {
+        state.layout = res;
+        renderBoard();
+        showToast(`已新增分类「${name}」`);
+      } else {
+        renderBoard();
+        showToast('新建分类失败：' + (res?.error || '未知错误'));
+      }
+    };
+
+    board.addEventListener('keydown', (e) => {
+      if (e.target && e.target.id === 'l2tNewCatInput') {
+        if (e.key === 'Enter') { e.preventDefault(); submitNewCategory(); }
+        else if (e.key === 'Escape') { state.addingCat = false; renderBoard(); }
+      }
+    });
+
+    // 事件委托：新建分类 / 删除分类 / 折叠 / 原始列表 / 拖拽移动
+    board.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-home-add-cat]')) {
+        state.addingCat = true;
+        renderBoard();
+        board.querySelector('#l2tNewCatInput')?.focus();
+        return;
+      }
+      if (e.target.closest('[data-home-add-ok]')) {
+        await submitNewCategory();
+        return;
+      }
+      if (e.target.closest('[data-home-add-cancel]')) {
+        state.addingCat = false;
+        renderBoard();
+        return;
+      }
+      const delBtn = e.target.closest('[data-cat-del]');
+      if (delBtn) {
+        state.confirmDelCat = delBtn.dataset.catDel || '';
+        renderBoard();
+        return;
+      }
+      if (e.target.closest('[data-cat-del-no]')) {
+        state.confirmDelCat = '';
+        renderBoard();
+        return;
+      }
+      const delOk = e.target.closest('[data-cat-del-ok]');
+      if (delOk) {
+        const cat = delOk.dataset.catDelOk;
+        state.confirmDelCat = '';
+        const res = await api.pku_manage_home_category('delete', cat);
+        if (res && !res.error) {
+          state.layout = res;
+          renderBoard();
+          showToast(`已删除分类「${cat}」`);
+        } else {
+          showToast('删除分类失败：' + (res?.error || '未知错误'));
+        }
+        return;
+      }
+      const tgl = e.target.closest('[data-cat-toggle]');
+      if (tgl) {
+        const cat = tgl.dataset.catToggle;
+        if (state.collapsed.has(cat)) state.collapsed.delete(cat);
+        else state.collapsed.add(cat);
+        renderBoard();
+        return;
+      }
+      if (e.target.closest('[data-home-toggle-orig]')) {
+        setOrigVisible(!showOriginal);
+        renderBoard();
+        return;
+      }
+      if (e.target.closest('[data-home-reprobe]')) {
+        probeAllReplays(true);
+      }
+    });
+
+    board.addEventListener('dragstart', (e) => {
+      const card = e.target.closest('[data-home-cid]');
+      if (!card) return;
+      state.draggingCid = card.dataset.homeCid || '';
+      card.classList.add('is-dragging');
+      try {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', state.draggingCid);
+      } catch (_) {}
+    });
+
+    board.addEventListener('dragend', () => {
+      state.draggingCid = '';
+      board.querySelectorAll('.is-dragging').forEach(el => el.classList.remove('is-dragging'));
+      board.querySelectorAll('.is-dragover').forEach(el => el.classList.remove('is-dragover'));
+    });
+
+    board.addEventListener('dragover', (e) => {
+      const grp = e.target.closest('[data-cat-drop]');
+      if (!grp) return;
+      e.preventDefault();
+      try { e.dataTransfer.dropEffect = 'move'; } catch (_) {}
+      board.querySelectorAll('.l2t-cat-group.is-dragover').forEach(el => {
+        if (el !== grp) el.classList.remove('is-dragover');
+      });
+      grp.classList.add('is-dragover');
+    });
+
+    board.addEventListener('dragleave', (e) => {
+      const grp = e.target.closest('[data-cat-drop]');
+      if (grp && !grp.contains(e.relatedTarget)) {
+        grp.classList.remove('is-dragover');
+      }
+    });
+
+    board.addEventListener('drop', async (e) => {
+      const grp = e.target.closest('[data-cat-drop]');
+      if (!grp) return;
+      e.preventDefault();
+      grp.classList.remove('is-dragover');
+      const targetCat = grp.dataset.catDrop;
+      let cid = state.draggingCid;
+      if (!cid) {
+        try { cid = e.dataTransfer.getData('text/plain'); } catch (_) {}
+      }
+      if (!cid || !targetCat) return;
+      // 立即乐观更新 UI 并按字典序重排
+      state.layout.course_category = { ...(state.layout.course_category || {}), [cid]: targetCat };
+      state.collapsed.delete(targetCat);
+      renderBoard();
+      const res = await api.pku_move_home_course(cid, targetCat);
+      if (res && !res.error) {
+        state.layout = res;
+        renderBoard();
+        showToast(`已移动到「${targetCat}」`);
+      } else {
+        showToast('移动失败：' + (res?.error || '未知错误'));
+      }
+    });
+
+    const probeAllReplays = async (force = false) => {
+      if (state.probingReplays) return;
+      const nowSec = Date.now() / 1000;
+      const existing = state.layout.replay_status || {};
+      const need = courses.filter(c => {
+        if (force) return true;
+        const r = existing[c.pku_course_id];
+        return !r || !r.checked_at || (nowSec - r.checked_at) > 21600;
+      });
+      if (!need.length) return;
+      state.probingReplays = true;
+      renderBoard();
+
+      const updates = {};
+      const concurrency = 4;
+      let idx = 0;
+      const worker = async () => {
+        while (idx < need.length) {
+          const cur = need[idx++];
+          try {
+            const vUrl = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cur.pku_course_id)}&mode=view`;
+            const got = await fetchDoc(vUrl);
+            const vids = got ? parseVideoListDoc(got.doc, got.finalUrl) : [];
+            updates[cur.pku_course_id] = { has_replay: vids.length > 0, video_count: vids.length };
+            state.layout.replay_status = {
+              ...(state.layout.replay_status || {}),
+              [cur.pku_course_id]: { has_replay: vids.length > 0, video_count: vids.length, checked_at: Date.now() / 1000 },
+            };
+          } catch (_) {
+            updates[cur.pku_course_id] = { has_replay: false, video_count: 0 };
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, need.length) }, worker));
+      state.probingReplays = false;
+      if (Object.keys(updates).length && typeof api.pku_update_home_replays === 'function') {
+        const res = await api.pku_update_home_replays(updates);
+        if (res && !res.error) state.layout = res;
+      }
+      renderBoard();
+    };
+
+    // 1. 先加载本地已缓存分类与回放状态，0 延迟秒渲染
+    const initial = await api.pku_get_home_layout();
+    if (initial && !initial.error) state.layout = initial;
+    renderBoard();
+
+    // 2. 若有新课程尚未分类，调用后端大模型自动分类并永久缓存
+    const ccNow = state.layout.course_category || {};
+    const hasUnclassified = courses.some(c => !ccNow[c.pku_course_id]);
+    if (hasUnclassified && typeof api.pku_classify_home_courses === 'function') {
+      state.classifying = true;
+      renderBoard();
+      const clsRes = await api.pku_classify_home_courses(
+        courses.map(c => ({ pku_course_id: c.pku_course_id, name: c.raw_name })),
+        false,
+      );
+      state.classifying = false;
+      if (clsRes && !clsRes.error) state.layout = clsRes;
+      renderBoard();
+    }
+
+    // 3. 后台并发探测未缓存的课堂实录，仅对真实有回放的课程亮起「▶ 回放，启动！」
+    probeAllReplays(false).catch(() => {});
+  }
+
+  function watchHomeCourseOrganizer() {
+    const tryMount = () => {
+      if (document.getElementById('l2tHomeCourseBoard')) return true;
+      const found = extractHomeCourseList();
+      if (found.hostContainer && found.courses.length) {
+        mountHomeCourseOrganizer().catch(() => {});
+        return true;
+      }
+      return false;
+    };
+    if (tryMount()) return;
+    const obs = new MutationObserver(() => {
+      if (tryMount()) obs.disconnect();
+    });
+    if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => obs.disconnect(), 15000);
+  }
+
+  // ======================== 8. 课程左边栏：仅检测 9 个目标栏目，空内容隐藏 + 底部展开开关 ========================
+  const PRUNABLE_SIDEBAR_ITEMS = new Set([
+    '课堂实录', '课程作业', '答疑讨论', '口语训练',
+    '协作小组', '学习日志', '个人成绩', '教学工具', '系统帮助',
+  ]);
+
+  const EMPTY_PAGE_PATTERNS = /没有要显示的|没有可用|暂无(?:内容|记录|数据|通知|作业|成绩|讨论|小组|日志)|未找到任何|无内容|还没有(?:任何|创建|发布)|Nothing to display|No items found|no content|There are no/i;
+
+  async function probeSidebarItemIsEmpty(label, url) {
+    try {
+      const parsed = new URL(url, location.href);
+      if (parsed.origin !== location.origin) return false; // 跨域链接（如外部帮助页）保守不误藏
+      const got = await fetchDoc(parsed.href);
+      if (!got || !got.doc) return false;
+      const doc = got.doc;
+
+      if (label === '课堂实录') {
+        return parseVideoListDoc(doc, got.finalUrl).length === 0;
+      }
+
+      const main = doc.querySelector('#containerdiv, #contentPanel, #content, main') || doc.body;
+      if (!main) return false;
+
+      if (label === '课程作业') {
+        const items = main.querySelectorAll('#content_listContainer > li');
+        if (items.length > 0) return false;
+        if (main.querySelector('#content_listContainer')) return true;
+        return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+      }
+
+      if (label === '答疑讨论') {
+        const rows = main.querySelectorAll('tbody#listContainer_databody tr:not(.noItems), .dbThread, .forumRow');
+        if (rows.length > 0) return false;
+        if (main.querySelector('tbody#listContainer_databody, #listContainer_databody')) return true;
+        return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+      }
+
+      if (label === '个人成绩') {
+        const rows = main.querySelectorAll('.grades_wrapper .sortable_item_row, .gradeTableNew .row.gradable_item_row, #grades_wrapper .sortable_item_row, tbody[id*="databody"] tr:not(.noItems)');
+        if (rows.length > 0) return false;
+        if (main.querySelector('.grades_wrapper, #grades_wrapper')) return true;
+        return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+      }
+
+      // 口语训练 / 协作小组 / 学习日志 / 教学工具 / 系统帮助
+      const richCount = main.querySelectorAll(
+        '#content_listContainer > li, tbody[id*="databody"] tr:not(.noItems), .groupItem, .blog_entry, .journalEntry, .toolItem, ul.item_list > li, .portletList-img > li'
+      ).length;
+      if (richCount > 0) return false;
+      if (main.querySelector('#content_listContainer, tbody[id*="databody"]')) return true;
+      return EMPTY_PAGE_PATTERNS.test(main.textContent || '');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function pruneEmptyCourseSidebar(forceReprobe = false) {
+    const menu = document.querySelector('#courseMenuPalette_contents');
+    if (!menu) return;
+    const cid = parseCourseIdFromUrl(location.href);
+    if (!cid) return;
+
+    const allLis = Array.from(menu.querySelectorAll(':scope > li')).filter(li => li.id !== 'l2tEmptyNavToggle');
+    const targets = [];
+    for (const li of allLis) {
+      const a = li.querySelector('a[href]');
+      if (!a) continue;
+      const label = (a.textContent || '').trim().replace(/\s*\(空\)\s*$/, '').trim();
+      if (!PRUNABLE_SIDEBAR_ITEMS.has(label)) continue;
+      const href = absUrl(a.getAttribute('href') || '', location.href);
+      // 不隐藏当前正在浏览的栏目
+      const isActive = li.classList.contains('active') || href === location.href;
+      targets.push({ li, a, label, href, isActive });
+    }
+    if (!targets.length) return;
+
+    const cacheKey = `__l2t_nav_empty_${cid}`;
+    let emptyMap = null;
+    if (!forceReprobe) {
+      try {
+        const raw = sessionStorage.getItem(cacheKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.ts && (Date.now() - parsed.ts) < 1800000 && parsed.map) {
+            emptyMap = parsed.map;
+          }
+        }
+      } catch (_) {}
+    }
+
+    const applyVisibility = (map, expanded = false) => {
+      let hiddenCount = 0;
+      for (const t of targets) {
+        const isEmpty = Boolean(map[t.label]) && !t.isActive;
+        t.li.querySelectorAll('.l2t-nav-empty-tag').forEach(el => el.remove());
+        if (isEmpty) {
+          hiddenCount += 1;
+          if (expanded) {
+            t.li.classList.remove('l2t-nav-hidden');
+            t.li.classList.add('l2t-nav-dimmed');
+            const tag = document.createElement('span');
+            tag.className = 'l2t-nav-empty-tag';
+            tag.textContent = '(空)';
+            t.a.appendChild(tag);
+          } else {
+            t.li.classList.add('l2t-nav-hidden');
+            t.li.classList.remove('l2t-nav-dimmed');
+          }
+        } else {
+          t.li.classList.remove('l2t-nav-hidden', 'l2t-nav-dimmed');
+        }
+      }
+
+      const oldToggle = document.getElementById('l2tEmptyNavToggle');
+      if (oldToggle) oldToggle.remove();
+      if (hiddenCount > 0) {
+        const li = document.createElement('li');
+        li.id = 'l2tEmptyNavToggle';
+        li.innerHTML = `
+          <button type="button" data-nav-expand="1">${expanded ? `收起空栏目 (${hiddenCount}) ▴` : `展开空栏目 (${hiddenCount}) ▾`}</button>
+          <button type="button" data-nav-reprobe="1" title="重新检测空栏目">↻</button>
+        `;
+        li.querySelector('[data-nav-expand]')?.addEventListener('click', () => {
+          applyVisibility(map, !expanded);
+        });
+        li.querySelector('[data-nav-reprobe]')?.addEventListener('click', () => {
+          pruneEmptyCourseSidebar(true);
+        });
+        menu.appendChild(li);
+      }
+    };
+
+    if (emptyMap) {
+      applyVisibility(emptyMap, false);
+      return;
+    }
+
+    // 并发探测 9 个目标栏目内容状态并写入会话缓存
+    const freshMap = {};
+    let idx = 0;
+    const concurrency = 4;
+    const worker = async () => {
+      while (idx < targets.length) {
+        const t = targets[idx++];
+        freshMap[t.label] = await probeSidebarItemIsEmpty(t.label, t.href);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
+    try {
+      sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), map: freshMap }));
+    } catch (_) {}
+    applyVisibility(freshMap, false);
+  }
+
   function boot() {
     mountTopCapsule();
     mountFastNavigation();
+    if (document.querySelector('#courseMenuPalette_contents')) {
+      pruneEmptyCourseSidebar(false).catch(() => {});
+    }
     if (/videoList\.action/i.test(HREF)) {
       takeoverVideoListPage(HREF, { spaMode: false });
     } else if (/portal\/execute\/tabs/i.test(HREF) || location.pathname === '/' || /tabAction/i.test(HREF)) {
+      watchHomeCourseOrganizer();
       setTimeout(crawlHomeCourses, 2500);
     }
   }
