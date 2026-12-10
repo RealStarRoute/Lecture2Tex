@@ -67,7 +67,8 @@ def _download_mp4(url: str, dest: Path, jwt: str, key: str) -> None:
     if jwt:
         headers["Authorization"] = f"Bearer {jwt}"
     tmp = dest.with_suffix(".mp4.part")
-    with requests.get(url, headers=headers, stream=True, timeout=(20, 60)) as resp:
+    with requests.get(url, headers=headers, stream=True, timeout=(20, 60),
+                      proxies={"http": None, "https": None}) as resp:
         resp.raise_for_status()
         total = int(resp.headers.get("Content-Length") or "0")
         got = 0
@@ -101,45 +102,52 @@ def _parse_hms(s: str) -> float:
         return 0.0
 
 
-def _build_ffmpeg_hls_cmd(url: str, dest_tmp: Path, jwt: str) -> list[str]:
-    """构造 FFmpeg 拉取 HLS (.m3u8) 的命令：优先本机 ffmpeg，Windows 无本机版则自动走 WSL ffmpeg。"""
+def _build_ffmpeg_hls_cmd(url: str, dest_tmp: Path, jwt: str) -> tuple[list[str], dict[str, str] | None]:
+    """构造 FFmpeg 拉取 HLS (.m3u8) 的命令：
+    - 优先本机 ffmpeg，Windows 无本机版则自动走 WSL ffmpeg；
+    - 自动清掉校内直连的 http_proxy/https_proxy 环境变量，同时白名单保留 httpproxy/data 以防回退。
+    """
     hdr = "Referer: https://onlineroomse.pku.edu.cn/\r\n"
     if jwt:
         hdr += f"Authorization: Bearer {jwt}\r\n"
     common_args = [
         "-nostdin", "-y", "-v", "info", "-stats",
-        "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+        "-protocol_whitelist", "file,http,https,httpproxy,tcp,tls,crypto,data",
         "-allowed_extensions", "ALL",
         "-headers", hdr,
         "-i", url,
         "-c", "copy", "-bsf:a", "aac_adtstoasc",
     ]
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+    }
     ffmpeg = transcribe._find_ffmpeg()
     if Path(ffmpeg).is_file() or shutil.which(ffmpeg):
-        return [ffmpeg, *common_args, str(dest_tmp)]
+        return [ffmpeg, *common_args, str(dest_tmp)], clean_env
 
     if os.name == "nt":
         prefix = pipeline._wsl_prefix(cfgmod.ROOT.parent)
         if prefix and not pipeline._wsl_unavailable(prefix):
             wsl_out = pipeline._wsl_path(dest_tmp, prefix)
-            # 在 WSL 内按 PATH -> ~/.local/bin/ffmpeg -> ~/bin/ffmpeg 顺次查找
             import shlex
             args_q = " ".join(shlex.quote(a) for a in [*common_args, wsl_out])
             bash_cmd = (
+                'unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY; '
                 'FF="$(command -v ffmpeg || true)"; '
                 '[ -x "$FF" ] || FF="$HOME/.local/bin/ffmpeg"; '
                 '[ -x "$FF" ] || FF="$HOME/bin/ffmpeg"; '
                 '[ -x "$FF" ] || { echo "NO_WSL_FFMPEG" >&2; exit 127; }; '
                 f'exec "$FF" {args_q}'
             )
-            return [*prefix, "bash", "-lc", bash_cmd]
+            return [*prefix, "bash", "-lc", bash_cmd], clean_env
 
     raise RuntimeError("未找到 ffmpeg（本机及 WSL 均未安装），无法下载 HLS (.m3u8) 课堂实录")
 
 
 def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
     tmp = dest.with_suffix(".part.mp4")
-    cmd = _build_ffmpeg_hls_cmd(url, tmp, jwt)
+    cmd, proc_env = _build_ffmpeg_hls_cmd(url, tmp, jwt)
     _update_task(key, status="downloading", progress=0.08, msg="正在用 FFmpeg 无损拉取 HLS 课堂实录…")
     proc = subprocess.Popen(
         cmd,
@@ -148,6 +156,7 @@ def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=proc_env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     tail_lines: list[str] = []
