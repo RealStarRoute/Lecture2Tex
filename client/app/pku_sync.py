@@ -251,12 +251,11 @@ def bind_video_to_lecture(
         save_course_record(rec)
 
 
-def _scan_local_pku_bindings(course_name: str) -> dict[str, dict[str, Any]]:
+def _scan_local_pku_bindings(course_name: str, local_lecs: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
     """扫描本地 data/<课程名>/*/pku_meta.json，建立 video_id -> local lecture 映射。"""
     out: dict[str, dict[str, Any]] = {}
-    for lec in vault.list_lectures():
-        if lec.get("course") != course_name and lec.get("course_id") != course_name:
-            continue
+    lecs = local_lecs if local_lecs is not None else vault.list_lectures(course_name=course_name)
+    for lec in lecs:
         ldir = vault.resolve_lecture_dir(lec["id"])
         if ldir is None:
             continue
@@ -281,10 +280,9 @@ def build_course_view(
     """构建课堂实录右侧面板完整数据：融合教学网实录 + 本地讲义 + 实时任务/下载进度 + 公告作业课件。"""
     rec = load_course_record(pku_course_id)
     local_course = rec.get("local_course") or clean_course_name(rec.get("raw_name") or pku_course_id)
-    all_lecs = vault.list_lectures()
-    local_lecs = [x for x in all_lecs if x.get("course") == local_course or x.get("course_id") == local_course]
+    local_lecs = vault.list_lectures(course_name=local_course)
     local_by_id = {x["id"]: x for x in local_lecs}
-    pku_bindings = _scan_local_pku_bindings(local_course)
+    pku_bindings = _scan_local_pku_bindings(local_course, local_lecs)
 
     jobs_map = jobs_by_id or {}
     dl_map = downloads_by_key or {}

@@ -373,6 +373,7 @@
     const style = document.createElement('style');
     style.id = 'l2tBridgeStyles';
     style.textContent = `
+      #l2tNavProgress{position:fixed;top:0;left:0;height:3px;width:0;z-index:99999;background:linear-gradient(90deg,#8c1d24,#e04f56);transition:width .25s ease,opacity .2s;pointer-events:none;opacity:0}
       #l2tCapsuleBar{position:fixed;top:12px;right:156px;z-index:99990;display:flex;align-items:center;gap:6px;
         background:#fff;border:1px solid #d6d2cc;border-radius:999px;padding:4px 10px;box-shadow:0 4px 14px rgba(0,0,0,.08);
         font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;font-size:12.5px}
@@ -762,10 +763,41 @@
   }
 
   // ======================== 5. 「课堂实录」右侧原生 DOM 原地接管 ========================
-  async function takeoverVideoListPage() {
-    if (!/videoList\.action/i.test(HREF)) return;
-    const cid = parseCourseIdFromUrl(HREF);
+  async function takeoverVideoListPage(targetHref, opts = {}) {
+    const pageHref = targetHref || location.href;
+    if (!/videoList\.action/i.test(pageHref)) return;
+    const cid = parseCourseIdFromUrl(pageHref);
     if (!cid) return;
+
+    const isSpa = Boolean(opts.spaMode);
+    const contentPanel = document.querySelector('#content') || document.querySelector('#contentPanel');
+    if (!contentPanel) return;
+
+    // 清理旧面板（支持 SPA 反复切换）
+    const oldPanel = document.getElementById('l2tCoursePanel');
+    if (oldPanel) oldPanel.remove();
+
+    const preHideEl = document.getElementById('l2tPreHide');
+    if (preHideEl) preHideEl.remove();
+
+    const origContainer = document.querySelector('#containerdiv') || document.querySelector('#listContainer');
+    const titleBar = document.querySelector('#pageTitleDiv');
+    const hiddenNodes = [];
+    if (isSpa) {
+      // SPA 秒切时先隐藏原课程页面右侧其它子节点，保留左侧课程导航栏不变
+      Array.from(contentPanel.children).forEach(ch => {
+        if (ch.id === 'l2tCoursePanel') return;
+        hiddenNodes.push([ch, ch.style.display]);
+        ch.style.display = 'none';
+      });
+    } else {
+      if (origContainer) origContainer.style.display = 'none';
+      if (titleBar) titleBar.style.display = 'none';
+    }
+
+    const panel = document.createElement('div');
+    panel.id = 'l2tCoursePanel';
+    contentPanel.prepend(panel);
 
     const rawName = (
       document.querySelector('#breadcrumbs .coursePath a, #courseMenuPalette_paletteTitleHeading a')?.textContent ||
@@ -774,31 +806,9 @@
     ).trim();
     const navLinks = Array.from(document.querySelectorAll('#courseMenuPalette_contents a[href]')).map(a => ({
       title: a.textContent.trim(),
-      url: absUrl(a.getAttribute('href') || '', location.href),
+      url: absUrl(a.getAttribute('href') || '', pageHref),
     }));
-    const videos = parseVideoListDoc(document, location.href);
-
-    const api = await waitPyApi(5000);
-    if (!api) return;
-    if (typeof api.pku_set_last_videolist === 'function') {
-      api.pku_set_last_videolist(location.href).catch(() => {});
-    }
-    // 先在后台同步当前实录表，同时立刻渲染已有视图，不阻塞首屏
-    const syncFirst = api.pku_sync_course(cid, { raw_name: rawName, videos, nav_links: navLinks }).catch(() => {});
-
-    const contentPanel = document.querySelector('#content') || document.querySelector('#contentPanel');
-    const origContainer = document.querySelector('#containerdiv') || document.querySelector('#listContainer');
-    if (!contentPanel || document.getElementById('l2tCoursePanel')) return;
-
-    const preHideEl = document.getElementById('l2tPreHide');
-    if (preHideEl) preHideEl.remove();
-    if (origContainer) origContainer.style.display = 'none';
-    const titleBar = document.querySelector('#pageTitleDiv');
-    if (titleBar) titleBar.style.display = 'none';
-
-    const panel = document.createElement('div');
-    panel.id = 'l2tCoursePanel';
-    contentPanel.prepend(panel);
+    const domVideos = isSpa ? [] : parseVideoListDoc(document, pageHref);
 
     const panelState = {
       view: null,
@@ -812,7 +822,7 @@
       const tab = hasPdf ? 'pdf' : 'notes';
       const variant = (hasAudioPdf && !hasFullPdf) ? '&variant=audio' : '';
       const tParam = sec != null ? `&t=${Math.floor(sec)}` : '';
-      return `${LOCAL_BASE}/reader.html?vault=${encodeURIComponent(lid)}&tab=${tab}${variant}${tParam}&return_url=${encodeURIComponent(location.href)}`;
+      return `${LOCAL_BASE}/reader.html?vault=${encodeURIComponent(lid)}&tab=${tab}${variant}${tParam}&return_url=${encodeURIComponent(pageHref)}`;
     }
 
     function renderAlerts(lid, alerts) {
@@ -1001,6 +1011,22 @@
       if (hasActive) panelState.pollTimer = setTimeout(refreshPanel, 2500);
     }
 
+    // 立即（在 waitPyApi 之前！）从 sessionStorage 同步渲染首帧，真正实现 2ms 零白屏秒开
+    try {
+      const cachedRaw = sessionStorage.getItem(cacheKey);
+      if (cachedRaw) {
+        renderViewObject(JSON.parse(cachedRaw));
+      } else {
+        panel.innerHTML = `<section class="l2t-card"><div class="l2t-head"><div><h2>${esc(rawName)}</h2><p class="l2t-sub">正在载入课堂实录与本地讲义…</p></div></div></section>`;
+      }
+    } catch (_) {}
+
+    const api = await waitPyApi(5000);
+    if (!api) return;
+    if (typeof api.pku_set_last_videolist === 'function') {
+      api.pku_set_last_videolist(pageHref).catch(() => {});
+    }
+
     async function refreshPanel() {
       const view = await api.pku_get_course_view(cid);
       if (view && !view.error) {
@@ -1009,11 +1035,22 @@
       renderViewObject(view);
     }
 
-    // 返回或再次进入课堂实录时，先从 sessionStorage 5ms 同步首帧渲染，零白屏等待
-    try {
-      const cachedRaw = sessionStorage.getItem(cacheKey);
-      if (cachedRaw) renderViewObject(JSON.parse(cachedRaw));
-    } catch (_) {}
+    // 后台同步当前实录表（SPA 模式下异步拉取教学网实录页增量更新，不阻塞首屏秒开）
+    const syncFirst = (async () => {
+      try {
+        let vids = domVideos;
+        if (isSpa) {
+          const got = await fetchDoc(pageHref);
+          if (got) vids = parseVideoListDoc(got.doc, got.finalUrl);
+        }
+        if (vids.length || !isSpa) {
+          await api.pku_sync_course(cid, { raw_name: rawName, videos: vids, nav_links: navLinks });
+        }
+        return vids;
+      } catch (_) {
+        return [];
+      }
+    })();
 
     panel.addEventListener('click', async (e) => {
       const tgl = e.target.closest('[data-exp-toggle]');
@@ -1035,7 +1072,11 @@
         return;
       }
       if (e.target.closest('[data-toggle-orig]')) {
-        if (origContainer) origContainer.style.display = origContainer.style.display === 'none' ? '' : 'none';
+        if (isSpa) {
+          location.href = pageHref;
+        } else if (origContainer) {
+          origContainer.style.display = origContainer.style.display === 'none' ? '' : 'none';
+        }
         return;
       }
       const bk = e.target.closest('[data-bk-course]');
@@ -1120,8 +1161,10 @@
       await syncFirst;
       await refreshPanel();
     } else {
-      syncFirst.then(() => {
-        if ((videos || []).length !== (panelState.view?.videos || []).length) refreshPanel();
+      syncFirst.then((freshVids) => {
+        if (freshVids && freshVids.length && freshVids.length !== (panelState.view?.videos || []).length) {
+          refreshPanel();
+        }
       });
     }
     if (stale || !hadVideos) {
@@ -1129,10 +1172,67 @@
     }
   }
 
+  // ======================== 6. 秒切「课堂实录」+ 全局点击加载反馈 ========================
+  function mountFastNavigation() {
+    if (window.__L2T_FAST_NAV_BOUND__) return;
+    window.__L2T_FAST_NAV_BOUND__ = true;
+
+    let bar = document.getElementById('l2tNavProgress');
+    if (!bar && document.body) {
+      bar = document.createElement('div');
+      bar.id = 'l2tNavProgress';
+      document.body.appendChild(bar);
+    }
+    const startNavBar = () => {
+      if (!bar) return;
+      bar.style.opacity = '1';
+      bar.style.width = '28%';
+      clearTimeout(startNavBar._t1);
+      clearTimeout(startNavBar._t2);
+      startNavBar._t1 = setTimeout(() => { bar.style.width = '68%'; }, 180);
+      startNavBar._t2 = setTimeout(() => { bar.style.width = '88%'; }, 900);
+    };
+
+    document.addEventListener('click', (e) => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const a = e.target.closest('a[href]');
+      if (!a) return;
+      const rawHref = a.getAttribute('href') || '';
+      if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) return;
+      if (a.target === '_blank') return;
+      const fullHref = absUrl(rawHref, location.href);
+
+      // 在课程内点击左侧栏「课堂实录」：直接原地 SPA 秒切记学讲义面板，彻底绕开教学网 2–4 秒服务端等待！
+      if (/videoList\.action/i.test(fullHref) && (document.querySelector('#content') || document.querySelector('#contentPanel'))) {
+        const targetCid = parseCourseIdFromUrl(fullHref);
+        if (targetCid) {
+          e.preventDefault();
+          try { history.pushState({ l2tSpaVideoList: true, url: fullHref }, '', fullHref); } catch (_) {}
+          takeoverVideoListPage(fullHref, { spaMode: true });
+          return;
+        }
+      }
+
+      // 其它普通教学网跳转：点击瞬间立即点亮顶部加载进度条，消除“点了没反应”的卡顿感
+      if (/^https?:\/\//i.test(fullHref)) {
+        startNavBar();
+      }
+    }, true);
+
+    window.addEventListener('popstate', () => {
+      if (/videoList\.action/i.test(location.href)) {
+        takeoverVideoListPage(location.href, { spaMode: true });
+      } else if (document.getElementById('l2tCoursePanel')) {
+        location.reload();
+      }
+    });
+  }
+
   function boot() {
     mountTopCapsule();
+    mountFastNavigation();
     if (/videoList\.action/i.test(HREF)) {
-      takeoverVideoListPage();
+      takeoverVideoListPage(HREF, { spaMode: false });
     } else if (/portal\/execute\/tabs/i.test(HREF) || location.pathname === '/' || /tabAction/i.test(HREF)) {
       setTimeout(crawlHomeCourses, 2500);
     }

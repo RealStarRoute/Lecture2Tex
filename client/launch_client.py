@@ -29,6 +29,7 @@ font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#8c1d
 </style></head><body><div class="box"><div class="t">记学 × 北大教学网</div>
 <div class="s">正在载入 PKU-Art 增强内核并直达个人课程页…</div></div></body></html>"""
 OPENER = build_opener(ProxyHandler({}))
+_LOCAL_HTTP = None
 
 
 def _local_client_ready(base: str, vault: Path) -> bool:
@@ -66,13 +67,36 @@ def _pick_path(window, folder=False):
     return paths[0] if paths else ""
 
 
+def _local_session():
+    global _LOCAL_HTTP
+    if _LOCAL_HTTP is None:
+        try:
+            import requests
+            s = requests.Session()
+            s.trust_env = False
+            _LOCAL_HTTP = s
+        except Exception:
+            _LOCAL_HTTP = False
+    return _LOCAL_HTTP if _LOCAL_HTTP else None
+
+
 def _get_local_json(base: str, path: str) -> dict:
+    sess = _local_session()
+    if sess is not None:
+        r = sess.get(base + path, headers={"Origin": base}, timeout=20)
+        r.raise_for_status()
+        return r.json()
     req = Request(base + path, method="GET", headers={"Origin": base})
     with OPENER.open(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
 def _post_local_json(base: str, path: str, payload: dict) -> dict:
+    sess = _local_session()
+    if sess is not None:
+        r = sess.post(base + path, json=payload, headers={"Origin": base}, timeout=20)
+        r.raise_for_status()
+        return r.json()
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = Request(
         base + path,

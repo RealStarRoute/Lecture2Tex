@@ -736,6 +736,9 @@ def _encode_id(rel_posix: str) -> str:
     return rel_posix.replace("/", "__")
 
 
+_JSON_META_CACHE: dict[str, tuple[int, int, Any]] = {}
+
+
 def _load_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -746,23 +749,66 @@ def _load_json(path: Path) -> dict[str, Any]:
         return {}
 
 
-def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
-    """扫描 Vault 目录下 1–2 层深度的所有讲次目录，返回结构化摘要列表。"""
+def _cached_boards_count(path: Path) -> int:
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    key = f"boards:{path}"
+    hit = _JSON_META_CACHE.get(key)
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return int(hit[2])
+    doc = _load_json(path)
+    cnt = len(doc.get("boards") or [])
+    _JSON_META_CACHE[key] = (st.st_mtime_ns, st.st_size, cnt)
+    return cnt
+
+
+def _cached_healthy(path: Path) -> Any:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = f"qr:{path}"
+    hit = _JSON_META_CACHE.get(key)
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    doc = _load_json(path)
+    val = doc.get("healthy") if doc else None
+    _JSON_META_CACHE[key] = (st.st_mtime_ns, st.st_size, val)
+    return val
+
+
+def list_lectures(root: Path | None = None, *, course_name: str | None = None) -> list[dict[str, Any]]:
+    """扫描 Vault 目录下 1–2 层深度的所有讲次目录，返回结构化摘要列表。
+
+    传入 ``course_name`` 时仅扫描该门课程目录（避免重复扫描全部课程的数十个子目录）。
+    """
     base = (root or vault_root()).resolve()
     if not base.is_dir():
         return []
 
     found: list[Path] = []
-    for child in sorted(base.iterdir(), key=lambda p: _natural_key(p.name)):
-        if not child.is_dir() or child.name.startswith(".") or child.name == "test":
-            continue
-        if _is_lecture_dir(child):
-            found.append(child)
-            continue
-        # 二级课程容器（例如 data/3/1..18）
-        for sub in sorted(child.iterdir(), key=lambda p: _natural_key(p.name)):
-            if _is_lecture_dir(sub):
-                found.append(sub)
+    if course_name:
+        target = base / course_name
+        if target.is_dir() and not target.name.startswith(".") and target.name != "test":
+            if _is_lecture_dir(target):
+                found.append(target)
+            else:
+                for sub in sorted(target.iterdir(), key=lambda p: _natural_key(p.name)):
+                    if _is_lecture_dir(sub):
+                        found.append(sub)
+    else:
+        for child in sorted(base.iterdir(), key=lambda p: _natural_key(p.name)):
+            if not child.is_dir() or child.name.startswith(".") or child.name == "test":
+                continue
+            if _is_lecture_dir(child):
+                found.append(child)
+                continue
+            # 二级课程容器（例如 data/3/1..18）
+            for sub in sorted(child.iterdir(), key=lambda p: _natural_key(p.name)):
+                if _is_lecture_dir(sub):
+                    found.append(sub)
 
     items: list[dict[str, Any]] = []
     for d in found:
@@ -786,9 +832,8 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
         audio_pdf = _audio_notes_pdf(d)
         pdf = full_pdf or audio_pdf
         content = d / AUDIO_NOTES_DIR if audio_pdf and not full_pdf else d
-        qr = _load_json(content / "quality_report.json")
-        boards_doc = _load_json(content / "boards.json")
-        n_boards = len(boards_doc.get("boards") or [])
+        n_boards = _cached_boards_count(content / "boards.json")
+        healthy = _cached_healthy(content / "quality_report.json")
         items.append({
             "id": lid,
             "rel_path": rel,
@@ -805,7 +850,7 @@ def list_lectures(root: Path | None = None) -> list[dict[str, Any]]:
             "pdf_kb": round(pdf.stat().st_size / 1024, 1) if pdf else 0.0,
             "has_fuse": (content / "fuse.json").is_file(),
             "n_boards": n_boards,
-            "healthy": qr.get("healthy") if qr else None,
+            "healthy": healthy,
             "reader_url": f"/reader.html?vault={quote(lid)}",
         })
     return items
