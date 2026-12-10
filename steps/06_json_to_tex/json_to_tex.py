@@ -751,14 +751,12 @@ _SENT_SPLIT = re.compile(r"(?<=[。！？])")
 
 
 def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "copy") -> str:
-    r"""给每个句子前面加一个时间戳标记 `\tsmark`（默认内部超链接）。
+    r"""给每个散文句子加一个时间戳标记 `\tsmarkcopy` / `\tsmark`。
 
-    时间：本节有 N 段讲稿（带真实时刻）、正文有 M 句，第 k 句对到第
-    ``floor(k*N/M)`` 段讲稿的时刻——单调、稳定，用的是真实 ASR 时间。
-
-    ⚠️ 只给**纯散文行**加：行间公式、任何环境内部（center/quote/theorem/
-    adjustbox…）、注释、图、裸 latex 行一律跳过。实测在 adjustbox 数学盒子里
-    插标记会报 "Command \item invalid in math mode"。
+    采用两阶段单调 DP 对齐（`ts_align.py`）：
+    - 完整正文单元（含 theorem/definition/proof 等数学环境）统一参与对齐，仅散文句输出标记；
+    - 多尺度 ASR 滑窗 + IDF 加权 2-gram + 数学口语归一化 + 独立次佳分差筛可靠锚点；
+    - 严格按原始字符偏移从后向前插入标记，绝不修改原始 LaTeX 正文。
     """
     rows = [r for r in (seg.get("speech") or []) if isinstance(r.get("start"), (int, float))]
     if not rows or not txt:
@@ -766,47 +764,27 @@ def add_sentence_marks(txt: str, seg: dict, clock=None, mode: str = "copy") -> s
     mode = "copy" if str(mode).lower() == "copy" else "link"
     anchor = "tsline-%s" % seg.get("label")
     lines = txt.split("\n")
-
     in_display = display_math_mask(lines)
 
-    counted = {"n": 0}
+    from ts_align import (  # noqa: PLC0415
+        align_units_to_speech,
+        extract_align_units,
+        inject_timestamps_back_to_front,
+    )
 
-    def _scan(mark_sentences: bool):
-        out: list[str] = []
-        depth = 0
-        for ln, disp in zip(lines, in_display):
-            st = ln.strip()
-            countable = not (disp or depth > 0 or not st or st.startswith("$$")
-                             or st.startswith(_LINE_SKIP) or _looks_bare_latex(st))
-            if countable:
-                parts = [x for x in _SENT_SPLIT.split(ln) if x.strip()]
-                counted["n"] += len(parts)
-            if countable and mark_sentences:
-                out.append(" ".join(_mark(p.strip()) for p in parts))
-            else:
-                out.append(ln)
-            for action in re.findall(r"\\(begin|end)\{[^}]+\}", ln):
-                depth = max(0, depth + (1 if action == "begin" else -1))
-        return out
-
-    # 分母只数会被打标记的句子（原来把公式行、环境内部也数进去，
-    # 时间被压到本节前半段：data/1 实测整节标记全是同一个时刻）
-    _scan(False)
-    total = counted["n"]
-    if not total:
+    units = extract_align_units(
+        txt,
+        display_mask=in_display,
+        line_skip=_LINE_SKIP,
+        looks_bare_latex=_looks_bare_latex,
+        sent_split=_SENT_SPLIT,
+    )
+    if not any(u.emit_timestamp for u in units):
         return txt
-    state = {"k": 0}
-
-    def _mark(sentence: str) -> str:
-        idx = min(len(rows) - 1, int(state["k"] * len(rows) / total))
-        state["k"] += 1
-        t = rows[idx]["start"]
-        label = clock(t) if clock else ("%.0f" % t)
-        if mode == "copy":
-            return "\\tsmarkcopy{%s}{%s}" % (label, sentence)
-        return "\\tsmark{%s}{%s}{%s}" % (anchor, label, sentence)
-
-    return "\n".join(_scan(True))
+    results = align_units_to_speech(units, rows)
+    return inject_timestamps_back_to_front(
+        txt, units, results, clock=clock, mode=mode, anchor=anchor
+    )
 
 def strip_fillers(t: str) -> str:
     """删掉纯口头禅（「…由定义，对吧，可得」→「…由定义，可得」）。

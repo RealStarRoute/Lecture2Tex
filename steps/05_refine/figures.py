@@ -107,14 +107,78 @@ def _caption(pic: dict) -> str:
     return prefix + label
 
 
-def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
-    """一张图 → 一个 fuse 块。时间优先级：ASR > 板 > 图片。"""
+def _load_text_match():
+    """延迟加载共享文本匹配模块 steps/common/text_match.py。"""
+    import sys as _sys
+    common_dir = str(Path(__file__).resolve().parent.parent / "common")
+    if common_dir not in _sys.path:
+        _sys.path.insert(0, common_dir)
+    import text_match  # noqa: PLC0415
+    return text_match
+
+
+def _figure_block(
+    pic: dict,
+    bundle: Any,
+    warnings: list[dict],
+    *,
+    scan_cache: Any = None,
+    asr_index: Any = None,
+) -> dict:
+    """一张图 → 一个 fuse 块。
+
+    独立保留 t_draw（视觉落笔/翻页时刻）与 t_explain（高置信 ASR 讲解时刻），
+    最终展示时间 t 优先级：高置信 t_explain > 可靠视觉 t_draw > 局部非闲聊 ASR > 板/图兜底。
+    绝不让低置信文本匹配覆盖可靠的视觉定位。
+    """
     board = _board_of(pic, list(getattr(bundle, "boards", []) or []))
     units = list(getattr(bundle, "asr_units", []) or [])
     t0 = getattr(board, "t_start", None) if board is not None else None
     t1 = getattr(board, "t_done", None) if board is not None else None
     board_spans = list(getattr(board, "time_spans", None) or []) if board is not None else []
+    pic_t = _pick_picture_time(pic)
 
+    # 1. 视觉时钟：t_draw（来自 scan.npz 局部目标墨迹增长 / PPT 切换）
+    t_draw: float | None = None
+    t_range: list[float] | None = None
+    visual_source = "none"
+    visual_conf = 0.0
+    if scan_cache is not None and board is not None:
+        clk = scan_cache.locate(
+            board_image=str(getattr(board, "image", "") or pic.get("source_image") or ""),
+            board_rect=getattr(board, "rect", None),
+            bbox_native=pic.get("bbox_native"),
+            time_spans=board_spans,
+            t_start=t0,
+            t_done=t1,
+            t_picked=getattr(board, "t_picked", None) or pic_t,
+            board_mode=pic.get("board_mode") or getattr(board, "mode", None),
+        )
+        t_draw = clk.t_draw
+        t_range = [clk.t_range[0], clk.t_range[1]] if clk.t_range else None
+        visual_source = clk.source
+        visual_conf = float(clk.confidence)
+
+    # 2. 讲解时刻：t_explain（用共享 text_match 在局部窗口匹配 anchor_text / caption，严控高置信门槛）
+    t_explain: float | None = None
+    explain_conf = 0.0
+    explain_span: list[float] | None = None
+    query_parts = [str(pic.get("anchor_text") or "").strip(), str(pic.get("caption") or "").strip()]
+    query_text = " ".join(q for q in query_parts if len(q) >= 4)
+    if query_text and asr_index is not None and asr_index.n > 0:
+        if t_draw is not None:
+            q_lo, q_hi = max(0.0, t_draw - 20.0), t_draw + 90.0
+        elif t0 is not None and t1 is not None:
+            q_lo, q_hi = float(t0), float(t1)
+        else:
+            q_lo, q_hi = None, None
+        mc = asr_index.best_match(query_text, t_lo=q_lo, t_hi=q_hi, sep_s=20.0)
+        if mc is not None and mc.score >= 0.35 and mc.coverage >= 0.25 and mc.margin >= 0.08:
+            t_explain = round(mc.t_start, 2)
+            explain_conf = round(min(0.96, 0.62 + 0.34 * mc.score), 3)
+            explain_span = [round(mc.t_start, 2), round(mc.t_end, 2)]
+
+    # 3. 兜底 ASR 候选（兼容无 scan.npz 的历史用例）
     cand = []
     if board_spans:
         seen_u: set[str] = set()
@@ -126,18 +190,38 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
         cand.sort(key=lambda u: float(u.start))
     if not cand:
         cand = _units_in_board(units, t0, t1)
-    unit = cand[0] if cand else _nearest_unit(units, t1)
-    pic_t = _pick_picture_time(pic)
+    # 兜底优先用 pic_t 附近的非闲聊 ASR，避免全板所有图挤在 cand[0]
+    unit = None
+    if pic_t is not None and cand:
+        unit = _nearest_unit(cand, pic_t, limit=60.0)
+    if unit is None:
+        unit = cand[0] if cand else _nearest_unit(units, t1)
+
     t = None
     span = None
     quality = "unknown"
     t_source = "none"
+    t_confidence = 0.0
     evidence = None
-    if unit is not None:
+
+    if t_explain is not None:
+        t = t_explain
+        span = explain_span
+        quality = "unit"
+        t_source = "anchor_match"
+        t_confidence = explain_conf
+    elif t_draw is not None and visual_conf >= 0.45:
+        t = t_draw
+        span = t_range
+        quality = "visual"
+        t_source = visual_source
+        t_confidence = visual_conf
+    elif unit is not None:
         t = float(unit.start)
         span = [float(unit.start), float(unit.end)]
         quality = "unit"
         t_source = "asr"
+        t_confidence = 0.45
         evidence = unit.id
         if pic_t is not None and abs(pic_t - t) > 60.0:
             warnings.append({
@@ -146,15 +230,23 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
                            "按 ASR 定位" % (pic.get("image"), pic_t, unit.id, t,
                                            abs(pic_t - t))),
             })
+    elif t_draw is not None:
+        t = t_draw
+        span = t_range
+        quality = "visual"
+        t_source = visual_source
+        t_confidence = visual_conf
     elif t1 is not None:
         t = float(t1)
         quality = "board_only"
         t_source = "board"
+        t_confidence = 0.30
     elif board is not None and pic_t is not None:
         # 板对得上、但板本身没有时间窗：这是唯一允许用图片时间的场景。
         t = float(pic_t)
         quality = "picture_only"
         t_source = "picture"
+        t_confidence = 0.25
         warnings.append({
             "level": "warn", "code": "figure_time_from_picture",
             "detail": ("图 %s 对应的板没有时间窗，只能用图片时间 %.1fs（可能不准）"
@@ -178,7 +270,11 @@ def _figure_block(pic: dict, bundle: Any, warnings: list[dict]) -> dict:
         "src": "figure:" + fid,
         "sources": ["figure:" + fid],
         "t": t,
+        "t_draw": t_draw,
+        "t_explain": t_explain,
+        "t_range": t_range,
         "t_span": span,
+        "t_confidence": t_confidence,
         "time_quality": quality,
         # 07 靠这个字段出 \includegraphics；相对工作目录
         "image": str(pic.get("image") or ""),
@@ -448,7 +544,7 @@ def attach_figures(sections: list[dict], bundle: Any, pictures_path: Path,
 
     stats = {"figures": 0, "placed": 0, "appendix": 0, "skipped_no_image": 0,
              "removed_previous": removed, "asr_timed": 0, "board_timed": 0,
-             "picture_timed": 0, "no_time": 0}
+             "picture_timed": 0, "visual_timed": 0, "no_time": 0}
     p = Path(pictures_path)
     if not p.is_file():
         return stats
@@ -468,21 +564,45 @@ def attach_figures(sections: list[dict], bundle: Any, pictures_path: Path,
                              len(deduped),
                              "、".join(str(x.get("image")) for x in deduped[:6]))})
 
+    # 整讲只加载一次 scan.npz 与 ASR 滑窗索引
+    scan_cache = None
+    try:
+        from figure_clock import ScanClockCache  # noqa: PLC0415
+        scan_cache = ScanClockCache.from_workdir(p.parent)
+    except Exception:
+        scan_cache = None
+    asr_index = None
+    try:
+        units_all = list(getattr(bundle, "asr_units", []) or [])
+        if units_all:
+            tm = _load_text_match()
+            asr_index = tm.ASRWindowIndex([
+                {"start": float(u.start), "end": float(u.end), "text": str(getattr(u, "text", "") or "")}
+                for u in units_all
+            ])
+    except Exception:
+        asr_index = None
+
     misplaced: list[dict] = []
     for pic in pics:
         if not pic.get("image"):
             stats["skipped_no_image"] += 1
             continue
-        blk = _figure_block(pic, bundle, warnings)
+        blk = _figure_block(pic, bundle, warnings, scan_cache=scan_cache, asr_index=asr_index)
         stats["figures"] += 1
-        stats[blk["t_source"] + "_timed" if blk["t_source"] in
-              ("asr", "board", "picture") else "no_time"] += 1
+        src_k = blk["t_source"]
+        if src_k in ("asr", "board", "picture"):
+            stats[src_k + "_timed"] += 1
+        elif src_k in ("visual_draw", "ppt_transition", "anchor_match"):
+            stats["visual_timed"] += 1
+        else:
+            stats["no_time"] += 1
         hit = _anchor_hit(sections, pic)
         if hit is not None:
             sec, anchor_blk = hit
             at = anchor_blk.get("t")
-            if isinstance(at, (int, float)):
-                # 紧跟在所配那行之后（_sort_blocks 按时间排，图排在同刻的板书后面）
+            # 若已有高置信视觉/讲解时钟，仅借用 anchor 确定所在节与位置，不被粗板头时间拉偏
+            if isinstance(at, (int, float)) and blk.get("t_confidence", 0.0) < 0.70:
                 blk["t"] = float(at)
                 blk["t_span"] = anchor_blk.get("t_span")
                 blk["t_source"] = "anchor"
