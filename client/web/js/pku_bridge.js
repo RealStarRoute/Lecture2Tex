@@ -517,6 +517,9 @@
         font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;font-size:12.5px}
       #l2tCapsuleBar a,#l2tCapsuleBar button{text-decoration:none;border:none;background:transparent;color:#333;padding:4px 9px;border-radius:999px;cursor:pointer;font-weight:600;font-size:12px}
       #l2tCapsuleBar a:hover,#l2tCapsuleBar button:hover{background:#f7f1ee;color:#8c1d24}
+      #l2tCapsuleBar .l2t-nav-grp{display:inline-flex;align-items:center;gap:2px}
+      #l2tCapsuleBar .l2t-nav-grp button{padding:4px 7px;font-size:13px;line-height:1}
+      #l2tCapsuleBar .l2t-nav-sep{width:1px;height:14px;background:#e5e2dc;margin:0 2px}
       #l2tCapsuleBar a.l2t-brand{background:#8c1d24;color:#fff!important}
       #l2tCapsuleBar a.l2t-brand:hover{background:#a3252c;color:#fff!important}
       .l2t-modal-mask{position:fixed;inset:0;background:rgba(15,20,30,.45);z-index:99995;display:flex;align-items:center;justify-content:center;padding:20px;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
@@ -593,6 +596,13 @@
     const bar = document.createElement('div');
     bar.id = 'l2tCapsuleBar';
     bar.innerHTML = `
+      <span class="l2t-nav-grp">
+        <button type="button" id="l2tNavBack" title="后退">←</button>
+        <button type="button" id="l2tNavFwd" title="前进">→</button>
+        <button type="button" id="l2tNavReload" title="刷新当前页">↻</button>
+        <button type="button" id="l2tNavStop" title="中止加载">✕</button>
+      </span>
+      <span class="l2t-nav-sep"></span>
       <a class="l2t-brand" href="${LOCAL_BASE}/index.html#/courses">记学 · 全部讲义</a>
       <a href="${LOCAL_BASE}/index.html#/workspace">🎬 本地加工</a>
       <button type="button" id="l2tOpenUsageBtn">📊 用量</button>
@@ -744,6 +754,23 @@
       };
     }
 
+    document.getElementById('l2tNavBack')?.addEventListener('click', () => history.back());
+    document.getElementById('l2tNavFwd')?.addEventListener('click', () => history.forward());
+    document.getElementById('l2tNavReload')?.addEventListener('click', () => {
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith('__l2t_view_cache_')) sessionStorage.removeItem(k);
+        }
+      } catch (_) {}
+      location.reload();
+    });
+    document.getElementById('l2tNavStop')?.addEventListener('click', () => {
+      try { window.stop(); } catch (_) {}
+      const navBar = document.getElementById('l2tNavProgress');
+      if (navBar) { navBar.style.opacity = '0'; navBar.style.width = '0'; }
+      showToast('已中止当前页面加载');
+    });
     document.getElementById('l2tOpenUsageBtn')?.addEventListener('click', () => openUsageModal('30'));
     document.getElementById('l2tOpenSettingsBtn')?.addEventListener('click', openSettingsModal);
   }
