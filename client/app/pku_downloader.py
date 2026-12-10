@@ -2,13 +2,15 @@
 """北大教学网课堂实录流下载器（MP4 直下 / HLS m3u8 无损转封装）+ 自动入队生成讲义。"""
 from __future__ import annotations
 
+import base64
 import concurrent.futures
+import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -16,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import config as cfgmod
 from . import pipeline, pku_sync, transcribe, vault
@@ -28,6 +31,17 @@ _TASKS: dict[str, dict[str, Any]] = {}
 def get_downloads_snapshot() -> dict[str, dict[str, Any]]:
     with _LOCK:
         return {k: dict(v) for k, v in _TASKS.items()}
+
+
+def clear_stale_enqueued(key: str, active_job_ids: set[str] | None = None) -> None:
+    """若上次已入队的后台任务已结束（失败/取消/被删），清理占位状态以允许用户重试。"""
+    with _LOCK:
+        cur = _TASKS.get(key)
+        if not cur or cur.get("status") != "enqueued":
+            return
+        jid = str(cur.get("job_id") or "")
+        if not jid or (active_job_ids is not None and jid not in active_job_ids):
+            _TASKS.pop(key, None)
 
 
 def _update_task(key: str, **fields: Any) -> dict[str, Any]:
@@ -105,24 +119,27 @@ def _parse_hms(s: str) -> float:
         return 0.0
 
 
-def _build_local_remux_cmd(local_m3u8: Path, dest_tmp: Path) -> list[str]:
+def _build_local_remux_cmd(local_m3u8: Path, dest_tmp: Path, *, use_aac_bsf: bool = True) -> list[str]:
     """构造纯本地（无网络）FFmpeg AES-128 解密 + MP4 无损封装命令。"""
     common_args = [
         "-nostdin", "-y", "-v", "warning",
         "-protocol_whitelist", "file,crypto,data",
         "-allowed_extensions", "ALL",
     ]
+    out_args = ["-c", "copy", "-movflags", "+faststart"]
+    if use_aac_bsf:
+        out_args = ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]
+
     ffmpeg = transcribe._find_ffmpeg()
     if Path(ffmpeg).is_file() or shutil.which(ffmpeg):
-        return [ffmpeg, *common_args, "-i", str(local_m3u8), "-c", "copy", "-bsf:a", "aac_adtstoasc", str(dest_tmp)]
+        return [ffmpeg, *common_args, "-i", str(local_m3u8), *out_args, str(dest_tmp)]
 
     if os.name == "nt":
         prefix = pipeline._wsl_prefix(cfgmod.ROOT.parent)
         if prefix and not pipeline._wsl_unavailable(prefix):
             wsl_in = pipeline._wsl_path(local_m3u8, prefix)
             wsl_out = pipeline._wsl_path(dest_tmp, prefix)
-            import shlex
-            args_q = " ".join(shlex.quote(a) for a in [*common_args, "-i", wsl_in, "-c", "copy", "-bsf:a", "aac_adtstoasc", wsl_out])
+            args_q = " ".join(shlex.quote(a) for a in [*common_args, "-i", wsl_in, *out_args, wsl_out])
             bash_cmd = (
                 'FF="$(command -v ffmpeg || true)"; '
                 '[ -x "$FF" ] || FF="$HOME/.local/bin/ffmpeg"; '
@@ -135,9 +152,36 @@ def _build_local_remux_cmd(local_m3u8: Path, dest_tmp: Path) -> list[str]:
     raise RuntimeError("未找到 ffmpeg（本机及 WSL 均未安装），无法封装 MP4")
 
 
-def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
-    """在宿主机 Python 内 12 线程并发下载 HLS 全部分片与密钥（绕过 WSL 校园网不通限制），
-    下载完毕后调用本地/WSL FFmpeg 2 秒纯本地离线解密并无损转封装为 MP4。
+def _lookup_prefetched_key(aes_keys: dict[str, str] | None, key_url: str, raw_uri: str) -> bytes | None:
+    """从浏览器预取的 base64 AES-128 密钥表中匹配并解码。"""
+    if not aes_keys:
+        return None
+    for cand in (key_url, raw_uri):
+        b64 = aes_keys.get(cand)
+        if isinstance(b64, str) and b64.strip():
+            return base64.b64decode(b64)
+    # 兜底按 URL path 匹配（兼容 URL 编码微小差异）
+    target_path = urllib.parse.urlparse(key_url).path
+    if target_path:
+        for k, b64 in aes_keys.items():
+            if isinstance(b64, str) and b64.strip() and urllib.parse.urlparse(k).path == target_path:
+                return base64.b64decode(b64)
+    return None
+
+
+def _download_hls_ffmpeg(
+    url: str,
+    dest: Path,
+    jwt: str,
+    key: str,
+    *,
+    aes_keys: dict[str, str] | None = None,
+    playlist_text: str = "",
+    playlist_base_url: str = "",
+    key_prefetch_error: str = "",
+) -> None:
+    """在宿主机 Python 内 12 线程并发下载 HLS 全部分片（密钥优先复用浏览器预取的 16B AES-128 密钥，
+    绕过 harpocrates 401 鉴权与 WSL 校园网不通限制），下载完毕后调用本地/WSL FFmpeg 纯本地离线解密并无损转封装为 MP4。
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
@@ -149,25 +193,32 @@ def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
 
     sess = requests.Session()
     sess.trust_env = False  # 校园网直连，彻底忽略系统代理
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
 
     _update_task(key, status="downloading", progress=0.03, msg="正在解析课堂实录分片清单…")
-    r_pl = sess.get(url, headers=auth_headers, timeout=(15, 30))
-    r_pl.raise_for_status()
-    pl_text = r_pl.text
-    base_url = r_pl.url
+    pl_text = (playlist_text or "").strip()
+    base_url = (playlist_base_url or url).strip()
 
-    # 处理 Master Playlist（若包含子播放列表则自动选最高清晰度子列表）
-    if "#EXT-X-STREAM-INF" in pl_text:
-        sub_urls = [
-            urllib.parse.urljoin(base_url, ln.strip())
-            for ln in pl_text.splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-        ]
-        if sub_urls:
-            r_sub = sess.get(sub_urls[-1], headers=auth_headers, timeout=(15, 30))
-            r_sub.raise_for_status()
-            pl_text = r_sub.text
-            base_url = r_sub.url
+    if not pl_text or "#EXT-X-STREAM-INF" in pl_text:
+        if not pl_text:
+            r_pl = sess.get(url, headers=auth_headers, timeout=(15, 30))
+            r_pl.raise_for_status()
+            pl_text = r_pl.text
+            base_url = r_pl.url
+        # 处理 Master Playlist（若包含子播放列表则自动选最高码率/末尾子列表）
+        if "#EXT-X-STREAM-INF" in pl_text:
+            sub_urls = [
+                urllib.parse.urljoin(base_url, ln.strip())
+                for ln in pl_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            if sub_urls:
+                r_sub = sess.get(sub_urls[-1], headers=auth_headers, timeout=(15, 30))
+                r_sub.raise_for_status()
+                pl_text = r_sub.text
+                base_url = r_sub.url
 
     # 创建同盘临时目录存放分片与密钥（方便 WSL 直接通过 /mnt/d/... 零拷贝读取）
     stage_dir = dest.parent / f".hls_tmp_{os.getpid()}_{int(time.time() * 1000) % 100000}"
@@ -175,7 +226,7 @@ def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
     tmp_mp4 = dest.with_suffix(".part.mp4")
 
     try:
-        # 解析播放列表：下载 AES-128 密钥并收集所有分片 URL
+        # 解析播放列表：优先写入浏览器预取的 AES-128 密钥，收集所有分片 URL
         key_cache: dict[str, str] = {}
         segments: list[tuple[int, str, Path]] = []
         local_lines: list[str] = []
@@ -186,16 +237,26 @@ def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
                 continue
             if ln.startswith("#EXT-X-KEY"):
                 uri_m = re.search(r'URI="([^"]+)"', ln)
-                if uri_m:
-                    key_url = urllib.parse.urljoin(base_url, uri_m.group(1))
+                if uri_m and not re.search(r"METHOD=NONE\b", ln, re.I):
+                    raw_uri = uri_m.group(1)
+                    key_url = urllib.parse.urljoin(base_url, raw_uri)
                     if key_url not in key_cache:
-                        rk = sess.get(key_url, headers=auth_headers, timeout=(15, 30))
-                        if rk.status_code != 200 and jwt:
-                            # 某些密钥接口不认 Authorization，退回仅带 Referer
-                            rk = sess.get(key_url, headers=headers, timeout=(15, 30))
-                        rk.raise_for_status()
+                        key_bytes = _lookup_prefetched_key(aes_keys, key_url, raw_uri)
+                        if key_bytes is None:
+                            rk = sess.get(key_url, headers=auth_headers, timeout=(15, 30))
+                            if rk.status_code != 200 and jwt:
+                                rk = sess.get(key_url, headers=headers, timeout=(15, 30))
+                            if rk.status_code in (401, 403):
+                                detail = f"（浏览器预取错误：{key_prefetch_error}）" if key_prefetch_error else ""
+                                raise RuntimeError(
+                                    f"获取加密密钥失败（HTTP {rk.status_code}），请先点击「观看原视频」刷新登录态后重试{detail}"
+                                )
+                            rk.raise_for_status()
+                            key_bytes = rk.content
+                        if not key_bytes:
+                            raise RuntimeError(f"HLS AES-128 密钥内容为空：{key_url}")
                         kname = f"key_{len(key_cache)}.bin"
-                        (stage_dir / kname).write_bytes(rk.content)
+                        (stage_dir / kname).write_bytes(key_bytes)
                         key_cache[key_url] = kname
                     ln = ln[:uri_m.start(1)] + key_cache[key_url] + ln[uri_m.end(1):]
                 local_lines.append(ln)
@@ -260,19 +321,29 @@ def _download_hls_ffmpeg(url: str, dest: Path, jwt: str, key: str) -> None:
 
         # 纯本地离线解密 + 无损转封装为 MP4（不走任何网络，通常 2–5 秒完成）
         _update_task(key, status="downloading", progress=0.93, msg="分片下载完成，正在本地解密封装 MP4…")
-        cmd = _build_local_remux_cmd(local_m3u8, tmp_mp4)
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=300,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if res.returncode != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size < 1024:
-            err = (res.stderr or res.stdout or "封装失败").strip()
-            raise RuntimeError(f"本地封装 MP4 失败：{err[-300:]}")
+        last_err_text = ""
+        remux_ok = False
+        for use_bsf in (True, False):
+            cmd = _build_local_remux_cmd(local_m3u8, tmp_mp4, use_aac_bsf=use_bsf)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size >= 1024:
+                remux_ok = True
+                break
+            last_err_text = (res.stderr or res.stdout or "封装失败").strip()
+            try:
+                tmp_mp4.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not remux_ok:
+            raise RuntimeError(f"本地封装 MP4 失败：{last_err_text[-300:]}")
         if dest.exists():
             dest.unlink()
         tmp_mp4.replace(dest)
@@ -297,6 +368,10 @@ def start_stream_download_and_enqueue(
     jwt: str,
     is_hls: bool,
     enqueue_fn,
+    aes_keys: dict[str, str] | None = None,
+    playlist_text: str = "",
+    playlist_base_url: str = "",
+    key_prefetch_error: str = "",
 ) -> dict[str, Any]:
     """后台下载教学网视频流到 data/<课程名>/<讲次>/ 并自动调用 enqueue_fn 入队生成讲义。"""
     key = f"{pku_course_id}:{video_id}"
@@ -343,15 +418,33 @@ def start_stream_download_and_enqueue(
             # 若本地已有完整视频文件（>1MB）直接复用，避免重复下载
             if not (video_path.is_file() and video_path.stat().st_size > 1024 * 1024):
                 if is_hls or re.search(r"\.m3u8(?:$|\?)", stream_url, re.I):
-                    _download_hls_ffmpeg(stream_url, video_path, jwt, key)
+                    _download_hls_ffmpeg(
+                        stream_url,
+                        video_path,
+                        jwt,
+                        key,
+                        aes_keys=aes_keys,
+                        playlist_text=playlist_text,
+                        playlist_base_url=playlist_base_url,
+                        key_prefetch_error=key_prefetch_error,
+                    )
                 else:
                     _download_mp4(stream_url, video_path, jwt, key)
             _update_task(key, status="enqueued", progress=1.0, msg="视频已就绪，已加入讲义生成队列")
-            job_id = enqueue_fn(
-                media_path=cfgmod.project_reference(video_path),
-                title=f"{course_name} · 第 {lec_no} 讲" + (f"（{title}）" if title else ""),
-                category=course_name,
-            )
+            enq_kwargs = {
+                "media_path": cfgmod.project_reference(video_path),
+                "title": f"{course_name} · 第 {lec_no} 讲" + (f"（{title}）" if title else ""),
+                "category": course_name,
+            }
+            try:
+                sig = inspect.signature(enqueue_fn)
+                if "work_dir" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    enq_kwargs["work_dir"] = cfgmod.project_reference(ldir)
+            except (TypeError, ValueError):
+                enq_kwargs["work_dir"] = cfgmod.project_reference(ldir)
+            job_id = enqueue_fn(**enq_kwargs)
             pku_sync.bind_video_to_lecture(pku_course_id, video_id, vault_lid, job_id=job_id)
             _update_task(key, status="enqueued", progress=1.0, job_id=job_id, msg="正在生成讲义 PDF…")
         except Exception as exc:

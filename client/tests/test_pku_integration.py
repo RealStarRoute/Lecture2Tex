@@ -2,9 +2,15 @@
 """北大教学网同步、实录与本地讲义对齐、流下载入队及脚本加载单元测试。"""
 from __future__ import annotations
 
+import base64
+import http.server
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,7 +20,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import launch_client  # noqa: E402
-from app import pku_downloader, pku_sync, vault  # noqa: E402
+import server  # noqa: E402
+import worker  # noqa: E402
+from app import config as cfgmod  # noqa: E402
+from app import pipeline, pku_downloader, pku_sync, store, vault  # noqa: E402
+from app.routes import pku_routes  # noqa: E402
 
 
 class PkuIntegrationTest(unittest.TestCase):
@@ -122,7 +132,211 @@ class PkuIntegrationTest(unittest.TestCase):
         bridge_js, art_js = launch_client._load_pku_scripts("http://127.0.0.1:8322")
         self.assertIn("__L2T_LOCAL_BASE__", bridge_js)
         self.assertIn("takeoverVideoListPage", bridge_js)
+        self.assertIn("prefetchHlsPayload", bridge_js)
         self.assertIn("PKU-Art", art_js)
+
+    def test_e2e_aes128_hls_prefetch_remux_enqueue_and_worker_inplace(self):
+        """端到端真实回归：
+        1) 本地 HTTP 服务的密钥端点强制返回 401（模拟 harpocrates）；
+        2) 使用真实 FFmpeg（本机或 WSL）生成 AES-128 加密 HLS 分片；
+        3) 通过浏览器预取的 aes_keys 完成并发下载 + 纯本地离线解密封装为原生 ftyp MP4；
+        4) 走真实 pku_routes._make_enqueue_fn 写入真实 SQLite 队列（验证 work_dir / backend / str jid）；
+        5) 模拟 worker.py 领取并原地产出 build/notes.pdf，验证 build_course_view 立即切换为 has_pdf=True。
+        """
+        # 检查是否可用本机或 WSL ffmpeg
+        try:
+            _ = pku_downloader._build_local_remux_cmd(self.root / "a.m3u8", self.root / "a.mp4")
+        except RuntimeError:
+            self.skipTest("本机和 WSL 均无 ffmpeg，跳过真实 HLS 解密封装测试")
+
+        # 用真实 ffmpeg 在同盘目录下生成 2 秒 AES-128 加密 HLS 流（2 个分片）
+        hls_dir = self.root / "_mock_cdn"
+        hls_dir.mkdir(parents=True, exist_ok=True)
+        raw_key = os.urandom(16)
+        key_file = hls_dir / "secret.key"
+        key_file.write_bytes(raw_key)
+
+        # 启动真实本地 HTTP 服务：/key 强制 401（绝不允许 Python 直接下载密钥），/seg 与 /playlist 正常 200
+        key_hits = []
+
+        class _MockPkuHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/taskflow/harpocrates/"):
+                    key_hits.append(self.path)
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b"UNAUTHORIZED")
+                    return
+                rel = self.path.lstrip("/").split("?", 1)[0]
+                fp = hls_dir / rel
+                if not fp.is_file():
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                data = fp.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockPkuHandler)
+        port = httpd.server_address[1]
+        srv_t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_t.start()
+
+        try:
+            key_url = f"http://127.0.0.1:{port}/taskflow/harpocrates/rose/testkey"
+            keyinfo = hls_dir / "keyinfo.txt"
+            if os.name == "nt" and not shutil.which("ffmpeg"):
+                prefix = pipeline._wsl_prefix(cfgmod.ROOT.parent)
+                wsl_key = pipeline._wsl_path(key_file, prefix)
+                wsl_keyinfo = pipeline._wsl_path(keyinfo, prefix)
+                wsl_pl = pipeline._wsl_path(hls_dir / "playlist.m3u8", prefix)
+                wsl_seg = pipeline._wsl_path(hls_dir / "seg_%03d.ts", prefix)
+                keyinfo.write_text(f"{key_url}\n{wsl_key}\n0102030405060708090a0b0c0d0e0f10\n", encoding="utf-8")
+                gen_sh = (
+                    'FF="$(command -v ffmpeg || true)"; '
+                    '[ -x "$FF" ] || FF="$HOME/.local/bin/ffmpeg"; '
+                    f'"$FF" -nostdin -y -v error '
+                    '-f lavfi -i color=c=blue:s=160x120:d=2:r=10 '
+                    '-f lavfi -i sine=frequency=440:duration=2 '
+                    '-c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k '
+                    '-f hls -hls_time 1 -hls_list_size 0 '
+                    f'-hls_key_info_file "{wsl_keyinfo}" '
+                    f'-hls_segment_filename "{wsl_seg}" "{wsl_pl}"'
+                )
+                r = subprocess.run([*prefix, "bash", "-lc", gen_sh], capture_output=True, text=True, timeout=60)
+            else:
+                keyinfo.write_text(f"{key_url}\n{key_file}\n0102030405060708090a0b0c0d0e0f10\n", encoding="utf-8")
+                r = subprocess.run([
+                    "ffmpeg", "-nostdin", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=2:r=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+                    "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
+                    "-hls_key_info_file", str(keyinfo),
+                    "-hls_segment_filename", str(hls_dir / "seg_%03d.ts"),
+                    str(hls_dir / "playlist.m3u8"),
+                ], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, f"生成测试加密 HLS 失败: {r.stderr}")
+            pl_text = (hls_dir / "playlist.m3u8").read_text(encoding="utf-8")
+            self.assertIn("#EXT-X-KEY:METHOD=AES-128", pl_text)
+
+            # 准备课程记录与独立 SQLite 队列 DB
+            pku_sync.upsert_course_list([{
+                "pku_course_id": "_999_1",
+                "raw_name": "数学分析 (I) (26-27学年第1学期)",
+            }])
+            pku_sync.merge_course_payload("_999_1", {
+                "videos": [{
+                    "video_id": "v_hls_01",
+                    "title": "2026-12-09第3-4节",
+                    "date": "2026-12-09 10:10:00",
+                    "teacher": "唐克超",
+                    "play_url": "https://course.pku.edu.cn/play?id=hls01",
+                }],
+            })
+
+            db_file = self.root / "queue.sqlite3"
+            stream_url = f"http://127.0.0.1:{port}/playlist.m3u8"
+            aes_keys = {key_url: base64.b64encode(raw_key).decode("ascii")}
+
+            with patch.dict(os.environ, {"WEBUI_QUEUE": "1", "WEBUI_QUEUE_DB": str(db_file)}):
+                with patch.object(cfgmod, "notes_api_source", return_value="pipeline"):
+                    enq_fn = pku_routes._make_enqueue_fn(server, cfgmod.load(), "local")
+                    st = pku_downloader.start_stream_download_and_enqueue(
+                        pku_course_id="_999_1",
+                        video_id="v_hls_01",
+                        title="2026-12-09第3-4节",
+                        date="2026-12-09 10:10:00",
+                        teacher="唐克超",
+                        play_url="https://course.pku.edu.cn/play?id=hls01",
+                        stream_url=stream_url,
+                        jwt="fake-jwt",
+                        is_hls=True,
+                        aes_keys=aes_keys,
+                        playlist_text=pl_text,
+                        playlist_base_url=stream_url,
+                        enqueue_fn=enq_fn,
+                    )
+                    self.assertEqual(st["vault_lecture_id"], "数学分析__2")
+
+                    # 等待下载 + 本地解密封装 + SQLite 入队完成
+                    snap = {}
+                    for _ in range(120):
+                        snap = pku_downloader.get_downloads_snapshot().get("_999_1:v_hls_01", {})
+                        if snap.get("status") == "error" or (snap.get("status") == "enqueued" and snap.get("job_id")):
+                            break
+                        time.sleep(0.1)
+
+                self.assertEqual(snap.get("status"), "enqueued", f"下载/入队异常: {snap}")
+                jid = snap.get("job_id")
+                self.assertIsInstance(jid, str)
+                self.assertTrue(len(jid) >= 8)
+                # 确认 401 密钥接口一次都没有被 Python 请求过
+                self.assertEqual(key_hits, [])
+
+                # 校验落地 MP4 是标准 ISO-BMFF (ftyp) 文件且非空
+                mp4_path = self.root / "数学分析" / "2" / "2.mp4"
+                self.assertTrue(mp4_path.is_file())
+                hdr = mp4_path.read_bytes()[:16]
+                self.assertEqual(hdr[4:8], b"ftyp", f"封装出的文件不是标准 MP4: {hdr!r}")
+
+                # 校验 SQLite 队列记录里的 params 完全符合 worker.py 契约
+                conn = store.connect(db_file)
+                try:
+                    row = store.get_job(conn, "local", jid)
+                    self.assertIsNotNone(row)
+                    params = store.params_of(row)
+                    self.assertEqual(params.get("mode"), "notes")
+                    self.assertEqual(params.get("backend"), "api")
+                    self.assertEqual(params.get("course"), "数学分析")
+                    self.assertEqual(
+                        cfgmod.project_path(params["work_dir"]).resolve(),
+                        (self.root / "数学分析" / "2").resolve(),
+                    )
+
+                    # 验证 worker 领取并原地执行时，确实把 PDF 写到 data/数学分析/2/build/notes.pdf
+                    claimed = store.claim_next(conn, "test-worker")
+                    self.assertIsNotNone(claimed)
+                    self.assertEqual(claimed["id"], jid)
+
+                    def fake_run_notes(media, work, backend, cancel, on_log, on_stage, **opts):
+                        self.assertEqual(backend, "api")
+                        self.assertEqual(Path(work).resolve(), (self.root / "数学分析" / "2").resolve())
+                        pdf_out = Path(work) / "build" / "notes.pdf"
+                        pdf_out.parent.mkdir(parents=True, exist_ok=True)
+                        pdf_out.write_bytes(b"%PDF-1.4\n%%EOF\n")
+                        return pdf_out
+
+                    with patch.object(pipeline, "run_notes", side_effect=fake_run_notes):
+                        status, err = worker.execute(conn, claimed, "test-worker", db_file)
+                    self.assertEqual(status, "succeeded", f"worker 执行失败: {err}")
+                    store.finish(conn, jid, int(claimed["attempt"]), "test-worker", status, err)
+                finally:
+                    conn.close()
+
+                # 校验 build_course_view 立即感知 PDF 完成，卡片可切换为「联动阅读」
+                view = pku_sync.build_course_view(
+                    "_999_1",
+                    jobs_by_id=pku_routes._jobs_by_id(server, "local"),
+                    downloads_by_key=pku_downloader.get_downloads_snapshot(),
+                )
+                card = view["videos"][0]
+                self.assertIsNotNone(card["local_lecture"])
+                self.assertTrue(card["local_lecture"]["has_pdf"])
+                self.assertEqual(card["job"]["status"], "done")
+                self.assertEqual(view["stats"]["generated_count"], 2)
+
+                # 校验失败任务后 clear_stale_enqueued 允许重试而不死锁
+                pku_downloader.clear_stale_enqueued("_999_1:v_hls_01", active_job_ids=set())
+                self.assertNotIn("_999_1:v_hls_01", pku_downloader.get_downloads_snapshot())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

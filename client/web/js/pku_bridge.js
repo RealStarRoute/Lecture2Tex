@@ -115,6 +115,105 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountPlayerBack);
     else mountPlayerBack();
 
+    const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+    const reportedStreams = new Set();
+
+    const u8ToBase64 = (buf) => {
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    };
+
+    const fetchWithFallback = async (url, responseType, opts = {}) => {
+      if (!origFetch) throw new Error('浏览器不支持 fetch');
+      const { preferCredentials = 'include', jwt = '', maxAttempts = 3 } = opts;
+      const modes = preferCredentials === 'include'
+        ? [
+            { credentials: 'include' },
+            ...(jwt ? [{ credentials: 'include', headers: { Authorization: `Bearer ${jwt}` } }] : []),
+            { credentials: 'omit' },
+            ...(jwt ? [{ credentials: 'omit', headers: { Authorization: `Bearer ${jwt}` } }] : []),
+          ]
+        : [
+            { credentials: 'omit' },
+            { credentials: 'include' },
+            ...(jwt ? [{ credentials: 'include', headers: { Authorization: `Bearer ${jwt}` } }] : []),
+          ];
+      let lastErr = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        for (const mode of modes) {
+          try {
+            const resp = await origFetch(url, mode);
+            if (!resp.ok) {
+              lastErr = new Error(`HTTP ${resp.status} ${resp.statusText}`);
+              continue;
+            }
+            const data = responseType === 'text' ? await resp.text() : await resp.arrayBuffer();
+            return { data, finalUrl: resp.url || url };
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        }
+      }
+      throw lastErr || new Error(`获取资源失败：${url}`);
+    };
+
+    const prefetchHlsPayload = async (streamUrl, jwt) => {
+      // 复用浏览器 .pku.edu.cn Cookie 预取 m3u8 清单与 16 字节 AES-128 密钥，
+      // 彻底解决宿主机 Python 请求 harpocrates 密钥接口返回 401 UNAUTHORIZED 的问题。
+      let curUrl = streamUrl;
+      let plText = '';
+      for (let depth = 0; depth < 4; depth += 1) {
+        const res = await fetchWithFallback(curUrl, 'text', { preferCredentials: 'omit', jwt, maxAttempts: 2 });
+        plText = String(res.data || '');
+        curUrl = res.finalUrl || curUrl;
+        if (!plText.includes('#EXT-X-STREAM-INF')) break;
+        const lines = plText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const variants = [];
+        for (let i = 0; i < lines.length; i += 1) {
+          if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+          const bwM = lines[i].match(/BANDWIDTH=(\d+)/i);
+          const nextUri = lines.slice(i + 1).find((l) => !l.startsWith('#'));
+          if (nextUri) {
+            variants.push({ bw: bwM ? Number(bwM[1]) : 0, url: new URL(nextUri, curUrl).href });
+          }
+        }
+        if (!variants.length) break;
+        variants.sort((a, b) => b.bw - a.bw);
+        curUrl = variants[0].url;
+      }
+
+      const aesKeys = {};
+      const lines = plText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      for (const ln of lines) {
+        if (!ln.startsWith('#EXT-X-KEY')) continue;
+        if (/METHOD=NONE\b/i.test(ln)) continue;
+        const uriM = ln.match(/URI="([^"]+)"/);
+        if (!uriM) continue;
+        const keyUrl = new URL(uriM[1], curUrl).href;
+        if (aesKeys[keyUrl]) continue;
+        const kRes = await fetchWithFallback(keyUrl, 'arrayBuffer', {
+          preferCredentials: 'include',
+          jwt,
+          maxAttempts: 3,
+        });
+        if (kRes.data && kRes.data.byteLength > 0) {
+          aesKeys[keyUrl] = u8ToBase64(kRes.data);
+        }
+      }
+      return {
+        playlist_text: plText,
+        playlist_base_url: curUrl,
+        aes_keys: aesKeys,
+      };
+    };
+
     const handleSubInfoJson = async (text, authHeader) => {
       try {
         const auth = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
@@ -126,7 +225,8 @@
         const contents = pb.contents;
         const first = Array.isArray(contents) ? (contents[0]?.preview || contents[0]) : contents;
         const streamUrl = typeof first === 'string' ? first : '';
-        if (!streamUrl) return;
+        if (!streamUrl || reportedStreams.has(streamUrl)) return;
+        reportedStreams.add(streamUrl);
         const isHls = pb.is_m3u8 === 'yes' || /\.m3u8(?:$|\?)/i.test(streamUrl);
         const captured = {
           stream_url: streamUrl,
@@ -135,7 +235,21 @@
           course_name: item.title || '',
           sub_title: item.sub_title || '',
           lecturer_name: item.lecturer_name || '',
+          aes_keys: {},
+          playlist_text: '',
+          playlist_base_url: '',
         };
+        if (isHls) {
+          try {
+            const hlsExtra = await prefetchHlsPayload(streamUrl, auth);
+            captured.aes_keys = hlsExtra.aes_keys || {};
+            captured.playlist_text = hlsExtra.playlist_text || '';
+            captured.playlist_base_url = hlsExtra.playlist_base_url || streamUrl;
+          } catch (keyErr) {
+            captured.key_prefetch_error = String(keyErr?.message || keyErr);
+            console.warn('[L2T] HLS key prefetch warning:', keyErr);
+          }
+        }
         // 既支持顶层播放器窗口直接回调 pywebview.api，也支持 iframe 嵌套播放器经 top frame 中继转发
         if (window !== window.top) {
           try { window.top.postMessage({ type: '__l2t_stream_captured__', payload: captured }, '*'); } catch (_) {}
@@ -159,10 +273,19 @@
           btn.addEventListener('click', async () => {
             btn.disabled = true;
             btn.textContent = '⏳ 已提交后台下载生成…';
-            const a = await waitPyApi(3000);
-            if (a && typeof a.pku_stream_captured === 'function') {
-              await a.pku_stream_captured({ ...captured, trigger_direct: true });
-              showToast('已开始后台下载并生成讲义 PDF');
+            try {
+              const a = await waitPyApi(3000);
+              if (a && typeof a.pku_stream_captured === 'function') {
+                const res = await a.pku_stream_captured({ ...captured, trigger_direct: true });
+                if (res && res.ok === false) {
+                  throw new Error(res.error || '提交失败');
+                }
+                showToast('已开始后台下载并生成讲义 PDF');
+              }
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = '⚡ 一键生成讲义 PDF';
+              showToast('提交失败：' + (err?.message || err));
             }
           });
           footer.appendChild(btn);
@@ -192,11 +315,10 @@
       return origSend.apply(this, arguments);
     };
 
-    if (typeof window.fetch === 'function') {
-      const origFetch = window.fetch;
+    if (origFetch) {
       window.fetch = function (input, init) {
         const url = typeof input === 'string' ? input : (input && input.url) || '';
-        const p = origFetch.apply(this, arguments);
+        const p = origFetch.apply(window, arguments);
         if (url.includes('get-sub-info-by-auth-data')) {
           let auth = '';
           try {
@@ -750,23 +872,40 @@
       const cap = panelState.capturingIds.has(v.video_id);
       let busy = false;
       let progHtml = '';
+      let badgeText = busy ? '处理中' : '未生成讲义';
+      let badgeCls = busy ? 'busy' : '';
       if (cap) {
         busy = true;
-        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:12%"></i></div><div class="l2t-progmeta"><span>正在解析教学网视频流地址…</span><span>解析中</span></div></div>`;
+        badgeText = '解析中';
+        badgeCls = 'busy';
+        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:12%"></i></div><div class="l2t-progmeta"><span>正在解析教学网视频流与解密密钥…</span><span>解析中</span></div></div>`;
       } else if (dl && dl.status === 'downloading') {
         busy = true;
+        badgeText = '下载中';
+        badgeCls = 'busy';
         const pct = Math.max(5, Math.round((dl.progress || 0) * 100));
         progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:${pct}%"></i></div><div class="l2t-progmeta"><span>${esc(dl.msg || '正在下载视频…')}</span><span>${pct}%</span></div></div>`;
       } else if (job && ['queued', 'running'].includes(job.status)) {
         busy = true;
+        badgeText = '生成中';
+        badgeCls = 'busy';
         const pct = Math.max(5, Math.round((job.progress || 0) * 100));
         progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:${pct}%"></i></div><div class="l2t-progmeta"><span>${esc(job.pipeline_step || job.stage_label || '生成讲义中…')}</span><span>${pct}%</span></div></div>`;
-      } else if (dl && dl.status === 'enqueued' && (!job || !['done', 'succeeded', 'error', 'failed'].includes(job.status))) {
+      } else if (dl && dl.status === 'enqueued' && (!job || !['done', 'succeeded', 'error', 'failed', 'cancelled'].includes(job.status))) {
         busy = true;
+        badgeText = '排队中';
+        badgeCls = 'busy';
         progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:15%"></i></div><div class="l2t-progmeta"><span>${esc(dl.msg || '已入队等待生成讲义…')}</span><span>排队中</span></div></div>`;
       } else if ((dl && dl.status === 'error') || (job && ['error', 'failed'].includes(job.status))) {
         const err = (dl && dl.error) || (job && job.error) || '生成中断';
-        progHtml = `<div class="l2t-alerts" style="color:#b91c1c">⚠ ${esc(err.slice(0, 120))}</div>`;
+        const isReviewBlock = /内容校验/.test(err);
+        if (isReviewBlock) {
+          badgeText = '待确认';
+          badgeCls = 'busy';
+          progHtml = `<div class="l2t-alerts" style="color:#b26a00">⚠ ${esc(err.slice(0, 140))} <a class="l2t-alert-ts" href="${LOCAL_BASE}/index.html#/workspace">前往工作台确认并继续编译 PDF →</a></div>`;
+        } else {
+          progHtml = `<div class="l2t-alerts" style="color:#b91c1c">⚠ ${esc(err.slice(0, 140))}</div>`;
+        }
       }
       return `<article class="l2t-lec">
         <div class="l2t-lec-top">
@@ -774,7 +913,7 @@
             <div class="l2t-lec-title">${esc(v.title)}</div>
             ${sub ? `<div class="l2t-sub">${esc(sub)}</div>` : ''}
           </div>
-          <div class="l2t-badges"><span class="l2t-badge ${busy ? 'busy' : ''}">${busy ? '处理中' : '未生成讲义'}</span></div>
+          <div class="l2t-badges"><span class="l2t-badge ${badgeCls}">${badgeText}</span></div>
         </div>
         <div class="l2t-lec-btns">
           <button type="button" class="l2t-btn primary" ${busy ? 'disabled' : ''}
@@ -851,10 +990,13 @@
           </section>` : ''}
       `;
 
-      const hasActive = panelState.capturingIds.size > 0 || vids.some(v =>
-        (v.download && ['downloading', 'enqueued'].includes(v.download.status)) ||
-        (v.job && ['queued', 'running'].includes(v.job.status))
-      );
+      const hasActive = panelState.capturingIds.size > 0 || vids.some(v => {
+        if (v.local_lecture && v.local_lecture.has_pdf) return false;
+        if (v.download && v.download.status === 'downloading') return true;
+        if (v.job && ['queued', 'running'].includes(v.job.status)) return true;
+        if (v.download && v.download.status === 'enqueued' && (!v.job || !['done', 'succeeded', 'error', 'failed', 'cancelled'].includes(v.job.status))) return true;
+        return false;
+      });
       clearTimeout(panelState.pollTimer);
       if (hasActive) panelState.pollTimer = setTimeout(refreshPanel, 2500);
     }

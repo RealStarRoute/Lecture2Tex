@@ -5,6 +5,7 @@ from __future__ import annotations
 import urllib.parse
 
 from app import config as cfgmod
+from app import pipeline
 from app import pku_downloader as dlmod
 from app import pku_sync as syncmod
 from app import store as storemod
@@ -28,19 +29,27 @@ def _jobs_by_id(srv, username: str) -> dict[str, dict]:
 def _make_enqueue_fn(srv, cfg: dict, username: str):
     notes_backend = "api" if cfgmod.notes_api_source(cfg) else "local"
 
-    def enqueue_fn(*, media_path: str, title: str, category: str) -> str:
+    def enqueue_fn(*, media_path: str, title: str, category: str, work_dir: str = "") -> str:
         params = {
             "mode": "notes",
+            "backend": notes_backend,
+            "summarize": False,
+            "language": "auto",
+            "style": "course",
             "title": title,
             "category": category,
-            "notes_backend": notes_backend,
-            "also_summarize": False,
+            "course": category,
+            "work_dir": work_dir,
+            "extra_request": "",
         }
         if srv._queue_enabled():
             conn = srv._qconn()
             try:
-                job, _ = storemod.create_job(conn, username, media_path, params, title=title)
-                return job["id"]
+                abs_media = cfgmod.project_path(media_path)
+                size_bytes = abs_media.stat().st_size if abs_media.is_file() else 0
+                up = storemod.register_upload(conn, username, abs_media.name, media_path, size_bytes)
+                jid, _ = storemod.create_job(conn, username, media_path, params, upload_id=up, title=title)
+                return str(jid)
             finally:
                 conn.close()
         if srv.MGR is None:
@@ -110,7 +119,18 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         if not cid or not vid or not stream_url:
             handler._json({"error": "缺少课程 ID、实录 ID 或视频流地址"}, 400)
             return True
+        ok_pipe, why_pipe = pipeline.available()
+        if not ok_pipe:
+            handler._json({"error": why_pipe}, 400)
+            return True
         try:
+            # 若此前已入队的任务已终止（失败/取消），允许重新发起生成
+            jobs_map = _jobs_by_id(srv, username)
+            active_jids = {
+                jid for jid, j in jobs_map.items()
+                if j.get("status") in ("queued", "running")
+            }
+            dlmod.clear_stale_enqueued(f"{cid}:{vid}", active_job_ids=active_jids)
             state = dlmod.start_stream_download_and_enqueue(
                 pku_course_id=cid,
                 video_id=vid,
@@ -121,6 +141,10 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 stream_url=stream_url,
                 jwt=str(body.get("jwt") or "").strip(),
                 is_hls=bool(body.get("is_hls", False)),
+                aes_keys=body.get("aes_keys") if isinstance(body.get("aes_keys"), dict) else None,
+                playlist_text=str(body.get("playlist_text") or ""),
+                playlist_base_url=str(body.get("playlist_base_url") or ""),
+                key_prefetch_error=str(body.get("key_prefetch_error") or ""),
                 enqueue_fn=_make_enqueue_fn(srv, cfg, username),
             )
             handler._json({"ok": True, "download": state})

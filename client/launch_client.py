@@ -310,6 +310,10 @@ class DesktopActions:
                     "stream_url": info["stream_url"],
                     "jwt": info.get("jwt") or "",
                     "is_hls": bool(info.get("is_hls", False)),
+                    "aes_keys": info.get("aes_keys") if isinstance(info.get("aes_keys"), dict) else {},
+                    "playlist_text": info.get("playlist_text") or "",
+                    "playlist_base_url": info.get("playlist_base_url") or "",
+                    "key_prefetch_error": info.get("key_prefetch_error") or "",
                 })
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
@@ -380,7 +384,8 @@ class DesktopActions:
                 res = self._cap_result
                 self._cap_event = None
                 self._cap_result = None
-            print(f"[L2T capture] got={got} has_url={bool(res and res.get('stream_url'))}", file=sys.stderr, flush=True)
+            n_keys = len(res.get("aes_keys") or {}) if isinstance(res, dict) else 0
+            print(f"[L2T capture] got={got} has_url={bool(res and res.get('stream_url'))} aes_keys={n_keys}", file=sys.stderr, flush=True)
         finally:
             if cap_win is not None:
                 try:
@@ -401,6 +406,10 @@ class DesktopActions:
             "stream_url": res["stream_url"],
             "jwt": res.get("jwt") or "",
             "is_hls": bool(res.get("is_hls", False)),
+            "aes_keys": res.get("aes_keys") if isinstance(res.get("aes_keys"), dict) else {},
+            "playlist_text": res.get("playlist_text") or "",
+            "playlist_base_url": res.get("playlist_base_url") or "",
+            "key_prefetch_error": res.get("key_prefetch_error") or "",
         }
         try:
             out = _post_local_json(self._base, "/api/pku/generate", payload)
