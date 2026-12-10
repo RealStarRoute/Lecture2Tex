@@ -210,9 +210,10 @@ class DesktopActions:
         except Exception as exc:
             return {"error": str(exc)}
 
-    def pku_get_alerts(self):
+    def pku_get_alerts(self, course_id=""):
         try:
-            return _get_local_json(self._base, "/api/tools/alerts")
+            qs = f"?course={urllib.parse.quote(str(course_id), safe='')}" if course_id else ""
+            return _get_local_json(self._base, f"/api/tools/alerts{qs}")
         except Exception as exc:
             return {"alerts": {}, "error": str(exc)}
 

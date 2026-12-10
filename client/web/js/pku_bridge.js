@@ -80,6 +80,23 @@
 
   // ======================== 2. onlineroomse 视频流捕获 ========================
   if (/onlineroomse\.pku\.edu\.cn\/player/i.test(HREF)) {
+    const mountPlayerBack = () => {
+      if (document.getElementById('l2tPlayerBackBtn') || !document.body) return;
+      const b = document.createElement('button');
+      b.id = 'l2tPlayerBackBtn';
+      b.type = 'button';
+      b.textContent = '← 返回课堂实录';
+      b.style.cssText = 'position:fixed;top:12px;left:16px;z-index:99999;padding:6px 14px;border:1px solid #d6d2cc;' +
+        'border-radius:999px;background:#fff;color:#8c1d24;font-weight:700;font-size:12.5px;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.12);';
+      b.addEventListener('click', () => {
+        if (history.length > 1) history.back();
+        else location.href = 'https://course.pku.edu.cn/';
+      });
+      document.body.appendChild(b);
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountPlayerBack);
+    else mountPlayerBack();
+
     const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
     const origSend = XMLHttpRequest.prototype.send;
     const hdrMap = new WeakMap();
@@ -492,7 +509,7 @@
           </div>
           <button type="button" class="l2t-btn" data-distill-lec="${esc(lec.id)}">📌 提炼提醒</button>
           <a class="l2t-btn" href="${esc(csUrl)}">📑 速查卡</a>
-          ${playUrl ? `<a class="l2t-btn" href="${esc(playUrl)}" target="_blank">▶ 原视频</a>` : ''}
+          ${playUrl ? `<a class="l2t-btn" href="${esc(playUrl)}">▶ 原视频</a>` : ''}
         </div>
         <div class="l2t-alerts-slot">${renderAlerts(lec.id, panelState.alertsMap[lec.id])}</div>
       </article>`;
@@ -542,25 +559,23 @@
             data-gen-play="${esc(v.play_url)}">
             ${busy ? '⏳ 处理中…' : '🎬 一键生成讲义 PDF'}
           </button>
-          ${v.play_url ? `<a class="l2t-btn" href="${esc(v.play_url)}" target="_blank">▶ 观看原视频</a>` : ''}
+          ${v.play_url ? `<a class="l2t-btn" href="${esc(v.play_url)}">▶ 观看原视频</a>` : ''}
         </div>
         ${progHtml}
       </article>`;
     }
 
     async function refreshPanel() {
-      const [view, alRes] = await Promise.all([
-        api.pku_get_course_view(cid),
-        api.pku_get_alerts(),
-      ]);
+      const view = await api.pku_get_course_view(cid);
       if (!view || view.error) {
         panel.innerHTML = `<div class="l2t-card">加载课堂实录失败：${esc(view?.error || '未知错误')}</div>`;
         return;
       }
+      const localCid = view.local_course_id || view.local_course;
+      const alRes = await api.pku_get_alerts(localCid);
       panelState.view = view;
       panelState.alertsMap = alRes?.alerts || {};
       const st = view.stats || {};
-      const localCid = view.local_course_id || view.local_course;
       const anns = view.announcements || [];
       const asgns = view.assignments || [];
       const mats = view.materials || [];
@@ -719,10 +734,21 @@
       }
     });
 
-    await syncFirst;
+    // 先秒渲染本地缓存视图，再后台同步最新实录；若本地尚无该课记录再等待首次同步
     await refreshPanel();
-    // 后台补全通知 / 作业 / 课件后静默刷新统计
-    syncSingleCourseDeep(cid, rawName, navLinks, refreshPanel).catch(() => {});
+    const hadVideos = (panelState.view?.videos || []).length > 0;
+    const stale = (Date.now() / 1000 - (panelState.view?.updated_at || 0)) > 600;
+    if (!hadVideos) {
+      await syncFirst;
+      await refreshPanel();
+    } else {
+      syncFirst.then(() => {
+        if ((videos || []).length !== (panelState.view?.videos || []).length) refreshPanel();
+      });
+    }
+    if (stale || !hadVideos) {
+      syncSingleCourseDeep(cid, rawName, navLinks, refreshPanel).catch(() => {});
+    }
   }
 
   function boot() {
