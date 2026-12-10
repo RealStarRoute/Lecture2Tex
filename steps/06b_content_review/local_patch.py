@@ -396,11 +396,18 @@ PATCH_SYSTEM = """你是 TeX 讲义的局部纠错器。评审已经在下面这
 你只负责**把这一段改对**。
 
 硬性要求：
-1. 只输出一个 JSON 对象，不要解释、不要 Markdown 围栏：
-   {"start_line": 82, "end_line": 84, "quote": "原文逐字", "replacement": "替换后的完整行", "why": "一句话"}
-2. `start_line`/`end_line` 必须落在【待改区域】内，并且按完整单元（整个公式环境或整段）对齐；
-3. `quote` 必须与【待改区域】里对应行**逐字一致**（含空格与反斜杠）；
-4. `replacement` 是替换这些行的完整文本，可多行；**不得**包含导言区、
+1. 按如下**零转义定界块**格式输出（不要 Markdown 围栏，不要把 LaTeX 反斜杠双写）：
+START_LINE: 82
+END_LINE: 84
+WHY: 一句话说明修正理由
+<<<QUOTE
+原文逐字（整段，或对超长单行仅摘出在【待改区域】内唯一出现的完整出错子句）
+===
+替换后的对应文本
+>>>END
+2. `START_LINE`/`END_LINE` 必须落在【待改区域】内，并且按完整单元（整个公式环境或整段）对齐；
+3. `<<<QUOTE` 与 `===` 之间的文本必须与【待改区域】原文**逐字完全一致**（空格、反斜杠、标点均不可增删）；若是超长单行，可只引出在【待改区域】内**唯一出现**的完整出错子句，代码会自动无损拼接回整行；
+4. `===` 与 `>>>END` 之间是替换文本，可多行；**不得**包含导言区、
    `\\documentclass`/`\\usepackage`/`\\begin{document}`/`\\input`/`\\section`，
    也不得把【只读上下文】抄进来；
 5. 括号、`\\begin{…}`/`\\end{…}`、`$`/`\\[` 必须自平衡，不能把环境改断；
@@ -409,8 +416,13 @@ PATCH_SYSTEM = """你是 TeX 讲义的局部纠错器。评审已经在下面这
 8. 修补 `formula_error`（公式错误）时，若提示中提供了【前文符号与定理账本】或【讲课文本证据（语音讲解/板书）】，请结合其中的记号约定与老师讲解核对下标、系数与符号，确保修正后的等式数学上成立且与全篇记号一致；
 9. 若【待改区域】包含多步连续推导或相邻级联错误，请先定位**首个分歧点**，再把修正同步传播到本区域内受影响的下游推导行，确保整块内部首尾自洽。
 
-如果这段其实不需要改（例如评审结论不成立），输出
-{"start_line": 0, "end_line": 0, "quote": "", "replacement": "", "why": "不改的理由"}。"""
+如果这段其实不需要改（例如评审结论不成立），输出：
+START_LINE: 0
+END_LINE: 0
+WHY: 不改的理由
+<<<QUOTE
+===
+>>>END"""
 
 
 def _category_repair_guidance(cand: dict, errors: list[dict]) -> list[str]:
@@ -502,7 +514,7 @@ def build_messages(cand: dict, errors: list[dict], *,
             ])
     parts.extend([
         "",
-        "【输出】只输出一个 JSON 对象：start_line/end_line/quote/replacement/why。",
+        "【输出】按零转义定界块输出：START_LINE / END_LINE / WHY / <<<QUOTE ... === ... >>>END（不要 Markdown 围栏）。",
     ])
     user = "\n".join(parts)
     return [{"role": "system", "content": PATCH_SYSTEM},
@@ -571,10 +583,73 @@ def _aligned(scan: dict, cand: dict, start: int, end: int) -> bool:
     return _split_multi_unit(scan, start, end) is None
 
 
+_BAD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\r]")
+_DELIM_HEADER_RE = re.compile(r"^(START_LINE|END_LINE|WHY)\s*:\s*(.*)$")
+
+
+def _check_control_chars(label: str, text: str, original: str, *, inline_only: bool = False) -> None:
+    """拦截非法控制字符（如 JSON 中 LaTeX 反斜杠未双写导致的 \\t/\\f/\\b/\\r/\\n 污染）。"""
+    m = _BAD_CTRL_RE.search(text)
+    if m:
+        ch = m.group(0)
+        raise PatchError(
+            "%s 含非法控制字符 %r (U+%04X)，疑似 JSON 中 LaTeX 反斜杠未双写；请改用零转义定界块重新输出"
+            % (label, ch, ord(ch))
+        )
+    if "\t" in text and "\t" not in original:
+        raise PatchError(
+            "%s 含原文不存在的制表符 '\\t' (U+0009)，疑似 JSON 中 \\t 未双写；请改用零转义定界块重新输出"
+            % label
+        )
+    if inline_only and "\n" in text and "\n" not in original:
+        raise PatchError(
+            "%s 在单行内引入了意外换行 '\\n' (U+000A)，疑似 JSON 中 \\neq 等命令未双写；请改用零转义定界块重新输出"
+            % label
+        )
+
+
+def _diagnose_quote_mismatch(quote: str, original: str, start: int, end: int) -> str:
+    """生成首处字符差异诊断（仅用于报错提示，绝不参与放行决策）。"""
+    limit = min(len(quote), len(original))
+    diff_pos = limit
+    for idx in range(limit):
+        if quote[idx] != original[idx]:
+            diff_pos = idx
+            break
+    orig_ch = repr(original[diff_pos]) + (" (U+%04X)" % ord(original[diff_pos])) if diff_pos < len(original) else "<EOF>"
+    quote_ch = repr(quote[diff_pos]) + (" (U+%04X)" % ord(quote[diff_pos])) if diff_pos < len(quote) else "<EOF>"
+    hint = ""
+    if diff_pos < len(quote) and quote[diff_pos] in ("\t", "\n", "\r", "\x08", "\x0c"):
+        hint = "；可能原因: JSON 中 LaTeX 反斜杠未双写"
+    return (
+        "引文与原文不逐字一致（拒绝按漂移后的位置改稿） | "
+        "目标范围: %d-%d | 匹配次数: 0 | 首处差异位置: %d | "
+        "原文字符: %s | 引文字符: %s%s；请使用零转义定界块重新输出补丁。"
+        % (start, end, diff_pos, orig_ch, quote_ch, hint)
+    )
+
+
+def _effective_replacement(original: str, quote: str, replacement: str,
+                           start: int, end: int) -> tuple[str, bool]:
+    """严格逐字定位并构造完整替换段；返回 (effective_replacement, is_substring_mode)。"""
+    if not quote:
+        raise PatchError("quote 不能为空")
+    if quote == original:
+        return replacement, False
+    if len(quote.strip()) < 8:
+        raise PatchError("子串引文过短（少于 8 个有效字符），请增加原文上下文")
+    pos = original.find(quote)
+    if pos == -1:
+        raise PatchError(_diagnose_quote_mismatch(quote, original, start, end))
+    if original.find(quote, pos + 1) != -1:
+        raise PatchError("引文在目标范围内出现多次（含重叠匹配），无法唯一定位，请扩大引文上下文")
+    return original[:pos] + replacement + original[pos + len(quote):], True
+
+
 def validate(scan: dict, cand: dict, patch: dict) -> dict:
     """校验一条模型补丁；不合法抛 :class:`PatchError`（调用方保留原稿）。"""
     if not isinstance(patch, dict):
-        raise PatchError("模型返回的不是 JSON 对象")
+        raise PatchError("模型返回的不是结构化补丁对象")
     start = _as_int(patch.get("start_line"))
     end = _as_int(patch.get("end_line"))
     if start == 0 and end == 0:
@@ -593,16 +668,18 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
         raise PatchError("范围 %s–%s 不包含可改正文单元" % (start, end))
     original = "\n".join(scan["lines"][start - 1:end])
     quote = patch.get("quote")
-    orig_compact = re.sub(r"\s+", "", original)
-    quote_ok = isinstance(quote, str) and (
-        _ws(quote) == _ws(original)
-        or (bool(orig_compact) and re.sub(r"\s+", "", quote) == orig_compact)
-    )
-    if not quote_ok:
-        raise PatchError("引文与原文不逐字一致（拒绝按漂移后的位置改稿）")
     replacement = patch.get("replacement")
+    if not isinstance(quote, str):
+        raise PatchError("quote 必须是字符串")
     if not isinstance(replacement, str) or not replacement.strip():
         raise PatchError("replacement 为空")
+    single_line_orig = "\n" not in original
+    _check_control_chars("quote", quote, original, inline_only=single_line_orig)
+    _check_control_chars("replacement", replacement, original, inline_only=False)
+    effective, is_sub = _effective_replacement(original, quote, replacement, start, end)
+    if is_sub and single_line_orig:
+        _check_control_chars("replacement", replacement, original, inline_only=True)
+    replacement = effective
     for rep_line in replacement.split("\n"):
         if _LINENO_PREFIX.match(rep_line):
             raise PatchError("replacement 里带了提示词行号前缀（模型在回抄输入）")
@@ -644,8 +721,58 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
             "errors": cand["errors"], "kind": cand["kind"]}
 
 
+def _parse_delimited_patch(text: str) -> dict:
+    """严格解析零转义定界块协议；任一结构异常直接抛 PatchError（不回退 JSON）。"""
+    raw = text.replace("\r\n", "\n")
+    lines = raw.split("\n")
+    q_idxs = [i for i, ln in enumerate(lines) if ln == "<<<QUOTE"]
+    sep_idxs = [i for i, ln in enumerate(lines) if ln == "==="]
+    end_idxs = [i for i, ln in enumerate(lines) if ln == ">>>END"]
+    if len(q_idxs) != 1 or len(sep_idxs) != 1 or len(end_idxs) != 1:
+        raise PatchError(
+            "定界块格式非法（要求 <<<QUOTE / === / >>>END 各独占一行且仅出现一次；"
+            "实际出现 %d / %d / %d 次）" % (len(q_idxs), len(sep_idxs), len(end_idxs))
+        )
+    qi, si, ei = q_idxs[0], sep_idxs[0], end_idxs[0]
+    if not (qi < si < ei):
+        raise PatchError("定界块顺序非法（必须满足 <<<QUOTE 在 === 之前、=== 在 >>>END 之前）")
+    tail = [ln for ln in lines[ei + 1:] if ln.strip() and not ln.strip().startswith("```")]
+    if tail:
+        raise PatchError("定界块 >>>END 之后存在多余内容（拒绝包含多个未授权补丁）")
+    headers: dict[str, str] = {}
+    for ln in lines[:qi]:
+        s = ln.strip()
+        if not s or s.startswith("```"):
+            continue
+        m = _DELIM_HEADER_RE.match(s)
+        if not m:
+            raise PatchError("定界块头部出现无法识别的行：%s" % s[:80])
+        key, val = m.group(1), m.group(2).strip()
+        if key in headers:
+            raise PatchError("定界块头部重复字段：%s" % key)
+        headers[key] = val
+    if "START_LINE" not in headers or "END_LINE" not in headers:
+        raise PatchError("定界块缺少 START_LINE 或 END_LINE 头字段")
+    if not (re.fullmatch(r"\d+", headers["START_LINE"])
+            and re.fullmatch(r"\d+", headers["END_LINE"])):
+        raise PatchError("定界块 START_LINE/END_LINE 必须为非负整数")
+    return {
+        "start_line": int(headers["START_LINE"]),
+        "end_line": int(headers["END_LINE"]),
+        "why": headers.get("WHY", ""),
+        # 严格保留首尾空白与内部换行，不做 .strip()
+        "quote": "\n".join(lines[qi + 1:si]),
+        "replacement": "\n".join(lines[si + 1:ei]),
+    }
+
+
 def parse(text: str) -> dict:
-    """从模型响应里取结构化补丁；解析不出按 :class:`PatchError` 处理。"""
+    """从模型响应里取结构化补丁；优先零转义定界块（失败即拒绝），旧 JSON 协议向下兼容。"""
+    if not isinstance(text, str):
+        raise PatchError("模型响应不是字符串")
+    if ("<<<QUOTE" in text or ">>>END" in text
+            or re.search(r"(?m)^\s*START_LINE\s*:", text)):
+        return _parse_delimited_patch(text)
     try:
         return PGL.parse_model_json(text)
     except PGL.ModelFormatError as exc:

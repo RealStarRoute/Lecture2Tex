@@ -1007,10 +1007,10 @@ class ReportScopeTest(unittest.TestCase):
                 "errors": [0], "kind": "paragraph",
                 "context_before": [], "context_after": [],
             }
-            # 1) quote 去掉中间换行空格仍应通过，且切片包含 \end{enumerate} 时整篇配平应放行
+            # 1) 精确逐字 quote 且切片包含 \end{enumerate} 时整篇配平应放行
             res = LP.validate(scan, cand, {
                 "start_line": l_item, "end_line": l_end,
-                "quote": "\\item第二条算错：$1+1=3$。\\end{enumerate}",
+                "quote": cand["quote"],
                 "replacement": "\\item 第二条修正：$1+1=2$。\n\\end{enumerate}",
                 "why": "1+1=2",
             })
@@ -1026,6 +1026,189 @@ class ReportScopeTest(unittest.TestCase):
                     "why": "bad env",
                 })
 
+
+class DelimitedAndSubstringPatchTest(unittest.TestCase):
+    """零转义定界块协议、严格唯一子串替换与控制字符拦截的 12 项回归测试。"""
+
+    LONG_LINE = (
+        "\\tsmarkcopy{42:25}{本节用全微分与代入求导两种方法处理隐函数求导问题。}"
+        "\\tsmarkcopy{42:25}{对圆方程 $x^2+y^2-1=0$，由 $x\\,dx+y\\,dy=0$ 得 $y\\neq 0$ 时 $\\dfrac{dy}{dx}=-\\dfrac{x}{y}$。}"
+        "\\tsmarkcopy{42:27}{对 $-y^3+2e^y=x^2$，全微分给出 $f'(x)=\\dfrac{x}{e^y-y}$;将 $y=f(x)$ 代入可得相同结果。}"
+    )
+
+    def _scan_one_line(self, td: str, line_text: str):
+        p = Path(td) / "notes.tex"
+        src = "\\documentclass{ctexart}\n\\begin{document}\n" + line_text + "\n\\end{document}\n"
+        p.write_text(src, encoding="utf-8")
+        scan = CR.scan_notes(p)
+        cand = {
+            "start": 3, "end": 3, "quote": line_text,
+            "errors": [0], "kind": "paragraph",
+            "context_before": [], "context_after": [],
+        }
+        return p, scan, cand
+
+    def test_parse_delimited_block_preserves_latex_backslashes(self):
+        raw = (
+            "START_LINE: 445\n"
+            "END_LINE: 445\n"
+            "WHY: 修正分母\n"
+            "<<<QUOTE\n"
+            "\\tsmarkcopy{42:27}{$y\\neq 0$ 与 $\\beta\\right)$ 与 $\\dfrac{x}{e^y-y}$}\n"
+            "===\n"
+            "\\tsmarkcopy{42:27}{$y\\neq 0$ 与 $\\beta\\right)$ 与 $\\dfrac{2x}{2e^y-3y^2}$}\n"
+            ">>>END\n"
+        )
+        p = LP.parse(raw)
+        self.assertEqual(p["start_line"], 445)
+        self.assertEqual(p["end_line"], 445)
+        self.assertIn("\\tsmarkcopy", p["quote"])
+        self.assertIn("\\neq", p["quote"])
+        self.assertIn("\\beta\\right)", p["quote"])
+        self.assertIn("\\dfrac{2x}{2e^y-3y^2}", p["replacement"])
+
+    def test_parse_keeps_json_backward_compatibility(self):
+        raw = json.dumps({
+            "start_line": 3, "end_line": 3,
+            "quote": "a = 1", "replacement": "a = 2", "why": "fix",
+        })
+        p = LP.parse(raw)
+        self.assertEqual(p["start_line"], 3)
+        self.assertEqual(p["replacement"], "a = 2")
+
+    def test_unique_substring_replacement_preserves_siblings(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, scan, cand = self._scan_one_line(td, self.LONG_LINE)
+            q = "全微分给出 $f'(x)=\\dfrac{x}{e^y-y}$"
+            rep = "全微分给出 $f'(x)=\\dfrac{2x}{2e^y-3y^2}$"
+            res = LP.validate(scan, cand, {
+                "start_line": 3, "end_line": 3, "quote": q, "replacement": rep, "why": "fix",
+            })
+            self.assertIn("本节用全微分与代入求导两种方法处理隐函数求导问题。", res["replacement"])
+            self.assertIn("\\dfrac{dy}{dx}=-\\dfrac{x}{y}", res["replacement"])
+            self.assertIn("\\dfrac{2x}{2e^y-3y^2}", res["replacement"])
+            self.assertNotIn("\\dfrac{x}{e^y-y}", res["replacement"])
+
+    def test_ambiguous_or_drifted_substring_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            dup_line = "设函数 $f(x)=x^2$，又由定义知函数 $f(x)=x^2$ 成立。"
+            _, scan, cand = self._scan_one_line(td, dup_line)
+            with self.assertRaises(LP.PatchError) as ctx_dup:
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 3,
+                    "quote": "函数 $f(x)=x^2$", "replacement": "函数 $f(x)=x^3$", "why": "dup",
+                })
+            self.assertIn("出现多次", str(ctx_dup.exception))
+            with self.assertRaises(LP.PatchError) as ctx_drift:
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 3,
+                    "quote": "完全不存在的漂移引文", "replacement": "x", "why": "drift",
+                })
+            self.assertIn("首处差异位置", str(ctx_drift.exception))
+
+    def test_json_control_char_corruption_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, scan, cand = self._scan_one_line(td, self.LONG_LINE)
+            # 模拟 JSON 未双写 \t / \f / \b 导致控制字符污染
+            for bad in ("\tsmarkcopy{42:27}", "\x0crac{2x}{y}", "\x08eta"):
+                with self.assertRaises(LP.PatchError):
+                    LP.validate(scan, cand, {
+                        "start_line": 3, "end_line": 3,
+                        "quote": "全微分给出 $f'(x)=\\dfrac{x}{e^y-y}$",
+                        "replacement": bad, "why": "ctrl",
+                    })
+
+    def test_overlapping_substring_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            ov = "abcdefghabcdefghabcdefg"
+            _, scan, cand = self._scan_one_line(td, ov)
+            with self.assertRaises(LP.PatchError) as ctx:
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 3,
+                    "quote": "abcdefghabcdefg", "replacement": "ZZZZZZZZ", "why": "overlap",
+                })
+            self.assertIn("重叠", str(ctx.exception))
+
+    def test_whitespace_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            line = "设 $\\text{a b} = 1$。"
+            _, scan, cand = self._scan_one_line(td, line)
+            with self.assertRaises(LP.PatchError):
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 3,
+                    "quote": "设 $\\text{ab} = 1$。",
+                    "replacement": "设 $\\text{ab} = 2$。", "why": "ws",
+                })
+
+    def test_json_newline_corruption_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, scan, cand = self._scan_one_line(td, self.LONG_LINE)
+            # 单行子串替换中，JSON 漏转义 \neq -> "\neq" 产生意外 LF，必须拒绝
+            with self.assertRaises(LP.PatchError):
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 3,
+                    "quote": "得 $y\\neq 0$ 时",
+                    "replacement": "得 $y\neq 1$ 时", "why": "lf",
+                })
+
+    def test_malformed_delimited_block_rejected(self):
+        # 缺少 >>>END、重复 ===、尾部夹带第二个补丁，一律拒绝且绝不回退 JSON
+        for bad in (
+            "START_LINE: 3\nEND_LINE: 3\n<<<QUOTE\nabc\n===\ndef\n",
+            "START_LINE: 3\nEND_LINE: 3\n<<<QUOTE\nabc\n===\ndef\n===\nghi\n>>>END\n",
+            "START_LINE: 3\nEND_LINE: 3\n<<<QUOTE\nabc\n===\ndef\n>>>END\nextra payload",
+            'START_LINE: 3\n{"start_line": 3, "end_line": 3, "quote": "a", "replacement": "b"}',
+        ):
+            with self.assertRaises(LP.PatchError):
+                LP.parse(bad)
+
+    def test_delimited_whitespace_preserved(self):
+        raw = (
+            "START_LINE: 3\n"
+            "END_LINE: 3\n"
+            "WHY: keep spaces\n"
+            "<<<QUOTE\n"
+            "  leading and trailing  \n"
+            "===\n"
+            "  fixed and trailing  \n"
+            ">>>END"
+        )
+        p = LP.parse(raw)
+        self.assertEqual(p["quote"], "  leading and trailing  ")
+        self.assertEqual(p["replacement"], "  fixed and trailing  ")
+
+    def test_substring_cannot_bypass_safety_gates(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, scan, cand = self._scan_one_line(td, self.LONG_LINE)
+            q = "全微分给出 $f'(x)=\\dfrac{x}{e^y-y}$"
+            # 1) 破坏括号配平
+            with self.assertRaises(LP.PatchError):
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 3,
+                    "quote": q, "replacement": "全微分给出 $f'(x)=\\dfrac{2x}{2e^y-3y^2$", "why": "unbalanced",
+                })
+            # 2) 越权标记 \section
+            with self.assertRaises(LP.PatchError):
+                LP.validate(scan, cand, {
+                    "start_line": 3, "end_line": 3,
+                    "quote": q, "replacement": "\\section{hack}", "why": "forbidden",
+                })
+
+    def test_substring_prefix_suffix_byte_identical(self):
+        with tempfile.TemporaryDirectory() as td:
+            p, scan, cand = self._scan_one_line(td, self.LONG_LINE)
+            raw_before = p.read_bytes()
+            text_before = raw_before.decode("utf-8")
+            q = "$f'(x)=\\dfrac{x}{e^y-y}$"
+            rep = "$f'(x)=\\dfrac{2x}{2e^y-3y^2}$"
+            validated = LP.validate(scan, cand, {
+                "start_line": 3, "end_line": 3, "quote": q, "replacement": rep, "why": "exact",
+            })
+            new_raw = LP.apply_patches(raw_before, text_before, [validated])
+            self.assertEqual(LP.outside_unchanged(raw_before, new_raw, [validated]), [])
+            pos = self.LONG_LINE.find(q)
+            expected_line = self.LONG_LINE[:pos] + rep + self.LONG_LINE[pos + len(q):]
+            self.assertEqual(new_raw.decode("utf-8").split("\n")[2], expected_line)
 
 
 if __name__ == "__main__":

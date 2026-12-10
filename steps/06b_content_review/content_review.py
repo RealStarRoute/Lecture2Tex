@@ -1285,9 +1285,10 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
                         base_msgs[-1]["content"]
                         + "\n\n【待修正的外部草稿（未通过自动校验，请以独立第三方审校视角直接重写）】\n"
                         + raw[:1200]
-                        + "\n\n【校验驳回原因】%s\n" % str(exc)[:200]
-                        + "【强制修正要求】请严格令 start_line=%d, end_line=%d，并将下方原文逐字原样放进 quote 字段，"
-                        + "只修正错误部分输出 replacement（纯 JSON）：\n%s"
+                        + "\n\n【校验驳回原因】%s\n" % str(exc)[:300]
+                        + "【强制修正要求】请务必使用零转义定界块格式输出（不要使用 JSON，不要双写反斜杠），"
+                        + "令 START_LINE: %d、END_LINE: %d，并在 <<<QUOTE 与 === 之间逐字原样放入目标原文"
+                        + "（或在目标行内唯一出现的完整出错子句），在 === 与 >>>END 之间给出修正后文本：\n%s"
                     ) % (cand["start"], cand["end"], cand["quote"])
                     msgs = [base_msgs[0], {"role": "user", "content": retry_user}]
                     continue
