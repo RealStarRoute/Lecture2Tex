@@ -434,7 +434,7 @@ def start_stream_download_and_enqueue(
                     )
                 else:
                     _download_mp4(stream_url, video_path, jwt, key)
-            _update_task(key, status="enqueued", progress=1.0, msg="视频已就绪，已加入讲义生成队列")
+            _update_task(key, status="downloading", progress=0.99, msg="视频已就绪，正在加入讲义生成队列…")
             enq_kwargs = {
                 "media_path": cfgmod.project_reference(video_path),
                 "title": f"{course_name} · 第 {lec_no} 讲" + (f"（{title}）" if title else ""),

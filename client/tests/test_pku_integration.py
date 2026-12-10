@@ -116,11 +116,11 @@ class PkuIntegrationTest(unittest.TestCase):
                 enqueue_fn=fake_enqueue,
             )
             self.assertEqual(st["vault_lecture_id"], "数学分析__2")
-            for _ in range(40):
+            for _ in range(80):
                 snap = pku_downloader.get_downloads_snapshot().get("_100708_1:v_002", {})
-                if snap.get("status") == "enqueued":
+                if snap.get("status") == "enqueued" and snap.get("job_id"):
                     break
-                time.sleep(0.05)
+                time.sleep(0.02)
 
         self.assertEqual(len(enqueued), 1)
         self.assertEqual(enqueued[0][2], "数学分析")
