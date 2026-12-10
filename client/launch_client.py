@@ -80,21 +80,21 @@ def _local_session():
     return _LOCAL_HTTP if _LOCAL_HTTP else None
 
 
-def _get_local_json(base: str, path: str) -> dict:
+def _get_local_json(base: str, path: str, timeout: float = 20) -> dict:
     sess = _local_session()
     if sess is not None:
-        r = sess.get(base + path, headers={"Origin": base}, timeout=20)
+        r = sess.get(base + path, headers={"Origin": base}, timeout=timeout)
         r.raise_for_status()
         return r.json()
     req = Request(base + path, method="GET", headers={"Origin": base})
-    with OPENER.open(req, timeout=20) as resp:
+    with OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
-def _post_local_json(base: str, path: str, payload: dict) -> dict:
+def _post_local_json(base: str, path: str, payload: dict, timeout: float = 20) -> dict:
     sess = _local_session()
     if sess is not None:
-        r = sess.post(base + path, json=payload, headers={"Origin": base}, timeout=20)
+        r = sess.post(base + path, json=payload, headers={"Origin": base}, timeout=timeout)
         r.raise_for_status()
         return r.json()
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -104,7 +104,7 @@ def _post_local_json(base: str, path: str, payload: dict) -> dict:
         method="POST",
         headers={"Content-Type": "application/json", "Origin": base},
     )
-    with OPENER.open(req, timeout=20) as resp:
+    with OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
@@ -263,23 +263,31 @@ class DesktopActions:
 
     def pku_build_booklet(self, course_id):
         try:
-            return _post_local_json(self._base, "/api/tools/booklet", {"course_id": course_id, "save": True})
+            return _post_local_json(
+                self._base, "/api/tools/booklet", {"course_id": course_id, "save": True}, timeout=180,
+            )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     def pku_styled_pdf(self, lecture_id, style):
         try:
-            return _post_local_json(self._base, "/api/tools/styled-pdf", {
-                "lecture_id": lecture_id, "style": style, "save": True,
-            })
+            return _post_local_json(
+                self._base,
+                "/api/tools/styled-pdf",
+                {"lecture_id": lecture_id, "style": style, "save": True},
+                timeout=180,
+            )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     def pku_distill_alerts(self, lecture_id):
         try:
-            return _post_local_json(self._base, "/api/tools/alerts/distill", {
-                "lecture_id": lecture_id, "force": True,
-            })
+            return _post_local_json(
+                self._base,
+                "/api/tools/alerts/distill",
+                {"lecture_id": lecture_id, "force": True},
+                timeout=120,
+            )
         except Exception as exc:
             return {"error": str(exc)}
 
@@ -304,7 +312,7 @@ class DesktopActions:
 
     def pku_test_llm(self):
         try:
-            return _post_local_json(self._base, "/api/test-llm", {})
+            return _post_local_json(self._base, "/api/test-llm", {}, timeout=60)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
