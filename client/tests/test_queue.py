@@ -543,5 +543,147 @@ class CompileRetryTest(unittest.TestCase):
             self.assertEqual(seen["skip"], "1,2,3,4,5,7")
 
 
+class PipelineOverlapTest(unittest.TestCase):
+    def test_gpu_slot_released_on_cloud_stage_allows_second_lecture_overlap(self):
+        """第 1 讲进入 ⑤ 云端阶段后释放 GPU 槽，第 2 讲在它结束前即可并发启动 GPU 阶段。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            j1, _ = store.create_job(conn, "alice", "/tmp/v1.mp4",
+                                     {"mode": "notes", "backend": "api", "title": "lec1"})
+            j2, _ = store.create_job(conn, "alice", "/tmp/v2.mp4",
+                                     {"mode": "notes", "backend": "api", "title": "lec2"})
+            job1 = store.claim_next(conn, "w1")
+            job2 = store.claim_next(conn, "w1")
+            conn.close()
+
+            gate = worker.GpuSlotGate()
+            j1_cloud_entered = threading.Event()
+            j2_gpu_started = threading.Event()
+            overlap_observed = {"ok": False}
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None, job_name=None):
+                on_stage(1, "整板采集")
+                if "v1.mp4" in str(media):
+                    on_stage(5, "OCR × ASR 互证 + 嵌图")
+                    j1_cloud_entered.set()
+                    # 等待第 2 讲在自己还在云端阶段时启动 GPU 阶段
+                    if j2_gpu_started.wait(timeout=3.0):
+                        overlap_observed["ok"] = True
+                else:
+                    j2_gpu_started.set()
+                    on_stage(5, "OCR × ASR 互证 + 嵌图")
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF")
+                return pdf
+
+            def run_job(job):
+                jc = store.connect(db)
+                try:
+                    return worker.execute(jc, job, "w1", db, gpu_gate=gate)
+                finally:
+                    jc.close()
+
+            with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                   return_value=Path(td) / "outputs"), \
+                    mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                t1 = threading.Thread(target=run_job, args=(job1,))
+                t1.start()
+                self.assertTrue(j1_cloud_entered.wait(timeout=3.0))
+                self.assertTrue(gate.is_free)
+                t2 = threading.Thread(target=run_job, args=(job2,))
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+
+            self.assertTrue(overlap_observed["ok"])
+            self.assertTrue(gate.is_free)
+
+    def test_skip_needs_gpu_logic(self):
+        self.assertTrue(worker._skip_needs_gpu("", False, "api"))
+        self.assertFalse(worker._skip_needs_gpu("1,2,3,4,5,6,7,9", False, "api"))
+        self.assertFalse(worker._skip_needs_gpu("2", True, "api"))
+        self.assertTrue(worker._skip_needs_gpu("1,2,3,4", False, "local"))
+
+    def test_manifest_tolerates_06b_patched_notes_tex(self):
+        """⑥b 局部纠错修改 notes.tex 后，reuse_skip 仍应返回 1,2,3,4,5,7 而非整条重跑。"""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            work.mkdir()
+            video = Path(td) / "v.mp4"
+            video.write_bytes(b"video")
+            params = {"mode": "notes", "backend": "api"}
+            for name, content in (
+                ("boards.json", '{"boards":[{"id":1}]}'),
+                ("asr.json", '{"segments":[]}'),
+                ("ocr.json", '{}'),
+                ("pictures.json", '[]'),
+                ("fuse.json", '{}'),
+                ("notes.tex", "v1 tex"),
+            ):
+                (work / name).write_text(content, encoding="utf-8")
+            worker.pipeline.record_stage(work, video, params, 6)
+            # 模拟 ⑥b 局部纠错按区提交补丁后更新了 notes.tex 并留下 content_review.json
+            (work / "notes.tex").write_text("v2 patched tex", encoding="utf-8")
+            (work / "content_review.json").write_text(
+                json.dumps({"state": "errors_after_patch", "errors": 2}), encoding="utf-8"
+            )
+            self.assertEqual(worker.pipeline.reuse_skip(work, video, params), "1,2,3,4,5,7")
+
+    def test_review_block_auto_retries_06b_only(self):
+        """⑥b 校验拦截时，worker 应自动以 skip=1,2,3,4,5,7 续跑 ⑥b+⑦ 直到通过。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.sqlite3"
+            conn = store.connect(db)
+            _, _ = store.create_job(conn, "alice", "/tmp/v.mp4",
+                                    {"mode": "notes", "backend": "api"})
+            job = store.claim_next(conn, "w1")
+            conn.close()
+
+            calls = []
+
+            def fake_run(media, work, backend, cancel, on_log, on_stage, skip=None, job_name=None):
+                calls.append(skip)
+                tex = work / "notes.tex"
+                tex.write_text("tex round " + str(len(calls)), encoding="utf-8")
+                sha = worker.pipeline._sha256(tex)
+                if len(calls) == 1:
+                    (work / "content_review.json").write_text(
+                        json.dumps({
+                            "status": "errors",
+                            "notes": {"sha256": sha},
+                            "confirmed_errors": [{"id": 1}, {"id": 2}],
+                        }),
+                        encoding="utf-8",
+                    )
+                    raise worker.pipeline.PipelineError("内容校验未通过")
+                (work / "content_review.json").write_text(
+                    json.dumps({
+                        "status": "pass",
+                        "notes": {"sha256": sha},
+                        "confirmed_errors": [],
+                    }),
+                    encoding="utf-8",
+                )
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                pdf.write_bytes(b"%PDF")
+                return pdf
+
+            jc = store.connect(db)
+            try:
+                with mock.patch.object(worker.cfgmod, "outputs_dir",
+                                       return_value=Path(td) / "outputs"), \
+                        mock.patch.object(worker.pipeline, "run_notes", fake_run):
+                    status, err = worker.execute(jc, job, "w1", db)
+            finally:
+                jc.close()
+
+            self.assertEqual(status, "succeeded", err)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], "1,2,3,4,5,7")
+
+
 if __name__ == "__main__":
     unittest.main()

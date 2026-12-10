@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import threading
@@ -34,6 +35,56 @@ WORKER_ID = f"worker-{time.strftime('%m%d-%H%M%S')}-{time.time_ns() % 100000:05d
 
 class Cancelled(Exception):
     pass
+
+
+class GpuSlotGate:
+    """单 GPU 槽位门控：GPU 阶段（①②④）严格串行，进入纯云端阶段（⑤⑥⑥b⑦）立即释放给下一讲并行。"""
+
+    def __init__(self, on_release=None) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._holder: str | None = None
+        self._on_release = on_release
+
+    @property
+    def is_free(self) -> bool:
+        with self._lock:
+            return self._holder is None
+
+    def acquire(self, job_id: str, cancel_event: threading.Event | None = None) -> bool:
+        with self._cond:
+            while self._holder is not None and self._holder != job_id:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                self._cond.wait(timeout=0.5)
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            self._holder = job_id
+            return True
+
+    def release(self, job_id: str) -> bool:
+        released = False
+        with self._cond:
+            if self._holder == job_id:
+                self._holder = None
+                self._cond.notify_all()
+                released = True
+        if released and self._on_release is not None:
+            self._on_release()
+        return released
+
+
+def _skip_needs_gpu(skip: str, audio_only: bool, backend: str) -> bool:
+    """判断本次流水线是否需要占用本地 GPU 槽位。"""
+    if backend != "api":
+        return True
+    skipped = {int(x) for x in str(skip or "").split(",") if x.strip().isdigit()}
+    if audio_only:
+        return 2 not in skipped
+    return not ({1, 2, 4} <= skipped)
+
+
+_ENV_JOB_LOCK = threading.Lock()
 
 
 class Execution:
@@ -133,13 +184,14 @@ class Execution:
 
 
 def execute(conn, job: dict, worker_id: str | None = None,
-            db_path: str | Path | None = None) -> tuple[str, str]:
+            db_path: str | Path | None = None,
+            gpu_gate: GpuSlotGate | None = None) -> tuple[str, str]:
     """执行一次 attempt，返回 (终态, error)。终态 ∈ succeeded/failed/cancelled。"""
     ex = Execution(conn, job, worker_id, db_path)
     params = store.params_of(job)
     hb = ex.start_heartbeat()
     try:
-        status, err = _exec_notes(ex, job, params)
+        status, err = _exec_notes(ex, job, params, gpu_gate=gpu_gate)
         return status, err
     except Cancelled:
         if ex.dead.is_set():
@@ -161,7 +213,8 @@ def execute(conn, job: dict, worker_id: str | None = None,
 
 
 # ---------------------------------------------------------------- 讲义流水线 --
-def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
+def _exec_notes(ex: Execution, job: dict, params: dict,
+                gpu_gate: GpuSlotGate | None = None) -> tuple[str, str]:
     cfg = cfgmod.load()
     work = cfgmod.project_path(params["work_dir"]) if params.get("work_dir") else (cfgmod.outputs_dir(cfg) / job["id"] / "work")
     media = str(cfgmod.project_path(job["media_path"]))
@@ -176,11 +229,6 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:
         skip = pipeline.reuse_skip(work, media, params)
-        # 根据 (step, label) 准确推算已完成步骤（兼容两轮 OCR: 1→3a→2'→3b）；持久化清单供 retry 续跑。
-        def on_stage(step: int, label: str):
-            done = pipeline.completed_before_stage(step, label, work)
-            pipeline.record_stage(work, media, params, done)
-            ex.on_stage(step, label)
         options = {"skip": skip}
         if audio_only:
             options["audio_only"] = True
@@ -189,19 +237,85 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
             if (work / "notes.tex").is_file() and (work / "notes.tex").stat().st_size > 20:
                 # 已有 notes.tex 且用户选择忽略剩余校验争议/手工微调后直接编 PDF
                 options["skip"] = "1,2,3,4,5,6,7,9"
+
+        needs_gpu = _skip_needs_gpu(str(options.get("skip") or ""), audio_only, backend)
+        if gpu_gate is not None and needs_gpu:
+            if not gpu_gate.is_free:
+                ex.log("等待上一讲完成 GPU 阶段 …")
+            if not gpu_gate.acquire(ex.jid, ex.cancel_event):
+                raise Cancelled("已取消")
+
+        # 根据 (step, label) 准确推算已完成步骤（兼容两轮 OCR: 1→3a→2'→3b）；持久化清单供 retry 续跑。
+        def on_stage(step: int, label: str):
+            done = pipeline.completed_before_stage(step, label, work)
+            pipeline.record_stage(work, media, params, done)
+            ex.on_stage(step, label)
+            # 云端 API 模式下，进入 ⑤ 互证后本地 GPU 阶段（①②④）已全部完成，提前释放 GPU 槽给下一讲并行
+            if gpu_gate is not None and backend == "api" and step >= 5:
+                if gpu_gate.release(ex.jid):
+                    ex.log("GPU 阶段已完成，释放 GPU 槽位供下一讲并行预处理")
+
         base_job_name = str(params.get("title") or job.get("title") or Path(media).stem).strip()
         if audio_only and base_job_name and "语音" not in base_job_name:
             base_job_name = f"{base_job_name}（仅语音）"
-        prev_job_env = os.environ.get("LECTURE_API_JOB")
-        os.environ["LECTURE_API_JOB"] = base_job_name[:120]
+        target_fn = getattr(pipeline.run_notes, "side_effect", None)
+        if not callable(target_fn):
+            target_fn = pipeline.run_notes
+        run_sig = inspect.signature(target_fn).parameters
+        pass_job_kw = "job_name" in run_sig or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.values()
+        )
+        if pass_job_kw:
+            options["job_name"] = base_job_name[:120]
+
+        def _invoke_run(run_opts: dict) -> Path:
+            if pass_job_kw:
+                return pipeline.run_notes(media, work, backend,
+                                          ex.cancel_event, ex.log, on_stage, **run_opts)
+            with _ENV_JOB_LOCK:
+                prev_job_env = os.environ.get("LECTURE_API_JOB")
+                os.environ["LECTURE_API_JOB"] = base_job_name[:120]
+                try:
+                    return pipeline.run_notes(media, work, backend,
+                                              ex.cancel_event, ex.log, on_stage, **run_opts)
+                finally:
+                    if prev_job_env is None:
+                        os.environ.pop("LECTURE_API_JOB", None)
+                    else:
+                        os.environ["LECTURE_API_JOB"] = prev_job_env
+
+        max_review_retries = max(0, int(os.environ.get("WEBUI_REVIEW_AUTO_RETRY", "2") or "2"))
+        review_retry = 0
         try:
-            pdf = pipeline.run_notes(media, work, backend,
-                                     ex.cancel_event, ex.log, on_stage, **options)
+            while True:
+                try:
+                    pdf = _invoke_run(options)
+                    break
+                except pipeline.PipelineError:
+                    # 若在 ⑥b 内容校验被拦截且 notes.tex 已存在，刷新 manifest 哈希（兼容局部补丁已更新 TeX）
+                    # 并自动从断点续跑 ⑥b+⑦（不重跑 ①–⑥，最多重试 max_review_retries 轮）。
+                    if ex.cancel_event.is_set() or params.get("ignore_review_block"):
+                        raise
+                    if not (work / "notes.tex").is_file():
+                        raise
+                    rev = pipeline.read_review(work)
+                    if not rev.get("blocking"):
+                        raise
+                    pipeline.record_stage(work, media, params, 6)
+                    if review_retry >= max_review_retries:
+                        raise
+                    review_retry += 1
+                    if gpu_gate is not None:
+                        gpu_gate.release(ex.jid)
+                    ex.log(
+                        f"⑥b 内容校验拦截（剩 {rev.get('errors', 0)} 条共识问题），"
+                        f"自动从断点续跑第 {review_retry}/{max_review_retries} 轮（仅重跑 ⑥b 校验/局部纠错 + ⑦ 编译）"
+                    )
+                    options = dict(options)
+                    options["skip"] = "1,2,3,4,5,7"
         finally:
-            if prev_job_env is None:
-                os.environ.pop("LECTURE_API_JOB", None)
-            else:
-                os.environ["LECTURE_API_JOB"] = prev_job_env
+            if gpu_gate is not None:
+                gpu_gate.release(ex.jid)
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
     if audio_only:
@@ -314,39 +428,92 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
 # ------------------------------------------------------------------ 主循环 --
 def main(argv: list[str] | None = None) -> int:
     import argparse
+    default_conc = max(1, int(os.environ.get("WEBUI_WORKER_CONCURRENCY", "2") or "2"))
     ap = argparse.ArgumentParser(description="Lecture2Tex 任务 Worker（独立进程）")
     ap.add_argument("--db", default=None, help=f"队列数据库路径（默认 {store.db_path()}）")
     ap.add_argument("--worker-id", default=WORKER_ID)
     ap.add_argument("--poll", type=float, default=2.0, help="无任务时的轮询间隔（秒）")
+    ap.add_argument("--concurrency", type=int, default=default_conc,
+                    help="最大流水重叠任务数（默认 2：1 路 GPU + 1 路云端 API 并行）")
     ap.add_argument("--once", action="store_true", help="只领一个任务，测试/单次执行用")
     args = ap.parse_args(argv)
+    max_conc = 1 if args.once else max(1, int(args.concurrency))
 
     conn = store.connect(args.db)
     touched = store.recover_orphans(conn, args.worker_id)
     if touched:
         print(f"[worker] 恢复检查：{len(touched)} 个中断任务 -> {touched}", flush=True)
-    print(f"[worker] {args.worker_id} 就绪（db={args.db or store.db_path()}）", flush=True)
+    print(f"[worker] {args.worker_id} 就绪（db={args.db or store.db_path()}，流水槽={max_conc}）",
+          flush=True)
 
-    try:
-        while True:
-            job = store.claim_next(conn, args.worker_id)
-            if job is None:
-                time.sleep(args.poll)
-                continue
-            print(f"[worker] 领取 {job['id']}（attempt {job['attempt']}，"
-                  f"mode={store.params_of(job).get('mode', 'summary')}）", flush=True)
-            status, err = execute(conn, job, args.worker_id, args.db)
-            ok = store.finish(conn, job["id"], int(job["attempt"]), args.worker_id,
+    if max_conc == 1:
+        try:
+            while True:
+                job = store.claim_next(conn, args.worker_id)
+                if job is None:
+                    time.sleep(args.poll)
+                    continue
+                print(f"[worker] 领取 {job['id']}（attempt {job['attempt']}，"
+                      f"mode={store.params_of(job).get('mode', 'summary')}）", flush=True)
+                status, err = execute(conn, job, args.worker_id, args.db)
+                ok = store.finish(conn, job["id"], int(job["attempt"]), args.worker_id,
+                                  status, err,
+                                  error_code={"succeeded": "", "cancelled": "cancelled",
+                                              }.get(status, "error"))
+                if not ok:
+                    print(f"[worker] {job['id']} 结果被移交，放弃写入 {status}", flush=True)
+                print(f"[worker] {job['id']} -> {status} {('：' + err) if err else ''}",
+                      flush=True)
+                if args.once:
+                    break
+        except KeyboardInterrupt:
+            print("[worker] 退出", flush=True)
+        finally:
+            conn.close()
+        return 0
+
+    wakeup = threading.Event()
+    gpu_gate = GpuSlotGate(on_release=wakeup.set)
+    active: list[threading.Thread] = []
+
+    def _run_in_thread(job: dict):
+        jconn = store.connect(args.db)
+        try:
+            status, err = execute(jconn, job, args.worker_id, args.db, gpu_gate=gpu_gate)
+            ok = store.finish(jconn, job["id"], int(job["attempt"]), args.worker_id,
                               status, err,
                               error_code={"succeeded": "", "cancelled": "cancelled",
                                           }.get(status, "error"))
             if not ok:
-                # attempt/worker 不匹配（被 retry 抢先开了新一轮）：放弃写入
                 print(f"[worker] {job['id']} 结果被移交，放弃写入 {status}", flush=True)
             print(f"[worker] {job['id']} -> {status} {('：' + err) if err else ''}",
                   flush=True)
-            if args.once:
-                break
+        finally:
+            gpu_gate.release(job["id"])
+            jconn.close()
+            wakeup.set()
+
+    try:
+        while True:
+            active = [t for t in active if t.is_alive()]
+            can_claim = len(active) < max_conc and (len(active) == 0 or gpu_gate.is_free)
+            if can_claim:
+                job = store.claim_next(conn, args.worker_id)
+                if job is not None:
+                    # 同步预占 GPU 槽，避免主循环在子线程尚未执行 acquire 前连续领走多个任务
+                    params = store.params_of(job)
+                    if params.get("mode") == "notes" and gpu_gate.is_free:
+                        gpu_gate.acquire(job["id"])
+                    print(f"[worker] 领取 {job['id']}（attempt {job['attempt']}，"
+                          f"mode={params.get('mode', 'summary')}，"
+                          f"并发={len(active) + 1}/{max_conc}）", flush=True)
+                    t = threading.Thread(target=_run_in_thread, args=(job,),
+                                         daemon=True, name=f"job-{job['id'][:10]}")
+                    active.append(t)
+                    t.start()
+                    continue
+            wakeup.wait(timeout=args.poll)
+            wakeup.clear()
     except KeyboardInterrupt:
         print("[worker] 退出", flush=True)
     finally:

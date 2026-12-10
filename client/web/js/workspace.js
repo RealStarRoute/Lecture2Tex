@@ -772,11 +772,25 @@ function applyJobDetail(j, jobId){
     }else if(refreshReview&&curRes==='content_review.md'){
       ensureRes('content_review.md');     // 报告被重写：按新键重取，旧正文不留在屏上
     }
-    let dmeta=isAudioNotes?'仅语音讲义':(isNotes?'完整讲义':'仅语音');
-    if(j.started) dmeta+=' · 开始 '+fmtTime(j.started);
+    let dmetaPrefix=isAudioNotes?'仅语音讲义':(isNotes?'完整讲义':'仅语音');
+    if(j.started) dmetaPrefix+=' · 开始 '+fmtTime(j.started);
     let dur=null;
-    if((j.status==='running'||j.status==='queued')&&j.started) dur=Date.now()/1000-j.started;      // 运行中：实时用时
-    else if(j.finished&&j.started&&j.finished>=j.started) dur=j.finished-j.started;                 // 已结束：最终用时
+    if((j.status==='running'||j.status==='queued')&&j.started){
+      dur=Date.now()/1000-j.started;      // 运行中：实时用时
+      window._liveDurState={jobId:j.id,prefix:dmetaPrefix,started:j.started};
+      if(!window._liveDurTimer){
+        window._liveDurTimer=setInterval(()=>{
+          const st=window._liveDurState;
+          const el=$('dMeta');
+          if(!st||!el||CUR!==st.jobId) return;
+          el.textContent=st.prefix+(st.prefix?' · ':'')+'用时 '+fmtDur(Date.now()/1000-st.started);
+        },1000);
+      }
+    }else{
+      window._liveDurState=null;
+      if(j.finished&&j.started&&j.finished>=j.started) dur=j.finished-j.started;                 // 已结束：最终用时
+    }
+    let dmeta=dmetaPrefix;
     if(dur!=null) dmeta+=(dmeta?' · ':'')+'用时 '+fmtDur(dur);
     $('dMeta').textContent=dmeta;
     $('btnCancel').style.display=(j.status==='running'||j.status==='queued')?'':'none';

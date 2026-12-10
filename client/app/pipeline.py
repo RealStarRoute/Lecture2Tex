@@ -456,7 +456,16 @@ def _manifest_matches(manifest: dict, media: Path | str | None,
                 return False
             for step in range(1, completed + 1):
                 for rel in _required_artifacts(work, step):
-                    if rel not in hashes or _sha256(work / rel) != hashes[rel]:
+                    if rel not in hashes:
+                        return False
+                    p = work / rel
+                    if not p.is_file():
+                        return False
+                    if _sha256(p) != hashes[rel]:
+                        # ⑥b 局部纠错按区提交补丁后会更新 notes.tex；只要前 5 步产物哈希一致且存在校验报告，
+                        # 视为 notes.tex 已正常演进，不应推翻前面 6 步重跑整板采集。
+                        if step == 6 and rel == "notes.tex" and (work / REVIEW_JSON).is_file():
+                            continue
                         return False
         except (OSError, TypeError, ValueError):
             return False
