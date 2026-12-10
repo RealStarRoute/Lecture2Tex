@@ -731,3 +731,5 @@ label.check.mini{font-size:12.5px;border:1px solid var(--line);border-radius:7px
 .export-menu button:hover{background:var(--acc-soft);color:var(--acc)}
 .lec-alerts-empty{margin-top:8px;padding-top:6px;border-top:1px dashed var(--line);font-size:12px;color:var(--fg3)}
 .lec-alerts-empty.err{color:var(--err)}
+.btn-sm.amber{background:#fef3c7;border-color:#f59e0b;color:#92400e}
+.btn-sm.amber:hover{background:#fde68a;border-color:#d97706;color:#78350f}

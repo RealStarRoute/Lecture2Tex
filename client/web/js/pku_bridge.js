@@ -554,6 +554,8 @@
       .l2t-btn:hover{border-color:#8c1d24;color:#8c1d24;background:#fdf8f6}
       .l2t-btn.primary{background:#8c1d24;border-color:#8c1d24;color:#fff!important}
       .l2t-btn.primary:hover{background:#a3252c}
+      .l2t-btn.amber{background:#fef3c7;border-color:#f59e0b;color:#92400e!important}
+      .l2t-btn.amber:hover{background:#fde68a;border-color:#d97706;color:#78350f!important}
       .l2t-btn:disabled{opacity:.55;cursor:not-allowed}
       .l2t-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
       .l2t-lec{border:1px solid #e5e2dc;border-radius:12px;padding:14px 16px;background:#fcfbf9;display:flex;flex-direction:column;gap:10px;transition:.15s}
@@ -951,6 +953,8 @@
     const panelState = {
       view: null,
       alertsMap: {},
+      distilledIds: new Set(),
+      alertsOpen: new Set(),
       capturingIds: new Set(),
       metaOpen: false,
       pollTimer: null,
@@ -964,8 +968,11 @@
     }
 
     function renderAlerts(lid, alerts) {
-      if (!alerts || !alerts.length) return '';
-      const rows = alerts.slice(0, 3).map(a => {
+      const list = Array.isArray(alerts) ? alerts : [];
+      if (!list.length) {
+        return `<div class="l2t-alerts"><div class="l2t-alert-row"><span>✓ 已扫描本讲语音，未发现明确作业/考试/调课通知。</span><button type="button" data-redistill-lec="${esc(lid)}" style="margin-left:auto;border:none;background:transparent;color:#8c1d24;font-size:11px;cursor:pointer;padding:0">↻ 重新提炼</button></div></div>`;
+      }
+      const rows = list.slice(0, 6).map(a => {
         const jump = readerUrl(lid, false, false, true, a.time_sec || 0);
         return `<div class="l2t-alert-row">
           <span class="l2t-alert-tag">${esc(a.icon)} ${esc(a.label)}</span>
@@ -973,7 +980,7 @@
           <span>${esc(a.text)}</span>
         </div>`;
       }).join('');
-      return `<div class="l2t-alerts">${rows}</div>`;
+      return `<div class="l2t-alerts">${rows}<div style="display:flex;justify-content:flex-end;margin-top:2px"><button type="button" data-redistill-lec="${esc(lid)}" style="border:none;background:transparent;color:#9ca3af;font-size:11px;cursor:pointer;padding:0">↻ 重新提炼</button></div></div>`;
     }
 
     function renderGenCard(title, sub, lec, localCid, playUrl = '') {
@@ -983,6 +990,10 @@
         lec.has_pdf ? `<span class="l2t-badge ok">PDF ${lec.pdf_kb}KB</span>` : '',
         lec.n_boards ? `<span class="l2t-badge">${lec.n_boards} 板</span>` : '',
       ].filter(Boolean).join('');
+      const hasDistilled = panelState.distilledIds.has(lec.id) || Array.isArray(panelState.alertsMap[lec.id]);
+      const isOpen = hasDistilled && panelState.alertsOpen.has(lec.id);
+      const alertBtnCls = hasDistilled ? 'l2t-btn amber' : 'l2t-btn';
+      const alertBtnTxt = hasDistilled ? (isOpen ? '📌 查看提醒 ▴' : '📌 查看提醒 ▾') : '📌 提炼提醒';
       return `<article class="l2t-lec" data-lec-card="${esc(lec.id)}">
         <div class="l2t-lec-top">
           <div>
@@ -1001,11 +1012,11 @@
               <button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="print">🖨 打印省纸紧凑版</button>
             </div>
           </div>
-          <button type="button" class="l2t-btn" data-distill-lec="${esc(lec.id)}">📌 提炼提醒</button>
+          <button type="button" class="${alertBtnCls}" data-distill-lec="${esc(lec.id)}">${alertBtnTxt}</button>
           <a class="l2t-btn" href="${esc(csUrl)}">📑 速查卡</a>
           ${playUrl ? `<a class="l2t-btn" href="${esc(playUrl)}">▶ 原视频</a>` : ''}
         </div>
-        <div class="l2t-alerts-slot">${renderAlerts(lec.id, panelState.alertsMap[lec.id])}</div>
+        <div class="l2t-alerts-slot" ${isOpen ? '' : 'hidden'}>${hasDistilled ? renderAlerts(lec.id, panelState.alertsMap[lec.id]) : ''}</div>
       </article>`;
     }
 
@@ -1085,7 +1096,7 @@
       }
       const localCid = view.local_course_id || view.local_course;
       panelState.view = view;
-      panelState.alertsMap = view.alerts || panelState.alertsMap || {};
+      panelState.alertsMap = { ...panelState.alertsMap, ...(view.alerts || {}) };
       const st = view.stats || {};
       const anns = view.announcements || [];
       const asgns = view.assignments || [];
@@ -1245,23 +1256,76 @@
         finally { btn.disabled = false; btn.textContent = orig; }
         return;
       }
-      const dl = e.target.closest('[data-distill-lec]');
-      if (dl) {
-        const lid = dl.dataset.distillLec;
-        const orig = dl.textContent;
-        dl.disabled = true; dl.textContent = '⏳ 提炼中…';
-        const slot = dl.closest('.l2t-lec')?.querySelector('.l2t-alerts-slot');
-        if (slot) slot.innerHTML = '<div class="l2t-alerts">⏳ 正在扫描语音并纠错提炼…</div>';
+      const runDistill = async (lid, btnEl, cardEl) => {
+        const slot = cardEl?.querySelector('.l2t-alerts-slot');
+        if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 提炼中…'; }
+        if (slot) {
+          slot.hidden = false;
+          slot.innerHTML = '<div class="l2t-alerts">⏳ 正在扫描语音并纠错提炼…</div>';
+        }
         try {
           const res = await api.pku_distill_alerts(lid);
           if (res.error) throw new Error(res.error);
           const al = res.alerts || [];
           panelState.alertsMap[lid] = al;
-          if (slot) slot.innerHTML = al.length ? renderAlerts(lid, al) : '<div class="l2t-alerts">✓ 已扫描本讲语音，未发现明确作业/考试/调课通知。</div>';
+          panelState.distilledIds.add(lid);
+          panelState.alertsOpen.add(lid);
+          if (slot) {
+            slot.hidden = false;
+            slot.innerHTML = renderAlerts(lid, al);
+          }
+          if (btnEl) {
+            btnEl.classList.add('amber');
+            btnEl.textContent = '📌 查看提醒 ▴';
+          }
           showToast(al.length ? `已提炼 ${al.length} 条课堂提醒` : '本讲未检测到明确作业/考试提醒');
         } catch (err) {
-          if (slot) slot.innerHTML = `<div class="l2t-alerts" style="color:#b91c1c">提炼失败：${esc(err.message)}</div>`;
-        } finally { dl.disabled = false; dl.textContent = orig; }
+          if (slot) {
+            slot.hidden = false;
+            slot.innerHTML = `<div class="l2t-alerts" style="color:#b91c1c">提炼失败：${esc(err.message)}</div>`;
+          }
+          if (btnEl) {
+            const hasDistilled = panelState.distilledIds.has(lid) || Array.isArray(panelState.alertsMap[lid]);
+            btnEl.textContent = hasDistilled
+              ? (panelState.alertsOpen.has(lid) ? '📌 查看提醒 ▴' : '📌 查看提醒 ▾')
+              : '📌 提炼提醒';
+          }
+        } finally {
+          if (btnEl) btnEl.disabled = false;
+        }
+      };
+
+      const redl = e.target.closest('[data-redistill-lec]');
+      if (redl) {
+        const lid = redl.dataset.redistillLec;
+        const card = redl.closest('.l2t-lec');
+        const mainBtn = card?.querySelector('[data-distill-lec]');
+        await runDistill(lid, mainBtn, card);
+        return;
+      }
+
+      const dl = e.target.closest('[data-distill-lec]');
+      if (dl) {
+        const lid = dl.dataset.distillLec;
+        const card = dl.closest('.l2t-lec');
+        const slot = card?.querySelector('.l2t-alerts-slot');
+        const hasDistilled = panelState.distilledIds.has(lid) || Array.isArray(panelState.alertsMap[lid]);
+        if (hasDistilled) {
+          // 已提炼：点击黄色「查看提醒」直接切换显示/隐藏，不重复调用大模型
+          const nextOpen = !panelState.alertsOpen.has(lid);
+          if (nextOpen) panelState.alertsOpen.add(lid);
+          else panelState.alertsOpen.delete(lid);
+          if (slot) {
+            slot.hidden = !nextOpen;
+            if (nextOpen && !slot.innerHTML.trim()) {
+              slot.innerHTML = renderAlerts(lid, panelState.alertsMap[lid]);
+            }
+          }
+          dl.classList.add('amber');
+          dl.textContent = nextOpen ? '📌 查看提醒 ▴' : '📌 查看提醒 ▾';
+          return;
+        }
+        await runDistill(lid, dl, card);
         return;
       }
       const gen = e.target.closest('[data-gen-vid]');

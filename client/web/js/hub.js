@@ -6,6 +6,8 @@ const hubState = {
   vaultLectures: [],
   localClient: false,
   alertsMap: {},
+  distilledIds: new Set(),
+  alertsOpen: new Set(),
   globalSearchTimer: null,
 };
 
@@ -76,7 +78,13 @@ export async function loadCoursesHub() {
           l.n_boards ? `<span class="badge">${l.n_boards} 板</span>` : '',
           l.has_audio_pdf && !l.has_full_pdf ? '<span class="badge">仅语音</span>' : '',
         ].filter(Boolean).join(' ');
-        const alertsHtml = renderAlertsHtml(l.id, hubState.alertsMap[l.id]);
+        const hasDistilled = hubState.distilledIds.has(l.id) || Array.isArray(hubState.alertsMap[l.id]);
+        const isOpen = hasDistilled && hubState.alertsOpen.has(l.id);
+        const alertsHtml = hasDistilled
+          ? (renderAlertsHtml(l.id, hubState.alertsMap[l.id]) || '<div class="lec-alerts-empty">✓ 已扫描本讲语音，未发现明确的作业、考试或调课通知。</div>')
+          : '';
+        const alertBtnCls = hasDistilled ? 'btn-sm amber' : 'btn-sm';
+        const alertBtnTxt = hasDistilled ? (isOpen ? '📌 查看提醒 ▴' : '📌 查看提醒 ▾') : '📌 提炼提醒';
         return `<article class="lec-card" data-lec-card="${esc(l.id)}">
           <div class="lec-card-top">
             <strong class="lec-title">${esc(l.title)}</strong>
@@ -92,10 +100,10 @@ export async function loadCoursesHub() {
                 <button type="button" data-styled-lec="${esc(l.id)}" data-styled-mode="print">🖨 打印省纸紧凑版</button>
               </div>
             </div>
-            <button type="button" class="btn-sm" data-distill-lec="${esc(l.id)}" title="用大模型纠错凝练本讲的作业/考试/答疑提醒">📌 提炼提醒</button>
+            <button type="button" class="${alertBtnCls}" data-distill-lec="${esc(l.id)}" title="${hasDistilled ? '点击展开或隐藏本讲课堂提醒' : '用大模型纠错凝练本讲的作业/考试/答疑提醒'}">${alertBtnTxt}</button>
             <a class="btn-link" href="${esc(csHash)}">📑 速查卡</a>
           </div>
-          <div class="lec-alerts-slot">${alertsHtml}</div>
+          <div class="lec-alerts-slot" ${isOpen ? '' : 'hidden'}>${alertsHtml}</div>
         </article>`;
       }).join('');
 
@@ -211,28 +219,54 @@ async function triggerStyledPdf(btn) {
 async function triggerDistillAlerts(btn) {
   const lid = btn.dataset.distillLec;
   if (!lid) return;
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '⏳ 提炼中…';
   const card = btn.closest('.lec-card');
   const slot = card?.querySelector('.lec-alerts-slot');
-  if (slot) slot.innerHTML = '<div class="lec-alerts-empty">⏳ 正在扫描本讲语音并纠错提炼作业/考试提醒…</div>';
+  const hasDistilled = hubState.distilledIds.has(lid) || Array.isArray(hubState.alertsMap[lid]);
+  if (hasDistilled) {
+    const nextOpen = !hubState.alertsOpen.has(lid);
+    if (nextOpen) hubState.alertsOpen.add(lid);
+    else hubState.alertsOpen.delete(lid);
+    if (slot) {
+      slot.hidden = !nextOpen;
+      if (nextOpen && !slot.innerHTML.trim()) {
+        slot.innerHTML = renderAlertsHtml(lid, hubState.alertsMap[lid])
+          || '<div class="lec-alerts-empty">✓ 已扫描本讲语音，未发现明确的作业、考试或调课通知。</div>';
+      }
+    }
+    btn.classList.add('amber');
+    btn.textContent = nextOpen ? '📌 查看提醒 ▴' : '📌 查看提醒 ▾';
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '⏳ 提炼中…';
+  if (slot) {
+    slot.hidden = false;
+    slot.innerHTML = '<div class="lec-alerts-empty">⏳ 正在扫描本讲语音并纠错提炼作业/考试提醒…</div>';
+  }
   try {
     const res = await apiPost('/api/tools/alerts/distill', { lecture_id: lid, force: true });
     const alerts = res.alerts || [];
     hubState.alertsMap[lid] = alerts;
+    hubState.distilledIds.add(lid);
+    hubState.alertsOpen.add(lid);
     if (slot) {
+      slot.hidden = false;
       slot.innerHTML = alerts.length
         ? renderAlertsHtml(lid, alerts)
         : '<div class="lec-alerts-empty">✓ 已扫描本讲语音，未发现明确的作业、考试或调课通知。</div>';
     }
+    btn.classList.add('amber');
+    btn.textContent = '📌 查看提醒 ▴';
     showToast(alerts.length ? `已提炼 ${alerts.length} 条干净课堂提醒` : '本讲未检测到明确作业/考试/事务提醒');
   } catch (err) {
-    if (slot) slot.innerHTML = `<div class="lec-alerts-empty err">提炼失败：${esc(err.message)}</div>`;
+    if (slot) {
+      slot.hidden = false;
+      slot.innerHTML = `<div class="lec-alerts-empty err">提炼失败：${esc(err.message)}</div>`;
+    }
+    btn.textContent = '📌 提炼提醒';
     showToast(`提炼失败：${err.message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = orig;
   }
 }
 
