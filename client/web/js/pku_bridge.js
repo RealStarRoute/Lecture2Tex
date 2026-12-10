@@ -2102,25 +2102,31 @@
       const html = await resp.text();
       const doc = new DOMParser().parseFromString(html, 'text/html');
 
-      // 跟踪 Blackboard launchLink.jsp 可能返回的中转页（meta refresh / location.replace / location.href / iframe）
+      // 仅当页面本身没有正文容器（属于中转跳板页）时，才尝试跟踪 meta refresh / JS 跳转 / iframe；
+      // 绝不在已有 #containerdiv/#contentPanel 的正常页面里误匹配导航脚本中的 location.href！
+      const hasPageContainer = Boolean(doc.querySelector(
+        '#containerdiv, #contentPanel, #content_listContainer, #listContainer_databody, #grades_wrapper, .grades_wrapper, #pageTitleDiv'
+      ));
       let nextUrl = '';
-      const meta = doc.querySelector('meta[http-equiv="refresh" i]');
-      if (meta) {
-        const m = (meta.getAttribute('content') || '').match(/url\s*=\s*['"]?([^'">\s]+)/i);
-        if (m) nextUrl = absUrl(m[1], finalUrl);
-      }
-      if (!nextUrl) {
-        const jm = html.match(/(?:window|top|self|document)?\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i)
-          || html.match(/location\.replace\(\s*['"]([^'"]+)['"]\s*\)/i);
-        if (jm && !/^javascript:/i.test(jm[1]) && !jm[1].startsWith('#') && /\/webapps\//i.test(jm[1])) {
-          nextUrl = absUrl(jm[1], finalUrl);
+      if (!hasPageContainer) {
+        const meta = doc.querySelector('meta[http-equiv="refresh" i]');
+        if (meta) {
+          const m = (meta.getAttribute('content') || '').match(/url\s*=\s*['"]?([^'">\s]+)/i);
+          if (m) nextUrl = absUrl(m[1], finalUrl);
         }
-      }
-      if (!nextUrl && !doc.querySelector('#containerdiv, #contentPanel, #content_listContainer, #listContainer_databody')) {
-        const ifr = doc.querySelector('iframe[src], frame[src]');
-        if (ifr) {
-          const s = ifr.getAttribute('src') || '';
-          if (s && !/^javascript:/i.test(s) && !/^about:/i.test(s)) nextUrl = absUrl(s, finalUrl);
+        if (!nextUrl && html.length < 12000) {
+          const jm = html.match(/(?:window|top|self|document)?\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i)
+            || html.match(/location\.replace\(\s*['"]([^'"]+)['"]\s*\)/i);
+          if (jm && !/^javascript:/i.test(jm[1]) && !jm[1].startsWith('#') && /\/webapps\//i.test(jm[1])) {
+            nextUrl = absUrl(jm[1], finalUrl);
+          }
+        }
+        if (!nextUrl) {
+          const ifr = doc.querySelector('iframe[src], frame[src]');
+          if (ifr) {
+            const s = ifr.getAttribute('src') || '';
+            if (s && !/^javascript:/i.test(s) && !/^about:/i.test(s)) nextUrl = absUrl(s, finalUrl);
+          }
         }
       }
       if (nextUrl && nextUrl !== cur && nextUrl !== finalUrl) {
@@ -2151,7 +2157,7 @@
         return { empty: nPlay === 0, why: `playLinks=${nPlay}` };
       }
 
-      const main = doc.querySelector('#contentPanel, #containerdiv, #content, main') || doc.body;
+      const main = doc.querySelector('#containerdiv') || doc.querySelector('#contentPanel, #content, main') || doc.body;
       const bodyText = ((main || doc.body)?.textContent || '').replace(/\s+/g, ' ').trim();
 
       // 优先命中明确空状态提示（如「找不到条目。」「暂无训练任务，可进行自主学习」「没有要显示的内容。」）
@@ -2233,7 +2239,7 @@
     if (!targets.length || !detectedCid) return;
     const cid = detectedCid;
 
-    const cacheKey = `__l2t_nav_empty_v4_${cid}`;
+    const cacheKey = `__l2t_nav_empty_v5_${cid}`;
     let emptyMap = null;
     let debugMap = {};
     if (!forceReprobe) {
