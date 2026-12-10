@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .config import AUDIO_NOTES_DIR, project_path, project_reference
+from .config import AUDIO_NOTES_DIR, project_path, project_reference, runtime_dir
 
 from app import reader as readermod
 
@@ -29,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 VAULT_API_REV = 5
 _VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v")
 _REMUX_LOCK = threading.Lock()
-_REMUX_CACHE_DIR = Path.home() / ".cache" / "lecture2tex_media"
+_REMUX_CACHE_DIR = runtime_dir() / "cache" / "media"
 _DEFAULT_CACHE_MAX_GB = 8.0
 _LINK_FILE = "lecture-link.json"
 _LINK_GROUP = "已导入"
@@ -459,6 +460,50 @@ def sanitize_course_name(raw: str) -> str:
     return name
 
 
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:_\d+)?$")
+_DATE_SEP_RE = re.compile(r"(?<!\d)(20\d{2})[-_.](\d{1,2})[-_.](\d{1,2})(?!\d)")
+_DATE_COMPACT_RE = re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)")
+
+
+def is_date_lecture_name(name: str) -> bool:
+    return bool(_DATE_DIR_RE.match(str(name or "").strip()))
+
+
+def extract_date_from_name(name: str | None) -> str | None:
+    """从文件名或目录名提取 YYYY-MM-DD 日期（支持 2026-09-14 / 20260914 / 2026_9_4 等）。"""
+    text = str(name or "").strip()
+    if not text:
+        return None
+    for pat in (_DATE_SEP_RE, _DATE_COMPACT_RE):
+        for m in pat.finditer(text):
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            try:
+                return datetime.date(y, mo, d).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+    return None
+
+
+def resolve_lecture_date(source_name: str | None = None, *, date_str: str | None = None) -> str:
+    """优先使用显式 date_str，其次从 source_name 提取日期，否则用当天日期 YYYY-MM-DD。"""
+    if date_str:
+        parsed = extract_date_from_name(date_str)
+        if parsed:
+            return parsed
+    extracted = extract_date_from_name(source_name)
+    if extracted:
+        return extracted
+    return datetime.date.today().strftime("%Y-%m-%d")
+
+
+def _is_lecture_subdir(p: Path) -> bool:
+    return (
+        p.is_dir()
+        and not p.name.startswith(".")
+        and (p.name.isdigit() or is_date_lecture_name(p.name) or _is_lecture_dir(p))
+    )
+
+
 def _next_lecture_no(course_dir: Path) -> int:
     hi = 0
     if course_dir.is_dir():
@@ -479,15 +524,16 @@ def list_course_dirs(root: Path | None = None) -> list[dict[str, Any]]:
             continue
         if child.name.endswith("_check"):
             continue
-        # 顶层本身就是单讲目录（例如旧数据 data/1..data/9）且下面没有数字讲次子目录的，不作为课程容器
-        sub_nums = [int(p.name) for p in child.iterdir() if p.is_dir() and p.name.isdigit()]
-        if _is_lecture_dir(child) and not sub_nums:
+        # 顶层本身就是单讲目录（例如旧数据 data/1..data/9）且下面没有讲次子目录的，不作为课程容器
+        sub_dirs = [p for p in child.iterdir() if _is_lecture_subdir(p)]
+        if _is_lecture_dir(child) and not sub_dirs:
             continue
-        next_no = (max(sub_nums) + 1) if sub_nums else 1
+        sub_nums = [int(p.name) for p in sub_dirs if p.name.isdigit()]
+        next_no = (max(sub_nums) + 1) if sub_nums else (len(sub_dirs) + 1)
         out.append({
             "name": child.name,
             "label": f"课程 {child.name}" if child.name.isdigit() else child.name,
-            "lecture_count": len(sub_nums),
+            "lecture_count": len(sub_dirs),
             "next_no": next_no,
             "path": project_reference(child),
         })
@@ -500,34 +546,46 @@ def create_course_dir(course_name: str, root: Path | None = None) -> dict[str, A
     base = (root or vault_root()).resolve()
     cdir = base / safe
     cdir.mkdir(parents=True, exist_ok=True)
-    sub_nums = [int(p.name) for p in cdir.iterdir() if p.is_dir() and p.name.isdigit()]
+    sub_dirs = [p for p in cdir.iterdir() if _is_lecture_subdir(p)]
+    sub_nums = [int(p.name) for p in sub_dirs if p.name.isdigit()]
     return {
         "name": safe,
         "label": f"课程 {safe}" if safe.isdigit() else safe,
-        "lecture_count": len(sub_nums),
-        "next_no": (max(sub_nums) + 1) if sub_nums else 1,
+        "lecture_count": len(sub_dirs),
+        "next_no": (max(sub_nums) + 1) if sub_nums else (len(sub_dirs) + 1),
         "path": project_reference(cdir),
     }
 
 
-def allocate_lecture_dir(course_name: str, root: Path | None = None) -> tuple[Path, str, int]:
-    """在 data/<课程名>/ 下按顺序分配下一个数字讲次子目录（1, 2, 3...），返回 (目录, 课程名, 讲次号)。"""
+def allocate_lecture_dir(
+    course_name: str,
+    root: Path | None = None,
+    *,
+    source_name: str | None = None,
+    date_str: str | None = None,
+) -> tuple[Path, str, str]:
+    """在 data/<课程名>/ 下按日期分配讲次子目录（YYYY-MM-DD，同日冲突自动追加 _2、_3）。
+
+    日期优先从 source_name 提取，无日期则使用当天日期。返回 (目录, 课程名, 目录标签)。
+    """
     safe = sanitize_course_name(course_name)
     base = (root or vault_root()).resolve()
     cdir = base / safe
     cdir.mkdir(parents=True, exist_ok=True)
-    no = _next_lecture_no(cdir)
+    base_date = resolve_lecture_date(source_name, date_str=date_str)
+    seq = 1
     while True:
-        target = cdir / str(no)
+        tag = base_date if seq == 1 else f"{base_date}_{seq}"
+        target = cdir / tag
         try:
             target.mkdir(parents=False, exist_ok=False)
-            return target, safe, no
+            return target, safe, tag
         except FileExistsError:
-            no += 1
+            seq += 1
 
 
 def merge_course_dirs(source_name: str, target_name: str, root: Path | None = None) -> dict[str, Any]:
-    """将 data/<source_name>/ 下的所有讲次子目录按顺序合并迁移到 data/<target_name>/。"""
+    """将 data/<source_name>/ 下的所有讲次子目录合并迁移到 data/<target_name>/（按日期命名）。"""
     src_safe = sanitize_course_name(source_name)
     dst_safe = sanitize_course_name(target_name)
     if src_safe == dst_safe:
@@ -543,17 +601,17 @@ def merge_course_dirs(source_name: str, target_name: str, root: Path | None = No
             if p.is_dir() and not p.name.startswith(".")]
     moved: list[dict[str, Any]] = []
     if not subs and _is_lecture_dir(src_dir):
-        # 源目录本身是单讲目录，直接整目录移为目标课程的下一个讲次
-        target, _, no = allocate_lecture_dir(dst_safe, root=base)
+        # 源目录本身是单讲目录，直接整目录移为目标课程的新讲次
+        target, _, tag = allocate_lecture_dir(dst_safe, root=base, source_name=src_dir.name)
         target.rmdir()
         shutil.move(str(src_dir), str(target))
-        moved.append({"from": src_safe, "to": f"{dst_safe}/{no}", "lecture_no": no})
+        moved.append({"from": src_safe, "to": f"{dst_safe}/{tag}", "lecture_tag": tag})
     else:
         for sub in subs:
-            target, _, no = allocate_lecture_dir(dst_safe, root=base)
+            target, _, tag = allocate_lecture_dir(dst_safe, root=base, source_name=sub.name)
             target.rmdir()
             shutil.move(str(sub), str(target))
-            moved.append({"from": f"{src_safe}/{sub.name}", "to": f"{dst_safe}/{no}", "lecture_no": no})
+            moved.append({"from": f"{src_safe}/{sub.name}", "to": f"{dst_safe}/{tag}", "lecture_tag": tag})
         # 若源目录已空，移除空壳目录
         try:
             if src_dir.is_dir() and not any(src_dir.iterdir()):
@@ -599,18 +657,66 @@ def _find_video(d: Path) -> Path | None:
     return None
 
 
-def _full_notes_pdf(d: Path) -> Path | None:
-    if (d / _LINK_FILE).is_file():
-        return _source(_load_json(d / _LINK_FILE).get("pdf"), (".pdf",))
-    for p in (d / "build" / "notes.pdf", d / "notes.pdf"):
-        if p.is_file():
-            return p
+def find_built_pdf(work: Path, *, parent_date_hint: str | None = None) -> Path | None:
+    """查找讲义目录内已编译的 PDF：优先按日期命名的 build/YYYY-MM-DD*.pdf，向下兼容 build/notes.pdf 与 notes.pdf。"""
+    build_dir = work / "build"
+    if build_dir.is_dir():
+        hints = [work.name, parent_date_hint or ""]
+        for h in hints:
+            if h and is_date_lecture_name(h):
+                cand = build_dir / f"{h}.pdf"
+                if cand.is_file():
+                    return cand
+        date_pdfs = [
+            p for p in build_dir.glob("*.pdf")
+            if p.is_file() and is_date_lecture_name(p.stem)
+        ]
+        if date_pdfs:
+            date_pdfs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return date_pdfs[0]
+        legacy = build_dir / "notes.pdf"
+        if legacy.is_file():
+            return legacy
+    root_legacy = work / "notes.pdf"
+    if root_legacy.is_file():
+        return root_legacy
     return None
 
 
+def pdf_download_name(
+    course: str | None,
+    work_dir: Path | None,
+    pdf_path: Path | None = None,
+    title: str | None = None,
+) -> str:
+    """构造按日期命名的 PDF 下载文件名：<课程名>_<日期>.pdf。"""
+    date_tag = ""
+    if pdf_path is not None and is_date_lecture_name(pdf_path.stem):
+        date_tag = pdf_path.stem
+    elif work_dir is not None and is_date_lecture_name(work_dir.name):
+        date_tag = work_dir.name
+    elif work_dir is not None and work_dir.name == AUDIO_NOTES_DIR and is_date_lecture_name(work_dir.parent.name):
+        date_tag = work_dir.parent.name
+    if not date_tag:
+        date_tag = resolve_lecture_date(title)
+    c = str(course or "").strip()
+    if c:
+        return f"{c}_{date_tag}.pdf"
+    t = str(title or "").strip()
+    if t:
+        return f"{t}.pdf" if date_tag in t else f"{t}_{date_tag}.pdf"
+    return f"{date_tag}.pdf"
+
+
+def _full_notes_pdf(d: Path) -> Path | None:
+    if (d / _LINK_FILE).is_file():
+        return _source(_load_json(d / _LINK_FILE).get("pdf"), (".pdf",))
+    return find_built_pdf(d)
+
+
 def _audio_notes_pdf(d: Path) -> Path | None:
-    pdf = d / AUDIO_NOTES_DIR / "build" / "notes.pdf"
-    if pdf.is_file() and pdf.resolve().is_relative_to(d.resolve()):
+    pdf = find_built_pdf(d / AUDIO_NOTES_DIR, parent_date_hint=d.name)
+    if pdf is not None and pdf.resolve().is_relative_to(d.resolve()):
         return pdf
     return None
 

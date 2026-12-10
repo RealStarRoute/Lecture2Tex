@@ -20,6 +20,7 @@ r"""⑧ TeX to PDF —— 只做本地编译：.tex 进，.pdf 出，内容与�
 from __future__ import annotations
 
 import argparse
+import datetime
 import os
 import re
 import shutil
@@ -210,9 +211,31 @@ def _sanitize_known_latex(src: str) -> str:
     return "\n".join(out)
 
 
+_DATE_TAG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:_\d+)?$")
+
+
+def resolve_pdf_name(tex: Path, pdf_name: str | None = None) -> str:
+    """确定输出的 PDF 文件名：notes.tex 默认按讲次目录日期（或当天日期）命名。"""
+    if pdf_name:
+        clean = Path(str(pdf_name).strip()).name
+        if clean:
+            return clean if clean.lower().endswith(".pdf") else f"{clean}.pdf"
+    if tex.stem == "notes":
+        parent = tex.parent
+        candidates = [parent.name]
+        if parent.name in ("_audio_notes", "audio-only") and parent.parent != parent:
+            candidates.append(parent.parent.name)
+        for cand in candidates:
+            if _DATE_TAG_RE.match(cand):
+                return f"{cand}.pdf"
+        return f"{datetime.date.today().strftime('%Y-%m-%d')}.pdf"
+    return f"{tex.stem}.pdf"
+
+
 def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 keep_logs: bool = True, timeout: int = 600,
-                autoheal: bool = True, max_heal: int = 25) -> tuple[int, Path | None, str]:
+                autoheal: bool = True, max_heal: int = 25,
+                pdf_name: str | None = None) -> tuple[int, Path | None, str]:
     r"""编译一个 .tex；返回 (退出码, pdf 路径, 引擎路径/错误说明)。
 
     ``autoheal=True`` 时，编译失败会自动**注释掉报错行**并重试（最多
@@ -300,6 +323,10 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             if healed:
                 print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
                       % (len(healed), ", ".join(map(str, healed[:10]))))
+            target_pdf = outdir / resolve_pdf_name(tex, pdf_name)
+            if target_pdf != pdf:
+                os.replace(pdf, target_pdf)
+                pdf = target_pdf
             return 0, pdf, exe
         if not autoheal:
             break
@@ -332,6 +359,8 @@ def main(argv=None) -> int:
     ap.add_argument("target", help="notes.tex 或它所在的工作目录")
     ap.add_argument("--outdir", default=None,
                     help="PDF 输出目录（默认 <tex 所在目录>/build）")
+    ap.add_argument("--pdf-name", default=None,
+                    help="输出 PDF 文件名（默认对 notes.tex 按日期命名 YYYY-MM-DD.pdf）")
     ap.add_argument("--engine", default=None, help="tectonic 可执行文件路径")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--no-logs", action="store_true", help="不保留 .log")
@@ -346,7 +375,8 @@ def main(argv=None) -> int:
     print("  输出：%s" % outdir)
     rc, pdf, info = compile_tex(tex, outdir, args.engine,
                                 keep_logs=not args.no_logs,
-                                timeout=args.timeout, autoheal=False)
+                                timeout=args.timeout, autoheal=False,
+                                pdf_name=args.pdf_name)
     if rc != 0:
         print("  ❌ 编译失败（退出码 %d）" % rc, file=sys.stderr)
         if info:

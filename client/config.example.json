@@ -20,10 +20,10 @@
     "price_prompt": null,
     "price_completion": null
   },
-  "outputs_dir": "outputs",
+  "outputs_dir": "",
   "upload": {
     "max_gb": 20,
     "max_bytes": 0,
-    "dir": "uploads"
+    "dir": ""
   }
 }

@@ -90,11 +90,12 @@ CREATE INDEX IF NOT EXISTS idx_events_job ON job_events(job_id, id);
 
 
 def db_path() -> Path:
-    """队列数据库路径：Linux FS 优先，`WEBUI_QUEUE_DB` 可覆盖。"""
+    """队列数据库路径：统一放在 data/.lecture2tex/queue.sqlite3，`WEBUI_QUEUE_DB` 可覆盖。"""
     env = os.environ.get("WEBUI_QUEUE_DB", "").strip()
     if env:
         return Path(env)
-    return Path.home() / "lecture2tex-webui" / "queue.sqlite3"
+    from . import config as cfgmod
+    return cfgmod.runtime_dir() / "queue.sqlite3"
 
 
 def connect(path: Path | str | None = None) -> sqlite3.Connection:
@@ -102,7 +103,13 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if str(p).startswith("\\\\"):
+        conn.execute("PRAGMA journal_mode=DELETE")
+    else:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")

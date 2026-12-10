@@ -153,7 +153,13 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 if pdf is None:
                     handler._json({"error": "PDF 尚未生成"}, 404)
                     return True
-                handler._file(pdf)
+                vroot = vaultmod.vault_root().resolve()
+                cname = ldir.parent.name if ldir.parent.resolve() != vroot else ""
+                dl_name = vaultmod.pdf_download_name(cname, ldir, pdf)
+                if q.get("download") == "1":
+                    handler._file(pdf, download_name=dl_name)
+                else:
+                    handler._file(pdf, inline_name=dl_name)
                 return True
             if vact.startswith("asset/"):
                 rel = vact[len("asset/"):]

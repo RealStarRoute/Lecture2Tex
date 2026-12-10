@@ -63,6 +63,45 @@ RESULT_FILES = {
     "content_review.json": "content_review.json",
 }
 
+_DATE_PDF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:_\d+)?$")
+
+
+def find_notes_pdf(work: Path) -> Path | None:
+    """查找 work/build/ 下按日期命名的讲义 PDF，向下兼容 build/notes.pdf。"""
+    build_dir = work / "build"
+    if build_dir.is_dir():
+        hints = [work.name]
+        if work.name in ("_audio_notes", "audio-only") and work.parent != work:
+            hints.append(work.parent.name)
+        for h in hints:
+            if _DATE_PDF_RE.match(h):
+                cand = build_dir / f"{h}.pdf"
+                if cand.is_file():
+                    return cand
+        date_pdfs = [
+            p for p in build_dir.glob("*.pdf")
+            if p.is_file() and _DATE_PDF_RE.match(p.stem)
+        ]
+        if date_pdfs:
+            date_pdfs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return date_pdfs[0]
+        legacy = build_dir / "notes.pdf"
+        if legacy.is_file():
+            return legacy
+    root_legacy = work / "notes.pdf"
+    if root_legacy.is_file():
+        return root_legacy
+    return None
+
+
+def resolve_result_file(work: Path, name: str) -> Path:
+    """将结果键名映射为磁盘路径；notes.pdf 优先返回按日期命名的 build/YYYY-MM-DD*.pdf。"""
+    if name == "notes.pdf":
+        found = find_notes_pdf(work)
+        if found is not None:
+            return found
+    return work / RESULT_FILES[name]
+
 REVIEW_JSON = "content_review.json"
 REVIEW_MD = "content_review.md"
 
@@ -781,7 +820,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if cancel.is_set():
         from .transcribe import CancelledError
         raise CancelledError("已取消")
-    pdf = work / RESULT_FILES["notes.pdf"]
+    pdf = resolve_result_file(work, "notes.pdf")
     if rc in (-signal.SIGTERM, 128 + signal.SIGTERM) or (windows and rc == signal.SIGTERM):
         raise PipelineError(f"讲义流水线被系统终止（SIGTERM），可从已完成阶段继续。日志：{work}/logs/")
     if rc in (-9, 137) or (windows and rc == 9):

@@ -280,14 +280,14 @@ def _queue_events(row: dict, after: int = 0, limit: int = 200):
 
 def _queue_result_paths(out: Path, work: Path, params: dict) -> dict[str, Path]:
     if params.get("mode") == "notes" and params.get("input_source") == "audio":
-        files = {name: work / rel for name, rel in pipeline.RESULT_FILES.items()}
+        files = {name: pipeline.resolve_result_file(work, name) for name in pipeline.RESULT_FILES}
         files.update({name: work / name for name in ("transcript.txt", "transcript.srt")})
         return files
     files = {name: out / name for name in
              ("summary.md", "summary.tex", "summary.pdf",
               "transcript.txt", "transcript.srt", "transcript.json")}
     if params.get("mode") == "notes":
-        files.update({name: work / rel for name, rel in pipeline.RESULT_FILES.items()})
+        files.update({name: pipeline.resolve_result_file(work, name) for name in pipeline.RESULT_FILES})
     return files
 
 
@@ -363,8 +363,8 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
     if action == "ignore-review" and method == "POST":
         # 用户在 WebUI 确认忽略剩余校验争议，直接继续编译 PDF
         _, work_dir = _job_dirs(cfgmod.load(), jid, _queue_params(row))
-        old_pdf = work_dir / "build" / "notes.pdf"
-        if old_pdf.is_file():
+        old_pdf = pipeline.find_notes_pdf(work_dir)
+        if old_pdf is not None and old_pdf.is_file():
             try:
                 old_pdf.unlink()
             except OSError:
@@ -405,8 +405,8 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         tmp = tex_path.with_suffix(".tex.edit.tmp")
         tmp.write_text("\n".join(new_lines), encoding="utf-8")
         tmp.replace(tex_path)
-        old_pdf = work_dir / "build" / "notes.pdf"
-        if old_pdf.is_file():
+        old_pdf = pipeline.find_notes_pdf(work_dir)
+        if old_pdf is not None and old_pdf.is_file():
             try:
                 old_pdf.unlink()
             except OSError:
@@ -425,7 +425,7 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
     if action == "live-preview" and method == "GET":
         # 渐进式实时预览：ASR 完成后先出转写大纲，⑥ 每写完一节实时吐出 KaTeX 可渲染片段
         _, work_dir = _job_dirs(cfgmod.load(), jid, _queue_params(row))
-        pdf_ready = (work_dir / "build" / "notes.pdf").is_file()
+        pdf_ready = pipeline.find_notes_pdf(work_dir) is not None
         asr_path = work_dir / "asr.json"
         asr_ready = asr_path.is_file()
         transcript_preview = []
@@ -522,7 +522,17 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         if not f.is_file():
             handler._json({"error": "文件尚未生成"}, 404)
             return True
-        handler._file(f, download_name=f"{full['title']}_{name}")
+        if name == "notes.pdf":
+            from app import vault as vaultmod
+            params = _queue_params(row)
+            _, work_dir = _job_dirs(cfgmod.load(), jid, params)
+            dl_name = vaultmod.pdf_download_name(
+                params.get("course") or params.get("category"),
+                work_dir, f, full["title"],
+            )
+        else:
+            dl_name = f"{full['title']}_{name}"
+        handler._file(f, download_name=dl_name)
         return True
     if action == "result-html" and method == "GET":
         name = q.get("name", "summary.md")
@@ -598,7 +608,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _file(self, path: Path, download_name: str | None = None, cache_control: str = "no-store"):
+    def _file(self, path: Path, download_name: str | None = None,
+              inline_name: str | None = None, cache_control: str = "no-store"):
         data = path.read_bytes()
         ext = path.suffix.lower()
         ctype = {
@@ -618,6 +629,9 @@ class Handler(BaseHTTPRequestHandler):
         if download_name:
             q = urllib.parse.quote(download_name)
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{q}")
+        elif inline_name:
+            q = urllib.parse.quote(inline_name)
+            self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{q}")
         self.end_headers()
         self.wfile.write(data)
 

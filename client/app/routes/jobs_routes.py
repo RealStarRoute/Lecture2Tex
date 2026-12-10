@@ -259,9 +259,11 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                     req_course = vcname
             elif req_course:
                 try:
-                    ldir, cname, no = vaultmod.allocate_lecture_dir(req_course)
+                    ldir, cname, tag = vaultmod.allocate_lecture_dir(
+                        req_course, source_name=Path(media).name
+                    )
                     ext = Path(media).suffix.lower() or ".mp4"
-                    dest_media = ldir / f"{no}{ext}"
+                    dest_media = ldir / f"{tag}{ext}"
                     shutil.copy2(media, dest_media)
                     media = str(dest_media)
                     work_dir = str(ldir)
@@ -270,11 +272,15 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                     handler._json({"error": f"分配课程目录失败: {e}"}, 400)
                     return True
 
-            title = body.get("title") or (
-                f"{req_course} · 第 {Path(work_dir).name} 讲"
-                if work_dir and Path(work_dir).name.isdigit() and req_course
-                else Path(media).stem
-            )
+            dir_tag = Path(work_dir).name if work_dir else ""
+            if body.get("title"):
+                title = body.get("title")
+            elif work_dir and req_course and vaultmod.is_date_lecture_name(dir_tag):
+                title = f"{req_course} · {dir_tag}"
+            elif work_dir and req_course and dir_tag.isdigit():
+                title = f"{req_course} · 第 {dir_tag} 讲"
+            else:
+                title = Path(media).stem
             params = {
                 "mode": mode,
                 "backend": backend,
@@ -427,7 +433,15 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         if not f.exists():
             handler._json({"error": "文件尚未生成"}, 404)
             return True
-        handler._file(f, download_name=f"{job.title}_{name}")
+        if name == "notes.pdf":
+            from app import vault as vaultmod
+            dl_name = vaultmod.pdf_download_name(
+                job.params.get("course") or job.params.get("category"),
+                job.lecture_work_dir(), f, job.title,
+            )
+        else:
+            dl_name = f"{job.title}_{name}"
+        handler._file(f, download_name=dl_name)
         return True
 
     return False

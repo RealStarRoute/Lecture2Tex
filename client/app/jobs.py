@@ -87,7 +87,7 @@ class Job:
         elif name in _F:
             return self.out_dir / name
         if name in NOTES_FILES:
-            return self.lecture_work_dir() / NOTES_FILES[name]
+            return pipeline.resolve_result_file(self.lecture_work_dir(), name)
         return None
 
     def log(self, msg: str, type_: str = "log"):
@@ -325,7 +325,7 @@ class JobManager:
                     j.progress = pipeline.stage_progress(step, label=label)
 
                 work = j.lecture_work_dir()
-                pdf = work / NOTES_FILES["notes.pdf"]
+                pdf = pipeline.resolve_result_file(work, "notes.pdf")
                 if pdf.exists():
                     # 「重新总结」：讲义已经出过，不再整条重跑（一次要几十分钟）
                     j.log(f"讲义已存在，跳过主流水线：{pdf}")

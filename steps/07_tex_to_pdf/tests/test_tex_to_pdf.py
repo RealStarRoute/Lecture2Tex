@@ -78,3 +78,27 @@ class RescueDisplayTagsTest(unittest.TestCase):
     def test_multiline_tag_not_touched(self):
         src = "$$a \\\\\n b \\tag{2}$$"
         self.assertEqual(T._rescue_display_tags(src), src)
+
+
+class ResolvePdfNameTest(unittest.TestCase):
+    def test_uses_date_dir_name_for_notes_tex(self):
+        tex = Path("/tmp/course/2026-12-09/notes.tex")
+        self.assertEqual(T.resolve_pdf_name(tex), "2026-12-09.pdf")
+
+    def test_uses_parent_date_dir_for_audio_notes(self):
+        tex = Path("/tmp/course/2026-12-09_2/audio-only/notes.tex")
+        self.assertEqual(T.resolve_pdf_name(tex), "2026-12-09_2.pdf")
+
+    def test_falls_back_to_today_for_non_date_dir(self):
+        import datetime
+        tex = Path("/tmp/course/1/notes.tex")
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        self.assertEqual(T.resolve_pdf_name(tex), f"{today}.pdf")
+
+    def test_keeps_non_notes_tex_stem(self):
+        tex = Path("/tmp/course/2026-12-09/cheatsheet.tex")
+        self.assertEqual(T.resolve_pdf_name(tex), "cheatsheet.pdf")
+
+    def test_explicit_pdf_name_overrides(self):
+        tex = Path("/tmp/course/2026-12-09/notes.tex")
+        self.assertEqual(T.resolve_pdf_name(tex, "custom_out"), "custom_out.pdf")

@@ -16,11 +16,12 @@ def _course_allocator(srv, raw_course: str):
     vaultmod.sanitize_course_name(raw_course)
 
     def _alloc(orig_name: str):
-        ldir, cname, no = vaultmod.allocate_lecture_dir(raw_course)
+        ldir, cname, tag = vaultmod.allocate_lecture_dir(raw_course, source_name=orig_name)
         ext = Path(orig_name).suffix.lower() or ".mp4"
-        return ldir / f"{no}{ext}", {
+        return ldir / f"{tag}{ext}", {
             "course": cname,
-            "lecture_no": no,
+            "lecture_tag": tag,
+            "lecture_no": int(tag) if str(tag).isdigit() else None,
             "work_dir": srv.cfgmod.project_reference(ldir),
         }
 

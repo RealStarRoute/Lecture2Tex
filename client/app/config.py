@@ -38,11 +38,11 @@ DEFAULTS = {
         "base_url": "",            # 可选：留空使用 steps/04_pictures/image_api.py 默认地址
         "model": "",               # 可选：留空使用默认生图模型
     },
-    "outputs_dir": "outputs",
+    "outputs_dir": "",             # 留空默认落盘到 data/.lecture2tex/outputs
     "upload": {
         "max_gb": 20,            # 上传文件大小上限（GB）
         "max_bytes": 0,          # 精确字节上限，>0 时优先于 max_gb（测试用）
-        "dir": "uploads",        # 上传落盘目录（相对 client/）
+        "dir": "",               # 留空默认落盘到 data/.lecture2tex/uploads
     },
 }
 
@@ -165,13 +165,30 @@ def project_reference(value: str | Path) -> str:
         return str(path)
 
 
+def data_root() -> Path:
+    """项目统一数据根目录：默认 <repo>/data，可用 LECTURE_VAULT_DIR 覆盖。"""
+    env = os.environ.get("LECTURE_VAULT_DIR", "").strip()
+    return Path(env).expanduser().resolve() if env else (PROJECT_ROOT / "data")
+
+
+def runtime_dir() -> Path:
+    """所有运行期状态数据（队列/用量/账号库、输出、上传、缓存）统一放在 data/.lecture2tex/。"""
+    return data_root() / ".lecture2tex"
+
+
 def outputs_dir(cfg: dict) -> Path:
-    p = Path(cfg.get("outputs_dir") or "outputs")
+    raw = str(cfg.get("outputs_dir") or "").strip()
+    if not raw or raw == "outputs":
+        return runtime_dir() / "outputs"
+    p = Path(raw)
     return p if p.is_absolute() else (ROOT / p)
 
 
 def uploads_dir(cfg: dict) -> Path:
-    p = Path(cfg.get("upload", {}).get("dir") or "uploads")
+    raw = str((cfg.get("upload") or {}).get("dir") or "").strip()
+    if not raw or raw == "uploads":
+        return runtime_dir() / "uploads"
+    p = Path(raw)
     return p if p.is_absolute() else (ROOT / p)
 
 

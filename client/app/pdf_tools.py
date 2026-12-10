@@ -17,8 +17,8 @@ from typing import Any
 from . import config as cfgmod
 from . import pipeline, vault
 
-BOOKLET_DIR = cfgmod.ROOT / "outputs" / "booklets"
-STYLED_DIR = cfgmod.ROOT / "outputs" / "styled"
+BOOKLET_DIR = cfgmod.runtime_dir() / "outputs" / "booklets"
+STYLED_DIR = cfgmod.runtime_dir() / "outputs" / "styled"
 
 
 def _safe_name(name: str) -> str:

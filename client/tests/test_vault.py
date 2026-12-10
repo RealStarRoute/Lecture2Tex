@@ -262,7 +262,10 @@ class VaultClientTest(unittest.TestCase):
             self.assertEqual(mk["course"]["name"], "高等代数")
             self.assertEqual(mk["course"]["next_no"], 1)
 
-            # 2. 分块上传第 1 讲 → 落盘 data/高等代数/1/1.mp4
+            import datetime as _dt
+            today = _dt.date.today().strftime("%Y-%m-%d")
+
+            # 2. 分块上传（无日期文件名）→ 按当天日期落盘 data/高等代数/YYYY-MM-DD/YYYY-MM-DD.mp4
             payload1 = b"FAKE-MP4-LEC1" * 16
             req_up1 = urllib.request.Request(
                 f"http://127.0.0.1:{self.port}/api/upload/chunk",
@@ -282,14 +285,14 @@ class VaultClientTest(unittest.TestCase):
                 up1 = json.loads(r.read().decode("utf-8"))
             self.assertTrue(up1["complete"])
             self.assertEqual(up1["course"], "高等代数")
-            self.assertEqual(up1["lecture_no"], 1)
+            self.assertEqual(up1["lecture_tag"], today)
             p1 = Path(up1["path"])
             self.assertTrue(p1.is_file())
-            self.assertEqual(p1.parent.name, "1")
+            self.assertEqual(p1.parent.name, today)
             self.assertEqual(p1.parent.parent.name, "高等代数")
-            self.assertEqual(p1.name, "1.mp4")
+            self.assertEqual(p1.name, f"{today}.mp4")
 
-            # 3. 再上传第 2 讲 → 自动递增编号为 data/高等代数/2/2.mp4
+            # 3. 同日再上传无日期文件 → 自动追加 _2：data/高等代数/YYYY-MM-DD_2/YYYY-MM-DD_2.mp4
             req_up2 = urllib.request.Request(
                 f"http://127.0.0.1:{self.port}/api/upload/chunk",
                 method="POST",
@@ -306,26 +309,42 @@ class VaultClientTest(unittest.TestCase):
             with self.opener.open(req_up2, timeout=5) as r:
                 self.assertEqual(r.status, 200)
                 up2 = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(up2["lecture_no"], 2)
-            self.assertEqual(Path(up2["path"]).parent.name, "2")
+            self.assertEqual(up2["lecture_tag"], f"{today}_2")
+            self.assertEqual(Path(up2["path"]).parent.name, f"{today}_2")
+
+            # 3b. 文件名带日期 → 优先提取该日期
+            ldir_dated, _, tag_dated = vaultmod.allocate_lecture_dir(
+                "高等代数", source_name="高代_20260914_录屏.mp4"
+            )
+            self.assertEqual(tag_dated, "2026-09-14")
+            self.assertEqual(ldir_dated.name, "2026-09-14")
 
             # 4. 检测已在 data/ 内的视频：原地运行不重复拷贝
             det = vaultmod.detect_vault_lecture_dir(p1)
             self.assertIsNotNone(det)
             self.assertEqual(det[0], p1.parent.resolve())
             self.assertEqual(det[1], "高等代数")
-            self.assertEqual(det[2], 1)
+            self.assertIsNone(det[2])
 
-            # 5. 写入 fuse.json 后，Vault 索引应直接显示自定义课程名「高等代数」而非「课程 高等代数」
+            # 5. 写入 fuse.json 与日期 PDF 后，Vault 索引应识别日期目录与日期 PDF，下载名为 <课程>_<日期>.pdf
             (p1.parent / "fuse.json").write_text(json.dumps({"sections": []}, ensure_ascii=False), encoding="utf-8")
+            (p1.parent / "build").mkdir(exist_ok=True)
+            pdf1 = p1.parent / "build" / f"{today}.pdf"
+            pdf1.write_bytes(b"%PDF-1.4 dated")
+            self.assertEqual(vaultmod.find_built_pdf(p1.parent), pdf1)
+            self.assertEqual(
+                vaultmod.pdf_download_name("高等代数", p1.parent, pdf1),
+                f"高等代数_{today}.pdf",
+            )
             lecs = vaultmod.list_lectures()
             ga = [x for x in lecs if x["course"] == "高等代数"]
             self.assertEqual(len(ga), 1)
-            self.assertEqual(ga[0]["no"], 1)
+            self.assertTrue(ga[0]["has_pdf"])
+            self.assertEqual(ga[0]["title"], f"高等代数 · {today}")
 
-            # 6. 合并课程：把临时课程「LinearAlgebra」合并进「高等代数」，自动顺延为 #3
-            ldir_tmp, _, _ = vaultmod.allocate_lecture_dir("LinearAlgebra")
-            (ldir_tmp / "1.mp4").write_bytes(b"FAKE-MP4-LA")
+            # 6. 合并课程：把临时课程「LinearAlgebra」合并进「高等代数」，保留日期并自动去重
+            ldir_tmp, _, _ = vaultmod.allocate_lecture_dir("LinearAlgebra", date_str="2026-09-20")
+            (ldir_tmp / "2026-09-20.mp4").write_bytes(b"FAKE-MP4-LA")
             req_mg = urllib.request.Request(
                 f"http://127.0.0.1:{self.port}/api/vault/course-dirs/merge",
                 method="POST",
@@ -336,8 +355,8 @@ class VaultClientTest(unittest.TestCase):
                 self.assertEqual(r.status, 200)
                 mg = json.loads(r.read().decode("utf-8"))
             self.assertEqual(mg["moved_count"], 1)
-            self.assertEqual(mg["moved"][0]["to"], "高等代数/3")
-            self.assertTrue((vroot / "高等代数" / "3" / "1.mp4").is_file())
+            self.assertEqual(mg["moved"][0]["to"], "高等代数/2026-09-20")
+            self.assertTrue((vroot / "高等代数" / "2026-09-20" / "2026-09-20.mp4").is_file())
             self.assertFalse((vroot / "LinearAlgebra").exists())
         finally:
             shutil.rmtree(vroot / "高等代数", ignore_errors=True)

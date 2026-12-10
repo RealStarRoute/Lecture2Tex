@@ -853,8 +853,9 @@ echo "板表：  $V/boards.json"
 echo "语音：  $V/asr.json"
 echo "TeX：   $V/notes.tex（⑥ JSON to TeX，含可点击时间戳）"
 echo "结构化：$V/tier1.json（调试/评测快照）"
-if [ -f "$V/build/notes.pdf" ]; then
-  echo "成稿：  $V/build/notes.pdf（⑦ Text to PDF）"
+PDF_OUT="$(find "$V/build" -maxdepth 1 -type f -name '*.pdf' 2>/dev/null | sort | tail -n 1)"
+if [ -n "$PDF_OUT" ] && [ -f "$PDF_OUT" ]; then
+  echo "成稿：  $PDF_OUT（⑦ Text to PDF）"
 else
   echo "成稿：  未生成（第⑦步被跳过或编译失败）"
 fi

@@ -171,7 +171,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict) -> tuple[str, str]:
     ex.stage("pipeline", 0.0)
     ex.log(f"任务开始：{job['media_path']}（backend={backend}）")
 
-    pdf = work / pipeline.RESULT_FILES["notes.pdf"]
+    pdf = pipeline.resolve_result_file(work, "notes.pdf")
     if pdf.exists():
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:

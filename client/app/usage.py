@@ -177,14 +177,15 @@ _WSL_SYNC_COOLDOWN_S = 10.0
 
 # ------------------------------------------------------------------ 路径与库 --
 def db_path() -> Path:
-    """用量数据库路径：默认放在 Linux 本地主目录，避免 /mnt/d 上 SQLite WAL 锁问题。"""
+    """用量数据库路径：统一放在 data/.lecture2tex/usage.sqlite3，环境变量可覆盖。"""
     env = (os.environ.get("LECTURE_USAGE_DB") or os.environ.get("WEBUI_USAGE_DB") or "").strip()
     if env:
         return Path(env).expanduser()
     qdb = os.environ.get("WEBUI_QUEUE_DB", "").strip()
     if qdb:
         return Path(qdb).expanduser().parent / "usage.sqlite3"
-    return Path.home() / "lecture2tex-webui" / "usage.sqlite3"
+    from . import config as cfgmod
+    return cfgmod.runtime_dir() / "usage.sqlite3"
 
 
 def connect() -> sqlite3.Connection:
@@ -192,7 +193,13 @@ def connect() -> sqlite3.Connection:
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if str(p).startswith("\\\\"):
+        conn.execute("PRAGMA journal_mode=DELETE")
+    else:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=15000")
     conn.executescript(_SCHEMA)

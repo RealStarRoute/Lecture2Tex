@@ -8,7 +8,9 @@ import time
 from pathlib import Path
 from http.cookies import SimpleCookie
 
-DB = Path(__file__).resolve().parents[1] / "data" / "auth.sqlite3"
+from . import config as _cfgmod
+
+DB = _cfgmod.runtime_dir() / "auth.sqlite3"
 TTL = 604800
 
 def connect():

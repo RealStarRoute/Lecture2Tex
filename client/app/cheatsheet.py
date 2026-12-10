@@ -18,7 +18,7 @@ from typing import Any
 from . import config as cfgmod
 from . import pipeline, vault
 
-CHEATSHEET_DIR = cfgmod.ROOT / "outputs" / "cheatsheets"
+CHEATSHEET_DIR = cfgmod.runtime_dir() / "outputs" / "cheatsheets"
 
 # 识别核心数学/物理环境（排除 proof / example / figure 等占篇幅环境）
 _CORE_ENV_RE = re.compile(
