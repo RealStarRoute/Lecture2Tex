@@ -39,20 +39,25 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         safe["llm"]["api_key"] = srv.cfgmod.mask_key(safe["llm"].get("api_key", ""))
         if isinstance(safe.get("image_api"), dict):
             safe["image_api"]["api_key"] = srv.cfgmod.mask_key(safe["image_api"].get("api_key", ""))
+        if isinstance(safe.get("cloud_hub"), dict):
+            safe["cloud_hub"]["read_token"] = srv.cfgmod.mask_key(safe["cloud_hub"].get("read_token", ""))
+            safe["cloud_hub"]["admin_token"] = srv.cfgmod.mask_key(safe["cloud_hub"].get("admin_token", ""))
         handler._json(safe)
         return True
 
     if method == "POST" and path == "/api/config":
         body = handler._body()
         cur = srv.cfgmod.load()
-        for section in ("server", "asr", "llm", "image_api"):
+        for section in ("server", "asr", "llm", "image_api", "cloud_hub"):
             if section in body and isinstance(body[section], dict):
                 cur.setdefault(section, {})
                 for k, v in body[section].items():
-                    if section in ("llm", "image_api") and k == "api_key":
+                    if (section in ("llm", "image_api") and k == "api_key") or (
+                        section == "cloud_hub" and k in ("read_token", "admin_token")
+                    ):
                         # 空串/掩码值表示不修改
-                        if v and "****" not in v:
-                            cur[section][k] = v.strip()
+                        if v and "****" not in str(v):
+                            cur[section][k] = str(v).strip()
                         continue
                     if section == "llm" and k in ("price_prompt", "price_completion", "price_cached_prompt"):
                         if v is None or v == "":
@@ -70,6 +75,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             "ok": True,
             "key_masked": srv.cfgmod.mask_key(cur["llm"].get("api_key", "")),
             "image_key_masked": srv.cfgmod.mask_key((cur.get("image_api") or {}).get("api_key", "")),
+            "cloud_read_masked": srv.cfgmod.mask_key((cur.get("cloud_hub") or {}).get("read_token", "")),
+            "cloud_admin_masked": srv.cfgmod.mask_key((cur.get("cloud_hub") or {}).get("admin_token", "")),
         })
         return True
 

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import lecture_alerts, vault
+from . import cloud_sync, lecture_alerts, vault
 
 
 def sync_root() -> Path:
@@ -384,10 +384,26 @@ def build_course_view(
             if cached:
                 course_alerts[lec["id"]] = cached
 
+    cloud_note: dict[str, Any] = {"available": False, "match_status": "none"}
+    cloud_cfg: dict[str, Any] = {"enabled": False, "admin_token": ""}
+    try:
+        cloud_cfg = cloud_sync.cloud_settings()
+        if cloud_cfg["enabled"]:
+            cat = cloud_sync.fetch_catalog()
+            cloud_note = cloud_sync.match_course(
+                pku_course_id,
+                rec.get("clean_name") or local_course,
+                cat.get("courses") or {},
+                term=str(rec.get("term") or ""),
+            )
+    except Exception:
+        pass
+
     return {
         "pku_course_id": pku_course_id,
         "raw_name": rec.get("raw_name") or local_course,
         "clean_name": rec.get("clean_name") or local_course,
+        "term": rec.get("term") or "",
         "local_course": local_course,
         "local_course_id": local_lecs[0]["course_id"] if local_lecs else local_course,
         "updated_at": rec.get("updated_at") or 0,
@@ -397,6 +413,11 @@ def build_course_view(
         "announcements": rec.get("announcements") or [],
         "assignments": rec.get("assignments") or [],
         "materials": rec.get("materials") or [],
+        "cloud_note": cloud_note,
+        "cloud_hub": {
+            "enabled": cloud_cfg["enabled"],
+            "can_publish": bool(cloud_cfg["enabled"] and cloud_cfg["admin_token"]),
+        },
         "stats": {
             "video_count": len(video_cards),
             "generated_count": sum(1 for c in video_cards if c["local_lecture"] and c["local_lecture"].get("has_pdf")),
@@ -531,6 +552,28 @@ def get_home_layout_view() -> dict[str, Any]:
                 "checked_at": max(float((meta or {}).get("updated_at") or 0.0), float(prev.get("checked_at") or 0.0)),
             }
     layout["replay_status"] = replays
+    cloud_cfg: dict[str, Any] = {"enabled": False, "admin_token": ""}
+    cloud_notes: dict[str, dict[str, Any]] = {}
+    try:
+        cloud_cfg = cloud_sync.cloud_settings()
+        if cloud_cfg["enabled"]:
+            cat = cloud_sync.fetch_catalog()
+            remote_courses = cat.get("courses") or {}
+            for cid, meta in (idx.get("courses") or {}).items():
+                meta = meta or {}
+                cloud_notes[cid] = cloud_sync.match_course(
+                    cid,
+                    str(meta.get("clean_name") or meta.get("raw_name") or cid),
+                    remote_courses,
+                    term=str(meta.get("term") or ""),
+                )
+    except Exception:
+        pass
+    layout["cloud_notes"] = cloud_notes
+    layout["cloud_hub"] = {
+        "enabled": cloud_cfg["enabled"],
+        "can_publish": bool(cloud_cfg["enabled"] and cloud_cfg["admin_token"]),
+    }
     return layout
 
 

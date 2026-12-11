@@ -25,10 +25,69 @@ if __package__ in (None, ""):
     if sys_path not in __import__("sys").path:
         __import__("sys").path.insert(0, sys_path)
 
+from app import cloud_sync
 from app import config as cfgmod
-from app import pipeline, store, transcribe
+from app import pipeline, pku_sync, store, transcribe
 from app import summarize, summary_pdf
 from app.utils import build_srt, build_txt, fmt_dur
+
+
+def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
+    """启用 auto_publish 时，后台按课程串行合订并发布最新课程讲义 PDF 到云主机 (0)。"""
+    try:
+        cfg = cfgmod.load()
+        cs = cloud_sync.cloud_settings(cfg)
+        if not (cs["enabled"] and cs["auto_publish"] and cs["admin_token"]):
+            return
+    except Exception:
+        return
+
+    local_course = str(params.get("course") or params.get("category") or "").strip()
+    if not local_course and work.parent.name and work.parent.name != "data":
+        local_course = work.parent.name
+    if not local_course:
+        return
+
+    pku_course_id = ""
+    raw_name = ""
+    term = ""
+    meta_p = work / "pku_meta.json"
+    if meta_p.is_file():
+        try:
+            m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
+            pku_course_id = str(m.get("pku_course_id") or "").strip()
+        except Exception:
+            pass
+    if not pku_course_id:
+        idx = pku_sync.load_index()
+        for cid, meta in (idx.get("courses") or {}).items():
+            if (meta or {}).get("local_course") == local_course or (meta or {}).get("clean_name") == local_course:
+                pku_course_id = cid
+                raw_name = str((meta or {}).get("raw_name") or "")
+                term = str((meta or {}).get("term") or "")
+                break
+    elif pku_course_id:
+        rec = pku_sync.load_course_record(pku_course_id)
+        raw_name = str(rec.get("raw_name") or "")
+        term = str(rec.get("term") or "")
+
+    def _run():
+        try:
+            res = cloud_sync.publish_course(
+                cfg,
+                pku_course_id=pku_course_id or local_course,
+                clean_name=local_course,
+                local_course=local_course,
+                raw_name=raw_name,
+                term=term,
+            )
+            ver = (res.get("course") or {}).get("version", "")
+            print(f"[cloud_sync] 自动发布成功：{local_course} -> v{ver}", flush=True)
+        except Exception as exc:
+            print(f"[cloud_sync] 自动发布失败（{local_course}）：{exc}", flush=True)
+
+    ex.log(f"已触发后台自动合订并发布到云主机：{local_course}")
+    threading.Thread(target=_run, daemon=True).start()
 
 WORKER_ID = f"worker-{time.strftime('%m%d-%H%M%S')}-{time.time_ns() % 100000:05d}"
 
@@ -318,6 +377,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                 gpu_gate.release(ex.jid)
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
+    _maybe_auto_publish_cloud(work, params, ex)
     if audio_only:
         pipeline.export_transcript(work)
     elif params.get("summarize"):

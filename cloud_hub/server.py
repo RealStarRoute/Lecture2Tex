@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Lecture2Tex 云主机 (0) 轻量讲义分发中心（零第三方依赖，Python 3.10+ 标准库）。
+
+核心设计：
+- 双 Token 鉴权：READ_TOKEN（只读拉取目录与 PDF）与 ADMIN_TOKEN（上传/删除）；
+- 原子发布：新 PDF 先落盘到版本化文件 `course.v{N}.pdf` 并校验 `%PDF-` 与 SHA-256，
+  最后通过原子替换 `catalog.json` 统一切换版本号、SHA-256 与下载文件（保留前 1 版防断流）；
+- 增量同步与断点续传：全面支持 `ETag` / `If-None-Match`（304）与 `Range` / `If-Range`（206）；
+- 支持整课合订讲义 PDF（主文件）及可选单讲 PDF 列表。
+
+环境变量：
+    HUB_HOST         监听地址（默认 0.0.0.0）
+    HUB_PORT         监听端口（默认 8780）
+    HUB_DATA_DIR     数据目录（默认 /srv/lecture2tex_hub）
+    HUB_READ_TOKEN   只读访问令牌（分发给各客户端）
+    HUB_ADMIN_TOKEN  管理员发布令牌（仅留在生产机）
+    HUB_MAX_MB       单文件上传上限 MB（默认 500）
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+HUB_VERSION = "1.0.0"
+CHUNK_SIZE = 256 * 1024
+
+
+def _safe_id(raw: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_.-]+", "_", (raw or "").strip()).strip(".")
+    if not s or ".." in s:
+        return hashlib.sha1((raw or "x").encode("utf-8")).hexdigest()[:16]
+    return s[:120]
+
+
+def _safe_filename(raw: str) -> str:
+    name = Path(raw or "").name.strip()
+    name = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff .-]+", "_", name).strip(" .")
+    if not name or ".." in name:
+        return "lecture.pdf"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    return name[:160]
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    with tmp.open("wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _decode_header_val(raw: str | None) -> str:
+    if not raw:
+        return ""
+    try:
+        return urllib.parse.unquote(raw.strip())
+    except Exception:
+        return raw.strip()
+
+
+def _parse_int_header(raw: str | None, default: int = 0) -> int:
+    try:
+        return max(0, int(str(raw or "").strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+class HubStore:
+    """磁盘存储与原子索引管理（线程安全，以 catalog.json 为唯一提交点）。"""
+
+    def __init__(self, data_dir: Path, *, max_bytes: int = 500 * 1024 * 1024) -> None:
+        self.data_dir = Path(data_dir).resolve()
+        self.courses_dir = self.data_dir / "courses"
+        self.catalog_path = self.data_dir / "catalog.json"
+        self.max_bytes = max(1024 * 1024, int(max_bytes))
+        self._lock = threading.RLock()
+        self.courses_dir.mkdir(parents=True, exist_ok=True)
+        if not self.catalog_path.is_file():
+            _atomic_write_json(self.catalog_path, {
+                "schema_version": 1,
+                "hub_version": HUB_VERSION,
+                "updated_at": round(time.time(), 1),
+                "courses": {},
+            })
+
+    def load_catalog(self) -> tuple[dict[str, Any], str]:
+        with self._lock:
+            raw = self.catalog_path.read_bytes()
+            etag = hashlib.sha256(raw).hexdigest()[:24]
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except Exception:
+                doc = {"schema_version": 1, "hub_version": HUB_VERSION, "updated_at": 0, "courses": {}}
+            if not isinstance(doc.get("courses"), dict):
+                doc["courses"] = {}
+            return doc, etag
+
+    def _save_catalog(self, doc: dict[str, Any]) -> None:
+        doc["schema_version"] = 1
+        doc["hub_version"] = HUB_VERSION
+        doc["updated_at"] = round(time.time(), 1)
+        _atomic_write_json(self.catalog_path, doc)
+
+    def _prune_old_versions(self, directory: Path, prefix: str, keep_name: str, keep_prev: str = "") -> None:
+        keep = {keep_name}
+        if keep_prev:
+            keep.add(keep_prev)
+        for p in directory.glob(f"{prefix}.v*.pdf"):
+            if p.name not in keep:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    def _stream_to_tmp(self, rfile, content_length: int, tmp_path: Path) -> tuple[str, int]:
+        if content_length <= 0:
+            raise ValueError("请求体为空（缺少有效的 Content-Length）")
+        if content_length > self.max_bytes:
+            raise OverflowError(f"文件超过上限 {self.max_bytes // (1024 * 1024)} MB")
+        tmp_path.parent.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256()
+        remaining = content_length
+        total = 0
+        header_checked = False
+        try:
+            with tmp_path.open("wb") as fh:
+                while remaining > 0:
+                    chunk = rfile.read(min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise ValueError("上传连接中断，数据不完整")
+                    if not header_checked:
+                        if not chunk.startswith(b"%PDF-"):
+                            raise ValueError("上传内容不是有效的 PDF 文件（缺少 %PDF- 文件头）")
+                        header_checked = True
+                    fh.write(chunk)
+                    h.update(chunk)
+                    total += len(chunk)
+                    remaining -= len(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        if total != content_length:
+            tmp_path.unlink(missing_ok=True)
+            raise ValueError("实际接收字节数与 Content-Length 不符")
+        return h.hexdigest(), total
+
+    def publish_course_pdf(
+        self,
+        course_id: str,
+        rfile,
+        content_length: int,
+        *,
+        clean_name: str = "",
+        raw_name: str = "",
+        term: str = "",
+        aliases: list[str] | None = None,
+        lecture_count: int = 0,
+        page_count: int = 0,
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        cid = (course_id or "").strip()
+        if not cid:
+            raise ValueError("缺少 course_id")
+        safe_cid = _safe_id(cid)
+        cdir = self.courses_dir / safe_cid
+        tmp_path = cdir / f".upload_{os.getpid()}_{threading.get_ident()}.tmp"
+
+        # 1. 在锁外流式落盘 + 校验 PDF 与 SHA-256，不阻塞其他课程并发读
+        sha256, size_bytes = self._stream_to_tmp(rfile, content_length, tmp_path)
+        if expected_sha256 and expected_sha256.lower() != sha256.lower():
+            tmp_path.unlink(missing_ok=True)
+            raise ValueError(f"SHA-256 校验失败：期望 {expected_sha256[:12]}，实际 {sha256[:12]}")
+
+        # 2. 加锁切版本并以 catalog.json 为原子提交点
+        with self._lock:
+            doc, _ = self.load_catalog()
+            prev = doc["courses"].get(cid) or {}
+            prev_ver = int(prev.get("version") or 0)
+            prev_file = str(prev.get("file") or "")
+            new_ver = prev_ver + 1
+            new_filename = f"course.v{new_ver}.pdf"
+            target = cdir / new_filename
+            os.replace(tmp_path, target)
+
+            merged_aliases = list(prev.get("aliases") or [])
+            for a in (aliases or []):
+                a = str(a or "").strip()
+                if a and a not in merged_aliases:
+                    merged_aliases.append(a)
+
+            entry = {
+                "pku_course_id": cid,
+                "safe_id": safe_cid,
+                "clean_name": clean_name or prev.get("clean_name") or cid,
+                "raw_name": raw_name or prev.get("raw_name") or "",
+                "term": term or prev.get("term") or "",
+                "aliases": merged_aliases,
+                "version": new_ver,
+                "file": new_filename,
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "lecture_count": lecture_count or int(prev.get("lecture_count") or 0),
+                "page_count": page_count or int(prev.get("page_count") or 0),
+                "updated_at": round(time.time(), 1),
+                "lectures": dict(prev.get("lectures") or {}),
+            }
+            doc["courses"][cid] = entry
+            _atomic_write_json(cdir / "meta.json", entry)
+            self._save_catalog(doc)
+            self._prune_old_versions(cdir, "course", new_filename, keep_prev=prev_file)
+            return entry
+
+    def publish_lecture_pdf(
+        self,
+        course_id: str,
+        lecture_key: str,
+        rfile,
+        content_length: int,
+        *,
+        title: str = "",
+        date: str = "",
+        video_id: str = "",
+        clean_name: str = "",
+        term: str = "",
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        cid = (course_id or "").strip()
+        if not cid:
+            raise ValueError("缺少 course_id")
+        safe_cid = _safe_id(cid)
+        safe_lkey = _safe_id(lecture_key or date or title or "lecture")
+        ldir = self.courses_dir / safe_cid / "lectures"
+        tmp_path = ldir / f".upload_{safe_lkey}_{os.getpid()}_{threading.get_ident()}.tmp"
+
+        sha256, size_bytes = self._stream_to_tmp(rfile, content_length, tmp_path)
+        if expected_sha256 and expected_sha256.lower() != sha256.lower():
+            tmp_path.unlink(missing_ok=True)
+            raise ValueError("单讲 PDF SHA-256 校验失败")
+
+        with self._lock:
+            doc, _ = self.load_catalog()
+            entry = doc["courses"].get(cid)
+            if entry is None:
+                entry = {
+                    "pku_course_id": cid,
+                    "safe_id": safe_cid,
+                    "clean_name": clean_name or cid,
+                    "raw_name": "",
+                    "term": term or "",
+                    "aliases": [],
+                    "version": 0,
+                    "file": "",
+                    "sha256": "",
+                    "size_bytes": 0,
+                    "lecture_count": 0,
+                    "page_count": 0,
+                    "updated_at": round(time.time(), 1),
+                    "lectures": {},
+                }
+            lectures = dict(entry.get("lectures") or {})
+            prev_lec = lectures.get(safe_lkey) or {}
+            new_lver = int(prev_lec.get("version") or 0) + 1
+            prev_lfile = str(prev_lec.get("file") or "")
+            new_lfile = f"{safe_lkey}.v{new_lver}.pdf"
+            os.replace(tmp_path, ldir / new_lfile)
+
+            lec_meta = {
+                "lecture_key": safe_lkey,
+                "title": title or prev_lec.get("title") or safe_lkey,
+                "date": date or prev_lec.get("date") or "",
+                "video_id": video_id or prev_lec.get("video_id") or "",
+                "version": new_lver,
+                "file": new_lfile,
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "updated_at": round(time.time(), 1),
+            }
+            lectures[safe_lkey] = lec_meta
+            entry["lectures"] = lectures
+            entry["lecture_count"] = max(int(entry.get("lecture_count") or 0), len(lectures))
+            entry["updated_at"] = round(time.time(), 1)
+            doc["courses"][cid] = entry
+            _atomic_write_json(self.courses_dir / safe_cid / "meta.json", entry)
+            self._save_catalog(doc)
+            self._prune_old_versions(ldir, safe_lkey, new_lfile, keep_prev=prev_lfile)
+            return lec_meta
+
+    def resolve_course_pdf(self, course_id: str) -> tuple[Path | None, dict[str, Any] | None]:
+        doc, _ = self.load_catalog()
+        entry = doc["courses"].get(course_id)
+        if not entry or not entry.get("file"):
+            return None, None
+        p = self.courses_dir / str(entry["safe_id"]) / str(entry["file"])
+        return (p if p.is_file() else None), entry
+
+    def resolve_lecture_pdf(self, course_id: str, lecture_key: str) -> tuple[Path | None, dict[str, Any] | None]:
+        doc, _ = self.load_catalog()
+        entry = doc["courses"].get(course_id)
+        if not entry:
+            return None, None
+        lmeta = (entry.get("lectures") or {}).get(_safe_id(lecture_key))
+        if not lmeta or not lmeta.get("file"):
+            return None, None
+        p = self.courses_dir / str(entry["safe_id"]) / "lectures" / str(lmeta["file"])
+        return (p if p.is_file() else None), lmeta
+
+    def delete_course(self, course_id: str) -> bool:
+        with self._lock:
+            doc, _ = self.load_catalog()
+            entry = doc["courses"].pop(course_id, None)
+            if entry is None:
+                return False
+            self._save_catalog(doc)
+            cdir = self.courses_dir / str(entry["safe_id"])
+            if cdir.is_dir():
+                for p in sorted(cdir.rglob("*"), reverse=True):
+                    try:
+                        p.unlink() if p.is_file() else p.rmdir()
+                    except OSError:
+                        pass
+                try:
+                    cdir.rmdir()
+                except OSError:
+                    pass
+            return True
+
+
+def _parse_range(header: str, total_size: int) -> tuple[int, int] | None:
+    """解析单段 HTTP Range: bytes=start-end；非法返回 None。"""
+    m = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", header or "")
+    if not m:
+        return None
+    s_raw, e_raw = m.group(1), m.group(2)
+    if not s_raw and not e_raw:
+        return None
+    if not s_raw:
+        suffix = int(e_raw)
+        if suffix <= 0:
+            return None
+        start = max(0, total_size - suffix)
+        end = total_size - 1
+    else:
+        start = int(s_raw)
+        end = int(e_raw) if e_raw else total_size - 1
+    if start >= total_size or start > end:
+        return None
+    return start, min(end, total_size - 1)
+
+
+def make_handler(store: HubStore, *, read_token: str, admin_token: str):
+    class HubHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:
+            if os.environ.get("HUB_QUIET", "0") != "1":
+                super().log_message(fmt, *args)
+
+        def _bearer(self) -> str:
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return ""
+
+        def _role(self) -> str:
+            tok = self._bearer()
+            if admin_token and tok and hmac.compare_digest(tok, admin_token):
+                return "admin"
+            if read_token and tok and hmac.compare_digest(tok, read_token):
+                return "read"
+            if not read_token and not admin_token:
+                return "admin"
+            if not read_token and admin_token:
+                return "read"
+            return "none"
+
+        def _send_json(self, obj: Any, status: int = 200, *, etag: str = "") -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            if etag:
+                self.send_header("ETag", f'"{etag}"')
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_pdf(self, pdf_path: Path, sha256: str, download_name: str) -> None:
+            etag = f'"{sha256}"'
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm and (inm == etag or inm == sha256 or inm == f"W/{etag}"):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            total = pdf_path.stat().st_size
+            range_hdr = self.headers.get("Range")
+            if_range = (self.headers.get("If-Range") or "").strip()
+            use_range = bool(range_hdr)
+            if use_range and if_range and if_range not in (etag, sha256):
+                # 文件已更新，忽略旧 Range 直接返回完整新版
+                use_range = False
+
+            start, end = 0, total - 1
+            status = HTTPStatus.OK
+            if use_range:
+                parsed = _parse_range(range_hdr or "", total)
+                if parsed is None:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                start, end = parsed
+                status = HTTPStatus.PARTIAL_CONTENT
+
+            length = end - start + 1
+            quoted_name = urllib.parse.quote(_safe_filename(download_name))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
+            self.send_header("X-Content-SHA256", sha256)
+            self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quoted_name}")
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            with pdf_path.open("rb") as fh:
+                fh.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = fh.read(min(CHUNK_SIZE, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+
+            if path == "/api/v1/health":
+                role = self._role()
+                doc, _ = store.load_catalog()
+                self._send_json({
+                    "ok": True,
+                    "hub_version": HUB_VERSION,
+                    "role": role,
+                    "courses_count": len(doc.get("courses") or {}),
+                    "updated_at": doc.get("updated_at", 0),
+                })
+                return
+
+            role = self._role()
+            if role == "none":
+                self._send_json({"error": "未授权：请配置有效的访问令牌"}, 401)
+                return
+
+            if path == "/api/v1/catalog":
+                doc, etag = store.load_catalog()
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if inm and (inm == f'"{etag}"' or inm == etag):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", f'"{etag}"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(doc, 200, etag=etag)
+                return
+
+            m_course = re.match(r"^/api/v1/courses/([^/]+)/pdf$", path)
+            if m_course:
+                cid = urllib.parse.unquote(m_course.group(1))
+                pdf_path, entry = store.resolve_course_pdf(cid)
+                if not pdf_path or not entry:
+                    self._send_json({"error": "未找到该课程的云端讲义 PDF"}, 404)
+                    return
+                dl_name = f"{entry.get('clean_name') or cid}.pdf"
+                self._send_pdf(pdf_path, str(entry["sha256"]), dl_name)
+                return
+
+            m_lec = re.match(r"^/api/v1/courses/([^/]+)/lectures/([^/]+)$", path)
+            if m_lec:
+                cid = urllib.parse.unquote(m_lec.group(1))
+                lkey = urllib.parse.unquote(m_lec.group(2))
+                pdf_path, lmeta = store.resolve_lecture_pdf(cid, lkey)
+                if not pdf_path or not lmeta:
+                    self._send_json({"error": "未找到该讲次的云端 PDF"}, 404)
+                    return
+                dl_name = f"{lmeta.get('date') or lkey}.pdf"
+                self._send_pdf(pdf_path, str(lmeta["sha256"]), dl_name)
+                return
+
+            self._send_json({"error": "Not Found"}, 404)
+
+        def do_PUT(self) -> None:
+            role = self._role()
+            if role == "none":
+                self._send_json({"error": "未授权"}, 401)
+                return
+            if role != "admin":
+                self._send_json({"error": "权限不足：当前令牌为只读权限，禁止上传"}, 403)
+                return
+
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            clen = _parse_int_header(self.headers.get("Content-Length"), 0)
+
+            m_course = re.match(r"^/api/v1/courses/([^/]+)/pdf$", path)
+            if m_course:
+                cid = urllib.parse.unquote(m_course.group(1))
+                aliases_raw = _decode_header_val(self.headers.get("X-Course-Aliases"))
+                aliases = [x.strip() for x in aliases_raw.split("|") if x.strip()] if aliases_raw else []
+                try:
+                    entry = store.publish_course_pdf(
+                        cid,
+                        self.rfile,
+                        clen,
+                        clean_name=_decode_header_val(self.headers.get("X-Course-Name")),
+                        raw_name=_decode_header_val(self.headers.get("X-Course-Raw-Name")),
+                        term=_decode_header_val(self.headers.get("X-Course-Term")),
+                        aliases=aliases,
+                        lecture_count=_parse_int_header(self.headers.get("X-Lecture-Count"), 0),
+                        page_count=_parse_int_header(self.headers.get("X-Page-Count"), 0),
+                        expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
+                    )
+                except OverflowError as exc:
+                    self._send_json({"error": str(exc)}, 413)
+                    return
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                self._send_json({"ok": True, "course": entry}, 200)
+                return
+
+            m_lec = re.match(r"^/api/v1/courses/([^/]+)/lectures/([^/]+)$", path)
+            if m_lec:
+                cid = urllib.parse.unquote(m_lec.group(1))
+                lkey = urllib.parse.unquote(m_lec.group(2))
+                try:
+                    lmeta = store.publish_lecture_pdf(
+                        cid,
+                        lkey,
+                        self.rfile,
+                        clen,
+                        title=_decode_header_val(self.headers.get("X-Lecture-Title")),
+                        date=_decode_header_val(self.headers.get("X-Lecture-Date")),
+                        video_id=_decode_header_val(self.headers.get("X-Video-Id")),
+                        clean_name=_decode_header_val(self.headers.get("X-Course-Name")),
+                        term=_decode_header_val(self.headers.get("X-Course-Term")),
+                        expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
+                    )
+                except OverflowError as exc:
+                    self._send_json({"error": str(exc)}, 413)
+                    return
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                self._send_json({"ok": True, "lecture": lmeta}, 200)
+                return
+
+            self._send_json({"error": "Not Found"}, 404)
+
+        def do_DELETE(self) -> None:
+            role = self._role()
+            if role == "none":
+                self._send_json({"error": "未授权"}, 401)
+                return
+            if role != "admin":
+                self._send_json({"error": "权限不足：仅管理员可删除"}, 403)
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            m_course = re.match(r"^/api/v1/courses/([^/]+)$", parsed.path)
+            if not m_course:
+                self._send_json({"error": "Not Found"}, 404)
+                return
+            cid = urllib.parse.unquote(m_course.group(1))
+            deleted = store.delete_course(cid)
+            if not deleted:
+                self._send_json({"error": "课程不存在"}, 404)
+                return
+            self._send_json({"ok": True, "deleted": cid}, 200)
+
+    return HubHandler
+
+
+def create_server(
+    host: str,
+    port: int,
+    data_dir: Path,
+    *,
+    read_token: str = "",
+    admin_token: str = "",
+    max_mb: int = 500,
+) -> ThreadingHTTPServer:
+    store = HubStore(data_dir, max_bytes=max_mb * 1024 * 1024)
+    handler = make_handler(store, read_token=read_token, admin_token=admin_token)
+    srv = ThreadingHTTPServer((host, port), handler)
+    srv.daemon_threads = True
+    return srv
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Lecture2Tex 云主机 (0) 讲义分发服务")
+    ap.add_argument("--host", default=os.environ.get("HUB_HOST", "0.0.0.0"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("HUB_PORT", "8780")))
+    ap.add_argument("--data-dir", default=os.environ.get("HUB_DATA_DIR", "/srv/lecture2tex_hub"))
+    ap.add_argument("--read-token", default=os.environ.get("HUB_READ_TOKEN", ""))
+    ap.add_argument("--admin-token", default=os.environ.get("HUB_ADMIN_TOKEN", ""))
+    ap.add_argument("--max-mb", type=int, default=int(os.environ.get("HUB_MAX_MB", "500")))
+    args = ap.parse_args(argv)
+
+    srv = create_server(
+        args.host,
+        args.port,
+        Path(args.data_dir),
+        read_token=args.read_token.strip(),
+        admin_token=args.admin_token.strip(),
+        max_mb=args.max_mb,
+    )
+    print(f"[cloud_hub] Lecture2Tex Hub v{HUB_VERSION} listening on http://{args.host}:{args.port} "
+          f"(data={Path(args.data_dir).resolve()})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[cloud_hub] 正在退出...", flush=True)
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

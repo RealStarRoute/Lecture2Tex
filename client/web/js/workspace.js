@@ -69,6 +69,19 @@ async function openSettings(){
   }
   if($('sImgModel')) $('sImgModel').value=img.model||'';
   if($('sImgBase')) $('sImgBase').value=img.base_url||'';
+  const ch=CFG.cloud_hub||{};
+  if($('sCloudEnabled')) $('sCloudEnabled').checked=Boolean(ch.enabled);
+  if($('sCloudAutoPub')) $('sCloudAutoPub').checked=Boolean(ch.auto_publish);
+  if($('sCloudUrl')) $('sCloudUrl').value=ch.base_url||'';
+  if($('sCloudReadTok')){
+    $('sCloudReadTok').value='';
+    $('sCloudReadTok').placeholder=ch.read_token?('已配置 '+ch.read_token):'粘贴只读访问令牌（拉取课件用）';
+  }
+  if($('sCloudAdminTok')){
+    $('sCloudAdminTok').value='';
+    $('sCloudAdminTok').placeholder=ch.admin_token?('已配置 '+ch.admin_token):'粘贴管理员发布令牌（仅生产机填写）';
+  }
+  if($('cloudTestOut')) $('cloudTestOut').textContent='';
   $('sPrompt').value=CFG.asr.initial_prompt||'';
   $('mSettings').classList.add('open');
 }
@@ -85,9 +98,16 @@ async function saveSettings(){
         model:$('sImgModel')?$('sImgModel').value.trim():'',
         base_url:$('sImgBase')?$('sImgBase').value.trim():'',
       },
+      cloud_hub:{
+        enabled:$('sCloudEnabled')?$('sCloudEnabled').checked:false,
+        auto_publish:$('sCloudAutoPub')?$('sCloudAutoPub').checked:false,
+        base_url:$('sCloudUrl')?$('sCloudUrl').value.trim():'',
+      },
       asr:{initial_prompt:$('sPrompt').value.trim()}};
     const k=$('sKey').value.trim(); if(k) body.llm.api_key=k;
     const ik=$('sImgKey')?$('sImgKey').value.trim():''; if(ik) body.image_api.api_key=ik;
+    const crt=$('sCloudReadTok')?$('sCloudReadTok').value.trim():''; if(crt) body.cloud_hub.read_token=crt;
+    const cat=$('sCloudAdminTok')?$('sCloudAdminTok').value.trim():''; if(cat) body.cloud_hub.admin_token=cat;
     await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     toast('设置已保存'); closeModal('mSettings'); loadSys();
   }catch(e){toast('保存失败: '+e.message,false)}
@@ -98,6 +118,21 @@ async function testLLM(){
     $('testOut').innerHTML=r.ok?`<span style="color:var(--acc)">✓ 连接正常，模型 ${esc(r.model)} 回复：${esc(r.reply)}</span>`
       :`<span style="color:var(--err)">✗ ${r.error}</span>`;
   }catch(e){$('testOut').innerHTML=`<span style="color:var(--err)">✗ ${esc(e.message)}</span>`}
+}
+async function testCloudHub(){
+  const out=$('cloudTestOut'); if(!out) return;
+  out.textContent='测试连接中 …';
+  try{
+    const r=await api('/api/cloud/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      base_url:$('sCloudUrl')?$('sCloudUrl').value.trim():'',
+      read_token:$('sCloudReadTok')?$('sCloudReadTok').value.trim():'',
+      admin_token:$('sCloudAdminTok')?$('sCloudAdminTok').value.trim():'',
+    })});
+    const roleMap={admin:'管理员（可发布 + 拉取）',read:'只读（可拉取课件）',none:'未授权（请检查令牌）'};
+    out.innerHTML=r.ok
+      ?`<span style="color:var(--acc)">✓ 连接正常 · 权限：${esc(roleMap[r.role]||r.role)} · 云端已有 ${r.courses_count||0} 门课</span>`
+      :`<span style="color:var(--err)">✗ ${esc(r.error||'连接失败')}</span>`;
+  }catch(e){out.innerHTML=`<span style="color:var(--err)">✗ ${esc(e.message)}</span>`}
 }
 
 /* ---------------- browse（类系统文件选择器） ---------------- */

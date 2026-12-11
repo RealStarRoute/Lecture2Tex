@@ -1,0 +1,720 @@
+# -*- coding: utf-8 -*-
+"""云主机 (0) 课程讲义 PDF 同步引擎（匹配、增量下载、断点续传、按课程串行发布）。
+
+本地缓存与人工绑定统一存放在 `data/.lecture2tex/cloud_cache/`（不入 git）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from . import config as cfgmod
+from . import pdf_tools, vault
+
+_CATALOG_TTL = 20.0
+_CATALOG_MEM_LOCK = threading.Lock()
+_CATALOG_MEM: dict[str, Any] = {"url": "", "ts": 0.0, "etag": "", "data": None}
+
+_PUBLISH_LOCKS_GUARD = threading.Lock()
+_COURSE_PUBLISH_LOCKS: dict[str, threading.Lock] = {}
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+_ALIAS_MAP = {
+    "信物": "信息科学中的物理学",
+    "高代": "高等代数",
+    "数分": "数学分析",
+    "高数": "高等数学",
+}
+
+
+def _get_publish_lock(course_key: str) -> threading.Lock:
+    with _PUBLISH_LOCKS_GUARD:
+        lk = _COURSE_PUBLISH_LOCKS.get(course_key)
+        if lk is None:
+            lk = threading.Lock()
+            _COURSE_PUBLISH_LOCKS[course_key] = lk
+        return lk
+
+
+def _safe_id(raw: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_.-]+", "_", (raw or "").strip()).strip(".")
+    if not s or ".." in s:
+        return hashlib.sha1((raw or "x").encode("utf-8")).hexdigest()[:16]
+    return s[:120]
+
+
+def cache_root() -> Path:
+    root = cfgmod.runtime_dir() / "cloud_cache"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _catalog_cache_path() -> Path:
+    return cache_root() / "catalog.json"
+
+
+def _bindings_path() -> Path:
+    return cache_root() / "bindings.json"
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(256 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cloud_settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    raw = (cfg if cfg is not None else cfgmod.load()).get("cloud_hub") or {}
+    base_url = str(raw.get("base_url") or "").strip().rstrip("/")
+    read_token = str(raw.get("read_token") or "").strip()
+    admin_token = str(raw.get("admin_token") or "").strip()
+    enabled = bool(raw.get("enabled", False)) and bool(base_url)
+    return {
+        "enabled": enabled,
+        "base_url": base_url,
+        "read_token": read_token,
+        "admin_token": admin_token,
+        "auto_publish": bool(raw.get("auto_publish", False)),
+        "include_lectures": bool(raw.get("include_lectures", True)),
+        "timeout": max(5, int(raw.get("timeout") or 30)),
+    }
+
+
+def _auth_token(settings: dict[str, Any], *, require_admin: bool = False) -> str:
+    if require_admin:
+        return settings["admin_token"]
+    return settings["admin_token"] or settings["read_token"]
+
+
+def _http_open(req: urllib.request.Request, timeout: int):
+    # 对内网 IP（如 10.129.80.196 / 127.0.0.1 / localhost）绕过系统代理，避免校园网代理劫持
+    host = urllib.parse.urlsplit(req.full_url).hostname or ""
+    if host in ("127.0.0.1", "localhost") or host.startswith(("10.", "192.168.", "172.")):
+        return _NO_PROXY_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _norm_course_name(name: str) -> str:
+    s = (name or "").strip()
+    s = re.sub(r"^\s*[A-Za-z0-9*._]+(?:-[A-Za-z0-9*._]+)+\s*[:：]\s*", "", s)
+    s = re.sub(r"[（(]\s*\d{2,4}\s*[-–—]\s*\d{2,4}[^)）]*[)）]", "", s)
+    # 罗马数字/全角括号归一化
+    s = s.replace("Ⅰ", "1").replace("Ⅱ", "2").replace("Ⅲ", "3").replace("I", "1")
+    s = re.sub(r"[\s()（）【】\[\]_\-·•]+", "", s).lower()
+    return s
+
+
+def _norm_term(term: str) -> str:
+    return re.sub(r"\s+", "", (term or "").strip()).lower()
+
+
+def load_bindings() -> dict[str, str]:
+    p = _bindings_path()
+    if not p.is_file():
+        return {}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in doc.items() if k and v} if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_binding(local_pku_course_id: str, remote_course_id: str) -> dict[str, str]:
+    bindings = load_bindings()
+    key = (local_pku_course_id or "").strip()
+    val = (remote_course_id or "").strip()
+    if not key:
+        raise ValueError("缺少本地课程 ID")
+    if not val:
+        bindings.pop(key, None)
+    else:
+        bindings[key] = val
+    _atomic_write_json(_bindings_path(), bindings)
+    return bindings
+
+
+def test_connection(cfg: dict[str, Any] | None = None, *, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    s = cloud_settings(cfg)
+    if overrides:
+        for k in ("base_url", "read_token", "admin_token", "timeout"):
+            if k in overrides and overrides[k] is not None:
+                val = overrides[k]
+                s[k] = str(val).strip().rstrip("/") if k == "base_url" else (str(val).strip() if "token" in k else int(val))
+    if not s["base_url"]:
+        return {"ok": False, "error": "请先填写云主机地址（如 http://10.129.80.196:8780）"}
+
+    token = _auth_token(s, require_admin=False)
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    req = urllib.request.Request(f"{s['base_url']}/api/v1/health", headers=headers, method="GET")
+    try:
+        with _http_open(req, timeout=min(15, s["timeout"])) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return {
+                "ok": bool(body.get("ok", True)),
+                "hub_version": body.get("hub_version", ""),
+                "role": body.get("role", "none"),
+                "courses_count": int(body.get("courses_count") or 0),
+                "updated_at": body.get("updated_at", 0),
+            }
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "error": f"云主机返回 HTTP {exc.code}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"无法连接云主机：{exc}"}
+
+
+def fetch_catalog(cfg: dict[str, Any] | None = None, *, force: bool = False) -> dict[str, Any]:
+    """拉取云端目录（带 ETag 304 与本地磁盘快照降级）。"""
+    s = cloud_settings(cfg)
+    if not s["enabled"]:
+        return {"online": False, "enabled": False, "courses": {}, "updated_at": 0}
+
+    now = time.time()
+    with _CATALOG_MEM_LOCK:
+        if (not force and _CATALOG_MEM["url"] == s["base_url"]
+                and _CATALOG_MEM["data"] is not None
+                and (now - _CATALOG_MEM["ts"]) < _CATALOG_TTL):
+            return dict(_CATALOG_MEM["data"])
+        known_etag = _CATALOG_MEM["etag"] if _CATALOG_MEM["url"] == s["base_url"] else ""
+
+    cached_doc: dict[str, Any] | None = None
+    cpath = _catalog_cache_path()
+    if cpath.is_file():
+        try:
+            cached_doc = json.loads(cpath.read_text(encoding="utf-8"))
+        except Exception:
+            cached_doc = None
+
+    token = _auth_token(s, require_admin=False)
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if known_etag and cached_doc is not None:
+        headers["If-None-Match"] = f'"{known_etag}"'
+
+    req = urllib.request.Request(f"{s['base_url']}/api/v1/catalog", headers=headers, method="GET")
+    try:
+        with _http_open(req, timeout=min(4, s["timeout"])) as resp:
+            raw = resp.read()
+            etag = (resp.headers.get("ETag") or "").strip().strip('"')
+            doc = json.loads(raw.decode("utf-8"))
+            if not isinstance(doc.get("courses"), dict):
+                doc["courses"] = {}
+            _atomic_write_json(cpath, doc)
+            result = {"online": True, "enabled": True, "courses": doc["courses"],
+                      "updated_at": doc.get("updated_at", 0), "etag": etag}
+            with _CATALOG_MEM_LOCK:
+                _CATALOG_MEM.update({"url": s["base_url"], "ts": now, "etag": etag, "data": result})
+            return dict(result)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and cached_doc is not None:
+            result = {"online": True, "enabled": True, "courses": cached_doc.get("courses") or {},
+                      "updated_at": cached_doc.get("updated_at", 0), "etag": known_etag}
+            with _CATALOG_MEM_LOCK:
+                _CATALOG_MEM.update({"url": s["base_url"], "ts": now, "etag": known_etag, "data": result})
+            return dict(result)
+        err = f"HTTP {exc.code}"
+    except Exception as exc:
+        err = str(exc)
+
+    # 断网或服务端异常时回退本地磁盘快照，并短暂记住离线态避免页面每次卡顿等待超时
+    fallback = (
+        {"online": False, "enabled": True, "courses": cached_doc.get("courses") or {},
+         "updated_at": cached_doc.get("updated_at", 0), "error": err, "from_cache": True}
+        if cached_doc is not None
+        else {"online": False, "enabled": True, "courses": {}, "updated_at": 0, "error": err}
+    )
+    with _CATALOG_MEM_LOCK:
+        _CATALOG_MEM.update({"url": s["base_url"], "ts": now, "etag": known_etag, "data": fallback})
+    return dict(fallback)
+
+
+def _local_course_cache_dir(remote_course_id: str) -> Path:
+    return cache_root() / "courses" / _safe_id(remote_course_id)
+
+
+def _cached_pdf_state(remote_course_id: str, remote_sha256: str) -> dict[str, Any]:
+    cdir = _local_course_cache_dir(remote_course_id)
+    pdf_p = cdir / "course.pdf"
+    meta_p = cdir / "meta.json"
+    cached_sha = ""
+    if meta_p.is_file():
+        try:
+            cached_sha = str(json.loads(meta_p.read_text(encoding="utf-8")).get("sha256") or "")
+        except Exception:
+            cached_sha = ""
+    has_pdf = pdf_p.is_file() and pdf_p.stat().st_size > 0
+    up_to_date = bool(has_pdf and remote_sha256 and cached_sha == remote_sha256)
+    return {
+        "cached": has_pdf,
+        "cached_sha256": cached_sha,
+        "up_to_date": up_to_date,
+        "update_available": bool(has_pdf and remote_sha256 and cached_sha != remote_sha256),
+        "local_path": str(pdf_p) if has_pdf else "",
+    }
+
+
+def match_course(
+    pku_course_id: str,
+    clean_name: str,
+    catalog_courses: dict[str, dict[str, Any]],
+    *,
+    term: str = "",
+) -> dict[str, Any]:
+    """按严格规则匹配云端课程：
+    1. 人工绑定优先；
+    2. 精确匹配 pku_course_id；
+    3. 归一化课程名/别名 + term；term 缺失时仅候选唯一才自动匹配，同名多条返回 ambiguous。
+    """
+    cid = (pku_course_id or "").strip()
+    bindings = load_bindings()
+
+    def _pack(entry: dict[str, Any], match_type: str) -> dict[str, Any]:
+        rcid = str(entry.get("pku_course_id") or "")
+        sha = str(entry.get("sha256") or "")
+        cstate = _cached_pdf_state(rcid, sha)
+        return {
+            "available": bool(entry.get("file") or entry.get("lectures")),
+            "match_status": "matched",
+            "match_type": match_type,
+            "remote_course_id": rcid,
+            "clean_name": entry.get("clean_name") or rcid,
+            "term": entry.get("term") or "",
+            "version": int(entry.get("version") or 0),
+            "sha256": sha,
+            "size_bytes": int(entry.get("size_bytes") or 0),
+            "page_count": int(entry.get("page_count") or 0),
+            "lecture_count": int(entry.get("lecture_count") or 0),
+            "updated_at": entry.get("updated_at") or 0,
+            "lectures": list((entry.get("lectures") or {}).values()),
+            "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(rcid, safe='')}",
+            **cstate,
+        }
+
+    # 1. 人工绑定
+    if cid and cid in bindings:
+        bound_id = bindings[cid]
+        if bound_id in catalog_courses:
+            return _pack(catalog_courses[bound_id], "manual_binding")
+
+    # 2. 精确匹配 pku_course_id
+    if cid and cid in catalog_courses:
+        return _pack(catalog_courses[cid], "exact_id")
+
+    # 3. 归一化课程名/别名候选收集
+    norm_target = _norm_course_name(clean_name)
+    alias_expanded = _norm_course_name(_ALIAS_MAP.get(clean_name.strip(), ""))
+    target_keys = {k for k in (norm_target, alias_expanded) if k}
+    if not target_keys:
+        return {"available": False, "match_status": "none"}
+
+    name_matches: list[dict[str, Any]] = []
+    for entry in catalog_courses.values():
+        names = [str(entry.get("clean_name") or ""), str(entry.get("raw_name") or "")]
+        names.extend(str(a) for a in (entry.get("aliases") or []))
+        entry_keys = set()
+        for nm in names:
+            nk = _norm_course_name(nm)
+            if nk:
+                entry_keys.add(nk)
+            ak = _norm_course_name(_ALIAS_MAP.get(nm.strip(), ""))
+            if ak:
+                entry_keys.add(ak)
+        if target_keys & entry_keys:
+            name_matches.append(entry)
+
+    if not name_matches:
+        return {"available": False, "match_status": "none"}
+
+    norm_t = _norm_term(term)
+    if norm_t:
+        term_hits = [e for e in name_matches if _norm_term(str(e.get("term") or "")) == norm_t]
+        if len(term_hits) == 1:
+            return _pack(term_hits[0], "name_and_term")
+        if len(term_hits) > 1:
+            name_matches = term_hits
+
+    # 学期缺失或同课程名多条：仅候选唯一时自动匹配，否则返回 ambiguous 由用户选择
+    if len(name_matches) == 1:
+        return _pack(name_matches[0], "unique_name")
+
+    return {
+        "available": False,
+        "match_status": "ambiguous",
+        "candidates": [
+            {
+                "remote_course_id": str(e.get("pku_course_id") or ""),
+                "clean_name": str(e.get("clean_name") or ""),
+                "term": str(e.get("term") or ""),
+                "version": int(e.get("version") or 0),
+                "lecture_count": int(e.get("lecture_count") or 0),
+                "updated_at": e.get("updated_at") or 0,
+            }
+            for e in name_matches
+        ],
+    }
+
+
+def _download_with_resume(
+    url: str,
+    target_path: Path,
+    meta_path: Path,
+    *,
+    token: str,
+    expected_sha256: str,
+    timeout: int,
+) -> dict[str, Any]:
+    """支持 ETag 增量检查 + Range 断点续传 + SHA-256 校验后原子替换旧缓存。"""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    cached_sha = ""
+    if meta_path.is_file():
+        try:
+            cached_sha = str(json.loads(meta_path.read_text(encoding="utf-8")).get("sha256") or "")
+        except Exception:
+            cached_sha = ""
+
+    if target_path.is_file() and expected_sha256 and cached_sha == expected_sha256:
+        return {"path": target_path, "sha256": cached_sha, "from_cache": True}
+
+    part_path = target_path.with_suffix(".pdf.part")
+    part_etag_path = target_path.with_suffix(".pdf.part.etag")
+    resume_offset = 0
+    part_etag = ""
+    if part_path.is_file() and part_etag_path.is_file():
+        try:
+            part_etag = part_etag_path.read_text(encoding="utf-8").strip().strip('"')
+        except OSError:
+            part_etag = ""
+        if part_etag and (not expected_sha256 or part_etag == expected_sha256):
+            resume_offset = part_path.stat().st_size
+        else:
+            part_path.unlink(missing_ok=True)
+            part_etag_path.unlink(missing_ok=True)
+
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if cached_sha and target_path.is_file() and not resume_offset:
+        headers["If-None-Match"] = f'"{cached_sha}"'
+    if resume_offset > 0:
+        headers["Range"] = f"bytes={resume_offset}-"
+        if part_etag:
+            headers["If-Range"] = f'"{part_etag}"'
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with _http_open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            remote_etag = (resp.headers.get("ETag") or "").strip().strip('"')
+            remote_sha = (resp.headers.get("X-Content-SHA256") or remote_etag or expected_sha256).strip().strip('"')
+            if status == 206 and resume_offset > 0:
+                mode = "ab"
+            else:
+                mode = "wb"
+                resume_offset = 0
+            if remote_sha:
+                part_etag_path.write_text(remote_sha, encoding="utf-8")
+            with part_path.open(mode) as fh:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and target_path.is_file():
+            return {"path": target_path, "sha256": cached_sha, "from_cache": True}
+        if exc.code == 416:
+            # Range 越界，清理 .part 退回整文件重下一次
+            part_path.unlink(missing_ok=True)
+            part_etag_path.unlink(missing_ok=True)
+            return _download_with_resume(
+                url, target_path, meta_path,
+                token=token, expected_sha256=expected_sha256, timeout=timeout,
+            )
+        if target_path.is_file():
+            return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": f"HTTP {exc.code}"}
+        raise RuntimeError(f"下载云端 PDF 失败（HTTP {exc.code}）") from exc
+    except Exception as exc:
+        # 下载中断：保留 .part 供下次 Range 续传；若有旧版缓存则直接降级返回旧版
+        if target_path.is_file():
+            return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": str(exc)}
+        raise RuntimeError(f"下载云端 PDF 失败：{exc}") from exc
+
+    # 校验魔数 + SHA-256，全部通过后才原子替换旧缓存
+    with part_path.open("rb") as fh:
+        magic = fh.read(5)
+    if magic != b"%PDF-":
+        part_path.unlink(missing_ok=True)
+        part_etag_path.unlink(missing_ok=True)
+        if target_path.is_file():
+            return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": "云端文件不是有效 PDF"}
+        raise RuntimeError("下载的云端文件不是有效的 PDF")
+
+    actual_sha = _sha256_file(part_path)
+    want_sha = (remote_sha or expected_sha256).lower()
+    if want_sha and actual_sha.lower() != want_sha:
+        part_path.unlink(missing_ok=True)
+        part_etag_path.unlink(missing_ok=True)
+        if target_path.is_file():
+            return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": "SHA-256 校验不匹配"}
+        raise RuntimeError(f"云端 PDF SHA-256 校验失败（期望 {want_sha[:12]}，实际 {actual_sha[:12]}）")
+
+    os.replace(part_path, target_path)
+    part_etag_path.unlink(missing_ok=True)
+    _atomic_write_json(meta_path, {"sha256": actual_sha, "updated_at": round(time.time(), 1)})
+    return {"path": target_path, "sha256": actual_sha, "from_cache": False}
+
+
+def pull_course_pdf(
+    cfg: dict[str, Any] | None,
+    remote_course_id: str,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """增量拉取指定云端课程主讲义 PDF 到本地缓存。"""
+    s = cloud_settings(cfg)
+    if not s["enabled"]:
+        raise RuntimeError("未启用云主机同步，请先在设置中配置云主机地址")
+    cat = fetch_catalog(cfg, force=force)
+    entry = (cat.get("courses") or {}).get(remote_course_id) or {}
+    expected_sha = str(entry.get("sha256") or "")
+    cdir = _local_course_cache_dir(remote_course_id)
+    url = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(remote_course_id, safe='')}/pdf"
+    res = _download_with_resume(
+        url,
+        cdir / "course.pdf",
+        cdir / "meta.json",
+        token=_auth_token(s, require_admin=False),
+        expected_sha256="" if force else expected_sha,
+        timeout=max(60, s["timeout"]),
+    )
+    return {
+        "ok": True,
+        "remote_course_id": remote_course_id,
+        "path": str(res["path"]),
+        "sha256": res["sha256"],
+        "from_cache": bool(res.get("from_cache")),
+        "stale_fallback": bool(res.get("stale_fallback")),
+        "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(remote_course_id, safe='')}",
+    }
+
+
+def pull_lecture_pdf(
+    cfg: dict[str, Any] | None,
+    remote_course_id: str,
+    lecture_key: str,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    s = cloud_settings(cfg)
+    if not s["enabled"]:
+        raise RuntimeError("未启用云主机同步")
+    cat = fetch_catalog(cfg, force=force)
+    entry = (cat.get("courses") or {}).get(remote_course_id) or {}
+    lmeta = (entry.get("lectures") or {}).get(_safe_id(lecture_key)) or {}
+    expected_sha = str(lmeta.get("sha256") or "")
+    ldir = _local_course_cache_dir(remote_course_id) / "lectures"
+    safe_lkey = _safe_id(lecture_key)
+    url = (f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(remote_course_id, safe='')}"
+           f"/lectures/{urllib.parse.quote(safe_lkey, safe='')}")
+    res = _download_with_resume(
+        url,
+        ldir / f"{safe_lkey}.pdf",
+        ldir / f"{safe_lkey}.meta.json",
+        token=_auth_token(s, require_admin=False),
+        expected_sha256="" if force else expected_sha,
+        timeout=max(60, s["timeout"]),
+    )
+    return {
+        "ok": True,
+        "remote_course_id": remote_course_id,
+        "lecture_key": safe_lkey,
+        "path": str(res["path"]),
+        "sha256": res["sha256"],
+        "from_cache": bool(res.get("from_cache")),
+        "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(remote_course_id, safe='')}/lectures/{urllib.parse.quote(safe_lkey, safe='')}",
+    }
+
+
+def _put_pdf_file(url: str, pdf_path: Path, *, admin_token: str, extra_headers: dict[str, str], timeout: int) -> dict[str, Any]:
+    data = pdf_path.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    headers = {
+        "Authorization": f"Bearer {admin_token}",
+        "Content-Type": "application/pdf",
+        "Content-Length": str(len(data)),
+        "X-Content-SHA256": sha,
+        **extra_headers,
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
+    try:
+        with _http_open(req, timeout=max(120, timeout)) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")[:300]
+            try:
+                parsed = json.loads(raw)
+                detail = str(parsed.get("error") or raw)
+            except Exception:
+                detail = raw
+        except Exception:
+            pass
+        raise RuntimeError(f"上传失败（HTTP {exc.code}）：{detail}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"无法连接云主机上传 PDF：{exc}") from exc
+
+
+def publish_course(
+    cfg: dict[str, Any] | None,
+    *,
+    pku_course_id: str,
+    clean_name: str,
+    local_course: str = "",
+    raw_name: str = "",
+    term: str = "",
+    aliases: list[str] | None = None,
+    include_lectures: bool | None = None,
+) -> dict[str, Any]:
+    """按课程串行合订整课讲义 PDF 并原子发布到云主机 (0)。"""
+    s = cloud_settings(cfg)
+    if not s["enabled"]:
+        raise RuntimeError("请先在设置中启用并填写云主机地址")
+    if not s["admin_token"]:
+        raise RuntimeError("未填写管理员发布密钥（admin_token），当前为只读客户端")
+
+    # 快速预检云主机连通性（5s 超时，避免云端未启动时长时间卡死）
+    try:
+        health_req = urllib.request.Request(f"{s['base_url']}/api/v1/health", method="GET")
+        with _http_open(health_req, timeout=5) as _hresp:
+            _hresp.read(256)
+    except Exception as exc:
+        raise RuntimeError(
+            f"无法连接云主机 {s['base_url']}（请确认云主机服务已部署并启动，且 8780 端口可达）：{exc}"
+        ) from exc
+
+    cid = (pku_course_id or "").strip()
+    cname = (clean_name or local_course or cid).strip()
+    lcourse = (local_course or cname).strip()
+    if not cid:
+        cid = _safe_id(lcourse)
+
+    do_lectures = s["include_lectures"] if include_lectures is None else bool(include_lectures)
+    lock = _get_publish_lock(cid)
+    with lock:
+        lecs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf")]
+        if not lecs:
+            raise RuntimeError(f"课程「{lcourse}」本地暂无已生成的讲义 PDF")
+
+        # 1. 合订整课讲义 PDF（复用现有 build_course_booklet；若单讲合订失败回退单讲 PDF）
+        def _resolve_lec_pdf(lid: str) -> Path | None:
+            ld = vault.resolve_lecture_dir(lid)
+            if not ld:
+                return None
+            return vault._find_pdf(ld) or vault.find_built_pdf(ld)
+
+        booklet_pdf: Path | None = None
+        page_count = 0
+        try:
+            bk = pdf_tools.build_course_booklet(lcourse)
+            raw_path = str(bk.get("pdf_path") or "").strip()
+            cand = Path(raw_path) if raw_path else pdf_tools.resolve_booklet_file(
+                str(bk.get("id") or bk.get("booklet_id") or ""),
+                str(bk.get("filename") or ""),
+            )
+            if cand and cand.is_file():
+                booklet_pdf = cand
+                page_count = int(bk.get("total_pages") or 0)
+        except Exception:
+            if len(lecs) == 1:
+                booklet_pdf = _resolve_lec_pdf(lecs[0]["id"])
+            else:
+                raise
+        if booklet_pdf is None or not booklet_pdf.is_file():
+            raise RuntimeError("整课合订 PDF 生成失败")
+
+        # 2. 先上传可选单讲 PDF（如已存在且 SHA-256 相同则跳过，增量上传）
+        uploaded_lectures = 0
+        if do_lectures:
+            cur_cat = fetch_catalog(cfg, force=True).get("courses") or {}
+            remote_lecs = (cur_cat.get(cid) or {}).get("lectures") or {}
+            for lec in lecs:
+                lpdf = _resolve_lec_pdf(lec["id"])
+                if not lpdf or not lpdf.is_file():
+                    continue
+                ldir = vault.resolve_lecture_dir(lec["id"])
+                lkey = _safe_id(ldir.name if ldir else lec["id"])
+                lsha = _sha256_file(lpdf)
+                if (remote_lecs.get(lkey) or {}).get("sha256") == lsha:
+                    continue
+                vid_id = ""
+                if ldir and (ldir / "pku_meta.json").is_file():
+                    try:
+                        vid_id = str(json.loads((ldir / "pku_meta.json").read_text(encoding="utf-8")).get("video_id") or "")
+                    except Exception:
+                        pass
+                ldate = vault.extract_date_from_name(ldir.name if ldir else lec.get("title") or "") or ""
+                lurl = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/lectures/{urllib.parse.quote(lkey, safe='')}"
+                _put_pdf_file(
+                    lurl, lpdf, admin_token=s["admin_token"],
+                    extra_headers={
+                        "X-Lecture-Title": urllib.parse.quote(str(lec.get("title") or lkey)),
+                        "X-Lecture-Date": urllib.parse.quote(ldate),
+                        "X-Video-Id": urllib.parse.quote(vid_id),
+                        "X-Course-Name": urllib.parse.quote(cname),
+                        "X-Course-Term": urllib.parse.quote(term),
+                    },
+                    timeout=s["timeout"],
+                )
+                uploaded_lectures += 1
+
+        # 3. 上传整课合订 PDF（作为最终原子提交点）
+        alias_list = list(aliases or [])
+        if lcourse and lcourse != cname and lcourse not in alias_list:
+            alias_list.append(lcourse)
+        url = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/pdf"
+        resp = _put_pdf_file(
+            url,
+            booklet_pdf,
+            admin_token=s["admin_token"],
+            extra_headers={
+                "X-Course-Name": urllib.parse.quote(cname),
+                "X-Course-Raw-Name": urllib.parse.quote(raw_name),
+                "X-Course-Term": urllib.parse.quote(term),
+                "X-Course-Aliases": urllib.parse.quote("|".join(alias_list)),
+                "X-Lecture-Count": str(len(lecs)),
+                "X-Page-Count": str(page_count),
+            },
+            timeout=s["timeout"],
+        )
+        # 刷新目录缓存
+        with _CATALOG_MEM_LOCK:
+            _CATALOG_MEM["ts"] = 0.0
+        entry = resp.get("course") or {}
+        return {
+            "ok": True,
+            "course": entry,
+            "uploaded_lectures": uploaded_lectures,
+            "total_lectures": len(lecs),
+        }

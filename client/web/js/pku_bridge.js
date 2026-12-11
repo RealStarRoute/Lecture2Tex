@@ -761,6 +761,7 @@
       }
       const llm = cfg.llm || {};
       const img = cfg.image_api || {};
+      const ch = cfg.cloud_hub || {};
       const asr = cfg.asr || {};
       body.innerHTML = `
         <div class="l2t-form-grid">
@@ -772,10 +773,33 @@
           <div class="l2t-field full" style="margin-top:6px"><label>手绘图重绘 API Key（可选，留空不修改）</label><input id="fImgKey" type="password" value="${esc(img.api_key || '')}" placeholder="生图 API Key"></div>
           <div class="l2t-field"><label>生图模型</label><input id="fImgModel" value="${esc(img.model || '')}"></div>
           <div class="l2t-field"><label>生图 Base URL</label><input id="fImgBase" value="${esc(img.base_url || '')}"></div>
+          <div class="l2t-field full" style="margin-top:8px;padding-top:8px;border-top:1px solid #e5e7eb">
+            <label style="display:flex;align-items:center;gap:14px;font-weight:600;color:#7f1d1d">
+              <span>☁️ 云端讲义中心（云主机 0）</span>
+              <span style="font-weight:400;color:#374151"><input id="fCloudEn" type="checkbox" ${ch.enabled ? 'checked' : ''} style="width:auto;margin-right:4px">启用</span>
+              <span style="font-weight:400;color:#374151"><input id="fCloudAuto" type="checkbox" ${ch.auto_publish ? 'checked' : ''} style="width:auto;margin-right:4px">新讲次完成后自动发布</span>
+            </label>
+          </div>
+          <div class="l2t-field"><label>云主机地址</label><input id="fCloudUrl" value="${esc(ch.base_url || 'http://10.129.80.196:8780')}" placeholder="http://10.129.80.196:8780"></div>
+          <div class="l2t-field"><label>发布令牌（admin_token，仅上传端填写；留空即可直接拉取）</label><input id="fCloudAdmin" type="password" value="${esc(ch.admin_token || '')}" placeholder="留空即可拉取课件"></div>
+          <div class="l2t-field full"><button type="button" class="l2t-btn" id="l2tTestCloudBtn">☁️ 测试云主机连接</button><span id="l2tCloudTestOut" style="margin-left:8px;font-size:12px;color:#4b5563"></span></div>
           <div class="l2t-field full"><label>本地语音识别术语提示词（可选）</label><input id="fAsrPrompt" value="${esc(asr.prompt || '')}" placeholder="高等代数、域、同构…"></div>
         </div>
         <div id="l2tTestOut" style="margin-top:10px;font-size:12.5px;color:#4b5563"></div>
       `;
+
+      mask.querySelector('#l2tTestCloudBtn').onclick = async () => {
+        const out = mask.querySelector('#l2tCloudTestOut');
+        out.textContent = '测试中…';
+        const res = await api.pku_cloud_test({
+          base_url: mask.querySelector('#fCloudUrl').value.trim(),
+          admin_token: mask.querySelector('#fCloudAdmin').value.trim(),
+        });
+        const rm = { admin: '管理员（可发布+拉取）', read: '只读（可拉取）', none: '未授权' };
+        out.textContent = res?.ok
+          ? `✅ 正常 · ${rm[res.role] || res.role} · 云端 ${res.courses_count || 0} 门课`
+          : `❌ ${res?.error || '连接失败'}`;
+      };
 
       mask.querySelector('#l2tSetSave').onclick = async () => {
         const btn = mask.querySelector('#l2tSetSave');
@@ -792,6 +816,12 @@
             api_key: mask.querySelector('#fImgKey').value,
             model: mask.querySelector('#fImgModel').value.trim(),
             base_url: mask.querySelector('#fImgBase').value.trim(),
+          },
+          cloud_hub: {
+            enabled: mask.querySelector('#fCloudEn').checked,
+            auto_publish: mask.querySelector('#fCloudAuto').checked,
+            base_url: mask.querySelector('#fCloudUrl').value.trim(),
+            admin_token: mask.querySelector('#fCloudAdmin').value,
           },
           asr: { prompt: mask.querySelector('#fAsrPrompt').value.trim() },
         });
@@ -1187,6 +1217,16 @@
       const mats = view.materials || [];
       const vids = view.videos || [];
       const extras = view.extra_local_lectures || [];
+      const cn = view.cloud_note || {};
+      const chub = view.cloud_hub || {};
+      const cloudBtnHtml = cn.available
+        ? `<a class="l2t-btn primary" href="${LOCAL_BASE}${esc(cn.pdf_url)}" target="_blank" title="云端整课讲义 v${cn.version || 1}${cn.lecture_count ? ` · ${cn.lecture_count} 讲` : ''}${cn.update_available ? '（有新版）' : ''}">☁️ ${cn.update_available ? '更新并打开云端讲义' : `云端讲义 PDF (v${cn.version || 1})`}</a>`
+        : (cn.match_status === 'ambiguous' && (cn.candidates || []).length
+          ? `<button type="button" class="l2t-btn" data-cloud-choose="1">☁️ 选择匹配的云端课程 (${cn.candidates.length})</button>`
+          : '');
+      const cloudPubHtml = (chub.can_publish && st.generated_count > 0)
+        ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(localCid)}" data-cloud-name="${esc(view.clean_name || localCid)}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}">☁️ 合订并发布到云端</button>`
+        : '';
 
       panel.innerHTML = `
         <section class="l2t-card">
@@ -1196,6 +1236,8 @@
               <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 已生成讲义 ${st.generated_count || 0} 份 · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
             </div>
             <div class="l2t-actions">
+              ${cloudBtnHtml}
+              ${cloudPubHtml}
               ${st.generated_count > 0 ? `<button type="button" class="l2t-btn primary" data-bk-course="${esc(localCid)}">📘 整课合订本 PDF</button>` : ''}
               <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}">📑 一页 A4 速查卡</a>
               <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/exam-map?course=${encodeURIComponent(localCid)}">🔥 真题热力图</a>
@@ -1299,6 +1341,63 @@
           location.href = pageHref;
         } else if (origContainer) {
           origContainer.style.display = origContainer.style.display === 'none' ? '' : 'none';
+        }
+        return;
+      }
+      const pubBtn = e.target.closest('[data-cloud-publish]');
+      if (pubBtn) {
+        e.preventDefault(); e.stopPropagation();
+        const origTxt = pubBtn.textContent;
+        pubBtn.disabled = true; pubBtn.textContent = '☁️ 合订上传中…';
+        try {
+          const res = await api.pku_cloud_publish({
+            pku_course_id: pubBtn.dataset.cloudPublish || cid,
+            local_course: pubBtn.dataset.cloudLocal || '',
+            clean_name: pubBtn.dataset.cloudName || '',
+            raw_name: pubBtn.dataset.cloudRaw || '',
+            term: pubBtn.dataset.cloudTerm || '',
+          });
+          if (res && res.ok) {
+            const ver = res.course?.version || 1;
+            showToast(`已发布到云主机（v${ver}，共 ${res.total_lectures || 0} 讲）`);
+            await refreshPanel();
+          } else {
+            showToast('发布失败：' + (res?.error || '未知错误'));
+          }
+        } catch (err) {
+          showToast('发布失败：' + (err?.message || err));
+        } finally {
+          pubBtn.disabled = false; pubBtn.textContent = origTxt;
+        }
+        return;
+      }
+      const chooseBtn = e.target.closest('[data-cloud-choose]');
+      if (chooseBtn) {
+        e.preventDefault(); e.stopPropagation();
+        const cands = (panelState.view?.cloud_note?.candidates) || [];
+        const mask = document.getElementById('l2tFloatModalMask');
+        if (mask && cands.length) {
+          mask.classList.add('open');
+          mask.innerHTML = `<div class="l2t-modal" style="max-width:520px">
+            <div class="l2t-modal-head"><h3>☁️ 选择对应的云端课程讲义</h3><button type="button" class="l2t-btn" id="l2tCloudBindClose">✕</button></div>
+            <div class="l2t-modal-body" style="display:flex;flex-direction:column;gap:8px">
+              <div class="l2t-sub">云主机上存在多门同名课程，请选择要绑定到当前课程的版本：</div>
+              ${cands.map(item => `<button type="button" class="l2t-btn" style="justify-content:space-between;text-align:left" data-bind-rcid="${esc(item.remote_course_id)}">
+                <span><strong>${esc(item.clean_name)}</strong>${item.term ? ` · ${esc(item.term)}` : ''}</span>
+                <span style="color:#6b7280;font-size:12px">v${item.version || 1} · ${item.lecture_count || 0} 讲</span>
+              </button>`).join('')}
+            </div>
+          </div>`;
+          mask.querySelector('#l2tCloudBindClose').onclick = () => { mask.classList.remove('open'); mask.innerHTML = ''; };
+          mask.querySelectorAll('[data-bind-rcid]').forEach(b => {
+            b.onclick = async () => {
+              const rcid = b.dataset.bindRcid;
+              const r = await api.pku_cloud_bind(cid, rcid);
+              mask.classList.remove('open'); mask.innerHTML = '';
+              if (r && r.ok) { showToast('已绑定云端课程'); await refreshPanel(); }
+              else showToast('绑定失败：' + (r?.error || '未知错误'));
+            };
+          });
         }
         return;
       }
@@ -1730,11 +1829,14 @@
         const list = buckets.get(cat) || [];
         const isCollapsed = state.collapsed.has(cat);
         const canDel = !defaults.has(cat);
+        const cloudNotes = (state.layout && state.layout.cloud_notes) || {};
         const cardsHtml = list.length ? list.map(c => {
           const rp = replays[c.pku_course_id];
           const hasReplay = Boolean(rp && rp.has_replay);
           const vc = rp ? Number(rp.video_count || 0) : 0;
           const replayHref = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(c.pku_course_id)}&mode=view`;
+          const cn = cloudNotes[c.pku_course_id];
+          const cloudHref = cn && cn.available ? `${LOCAL_BASE}${cn.pdf_url}` : '';
           return `<div class="l2t-home-course" draggable="true" data-home-cid="${esc(c.pku_course_id)}">
             <div class="l2t-home-course-main">
               <span class="l2t-drag-grip" title="按住拖拽到其他分类">⋮⋮</span>
@@ -1743,7 +1845,10 @@
                 ${c.teacher ? `<div class="l2t-home-course-sub">${esc(c.teacher)}</div>` : ''}
               </div>
             </div>
-            ${hasReplay ? `<a class="l2t-replay-btn" href="${esc(replayHref)}" title="直达记学增强版课堂实录${vc ? `（共 ${vc} 讲）` : ''}">▶ 回放，启动！</a>` : ''}
+            <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+              ${cloudHref ? `<a class="l2t-home-btn primary" href="${esc(cloudHref)}" target="_blank" title="打开云主机讲义 PDF（v${cn.version || 1}${cn.update_available ? '，有新版' : ''}）">☁️ 讲义${cn.update_available ? '·新' : ''}</a>` : ''}
+              ${hasReplay ? `<a class="l2t-replay-btn" href="${esc(replayHref)}" title="直达记学增强版课堂实录${vc ? `（共 ${vc} 讲）` : ''}">▶ 回放，启动！</a>` : ''}
+            </div>
           </div>`;
         }).join('') : `<div class="l2t-cat-empty">暂无课程，可将课程卡片拖到此处</div>`;
 

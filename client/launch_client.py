@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -80,22 +81,57 @@ def _local_session():
     return _LOCAL_HTTP if _LOCAL_HTTP else None
 
 
+def _extract_http_error(resp_or_exc) -> str:
+    try:
+        if hasattr(resp_or_exc, "json"):
+            data = resp_or_exc.json()
+            if isinstance(data, dict) and data.get("error"):
+                return str(data["error"])
+    except Exception:
+        pass
+    try:
+        if hasattr(resp_or_exc, "read"):
+            raw = resp_or_exc.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("error"):
+                return str(data["error"])
+            if raw.strip():
+                return raw.strip()[:240]
+    except Exception:
+        pass
+    return ""
+
+
 def _get_local_json(base: str, path: str, timeout: float = 20) -> dict:
     sess = _local_session()
     if sess is not None:
         r = sess.get(base + path, headers={"Origin": base}, timeout=timeout)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            msg = _extract_http_error(r)
+            if msg:
+                raise RuntimeError(msg)
+            r.raise_for_status()
         return r.json()
     req = Request(base + path, method="GET", headers={"Origin": base})
-    with OPENER.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8") or "{}")
+    try:
+        with OPENER.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        msg = _extract_http_error(exc)
+        if msg:
+            raise RuntimeError(msg) from exc
+        raise
 
 
 def _post_local_json(base: str, path: str, payload: dict, timeout: float = 20) -> dict:
     sess = _local_session()
     if sess is not None:
         r = sess.post(base + path, json=payload, headers={"Origin": base}, timeout=timeout)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            msg = _extract_http_error(r)
+            if msg:
+                raise RuntimeError(msg)
+            r.raise_for_status()
         return r.json()
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = Request(
@@ -104,8 +140,14 @@ def _post_local_json(base: str, path: str, payload: dict, timeout: float = 20) -
         method="POST",
         headers={"Content-Type": "application/json", "Origin": base},
     )
-    with OPENER.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8") or "{}")
+    try:
+        with OPENER.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        msg = _extract_http_error(exc)
+        if msg:
+            raise RuntimeError(msg) from exc
+        raise
 
 
 def _load_pku_scripts(base: str) -> tuple[str, str]:
@@ -385,6 +427,33 @@ class DesktopActions:
     def pku_test_llm(self):
         try:
             return _post_local_json(self._base, "/api/test-llm", {}, timeout=60)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_cloud_test(self, payload=None):
+        try:
+            return _post_local_json(self._base, "/api/cloud/test", payload or {}, timeout=20)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_cloud_publish(self, payload):
+        try:
+            return _post_local_json(self._base, "/api/cloud/publish", payload or {}, timeout=300)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_cloud_pull(self, payload):
+        try:
+            return _post_local_json(self._base, "/api/cloud/pull", payload or {}, timeout=180)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pku_cloud_bind(self, pku_course_id, remote_course_id):
+        try:
+            return _post_local_json(self._base, "/api/cloud/bind", {
+                "pku_course_id": pku_course_id,
+                "remote_course_id": remote_course_id,
+            }, timeout=15)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

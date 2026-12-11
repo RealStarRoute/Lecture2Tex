@@ -2,10 +2,11 @@
 """WebUI REST API 领域路由分发器。"""
 from __future__ import annotations
 
-from app.routes import jobs_routes, pku_routes, system_routes, tools_routes, vault_routes
+from app.routes import cloud_routes, jobs_routes, pku_routes, system_routes, tools_routes, vault_routes
 
 DOMAIN_ROUTERS = (
     system_routes.dispatch,
+    cloud_routes.dispatch,
     pku_routes.dispatch,
     tools_routes.dispatch,
     vault_routes.dispatch,
