@@ -97,6 +97,33 @@ class CloudSyncClientTest(unittest.TestCase):
             self.assertEqual(m5["match_type"], "manual_binding")
             self.assertEqual(m5["remote_course_id"], "_102_1")
 
+            # 6. 严格按老师/班匹配：不同老师的平行班绝不自动跨班匹配
+            courses_with_teacher = {
+                "_100724_1": {
+                    "pku_course_id": "_100724_1",
+                    "clean_name": "高等代数（I）",
+                    "term": "2026-2027-1",
+                    "teacher": "王立中",
+                    "version": 1,
+                    "file": "course.v1.pdf",
+                }
+            }
+            mt_same = cloud_sync.match_course(
+                "_999999_1", "高等代数（I）", courses_with_teacher,
+                term="2026-2027-1", teacher="王立中",
+            )
+            self.assertEqual(mt_same["match_status"], "matched")
+            self.assertEqual(mt_same["match_type"], "name_and_teacher")
+
+            mt_diff = cloud_sync.match_course(
+                "_100725_1", "高等代数（I）", courses_with_teacher,
+                term="2026-2027-1", teacher="张老师",
+            )
+            self.assertEqual(mt_diff["match_status"], "ambiguous")
+            self.assertEqual(mt_diff["reason"], "different_teacher")
+            self.assertFalse(mt_diff["available"])
+            self.assertEqual(mt_diff["candidates"][0]["teacher"], "王立中")
+
     def test_range_resume_incremental_update_and_offline_fallback(self):
         with patch.object(cloud_sync, "cache_root", return_value=self.cache_dir):
             # 生产端上传 v1

@@ -416,7 +416,9 @@ def start_stream_download_and_enqueue(
             return dict(prev)
 
     rec = pku_sync.load_course_record(pku_course_id)
-    course_name = pku_sync.clean_course_name(rec.get("clean_name") or rec.get("raw_name") or pku_course_id)
+    base_clean = pku_sync.clean_course_name(rec.get("clean_name") or rec.get("raw_name") or pku_course_id)
+    course_teacher = pku_sync.extract_course_teacher(rec) or pku_sync.clean_teacher_name(teacher)
+    course_name = pku_sync.format_local_course_name(base_clean, course_teacher)
     ldir, lec_tag = _allocate_lecture_dir(course_name, video_id, date=date, title=title)
     video_path = ldir / f"{lec_tag}.mp4"
     vault_lid = f"{course_name}__{lec_tag}"

@@ -75,21 +75,23 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             idx_courses = (syncmod.load_index().get("courses") or {})
             for cid, meta in idx_courses.items():
                 cn = syncmod.clean_course_name(str(meta.get("clean_name") or meta.get("raw_name") or ""))
-                if not cn:
+                teacher = syncmod.clean_teacher_name(str(meta.get("teacher") or ""))
+                lc = str(meta.get("local_course") or "").strip() or syncmod.format_local_course_name(cn, teacher)
+                if not lc:
                     continue
-                if cn in by_name:
-                    by_name[cn]["from_pku"] = True
-                    by_name[cn]["pku_course_id"] = cid
+                if lc in by_name:
+                    by_name[lc]["from_pku"] = True
+                    by_name[lc]["pku_course_id"] = cid
                 else:
                     entry = {
-                        "name": cn,
-                        "label": cn,
+                        "name": lc,
+                        "label": lc,
                         "lecture_count": 0,
                         "next_no": 1,
                         "from_pku": True,
                         "pku_course_id": cid,
                     }
-                    by_name[cn] = entry
+                    by_name[lc] = entry
                     local_courses.append(entry)
         except Exception:
             pass

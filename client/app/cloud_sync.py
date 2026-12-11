@@ -272,17 +272,66 @@ def _cached_pdf_state(remote_course_id: str, remote_sha256: str) -> dict[str, An
     }
 
 
+def _cached_lecture_state(remote_course_id: str, lecture_key: str, remote_sha256: str) -> dict[str, Any]:
+    safe_lkey = _safe_id(lecture_key)
+    ldir = _local_course_cache_dir(remote_course_id) / "lectures"
+    pdf_p = ldir / f"{safe_lkey}.pdf"
+    meta_p = ldir / f"{safe_lkey}.meta.json"
+    cached_sha = ""
+    if meta_p.is_file():
+        try:
+            cached_sha = str(json.loads(meta_p.read_text(encoding="utf-8")).get("sha256") or "")
+        except Exception:
+            cached_sha = ""
+    has_pdf = pdf_p.is_file() and pdf_p.stat().st_size > 0
+    return {
+        "cached": has_pdf,
+        "up_to_date": bool(has_pdf and remote_sha256 and cached_sha == remote_sha256),
+        "local_path": str(pdf_p) if has_pdf else "",
+    }
+
+
+def _pack_lecture_list(remote_course_id: str, lectures_map: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for raw_k, lm in (lectures_map or {}).items():
+        if not isinstance(lm, dict):
+            continue
+        lkey = str(lm.get("lecture_key") or raw_k or "").strip()
+        if not lkey:
+            continue
+        sha = str(lm.get("sha256") or "")
+        size_b = int(lm.get("size_bytes") or 0)
+        lstate = _cached_lecture_state(remote_course_id, lkey, sha)
+        out.append({
+            **lm,
+            "remote_course_id": remote_course_id,
+            "lecture_key": lkey,
+            "size_kb": max(1, round(size_b / 1024)) if size_b else 0,
+            "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(remote_course_id, safe='')}/lectures/{urllib.parse.quote(_safe_id(lkey), safe='')}",
+            **lstate,
+        })
+    return out
+
+
+def _norm_teacher(t: str) -> str:
+    s = (t or "").strip()
+    return s.rstrip("等").strip()
+
+
 def match_course(
     pku_course_id: str,
     clean_name: str,
     catalog_courses: dict[str, dict[str, Any]],
     *,
     term: str = "",
+    teacher: str = "",
 ) -> dict[str, Any]:
     """按严格规则匹配云端课程：
     1. 人工绑定优先；
-    2. 精确匹配 pku_course_id；
-    3. 归一化课程名/别名 + term；term 缺失时仅候选唯一才自动匹配，同名多条返回 ambiguous。
+    2. 精确匹配 pku_course_id（同班精确命中）；
+    3. 归一化课程名/别名 + term + 任课老师严格匹配；
+       - 不同老师/平行班绝不自动跨班匹配，返回 ambiguous（reason=different_teacher）由用户主动选择；
+       - 无老师信息时，仅候选唯一且无老师冲突才自动匹配，否则返回 ambiguous。
     """
     cid = (pku_course_id or "").strip()
     bindings = load_bindings()
@@ -298,15 +347,35 @@ def match_course(
             "remote_course_id": rcid,
             "clean_name": entry.get("clean_name") or rcid,
             "term": entry.get("term") or "",
+            "teacher": entry.get("teacher") or "",
             "version": int(entry.get("version") or 0),
             "sha256": sha,
             "size_bytes": int(entry.get("size_bytes") or 0),
             "page_count": int(entry.get("page_count") or 0),
             "lecture_count": int(entry.get("lecture_count") or 0),
             "updated_at": entry.get("updated_at") or 0,
-            "lectures": list((entry.get("lectures") or {}).values()),
+            "lectures": _pack_lecture_list(rcid, entry.get("lectures") or {}),
             "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(rcid, safe='')}",
             **cstate,
+        }
+
+    def _ambiguous(entries: list[dict[str, Any]], reason: str = "multiple") -> dict[str, Any]:
+        return {
+            "available": False,
+            "match_status": "ambiguous",
+            "reason": reason,
+            "candidates": [
+                {
+                    "remote_course_id": str(e.get("pku_course_id") or ""),
+                    "clean_name": str(e.get("clean_name") or ""),
+                    "term": str(e.get("term") or ""),
+                    "teacher": str(e.get("teacher") or ""),
+                    "version": int(e.get("version") or 0),
+                    "lecture_count": int(e.get("lecture_count") or 0),
+                    "updated_at": e.get("updated_at") or 0,
+                }
+                for e in entries
+            ],
         }
 
     # 1. 人工绑定
@@ -315,7 +384,7 @@ def match_course(
         if bound_id in catalog_courses:
             return _pack(catalog_courses[bound_id], "manual_binding")
 
-    # 2. 精确匹配 pku_course_id
+    # 2. 精确匹配 pku_course_id（同班）
     if cid and cid in catalog_courses:
         return _pack(catalog_courses[cid], "exact_id")
 
@@ -347,30 +416,31 @@ def match_course(
     norm_t = _norm_term(term)
     if norm_t:
         term_hits = [e for e in name_matches if _norm_term(str(e.get("term") or "")) == norm_t]
-        if len(term_hits) == 1:
-            return _pack(term_hits[0], "name_and_term")
-        if len(term_hits) > 1:
+        if term_hits:
             name_matches = term_hits
 
-    # 学期缺失或同课程名多条：仅候选唯一时自动匹配，否则返回 ambiguous 由用户选择
-    if len(name_matches) == 1:
-        return _pack(name_matches[0], "unique_name")
+    # 4. 严格按任课老师过滤：绝不自动跨班匹配不同老师的平行班
+    local_teacher = _norm_teacher(teacher)
+    if local_teacher:
+        teacher_hits = [
+            e for e in name_matches
+            if _norm_teacher(str(e.get("teacher") or "")) == local_teacher
+        ]
+        if len(teacher_hits) == 1:
+            return _pack(teacher_hits[0], "name_and_teacher")
+        if len(teacher_hits) > 1:
+            return _ambiguous(teacher_hits, reason="multiple")
+        # 云端仅有其他老师的平行班：不自动匹配，返回候选供用户主动选择
+        return _ambiguous(name_matches, reason="different_teacher")
 
-    return {
-        "available": False,
-        "match_status": "ambiguous",
-        "candidates": [
-            {
-                "remote_course_id": str(e.get("pku_course_id") or ""),
-                "clean_name": str(e.get("clean_name") or ""),
-                "term": str(e.get("term") or ""),
-                "version": int(e.get("version") or 0),
-                "lecture_count": int(e.get("lecture_count") or 0),
-                "updated_at": e.get("updated_at") or 0,
-            }
-            for e in name_matches
-        ],
-    }
+    # 本地课程无老师信息时：仅当唯一候选且云端也无冲突老师标识才自动匹配
+    if len(name_matches) == 1:
+        only = name_matches[0]
+        if _norm_teacher(str(only.get("teacher") or "")):
+            return _ambiguous(name_matches, reason="different_teacher")
+        return _pack(only, "name_and_term" if norm_t else "unique_name")
+
+    return _ambiguous(name_matches, reason="multiple")
 
 
 def _download_with_resume(
@@ -490,8 +560,9 @@ def pull_course_pdf(
     remote_course_id: str,
     *,
     force: bool = False,
+    include_lectures: bool = True,
 ) -> dict[str, Any]:
-    """增量拉取指定云端课程主讲义 PDF 到本地缓存。"""
+    """增量拉取指定云端课程主讲义 PDF，默认同时增量同步该课程下所有云端单讲 PDF 到本地缓存。"""
     s = cloud_settings(cfg)
     if not s["enabled"]:
         raise RuntimeError("未启用云主机同步，请先在设置中配置云主机地址")
@@ -508,6 +579,23 @@ def pull_course_pdf(
         expected_sha256="" if force else expected_sha,
         timeout=max(60, s["timeout"]),
     )
+    synced_lectures = 0
+    cached_lectures = 0
+    lecture_errors: list[str] = []
+    if include_lectures:
+        lectures_map = entry.get("lectures") or {}
+        for raw_k, lm in lectures_map.items():
+            lkey = str((lm or {}).get("lecture_key") or raw_k or "").strip()
+            if not lkey:
+                continue
+            try:
+                lr = pull_lecture_pdf(cfg, remote_course_id, lkey, force=force, catalog=cat)
+                if lr.get("from_cache"):
+                    cached_lectures += 1
+                else:
+                    synced_lectures += 1
+            except Exception as exc:
+                lecture_errors.append(f"{lkey}: {exc}")
     return {
         "ok": True,
         "remote_course_id": remote_course_id,
@@ -515,6 +603,10 @@ def pull_course_pdf(
         "sha256": res["sha256"],
         "from_cache": bool(res.get("from_cache")),
         "stale_fallback": bool(res.get("stale_fallback")),
+        "synced_lectures": synced_lectures,
+        "cached_lectures": cached_lectures,
+        "total_lectures": len(entry.get("lectures") or {}),
+        "lecture_errors": lecture_errors,
         "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(remote_course_id, safe='')}",
     }
 
@@ -525,11 +617,12 @@ def pull_lecture_pdf(
     lecture_key: str,
     *,
     force: bool = False,
+    catalog: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     s = cloud_settings(cfg)
     if not s["enabled"]:
         raise RuntimeError("未启用云主机同步")
-    cat = fetch_catalog(cfg, force=force)
+    cat = catalog if catalog is not None else fetch_catalog(cfg, force=force)
     entry = (cat.get("courses") or {}).get(remote_course_id) or {}
     lmeta = (entry.get("lectures") or {}).get(_safe_id(lecture_key)) or {}
     expected_sha = str(lmeta.get("sha256") or "")
@@ -594,6 +687,7 @@ def publish_course(
     local_course: str = "",
     raw_name: str = "",
     term: str = "",
+    teacher: str = "",
     aliases: list[str] | None = None,
     include_lectures: bool | None = None,
 ) -> dict[str, Any]:
@@ -706,6 +800,7 @@ def publish_course(
                 "X-Course-Name": urllib.parse.quote(cname),
                 "X-Course-Raw-Name": urllib.parse.quote(raw_name),
                 "X-Course-Term": urllib.parse.quote(term),
+                "X-Course-Teacher": urllib.parse.quote(teacher),
                 "X-Course-Aliases": urllib.parse.quote("|".join(alias_list)),
                 "X-Lecture-Count": str(len(lecs)),
                 "X-Page-Count": str(page_count),

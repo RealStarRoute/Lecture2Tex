@@ -1180,6 +1180,29 @@
           progHtml = `<div class="l2t-alerts" style="color:#b91c1c">⚠ ${esc(err.slice(0, 140))}</div>`;
         }
       }
+      const cl = v.cloud_lecture;
+      if (cl && cl.pdf_url && !busy) {
+        const clBadge = cl.size_kb ? `☁️ 云端 PDF ${cl.size_kb}KB` : '☁️ 云端讲义';
+        return `<article class="l2t-lec">
+          <div class="l2t-lec-top">
+            <div>
+              <div class="l2t-lec-title">${esc(v.title)}</div>
+              ${sub ? `<div class="l2t-sub">${esc(sub)}</div>` : ''}
+            </div>
+            <div class="l2t-badges"><span class="l2t-badge ok">${clBadge}</span></div>
+          </div>
+          <div class="l2t-lec-btns">
+            <a class="l2t-btn primary" href="${LOCAL_BASE}${esc(cl.pdf_url)}" target="_blank" title="从云主机同步并打开本讲讲义 PDF（v${cl.version || 1}）">☁️ 打开云端讲义</a>
+            <button type="button" class="l2t-btn"
+              data-gen-vid="${esc(v.video_id)}" data-gen-title="${esc(v.title)}"
+              data-gen-date="${esc(v.date)}" data-gen-teacher="${esc(v.teacher)}"
+              data-gen-play="${esc(v.play_url)}">
+              🎬 本地生成
+            </button>
+            ${v.play_url ? `<a class="l2t-btn" href="${esc(v.play_url)}">▶ 观看原视频</a>` : ''}
+          </div>
+        </article>`;
+      }
       return `<article class="l2t-lec">
         <div class="l2t-lec-top">
           <div>
@@ -1219,13 +1242,14 @@
       const extras = view.extra_local_lectures || [];
       const cn = view.cloud_note || {};
       const chub = view.cloud_hub || {};
+      const cnTeacher = cn.teacher ? ` · ${cn.teacher}` : '';
       const cloudBtnHtml = cn.available
-        ? `<a class="l2t-btn primary" href="${LOCAL_BASE}${esc(cn.pdf_url)}" target="_blank" title="云端整课讲义 v${cn.version || 1}${cn.lecture_count ? ` · ${cn.lecture_count} 讲` : ''}${cn.update_available ? '（有新版）' : ''}">☁️ ${cn.update_available ? '更新并打开云端讲义' : `云端讲义 PDF (v${cn.version || 1})`}</a>`
+        ? `<a class="l2t-btn primary" href="${LOCAL_BASE}${esc(cn.pdf_url)}" target="_blank" title="云端整课讲义 v${cn.version || 1}${cnTeacher}${cn.lecture_count ? ` · ${cn.lecture_count} 讲` : ''}${cn.update_available ? '（有新版）' : ''}">☁️ ${cn.update_available ? '更新并打开云端讲义' : `云端讲义 PDF (v${cn.version || 1}${cnTeacher})`}</a>`
         : (cn.match_status === 'ambiguous' && (cn.candidates || []).length
-          ? `<button type="button" class="l2t-btn" data-cloud-choose="1">☁️ 选择匹配的云端课程 (${cn.candidates.length})</button>`
+          ? `<button type="button" class="l2t-btn" data-cloud-choose="1">☁️ ${cn.reason === 'different_teacher' ? '其他班云端讲义' : '选择匹配的云端课程'} (${cn.candidates.length})</button>`
           : '');
       const cloudPubHtml = (chub.can_publish && st.generated_count > 0)
-        ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(view.local_course || view.clean_name || '')}" data-cloud-name="${esc(view.clean_name || view.local_course || '')}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}">☁️ 合订并发布到云端</button>`
+        ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(view.local_course || view.clean_name || '')}" data-cloud-name="${esc(view.clean_name || view.local_course || '')}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}" data-cloud-teacher="${esc(view.teacher || '')}">☁️ 合订并发布到云端</button>`
         : '';
 
       panel.innerHTML = `
@@ -1233,7 +1257,7 @@
           <div class="l2t-head">
             <div>
               <h2>${esc(view.clean_name || view.raw_name || cid)}</h2>
-              <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 已生成讲义 ${st.generated_count || 0} 份 · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
+              <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 已生成讲义 ${st.generated_count || 0} 份${cn.available ? ` · 云端已同步 ${cn.lecture_count || (cn.lectures || []).length || 0} 讲` : ''} · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
             </div>
             <div class="l2t-actions">
               ${cloudBtnHtml}
@@ -1365,6 +1389,7 @@
             clean_name: pubBtn.dataset.cloudName || '',
             raw_name: pubBtn.dataset.cloudRaw || '',
             term: pubBtn.dataset.cloudTerm || '',
+            teacher: pubBtn.dataset.cloudTeacher || '',
           });
           if (res && res.ok) {
             const ver = res.course?.version || 1;
@@ -1392,7 +1417,7 @@
             <div class="l2t-modal-body" style="display:flex;flex-direction:column;gap:8px">
               <div class="l2t-sub">云主机上存在多门同名课程，请选择要绑定到当前课程的版本：</div>
               ${cands.map(item => `<button type="button" class="l2t-btn" style="justify-content:space-between;text-align:left" data-bind-rcid="${esc(item.remote_course_id)}">
-                <span><strong>${esc(item.clean_name)}</strong>${item.term ? ` · ${esc(item.term)}` : ''}</span>
+                <span><strong>${esc(item.clean_name)}</strong>${item.teacher ? ` · ${esc(item.teacher)}` : ''}${item.term ? ` · ${esc(item.term)}` : ''}</span>
                 <span style="color:#6b7280;font-size:12px">v${item.version || 1} · ${item.lecture_count || 0} 讲</span>
               </button>`).join('')}
             </div>

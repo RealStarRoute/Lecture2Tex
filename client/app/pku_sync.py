@@ -50,6 +50,46 @@ _COURSE_ALIASES = {
 _SUBCOURSE_MARKERS = ("习题", "上机", "实习", "实验课")
 
 
+def clean_teacher_name(raw_teacher: str) -> str:
+    """清洗教师姓名用于目录后缀与展示（去掉非法路径字符与多余空白）。"""
+    s = str(raw_teacher or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r'[\\/:*?"<>|]+', "", s)
+    s = re.sub(r"\s+", " ", s).strip(" .-_")
+    return s
+
+
+def extract_course_teacher(rec: dict[str, Any]) -> str:
+    """从课程记录或其视频列表中提取主讲教师名（多位老师时取主讲并加「等」）。"""
+    explicit = clean_teacher_name(str(rec.get("teacher") or ""))
+    counts: dict[str, int] = {}
+    for v in (rec.get("videos") or []):
+        if not isinstance(v, dict):
+            continue
+        t = clean_teacher_name(str(v.get("teacher") or ""))
+        if t:
+            counts[t] = counts.get(t, 0) + 1
+    if counts:
+        # 按出现次数降序、姓名升序确定主讲
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if len(ordered) == 1:
+            return ordered[0][0]
+        return f"{ordered[0][0]}等"
+    return explicit
+
+
+def format_local_course_name(clean_name: str, teacher: str = "") -> str:
+    """生成带任课老师的本地标准课程目录名：<课程名>-<老师>（无老师信息时保持 <课程名>）。"""
+    cn = clean_course_name(clean_name)
+    t = clean_teacher_name(teacher)
+    if not t:
+        return cn
+    if cn.endswith(f"-{t}"):
+        return cn
+    return f"{cn}-{t}"
+
+
 def _norm_course_key(name: str) -> str:
     """用于比较课程名（忽略空格、全半角括号与罗马数字 I/Ⅰ 差异，但保留「习题/上机」等区分词）。"""
     s = (name or "").strip()
@@ -109,48 +149,68 @@ def infer_course_from_text(
     if not raw:
         return None
     courses_map = pku_courses if pku_courses is not None else (load_index().get("courses") or {})
-    # 整理教学网已同步课程（去重 clean_name，按长度降序优先匹配更具体课名如「习题」）
-    pku_list: list[tuple[str, str]] = []
-    seen_clean: set[str] = set()
+    # 整理教学网已同步课程（保留不同老师的平行班，按标准名长度降序优先匹配更具体课名如「习题」）
+    pku_list: list[tuple[str, str, str, str]] = []  # (cid, clean_name, teacher, local_course)
+    seen_key: set[tuple[str, str]] = set()
     for cid, meta in courses_map.items():
         cn = clean_course_name(str(meta.get("clean_name") or meta.get("raw_name") or ""))
-        if cn and cn not in seen_clean:
-            seen_clean.add(cn)
-            pku_list.append((cid, cn))
-    pku_list.sort(key=lambda pair: len(pair[1]), reverse=True)
+        teacher = clean_teacher_name(str(meta.get("teacher") or ""))
+        lc = str(meta.get("local_course") or "").strip() or format_local_course_name(cn, teacher)
+        if cn and (cn, teacher) not in seen_key:
+            seen_key.add((cn, teacher))
+            pku_list.append((cid, cn, teacher, lc))
+    pku_list.sort(key=lambda item: (len(item[1]), len(item[2])), reverse=True)
 
-    def _align_to_pku(candidate: str) -> tuple[str, str]:
+    def _align_to_pku(candidate: str, file_teacher: str = "") -> tuple[str, str, str]:
         cleaned = clean_course_name(candidate)
+        ft = clean_teacher_name(file_teacher)
         if not cleaned:
-            return "", ""
-        # 1. 精确同名
-        for cid, cn in pku_list:
-            if cn == cleaned:
-                return cid, cn
+            return "", "", ""
+        # 1. 精确同名（若提供老师名，优先匹配老师一致的平行班）
+        exact_hits = [item for item in pku_list if item[1] == cleaned]
+        if exact_hits:
+            if ft:
+                for cid, cn, t, lc in exact_hits:
+                    if t and (t == ft or t.rstrip("等") == ft):
+                        return cid, cn, format_local_course_name(cn, t)
+                # 教学网同步记录暂无该老师班，但课程名标准，按 <标准名>-<文件老师> 建目录
+                return "", cleaned, format_local_course_name(cleaned, ft)
+            if len(exact_hits) == 1:
+                cid, cn, t, lc = exact_hits[0]
+                return cid, cn, lc
         # 2. 归一化同名（解决全/半角括号、`高等代数 Ⅰ` vs `高等代数（I）`）
         nk = _norm_course_key(cleaned)
         cand_sub = _has_subcourse_marker(cleaned)
-        hits = [
-            (cid, cn) for cid, cn in pku_list
-            if _norm_course_key(cn) == nk and _has_subcourse_marker(cn) == cand_sub
+        norm_hits = [
+            item for item in pku_list
+            if _norm_course_key(item[1]) == nk and _has_subcourse_marker(item[1]) == cand_sub
         ]
-        if len(hits) == 1:
-            return hits[0]
-        return "", cleaned
+        if norm_hits:
+            if ft:
+                for cid, cn, t, lc in norm_hits:
+                    if t and (t == ft or t.rstrip("等") == ft):
+                        return cid, cn, format_local_course_name(cn, t)
+                return "", norm_hits[0][1], format_local_course_name(norm_hits[0][1], ft)
+            if len(norm_hits) == 1:
+                cid, cn, t, lc = norm_hits[0]
+                return cid, cn, lc
+        return "", cleaned, format_local_course_name(cleaned, ft)
 
     # 1. 优先解析结构化回放文件名 `<课程名> - <YYYY-MM-DD...> - <教师>.mp4`
     parsed = parse_media_filename(raw)
     if parsed.get("course_raw"):
-        cid, aligned = _align_to_pku(parsed["course_raw"])
-        if aligned:
+        ft = parsed.get("teacher") or ""
+        cid, aligned_clean, local_dir_name = _align_to_pku(parsed["course_raw"], ft)
+        if local_dir_name:
             return {
                 "matched": True,
-                "course": aligned,
+                "course": local_dir_name,
+                "clean_name": aligned_clean,
                 "pku_course_id": cid,
                 "reason": "filename_pattern_pku" if cid else "filename_pattern",
                 "date": parsed.get("date") or "",
                 "lecture_title": parsed.get("lecture_title") or "",
-                "teacher": parsed.get("teacher") or "",
+                "teacher": ft,
             }
 
     # 2. 从文件名及直接上级目录名匹配教学网已同步课程
@@ -162,50 +222,69 @@ def infer_course_from_text(
     combined_norm = _norm_course_key(combined)
     has_sub = _has_subcourse_marker(combined)
 
-    # 2a. 精确包含教学网标准名（按长度降序）
-    for cid, cn in pku_list:
-        if cn in combined:
-            return {
-                "matched": True,
-                "course": cn,
-                "pku_course_id": cid,
-                "reason": "exact_contains",
-                "date": vault.extract_date_from_name(p.stem) or "",
-            }
+    # 2a. 精确包含教学网标准名（按长度降序；若同时含老师名优先命中对应班）
+    exact_cands = [item for item in pku_list if item[3] in combined or item[1] in combined]
+    if exact_cands:
+        for cid, cn, t, lc in exact_cands:
+            if t and t.rstrip("等") in combined:
+                return {
+                    "matched": True,
+                    "course": lc,
+                    "clean_name": cn,
+                    "pku_course_id": cid,
+                    "reason": "exact_contains",
+                    "date": vault.extract_date_from_name(p.stem) or "",
+                    "teacher": t,
+                }
+        cid, cn, t, lc = exact_cands[0]
+        return {
+            "matched": True,
+            "course": lc,
+            "clean_name": cn,
+            "pku_course_id": cid,
+            "reason": "exact_contains",
+            "date": vault.extract_date_from_name(p.stem) or "",
+            "teacher": t,
+        }
 
     # 2b. 归一化包含匹配（区分主课与习题/上机课，仅唯一命中时返回）
-    norm_hits: list[tuple[str, str]] = []
-    for cid, cn in pku_list:
+    norm_hits: list[tuple[str, str, str, str]] = []
+    for item in pku_list:
+        cid, cn, t, lc = item
         if _has_subcourse_marker(cn) != has_sub:
             continue
         nk = _norm_course_key(cn)
         if nk and len(nk) >= 2 and nk in combined_norm:
-            norm_hits.append((cid, cn))
+            norm_hits.append(item)
     if len(norm_hits) == 1:
-        cid, cn = norm_hits[0]
+        cid, cn, t, lc = norm_hits[0]
         return {
             "matched": True,
-            "course": cn,
+            "course": lc,
+            "clean_name": cn,
             "pku_course_id": cid,
             "reason": "normalized_contains",
             "date": vault.extract_date_from_name(p.stem) or "",
+            "teacher": t,
         }
 
     # 2c. 常见简称兜底（仅映射到唯一对应的教学网主课）
     for short, full_prefix in _COURSE_ALIASES.items():
         if short in combined:
             alias_hits = [
-                (cid, cn) for cid, cn in pku_list
-                if full_prefix in cn and _has_subcourse_marker(cn) == has_sub
+                item for item in pku_list
+                if full_prefix in item[1] and _has_subcourse_marker(item[1]) == has_sub
             ]
             if len(alias_hits) == 1:
-                cid, cn = alias_hits[0]
+                cid, cn, t, lc = alias_hits[0]
                 return {
                     "matched": True,
-                    "course": cn,
+                    "course": lc,
+                    "clean_name": cn,
                     "pku_course_id": cid,
                     "reason": "alias",
                     "date": vault.extract_date_from_name(p.stem) or "",
+                    "teacher": t,
                 }
 
     return None
@@ -271,8 +350,11 @@ def save_course_record(rec: dict[str, Any]) -> dict[str, Any]:
     rec["updated_at"] = round(time.time(), 1)
     if rec.get("raw_name") and not rec.get("clean_name"):
         rec["clean_name"] = clean_course_name(rec["raw_name"])
+    teacher = extract_course_teacher(rec)
+    if teacher:
+        rec["teacher"] = teacher
     if rec.get("clean_name"):
-        rec["local_course"] = rec["clean_name"]
+        rec["local_course"] = format_local_course_name(rec["clean_name"], rec.get("teacher") or "")
 
     _course_path(cid).write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -281,6 +363,7 @@ def save_course_record(rec: dict[str, Any]) -> dict[str, Any]:
         "pku_course_id": cid,
         "raw_name": rec.get("raw_name") or "",
         "clean_name": rec.get("clean_name") or "",
+        "teacher": rec.get("teacher") or "",
         "local_course": rec.get("local_course") or "",
         "term": rec.get("term") or "",
         "url": rec.get("url") or "",
@@ -307,7 +390,10 @@ def upsert_course_list(courses: list[dict[str, Any]]) -> dict[str, Any]:
         if raw_name:
             rec["raw_name"] = raw_name
             rec["clean_name"] = clean_course_name(raw_name)
-            rec["local_course"] = rec["clean_name"]
+        if c.get("teacher"):
+            rec["teacher"] = clean_teacher_name(str(c["teacher"]))
+        if rec.get("clean_name"):
+            rec["local_course"] = format_local_course_name(rec["clean_name"], extract_course_teacher(rec))
         if c.get("term"):
             rec["term"] = str(c["term"]).strip()
         if c.get("url"):
@@ -333,7 +419,8 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
     if payload.get("raw_name"):
         rec["raw_name"] = str(payload["raw_name"]).strip()
         rec["clean_name"] = clean_course_name(rec["raw_name"])
-        rec["local_course"] = rec["clean_name"]
+    if payload.get("teacher"):
+        rec["teacher"] = clean_teacher_name(str(payload["teacher"]))
     if payload.get("url"):
         rec["url"] = str(payload["url"]).strip()
     if isinstance(payload.get("nav_links"), list):
@@ -457,7 +544,9 @@ def build_course_view(
 ) -> dict[str, Any]:
     """构建课堂实录右侧面板完整数据：融合教学网实录 + 本地讲义 + 实时任务/下载进度 + 公告作业课件。"""
     rec = load_course_record(pku_course_id)
-    local_course = rec.get("clean_name") or clean_course_name(rec.get("raw_name") or pku_course_id)
+    teacher = extract_course_teacher(rec)
+    base_clean = rec.get("clean_name") or clean_course_name(rec.get("raw_name") or pku_course_id)
+    local_course = format_local_course_name(base_clean, teacher)
     local_lecs = vault.list_lectures(course_name=local_course)
     local_by_id = {x["id"]: x for x in local_lecs}
     by_vid, by_title, by_date = _scan_local_pku_bindings(local_course, local_lecs)
@@ -531,17 +620,53 @@ def build_course_view(
             cat = cloud_sync.fetch_catalog()
             cloud_note = cloud_sync.match_course(
                 pku_course_id,
-                rec.get("clean_name") or local_course,
+                rec.get("clean_name") or base_clean,
                 cat.get("courses") or {},
                 term=str(rec.get("term") or ""),
+                teacher=teacher,
             )
     except Exception:
         pass
 
+    # 将云端单讲 PDF 精确挂载到对应的教学网视频卡片上（优先 video_id -> 日期 -> lecture_key -> 标题）
+    cloud_lecs_list = list(cloud_note.get("lectures") or []) if cloud_note.get("available") else []
+    if cloud_lecs_list:
+        cl_by_vid: dict[str, dict[str, Any]] = {}
+        cl_by_date: dict[str, dict[str, Any]] = {}
+        cl_by_key: dict[str, dict[str, Any]] = {}
+        cl_by_title: dict[str, dict[str, Any]] = {}
+        for cl in cloud_lecs_list:
+            if not isinstance(cl, dict):
+                continue
+            cvid = str(cl.get("video_id") or "").strip()
+            if cvid:
+                cl_by_vid[cvid] = cl
+            ckey = str(cl.get("lecture_key") or "").strip()
+            if ckey:
+                cl_by_key[ckey] = cl
+            cdate = vault.extract_date_from_name(str(cl.get("date") or ckey or cl.get("title") or ""))
+            if cdate and cdate not in cl_by_date:
+                cl_by_date[cdate] = cl
+            ctitle = str(cl.get("title") or "").strip()
+            if ctitle and ctitle not in cl_by_title:
+                cl_by_title[ctitle] = cl
+        for vc in video_cards:
+            vk = str(vc.get("video_id") or "")
+            v_title = str(vc.get("title") or "").strip()
+            v_date = vault.extract_date_from_name(str(vc.get("date") or v_title))
+            hit = cl_by_vid.get(vk)
+            if hit is None and v_date:
+                hit = cl_by_date.get(v_date) or cl_by_key.get(v_date)
+            if hit is None and v_title:
+                hit = cl_by_title.get(v_title)
+            if hit is not None:
+                vc["cloud_lecture"] = hit
+
     return {
         "pku_course_id": pku_course_id,
         "raw_name": rec.get("raw_name") or local_course,
-        "clean_name": rec.get("clean_name") or local_course,
+        "clean_name": rec.get("clean_name") or base_clean,
+        "teacher": teacher,
         "term": rec.get("term") or "",
         "local_course": local_course,
         "local_course_id": local_lecs[0]["course_id"] if local_lecs else local_course,
@@ -705,6 +830,7 @@ def get_home_layout_view() -> dict[str, Any]:
                     str(meta.get("clean_name") or meta.get("raw_name") or cid),
                     remote_courses,
                     term=str(meta.get("term") or ""),
+                    teacher=str(meta.get("teacher") or ""),
                 )
     except Exception:
         pass

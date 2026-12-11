@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -86,6 +87,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         rcid = str(body.get("remote_course_id") or body.get("pku_course_id") or "").strip()
         lkey = str(body.get("lecture_key") or "").strip()
         force = bool(body.get("force", False))
+        include_lectures = bool(body.get("include_lectures", True))
         if not rcid:
             handler._json({"error": "缺少课程 ID"}, 400)
             return True
@@ -93,7 +95,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             if lkey:
                 res = cloudmod.pull_lecture_pdf(cfg, rcid, lkey, force=force)
             else:
-                res = cloudmod.pull_course_pdf(cfg, rcid, force=force)
+                res = cloudmod.pull_course_pdf(cfg, rcid, force=force, include_lectures=include_lectures)
             handler._json(res)
         except Exception as exc:
             handler._json({"error": str(exc)}, 400)
@@ -113,6 +115,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         local_course = str(body.get("local_course") or rec.get("local_course") or clean_name).strip()
         raw_name = str(body.get("raw_name") or rec.get("raw_name") or "").strip()
         term = str(body.get("term") or rec.get("term") or "").strip()
+        teacher = str(body.get("teacher") or rec.get("teacher") or syncmod.extract_course_teacher(rec) or "").strip()
         if not local_course:
             handler._json({"error": "缺少课程名称或本地课程目录"}, 400)
             return True
@@ -124,6 +127,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 local_course=local_course,
                 raw_name=raw_name,
                 term=term,
+                teacher=teacher,
                 include_lectures=body.get("include_lectures"),
             )
             handler._json(res)
@@ -147,7 +151,12 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         if m_course:
             rcid = urllib.parse.unquote(m_course.group(1))
             try:
-                res = cloudmod.pull_course_pdf(cfg, rcid)
+                res = cloudmod.pull_course_pdf(cfg, rcid, include_lectures=False)
+                # 后台异步增量同步该课所有单讲 PDF 到本地缓存，不阻塞打开合订本
+                threading.Thread(
+                    target=lambda: cloudmod.pull_course_pdf(cfg, rcid, include_lectures=True),
+                    daemon=True,
+                ).start()
                 _serve_pdf_file(handler, Path(res["path"]), f"{rcid}.pdf")
             except Exception as exc:
                 handler._json({"error": str(exc)}, 400)
