@@ -1225,7 +1225,7 @@
           ? `<button type="button" class="l2t-btn" data-cloud-choose="1">☁️ 选择匹配的云端课程 (${cn.candidates.length})</button>`
           : '');
       const cloudPubHtml = (chub.can_publish && st.generated_count > 0)
-        ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(localCid)}" data-cloud-name="${esc(view.clean_name || localCid)}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}">☁️ 合订并发布到云端</button>`
+        ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(view.local_course || view.clean_name || '')}" data-cloud-name="${esc(view.clean_name || view.local_course || '')}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}">☁️ 合订并发布到云端</button>`
         : '';
 
       panel.innerHTML = `
@@ -1276,9 +1276,9 @@
       if (hasActive) panelState.pollTimer = setTimeout(refreshPanel, 2500);
     }
 
-    // 立即（在 waitPyApi 之前！）从 sessionStorage 同步渲染首帧，真正实现 2ms 零白屏秒开
+    // 立即（在 waitPyApi 之前！）从 sessionStorage / localStorage 同步渲染首帧，重启客户端后也能 2ms 零白屏秒开
     try {
-      const cachedRaw = sessionStorage.getItem(cacheKey);
+      const cachedRaw = sessionStorage.getItem(cacheKey) || localStorage.getItem(cacheKey);
       if (cachedRaw) {
         renderViewObject(JSON.parse(cachedRaw));
       } else {
@@ -1286,8 +1286,13 @@
       }
     } catch (_) {}
 
-    const api = await waitPyApi(5000);
-    if (!api) return;
+    const api = await waitPyApi(20000);
+    if (!api) {
+      if (!panelState.view) {
+        panel.innerHTML = `<section class="l2t-card"><div class="l2t-head"><div><h2>${esc(rawName)}</h2><p class="l2t-sub">本地客户端桥接响应较慢，请刷新重试。</p></div><div class="l2t-actions"><button type="button" class="l2t-btn primary" onclick="location.reload()">↻ 刷新页面</button></div></div></section>`;
+      }
+      return;
+    }
     if (typeof api.pku_set_last_videolist === 'function') {
       api.pku_set_last_videolist(pageHref).catch(() => {});
     }
@@ -1295,7 +1300,11 @@
     async function refreshPanel() {
       const view = await api.pku_get_course_view(cid);
       if (view && !view.error) {
-        try { sessionStorage.setItem(cacheKey, JSON.stringify(view)); } catch (_) {}
+        try {
+          const raw = JSON.stringify(view);
+          sessionStorage.setItem(cacheKey, raw);
+          localStorage.setItem(cacheKey, raw);
+        } catch (_) {}
       }
       renderViewObject(view);
     }
@@ -2465,12 +2474,16 @@
   function boot() {
     mountTopCapsule();
     mountFastNavigation();
-    watchCourseSidebar();
     if (/videoList\.action/i.test(HREF)) {
       takeoverVideoListPage(HREF, { spaMode: false });
-    } else if (/portal\/execute\/tabs/i.test(HREF) || location.pathname === '/' || /tabAction/i.test(HREF)) {
-      watchHomeCourseOrganizer();
-      setTimeout(crawlHomeCourses, 2500);
+      // 延迟侧边栏空项探测，避免在首次载入时与教学网页面资源及 pywebviewready 争抢连接
+      setTimeout(watchCourseSidebar, 1200);
+    } else {
+      watchCourseSidebar();
+      if (/portal\/execute\/tabs/i.test(HREF) || location.pathname === '/' || /tabAction/i.test(HREF)) {
+        watchHomeCourseOrganizer();
+        setTimeout(crawlHomeCourses, 2500);
+      }
     }
   }
 

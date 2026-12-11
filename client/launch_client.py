@@ -30,7 +30,8 @@ font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#8c1d
 </style></head><body><div class="box"><div class="t">记学 × 北大教学网</div>
 <div class="s">正在载入 PKU-Art 增强内核并直达个人课程页…</div></div></body></html>"""
 OPENER = build_opener(ProxyHandler({}))
-_LOCAL_HTTP = None
+_LOCAL_HTTP_TLS = threading.local()
+_REQUESTS_MOD = None
 
 
 def _local_client_ready(base: str, vault: Path) -> bool:
@@ -69,16 +70,21 @@ def _pick_path(window, folder=False):
 
 
 def _local_session():
-    global _LOCAL_HTTP
-    if _LOCAL_HTTP is None:
+    global _REQUESTS_MOD
+    if _REQUESTS_MOD is None:
         try:
             import requests
-            s = requests.Session()
-            s.trust_env = False
-            _LOCAL_HTTP = s
+            _REQUESTS_MOD = requests
         except Exception:
-            _LOCAL_HTTP = False
-    return _LOCAL_HTTP if _LOCAL_HTTP else None
+            _REQUESTS_MOD = False
+    if not _REQUESTS_MOD:
+        return None
+    sess = getattr(_LOCAL_HTTP_TLS, "sess", None)
+    if sess is None:
+        sess = _REQUESTS_MOD.Session()
+        sess.trust_env = False
+        _LOCAL_HTTP_TLS.sess = sess
+    return sess
 
 
 def _extract_http_error(resp_or_exc) -> str:

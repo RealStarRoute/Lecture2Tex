@@ -617,6 +617,10 @@ def publish_course(
     cid = (pku_course_id or "").strip()
     cname = (clean_name or local_course or cid).strip()
     lcourse = (local_course or cname).strip()
+    if lcourse.startswith("vault-"):
+        lcourse = lcourse[6:]
+    if cname.startswith("vault-"):
+        cname = cname[6:]
     if not cid:
         cid = _safe_id(lcourse)
 
