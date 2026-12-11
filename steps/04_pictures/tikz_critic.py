@@ -398,8 +398,12 @@ def load_asr_context(
 
 
 def find_tectonic() -> str | None:
+    repo_bin = Path(__file__).resolve().parents[2] / "tools" / "bin" / (
+        "tectonic.exe" if os.name == "nt" else "tectonic"
+    )
     for c in (
         os.environ.get("TECTONIC"),
+        str(repo_bin),
         str(Path.home() / "bin" / "tectonic"),
         shutil.which("tectonic"),
     ):

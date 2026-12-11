@@ -30,10 +30,14 @@ from pathlib import Path
 
 
 def find_tectonic(explicit: str | None = None) -> str | None:
-    """显式 $TECTONIC → ~/bin/tectonic → /tmp/tectonic → PATH。"""
+    """显式 $TECTONIC → <repo>/tools/bin/tectonic(.exe) → ~/bin/tectonic → /tmp/tectonic → PATH。"""
+    repo_bin = Path(__file__).resolve().parents[2] / "tools" / "bin" / (
+        "tectonic.exe" if os.name == "nt" else "tectonic"
+    )
     for c in (explicit or os.environ.get("TECTONIC"),
+              str(repo_bin),
               str(Path.home() / "bin/tectonic"), "/tmp/tectonic"):
-        if c and Path(c).is_file() and os.access(c, os.X_OK):
+        if c and Path(c).is_file() and (os.name == "nt" or os.access(c, os.X_OK)):
             return c
     return shutil.which("tectonic")
 

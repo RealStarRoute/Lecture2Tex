@@ -292,8 +292,11 @@ def board_ocr_lines(v: Path, source_image: str) -> list[str]:
 # ─────────────────────────────────────────────── TikZ 校验
 
 def find_tectonic() -> str | None:
-    for c in (os.environ.get("TECTONIC"), str(Path.home() / "bin" / "tectonic"),
-              shutil.which("tectonic")):
+    repo_bin = Path(__file__).resolve().parents[2] / "tools" / "bin" / (
+        "tectonic.exe" if os.name == "nt" else "tectonic"
+    )
+    for c in (os.environ.get("TECTONIC"), str(repo_bin),
+              str(Path.home() / "bin" / "tectonic"), shutil.which("tectonic")):
         if c and Path(c).is_file():
             return c
     return None

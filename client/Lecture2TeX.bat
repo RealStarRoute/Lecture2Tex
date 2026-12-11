@@ -1,6 +1,21 @@
 @echo off
 setlocal
 if not defined LOCALAPPDATA set "LOCALAPPDATA=%USERPROFILE%\AppData\Local"
+
+set "NATIVE_PYW=D:\venvs\scinote\Scripts\pythonw.exe"
+set "NATIVE_PY=D:\venvs\scinote\Scripts\python.exe"
+if exist "%NATIVE_PY%" (
+  "%NATIVE_PY%" -c "import webview" >nul 2>&1
+  if not errorlevel 1 (
+    if exist "%NATIVE_PYW%" (
+      start "" "%NATIVE_PYW%" "%~dp0launch_client.py" %*
+      exit /b 0
+    )
+    "%NATIVE_PY%" "%~dp0launch_client.py" %*
+    exit /b %errorlevel%
+  )
+)
+
 set "VENV_PYW=%LOCALAPPDATA%\Lecture2TeX\venv\Scripts\pythonw.exe"
 set "VENV_PY=%LOCALAPPDATA%\Lecture2TeX\venv\Scripts\python.exe"
 

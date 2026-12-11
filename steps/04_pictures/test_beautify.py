@@ -71,9 +71,10 @@ class VectorTest(unittest.TestCase):
             n = B.write_vector(m, 6, pdf, png)
             self.assertEqual(n, 1)
             import pymupdf as fitz
-            page = fitz.open(str(pdf))[0]
-            self.assertAlmostEqual(page.rect.width, 20.0)
-            self.assertTrue(page.get_drawings())
+            with fitz.open(str(pdf)) as doc:
+                page = doc[0]
+                self.assertAlmostEqual(page.rect.width, 20.0)
+                self.assertTrue(page.get_drawings())
             img = cv2.imread(str(png), cv2.IMREAD_GRAYSCALE)
             h, w = img.shape
             self.assertGreater(img[h // 2, w // 2], 200)   # 洞是白的（even-odd）

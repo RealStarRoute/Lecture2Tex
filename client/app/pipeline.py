@@ -31,6 +31,7 @@ from .utils import build_srt, build_txt
 #: 仓库根目录（client/ 的上一级）
 REPO = Path(__file__).resolve().parent.parent.parent
 RUN_SH = REPO / "run.sh"
+RUN_PY = REPO / "run_pipeline.py"
 
 _STAGE_RE = re.compile(r"═══\s*(\d)/7\s*(.*?)\s*═══")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -308,11 +309,81 @@ def review_error_message(work: Path, state: str = "", rc: int | None = None) -> 
     return " ".join(lines)
 
 
+def native_windows_python() -> Path | None:
+    """返回可用的 Windows 原生 scinote Python；显式 L2T_RUNTIME=wsl 或非 Windows 返回 None。"""
+    if os.name != "nt":
+        return None
+    if os.environ.get("L2T_RUNTIME", "").strip().lower() == "wsl":
+        return None
+    cands: list[Path] = []
+    env_py = os.environ.get("L2T_PYTHON", "").strip()
+    if env_py:
+        cands.append(Path(env_py))
+    cands.extend([
+        Path(r"D:\venvs\scinote\Scripts\python.exe"),
+        Path.home() / "venvs" / "scinote" / "Scripts" / "python.exe",
+    ])
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def _native_tools_env(repo_root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    tools_bin = repo_root / "tools" / "bin"
+    if tools_bin.is_dir():
+        old_path = env.get("PATH", "")
+        if str(tools_bin) not in old_path.split(os.pathsep):
+            env["PATH"] = f"{tools_bin}{os.pathsep}{old_path}" if old_path else str(tools_bin)
+        tec = tools_bin / ("tectonic.exe" if os.name == "nt" else "tectonic")
+        if tec.is_file() and not env.get("TECTONIC"):
+            env["TECTONIC"] = str(tec)
+    return env
+
+
+def build_tex_compile_cmd(
+    script: Path, tex_path: Path, out_dir: Path, repo_root: Path,
+) -> tuple[list[str] | None, dict[str, str], str]:
+    """构造本地 TeX→PDF 编译命令：Windows 优先走原生 Python + tectonic.exe，不可用时回退 WSL。"""
+    env = _native_tools_env(repo_root)
+    if os.name == "nt":
+        native_py = native_windows_python()
+        tec_bin = repo_root / "tools" / "bin" / "tectonic.exe"
+        has_tectonic = tec_bin.is_file() or bool(shutil.which("tectonic", path=env.get("PATH")))
+        if native_py is not None and has_tectonic:
+            return [str(native_py), "-u", str(script), str(tex_path), "--outdir", str(out_dir)], env, ""
+        prefix = _wsl_prefix(repo_root)
+        if not prefix or _wsl_unavailable(prefix):
+            return None, env, "未检测到原生 tectonic.exe 且 WSL 不可用，无法编译 PDF"
+        wsl_script = _wsl_path(script, prefix)
+        wsl_tex = _wsl_path(tex_path, prefix)
+        wsl_out = _wsl_path(out_dir, prefix)
+        py = "/home/" + (os.environ.get("WSL_USER") or "lenovo") + "/venvs/scinote/bin/python"
+        cmd = [*prefix, "bash", "-lc",
+               f'PY="{py}"; [ -x "$PY" ] || PY="$HOME/venvs/scinote/bin/python"; [ -x "$PY" ] || PY=python3; '
+               f'"$PY" "{wsl_script}" "{wsl_tex}" --outdir "{wsl_out}"']
+        return cmd, env, ""
+    py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
+    if not Path(py).is_file():
+        py = shutil.which("python3") or "python3"
+    return [py, "-u", str(script), str(tex_path), "--outdir", str(out_dir)], env, ""
+
+
 def available() -> tuple[bool, str]:
+    if os.name == "nt":
+        native_py = native_windows_python()
+        if native_py is not None and RUN_PY.is_file():
+            return True, str(RUN_PY)
+        if not RUN_SH.is_file():
+            return False, f"找不到主流水线 {RUN_SH}，请从完整 Lecture2TeX 仓库启动客户端"
+        if not shutil.which("wsl.exe"):
+            return False, "完整讲义需要原生 Windows 环境（D:\\venvs\\scinote）或 WSL Linux 环境"
+        return True, str(RUN_SH)
     if not RUN_SH.is_file():
         return False, f"找不到主流水线 {RUN_SH}，请从完整 Lecture2TeX 仓库启动客户端"
-    if os.name == "nt" and not shutil.which("wsl.exe"):
-        return False, "完整讲义需要 WSL Linux 环境，当前找不到 wsl.exe"
     return True, str(RUN_SH)
 
 
@@ -707,18 +778,28 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if str(img_cfg.get("model") or "").strip():
         env["IMAGE_API_MODEL"] = str(img_cfg["model"]).strip()
     usage_jsonl: Path | None = None
+    use_win_native = False
     if windows:
-        prefix = _wsl_prefix(REPO)
-        launcher = REPO / "client" / "scripts" / "run_notes_wsl.sh"
+        native_py = native_windows_python()
         work_resolved = work.resolve()
         (work_resolved / "logs").mkdir(parents=True, exist_ok=True)
         usage_jsonl = work_resolved / "logs" / f".usage_{uuid.uuid4().hex[:8]}.jsonl"
-        env["LECTURE_API_USAGE_LOG"] = _wsl_path(usage_jsonl, prefix)
-        env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
-        env.pop("LECTURE_USAGE_DB", None)
-        cmd = [*prefix, "setsid", "--wait", "bash", _wsl_path(launcher, prefix),
-               _wsl_path(RUN_SH, prefix), _wsl_path(work_resolved, prefix),
-               _wsl_path(media, prefix)]
+        if native_py is not None and RUN_PY.is_file():
+            use_win_native = True
+            env.update(_native_tools_env(REPO))
+            env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
+            env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
+            env.pop("LECTURE_USAGE_DB", None)
+            cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
+        else:
+            prefix = _wsl_prefix(REPO)
+            launcher = REPO / "client" / "scripts" / "run_notes_wsl.sh"
+            env["LECTURE_API_USAGE_LOG"] = _wsl_path(usage_jsonl, prefix)
+            env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
+            env.pop("LECTURE_USAGE_DB", None)
+            cmd = [*prefix, "setsid", "--wait", "bash", _wsl_path(launcher, prefix),
+                   _wsl_path(RUN_SH, prefix), _wsl_path(work_resolved, prefix),
+                   _wsl_path(media, prefix)]
     else:
         name = _link_video(media, work)
         cmd = ["bash", str(RUN_SH), str(work), name]
@@ -731,9 +812,10 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             # 后面紧接着用本地模型做总结：别让 run.sh 关掉 ⑥ 的 llama-server，省一次
             # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
             env["KEEP_LLM"] = "1"
-    if windows:
+    if windows and not use_win_native:
         _wsl_environment(env)
-    on_log(("通过 WSL 运行主流水线" if windows else "运行主流水线") + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
+    mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else ("通过 WSL 运行主流水线" if windows else "运行主流水线")
+    on_log(mode_tag + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
            + " ".join(cmd[1:]))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if windows and env.get("GENTLE_MODE", "1") != "0":
@@ -760,7 +842,17 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             )
 
     def stop_group(sig):
-        if windows:
+        if use_win_native:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        elif windows:
             if wsl_pid is None:
                 return
             try:

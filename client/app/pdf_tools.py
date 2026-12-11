@@ -471,28 +471,16 @@ def _compile_styled_tex(tex_path: Path, out_dir: Path) -> tuple[bool, str]:
     if not script.is_file():
         return False, "未找到 tex_to_pdf.py"
 
-    if os.name == "nt":
-        prefix = pipeline._wsl_prefix(repo_root)
-        if not prefix or pipeline._wsl_unavailable(prefix):
-            return False, "WSL 不可用，无法重排编译 PDF"
-        wsl_script = pipeline._wsl_path(script, prefix)
-        wsl_tex = pipeline._wsl_path(tex_path, prefix)
-        wsl_out = pipeline._wsl_path(out_dir, prefix)
-        py = "/home/" + (os.environ.get("WSL_USER") or "lenovo") + "/venvs/scinote/bin/python"
-        cmd = [*prefix, "bash", "-lc",
-               f'PY="{py}"; [ -x "$PY" ] || PY="$HOME/venvs/scinote/bin/python"; [ -x "$PY" ] || PY=python3; '
-               f'"$PY" "{wsl_script}" "{wsl_tex}" --outdir "{wsl_out}"']
-    else:
-        py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
-        if not Path(py).is_file():
-            py = shutil.which("python3") or "python3"
-        cmd = [py, str(script), str(tex_path), "--outdir", str(out_dir)]
+    cmd, env, err_msg = pipeline.build_tex_compile_cmd(script, tex_path, out_dir, repo_root)
+    if cmd is None:
+        return False, err_msg or "无法重排编译 PDF"
 
     try:
         r = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            env=env,
             timeout=120,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -645,28 +633,16 @@ def _compile_notes_clean(notes_tex: Path, out_dir: Path) -> tuple[bool, str]:
         return False, "未找到 tex_to_pdf.py"
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        prefix = pipeline._wsl_prefix(repo_root)
-        if not prefix or pipeline._wsl_unavailable(prefix):
-            return False, "WSL 不可用，无法重编干净版 PDF"
-        wsl_script = pipeline._wsl_path(script, prefix)
-        wsl_tex = pipeline._wsl_path(notes_tex, prefix)
-        wsl_out = pipeline._wsl_path(out_dir, prefix)
-        py = "/home/" + (os.environ.get("WSL_USER") or "lenovo") + "/venvs/scinote/bin/python"
-        cmd = [*prefix, "bash", "-lc",
-               f'PY="{py}"; [ -x "$PY" ] || PY="$HOME/venvs/scinote/bin/python"; [ -x "$PY" ] || PY=python3; '
-               f'"$PY" "{wsl_script}" "{wsl_tex}" --outdir "{wsl_out}"']
-    else:
-        py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
-        if not Path(py).is_file():
-            py = shutil.which("python3") or "python3"
-        cmd = [py, str(script), str(notes_tex), "--outdir", str(out_dir)]
+    cmd, env, err_msg = pipeline.build_tex_compile_cmd(script, notes_tex, out_dir, repo_root)
+    if cmd is None:
+        return False, err_msg or "无法重编干净版 PDF"
 
     try:
         r = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            env=env,
             timeout=180,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
