@@ -31,8 +31,8 @@ class PkuIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        # 预置一门本地已有课程：数学分析/1
-        l1 = self.root / "数学分析" / "1"
+        # 预置一门本地已有课程：与教学网 clean_name 一致的 数学分析 (I)/1
+        l1 = self.root / "数学分析 (I)" / "1"
         (l1 / "build").mkdir(parents=True)
         (l1 / "build" / "notes.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
         (l1 / "pku_meta.json").write_text(json.dumps({
@@ -73,7 +73,7 @@ class PkuIntegrationTest(unittest.TestCase):
         })
 
         view = pku_sync.build_course_view("_100708_1")
-        self.assertEqual(view["local_course"], "数学分析")
+        self.assertEqual(view["local_course"], "数学分析 (I)")
         self.assertEqual(view["stats"]["video_count"], 2)
         self.assertEqual(view["stats"]["generated_count"], 1)
         self.assertEqual(view["stats"]["announcement_count"], 1)
@@ -87,7 +87,7 @@ class PkuIntegrationTest(unittest.TestCase):
 
     def test_date_dir_matches_even_when_row_index_shifts(self):
         # 预置日期目录，即使教学网新增实录导致 row_N 索引变化也能通过日期稳定匹配
-        d_sep = self.root / "数学分析" / "2026-09-07"
+        d_sep = self.root / "数学分析 (I)" / "2026-09-07"
         (d_sep / "build").mkdir(parents=True)
         (d_sep / "build" / "notes.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
         pku_sync.upsert_course_list([{"pku_course_id": "_100708_1", "raw_name": "数学分析 (I)"}])
@@ -99,7 +99,7 @@ class PkuIntegrationTest(unittest.TestCase):
         view = pku_sync.build_course_view("_100708_1")
         self.assertEqual(len(view["videos"]), 1)
         self.assertIsNotNone(view["videos"][0]["local_lecture"])
-        self.assertEqual(view["videos"][0]["local_lecture"]["id"], "数学分析__2026-09-07")
+        self.assertEqual(view["videos"][0]["local_lecture"]["id"], "数学分析 (I)__2026-09-07")
         self.assertTrue(view["videos"][0]["local_lecture"]["has_pdf"])
 
     def test_stream_download_and_auto_enqueue(self):
@@ -133,7 +133,7 @@ class PkuIntegrationTest(unittest.TestCase):
                 is_hls=False,
                 enqueue_fn=fake_enqueue,
             )
-            self.assertEqual(st["vault_lecture_id"], "数学分析__2026-12-02")
+            self.assertEqual(st["vault_lecture_id"], "数学分析 (I)__2026-12-02")
             for _ in range(80):
                 snap = pku_downloader.get_downloads_snapshot().get("_100708_1:v_002", {})
                 if snap.get("status") == "enqueued" and snap.get("job_id"):
@@ -141,10 +141,10 @@ class PkuIntegrationTest(unittest.TestCase):
                 time.sleep(0.02)
 
         self.assertEqual(len(enqueued), 1)
-        self.assertEqual(enqueued[0][2], "数学分析")
+        self.assertEqual(enqueued[0][2], "数学分析 (I)")
         snap = pku_downloader.get_downloads_snapshot()["_100708_1:v_002"]
         self.assertEqual(snap["job_id"], "job-pku-999")
-        self.assertTrue((self.root / "数学分析" / "2026-12-02" / "pku_meta.json").is_file())
+        self.assertTrue((self.root / "数学分析 (I)" / "2026-12-02" / "pku_meta.json").is_file())
 
     def test_launch_client_loads_pku_art_and_bridge_scripts(self):
         bridge_js, art_js = launch_client._load_pku_scripts("http://127.0.0.1:8322")
@@ -313,7 +313,7 @@ class PkuIntegrationTest(unittest.TestCase):
                         playlist_base_url=stream_url,
                         enqueue_fn=enq_fn,
                     )
-                    self.assertEqual(st["vault_lecture_id"], "数学分析__2026-12-09")
+                    self.assertEqual(st["vault_lecture_id"], "数学分析 (I)__2026-12-09")
 
                     # 等待下载 + 本地解密封装 + SQLite 入队完成
                     snap = {}
@@ -331,7 +331,7 @@ class PkuIntegrationTest(unittest.TestCase):
                 self.assertEqual(key_hits, [])
 
                 # 校验落地 MP4 是标准 ISO-BMFF (ftyp) 文件且非空
-                mp4_path = self.root / "数学分析" / "2026-12-09" / "2026-12-09.mp4"
+                mp4_path = self.root / "数学分析 (I)" / "2026-12-09" / "2026-12-09.mp4"
                 self.assertTrue(mp4_path.is_file())
                 hdr = mp4_path.read_bytes()[:16]
                 self.assertEqual(hdr[4:8], b"ftyp", f"封装出的文件不是标准 MP4: {hdr!r}")
@@ -344,20 +344,20 @@ class PkuIntegrationTest(unittest.TestCase):
                     params = store.params_of(row)
                     self.assertEqual(params.get("mode"), "notes")
                     self.assertEqual(params.get("backend"), "api")
-                    self.assertEqual(params.get("course"), "数学分析")
+                    self.assertEqual(params.get("course"), "数学分析 (I)")
                     self.assertEqual(
                         cfgmod.project_path(params["work_dir"]).resolve(),
-                        (self.root / "数学分析" / "2026-12-09").resolve(),
+                        (self.root / "数学分析 (I)" / "2026-12-09").resolve(),
                     )
 
-                    # 验证 worker 领取并原地执行时，确实把 PDF 写到 data/数学分析/2026-12-09/build/notes.pdf
+                    # 验证 worker 领取并原地执行时，确实把 PDF 写到 data/数学分析 (I)/2026-12-09/build/notes.pdf
                     claimed = store.claim_next(conn, "test-worker")
                     self.assertIsNotNone(claimed)
                     self.assertEqual(claimed["id"], jid)
 
                     def fake_run_notes(media, work, backend, cancel, on_log, on_stage, **opts):
                         self.assertEqual(backend, "api")
-                        self.assertEqual(Path(work).resolve(), (self.root / "数学分析" / "2026-12-09").resolve())
+                        self.assertEqual(Path(work).resolve(), (self.root / "数学分析 (I)" / "2026-12-09").resolve())
                         pdf_out = Path(work) / "build" / "notes.pdf"
                         pdf_out.parent.mkdir(parents=True, exist_ok=True)
                         pdf_out.write_bytes(b"%PDF-1.4\n%%EOF\n")
@@ -388,6 +388,67 @@ class PkuIntegrationTest(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_canonical_local_course_no_subcourse_collision(self):
+        """强制 local_course == clean_name，习题课绝不与主课串目录。"""
+        (self.root / "数学分析 Ⅰ").mkdir(parents=True, exist_ok=True)
+        pku_sync.upsert_course_list([
+            {"pku_course_id": "_100708_1", "raw_name": "数学分析（I） (26-27学年第1学期)"},
+            {"pku_course_id": "_100715_1", "raw_name": "数学分析 (I)习题 (26-27学年第1学期)"},
+        ])
+        r_main = pku_sync.load_course_record("_100708_1")
+        r_ex = pku_sync.load_course_record("_100715_1")
+        self.assertEqual(r_main["local_course"], "数学分析（I）")
+        self.assertEqual(r_ex["local_course"], "数学分析 (I)习题")
+        self.assertNotEqual(r_main["local_course"], r_ex["local_course"])
+
+    def test_parse_and_infer_course_from_filename(self):
+        """导入视频时自动按结构化文件名、标准名、归一化名与简称提取教学网课程名。"""
+        pku_courses = {
+            "_100708_1": {"clean_name": "数学分析（I）"},
+            "_100715_1": {"clean_name": "数学分析 (I)习题"},
+            "_100724_1": {"clean_name": "高等代数（I）"},
+            "_100728_1": {"clean_name": "高等代数（I）习题"},
+            "_104108_1": {"clean_name": "信息科学中的物理学（上）"},
+        }
+        # 1. 结构化回放文件名（全角括号）
+        h1 = pku_sync.infer_course_from_text(
+            "高等代数（I） - 2026-11-12第1-2节 - 王立中.mp4", pku_courses=pku_courses
+        )
+        self.assertIsNotNone(h1)
+        self.assertEqual(h1["course"], "高等代数（I）")
+        self.assertEqual(h1["pku_course_id"], "_100724_1")
+        self.assertEqual(h1["date"], "2026-11-12")
+        self.assertEqual(h1["teacher"], "王立中")
+        self.assertEqual(h1["lecture_title"], "2026-11-12第1-2节")
+
+        # 2. 半角括号自动对齐到教学网全角标准名
+        h2 = pku_sync.infer_course_from_text(
+            "高等代数 (I) - 2026-11-17第3-4节 - 王立中.mp4", pku_courses=pku_courses
+        )
+        self.assertEqual(h2["course"], "高等代数（I）")
+        self.assertEqual(h2["pku_course_id"], "_100724_1")
+
+        # 3. 习题课不被主课误吞
+        h3 = pku_sync.infer_course_from_text(
+            "高等代数（I）习题 - 2026-11-19第1-2节 - 助教.mp4", pku_courses=pku_courses
+        )
+        self.assertEqual(h3["course"], "高等代数（I）习题")
+        self.assertEqual(h3["pku_course_id"], "_100728_1")
+
+        # 4. 目录含旧名罗马数字归一化匹配
+        h4 = pku_sync.infer_course_from_text(
+            "D:/videos/数学分析 Ⅰ/2026-12-07.mp4", pku_courses=pku_courses
+        )
+        self.assertEqual(h4["course"], "数学分析（I）")
+        self.assertEqual(h4["pku_course_id"], "_100708_1")
+
+        # 5. 简称兜底
+        h5 = pku_sync.infer_course_from_text("数分第8讲.mp4", pku_courses=pku_courses)
+        self.assertEqual(h5["course"], "数学分析（I）")
+
+        # 6. 无课程信息不瞎猜
+        self.assertIsNone(pku_sync.infer_course_from_text("1.mp4", pku_courses=pku_courses))
 
 
 if __name__ == "__main__":

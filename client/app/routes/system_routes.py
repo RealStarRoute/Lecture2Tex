@@ -12,11 +12,35 @@ from app import upload as uploadmod
 def _course_allocator(srv, raw_course: str):
     if not raw_course:
         return None
+    from app import pku_sync as syncmod
     from app import vault as vaultmod
-    vaultmod.sanitize_course_name(raw_course)
+    if raw_course != "__auto__":
+        vaultmod.sanitize_course_name(raw_course)
 
     def _alloc(orig_name: str):
-        ldir, cname, tag = vaultmod.allocate_lecture_dir(raw_course, source_name=orig_name)
+        inferred = syncmod.infer_course_from_text(orig_name)
+        target_course = raw_course
+        if target_course == "__auto__":
+            if inferred and inferred.get("course"):
+                target_course = inferred["course"]
+            else:
+                raise ValueError(f"无法从文件名「{orig_name}」自动识别课程，请先选择或输入课程名")
+        ldir, cname, tag = vaultmod.allocate_lecture_dir(target_course, source_name=orig_name)
+        # 若文件名符合教学网回放格式（含标题/日期/教师），补写轻量 pku_meta.json 便于与教学网实录精准对齐
+        if inferred and (inferred.get("lecture_title") or inferred.get("teacher") or inferred.get("date")):
+            meta_p = ldir / "pku_meta.json"
+            if not meta_p.is_file():
+                try:
+                    meta_p.write_text(json.dumps({
+                        "pku_course_id": inferred.get("pku_course_id") or "",
+                        "title": inferred.get("lecture_title") or "",
+                        "date": inferred.get("date") or "",
+                        "lecture_date": inferred.get("date") or "",
+                        "teacher": inferred.get("teacher") or "",
+                        "source_filename": orig_name,
+                    }, ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
         ext = Path(orig_name).suffix.lower() or ".mp4"
         return ldir / f"{tag}{ext}", {
             "course": cname,

@@ -1844,8 +1844,6 @@
           const hasReplay = Boolean(rp && rp.has_replay);
           const vc = rp ? Number(rp.video_count || 0) : 0;
           const replayHref = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(c.pku_course_id)}&mode=view`;
-          const cn = cloudNotes[c.pku_course_id];
-          const cloudHref = cn && cn.available ? `${LOCAL_BASE}${cn.pdf_url}` : '';
           return `<div class="l2t-home-course" draggable="true" data-home-cid="${esc(c.pku_course_id)}">
             <div class="l2t-home-course-main">
               <span class="l2t-drag-grip" title="按住拖拽到其他分类">⋮⋮</span>
@@ -1854,10 +1852,7 @@
                 ${c.teacher ? `<div class="l2t-home-course-sub">${esc(c.teacher)}</div>` : ''}
               </div>
             </div>
-            <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
-              ${cloudHref ? `<a class="l2t-home-btn primary" href="${esc(cloudHref)}" target="_blank" title="打开云主机讲义 PDF（v${cn.version || 1}${cn.update_available ? '，有新版' : ''}）">☁️ 讲义${cn.update_available ? '·新' : ''}</a>` : ''}
-              ${hasReplay ? `<a class="l2t-replay-btn" href="${esc(replayHref)}" title="直达记学增强版课堂实录${vc ? `（共 ${vc} 讲）` : ''}">▶ 回放，启动！</a>` : ''}
-            </div>
+            ${hasReplay ? `<a class="l2t-replay-btn" href="${esc(replayHref)}" title="直达记学增强版课堂实录${vc ? `（共 ${vc} 讲）` : ''}">▶ 回放，启动！</a>` : ''}
           </div>`;
         }).join('') : `<div class="l2t-cat-empty">暂无课程，可将课程卡片拖到此处</div>`;
 

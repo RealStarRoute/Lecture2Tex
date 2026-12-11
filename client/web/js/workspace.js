@@ -220,11 +220,44 @@ function selectFile(fullpath, el){
   el.classList.add('sel'); browseSel=fullpath; $('btnPick').disabled=false;
   $('pickName').textContent='已选择：'+fullpath;
 }
-function pickFile(){ if(browseSel){ $('mediaPath').value=browseSel; closeModal('mBrowse'); } }
+function pickFile(){
+  if(browseSel){
+    $('mediaPath').value=browseSel;
+    closeModal('mBrowse');
+    autoSelectCourseForMedia(browseSel);
+  }
+}
 function closeModal(id){$(id).classList.remove('open')}
 
 /* ---------------- course dirs（data/<课程名>/<讲次编号>/） ---------------- */
 let COURSE_DIRS=[];
+async function inferCourseForName(nameOrPath){
+  if(!nameOrPath) return null;
+  try{
+    const r=await api('/api/pku/infer-course?name='+encodeURIComponent(nameOrPath));
+    return (r && r.matched && r.course) ? r : null;
+  }catch(_){ return null; }
+}
+async function autoSelectCourseForMedia(nameOrPath){
+  const hit=await inferCourseForName(nameOrPath);
+  if(!hit || !hit.course) return null;
+  const sel=$('targetCourse');
+  if(sel){
+    if(!COURSE_DIRS.some(c=>c.name===hit.course)){
+      COURSE_DIRS.push({name:hit.course,label:hit.course,lecture_count:0,next_no:1,from_pku:Boolean(hit.pku_course_id)});
+      const opt=document.createElement('option');
+      opt.value=hit.course;
+      opt.textContent=`${hit.pku_course_id?'🎓 ':''}${hit.course}（已有 0 讲 · 下一讲 #1）`;
+      const newOpt=sel.querySelector('option[value="__new__"]');
+      if(newOpt) sel.insertBefore(opt, newOpt); else sel.appendChild(opt);
+    }
+    sel.value=hit.course;
+    onTargetCourseChange();
+    const hint=$('courseSaveHint');
+    if(hint) hint.textContent=`已根据文件名自动匹配教学网课程：${hit.course}${hit.date?' · '+hit.date:''}`;
+  }
+  return hit;
+}
 async function loadCourseDirs(preferName=''){
   try{
     const r=await api('/api/vault/course-dirs');
@@ -232,14 +265,17 @@ async function loadCourseDirs(preferName=''){
     const sel=$('targetCourse');
     if(!sel) return;
     const prev=preferName||sel.value;
-    sel.innerHTML=COURSE_DIRS.map(c=>`<option value="${esc(c.name)}">${esc(c.label)}（已有 ${c.lecture_count} 讲 · 下一讲 #${c.next_no}）</option>`).join('')
+    sel.innerHTML='<option value="__auto__">✨ 自动按视频文件名提取课程（支持批量混传）</option>'
+      +COURSE_DIRS.map(c=>`<option value="${esc(c.name)}">${c.from_pku?'🎓 ':''}${esc(c.label)}（已有 ${c.lecture_count} 讲 · 下一讲 #${c.next_no}）</option>`).join('')
       +'<option value="__new__">＋ 新建自定义课程…</option>';
-    if(prev && COURSE_DIRS.some(c=>c.name===prev)){
+    if(prev==='__auto__' || !prev){
+      sel.value='__auto__';
+    }else if(COURSE_DIRS.some(c=>c.name===prev)){
       sel.value=prev;
-    }else if(COURSE_DIRS.length && prev!=='__new__'){
-      sel.value=COURSE_DIRS[COURSE_DIRS.length-1].name;
-    }else{
+    }else if(prev==='__new__'){
       sel.value='__new__';
+    }else{
+      sel.value='__auto__';
     }
     onTargetCourseChange();
   }catch(_){}
@@ -247,6 +283,7 @@ async function loadCourseDirs(preferName=''){
 function selectedCourseName(){
   const sel=$('targetCourse');
   if(!sel) return '';
+  if(sel.value==='__auto__') return '';
   if(sel.value==='__new__') return ($('newCourseName')?.value||'').trim();
   return sel.value||'';
 }
@@ -261,9 +298,14 @@ function onTargetCourseChange(){
 function updateCourseHint(){
   const hint=$('courseSaveHint');
   if(!hint) return;
+  const sel=$('targetCourse');
+  if(sel && sel.value==='__auto__'){
+    hint.textContent='导入或批量拖入视频时，自动从文件名（如「高等代数（I） - 2026-11-12第1-2节 - 王立中.mp4」）提取并归入对应的教学网标准课程目录。';
+    return;
+  }
   const name=selectedCourseName();
   if(!name){
-    hint.textContent='请先选择已有课程或输入自定义课程名（中/英文，如：高等代数）；若通过“浏览”选已在 data/ 内的视频则原地运行。';
+    hint.textContent='请先选择教学网/已有课程，或输入自定义课程名；若通过“浏览”选已在 data/ 内的视频则原地运行。';
     return;
   }
   const hit=COURSE_DIRS.find(c=>c.name===name);
@@ -333,13 +375,18 @@ function uploadSingleFile(file, course, batchPrefix=''){
     x.send(fd);
   });
 }
-function uploadFile(file){
+async function uploadFile(file){
   if(upXHR || upBatchRunning) return toast('已有上传在进行中',false);
   if(!upMediaOk(file.name)) return toast('不支持的文件类型：'+file.name,false);
-  const course=selectedCourseName();
+  let course=selectedCourseName();
+  const hit=await inferCourseForName(file.name);
+  if(hit && hit.course){
+    course=hit.course;
+    await autoSelectCourseForMedia(file.name);
+  }
   if(!course){
-    toast('请先选择已有课程，或输入要新建的课程名（中/英文）',false);
-    $('newCourseName')?.focus();
+    toast('无法从文件名识别课程，请先在下拉框选择课程或输入课程名',false);
+    $('targetCourse')?.focus();
     return;
   }
   upBatchAborted=false;
@@ -424,12 +471,7 @@ async function uploadFiles(fileList){
   if(!files.length) return;
   if(files.length===1){ uploadFile(files[0]); return; }
   if(upXHR || upBatchRunning) return toast('已有上传在进行中',false);
-  const course=selectedCourseName();
-  if(!course){
-    toast('请先选择已有课程，或输入要新建的课程名（中/英文）',false);
-    $('newCourseName')?.focus();
-    return;
-  }
+  const fallbackCourse=selectedCourseName();
   if($('backend').value==='api' && SYS && !SYS.notes_api){
     toast('请先配置讲义 API',false);
     await openSettings();
@@ -444,19 +486,28 @@ async function uploadFiles(fileList){
   upBatchRunning=true;
   upBatchAborted=false;
   let queued=0, failed=0, firstJobId=null;
+  const touchedCourses=new Set();
   try{
     for(let i=0;i<valid.length;i++){
       if(upBatchAborted) break;
       const f=valid[i];
       const prefix=`[${i+1}/${valid.length}] `;
       try{
-        const r=await uploadSingleFile(f, course, prefix);
+        // 每个视频各自按文件名提取对应教学网课程名；识别不到再退回下拉框当前选中的课程
+        const hit=await inferCourseForName(f.name);
+        const fileCourse=(hit && hit.course) ? hit.course : fallbackCourse;
+        if(!fileCourse){
+          throw new Error('无法从文件名提取课程名，请先在下拉框指定兜底课程');
+        }
+        const r=await uploadSingleFile(f, fileCourse, prefix);
         if(upBatchAborted) break;
-        $('upText').textContent=`${prefix}上传完成，正在加入队列：${f.name}`;
-        const jr=await createJobForPath(r.path, r.course||course);
+        const finalCourse=r.course||fileCourse;
+        touchedCourses.add(finalCourse);
+        $('upText').textContent=`${prefix}上传完成，正在加入队列：${f.name} → ${finalCourse}`;
+        const jr=await createJobForPath(r.path, finalCourse);
         queued++;
         if(!firstJobId && jr && jr.job && jr.job.id) firstJobId=jr.job.id;
-        loadCourseDirs(r.course||course);
+        loadCourseDirs();
         await refreshJobs();
         if(!CUR && firstJobId) selectJob(firstJobId);
       }catch(e){
@@ -470,9 +521,10 @@ async function uploadFiles(fileList){
       toast(queued?`已取消剩余上传（已入队 ${queued} 个任务）`:'已取消批量上传',false);
     }else{
       $('upBar').style.width='100%';
+      const courseSummary=touchedCourses.size>1?`（自动归入 ${touchedCourses.size} 门课：${Array.from(touchedCourses).join('、')}）`:'';
       const msg=failed
-        ?`批量完成：已入队 ${queued}/${valid.length} 个任务（失败 ${failed} 个）`
-        :`批量完成：已顺序上传并入队 ${queued} 个任务`;
+        ?`批量完成：已入队 ${queued}/${valid.length} 个任务（失败 ${failed} 个）${courseSummary}`
+        :`批量完成：已顺序上传并入队 ${queued} 个任务${courseSummary}`;
       $('upText').textContent=msg;
       toast(msg, failed===0);
       if(firstJobId && !CUR) selectJob(firstJobId);

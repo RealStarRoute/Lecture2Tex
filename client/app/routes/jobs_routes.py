@@ -248,6 +248,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 handler._json({"error": f"未知后端: {backend}"}, 400)
                 return True
 
+            from app import pku_sync as syncmod
             from app import vault as vaultmod
             req_course = (body.get("course") or "").strip()
             work_dir = ""
@@ -257,20 +258,25 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 work_dir = str(vdir)
                 if not req_course:
                     req_course = vcname
-            elif req_course:
-                try:
-                    ldir, cname, tag = vaultmod.allocate_lecture_dir(
-                        req_course, source_name=Path(media).name
-                    )
-                    ext = Path(media).suffix.lower() or ".mp4"
-                    dest_media = ldir / f"{tag}{ext}"
-                    shutil.copy2(media, dest_media)
-                    media = str(dest_media)
-                    work_dir = str(ldir)
-                    req_course = cname
-                except (OSError, ValueError) as e:
-                    handler._json({"error": f"分配课程目录失败: {e}"}, 400)
-                    return True
+            else:
+                if not req_course or req_course == "__auto__":
+                    inferred = syncmod.infer_course_from_text(media)
+                    if inferred and inferred.get("course"):
+                        req_course = inferred["course"]
+                if req_course and req_course != "__auto__":
+                    try:
+                        ldir, cname, tag = vaultmod.allocate_lecture_dir(
+                            req_course, source_name=Path(media).name
+                        )
+                        ext = Path(media).suffix.lower() or ".mp4"
+                        dest_media = ldir / f"{tag}{ext}"
+                        shutil.copy2(media, dest_media)
+                        media = str(dest_media)
+                        work_dir = str(ldir)
+                        req_course = cname
+                    except (OSError, ValueError) as e:
+                        handler._json({"error": f"分配课程目录失败: {e}"}, 400)
+                        return True
 
             dir_tag = Path(work_dir).name if work_dir else ""
             if body.get("title"):

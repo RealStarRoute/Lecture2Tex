@@ -67,9 +67,35 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
 
     if path == "/api/vault/course-dirs" and method == "GET":
         from app import vault as vaultmod
+        from app import pku_sync as syncmod
+        local_courses = vaultmod.list_course_dirs()
+        by_name = {c["name"]: c for c in local_courses}
+        # 合并教学网已同步课程标准名，方便工作台下拉框直接点选，避免手打产生不一致目录名
+        try:
+            idx_courses = (syncmod.load_index().get("courses") or {})
+            for cid, meta in idx_courses.items():
+                cn = syncmod.clean_course_name(str(meta.get("clean_name") or meta.get("raw_name") or ""))
+                if not cn:
+                    continue
+                if cn in by_name:
+                    by_name[cn]["from_pku"] = True
+                    by_name[cn]["pku_course_id"] = cid
+                else:
+                    entry = {
+                        "name": cn,
+                        "label": cn,
+                        "lecture_count": 0,
+                        "next_no": 1,
+                        "from_pku": True,
+                        "pku_course_id": cid,
+                    }
+                    by_name[cn] = entry
+                    local_courses.append(entry)
+        except Exception:
+            pass
         handler._json({
             "vault_dir": str(vaultmod.vault_root()),
-            "courses": vaultmod.list_course_dirs(),
+            "courses": local_courses,
         })
         return True
 

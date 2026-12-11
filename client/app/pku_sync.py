@@ -47,26 +47,168 @@ _COURSE_ALIASES = {
     "高数": "高等数学",
 }
 
+_SUBCOURSE_MARKERS = ("习题", "上机", "实习", "实验课")
 
-def _match_local_course_dir(clean_name: str) -> tuple[str, str]:
-    """若本地 data/ 已有同名、别名或前缀匹配课程目录，优先复用其 course_id 与目录名。"""
-    norm_target = re.sub(r"[\s()（）【】\[\]IⅠⅡⅢ上下123]+", "", clean_name).lower()
-    existing = vault.list_course_dirs()
-    # 1. 精确匹配
-    for c in existing:
-        if c["name"] == clean_name:
-            return c["name"], c["name"]
-    # 2. 常见课程简称别名匹配（如 data/信物 ↔ 信息科学中的物理学（上））
-    for c in existing:
-        alias_full = _COURSE_ALIASES.get(c["name"])
-        if alias_full and alias_full in clean_name:
-            return c["name"], c["name"]
-    # 3. 去括号/罗马数字后匹配（如「数学分析 (I)」匹配已有「数学分析」）
-    for c in existing:
-        norm_c = re.sub(r"[\s()（）【】\[\]IⅠⅡⅢ上下123]+", "", c["name"]).lower()
-        if norm_c and norm_target and (norm_c == norm_target or norm_c in norm_target or norm_target in norm_c):
-            return c["name"], c["name"]
-    return clean_name, clean_name
+
+def _norm_course_key(name: str) -> str:
+    """用于比较课程名（忽略空格、全半角括号与罗马数字 I/Ⅰ 差异，但保留「习题/上机」等区分词）。"""
+    s = (name or "").strip()
+    # 统一全半角括号与常见罗马数字
+    s = s.replace("（", "(").replace("）", ")").replace("Ⅰ", "I").replace("Ⅱ", "II").replace("Ⅲ", "III")
+    s = re.sub(r"[\s()【】\[\]\-–—_]+", "", s)
+    return s.lower()
+
+
+def _has_subcourse_marker(name: str) -> bool:
+    return any(m in (name or "") for m in _SUBCOURSE_MARKERS)
+
+
+def parse_media_filename(name_or_path: str) -> dict[str, str]:
+    """解析教学网回放或规范命名的视频文件名。
+
+    典型格式：
+      `高等代数（I） - 2026-11-12第1-2节 - 王立中.mp4`
+      `数学分析 (I) - 2026-12-07第3-4节 - 王振富.mp4`
+      `高等代数（I） - 2026-11-12.mp4`
+    """
+    stem = Path(str(name_or_path or "").replace("\\", "/")).stem.strip()
+    if not stem:
+        return {}
+    # 按 ` - `（两侧至少有一侧带空格的连字符）切分，避免把 `2026-11-12` 或 `第1-2节` 切碎
+    parts = [p.strip() for p in re.split(r"\s+[-–—]\s+", stem) if p.strip()]
+    if len(parts) >= 2:
+        date_idx = -1
+        extracted_date = ""
+        for i in range(1, len(parts)):
+            d = vault.extract_date_from_name(parts[i])
+            if d:
+                date_idx = i
+                extracted_date = d
+                break
+        if date_idx >= 1:
+            course_raw = " - ".join(parts[:date_idx]).strip()
+            lecture_title = parts[date_idx].strip()
+            teacher = " - ".join(parts[date_idx + 1:]).strip() if date_idx + 1 < len(parts) else ""
+            if course_raw and not re.fullmatch(r"\d{1,4}", course_raw):
+                return {
+                    "course_raw": course_raw,
+                    "date": extracted_date,
+                    "lecture_title": lecture_title,
+                    "teacher": teacher,
+                }
+    return {}
+
+
+def infer_course_from_text(
+    name_or_path: str,
+    *,
+    pku_courses: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """从视频文件名或路径中自动提取并归一到对应的教学网标准课程名。"""
+    raw = str(name_or_path or "").strip()
+    if not raw:
+        return None
+    courses_map = pku_courses if pku_courses is not None else (load_index().get("courses") or {})
+    # 整理教学网已同步课程（去重 clean_name，按长度降序优先匹配更具体课名如「习题」）
+    pku_list: list[tuple[str, str]] = []
+    seen_clean: set[str] = set()
+    for cid, meta in courses_map.items():
+        cn = clean_course_name(str(meta.get("clean_name") or meta.get("raw_name") or ""))
+        if cn and cn not in seen_clean:
+            seen_clean.add(cn)
+            pku_list.append((cid, cn))
+    pku_list.sort(key=lambda pair: len(pair[1]), reverse=True)
+
+    def _align_to_pku(candidate: str) -> tuple[str, str]:
+        cleaned = clean_course_name(candidate)
+        if not cleaned:
+            return "", ""
+        # 1. 精确同名
+        for cid, cn in pku_list:
+            if cn == cleaned:
+                return cid, cn
+        # 2. 归一化同名（解决全/半角括号、`高等代数 Ⅰ` vs `高等代数（I）`）
+        nk = _norm_course_key(cleaned)
+        cand_sub = _has_subcourse_marker(cleaned)
+        hits = [
+            (cid, cn) for cid, cn in pku_list
+            if _norm_course_key(cn) == nk and _has_subcourse_marker(cn) == cand_sub
+        ]
+        if len(hits) == 1:
+            return hits[0]
+        return "", cleaned
+
+    # 1. 优先解析结构化回放文件名 `<课程名> - <YYYY-MM-DD...> - <教师>.mp4`
+    parsed = parse_media_filename(raw)
+    if parsed.get("course_raw"):
+        cid, aligned = _align_to_pku(parsed["course_raw"])
+        if aligned:
+            return {
+                "matched": True,
+                "course": aligned,
+                "pku_course_id": cid,
+                "reason": "filename_pattern_pku" if cid else "filename_pattern",
+                "date": parsed.get("date") or "",
+                "lecture_title": parsed.get("lecture_title") or "",
+                "teacher": parsed.get("teacher") or "",
+            }
+
+    # 2. 从文件名及直接上级目录名匹配教学网已同步课程
+    p = Path(raw.replace("\\", "/"))
+    haystacks = [p.stem]
+    if p.parent and p.parent.name and p.parent.name not in (".", "/", "data"):
+        haystacks.append(p.parent.name)
+    combined = " ".join(h for h in haystacks if h)
+    combined_norm = _norm_course_key(combined)
+    has_sub = _has_subcourse_marker(combined)
+
+    # 2a. 精确包含教学网标准名（按长度降序）
+    for cid, cn in pku_list:
+        if cn in combined:
+            return {
+                "matched": True,
+                "course": cn,
+                "pku_course_id": cid,
+                "reason": "exact_contains",
+                "date": vault.extract_date_from_name(p.stem) or "",
+            }
+
+    # 2b. 归一化包含匹配（区分主课与习题/上机课，仅唯一命中时返回）
+    norm_hits: list[tuple[str, str]] = []
+    for cid, cn in pku_list:
+        if _has_subcourse_marker(cn) != has_sub:
+            continue
+        nk = _norm_course_key(cn)
+        if nk and len(nk) >= 2 and nk in combined_norm:
+            norm_hits.append((cid, cn))
+    if len(norm_hits) == 1:
+        cid, cn = norm_hits[0]
+        return {
+            "matched": True,
+            "course": cn,
+            "pku_course_id": cid,
+            "reason": "normalized_contains",
+            "date": vault.extract_date_from_name(p.stem) or "",
+        }
+
+    # 2c. 常见简称兜底（仅映射到唯一对应的教学网主课）
+    for short, full_prefix in _COURSE_ALIASES.items():
+        if short in combined:
+            alias_hits = [
+                (cid, cn) for cid, cn in pku_list
+                if full_prefix in cn and _has_subcourse_marker(cn) == has_sub
+            ]
+            if len(alias_hits) == 1:
+                cid, cn = alias_hits[0]
+                return {
+                    "matched": True,
+                    "course": cn,
+                    "pku_course_id": cid,
+                    "reason": "alias",
+                    "date": vault.extract_date_from_name(p.stem) or "",
+                }
+
+    return None
 
 
 def _index_path() -> Path:
@@ -129,9 +271,8 @@ def save_course_record(rec: dict[str, Any]) -> dict[str, Any]:
     rec["updated_at"] = round(time.time(), 1)
     if rec.get("raw_name") and not rec.get("clean_name"):
         rec["clean_name"] = clean_course_name(rec["raw_name"])
-    if rec.get("clean_name") and not rec.get("local_course"):
-        local_name, _ = _match_local_course_dir(rec["clean_name"])
-        rec["local_course"] = local_name
+    if rec.get("clean_name"):
+        rec["local_course"] = rec["clean_name"]
 
     _course_path(cid).write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -166,8 +307,7 @@ def upsert_course_list(courses: list[dict[str, Any]]) -> dict[str, Any]:
         if raw_name:
             rec["raw_name"] = raw_name
             rec["clean_name"] = clean_course_name(raw_name)
-            local_name, _ = _match_local_course_dir(rec["clean_name"])
-            rec["local_course"] = local_name
+            rec["local_course"] = rec["clean_name"]
         if c.get("term"):
             rec["term"] = str(c["term"]).strip()
         if c.get("url"):
@@ -193,8 +333,7 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
     if payload.get("raw_name"):
         rec["raw_name"] = str(payload["raw_name"]).strip()
         rec["clean_name"] = clean_course_name(rec["raw_name"])
-        local_name, _ = _match_local_course_dir(rec["clean_name"])
-        rec["local_course"] = local_name
+        rec["local_course"] = rec["clean_name"]
     if payload.get("url"):
         rec["url"] = str(payload["url"]).strip()
     if isinstance(payload.get("nav_links"), list):
@@ -318,7 +457,7 @@ def build_course_view(
 ) -> dict[str, Any]:
     """构建课堂实录右侧面板完整数据：融合教学网实录 + 本地讲义 + 实时任务/下载进度 + 公告作业课件。"""
     rec = load_course_record(pku_course_id)
-    local_course = rec.get("local_course") or clean_course_name(rec.get("raw_name") or pku_course_id)
+    local_course = rec.get("clean_name") or clean_course_name(rec.get("raw_name") or pku_course_id)
     local_lecs = vault.list_lectures(course_name=local_course)
     local_by_id = {x["id"]: x for x in local_lecs}
     by_vid, by_title, by_date = _scan_local_pku_bindings(local_course, local_lecs)

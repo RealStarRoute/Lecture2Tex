@@ -152,6 +152,12 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             handler._json({"error": str(exc)}, 400)
         return True
 
+    if method == "GET" and path == "/api/pku/infer-course":
+        raw_name = str(q.get("name") or q.get("path") or "").strip()
+        hit = syncmod.infer_course_from_text(raw_name) if raw_name else None
+        handler._json(hit or {"matched": False, "course": "", "pku_course_id": "", "reason": ""})
+        return True
+
     if method == "GET" and path.startswith("/api/pku/course/"):
         cid = urllib.parse.unquote(path[len("/api/pku/course/"):]).strip()
         if not cid:
