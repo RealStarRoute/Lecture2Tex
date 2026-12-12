@@ -7,15 +7,18 @@
 - 原子发布：新 PDF 先落盘到版本化文件 `course.v{N}.pdf` 并校验 `%PDF-` 与 SHA-256，
   最后通过原子替换 `catalog.json` 统一切换版本号、SHA-256 与下载文件（保留前 1 版防断流）；
 - 增量同步与断点续传：全面支持 `ETag` / `If-None-Match`（304）与 `Range` / `If-Range`（206）；
-- 支持整课合订讲义 PDF（主文件）及可选单讲 PDF 列表。
+- 支持整课合订讲义 PDF（主文件）及可选单讲 PDF 列表；
+- 资源防护：并发线程上限（满载直接关闭新连接）+ 每连接空闲超时，防止慢连接拖垮进程。
 
 环境变量：
     HUB_HOST         监听地址（默认 0.0.0.0）
     HUB_PORT         监听端口（默认 8780）
     HUB_DATA_DIR     数据目录（默认 /srv/lecture2tex_hub）
-    HUB_READ_TOKEN   只读访问令牌（分发给各客户端）
-    HUB_ADMIN_TOKEN  管理员发布令牌（仅留在生产机）
+    HUB_READ_TOKEN   只读访问令牌（分发给各客户端；留空则开启公开读）
+    HUB_ADMIN_TOKEN  管理员发布令牌（仅留在生产机；留空则无法上传/删除）
     HUB_MAX_MB       单文件上传上限 MB（默认 500）
+    HUB_MAX_WORKERS  并发连接/线程上限（默认 64）
+    HUB_IDLE_TIMEOUT 连接空闲超时秒数（默认 30）
 """
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import threading
@@ -35,6 +39,8 @@ from typing import Any
 
 HUB_VERSION = "1.0.0"
 CHUNK_SIZE = 256 * 1024
+DEFAULT_MAX_WORKERS = 64
+DEFAULT_IDLE_TIMEOUT = 30.0
 
 
 def _safe_id(raw: str) -> str:
@@ -390,9 +396,9 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
                 return "admin"
             if read_token and tok and hmac.compare_digest(tok, read_token):
                 return "read"
-            if not read_token and not admin_token:
-                return "admin"
-            if not read_token and admin_token:
+            if not read_token:
+                # 未配置只读令牌：开放公开读（涵盖「仅管理员」与「双空」两种配置）；
+                # 「双空」只给匿名读权限，绝不授予匿名管理（上传/删除）权限。
                 return "read"
             return "none"
 
@@ -616,6 +622,79 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
     return HubHandler
 
 
+class LimitedThreadingHTTPServer(ThreadingHTTPServer):
+    """带并发上限与连接空闲超时的 ThreadingHTTPServer。
+
+    - 并发上限：每个连接都要先非阻塞获取一个许可才创建线程；满载时直接关闭新连接
+      （不排队、不建线程，避免连接洪泛把内存/线程数打爆）。
+    - 可靠释放：线程入口 `process_request_thread` 用 try/finally 归还许可，覆盖正常结束、
+      处理异常与线程启动失败，杜绝许可泄漏。
+    - 空闲超时：每连接 `settimeout(idle_timeout)`，HTTP keep-alive 空闲间隔超时后
+      `BaseHTTPRequestHandler` 会关闭该连接并释放许可。
+    """
+
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_cls, *, max_workers: int = 64, idle_timeout: float = 30.0):
+        if int(max_workers) <= 0:
+            raise ValueError("max_workers 必须为正整数")
+        try:
+            idle_timeout = float(idle_timeout)
+        except (TypeError, ValueError):
+            raise ValueError("idle_timeout 必须为正的有限秒数") from None
+        # math.isfinite 同时拒绝 nan / inf（nan 的比较恒为 False，会静默绕过 <= 0 校验）
+        if not math.isfinite(idle_timeout) or idle_timeout <= 0:
+            raise ValueError("idle_timeout 必须为正的有限秒数")
+        self.max_workers = int(max_workers)
+        self.idle_timeout = idle_timeout
+        self._slots = threading.BoundedSemaphore(self.max_workers)
+        self.active_workers = 0
+        self.rejected_connections = 0
+        self._worker_lock = threading.Lock()
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request, client_address) -> None:
+        # 非阻塞抢许可：抢不到说明已满载，立刻关闭新连接（不在 acceptor 里排队）
+        if not self._slots.acquire(blocking=False):
+            with self._worker_lock:
+                self.rejected_connections += 1
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+            return
+        # 许可已到手：先记账再碰 request，确保此后任何异常都能对称归还本连接的许可
+        with self._worker_lock:
+            self.active_workers += 1
+        try:
+            request.settimeout(self.idle_timeout)
+            super().process_request(request, client_address)
+        except BaseException:
+            # settimeout 失败或建线程失败（如线程资源耗尽）也必须归还许可，否则永久泄漏
+            self._release_slot()
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+            raise
+
+    def _release_slot(self) -> None:
+        with self._worker_lock:
+            if self.active_workers > 0:
+                self.active_workers -= 1
+        try:
+            self._slots.release()
+        except ValueError:
+            # BoundedSemaphore 超量释放：说明记账已错乱，不重复归还
+            pass
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release_slot()
+
+
 def create_server(
     host: str,
     port: int,
@@ -624,12 +703,19 @@ def create_server(
     read_token: str = "",
     admin_token: str = "",
     max_mb: int = 500,
-) -> ThreadingHTTPServer:
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
+) -> LimitedThreadingHTTPServer:
+    read_token = (read_token or "").strip()
+    admin_token = (admin_token or "").strip()
+    # 读写令牌相同会让只读客户端也能上传/删除，直接拒绝启动（fail fast）
+    if read_token and admin_token and hmac.compare_digest(read_token, admin_token):
+        raise ValueError("HUB_READ_TOKEN 与 HUB_ADMIN_TOKEN 不得相同：只读令牌将获得管理员权限")
     store = HubStore(data_dir, max_bytes=max_mb * 1024 * 1024)
     handler = make_handler(store, read_token=read_token, admin_token=admin_token)
-    srv = ThreadingHTTPServer((host, port), handler)
-    srv.daemon_threads = True
-    return srv
+    return LimitedThreadingHTTPServer(
+        (host, port), handler, max_workers=max_workers, idle_timeout=idle_timeout,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -640,18 +726,35 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--read-token", default=os.environ.get("HUB_READ_TOKEN", ""))
     ap.add_argument("--admin-token", default=os.environ.get("HUB_ADMIN_TOKEN", ""))
     ap.add_argument("--max-mb", type=int, default=int(os.environ.get("HUB_MAX_MB", "500")))
+    ap.add_argument("--max-workers", type=int,
+                    default=int(os.environ.get("HUB_MAX_WORKERS", str(DEFAULT_MAX_WORKERS))))
+    ap.add_argument("--idle-timeout", type=float,
+                    default=float(os.environ.get("HUB_IDLE_TIMEOUT", str(DEFAULT_IDLE_TIMEOUT))))
     args = ap.parse_args(argv)
+    if args.max_workers <= 0:
+        ap.error("--max-workers 必须为正整数")
+    if args.idle_timeout <= 0 or not math.isfinite(args.idle_timeout):
+        ap.error("--idle-timeout 必须为正的有限秒数")
 
-    srv = create_server(
-        args.host,
-        args.port,
-        Path(args.data_dir),
-        read_token=args.read_token.strip(),
-        admin_token=args.admin_token.strip(),
-        max_mb=args.max_mb,
-    )
+    try:
+        srv = create_server(
+            args.host,
+            args.port,
+            Path(args.data_dir),
+            read_token=args.read_token.strip(),
+            admin_token=args.admin_token.strip(),
+            max_mb=args.max_mb,
+            max_workers=args.max_workers,
+            idle_timeout=args.idle_timeout,
+        )
+    except ValueError as exc:
+        ap.error(str(exc))
+
     print(f"[cloud_hub] Lecture2Tex Hub v{HUB_VERSION} listening on http://{args.host}:{args.port} "
-          f"(data={Path(args.data_dir).resolve()})", flush=True)
+          f"(data={Path(args.data_dir).resolve()}, max_workers={args.max_workers}, "
+          f"idle_timeout={args.idle_timeout:g}s)", flush=True)
+    if not args.read_token.strip() and not args.admin_token.strip():
+        print("[cloud_hub] 警告：未配置任何令牌，仅开放公开读，上传/删除已禁用。", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

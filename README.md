@@ -111,6 +111,7 @@
 | `./eval/run_all_tests.sh` | ⭐ **一键全链路测试**：运行 DAG、01–07/06b 与 `client/` 单元测试及脚本语法检查 |
 | `./offline_check.sh` | ⭐ **断网自检**：验证全本地链路不依赖网络（当前 **12/12 通过**） |
 | `client/Lecture2TeX.bat` / `client/run.sh` | Windows 桌面客户端 / Linux WebUI 服务与 Worker，见 [客户端说明](client/README.md) 与 [服务说明](client/SERVICE.md) |
+| `cloud_hub/server.py` | **云主机 (0) 讲义分发中心**：双令牌鉴权、原子发布、ETag/Range 续传，并发上限 64 + 空闲超时 30s；部署与权限矩阵见 [cloud_hub/README.md](cloud_hub/README.md) |
 
 **操作与评测文档速查**：
 
@@ -129,6 +130,7 @@
 | **`eval/filter_screen_boards.py`** | 幕布假板过滤（默认已集成进 `run.sh` 阶段 ① 之后） |
 | **`eval/asr_terms.py`** | **ASR 术语召回评测** |
 | **`eval/README.md`** | 5 个自检指标的现状、算法与口径 |
+| **`cloud_hub/README.md`** | **云主机分发中心**：systemd/Nginx 部署、令牌组合权限矩阵、并发上限与空闲超时调参 |
 | `steps/00_env/test_env.py` | 环境配好后跑这个自检 |
 
 ---

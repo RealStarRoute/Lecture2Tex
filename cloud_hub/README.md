@@ -50,3 +50,37 @@ server {
 
 - **生产机**：在客户端「设置 → 云端讲义中心」填入云主机地址（如 `http://10.129.80.196:8780` 或 HTTPS 域名）、`read_token` 与 `admin_token`。
 - **其他电脑客户端**：只需填入云主机地址与 `read_token`（只读），打开教学网首页或课程页即可自动匹配并获取对应课程讲义 PDF。
+- **令牌优先级**（`client/app/cloud_sync.py`）：目录/健康检查/下载等读请求**优先发只读令牌**，仅当未配置 `read_token` 时用 `admin_token` 读（兼容「仅管理员」配置）；发布/删除**只发 `admin_token`**，未配置时直接报错，绝不降级为只读令牌。
+
+## 3. 权限语义（令牌组合）
+
+| `HUB_READ_TOKEN` | `HUB_ADMIN_TOKEN` | GET 目录/PDF | PUT / DELETE |
+|---|---|---|---|
+| 已配置 | 已配置（且与读令牌**不同**） | 需读/管理员令牌 | 仅管理员令牌 |
+| 已配置 | 空 | 需读令牌 | **全部拒绝**（无管理员令牌） |
+| 空 | 已配置 | **公开读**（无需令牌） | 仅管理员令牌 |
+| 空 | 空 | **公开读**（无需令牌） | **匿名管理已禁用**，一律 403 |
+
+- 读写令牌相同会在启动时 **ValueError 拒绝启动**：否则只读令牌等于管理员令牌，任何只读客户端都能上传/删除。
+- 双空令牌只开放公开读，不再授予匿名管理员权限；确需发布请配置 `HUB_ADMIN_TOKEN`。
+
+## 4. 资源防护（并发上限与空闲超时）
+
+`create_server(..., max_workers=..., idle_timeout=...)` 使用 `LimitedThreadingHTTPServer`：
+
+| 参数 / 环境变量 / 命令行 | 默认 | 说明 |
+|---|---|---|
+| `max_workers` / `HUB_MAX_WORKERS` / `--max-workers` | `64` | 并发连接（线程）上限，必须为正整数 |
+| `idle_timeout` / `HUB_IDLE_TIMEOUT` / `--idle-timeout` | `30` | 单连接空闲超时（秒），必须为正的**有限**数（拒绝 `nan` / `inf`） |
+
+- **非阻塞获取**：accept 后先 `BoundedSemaphore.acquire(blocking=False)`，抢不到即认为满载，**立刻关闭新连接**且不创建线程（不排队，避免连接洪泛耗尽线程/内存）。
+- **可靠释放**：许可在线程入口 `process_request_thread` 的 `finally` 中归还，覆盖正常结束、处理异常与线程启动失败；`settimeout` 等建线程前的异常也在 `process_request` 中对称归还，不会泄漏或误减其他连接的计数。
+- **空闲超时**：每连接 `settimeout(idle_timeout)`，HTTP keep-alive 空闲超过该时长后由 `BaseHTTPRequestHandler` 关闭连接并释放许可；慢连接不会长期占用名额。
+- 满载丢弃与超时关闭都只影响新建/空闲连接，**已建立的上传、下载与 Range 续传语义不变**。
+
+自检（本地回环 + 临时目录，不触碰线上与正式数据）：
+
+```bash
+cd cloud_hub && python3 -m unittest test_server      # 并发上限/许可释放/空闲超时/权限矩阵
+cd client && python3 -m unittest tests.test_cloud_sync   # 客户端令牌优先级与发布鉴权
+```

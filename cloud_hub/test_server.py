@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -55,7 +57,8 @@ class CloudHubServerTest(unittest.TestCase):
             with NO_PROXY.open(req, timeout=10) as resp:
                 return resp.status, dict(resp.headers), resp.read()
         except urllib.error.HTTPError as exc:
-            return exc.code, dict(exc.headers), exc.read()
+            with exc:
+                return exc.code, dict(exc.headers), exc.read()
 
     def test_auth_matrix_and_pdf_validation(self):
         # 无 Token 访问 catalog 被拒 401
@@ -81,6 +84,18 @@ class CloudHubServerTest(unittest.TestCase):
             headers={"X-Content-SHA256": "0" * 64},
         )
         self.assertEqual(st, 400)
+
+    def test_failed_update_preserves_published_pdf(self):
+        url = "/api/v1/courses/rollback/pdf"
+        original = b"%PDF-1.5\noriginal\n%%EOF\n"
+        self.assertEqual(self._req("PUT", url, token=self.admin_tok, data=original)[0], 200)
+        status, _, _ = self._req("PUT", url, token=self.admin_tok,
+                                 data=original.replace(b"original", b"changed"),
+                                 headers={"X-Content-SHA256": "0" * 64})
+        self.assertEqual(status, 400)
+        status, _, body = self._req("GET", url, token=self.read_tok)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, original)
 
     def test_atomic_versioned_publish_etag_and_range(self):
         pdf_v1 = b"%PDF-1.5\n" + (b"A" * 4096) + b"\n%%EOF\n"
@@ -159,6 +174,7 @@ class CloudHubServerTest(unittest.TestCase):
                                                 headers={"Content-Length": str(len(pdf))}, method="PUT")
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     NO_PROXY.open(req_no, timeout=10)
+                ctx.exception.close()
                 self.assertEqual(ctx.exception.code, 403)
                 # 带 admin_token PUT -> 200
                 req_ok = urllib.request.Request(
@@ -178,6 +194,177 @@ class CloudHubServerTest(unittest.TestCase):
             finally:
                 srv2.shutdown()
                 srv2.server_close()
+
+
+class HubResourceLimitTest(unittest.TestCase):
+    """并发上限、许可可靠释放、空闲超时与令牌权限语义（本地临时目录 + 回环 socket）。"""
+
+    def setUp(self) -> None:
+        os.environ["HUB_QUIET"] = "1"
+
+    def _start(self, *, read_token: str = "", admin_token: str = "", **kw):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        srv = hub.create_server("127.0.0.1", 0, Path(td.name),
+                                read_token=read_token, admin_token=admin_token, **kw)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def _wait_until(self, predicate, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return predicate()
+
+    def _open_conn(self, srv) -> socket.socket:
+        c = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+        self.addCleanup(lambda: c.close())
+        return c
+
+    def _get_status(self, srv, path: str = "/api/v1/health", token: str = "") -> int:
+        hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{path}", headers=hdrs)
+        try:
+            with NO_PROXY.open(req, timeout=10) as resp:
+                resp.read()
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            exc.read()
+            exc.close()
+            return exc.code
+
+    def test_invalid_limits_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            for bad in (0, -1, float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError, msg=f"idle_timeout={bad}"):
+                    hub.LimitedThreadingHTTPServer(("127.0.0.1", 0), object, idle_timeout=bad)
+            with self.assertRaises(ValueError):
+                hub.LimitedThreadingHTTPServer(("127.0.0.1", 0), object, max_workers=0)
+            with self.assertRaises(ValueError):
+                hub.create_server("127.0.0.1", 0, Path(td), read_token="same", admin_token="same")
+
+    def test_concurrency_cap_rejects_and_releases(self):
+        srv = self._start(read_token="rt", max_workers=1, idle_timeout=0.5)
+        self.assertEqual(self._get_status(srv), 200)
+
+        # 占住唯一许可：连接已 accept 但未发送任何请求字节
+        busy = self._open_conn(srv)
+        self.assertTrue(self._wait_until(lambda: srv.active_workers == 1),
+                        f"active_workers={srv.active_workers}")
+
+        # 满载时新连接被立即关闭（非阻塞获取失败 -> 不建线程）
+        rejected = self._open_conn(srv)
+        self.assertTrue(self._wait_until(lambda: srv.rejected_connections == 1))
+        self.assertEqual(rejected.recv(16), b"")
+        self.assertEqual(srv.active_workers, 1)
+
+        # 空闲超时关闭占位连接 -> 许可归还，服务恢复
+        self.assertEqual(busy.recv(64), b"")
+        self.assertTrue(self._wait_until(lambda: srv.active_workers == 0),
+                        f"active_workers={srv.active_workers}")
+        self.assertEqual(self._get_status(srv), 200)  # 满载期间从未真正占死
+
+    def test_slot_released_on_thread_start_failure(self):
+        srv = self._start(read_token="rt", max_workers=2, idle_timeout=30)
+        busy = self._open_conn(srv)
+        self.assertTrue(self._wait_until(lambda: srv.active_workers == 1))
+
+        orig = threading.Thread.start
+        calls = {"n": 0}
+
+        def boom(self_, *a, **kw):
+            calls["n"] += 1
+            raise RuntimeError("模拟线程资源耗尽")
+
+        bad = None
+        threading.Thread.start = boom
+        try:
+            bad = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+            self.assertTrue(self._wait_until(lambda: calls["n"] >= 1), "未走到建线程路径")
+        finally:
+            threading.Thread.start = orig
+        # 建线程抛错后：许可已归还（active_workers 不变），且被拒连接立刻关闭
+        self.assertEqual(srv.active_workers, 1)
+        if bad is not None:
+            bad.settimeout(5)
+            self.assertEqual(bad.recv(16), b"")
+            bad.close()
+        busy.close()
+        self.assertTrue(self._wait_until(lambda: srv.active_workers == 0),
+                        f"active_workers={srv.active_workers}")
+        self.assertEqual(self._get_status(srv), 200)
+
+    def test_idle_timeout_closes_quiet_connection(self):
+        srv = self._start(read_token="rt", max_workers=4, idle_timeout=0.5)
+        s = self._open_conn(srv)
+        s.settimeout(5)
+        start = time.monotonic()
+        self.assertEqual(s.recv(64), b"")
+        self.assertLess(time.monotonic() - start, 4.0)
+        self.assertTrue(self._wait_until(lambda: srv.active_workers == 0))
+
+    def test_idle_keepalive_request_then_timeout(self):
+        srv = self._start(read_token="rt", max_workers=4, idle_timeout=0.5)
+        s = self._open_conn(srv)
+        s.settimeout(5)
+        s.sendall(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+        # 读完整个响应（含响应体），否则剩余字节会被误当作「连接是否关闭」的信号
+        buf = b""
+        while b'"courses_count"' not in buf:
+            chunk = s.recv(4096)
+            self.assertTrue(chunk, "连接在响应完成前被关闭")
+            buf += chunk
+        self.assertIn(b"200 OK", buf)
+        # 响应已完整读走，随后空闲超过 idle_timeout -> 服务端关闭连接
+        self.assertEqual(s.recv(64), b"")
+        self.assertTrue(self._wait_until(lambda: srv.active_workers == 0))
+
+    def test_dual_empty_tokens_public_read_but_no_anonymous_admin(self):
+        srv = self._start(read_token="", admin_token="")
+        pdf = b"%PDF-1.5\ndual empty\n%%EOF\n"
+        # 公开读仍可用
+        self.assertEqual(self._get_status(srv, "/api/v1/catalog"), 200)
+        self.assertEqual(self._get_status(srv, "/api/v1/health"), 200)
+        # 匿名管理被拒：PUT / DELETE 均 403
+        for method in ("PUT", "DELETE"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_address[1]}/api/v1/courses/_900_1/pdf",
+                data=pdf if method == "PUT" else None,
+                headers={"Content-Length": str(len(pdf))} if method == "PUT" else {},
+                method=method,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                NO_PROXY.open(req, timeout=10)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+
+    def test_admin_only_still_public_read(self):
+        srv = self._start(read_token="", admin_token="only_admin", max_workers=4)
+        pdf = b"%PDF-1.5\nadmin only\n%%EOF\n"
+        self.assertEqual(self._get_status(srv, "/api/v1/catalog"), 200)
+        st, _, _ = self._put(srv, pdf, token="only_admin")
+        self.assertEqual(st, 200)
+        self.assertEqual(self._get_status(srv, "/api/v1/courses/_901_1/pdf"), 200)
+
+    def _put(self, srv, pdf: bytes, *, token: str = ""):
+        hdrs = {"Content-Length": str(len(pdf))}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_address[1]}/api/v1/courses/_901_1/pdf",
+            data=pdf, headers=hdrs, method="PUT",
+        )
+        try:
+            with NO_PROXY.open(req, timeout=10) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            body = exc.read()
+            exc.close()
+            return exc.code, dict(exc.headers), body
 
 
 if __name__ == "__main__":

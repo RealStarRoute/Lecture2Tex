@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
 import tempfile
@@ -176,6 +178,124 @@ class CloudSyncClientTest(unittest.TestCase):
             r_off = cloud_sync.pull_course_pdf(self.cfg_read, "_301_1", force=True)
             self.assertTrue(r_off["from_cache"])
             self.assertEqual(Path(r_off["path"]).read_bytes(), pdf_v2)
+
+    def test_token_priority_read_only_and_admin_only(self):
+        # 普通读优先只读令牌；发布只用管理员令牌，且绝不降级为只读令牌
+        s_both = cloud_sync.cloud_settings(self.cfg_admin)
+        self.assertEqual(cloud_sync._auth_token(s_both), "rtok")
+        self.assertEqual(cloud_sync._auth_token(s_both, require_admin=True), "atok")
+
+        s_admin_only = cloud_sync.cloud_settings(
+            {"cloud_hub": {"enabled": True, "base_url": self.base, "read_token": "", "admin_token": "atok"}}
+        )
+        # 仅管理员配置：兼容用管理员令牌读
+        self.assertEqual(cloud_sync._auth_token(s_admin_only), "atok")
+        self.assertEqual(cloud_sync._auth_token(s_admin_only, require_admin=True), "atok")
+
+        s_read_only = cloud_sync.cloud_settings(self.cfg_read)
+        self.assertEqual(cloud_sync._auth_token(s_read_only), "rtok")
+        self.assertEqual(cloud_sync._auth_token(s_read_only, require_admin=True), "")
+        with self.assertRaises(RuntimeError):
+            cloud_sync._admin_auth_token(s_read_only)
+
+    def test_read_token_used_for_catalog_and_pull(self):
+        """双令牌配置下，读路径只发只读令牌也能正常拉取（管理员令牌不外泄到只读请求）。"""
+        with patch.object(cloud_sync, "cache_root", return_value=self.cache_dir):
+            pdf = b"%PDF-1.5\n" + (b"token-priority" * 300) + b"\n%%EOF\n"
+            p = self.root / "prio.pdf"
+            p.write_bytes(pdf)
+            cloud_sync._put_pdf_file(
+                f"{self.base}/api/v1/courses/_401_1/pdf", p,
+                admin_token="atok", extra_headers={"X-Course-Name": "Prio"}, timeout=15,
+            )
+            cfg_both = {
+                "cloud_hub": {"enabled": True, "base_url": self.base,
+                              "read_token": "rtok", "admin_token": "atok", "timeout": 15}
+            }
+            cat = cloud_sync.fetch_catalog(cfg_both, force=True)
+            self.assertTrue(cat["online"])
+            self.assertIn("_401_1", cat["courses"])
+            r = cloud_sync.pull_course_pdf(cfg_both, "_401_1", force=True)
+            self.assertEqual(Path(r["path"]).read_bytes(), pdf)
+
+    def test_publish_and_pull_two_lectures(self):
+        # 只替代本地课程发现和排版，上传、下载与服务端存储均走真实 HTTP。
+        lectures = []
+        for key in ("1", "2"):
+            folder = self.root / key
+            folder.mkdir()
+            (folder / "notes.pdf").write_bytes(b"%PDF-1.5\n" + key.encode() * 300000 + b"\n%%EOF\n")
+            lectures.append(dict(id=key, title="第" + key + "讲", has_pdf=True))
+        book = self.root / "book.pdf"
+        book.write_bytes(b"%PDF-1.5\n" + b"book" * 2000 + b"\n%%EOF\n")
+        with (
+            patch.object(cloud_sync, "cache_root", return_value=self.cache_dir),
+            patch.object(cloud_sync.vault, "list_lectures", return_value=lectures),
+            patch.object(cloud_sync.vault, "resolve_lecture_dir", side_effect=lambda key: self.root / key),
+            patch.object(cloud_sync.pdf_tools, "build_course_booklet", return_value={"pdf_path": str(book)}),
+        ):
+            def publish(cid, include=True):
+                return cloud_sync.publish_course(self.cfg_admin, pku_course_id=cid,
+                    clean_name="数学分析", teacher="王老师", include_lectures=include)
+
+            self.assertEqual(publish("course")["uploaded_lectures"], 2)
+            result = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
+            self.assertEqual(result["lecture_errors"], [])
+            self.assertEqual(result["synced_lectures"], 2)
+            path = Path(result["path"])
+            self.assertEqual(path.read_bytes(), book.read_bytes())
+            for key in ("1", "2"):
+                self.assertEqual((path.parent / "lectures" / (key + ".pdf")).read_bytes(),
+                                 (self.root / key / "notes.pdf").read_bytes())
+            self.assertEqual(publish("course")["uploaded_lectures"], 0)
+            second = self.root / "2" / "notes.pdf"
+            second.write_bytes(second.read_bytes().replace(b"222", b"333"))
+            self.assertEqual(publish("course")["uploaded_lectures"], 1)
+            updated = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
+            self.assertEqual((updated["synced_lectures"], updated["cached_lectures"]), (1, 1))
+            self.assertEqual((path.parent / "lectures/2.pdf").read_bytes(), second.read_bytes())
+            self.assertEqual(publish("bookonly", False)["uploaded_lectures"], 0)
+            self.assertEqual(cloud_sync.pull_course_pdf(self.cfg_read, "bookonly")["total_lectures"], 0)
+            path.write_bytes(b"broken")
+            repaired = cloud_sync.pull_course_pdf(self.cfg_read, "course")
+            self.assertFalse(repaired["from_cache"])
+            self.assertEqual(path.read_bytes(), book.read_bytes())
+
+    def test_short_response_and_concurrent_resume(self):
+        pdf = b"%PDF-1.5\n" + b"data" * 10000 + b"\n%%EOF\n"
+        sha = hashlib.sha256(pdf).hexdigest()
+        source = self.root / "source.pdf"
+        source.write_bytes(pdf)
+        url = self.base + "/api/v1/courses/resume/pdf"
+        cloud_sync._put_pdf_file(url, source, admin_token="atok", extra_headers={}, timeout=10)
+        target = self.cache_dir / "course.pdf"
+
+        def download():
+            return cloud_sync._download_with_resume(
+                url, target, self.cache_dir / "meta.json", token="rtok",
+                expected_sha256=sha, timeout=10)
+
+        short = io.BytesIO(pdf[:1500])
+        short.headers = {"Content-Length": str(len(pdf)), "ETag": sha}
+        with patch.object(cloud_sync, "_http_open", return_value=short):
+            with self.assertRaisesRegex(RuntimeError, "下载中断"):
+                download()
+        self.assertEqual(target.with_suffix(".pdf.part").read_bytes(), pdf[:1500])
+        with patch.object(cloud_sync, "_http_open", wraps=cloud_sync._http_open) as opened:
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                results = list(pool.map(lambda _: download(), range(5)))
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual(opened.call_args.args[0].get_header("Range"), "bytes=1500-")
+        self.assertEqual(sum(r["from_cache"] for r in results), 4)
+        self.assertEqual(target.read_bytes(), pdf)
+
+    def test_publish_requires_admin_token(self):
+        with patch.object(cloud_sync, "cache_root", return_value=self.cache_dir):
+            cfg = {"cloud_hub": {"enabled": True, "base_url": self.base,
+                                 "read_token": "rtok", "admin_token": "", "timeout": 15}}
+            with self.assertRaises(RuntimeError) as ctx:
+                cloud_sync.publish_course(cfg, pku_course_id="_402_1", clean_name="ReadOnly")
+            self.assertIn("admin_token", str(ctx.exception))
 
 
 if __name__ == "__main__":

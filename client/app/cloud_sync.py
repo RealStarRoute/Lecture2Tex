@@ -26,6 +26,7 @@ _CATALOG_MEM: dict[str, Any] = {"url": "", "ts": 0.0, "etag": "", "data": None}
 
 _PUBLISH_LOCKS_GUARD = threading.Lock()
 _COURSE_PUBLISH_LOCKS: dict[str, threading.Lock] = {}
+_DOWNLOAD_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -100,9 +101,23 @@ def cloud_settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def _auth_token(settings: dict[str, Any], *, require_admin: bool = False) -> str:
+    """挑选请求令牌。
+
+    - 普通读（目录/健康检查/下载）优先只读令牌，避免把管理员令牌发到只读请求上；
+      仅在未配置只读令牌时兼容仅管理员配置（用管理员令牌读）。
+    - 发布/删除（require_admin=True）只使用管理员令牌，绝不降级为只读令牌。
+    """
     if require_admin:
         return settings["admin_token"]
-    return settings["admin_token"] or settings["read_token"]
+    return settings["read_token"] or settings["admin_token"]
+
+
+def _admin_auth_token(settings: dict[str, Any]) -> str:
+    """发布前取管理员令牌；未配置时给出明确错误，不静默降级。"""
+    token = settings["admin_token"]
+    if not token:
+        raise RuntimeError("未填写管理员发布密钥（admin_token），当前为只读客户端")
+    return token
 
 
 def _http_open(req: urllib.request.Request, timeout: int):
@@ -225,6 +240,7 @@ def fetch_catalog(cfg: dict[str, Any] | None = None, *, force: bool = False) -> 
                 _CATALOG_MEM.update({"url": s["base_url"], "ts": now, "etag": etag, "data": result})
             return dict(result)
     except urllib.error.HTTPError as exc:
+        exc.close()
         if exc.code == 304 and cached_doc is not None:
             result = {"online": True, "enabled": True, "courses": cached_doc.get("courses") or {},
                       "updated_at": cached_doc.get("updated_at", 0), "etag": known_etag}
@@ -444,6 +460,16 @@ def match_course(
 
 
 def _download_with_resume(
+    url: str, target_path: Path, meta_path: Path, *, token: str,
+    expected_sha256: str, timeout: int,
+) -> dict[str, Any]:
+    # 后台预取和用户点开同一讲时，共用的临时文件只能由一个下载者写入。
+    with _DOWNLOAD_LOCKS[hash(target_path) % len(_DOWNLOAD_LOCKS)]:
+        return _download_locked(url, target_path, meta_path, token=token,
+                                expected_sha256=expected_sha256, timeout=timeout)
+
+
+def _download_locked(
     url: str,
     target_path: Path,
     meta_path: Path,
@@ -461,7 +487,11 @@ def _download_with_resume(
         except Exception:
             cached_sha = ""
 
-    if target_path.is_file() and expected_sha256 and cached_sha == expected_sha256:
+    try:
+        valid_cache = bool(cached_sha and target_path.is_file() and _sha256_file(target_path) == cached_sha)
+    except OSError:
+        valid_cache = False
+    if valid_cache and expected_sha256 and cached_sha == expected_sha256:
         return {"path": target_path, "sha256": cached_sha, "from_cache": True}
 
     part_path = target_path.with_suffix(".pdf.part")
@@ -482,7 +512,7 @@ def _download_with_resume(
     headers: dict[str, str] = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    if cached_sha and target_path.is_file() and not resume_offset:
+    if valid_cache and not resume_offset:
         headers["If-None-Match"] = f'"{cached_sha}"'
     if resume_offset > 0:
         headers["Range"] = f"bytes={resume_offset}-"
@@ -510,23 +540,27 @@ def _download_with_resume(
                     fh.write(chunk)
                 fh.flush()
                 os.fsync(fh.fileno())
+                length = resp.headers.get("Content-Length")
+                if length is not None and fh.tell() - resume_offset != int(length):
+                    raise IOError("下载中断，已保留临时文件供续传")
     except urllib.error.HTTPError as exc:
-        if exc.code == 304 and target_path.is_file():
+        exc.close()
+        if exc.code == 304 and valid_cache:
             return {"path": target_path, "sha256": cached_sha, "from_cache": True}
-        if exc.code == 416:
+        if exc.code == 416 and resume_offset:
             # Range 越界，清理 .part 退回整文件重下一次
             part_path.unlink(missing_ok=True)
             part_etag_path.unlink(missing_ok=True)
-            return _download_with_resume(
+            return _download_locked(
                 url, target_path, meta_path,
                 token=token, expected_sha256=expected_sha256, timeout=timeout,
             )
-        if target_path.is_file():
+        if valid_cache:
             return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": f"HTTP {exc.code}"}
         raise RuntimeError(f"下载云端 PDF 失败（HTTP {exc.code}）") from exc
     except Exception as exc:
         # 下载中断：保留 .part 供下次 Range 续传；若有旧版缓存则直接降级返回旧版
-        if target_path.is_file():
+        if valid_cache:
             return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": str(exc)}
         raise RuntimeError(f"下载云端 PDF 失败：{exc}") from exc
 
@@ -536,7 +570,7 @@ def _download_with_resume(
     if magic != b"%PDF-":
         part_path.unlink(missing_ok=True)
         part_etag_path.unlink(missing_ok=True)
-        if target_path.is_file():
+        if valid_cache:
             return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": "云端文件不是有效 PDF"}
         raise RuntimeError("下载的云端文件不是有效的 PDF")
 
@@ -545,7 +579,7 @@ def _download_with_resume(
     if want_sha and actual_sha.lower() != want_sha:
         part_path.unlink(missing_ok=True)
         part_etag_path.unlink(missing_ok=True)
-        if target_path.is_file():
+        if valid_cache:
             return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": "SHA-256 校验不匹配"}
         raise RuntimeError(f"云端 PDF SHA-256 校验失败（期望 {want_sha[:12]}，实际 {actual_sha[:12]}）")
 
@@ -695,8 +729,7 @@ def publish_course(
     s = cloud_settings(cfg)
     if not s["enabled"]:
         raise RuntimeError("请先在设置中启用并填写云主机地址")
-    if not s["admin_token"]:
-        raise RuntimeError("未填写管理员发布密钥（admin_token），当前为只读客户端")
+    admin_token = _admin_auth_token(s)
 
     # 快速预检云主机连通性（5s 超时，避免云端未启动时长时间卡死）
     try:
@@ -775,7 +808,7 @@ def publish_course(
                 ldate = vault.extract_date_from_name(ldir.name if ldir else lec.get("title") or "") or ""
                 lurl = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/lectures/{urllib.parse.quote(lkey, safe='')}"
                 _put_pdf_file(
-                    lurl, lpdf, admin_token=s["admin_token"],
+                    lurl, lpdf, admin_token=admin_token,
                     extra_headers={
                         "X-Lecture-Title": urllib.parse.quote(str(lec.get("title") or lkey)),
                         "X-Lecture-Date": urllib.parse.quote(ldate),
@@ -795,7 +828,7 @@ def publish_course(
         resp = _put_pdf_file(
             url,
             booklet_pdf,
-            admin_token=s["admin_token"],
+            admin_token=admin_token,
             extra_headers={
                 "X-Course-Name": urllib.parse.quote(cname),
                 "X-Course-Raw-Name": urllib.parse.quote(raw_name),
