@@ -57,7 +57,10 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
 
     if method == "GET" and path == "/api/cloud/catalog":
         force = str(q.get("force") or "").lower() in ("1", "true", "yes")
-        handler._json(cloudmod.fetch_catalog(cfg, force=force))
+        result = cloudmod.fetch_catalog(cfg, force=force)
+        if srv.cfgmod.hosted_service():
+            result = {key: result[key] for key in ("online", "enabled", "courses", "updated_at") if key in result}
+        handler._json(result)
         return True
 
     if method == "POST" and path == "/api/cloud/bind":
@@ -143,12 +146,20 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 res = cloudmod.pull_lecture_pdf(cfg, rcid, lkey)
                 _serve_pdf_file(handler, Path(res["path"]), f"{lkey}.pdf")
             except Exception as exc:
-                handler._json({"error": str(exc)}, 400)
+                handler._json({"error": "云端讲义暂时无法读取" if srv.cfgmod.hosted_service() else str(exc)}, 400)
             return True
 
         m_course = re.match(r"^/api/cloud/pdf/([^/]+)$", path)
         if m_course:
-            handler._json({"error": "云端仅提供单讲讲义"}, 410)
+            try:
+                booklet = cloudmod.pull_booklet(cfg, urllib.parse.unquote(m_course.group(1)))
+            except (OSError, RuntimeError, ValueError):
+                handler._json({"error": "云端合订本暂时无法读取"}, 502)
+                return True
+            if booklet is None:
+                handler._json({"error": "云端没有已归档的合订本"}, 404)
+            else:
+                _serve_pdf_file(handler, booklet, "booklet.pdf")
             return True
 
     return False

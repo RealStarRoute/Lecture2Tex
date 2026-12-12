@@ -74,4 +74,5 @@ def logout(token):
         conn.execute("DELETE FROM sessions WHERE token = ?", (digest(token),))
 
 def cookie(token):
-    return f"vidsum_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={TTL if token else 0}"
+    secure = "; Secure" if _cfgmod.hosted_service() else ""
+    return f"vidsum_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={TTL if token else 0}{secure}"

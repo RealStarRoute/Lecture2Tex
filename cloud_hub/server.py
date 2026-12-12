@@ -187,6 +187,7 @@ class HubStore:
         clean_name: str = "",
         term: str = "",
         expected_sha256: str = "",
+        skip_existing_video: bool = False,
     ) -> dict[str, Any]:
         cid = (course_id or "").strip()
         if not cid:
@@ -224,6 +225,15 @@ class HubStore:
                     "lectures": {},
                 }
             lectures = dict(entry.get("lectures") or {})
+            if skip_existing_video:
+                for existing in lectures.values():
+                    filename = str(existing.get("file") or "")
+                    if existing.get("video_id") == video_id and filename and (ldir / filename).is_file():
+                        tmp_path.unlink(missing_ok=True)
+                        return {**existing, "skipped_existing": True}
+                # 自动上传不能因同一日期的目录名相同而覆盖另一段实录。
+                if safe_lkey in lectures and lectures[safe_lkey].get("video_id") != video_id:
+                    safe_lkey = "video-" + hashlib.sha256(video_id.encode()).hexdigest()[:32]
             prev_lec = lectures.get(safe_lkey) or {}
             new_lver = int(prev_lec.get("version") or 0) + 1
             prev_lfile = str(prev_lec.get("file") or "")
@@ -268,6 +278,49 @@ class HubStore:
         p = self.courses_dir / str(entry["safe_id"]) / "lectures" / str(lmeta["file"])
         return (p if p.is_file() else None), lmeta
 
+    def build_booklet(self, course_id: str) -> dict[str, Any]:
+        import fitz
+
+        with self._lock:
+            doc, _ = self.load_catalog()
+            entry = doc["courses"].get(course_id)
+            if not entry or not entry.get("lectures"):
+                raise ValueError("课程没有已发布的单讲讲义")
+            rows = sorted(entry["lectures"].values(), key=lambda row: (row.get("date", ""), row["lecture_key"]))
+            signature = hashlib.sha256(json.dumps([(row["lecture_key"], row["sha256"]) for row in rows]).encode()).hexdigest()
+            directory = self.courses_dir / entry["safe_id"]
+            prior = entry.get("file") or ""
+            if prior and entry.get("booklet_signature") == signature and (directory / prior).is_file():
+                return entry
+
+            version = int(entry.get("booklet_version") or 0) + 1
+            filename = f"course.v{version}.pdf"
+            temp = directory / f".{filename}.tmp"
+            toc = []
+            try:
+                with fitz.open() as booklet:
+                    for row in rows:
+                        toc.append([1, row.get("title") or row["lecture_key"], len(booklet) + 1])
+                        with fitz.open(directory / "lectures" / row["file"]) as source:
+                            booklet.insert_pdf(source)
+                    booklet.set_toc(toc)
+                    booklet.save(temp, garbage=3, deflate=True)
+                    pages = len(booklet)
+                digest = hashlib.sha256()
+                with temp.open("rb") as pdf:
+                    for block in iter(lambda: pdf.read(1024 * 1024), b""):
+                        digest.update(block)
+                size = temp.stat().st_size
+                os.replace(temp, directory / filename)
+                entry.update(file=filename, page_count=pages, size_bytes=size, sha256=digest.hexdigest(),
+                             booklet_signature=signature, booklet_version=version, updated_at=round(time.time(), 1))
+                _atomic_write_json(directory / "meta.json", entry)
+                self._save_catalog(doc)
+                self._prune_old_versions(directory, "course", filename, keep_prev=prior)
+                return entry
+            finally:
+                temp.unlink(missing_ok=True)
+
     def delete_course(self, course_id: str) -> bool:
         with self._lock:
             doc, _ = self.load_catalog()
@@ -311,7 +364,7 @@ def _parse_range(header: str, total_size: int) -> tuple[int, int] | None:
     return start, min(end, total_size - 1)
 
 
-def make_handler(store: HubStore, *, read_token: str, admin_token: str):
+def make_handler(store: HubStore, *, read_token: str, admin_token: str, generated_token: str = ""):
     class HubHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -329,6 +382,8 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
             tok = self._bearer()
             if admin_token and tok and hmac.compare_digest(tok, admin_token):
                 return "admin"
+            if generated_token and tok and hmac.compare_digest(tok, generated_token):
+                return "generated"
             if read_token and tok and hmac.compare_digest(tok, read_token):
                 return "read"
             if not read_token:
@@ -442,6 +497,17 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
 
             m_course = re.match(r"^/api/v1/courses/([^/]+)/pdf$", path)
             if m_course:
+                if generated_token:
+                    cid = urllib.parse.unquote(m_course.group(1))
+                    doc, _ = store.load_catalog()
+                    entry = doc["courses"].get(cid) or {}
+                    if entry.get("file"):
+                        pdf = store.courses_dir / entry["safe_id"] / entry["file"]
+                        if pdf.is_file():
+                            self._send_pdf(pdf, entry["sha256"], f"{entry.get('clean_name') or cid}.pdf")
+                            return
+                    self._send_json({"error": "课程合订本尚未生成"}, 404)
+                    return
                 self.close_connection = True
                 self._send_json({"error": "已停用云端合订本，请按单讲访问"}, 410)
                 return
@@ -465,7 +531,8 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
             if role == "none":
                 self._send_json({"error": "未授权"}, 401)
                 return
-            if role != "admin":
+            if role not in ("admin", "generated"):
+                self.close_connection = True
                 self._send_json({"error": "权限不足：当前令牌为只读权限，禁止上传"}, 403)
                 return
 
@@ -498,6 +565,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
                         clean_name=_decode_header_val(self.headers.get("X-Course-Name")),
                         term=_decode_header_val(self.headers.get("X-Course-Term")),
                         expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
+                        skip_existing_video=role == "generated" or self.headers.get("X-Skip-Existing-Video") == "1",
                     )
                 except OverflowError as exc:
                     self._send_json({"error": str(exc)}, 413)
@@ -509,6 +577,25 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
                 return
 
             self._send_json({"error": "Not Found"}, 404)
+
+        def do_POST(self) -> None:
+            self.close_connection = True
+            route = re.fullmatch(r"/api/v1/courses/([^/]+)/booklet", urllib.parse.urlsplit(self.path).path)
+            if not route or not generated_token:
+                self._send_json({"error": "Not Found"}, 404)
+                return
+            if self._role() not in ("admin", "generated"):
+                self._send_json({"error": "权限不足：仅生成服务可归档合订本"}, 403)
+                return
+            try:
+                course = store.build_booklet(urllib.parse.unquote(route.group(1)))
+            except (ValueError, OSError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, 400)
+                return
+            except ImportError:
+                self._send_json({"error": "讲义服务未安装 PyMuPDF"}, 503)
+                return
+            self._send_json({"ok": True, "course": course})
 
         def do_DELETE(self) -> None:
             role = self._role()
@@ -616,14 +703,17 @@ def create_server(
     max_mb: int = 500,
     max_workers: int = DEFAULT_MAX_WORKERS,
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
+    generated_token: str = "",
 ) -> LimitedThreadingHTTPServer:
     read_token = (read_token or "").strip()
     admin_token = (admin_token or "").strip()
     # 读写令牌相同会让只读客户端也能上传/删除，直接拒绝启动（fail fast）
     if read_token and admin_token and hmac.compare_digest(read_token, admin_token):
         raise ValueError("HUB_READ_TOKEN 与 HUB_ADMIN_TOKEN 不得相同：只读令牌将获得管理员权限")
+    if generated_token and generated_token in (read_token, admin_token):
+        raise ValueError("生成服务令牌必须独立于读权限和管理员令牌")
     store = HubStore(data_dir, max_bytes=max_mb * 1024 * 1024)
-    handler = make_handler(store, read_token=read_token, admin_token=admin_token)
+    handler = make_handler(store, read_token=read_token, admin_token=admin_token, generated_token=generated_token)
     return LimitedThreadingHTTPServer(
         (host, port), handler, max_workers=max_workers, idle_timeout=idle_timeout,
     )
@@ -657,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
             max_mb=args.max_mb,
             max_workers=args.max_workers,
             idle_timeout=args.idle_timeout,
+            generated_token=os.environ.get("HUB_GENERATED_TOKEN", "").strip(),
         )
     except ValueError as exc:
         ap.error(str(exc))

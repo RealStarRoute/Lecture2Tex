@@ -33,15 +33,21 @@ from app.utils import build_srt, build_txt, fmt_dur
 
 
 def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
-    """启用 auto_publish 时，后台按课程串行合订并发布最新课程讲义 PDF 到云主机 (0)。"""
+    """启用自动发布时只检查本次生成的单讲，云端已有则跳过。"""
     try:
-        cfg = cfgmod.load()
-        cs = cloud_sync.cloud_settings(cfg)
-        if not (cs["enabled"] and cs["auto_publish"] and cs["admin_token"]):
+        endpoint = os.environ.get("L2T_GENERATED_HUB_URL", "").strip()
+        token = os.environ.get("L2T_GENERATED_HUB_TOKEN", "").strip()
+        service_publish = bool(endpoint and token)
+        cfg = ({"cloud_hub": {"enabled": True, "base_url": endpoint, "admin_token": token}}
+               if service_publish else cfgmod.load())
+        cs = cloud_sync.cloud_settings(cfg, use_public_gateway=not service_publish)
+        if not service_publish and not (cs["enabled"] and cs["auto_publish"] and cs["admin_token"]):
             return
     except Exception:
         return
 
+    if work.name == cfgmod.AUDIO_NOTES_DIR:
+        work = work.parent
     local_course = str(params.get("course") or params.get("category") or "").strip()
     if not local_course and work.parent.name and work.parent.name != "data":
         local_course = work.parent.name
@@ -80,13 +86,17 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
                 local_course=local_course,
                 raw_name=raw_name,
                 term=term,
+                generated_lecture_dir=work,
+                service_publish=service_publish,
             )
-            ver = (res.get("course") or {}).get("version", "")
-            print(f"[cloud_sync] 自动发布成功：{local_course} -> v{ver}", flush=True)
+            if res.get("existing_lectures"):
+                ex.log("云端已有本讲讲义，已跳过自动发布")
+            else:
+                ex.log("本讲讲义已自动发布")
         except Exception as exc:
             print(f"[cloud_sync] 自动发布失败（{local_course}）：{exc}", flush=True)
 
-    ex.log(f"已触发后台自动合订并发布到云主机：{local_course}")
+    ex.log(f"正在检查本讲是否需要自动发布：{local_course}")
     threading.Thread(target=_run, daemon=True).start()
 
 WORKER_ID = f"worker-{time.strftime('%m%d-%H%M%S')}-{time.time_ns() % 100000:05d}"
@@ -377,7 +387,15 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                 gpu_gate.release(ex.jid)
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
-    _maybe_auto_publish_cloud(work, params, ex)
+    if recording := params.get("publication"):
+        try:
+            uploaded = cloud_sync.publish_hosted_result(pdf, recording)
+            ex.log("讲义和合订本已归档" if uploaded else "云端已有本讲讲义，合订本已检查")
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"[archive] {ex.jid}: {exc}", flush=True)
+            raise RuntimeError("讲义已生成，云端归档未完成；可重试归档") from exc
+    else:
+        _maybe_auto_publish_cloud(work, params, ex)
     if audio_only:
         pipeline.export_transcript(work)
     elif params.get("summarize"):

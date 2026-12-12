@@ -41,6 +41,13 @@ cd client
 - `WEBUI_QUEUE=0 ./run.sh` 可退回旧的内存任务执行（仅用于兼容/排查）。
 - 第一版限制：一个 Worker、一条 GPU 流水线；Worker 异常退出后任务进入 `interrupted`，需要显式 retry；阶段级产物复用尚未实现。
 
+### 托管学生入口
+
+- Web 服务设置 `LECTURE_HOSTED_SERVICE=1`、`VIDSUM_PUBLIC_ORIGIN=https://<入口域名>` 和 `L2T_GATEWAY_URL=https://<入口域名>`。Web 与生成 Worker 使用同一个 `WEBUI_QUEUE_DB`、产物目录和教学网实录缓存。Web 监听回环地址。学生上传的视频以账号隔离，生成请求只接受本人上传的文件标识。已匹配到云端讲义的实录直接跳过生成。
+- 入口使用 [`deploy/lecture2tex-https.conf.example`](../deploy/lecture2tex-https.conf.example)。域名应指向独立入口，源站通过内网或隧道接到入口机的回环端口。源站的 Web、Hub 和 SSH 端口不对学生开放。健康检查使用 `/healthz`。
+- Web 服务设置 `L2T_HUB_READ_URL` 与可选的 `L2T_HUB_READ_TOKEN`，只用于内部目录检查和 PDF 转发。Worker 单独设置团队 LLM 密钥、`L2T_GENERATED_HUB_URL` 和 `L2T_GENERATED_HUB_TOKEN`。Hub 配置匹配的 `HUB_GENERATED_TOKEN`，并在运行环境安装 PyMuPDF。公网入口无需暴露 Hub 的写接口。
+- 接入获批的校内登录网关时，在 Web 服务和受信反代配置同一个私有 `L2T_LOGIN_GATEWAY_KEY`。反代验证登录后覆盖 `X-L2T-Login-Subject` 和 `X-L2T-Login-Gateway-Key`，不得使用客户端提供的头值。没有配置该密钥时，托管入口使用记学账号。
+
 ### 零板书回归（data/3/16 考试课，约 2 小时）
 
 - 0 块板 → audio-only 降级路径

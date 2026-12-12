@@ -548,7 +548,8 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
                 "job_id": prev.get("job_id") or "",
             })
         if merged_videos:
-            if payload.get("videos_partial") is True:
+            # 教学网也可能只返回尾页，并且不带可识别的分页标记。
+            if payload.get("videos_partial") is True or len(merged_videos) < len(old_list):
                 seen = {_video_key(v) for v in merged_videos}
                 replaced = {vid for v in merged_videos for vid in v["previous_ids"]}
                 merged_videos.extend(v for v in old_list if _video_key(v) not in seen | replaced)
@@ -738,6 +739,10 @@ def publishable_lectures(cid: str, rec: dict, lectures: list) -> dict[str, str]:
         return {}
     videos = {str(v["video_id"]): v for v in rec.get("videos") or []
               if isinstance(v, dict) and v.get("video_id")}
+    confirmed_links = {}
+    for vid, video in videos.items():
+        if lid := video.get("vault_lecture_id"):
+            confirmed_links.setdefault(lid, []).append(vid)
     matches = {}
     for lec in lectures:
         if not lec.get("has_pdf"):
@@ -751,8 +756,13 @@ def publishable_lectures(cid: str, rec: dict, lectures: list) -> dict[str, str]:
         except (OSError, ValueError):
             continue
         vid = canonical_video_id(rec.get("videos") or [], str(meta.get("video_id") or "").strip())
-        if meta.get("pku_course_id") != cid or vid not in videos:
+        if meta.get("pku_course_id") != cid:
             continue
+        if vid not in videos:
+            linked_vids = confirmed_links.get(lid, [])
+            if len(linked_vids) != 1:
+                continue
+            vid = linked_vids[0]
         linked = videos[vid].get("vault_lecture_id")
         if linked and linked != lid:
             continue
@@ -920,8 +930,8 @@ def build_course_view(
         "cloud_hub": {
             "enabled": cloud_cfg["enabled"],
             "can_publish": bool(cloud_cfg["enabled"] and cloud_cfg["admin_token"]),
-            "publishable_count": len(publishable_lectures(pku_course_id, rec, local_lecs))
-                                 if cloud_cfg["enabled"] and cloud_cfg["admin_token"] else 0,
+            "managed": bool(cloud_cfg.get("managed")),
+            "publishable_count": len(publishable_lectures(pku_course_id, rec, local_lecs)),
         },
         "stats": {
             "video_count": len(video_cards),

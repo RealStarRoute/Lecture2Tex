@@ -83,18 +83,31 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def cloud_settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def cloud_settings(cfg: dict[str, Any] | None = None, *, use_public_gateway: bool = True) -> dict[str, Any]:
     raw = (cfg if cfg is not None else cfgmod.load()).get("cloud_hub") or {}
     base_url = str(raw.get("base_url") or "").strip().rstrip("/")
     read_token = str(raw.get("read_token") or "").strip()
     admin_token = str(raw.get("admin_token") or "").strip()
-    enabled = bool(raw.get("enabled", False)) and bool(base_url)
+    gateway_url = os.environ.get("L2T_GATEWAY_URL", "").strip().rstrip("/") if use_public_gateway else ""
+    if gateway_url:
+        target = urllib.parse.urlsplit(gateway_url)
+        if target.scheme != "https" or not target.hostname or target.username or target.password or target.query or target.fragment:
+            raise ValueError("普通用户上传需要配置有效的统一 HTTPS 入口")
+        base_url = gateway_url
+        read_token = admin_token = ""
+        if cfgmod.hosted_service():
+            private_read = os.environ.get("L2T_HUB_READ_URL", "").strip().rstrip("/")
+            if private_read:
+                base_url = private_read
+                read_token = os.environ.get("L2T_HUB_READ_TOKEN", "").strip()
+    enabled = bool(base_url) and bool(gateway_url or raw.get("enabled", False))
     return {
         "enabled": enabled,
         "base_url": base_url,
         "read_token": read_token,
         "admin_token": admin_token,
-        "auto_publish": bool(raw.get("auto_publish", False)),
+        "managed": bool(gateway_url),
+        "auto_publish": not gateway_url and bool(raw.get("auto_publish", False)),
         "include_lectures": True,
         "timeout": max(5, int(raw.get("timeout") or 30)),
     }
@@ -121,7 +134,10 @@ def _admin_auth_token(settings: dict[str, Any]) -> str:
 
 
 def _http_open(req: urllib.request.Request, timeout: int):
-    # 对内网 IP（如 10.129.80.196 / 127.0.0.1 / localhost）绕过系统代理，避免校园网代理劫持
+    auth = req.headers.pop("Authorization", "")
+    if auth:
+        req.add_unredirected_header("Authorization", auth)
+    # 对内网地址和 loopback 绕过系统代理。
     host = urllib.parse.urlsplit(req.full_url).hostname or ""
     if host in ("127.0.0.1", "localhost") or host.startswith(("10.", "192.168.", "172.")):
         return _NO_PROXY_OPENER.open(req, timeout=timeout)
@@ -169,13 +185,13 @@ def save_binding(local_pku_course_id: str, remote_course_id: str) -> dict[str, s
 
 def test_connection(cfg: dict[str, Any] | None = None, *, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     s = cloud_settings(cfg)
-    if overrides:
+    if overrides and not s["managed"]:
         for k in ("base_url", "read_token", "admin_token", "timeout"):
             if k in overrides and overrides[k] is not None:
                 val = overrides[k]
                 s[k] = str(val).strip().rstrip("/") if k == "base_url" else (str(val).strip() if "token" in k else int(val))
     if not s["base_url"]:
-        return {"ok": False, "error": "请先填写云主机地址（如 http://10.129.80.196:8780）"}
+        return {"ok": False, "error": "请先配置讲义服务入口"}
 
     token = _auth_token(s, require_admin=False)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -196,9 +212,10 @@ def test_connection(cfg: dict[str, Any] | None = None, *, overrides: dict[str, A
         return {"ok": False, "error": f"无法连接云主机：{exc}"}
 
 
-def fetch_catalog(cfg: dict[str, Any] | None = None, *, force: bool = False) -> dict[str, Any]:
+def fetch_catalog(cfg: dict[str, Any] | None = None, *, force: bool = False,
+                  use_public_gateway: bool = True) -> dict[str, Any]:
     """拉取云端目录（带 ETag 304 与本地磁盘快照降级）。"""
-    s = cloud_settings(cfg)
+    s = cloud_settings(cfg, use_public_gateway=use_public_gateway)
     if not s["enabled"]:
         return {"online": False, "enabled": False, "courses": {}, "updated_at": 0}
 
@@ -350,6 +367,7 @@ def match_course(
             "lecture_count": int(entry.get("lecture_count") or 0),
             "updated_at": entry.get("updated_at") or 0,
             "lectures": lectures,
+            "booklet_url": f"/api/cloud/pdf/{urllib.parse.quote(rcid, safe='')}" if entry.get("booklet_signature") else "",
             "update_available": any(x["cached"] and not x["up_to_date"] for x in lectures),
         }
 
@@ -604,6 +622,19 @@ def pull_course_pdf(
     }
 
 
+def pull_booklet(cfg: dict[str, Any], course_id: str) -> Path | None:
+    settings = cloud_settings(cfg)
+    entry = (fetch_catalog(cfg).get("courses") or {}).get(course_id) or {}
+    if not entry.get("booklet_signature"):
+        return None
+    cache = _local_course_cache_dir(course_id)
+    url = f"{settings['base_url']}/api/v1/courses/{urllib.parse.quote(course_id, safe='')}/pdf"
+    result = _download_with_resume(url, cache / "booklet.pdf", cache / "booklet.meta.json",
+                                   token=_auth_token(settings), expected_sha256=entry["sha256"],
+                                   timeout=max(60, settings["timeout"]))
+    return result["path"]
+
+
 def pull_lecture_pdf(
     cfg: dict[str, Any] | None,
     remote_course_id: str,
@@ -672,6 +703,48 @@ def _put_pdf_file(url: str, pdf_path: Path, *, admin_token: str, extra_headers: 
         raise RuntimeError(f"无法连接云主机上传 PDF：{exc}") from exc
 
 
+def _rebuild_booklet(base_url: str, course_id: str, token: str, timeout: int) -> dict[str, Any]:
+    url = f"{base_url}/api/v1/courses/{urllib.parse.quote(course_id, safe='')}/booklet"
+    request = urllib.request.Request(url, data=b"", method="POST", headers={"Authorization": f"Bearer {token}"})
+    with _http_open(request, timeout=max(120, timeout)) as reply:
+        return json.load(reply)["course"]
+
+
+def publish_hosted_result(pdf: Path, recording: dict[str, Any]) -> bool:
+    """Publish a private job's generated PDF, using metadata validated when it entered the queue."""
+    from . import pku_sync
+
+    base_url = os.environ.get("L2T_GENERATED_HUB_URL", "").strip().rstrip("/")
+    token = os.environ.get("L2T_GENERATED_HUB_TOKEN", "").strip()
+    address = urllib.parse.urlsplit(base_url)
+    if not token or not address.hostname or (address.scheme != "https" and
+            not (address.scheme == "http" and address.hostname in ("127.0.0.1", "localhost", "::1"))):
+        raise RuntimeError("服务端归档入口或凭据未配置")
+    cid, vid = recording["pku_course_id"], recording["video_id"]
+    course = pku_sync.load_course_record(cid)
+    cfg = {"cloud_hub": {"enabled": True, "base_url": base_url, "admin_token": token}}
+    catalogue = fetch_catalog(cfg, force=True, use_public_gateway=False)
+    previous = (catalogue.get("courses") or {}).get(cid) or {} if catalogue["online"] else {}
+    already = any(row.get("video_id") == vid and row.get("file") for row in (previous.get("lectures") or {}).values())
+    if not already:
+        cid_path = urllib.parse.quote(cid, safe="")
+        lecture_key = hashlib.sha256(vid.encode()).hexdigest()[:32]
+        result = _put_pdf_file(
+            f"{base_url}/api/v1/courses/{cid_path}/lectures/video-{lecture_key}", pdf, admin_token=token,
+            extra_headers={
+                "X-Video-Id": urllib.parse.quote(vid),
+                "X-Lecture-Title": urllib.parse.quote(str(recording.get("title") or "")),
+                "X-Lecture-Date": urllib.parse.quote(str(recording.get("date") or "")),
+                "X-Course-Name": urllib.parse.quote(str(course.get("clean_name") or cid)),
+                "X-Course-Teacher": urllib.parse.quote(pku_sync.extract_course_teacher(course)),
+                "X-Course-Term": urllib.parse.quote(str(course.get("term") or "")),
+            }, timeout=120,
+        )
+        already = bool((result.get("lecture") or {}).get("skipped_existing"))
+    _rebuild_booklet(base_url, cid, token, 120)
+    return not already
+
+
 def publish_course(
     cfg: dict[str, Any] | None,
     *,
@@ -683,12 +756,15 @@ def publish_course(
     teacher: str = "",
     aliases: list[str] | None = None,
     include_lectures: bool | None = None,
+    generated_lecture_dir: Path | None = None,
+    service_publish: bool = False,
 ) -> dict[str, Any]:
     """按课程串行发布已绑定实录的单讲 PDF。"""
-    s = cloud_settings(cfg)
+    s = cloud_settings(cfg, use_public_gateway=not service_publish)
     if not s["enabled"]:
         raise RuntimeError("请先在设置中启用并填写云主机地址")
-    admin_token = _admin_auth_token(s)
+    publish_token = _admin_auth_token(s)
+    skip_existing = generated_lecture_dir is not None
     from . import pku_sync
 
     cid = (pku_course_id or "").strip()
@@ -721,6 +797,9 @@ def publish_course(
     with lock:
         all_pdfs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf")]
         bindings = pku_sync.publishable_lectures(cid, rec, all_pdfs)
+        if generated_lecture_dir is not None:
+            generated = generated_lecture_dir.resolve()
+            all_pdfs = [x for x in all_pdfs if vault.resolve_lecture_dir(x["id"]) == generated]
         lecs = [x for x in all_pdfs if x["id"] in bindings]
         if not lecs:
             raise RuntimeError(f"课程「{lcourse}」没有已绑定教学网实录的讲义 PDF，无法发布")
@@ -729,23 +808,30 @@ def publish_course(
         if lcourse != cname and lcourse not in alias_list:
             alias_list.append(lcourse)
         uploaded_lectures = 0
-        cur_cat = fetch_catalog(cfg, force=True).get("courses") or {}
+        existing_lectures = 0
+        catalog = fetch_catalog(cfg, force=True, use_public_gateway=False) if service_publish else fetch_catalog(cfg, force=True)
+        cur_cat = (catalog.get("courses") or {}) if catalog.get("online") else {}
         remote_lecs = (cur_cat.get(cid) or {}).get("lectures") or {}
+        remote_video_ids = {entry.get("video_id") for entry in remote_lecs.values() if entry.get("file")}
         for lec in lecs:
+            vid_id = bindings[lec["id"]]
+            if skip_existing and vid_id in remote_video_ids:
+                existing_lectures += 1
+                continue
             ldir = vault.resolve_lecture_dir(lec["id"])
             lpdf = (vault._find_pdf(ldir) or vault.find_built_pdf(ldir)) if ldir else None
             if not lpdf or not lpdf.is_file():
                 raise RuntimeError("待发布的单讲 PDF 已不存在，请刷新课程")
             lkey = _safe_id(ldir.name if ldir else lec["id"])
             lsha = _sha256_file(lpdf)
-            vid_id = bindings[lec["id"]]
             previous = remote_lecs.get(lkey) or {}
             if previous.get("sha256") == lsha and previous.get("video_id") == vid_id:
+                existing_lectures += 1
                 continue
             ldate = vault.extract_date_from_name(ldir.name if ldir else lec.get("title") or "") or ""
             lurl = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/lectures/{urllib.parse.quote(lkey, safe='')}"
-            _put_pdf_file(
-                lurl, lpdf, admin_token=admin_token,
+            reply = _put_pdf_file(
+                lurl, lpdf, admin_token=publish_token,
                 extra_headers={
                     "X-Lecture-Title": urllib.parse.quote(str(lec.get("title") or lkey)),
                     "X-Lecture-Date": urllib.parse.quote(ldate),
@@ -755,16 +841,24 @@ def publish_course(
                     "X-Course-Raw-Name": urllib.parse.quote(raw_name),
                     "X-Course-Teacher": urllib.parse.quote(teacher),
                     "X-Course-Aliases": urllib.parse.quote("|".join(alias_list)),
+                    **({"X-Skip-Existing-Video": "1"} if skip_existing else {}),
                 },
                 timeout=s["timeout"],
             )
-            uploaded_lectures += 1
+            if (reply.get("lecture") or {}).get("skipped_existing"):
+                existing_lectures += 1
+            else:
+                uploaded_lectures += 1
 
-        entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
+        if service_publish:
+            entry = _rebuild_booklet(s["base_url"], cid, publish_token, s["timeout"])
+        else:
+            entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
         return {
             "ok": True,
             "course": entry,
             "uploaded_lectures": uploaded_lectures,
+            "existing_lectures": existing_lectures,
             "skipped_lectures": len(all_pdfs) - len(lecs),
             "total_lectures": len(lecs),
         }

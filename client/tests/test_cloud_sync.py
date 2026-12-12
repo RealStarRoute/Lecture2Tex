@@ -32,7 +32,7 @@ class CloudSyncClientTest(unittest.TestCase):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.srv = hub.create_server(
             "127.0.0.1", 0, self.hub_dir,
-            read_token="rtok", admin_token="atok",
+            read_token="rtok", admin_token="atok", generated_token="generated-test-token",
         )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
@@ -218,6 +218,38 @@ class CloudSyncClientTest(unittest.TestCase):
             r = cloud_sync.pull_lecture_pdf(cfg_both, "_401_1", "one", force=True)
             self.assertEqual(Path(r["path"]).read_bytes(), pdf)
 
+    def test_generated_worker_publishes_missing_single_notes_and_course_booklet(self):
+        import fitz
+
+        cid = "_401_1"
+        lectures = []
+        for index in (1, 2):
+            lid = str(index)
+            folder = self.root / lid
+            folder.mkdir()
+            with fitz.open() as pdf:
+                pdf.new_page().insert_text((40, 65), f"Lecture {index}")
+                pdf.save(folder / "notes.pdf")
+            cloud_sync._atomic_write_json(folder / "pku_meta.json", {"pku_course_id": cid, "video_id": lid})
+            lectures.append({"id": lid, "title": f"第 {index} 讲", "has_pdf": True})
+        cfg_service = {"cloud_hub": {"enabled": True, "base_url": self.base, "admin_token": "generated-test-token"}}
+        with (patch.object(cloud_sync, "cache_root", return_value=self.cache_dir),
+              patch.object(cloud_sync.vault, "list_lectures", return_value=lectures),
+              patch.object(cloud_sync.vault, "resolve_lecture_dir", side_effect=lambda lid: self.root / lid),
+              patch.object(pku_sync, "load_course_record", return_value={"pku_course_id": cid,
+                           "videos": [{"video_id": "1"}, {"video_id": "2"}]})):
+            for lid in ("1", "2"):
+                result = cloud_sync.publish_course(cfg_service, pku_course_id=cid, clean_name="信物",
+                            generated_lecture_dir=self.root / lid, service_publish=True)
+                self.assertEqual(result["uploaded_lectures"], 1)
+            result = cloud_sync.publish_course(cfg_service, pku_course_id=cid, clean_name="信物",
+                        generated_lecture_dir=self.root / "2", service_publish=True)
+            self.assertEqual((result["uploaded_lectures"], result["existing_lectures"]), (0, 1))
+            self.assertEqual(result["course"]["booklet_version"], 2)
+            with fitz.open(cloud_sync.pull_booklet(self.cfg_read, cid)) as booklet:
+                self.assertEqual(len(booklet), 2)
+                self.assertEqual([page.get_text().strip() for page in booklet], ["Lecture 1", "Lecture 2"])
+
     def test_publish_and_pull_two_lectures(self):
         # 只替代本地课程发现和排版，上传、下载与服务端存储均走真实 HTTP。
         lectures = []
@@ -267,6 +299,10 @@ class CloudSyncClientTest(unittest.TestCase):
             self.assertEqual(publish("course")["uploaded_lectures"], 0)
             second = self.root / "2" / "notes.pdf"
             second.write_bytes(second.read_bytes().replace(b"222", b"333"))
+            automatic = cloud_sync.publish_course(self.cfg_admin, pku_course_id="course",
+                clean_name="数学分析", generated_lecture_dir=second.parent)
+            self.assertEqual((automatic["uploaded_lectures"], automatic["existing_lectures"],
+                              automatic["total_lectures"]), (0, 1, 1))
             self.assertEqual(publish("course")["uploaded_lectures"], 1)
             updated = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
             self.assertEqual((updated["synced_lectures"], updated["cached_lectures"]), (1, 1))

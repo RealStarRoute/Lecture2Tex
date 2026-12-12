@@ -2,11 +2,13 @@
 """系统信息、配置、连通性检测、目录浏览与文件上传路由。"""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import urllib.parse
 from pathlib import Path
 
-from app import upload as uploadmod
+from app import store as storemod, upload as uploadmod
 
 
 def _course_allocator(srv, raw_course: str):
@@ -38,11 +40,20 @@ def _course_allocator(srv, raw_course: str):
     return _alloc
 
 
-def _finish_upload(srv, info: dict) -> None:
+def _finish_upload(srv, info: dict, username: str = "") -> None:
     """只有完整文件保存成功后才把唯一匹配的实录写入索引。"""
     if not info.get("path"):
         return
     path = Path(info["path"])
+    if srv.cfgmod.hosted_service():
+        conn = srv._qconn()
+        try:
+            upload_id = storemod.register_upload(conn, username, info.get("orig_name") or path.name,
+                                                 str(path), int(info["size"]))
+        finally:
+            conn.close()
+        info["path"] = f"upload:{upload_id}"
+        return
     if info.get("course") and info.get("lecture_tag"):
         from app import pku_sync
         original = info.get("orig_name") or path.name
@@ -53,14 +64,33 @@ def _finish_upload(srv, info: dict) -> None:
     info["path"] = srv.cfgmod.project_reference(path)
 
 
+def _upload_target(srv, cfg: dict, username: str, raw_course: str):
+    uploads = srv.cfgmod.uploads_dir(cfg)
+    if srv.cfgmod.hosted_service():
+        return uploads / hashlib.sha256(username.encode()).hexdigest(), None
+    return uploads, _course_allocator(srv, raw_course)
+
+
 def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
              username: str, local_client: bool) -> bool:
     if method == "GET" and path == "/api/system":
-        handler._json(srv.api_system(cfg))
+        status = srv.api_system(cfg)
+        if srv.cfgmod.hosted_service() or os.environ.get("L2T_GATEWAY_URL", "").strip():
+            status.pop("llm_base_url", None)
+            status.pop("key_masked", None)
+            status.pop("notes_pipeline_info", None)
+            status["hosted_service"] = srv.cfgmod.hosted_service()
+        handler._json(status)
         return True
 
     if method == "GET" and path == "/api/config":
         safe = json.loads(json.dumps(cfg, ensure_ascii=False))
+        gateway = os.environ.get("L2T_GATEWAY_URL", "").strip()
+        if gateway or srv.cfgmod.hosted_service():
+            safe["llm"] = {"api_key": "", "base_url": "", "model": "", "provider": ""}
+            safe["image_api"] = {"api_key": "", "base_url": "", "model": ""}
+            safe["cloud_hub"] = {"base_url": gateway, "enabled": True, "managed": True,
+                                 "auto_publish": False}
         safe["llm"]["api_key"] = srv.cfgmod.mask_key(safe["llm"].get("api_key", ""))
         if isinstance(safe.get("image_api"), dict):
             safe["image_api"]["api_key"] = srv.cfgmod.mask_key(safe["image_api"].get("api_key", ""))
@@ -72,8 +102,10 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
 
     if method == "POST" and path == "/api/config":
         body = handler._body()
-        cur = srv.cfgmod.load()
-        for section in ("server", "asr", "llm", "image_api", "cloud_hub"):
+        cur = srv.cfgmod.load_file()
+        managed = bool(os.environ.get("L2T_GATEWAY_URL", "").strip())
+        sections = ("asr",) if managed else ("server", "asr", "llm", "image_api", "cloud_hub")
+        for section in sections:
             if section in body and isinstance(body[section], dict):
                 cur.setdefault(section, {})
                 for k, v in body[section].items():
@@ -96,6 +128,9 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                         continue
                     cur[section][k] = v
         srv.cfgmod.save(cur)
+        if managed:
+            handler._json({"ok": True})
+            return True
         handler._json({
             "ok": True,
             "key_masked": srv.cfgmod.mask_key(cur["llm"].get("api_key", "")),
@@ -106,6 +141,9 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         return True
 
     if method == "POST" and path == "/api/test-llm":
+        if os.environ.get("L2T_GATEWAY_URL", "").strip():
+            handler._json({"ok": False, "error": "模型连接由生成服务维护"}, 403)
+            return True
         handler._json(srv.api_test_llm(cfg))
         return True
 
@@ -121,13 +159,13 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             raw_course = urllib.parse.unquote(
                 handler.headers.get("X-Upload-Course") or q.get("course") or ""
             ).strip()
-            allocator = _course_allocator(srv, raw_course)
+            target, allocator = _upload_target(srv, cfg, username, raw_course)
             info = uploadmod.save_chunk(
-                handler, srv.cfgmod.uploads_dir(cfg),
+                handler, target,
                 srv.cfgmod.upload_max_bytes(cfg), username,
                 final_allocator=allocator,
             )
-            _finish_upload(srv, info)
+            _finish_upload(srv, info, username)
             handler._json(info)
         except ValueError as e:
             handler.close_connection = True
@@ -145,13 +183,13 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             raw_course = urllib.parse.unquote(
                 handler.headers.get("X-Upload-Course") or q.get("course") or ""
             ).strip()
-            allocator = _course_allocator(srv, raw_course)
+            target, allocator = _upload_target(srv, cfg, username, raw_course)
             info = uploadmod.save_stream(
-                handler, srv.cfgmod.uploads_dir(cfg),
+                handler, target,
                 srv.cfgmod.upload_max_bytes(cfg),
                 final_allocator=allocator,
             )
-            _finish_upload(srv, info)
+            _finish_upload(srv, info, username)
             handler._json(info)
         except ValueError as e:
             handler.close_connection = True

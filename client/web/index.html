@@ -407,7 +407,7 @@
           <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer"><input id="sCloudEnabled" type="checkbox" style="width:auto"> 启用云主机讲义同步</label>
           <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer"><input id="sCloudAutoPub" type="checkbox" style="width:auto"> 新讲次完成后自动发布单讲</label>
         </div>
-        <div><label>云主机地址（默认 10.129.80.196:8780）</label><input id="sCloudUrl" placeholder="http://10.129.80.196:8780"></div>
+        <div><label>讲义服务地址</label><input id="sCloudUrl" placeholder="https://lectures.example.edu"></div>
         <div><label>发布令牌（admin_token，仅上传端填写；普通电脑留空即可直接拉取）</label><input id="sCloudAdminTok" type="password" placeholder="留空即可拉取；填写后可发布"></div>
       </div>
       <div style="margin-top:10px"><button type="button" onclick="testCloudHub()">☁️ 测试云主机连接</button><div class="testout" id="cloudTestOut"></div></div>

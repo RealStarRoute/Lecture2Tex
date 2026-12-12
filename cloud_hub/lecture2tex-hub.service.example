@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/opt/lecture2tex_hub
-Environment=HUB_HOST=0.0.0.0
+Environment=HUB_HOST=127.0.0.1
 Environment=HUB_PORT=8780
 Environment=HUB_DATA_DIR=/srv/lecture2tex_hub
 # 留空 HUB_READ_TOKEN 表示所有可达客户端无需令牌即可直接拉取课件；仅发布/删除需 HUB_ADMIN_TOKEN

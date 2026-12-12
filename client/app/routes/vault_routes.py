@@ -68,7 +68,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
     if path == "/api/vault/course-dirs" and method == "GET":
         from app import vault as vaultmod
         from app import pku_sync as syncmod
-        local_courses = vaultmod.list_course_dirs()
+        hosted = srv.cfgmod.hosted_service()
+        local_courses = [] if hosted else vaultmod.list_course_dirs()
         by_name = {c["name"]: c for c in local_courses}
         # 合并教学网已同步课程标准名，方便工作台下拉框直接点选，避免手打产生不一致目录名
         try:
@@ -96,7 +97,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         except Exception:
             pass
         handler._json({
-            "vault_dir": str(vaultmod.vault_root()),
+            "vault_dir": "" if hosted else str(vaultmod.vault_root()),
             "courses": local_courses,
         })
         return True

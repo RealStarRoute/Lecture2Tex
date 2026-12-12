@@ -272,6 +272,43 @@ class QueueServerTest(unittest.TestCase):
         c.close()
         return r.status, json.loads(data) if data else {}
 
+    def test_hosted_job_requires_owned_upload_and_hides_service_settings(self):
+        from app import pku_sync
+        course = {"pku_course_id": "_123_1", "video_id": "recording", "title": "第一讲"}
+        cfg = {**server.cfgmod.load_file(), "upload": {"dir": str(Path(self.td.name) / "hosted-uploads"), "max_bytes": 1000}}
+        cfg["llm"].update(api_key="test-private-key", base_url="https://private.example.test/v1")
+        with (mock.patch.dict(os.environ, {"LECTURE_HOSTED_SERVICE": "1", "L2T_GATEWAY_URL": "https://public.example.test"}),
+              mock.patch.object(server.cfgmod, "load", return_value=cfg),
+              mock.patch.object(pku_sync, "import_matches", return_value=[course]),
+              mock.patch.object(pku_sync, "has_cloud_lecture", return_value=False),
+              mock.patch.object(server.pipeline, "available", return_value=(True, ""))):
+            status, config = self._req("GET", "/api/config")
+            self.assertEqual(status, 200)
+            self.assertNotIn("test-private-key", str(config))
+            self.assertNotIn("private.example.test", str(config))
+            self.assertEqual(config["cloud_hub"]["base_url"], "https://public.example.test")
+            self.assertEqual(self._req("GET", "/api/browse")[0], 403)
+            self.assertEqual(self._req("POST", "/api/jobs", {"path": str(self.media)})[0], 400)
+            headers = {"Content-Type": "application/octet-stream", "X-Upload-Name": "test.mp4",
+                       "X-Upload-Id": "hosted-student-test", "X-Upload-Offset": "0", "X-Upload-Total": "5"}
+            status, upload = self._raw("/api/upload/chunk", b"video", headers)
+            self.assertEqual(status, 200, upload)
+            self.assertTrue(upload["path"].startswith("upload:"))
+            body = {"path": upload["path"], "course": "测试课程", "backend": "local"}
+            self.assertEqual(self._req("POST", "/api/jobs", body, self.other_cookie)[0], 404)
+            status, out = self._req("POST", "/api/jobs", body)
+            self.assertEqual(status, 202, out)
+            jid = out["job"]["id"]
+            self.assertNotIn("work_dir", out["job"])
+            self.assertEqual(self._req("GET", f"/api/jobs/{jid}", cookie=self.other_cookie)[0], 404)
+            conn = store.connect(self.db)
+            try:
+                row = store.get_job(conn, "queueuser", jid)
+                self.assertEqual(store.params_of(row)["backend"], "api")
+                self.assertEqual(store.params_of(row)["publication"], course)
+            finally:
+                conn.close()
+
     def test_submit_list_detail_and_cancel(self):
         st, out = self._req("POST", "/api/jobs", {
             "path": str(self.media), "mode": "notes", "backend": "local"})

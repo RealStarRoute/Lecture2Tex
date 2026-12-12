@@ -78,6 +78,7 @@ async function openSettings(){
     $('sCloudReadTok').placeholder=ch.read_token?('已配置 '+ch.read_token):'粘贴只读访问令牌（拉取课件用）';
   }
   if($('sCloudAdminTok')){
+    $('sCloudAdminTok').closest('div').hidden=Boolean(ch.managed);
     $('sCloudAdminTok').value='';
     $('sCloudAdminTok').placeholder=ch.admin_token?('已配置 '+ch.admin_token):'粘贴管理员发布令牌（仅生产机填写）';
   }
@@ -393,10 +394,12 @@ async function uploadFile(file){
   uploadSingleFile(file, course).then(r=>{
     const tag=r.lecture_tag||r.lecture_no||'';
     const destNote=r.course&&tag?`data/${r.course}/${tag}/${r.saved_name||r.name}`:r.name;
-    $('upText').textContent=`已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
+    $('upText').textContent=SYS?.hosted_service
+      ? `已上传 ${destNote}（${fmtSize(r.size)}），点“开始”提交服务端生成`
+      : `已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
     $('mediaPath').value=r.path;
     loadCourseDirs(r.course||course);
-    toast(`已保存到 data/${r.course||course}/${tag}`);
+    toast(SYS?.hosted_service ? '已上传到生成服务' : `已保存到 data/${r.course||course}/${tag}`);
   }).catch(e=>{
     if(String(e.message)==='已取消'){ $('upRow').style.display='none'; toast('已取消上传',false); }
     else { $('upText').textContent='上传失败：'+e.message; toast('上传失败：'+e.message,false); }

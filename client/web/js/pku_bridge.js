@@ -774,8 +774,8 @@
               <span style="font-weight:400;color:#374151"><input id="fCloudAuto" type="checkbox" ${ch.auto_publish ? 'checked' : ''} style="width:auto;margin-right:4px">新讲次完成后自动发布</span>
             </label>
           </div>
-          <div class="l2t-field"><label>云主机地址</label><input id="fCloudUrl" value="${esc(ch.base_url || 'http://10.129.80.196:8780')}" placeholder="http://10.129.80.196:8780"></div>
-          <div class="l2t-field"><label>发布令牌（admin_token，仅上传端填写；留空即可直接拉取）</label><input id="fCloudAdmin" type="password" value="${esc(ch.admin_token || '')}" placeholder="留空即可拉取课件"></div>
+          <div class="l2t-field"><label>讲义服务地址</label><input id="fCloudUrl" value="${esc(ch.base_url || '')}" placeholder="https://lectures.example.edu" ${ch.managed ? 'readonly' : ''}></div>
+          <div class="l2t-field" ${ch.managed ? 'hidden' : ''}><label>管理员发布令牌（仅旧版部署）</label><input id="fCloudAdmin" type="password" value="${esc(ch.admin_token || '')}"></div>
           <div class="l2t-field full"><button type="button" class="l2t-btn" id="l2tTestCloudBtn">☁️ 测试云主机连接</button><span id="l2tCloudTestOut" style="margin-left:8px;font-size:12px;color:#4b5563"></span></div>
           <div class="l2t-field full"><label>本地语音识别术语提示词（可选）</label><input id="fAsrPrompt" value="${esc(asr.prompt || '')}" placeholder="高等代数、域、同构…"></div>
         </div>
@@ -820,7 +820,10 @@
           asr: { prompt: mask.querySelector('#fAsrPrompt').value.trim() },
         });
         btn.disabled = false; btn.textContent = '保存配置';
-        if (res && !res.error) { showToast('配置已保存'); closeModal(); }
+        if (res && !res.error) {
+          showToast('配置已保存'); closeModal();
+          document.getElementById('l2tCoursePanel')?.dispatchEvent(new Event('l2t-settings-saved'));
+        }
         else showToast('保存失败：' + (res?.error || '未知错误'));
       };
 
@@ -1328,7 +1331,9 @@
           : '');
       const cloudPubHtml = (chub.can_publish && chub.publishable_count > 0)
         ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(view.local_course || view.clean_name || '')}" data-cloud-name="${esc(view.clean_name || view.local_course || '')}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}" data-cloud-teacher="${esc(view.teacher || '')}">☁️ 发布单讲到云端</button>`
-        : '';
+        : chub.publishable_count > 0 && !chub.managed
+          ? '<button type="button" class="l2t-btn" data-cloud-settings="1">☁️ 配置云端发布</button>'
+          : '';
 
       panel.innerHTML = `
         <section class="l2t-card">
@@ -1339,6 +1344,7 @@
             </div>
             <div class="l2t-actions">
               ${cloudBtnHtml}
+              ${cn.booklet_url ? `<a class="l2t-btn" target="_blank" rel="noopener" href="${LOCAL_BASE}${esc(cn.booklet_url)}">☁️ 云端合订本 PDF</a>` : ''}
               ${cloudPubHtml}
               ${st.generated_count > 0 ? `<button type="button" class="l2t-btn primary" data-bk-course="${esc(localCid)}">📘 整课合订本 PDF</button>` : ''}
               <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}">📑 一页 A4 速查卡</a>
@@ -1429,7 +1435,12 @@
       }
     })();
 
+    panel.addEventListener('l2t-settings-saved', () => { refreshPanel().catch(() => {}); });
     panel.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-cloud-settings]')) {
+        document.getElementById('l2tOpenSettingsBtn')?.click();
+        return;
+      }
       const tgl = e.target.closest('[data-exp-toggle]');
       if (tgl) {
         e.preventDefault(); e.stopPropagation();

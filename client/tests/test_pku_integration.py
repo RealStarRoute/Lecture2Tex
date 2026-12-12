@@ -279,7 +279,8 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertEqual([v["video_id"] for v in rec["videos"]], ["v_001", "v_002"])
         self.assertEqual(rec["videos"][1]["vault_lecture_id"], "数学分析 (I)-王振富__1")
         rec = pku_sync.merge_course_payload(cid, {"videos": [first], "videos_partial": False})
-        self.assertEqual([v["video_id"] for v in rec["videos"]], ["v_001"])
+        self.assertEqual([v["video_id"] for v in rec["videos"]], ["v_001", "v_002"])
+        self.assertEqual(rec["videos"][1]["vault_lecture_id"], "数学分析 (I)-王振富__1")
 
     def test_stale_row_ids_do_not_hide_linked_and_uniquely_matching_lectures(self):
         cid = "_100708_1"
@@ -309,6 +310,9 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertEqual(by_vid["slot_2"]["local_lecture"]["id"], f"{course}__2")
         self.assertEqual(by_vid["slot_3"]["local_lecture"]["id"], f"{course}__3")
         self.assertIsNone(by_vid["other_period"]["local_lecture"])
+        publishable = pku_sync.publishable_lectures(cid, {"pku_course_id": cid, "videos": videos},
+                                                   vault.list_lectures(course_name=course))
+        self.assertEqual(publishable, {f"{course}__2": "slot_2"})
 
     def test_stream_download_and_auto_enqueue(self):
         pku_sync.upsert_course_list([{

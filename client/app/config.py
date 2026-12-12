@@ -12,6 +12,10 @@ PROJECT_ROOT = ROOT.parent
 AUDIO_NOTES_DIR = "audio-only"
 CONFIG_PATH = ROOT / "config.json"
 
+
+def hosted_service() -> bool:
+    return os.environ.get("LECTURE_HOSTED_SERVICE") == "1"
+
 DEFAULTS = {
     "server": {"host": "127.0.0.1", "port": 8322},
     "asr": {
@@ -40,7 +44,7 @@ DEFAULTS = {
     },
     "cloud_hub": {
         "enabled": True,
-        "base_url": "http://10.129.80.196:8780",  # 云主机 (0) 默认地址
+        "base_url": "",             # 部署时配置讲义服务入口
         "read_token": "",          # 只读访问令牌（拉取/阅读课程讲义）
         "admin_token": "",         # 管理员发布令牌（仅生产机填写，用于上传/删除）
         "auto_publish": False,     # 勾选后，新讲次成功产出 PDF 时按课程串行发布单讲
@@ -66,13 +70,18 @@ def _merge(base: dict, extra: dict) -> dict:
     return out
 
 
-def load() -> dict:
+def load_file() -> dict:
     cfg = copy.deepcopy(DEFAULTS)
     if CONFIG_PATH.exists():
         try:
             cfg = _merge(cfg, json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
         except Exception as e:
             print(f"[config] 读取 config.json 失败，使用默认配置: {e}")
+    return cfg
+
+
+def load() -> dict:
+    cfg = load_file()
     # 环境变量覆盖 API 配置（兼容任意 OpenAI 格式服务）
     for var in ("OPENAI_API_KEY", "LLM_API_KEY", "DEEPSEEK_API_KEY",
                 "ZHIPUAI_API_KEY", "GLM_API_KEY", "BIGMODEL_API_KEY"):

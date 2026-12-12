@@ -171,6 +171,22 @@ class CloudHubServerTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(got_lec, lec_pdf)
 
+    def test_auto_publish_skips_existing_video_and_preserves_other_video(self):
+        course = "/api/v1/courses/_200_1/lectures/"
+        first = b"%PDF-1.5\nfirst\n%%EOF\n"
+        second = b"%PDF-1.5\nsecond\n%%EOF\n"
+        self.assertEqual(self._req("PUT", course + "one", token=self.admin_tok, data=first,
+                                   headers={"X-Video-Id": "video-one"})[0], 200)
+        status, _, body = self._req("PUT", course + "another-key", token=self.admin_tok, data=second,
+                                     headers={"X-Video-Id": "video-one", "X-Skip-Existing-Video": "1"})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["lecture"]["skipped_existing"])
+        status, _, body = self._req("PUT", course + "one", token=self.admin_tok, data=second,
+                                     headers={"X-Video-Id": "video-two", "X-Skip-Existing-Video": "1"})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(json.loads(body)["lecture"]["lecture_key"], "one")
+        self.assertEqual(self._req("GET", course + "one", token=self.read_tok)[2], first)
+
     def test_open_read_with_admin_only_publish_token(self):
         # 未设 read_token、仅设 admin_token：所有人无需令牌即可 GET，但 PUT/DELETE 仍被 403 拦截
         with tempfile.TemporaryDirectory() as td2:

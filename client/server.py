@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import ipaddress
 import json
 import mimetypes
@@ -245,6 +246,14 @@ def _queue_view(row: dict, full: bool = False) -> dict:
         "pipeline_step": row.get("pipeline_step") or "",
         "attempt": row.get("attempt") or 1,
     }
+    if cfgmod.hosted_service():
+        for key in ("media_path", "out_dir", "work_dir"):
+            d.pop(key, None)
+        d["error"] = "生成任务失败，请联系维护者" if d["error"] else ""
+        d["params"] = {"mode": mode, "input_source": params.get("input_source", "")}
+        if full:
+            d["files"] = {"notes.pdf": pipeline.resolve_result_file(work, "notes.pdf").is_file()}
+        return d
     if full:
         d["files"] = {name: path.is_file()
                       for name, path in _queue_result_paths(out, work, params).items()}
@@ -301,6 +310,9 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
     """处理持久化队列任务的详情/取消/重试/下载。返回 None 表示已响应。"""
     jid, owner = row["id"], row["owner_id"]
     full = _queue_view(row, full=True)
+    if cfgmod.hosted_service() and method == "GET" and action == "":
+        handler._json(full)
+        return True
     if action == "events" and method == "GET":
         after = int(q.get("after", "0") or 0)
         limit = min(500, max(1, int(q.get("limit", "200") or 200)))
@@ -329,7 +341,7 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         return True
     if action in ("retry", "resume") and method == "POST":
         body = handler._body() if int(handler.headers.get("Content-Length") or 0) > 0 else {}
-        patch = {k: body[k] for k in ("language", "style", "extra_request") if k in body}
+        patch = {} if cfgmod.hosted_service() else {k: body[k] for k in ("language", "style", "extra_request") if k in body}
         allow_done = (action == "resume" and row.get("status") == "succeeded")
         params = _queue_params(row)
         if params.get("mode") == "summary":
@@ -695,7 +707,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             traceback.print_exc()
             try:
-                self._json({"error": f"{e}"}, 500)
+                self._json({"error": "生成服务暂不可用" if cfgmod.hosted_service() else str(e)}, 500)
             except Exception:
                 pass
 
@@ -712,11 +724,24 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path
         cfg = cfgmod.load()
 
-        local_client = (os.environ.get("LECTURE_LOCAL_CLIENT") == "1"
+        hosted = cfgmod.hosted_service()
+        if hosted and path == "/healthz" and method == "GET":
+            return self._json({"ok": True})
+        local_client = (not hosted and os.environ.get("LECTURE_LOCAL_CLIENT") == "1"
                         and self.client_address[0] in ("127.0.0.1", "::1")
                         and self.server.server_address[0] in ("127.0.0.1", "::1"))
         token = auth.token_from(self.headers.get("Cookie"))
-        username = "local" if local_client else auth.user(token)
+        gateway_key = os.environ.get("L2T_LOGIN_GATEWAY_KEY", "") if hosted else ""
+        if gateway_key:
+            gateway_proof = self.headers.get("X-L2T-Login-Gateway-Key", "")
+            principal = self.headers.get("X-L2T-Login-Subject", "")
+            trusted = (self.client_address[0] in ("127.0.0.1", "::1")
+                       and hmac.compare_digest(gateway_key.encode(), gateway_proof.encode()))
+            username = "pku:" + principal if trusted and re.fullmatch(r"[A-Za-z0-9._@-]{1,100}", principal) else None
+            if path in ("/api/auth/login", "/api/auth/register", "/api/auth/logout", "/login"):
+                return self._json({"error": "请通过统一入口登录"}, 403)
+        else:
+            username = "local" if local_client else auth.user(token)
         if path == "/api/auth/me" and method == "GET":
             return self._json({"username": username, "local_client": local_client}) if username else self._json({"error": "请先登录"}, 401)
         if path in ("/api/auth/login", "/api/auth/register") and method == "POST":
@@ -740,6 +765,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/login" and method == "GET":
             return self._file(WEB_DIR / "login.html")
         if not username and not path.startswith("/assets/"):
+            if gateway_key:
+                return self._json({"error": "请通过统一入口登录"}, 401)
             if path in ("/", "/index.html", "/reader.html", "/pku_course.html") and method == "GET":
                 self.send_response(302)
                 self.send_header("Location", "/login")
@@ -747,6 +774,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             return self._json({"error": "请先登录"}, 401)
+
+        if hosted and path.startswith("/api/"):
+            job = _match_job(path)
+            action = job[1] if job else None
+            allowed_job = ((method == "GET" and (action == "" or (action == "file" and q.get("name") == "notes.pdf")))
+                           or (method == "POST" and action in ("cancel", "retry")))
+            allowed = (path == "/api/jobs" or allowed_job
+                       or (method == "POST" and path in ("/api/upload", "/api/upload/chunk"))
+                       or (method == "GET" and (path in ("/api/system", "/api/config", "/api/pku/infer-course", "/api/vault/course-dirs", "/api/cloud/catalog")
+                                                 or path.startswith("/api/cloud/pdf/"))))
+            if not allowed:
+                return self._json({"error": "此接口不向学生端开放"}, 403)
 
         # 用量看板取数保留常规会话与同源校验
         if path.startswith("/api/usage/"):
@@ -771,7 +810,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._file(f, cache_control=cc)
 
         # 临时诊断：绕过前端 JS，直接看服务端渲染产物是否正常
-        if method == "GET" and path == "/diag":
+        if not hosted and method == "GET" and path == "/diag":
             from pathlib import Path as _P
             from app.mdrender import render_md_to_html
             done = sorted(_P("outputs").glob("*/summary.md"),
@@ -896,6 +935,10 @@ def main():
     cfg = cfgmod.load()
     host = args.host or cfg["server"].get("host", "127.0.0.1")
     port = args.port or int(cfg["server"].get("port", 8322))
+    if cfgmod.hosted_service():
+        public = urllib.parse.urlsplit(os.environ.get("VIDSUM_PUBLIC_ORIGIN", ""))
+        if host != "127.0.0.1" or public.scheme != "https" or not public.hostname or not _queue_enabled():
+            ap.error("托管服务需要回环监听、HTTPS 公共入口和独立任务队列")
 
     MGR = jobsmod.JobManager(cfg)
     cfgmod.outputs_dir(cfg).mkdir(parents=True, exist_ok=True)
