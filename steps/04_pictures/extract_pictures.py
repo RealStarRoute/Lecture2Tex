@@ -18,6 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 import cv2
 import numpy as np
 
@@ -72,14 +77,14 @@ def find_images(workdir: Path, explicit: list[str]) -> list[tuple[Path, int | No
 
 
 def read_color(path: Path) -> np.ndarray:
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    image = cv_image_io.imread(str(path), cv2.IMREAD_COLOR)
     if image is None:
         raise RuntimeError(f"无法读取图像：{path}")
     return image
 
 
 def read_gray(path: Path) -> np.ndarray:
-    image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    image = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if image is None:
         raise RuntimeError(f"无法读取图像：{path}")
     return image
@@ -1214,7 +1219,7 @@ def main(argv: list[str] | None = None) -> int:
         seen_hashes.add(digest)
         figure_id += 1
         filename = f"fig_{figure_id:04d}.png"
-        cv2.imwrite(str(outdir / filename), crop)
+        cv_image_io.imwrite(str(outdir / filename), crop)
         # ⚠️ 来源板必须记进结果：旧流程靠 board_state_N 命名隐含来源，
         #    板级换代后板名是 b00e00_s02.png 这种（board_id 解析不出），
         #    不记的话 crop 就断链了——06 的「按时间戳嵌图」无从谈起。

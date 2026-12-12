@@ -15,8 +15,12 @@ import argparse
 import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client"))
+from app.lecture_pdf import find_notes_pdf
 
 
 def _audit_figures(tex_text: str) -> dict[str, Any]:
@@ -70,10 +74,8 @@ def evaluate_lecture(workdir: Path) -> dict[str, Any]:
     display_tag_bugs = len(re.findall(r"^\$\$.*\\tag\{", tex_text, re.M))
     undef_cmds = len(re.findall(r"\\text(?:celsius|degree|mu)(?![A-Za-z])", tex_text))
 
-    pdf_path = workdir / "build" / "notes.pdf"
-    if not pdf_path.is_file():
-        pdf_path = workdir / "notes.pdf"
-    pdf_exists = pdf_path.is_file()
+    pdf_path = find_notes_pdf(workdir)
+    pdf_exists = pdf_path is not None
     pdf_kb = round(pdf_path.stat().st_size / 1024, 1) if pdf_exists else 0.0
 
     alerts: list[str] = []

@@ -407,8 +407,8 @@ def events_after(conn, owner_id: str, jid: str, after: int = 0,
     return evs, nxt
 
 
-def recover_orphans(conn, worker_id: str) -> list[str]:
-    """Worker 启动时的恢复检查：
+def recover_orphans(conn, worker_id: str, *, startup: bool = True) -> list[str]:
+    """Worker 启动和轮询时的恢复检查：
 
     - 自己名下 running 的任务（上次异常退出）：标记 interrupted，等待人工/自动 retry；
     - 其他 Worker 租约已过期的 running 任务：同样标记 interrupted。
@@ -422,12 +422,15 @@ def recover_orphans(conn, worker_id: str) -> list[str]:
         lease = r["lease_until"] or 0
         mine = r["worker_id"] == worker_id
         expired = lease < now_t
-        if mine or expired:
-            conn.execute(
+        if (mine and startup) or (not mine and expired):
+            cur = conn.execute(
                 "UPDATE jobs SET status='interrupted', stage='interrupted',"
                 " error='执行中断（Worker 重启或异常退出），可重试', finished_at=?,"
-                " lease_until=NULL WHERE id=? AND status='running'",
-                (now_t, r["id"]))
+                " lease_until=NULL, worker_id=NULL WHERE id=? AND status='running'"
+                " AND attempt=? AND worker_id IS ? AND lease_until IS ?",
+                (now_t, r["id"], r["attempt"], r["worker_id"], r["lease_until"]))
+            if not cur.rowcount:  # 查询后已续租、完成或移交
+                continue
             append_event(conn, r["id"], r["attempt"], "status",
                          {"status": "interrupted", "by": worker_id})
             touched.append(r["id"])

@@ -10,6 +10,15 @@ from app import pipeline
 
 
 class NativePipelineTest(unittest.TestCase):
+    def test_manifest_tracks_dated_pdf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "2026-12-10"
+            (work / "build").mkdir(parents=True)
+            pdf = work / "build/2026-12-10.pdf"
+            pdf.write_bytes(b"%PDF")
+            self.assertEqual(pipeline.resolve_result_file(work, "notes.pdf"), pdf)
+            self.assertIn("build/2026-12-10.pdf", pipeline._required_artifacts(work, 7))
+
     def test_native_failures_keep_exit_code(self):
         with (
             tempfile.TemporaryDirectory() as tmp,

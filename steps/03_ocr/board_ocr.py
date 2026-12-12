@@ -27,6 +27,11 @@ import sys
 import time
 from typing import Any
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 import cv2
 import numpy as np
 
@@ -452,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     speech = _board_speech(args.asr, args.boards_json) if args.asr else {}
 
     def process(index: int, path: Path) -> bool:
-        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        image = cv_image_io.imread(str(path), cv2.IMREAD_COLOR)
         if image is None:
             print(f"[{index}/{len(paths)}] {path.name}: cannot read")
             return False
@@ -478,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
             regions = regions[: args.max_regions]
         overlay = draw_regions(image, regions)
         overlay_path = outdir / f"{path.stem}.regions.png"
-        cv2.imwrite(str(overlay_path), overlay)
+        cv_image_io.imwrite(str(overlay_path), overlay)
 
         rows: list[dict[str, object]] = []
         crop_dir = outdir / f"{path.stem}.crops"
@@ -486,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             crop_dir.mkdir(parents=True, exist_ok=True)
         for region in regions:
             if args.save_crops:
-                cv2.imwrite(
+                cv_image_io.imwrite(
                     str(crop_dir / f"{region.region_id}.png"),
                     _region_crop(image, region),
                 )

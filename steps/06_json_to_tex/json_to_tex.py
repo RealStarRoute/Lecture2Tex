@@ -1875,7 +1875,7 @@ def main(argv=None) -> int:
                                   provenance=provenance_line(args.provenance),
                                   verify_formulas=True)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(src, encoding="utf-8")
+        out.write_text(src, encoding="utf-8", newline="\n")
         print("  ✅ 确定性出稿（未调 API）：%s (%d 行)" % (out, len(src.splitlines())))
         print("  下一步：python steps/07_tex_to_pdf/tex_to_pdf.py %s" % out)
         return 0
@@ -2164,7 +2164,8 @@ def main(argv=None) -> int:
     src = normalize_dollar_displays(fix_glyphs(src))
     from figure_numbering import renumber_and_sync_figures
     src = renumber_and_sync_figures(src)
-    out.write_text(src, encoding="utf-8")
+    # ⑥b 按原始字节定位补丁，Windows 下也须输出 LF。
+    out.write_text(src, encoding="utf-8", newline="\n")
 
     print()
     probs = check_tex(src)

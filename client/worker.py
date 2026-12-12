@@ -523,9 +523,19 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[worker] {args.worker_id} 就绪（db={args.db or store.db_path()}，流水槽={max_conc}）",
           flush=True)
 
+    # 快速重启时旧进程的最后一次续租可能仍有效，启动检查后还需复查。
+    next_recovery = time.monotonic() + store.LEASE_SECONDS
+
+    def check_expired():
+        nonlocal next_recovery
+        if time.monotonic() >= next_recovery:
+            store.recover_orphans(conn, args.worker_id, startup=False)
+            next_recovery = time.monotonic() + store.LEASE_SECONDS
+
     if max_conc == 1:
         try:
             while True:
+                check_expired()
                 job = store.claim_next(conn, args.worker_id)
                 if job is None:
                     time.sleep(args.poll)
@@ -572,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         while True:
+            check_expired()
             active = [t for t in active if t.is_alive()]
             can_claim = len(active) < max_conc and (len(active) == 0 or gpu_gate.is_free)
             if can_claim:

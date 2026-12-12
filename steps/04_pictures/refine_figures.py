@@ -46,6 +46,11 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 import cv2
 import numpy as np
 
@@ -80,11 +85,11 @@ def save_compressed_redraw(v: Path, stem: str, bgr: np.ndarray,
     png_rel = f"pictures/{stem}_redraw.png"
     png_path = v / png_rel
     png_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(png_path), img, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    cv_image_io.imwrite(str(png_path), img, [cv2.IMWRITE_PNG_COMPRESSION, 9])
     if png_path.is_file() and png_path.stat().st_size > REDRAW_PNG_MAX_BYTES:
         jpg_rel = f"pictures/{stem}_redraw.jpg"
         jpg_path = v / jpg_rel
-        ok = cv2.imwrite(str(jpg_path), img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        ok = cv_image_io.imwrite(str(jpg_path), img, [cv2.IMWRITE_JPEG_QUALITY, 90])
         if ok and jpg_path.is_file() and jpg_path.stat().st_size < png_path.stat().st_size:
             png_path.unlink(missing_ok=True)
             return jpg_rel
@@ -111,7 +116,7 @@ def select_redraw_targets(pics: list[dict], workdir: Path,
         thumb = None
         quality = 0.0
         if img_p.is_file():
-            g = cv2.imread(str(img_p), cv2.IMREAD_GRAYSCALE)
+            g = cv_image_io.imread(str(img_p), cv2.IMREAD_GRAYSCALE)
             if g is not None and g.size > 0:
                 thumb = cv2.resize(g, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
                 lap = float(cv2.Laplacian(g, cv2.CV_64F).var())
@@ -378,7 +383,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                fallback_img_client=None, critic_vlm_client=None,
                image_rounds: int = 2) -> dict:
     """精修一张图，返回要并进 pic 的字段（失败的部分不出现）。"""
-    board = cv2.imread(str(v / pic["source_image"]))
+    board = cv_image_io.imread(str(v / pic["source_image"]))
     if board is None:
         return {"refine": {"error": "读不到板图 %s" % pic["source_image"]}}
     H, W = board.shape[:2]
@@ -456,7 +461,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             audit["ppt_clean"] = clean_res.to_audit()
             if clean_res.modified:
                 clean_rel = "pictures/%s_ppt_clean.png" % stem
-                cv2.imwrite(str(v / clean_rel), clean_res.image_bgr)
+                cv_image_io.imwrite(str(v / clean_rel), clean_res.image_bgr)
                 out["image_clean"] = clean_rel
                 out["figure_mode"] = "ppt-cleaned"
                 audit["tikz"] = "PPT 擦除 %d 处多余文字（%s）" % (len(clean_res.regions), clean_res.method)
@@ -472,7 +477,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     raw_gray = cv2.cvtColor(raw_tight, cv2.COLOR_BGR2GRAY) if raw_tight.ndim == 3 else raw_tight
     paper = chalk_to_paper(raw_tight) if float(np.median(raw_gray)) < 150.0 else raw_tight.copy()
     clean_rel = "pictures/%s_clean.png" % stem
-    cv2.imwrite(str(v / clean_rel), paper)
+    cv_image_io.imwrite(str(v / clean_rel), paper)
     out["image_clean"] = clean_rel
 
     if image_redraw and out.get("figure") is not False:
@@ -522,7 +527,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             rel = "pictures/%s.tikz" % stem
             (v / rel).write_text(syn.tikz_code + "\n", encoding="utf-8")
             if syn.render_bgr is not None:
-                cv2.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), syn.render_bgr)
+                cv_image_io.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), syn.render_bgr)
             if syn.svg_text:
                 svg_rel = "pictures/%s_tikz.svg" % stem
                 (v / svg_rel).write_text(syn.svg_text, encoding="utf-8")
@@ -544,7 +549,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             rej = v / "logs" / "figure_refine"
             rej.mkdir(parents=True, exist_ok=True)
             if best_img and best_img.image_bgr is not None:
-                cv2.imwrite(str(rej / ("%s_redraw_rejected.png" % stem)), best_img.image_bgr)
+                cv_image_io.imwrite(str(rej / ("%s_redraw_rejected.png" % stem)), best_img.image_bgr)
             (rej / ("%s_redraw_trace.json" % stem)).write_text(
                 json.dumps(res.to_audit(), ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -581,7 +586,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                 rel = "pictures/%s.tikz" % stem
                 (v / rel).write_text(syn.tikz_code + "\n", encoding="utf-8")
                 if syn.render_bgr is not None:
-                    cv2.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), syn.render_bgr)
+                    cv_image_io.imwrite(str(v / ("pictures/%s_tikz.png" % stem)), syn.render_bgr)
                 if syn.svg_text:
                     svg_rel = "pictures/%s_tikz.svg" % stem
                     (v / svg_rel).write_text(syn.svg_text, encoding="utf-8")
@@ -603,7 +608,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                 rej = v / "logs" / "figure_refine"
                 rej.mkdir(parents=True, exist_ok=True)
                 if best and best.render_bgr is not None:
-                    cv2.imwrite(str(rej / ("%s_tikz_rejected.png" % stem)), best.render_bgr)
+                    cv_image_io.imwrite(str(rej / ("%s_tikz_rejected.png" % stem)), best.render_bgr)
                 if best and best.tikz_code:
                     (rej / ("%s_rejected.tikz" % stem)).write_text(best.tikz_code + "\n", encoding="utf-8")
                 (rej / ("%s_critic_trace.json" % stem)).write_text(

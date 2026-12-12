@@ -38,6 +38,11 @@ from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
@@ -153,7 +158,7 @@ def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
         a, b = (fin, p1) if k % 2 else (p1, fin)
         shown.append((k, i, a, b))
     listing = "\n\n".join("第 %d 处\nA: %s\nB: %s" % (k, a, b) for k, _, a, b in shown)
-    img = cv2.imread(str(image))
+    img = cv_image_io.imread(str(image))
     if img is None:
         return []
     if upscale > 1.0:

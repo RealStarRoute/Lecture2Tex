@@ -25,6 +25,11 @@ if _CACHE.is_dir():
 os.environ.setdefault("PADDLE_PDX_MODEL_SOURCE", "huggingface")
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 import cv2  # noqa: E402
 
 
@@ -56,7 +61,7 @@ def main() -> int:
                           unclip_ratio=1.5, enable_mkldnn=False)
     result = {}
     for p in args.images:
-        img = cv2.imread(p)
+        img = cv_image_io.imread(p)
         if img is None:
             print("读不到 %s" % p, file=sys.stderr)
             continue

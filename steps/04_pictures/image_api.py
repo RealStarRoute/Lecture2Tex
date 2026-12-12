@@ -27,6 +27,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 import cv2
 import numpy as np
 
@@ -219,7 +224,7 @@ def _image_to_png_bytes(
         if img is None:
             raise ImageAPIError("无法解码输入的图片字节")
     elif isinstance(image, (str, Path)):
-        img = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        img = cv_image_io.imread(str(image), cv2.IMREAD_COLOR)
         if img is None:
             raise ImageAPIError(f"读不到输入图片：{image}")
     else:

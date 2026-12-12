@@ -29,7 +29,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import sys
 from pathlib import Path
+
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -147,7 +153,7 @@ def encode_image(
     import cv2
 
     if isinstance(image, (str, Path)):
-        img = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        img = cv_image_io.imread(str(image), cv2.IMREAD_COLOR)
         if img is None:
             raise APIError(f"读不到图片：{image}")
     else:

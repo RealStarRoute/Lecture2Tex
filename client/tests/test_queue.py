@@ -9,6 +9,7 @@ import sys
 import threading
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 from http.server import ThreadingHTTPServer
@@ -81,6 +82,16 @@ class QueueStoreTest(unittest.TestCase):
         touched = store.recover_orphans(self.conn, "new-worker")
         self.assertIn(jid, touched)
         self.assertEqual(store.get_job(self.conn, "alice", jid)["status"], "interrupted")
+        self.assertEqual(store.retry(self.conn, "alice", jid), 2)
+
+    def test_restart_before_old_lease_expires(self):
+        jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        old = store.claim_next(self.conn, "old")
+        self.assertEqual(store.recover_orphans(self.conn, "new"), [])
+        with mock.patch.object(store, "now", return_value=old["lease_until"] + 1):
+            self.assertEqual(store.recover_orphans(self.conn, "old", startup=False), [])
+            self.assertEqual(store.recover_orphans(self.conn, "new", startup=False), [jid])
+        self.assertFalse(store.heartbeat(self.conn, jid, old["attempt"], "old"))
         self.assertEqual(store.retry(self.conn, "alice", jid), 2)
 
     def test_two_workers_claim_different_jobs(self):
@@ -250,6 +261,7 @@ class QueueServerTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
         server.auth.DB = cls.old_auth
         os.environ.clear(); os.environ.update(cls.old_env)
         cls.td.cleanup()
@@ -448,10 +460,8 @@ class QueueServerTest(unittest.TestCase):
 
 class StageResumeTest(unittest.TestCase):
     def test_notes_summary_reuses_asr_and_exposes_both_results(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, closing(store.connect(Path(td) / "q.sqlite3")) as conn:
             db = Path(td) / "q.sqlite3"
-            conn = store.connect(db)
-            self.addCleanup(conn.close)
             jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4", {
                 "mode": "notes", "backend": "api", "summarize": True,
                 "style": "course", "extra_request": "重点整理公式",
@@ -610,6 +620,10 @@ class PipelineOverlapTest(unittest.TestCase):
             job1 = store.claim_next(conn, "w1")
             job2 = store.claim_next(conn, "w1")
             conn.close()
+            # 同一时刻入队时会按随机 ID 排序。场景要求 v1 先运行。
+            self.assertEqual({job1["id"], job2["id"]}, {j1, j2})
+            if job1["id"] != j1:
+                job1, job2 = job2, job1
 
             gate = worker.GpuSlotGate()
             j1_cloud_entered = threading.Event()

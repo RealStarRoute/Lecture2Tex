@@ -1,22 +1,20 @@
 @echo off
 setlocal
-if not defined LOCALAPPDATA set "LOCALAPPDATA=%USERPROFILE%\AppData\Local"
-set "ENV_DIR=%LOCALAPPDATA%\Lecture2TeX\venv"
-where py >nul 2>&1
+set "PYTHONUTF8=1"
+py -3.12 -V >nul 2>&1
+if not errorlevel 1 goto py312
+py -3.13 -V >nul 2>&1
+if not errorlevel 1 goto py313
+python -c "import sys; sys.exit(sys.version_info[:2] not in ((3,12),(3,13)))" >nul 2>&1
 if errorlevel 1 (
-  echo Python launcher not found. Install Python 3.12 or 3.13 for Windows first.
+  echo Install Python 3.12 or 3.13 for Windows x64 first.
   exit /b 1
 )
-if not exist "%ENV_DIR%\Scripts\python.exe" (
-  py -3 -m venv "%ENV_DIR%"
-  if errorlevel 1 exit /b 1
-)
-"%ENV_DIR%\Scripts\python.exe" -m pip install --timeout 90 --retries 3 pywebview -r "%~dp0requirements.txt"
-if errorlevel 1 exit /b 1
-if not exist "%~dp0bin\ffmpeg.exe" (
-  where ffmpeg >nul 2>&1
-  if errorlevel 1 echo FFmpeg is missing. Audio summary and video remux require FFmpeg on PATH or in client\bin.
-)
-where pdftotext >nul 2>&1
-if errorlevel 1 echo Poppler is missing. Exam-point import needs pdftotext and pdftoppm on PATH.
-echo Setup complete. Run Lecture2TeX.bat.
+python "%~dp0setup_client.py" %*
+exit /b %errorlevel%
+:py312
+py -3.12 "%~dp0setup_client.py" %*
+exit /b %errorlevel%
+:py313
+py -3.13 "%~dp0setup_client.py" %*
+exit /b %errorlevel%

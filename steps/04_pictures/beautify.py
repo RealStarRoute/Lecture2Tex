@@ -37,6 +37,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 import cv2
 import numpy as np
 
@@ -287,7 +292,7 @@ def write_vector(mask: np.ndarray, scale: int, pdf_path: Path, png_path: Path,
 # ─────────────────────────────────────────────── 一张图
 
 def beautify_one(v: Path, pic: dict, polys: list | None, ink: str = INK_DEFAULT) -> dict:
-    board = cv2.imread(str(v / pic["source_image"]))
+    board = cv_image_io.imread(str(v / pic["source_image"]))
     if board is None:
         return {"beautify": {"error": "读不到板图"}}
     H, W = board.shape[:2]

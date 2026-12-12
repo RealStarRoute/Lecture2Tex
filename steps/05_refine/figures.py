@@ -23,8 +23,14 @@ from __future__ import annotations
 import json
 import re
 from difflib import SequenceMatcher
+import sys
 from pathlib import Path
 from typing import Any
+
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
 
 import cv2
 import numpy as np
@@ -379,7 +385,7 @@ def _pic_time(pic: dict) -> float | None:
 
 
 def _thumb(path: Path) -> np.ndarray | None:
-    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    im = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if im is None or im.size == 0:
         return None
     return cv2.resize(im, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -392,7 +398,7 @@ def _board_group(pic: dict) -> str:
 
 
 def _dhash(path: Path) -> int | None:
-    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    im = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if im is None or im.size == 0:
         return None
     im = cv2.resize(im, (9, 8), interpolation=cv2.INTER_AREA)
@@ -413,7 +419,7 @@ def _corr64(a: np.ndarray | None, b: np.ndarray | None) -> float:
 
 
 def _orb_desc(path: Path) -> tuple[int, np.ndarray | None]:
-    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    im = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if im is None or im.size == 0:
         return 0, None
     orb = cv2.ORB_create(500)

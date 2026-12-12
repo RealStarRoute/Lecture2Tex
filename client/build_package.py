@@ -6,7 +6,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 client = Path(__file__).resolve().parent
 target = Path(sys.argv[1]) if len(sys.argv) > 1 else client.parent / "Lecture2TeX-client.zip"
 files = (
-    "Lecture2TeX.bat", "setup_client.bat", "launch_client.py", "build_package.py",
+    "Lecture2TeX.bat", "setup_client.bat", "setup_client.py", "launch_client.py", "build_package.py",
     "README.md", "SERVICE.md", "requirements.txt", "server.py", "worker.py", "config.example.json",
 )
 with ZipFile(target, "w", compression=ZIP_DEFLATED) as archive:

@@ -3,6 +3,7 @@ import json
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 import sys
 
@@ -57,7 +58,7 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/auth/me")[0], 401)
         self.assertEqual(self.request("POST", "/api/auth/login", {**credentials, "password": "wrong"})[0], 401)
         self.assertEqual(self.request("POST", "/api/auth/login", credentials)[0], 200)
-        with auth.connect() as conn:
+        with closing(auth.connect()) as conn, conn:
             conn.execute("UPDATE sessions SET expires = 0")
         self.assertEqual(self.request("GET", "/api/auth/me")[0], 401)
         self.assertNotIn(b"Test123456!", auth.DB.read_bytes())

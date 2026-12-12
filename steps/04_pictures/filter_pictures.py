@@ -46,6 +46,11 @@ import re
 import sys
 from pathlib import Path
 
+_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+import cv_image_io
+
 import cv2
 import numpy as np
 
@@ -62,7 +67,7 @@ CLOSE_K = 5         # 闭运算核：合并断开的笔画（粉笔常断）
 
 def load_ink(path: Path) -> np.ndarray | None:
     """读图 → 极性自适应的二值墨迹掩码（True=笔画）。"""
-    g = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    g = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if g is None:
         return None
     vals, cnts = np.unique(g, return_counts=True)
@@ -193,7 +198,7 @@ def main(argv=None) -> int:
         _bj = _json.loads((d / "boards.json").read_text(encoding="utf-8"))
         for _b in _bj.get("boards", []):
             _img = str(_b.get("image") or "")
-            _g = cv2.imread(str(d / _img), cv2.IMREAD_GRAYSCALE) if _img else None
+            _g = cv_image_io.imread(str(d / _img), cv2.IMREAD_GRAYSCALE) if _img else None
             if _g is not None:
                 board_dims[_img] = (_g.shape[1], _g.shape[0])
     except (OSError, ValueError):

@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from http.cookies import SimpleCookie
 
@@ -31,7 +32,7 @@ def register(name, password):
         raise ValueError("密码长度需为 8–128 位")
     salt = secrets.token_hex(16)
     value = hashed(password, salt)
-    with connect() as conn:
+    with closing(connect()) as conn, conn:
         try:
             conn.execute("INSERT INTO users VALUES (?, ?, ?)", (name, salt, value))
         except sqlite3.IntegrityError:
@@ -43,7 +44,7 @@ def digest(token):
 def login(name, password):
     if not isinstance(name, str) or not isinstance(password, str) or len(password) > 128:
         return None
-    with connect() as conn:
+    with closing(connect()) as conn, conn:
         row = conn.execute("SELECT salt, password FROM users WHERE name = ?", (name,)).fetchone()
         salt, expected = row or ("00" * 16, "00" * 64)
         valid = hmac.compare_digest(hashed(password, salt), expected)
@@ -65,12 +66,12 @@ def token_from(header):
 def user(token):
     if not token:
         return None
-    with connect() as conn:
+    with closing(connect()) as conn, conn:
         row = conn.execute("SELECT name FROM sessions WHERE token = ? AND expires > ?", (digest(token), time.time())).fetchone()
     return row[0] if row else None
 
 def logout(token):
-    with connect() as conn:
+    with closing(connect()) as conn, conn:
         conn.execute("DELETE FROM sessions WHERE token = ?", (digest(token),))
 
 def cookie(token):

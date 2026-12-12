@@ -58,6 +58,8 @@ def _resolve_runtime_paths() -> tuple[str, str]:
         if IS_WIN
         else [Path.home() / "venvs" / "asr" / "bin" / "python"]
     )
+    if IS_WIN and os.environ.get("L2T_PYTHON"):
+        py_cands.insert(0, Path(os.environ["L2T_PYTHON"]))
     py = _find_python("PY", py_cands, sys.executable)
     asr_py = _find_python("ASR_PY", asr_cands, py)
     return py, asr_py
@@ -215,6 +217,26 @@ def _board_images(v: Path) -> list[str]:
         if not p.stem.endswith(("_src", "_ocr", "_revealed", "_ink")):
             out.append(p.relative_to(v).as_posix())
     return out
+
+
+def _current_first_pass(v: Path) -> bool:
+    """重试终稿时，仅在当前板页都具有对应的首轮结果时恢复视觉仲裁。"""
+    try:
+        boards = json.loads((v / "boards.json").read_text("utf-8"))["boards"]
+        start = (v / "boards.json").stat().st_mtime_ns
+        end = (v / "ocr.pass1.json").stat().st_mtime_ns
+        if not boards or not start <= end <= (v / "asr.json").stat().st_mtime_ns:
+            return False
+        for board in boards:
+            image = v / board["image"]
+            result = v / "board_ocr_pass1" / (image.stem + ".board_ocr.json")
+            if not max(start, image.stat().st_mtime_ns) <= result.stat().st_mtime_ns <= end:
+                return False
+            if not isinstance(json.loads(result.read_text("utf-8")), dict):
+                return False
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
 
 
 def _stage_image(src: Path, dst: Path) -> None:
@@ -489,7 +511,9 @@ def main(argv: list[str] | None = None) -> int:
             _print_tail(logs / "wholeboard_capture.log", 8)
 
     # ── 检测 0 板降级 ─────────────────────────────────────────────────────
-    two_pass = (ocr_backend == "api") and (not skip(2))
+    resume_final = (ocr_backend == "api" and skip(1) and skip(2) and not skip(3)
+                    and _current_first_pass(v))
+    two_pass = (ocr_backend == "api") and (not skip(2) or resume_final)
     n_boards = -1
     if (v / "boards.json").is_file():
         try:
@@ -502,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
         print("  ⚠️ 0 板（口授课/考试课）：自动切纯音频讲义模式（跳过 ③④）", flush=True)
 
     # ── ③a OCR 首轮 / 单轮 OCR ────────────────────────────────────────────
-    if not skip(3) and not no_board:
+    if not skip(3) and not no_board and not resume_final:
         if two_pass:
             say("3/7 板级 OCR · 首轮（给 ASR 当上下文）")
             if env.get("OCR_PASS1_READY", "0") == "1" and (v / "ocr.pass1.json").is_file() and (v / "ocr.pass1.json").stat().st_size > 0:

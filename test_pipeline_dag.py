@@ -3,14 +3,46 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 import pipeline_dag as dag
+from run_pipeline import _current_first_pass
 
 
 class PipelineDagTest(unittest.TestCase):
+    def test_quality_scorecard_finds_dated_pdf(self):
+        from eval.quality_scorecard import evaluate_lecture
+        with tempfile.TemporaryDirectory() as tmp:
+            v = Path(tmp) / "2026-12-10"
+            build = v / "build"
+            build.mkdir(parents=True)
+            (build / "unrelated.pdf").write_bytes(b"%PDF")
+            self.assertIn("pdf_missing", evaluate_lecture(v)["alerts"])
+            (build / "2026-12-10.pdf").write_bytes(b"%PDF")
+            self.assertTrue(evaluate_lecture(v)["tex_pdf"]["pdf_exists"])
+
+    def test_resume_ocr_only_with_current_first_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            v = Path(tmp)
+            (v / "board_ocr_pass1").mkdir()
+            board = v / "板图.png"
+            result = v / "board_ocr_pass1/板图.board_ocr.json"
+            for file in (board, result, v / "ocr.pass1.json", v / "asr.json"):
+                file.write_text("{}", encoding="utf-8")
+                os.utime(file, (1000, 1000))
+            manifest = v / "boards.json"
+            manifest.write_text(json.dumps({"boards": [{"image": board.name}]}), encoding="utf-8")
+            os.utime(manifest, (1000, 1000))
+            self.assertTrue(_current_first_pass(v))
+            os.utime(board, (1001, 1001))
+            self.assertFalse(_current_first_pass(v))
+            os.utime(board, (1000, 1000))
+            result.unlink()
+            self.assertFalse(_current_first_pass(v))
+
     def test_two_pass_order_and_monotonic_progress(self):
         plan = dag.build_plan(two_pass=True, no_board=False)
         ids = [s["id"] for s in plan]
