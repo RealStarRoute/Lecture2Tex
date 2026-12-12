@@ -601,41 +601,35 @@
       .l2t-meta-box h4{margin:0 0 6px;font-size:12.5px;color:#8c1d24}
       .l2t-meta-box ul{margin:0;padding-left:16px;color:#4b5563;line-height:1.55}
 
-      /* 教学网首页：自动分类、拖拽整理与「回放，启动！」 */
-      #l2tHomeCourseBoard{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#1f2329;padding:4px 0 10px}
+      /* 分类沿用教学网的 portletList-img 课程行，由 PKU-Art 渲染。 */
+      #l2tHomeCourseBoard{font-family:inherit;color:var(--c-text,#1f2329);padding:4px 0 10px}
       #l2tHomeCourseBoard *{box-sizing:border-box}
-      .l2t-home-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid #ece8e1}
+      .l2t-home-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--c-border,#e5e6eb)}
       .l2t-home-bar-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-      .l2t-home-bar-title{font-size:14px;font-weight:700;color:#8c1d24}
-      .l2t-home-hint{font-size:11.5px;color:#6b7280}
+      .l2t-home-bar-title{font-size:14px;font-weight:700;color:var(--c-text,#1f2329)}
+      .l2t-home-hint{font-size:11.5px;color:var(--c-subtitle,#6b7280)}
       .l2t-home-bar-ops{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
       .l2t-home-btn{border:1px solid #d6d2cc;background:#fff;color:#2b2f36;border-radius:7px;padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;transition:.15s}
       .l2t-home-btn:hover{border-color:#8c1d24;color:#8c1d24;background:#fdf8f6}
       .l2t-home-btn.primary{background:#8c1d24;border-color:#8c1d24;color:#fff}
       .l2t-home-btn.primary:hover{background:#a3252c}
-      .l2t-cat-list{display:flex;flex-direction:column;gap:10px}
-      .l2t-cat-group{border:1px solid #e5e2dc;border-radius:10px;background:#fcfbf9;overflow:hidden;transition:border-color .15s,box-shadow .15s,background .15s}
-      .l2t-cat-group.is-dragover{border-color:#8c1d24;background:#fdf4f4;box-shadow:0 0 0 2px rgba(140,29,36,.18)}
-      .l2t-cat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:#f7f4ef;border-bottom:1px solid #ece8e1;user-select:none}
+      .l2t-cat-list{display:flex;flex-direction:column;gap:8px}
+      .l2t-cat-group{border-bottom:1px solid var(--c-border,#e5e6eb)}
+      .l2t-cat-group.is-dragover{background:var(--blue-1,#e8f7ff);border-color:var(--blue-6,#3491fa)}
+      .l2t-cat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;user-select:none}
       .l2t-cat-head-left{display:flex;align-items:center;gap:7px;cursor:pointer;flex:1;min-width:0}
-      .l2t-cat-name{font-size:13px;font-weight:700;color:#1f2329}
-      .l2t-cat-cnt{font-size:11px;padding:1px 7px;border-radius:999px;background:#eae5dd;color:#575d66;font-weight:600}
+      .l2t-cat-name{font-size:13px;font-weight:600;color:var(--c-text,#1f2329)}
+      .l2t-cat-cnt{font-size:11px;color:var(--c-subtitle,#575d66)}
       .l2t-cat-del{border:none;background:transparent;color:#9ca3af;font-size:13px;cursor:pointer;padding:2px 6px;border-radius:5px}
       .l2t-cat-del:hover{background:#fee2e2;color:#b91c1c}
-      .l2t-cat-body{padding:10px 12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;min-height:44px}
+      .l2t-cat-body{display:block;margin:0;padding:0 0 6px;min-height:24px}
       .l2t-cat-body.is-collapsed{display:none}
-      .l2t-cat-empty{grid-column:1 / -1;font-size:12px;color:#9ca3af;text-align:center;padding:8px 0;border:1px dashed #e2ddd5;border-radius:8px}
-      .l2t-home-course{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 11px;border:1px solid #e5e2dc;border-radius:9px;background:#fff;cursor:grab;transition:.15s}
-      .l2t-home-course:hover{border-color:#c9a6a8;box-shadow:0 3px 10px rgba(140,29,36,.07)}
+      .l2t-cat-empty{font-size:12px;color:var(--c-subtitle,#6b7280);padding:2px 10px}
+      #l2tHomeCourseBoard .l2t-home-course{display:flex;align-items:baseline;gap:8px;cursor:grab}
+      #l2tHomeCourseBoard .l2t-home-course-link{flex:1;min-width:0;font-weight:700;overflow-wrap:anywhere}
       .l2t-home-course.is-dragging{opacity:.45;cursor:grabbing}
-      .l2t-home-course-main{display:flex;align-items:flex-start;gap:6px;min-width:0;flex:1}
-      .l2t-drag-grip{color:#b5afa6;font-size:12px;line-height:1.4;flex:none;user-select:none}
-      .l2t-home-course-info{min-width:0;flex:1}
-      .l2t-home-course-link{display:block;font-size:13px;font-weight:600;color:#1f2329!important;text-decoration:none!important;line-height:1.4;word-break:break-word}
-      .l2t-home-course-link:hover{color:#8c1d24!important;text-decoration:underline!important}
-      .l2t-home-course-sub{font-size:11px;color:#6b7280;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .l2t-replay-btn{flex:none;display:inline-flex;align-items:center;gap:3px;padding:4px 9px;border-radius:999px;background:linear-gradient(180deg,#a8232a,#8c1d24);color:#fff!important;font-size:11.5px;font-weight:700;text-decoration:none!important;white-space:nowrap;box-shadow:0 2px 6px rgba(140,29,36,.22);transition:.15s}
-      .l2t-replay-btn:hover{background:linear-gradient(180deg,#bd2931,#77161c);transform:translateY(-1px)}
+      #l2tHomeCourseBoard .l2t-replay-btn{flex:none;color:var(--c-subtitle,#6b7280);font-size:11.5px;white-space:nowrap}
+      #l2tHomeCourseBoard .l2t-replay-btn:hover,#l2tHomeCourseBoard .l2t-replay-btn:focus-visible{color:var(--blue-5,#57a9fb);text-decoration:underline}
 
       /* 课程内左边栏空栏目折叠 */
       .l2t-nav-hidden{display:none!important}
@@ -1857,29 +1851,22 @@
       const statusBits = [];
       if (state.classifying) statusBits.push('✨ 正在智能分类…');
       if (state.probingReplays) statusBits.push('🎬 正在检测课堂实录…');
-      const hintText = statusBits.length ? statusBits.join(' · ') : '按字典序排列 · 拖拽卡片可移动到其他分类';
+      const hintText = statusBits.length ? statusBits.join(' · ') : '按字典序排列 · 拖拽课程可移动到其他分类';
 
       const groupsHtml = cats.map(cat => {
         const list = buckets.get(cat) || [];
         const isCollapsed = state.collapsed.has(cat);
         const canDel = !defaults.has(cat);
-        const cloudNotes = (state.layout && state.layout.cloud_notes) || {};
-        const cardsHtml = list.length ? list.map(c => {
+        const rowsHtml = list.length ? list.map(c => {
           const rp = replays[c.pku_course_id];
           const hasReplay = Boolean(rp && rp.has_replay);
           const vc = rp ? Number(rp.video_count || 0) : 0;
           const replayHref = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(c.pku_course_id)}&mode=view`;
-          return `<div class="l2t-home-course" draggable="true" data-home-cid="${esc(c.pku_course_id)}">
-            <div class="l2t-home-course-main">
-              <span class="l2t-drag-grip" title="按住拖拽到其他分类">⋮⋮</span>
-              <div class="l2t-home-course-info">
-                <a class="l2t-home-course-link" href="${esc(c.url)}">${esc(c.clean_name)}</a>
-                ${c.teacher ? `<div class="l2t-home-course-sub">${esc(c.teacher)}</div>` : ''}
-              </div>
-            </div>
+          return `<li class="l2t-home-course" draggable="true" data-home-cid="${esc(c.pku_course_id)}">
+            <a class="l2t-home-course-link" href="${esc(c.url)}"${c.teacher ? ` title="${esc(c.teacher)}"` : ''}>${esc(c.clean_name)}</a>
             ${hasReplay ? `<a class="l2t-replay-btn" href="${esc(replayHref)}" title="直达记学增强版课堂实录${vc ? `（共 ${vc} 讲）` : ''}">▶ 回放，启动！</a>` : ''}
-          </div>`;
-        }).join('') : `<div class="l2t-cat-empty">暂无课程，可将课程卡片拖到此处</div>`;
+          </li>`;
+        }).join('') : `<li class="l2t-cat-empty">暂无课程，可将课程拖到此处</li>`;
 
         return `<section class="l2t-cat-group" data-cat-drop="${esc(cat)}">
           <div class="l2t-cat-head">
@@ -1894,7 +1881,7 @@
                 : `<button type="button" class="l2t-cat-del" data-cat-del="${esc(cat)}" title="删除自定义分类（课程将移至「其他」）">✕</button>`
             ) : ''}
           </div>
-          <div class="l2t-cat-body ${isCollapsed ? 'is-collapsed' : ''}">${cardsHtml}</div>
+          <ul class="portletList-img l2t-cat-body ${isCollapsed ? 'is-collapsed' : ''}">${rowsHtml}</ul>
         </section>`;
       }).join('');
 
