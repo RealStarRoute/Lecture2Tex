@@ -1769,6 +1769,7 @@
     } else {
       const links = document.querySelectorAll('a[href*="launcher?type=Course"], a[href*="course_id="]');
       links.forEach(a => {
+        if (a.closest('#l2tHomeCourseBoard')) return;
         const href = absUrl(a.getAttribute('href') || '', location.href);
         const cid = parseCourseIdFromUrl(href);
         const rawName = (a.textContent || '').trim().replace(/\s+/g, ' ');
@@ -1786,29 +1787,21 @@
     return { hostContainer, origLists: lists, courses: Array.from(map.values()) };
   }
 
-  async function mountHomeCourseOrganizer() {
-    if (document.getElementById('l2tHomeCourseBoard')) return;
-    const found = extractHomeCourseList();
-    if (!found.hostContainer || !found.courses.length) return;
-
+  function mountHomeCourseOrganizer(found, api, initial, preferences) {
     const { hostContainer, origLists, courses } = found;
-    const api = await waitPyApi(5000);
-    if (!api || typeof api.pku_get_home_layout !== 'function') return;
 
     // 隐藏原版平铺课程列表（保留「原始列表」切换按钮）
     const origEls = origLists.length ? origLists : [];
     const origTermHeads = Array.from(hostContainer.querySelectorAll('.termHeading, h3.termHeading, .courseRole'));
     const hiddenOriginals = [...origEls, ...origTermHeads];
-    let showOriginal = false;
+    let showOriginal = preferences.showOriginal;
     const setOrigVisible = (vis) => {
-      showOriginal = vis;
+      preferences.showOriginal = showOriginal = vis;
       hiddenOriginals.forEach(el => { el.style.display = vis ? '' : 'none'; });
     };
-    setOrigVisible(false);
 
     const board = document.createElement('div');
     board.id = 'l2tHomeCourseBoard';
-    hostContainer.prepend(board);
 
     const state = {
       layout: {
@@ -1818,7 +1811,7 @@
         manual_overrides: [],
         replay_status: {},
       },
-      collapsed: new Set(),
+      collapsed: preferences.collapsed,
       classifying: false,
       probingReplays: false,
       draggingCid: '',
@@ -2124,6 +2117,7 @@
         while (idx < need.length) {
           const cur = need[idx++];
           const res = await probeSingleCourseReplay(cur.pku_course_id);
+          if (!board.isConnected) return;
           updates[cur.pku_course_id] = res;
           state.layout.replay_status = {
             ...(state.layout.replay_status || {}),
@@ -2146,9 +2140,10 @@
     };
 
     // 1. 先加载本地已缓存分类与回放状态，0 延迟秒渲染
-    const initial = await api.pku_get_home_layout();
-    if (initial && !initial.error) state.layout = initial;
+    state.layout = initial;
     renderBoard();
+    hostContainer.prepend(board);
+    setOrigVisible(showOriginal);
 
     // 2. 若有新课程尚未分类，调用后端大模型自动分类并永久缓存
     const ccNow = state.layout.course_category || {};
@@ -2156,35 +2151,77 @@
     if (hasUnclassified && typeof api.pku_classify_home_courses === 'function') {
       state.classifying = true;
       renderBoard();
-      const clsRes = await api.pku_classify_home_courses(
+      Promise.resolve().then(() => api.pku_classify_home_courses(
         courses.map(c => ({ pku_course_id: c.pku_course_id, name: c.raw_name })),
         false,
-      );
-      state.classifying = false;
-      if (clsRes && !clsRes.error) state.layout = clsRes;
-      renderBoard();
+      )).then(clsRes => {
+        if (clsRes && !clsRes.error) state.layout = clsRes;
+      }).catch(err => console.warn('课程分类失败', err)).finally(() => {
+        if (!board.isConnected) return;
+        state.classifying = false;
+        renderBoard();
+        probeAllReplays(false).catch(() => {});
+      });
+    } else {
+      probeAllReplays(false).catch(() => {});
     }
-
-    // 3. 后台并发探测未缓存的课堂实录，仅对真实有回放的课程亮起「▶ 回放，启动！」
-    probeAllReplays(false).catch(() => {});
+    return { board, restore: () => hiddenOriginals.forEach(el => { el.style.display = ''; }) };
   }
 
   function watchHomeCourseOrganizer() {
-    const tryMount = () => {
-      if (document.getElementById('l2tHomeCourseBoard')) return true;
-      const found = extractHomeCourseList();
-      if (found.hostContainer && found.courses.length) {
-        mountHomeCourseOrganizer().catch(() => {});
-        return true;
-      }
-      return false;
+    const preferences = { showOriginal: false, collapsed: new Set() };
+    let current = null, timer, busy = false, retry = 400;
+    const schedule = (delay = 100) => {
+      if (timer && delay !== 0) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; refresh(); }, delay);
     };
-    if (tryMount()) return;
-    const obs = new MutationObserver(() => {
-      if (tryMount()) obs.disconnect();
+    const refresh = async () => {
+      if (busy) return;
+      const before = extractHomeCourseList();
+      const signature = JSON.stringify(before.courses);
+      if (current && current.board.isConnected && current.board.parentElement === before.hostContainer &&
+          current.signature === signature && current.lists.length === before.origLists.length &&
+          current.lists.every((el, i) => el === before.origLists[i])) return;
+      if (current) {
+        current.restore();
+        current.board.remove();
+        current = null;
+      }
+      if (!before.hostContainer || !before.courses.length) return;
+      busy = true;
+      try {
+        const api = await waitPyApi(5000);
+        if (!api?.pku_get_home_layout) throw Error('桥接尚未就绪');
+        let deadline;
+        const layout = await Promise.race([
+          api.pku_get_home_layout(),
+          new Promise((_, reject) => {
+            deadline = setTimeout(() => reject(Error('读取分类布局超时')), 8000);
+          }),
+        ]).finally(() => clearTimeout(deadline));
+        if (!layout?.categories?.length || layout.error) throw Error('分类布局暂不可用');
+        // 等待桥接期间，教学网可能已经替换了整个课程模块。
+        const latest = extractHomeCourseList();
+        if (!latest.hostContainer || !latest.courses.length) return;
+        current = { ...mountHomeCourseOrganizer(latest, api, layout, preferences),
+                    signature: JSON.stringify(latest.courses), lists: latest.origLists };
+        retry = 400;
+      } catch (err) {
+        console.warn('课程面板加载失败，将重试', err);
+        schedule(retry);
+        retry = Math.min(5000, retry * 2);
+      } finally {
+        busy = false;
+      }
+    };
+    const obs = new MutationObserver(records => {
+      if (records.some(r => !current?.board.contains(r.target))) schedule();
     });
-    if (document.body) obs.observe(document.body, { childList: true, subtree: true });
-    setTimeout(() => obs.disconnect(), 15000);
+    obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true,
+                                         attributes: true, attributeFilter: ['href'] });
+    window.addEventListener('pywebviewready', () => schedule(0));
+    refresh();
   }
 
   // ======================== 8. 课程左边栏：仅检测 9 个目标栏目，空内容/系统无用栏隐藏 + 底部展开开关 ========================
