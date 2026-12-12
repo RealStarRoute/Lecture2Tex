@@ -715,7 +715,9 @@ def pdf_download_name(
 def _full_notes_pdf(d: Path) -> Path | None:
     if (d / _LINK_FILE).is_file():
         return _source(_load_json(d / _LINK_FILE).get("pdf"), (".pdf",))
-    return find_built_pdf(d)
+    built = find_built_pdf(d)
+    cloud = d / "cloud.pdf"
+    return built or (cloud if cloud.is_file() and not _audio_notes_pdf(d) else None)
 
 
 def _audio_notes_pdf(d: Path) -> Path | None:
@@ -869,6 +871,7 @@ def list_lectures(root: Path | None = None, *, course_name: str | None = None) -
             "has_video": vid is not None,
             "video_name": vid.name if vid else "",
             "has_pdf": pdf is not None,
+            "cloud_copy": pdf == d / "cloud.pdf",
             "has_full_pdf": full_pdf is not None,
             "has_audio_pdf": audio_pdf is not None,
             "pdf_kb": round(pdf.stat().st_size / 1024, 1) if pdf else 0.0,
@@ -1096,6 +1099,8 @@ def build_vault_reader_payload(lid: str, root: Path | None = None, *,
         rel = d.relative_to(base).as_posix()
     except ValueError:
         rel = lid.replace("__", "/")
+    if pdf == d / "cloud.pdf":
+        payload["page_times"] = _load_json(d / "cloud_index.json").get("pages", [])
     payload["source"] = "vault"
     payload["title"] = _load_json(d / _LINK_FILE).get("title") or f"本地讲义 · {rel}"
     payload["has_video"] = vid is not None

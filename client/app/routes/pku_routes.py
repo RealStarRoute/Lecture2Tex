@@ -174,6 +174,18 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         handler._json(view)
         return True
 
+    if method == "POST" and path == "/api/pku/prepare-study":
+        from app import cloud_study
+        body = handler._body()
+        try:
+            if not isinstance(body, dict) or not all(isinstance(body.get(k), str) and body[k].strip()
+                                                    for k in ("pku_course_id", "video_id")):
+                raise ValueError("缺少课程或视频 ID")
+            handler._json(cloud_study.prepare(cfg, body["pku_course_id"], body["video_id"]))
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            handler._json({"error": str(exc)}, 400)
+        return True
+
     if method == "POST" and path == "/api/pku/generate":
         body = handler._body()
         if not isinstance(body, dict):
@@ -192,10 +204,18 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             if not any(v.get("video_id") == vid for v in videos):
                 handler._json({"error": "实录列表已变化，请刷新后重新确认"}, 409)
                 return True
-        if syncmod.has_cloud_lecture(cfg, cid, vid, body):
+        download_only = body.get("download_only") is True
+        if download_only:
+            rec = syncmod.load_course_record(cid)
+            recording = next((v for v in rec.get("videos", []) if v.get("video_id") == vid), None)
+            if not recording or not stream_url or reuse:
+                handler._json({"error": "请重新打开对应课堂实录"}, 400)
+                return True
+            body.update({k: recording.get(k) for k in ("title", "date", "teacher", "play_url")})
+        elif syncmod.has_cloud_lecture(cfg, cid, vid, body):
             handler._json({"error": "本讲已有云端讲义，请在课堂实录中打开云端讲义，无需本地生成。"}, 409)
             return True
-        ok_pipe, why_pipe = pipeline.available()
+        ok_pipe, why_pipe = (True, "") if download_only else pipeline.available()
         if not ok_pipe:
             handler._json({"error": why_pipe}, 400)
             return True
@@ -225,7 +245,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 playlist_text=str(body.get("playlist_text") or ""),
                 playlist_base_url=str(body.get("playlist_base_url") or ""),
                 key_prefetch_error=str(body.get("key_prefetch_error") or ""),
-                enqueue_fn=_make_enqueue_fn(srv, cfg, username),
+                enqueue_fn=None if download_only else _make_enqueue_fn(srv, cfg, username),
             )
             handler._json({"ok": True, "download": state})
         except Exception as exc:

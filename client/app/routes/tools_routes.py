@@ -173,9 +173,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                     handler._json({"error": "讲次不存在"}, 404)
                     return True
                 meta = next((x for x in vaultmod.list_lectures() if x["id"] == lid), None)
-                alerts = alertmod.distill_lecture_alerts(
-                    ldir, lecture_title=(meta or {}).get("title") or lid, cfg=cfg, force=force
-                )
+                from app import cloud_study
+                alerts = cloud_study.distill(ldir, (meta or {}).get("title") or lid, cfg, force)
                 handler._json({"lecture_id": lid, "alerts": alerts})
                 return True
             if cid:

@@ -567,6 +567,7 @@
       .l2t-lec-title{font-size:14.5px;font-weight:700;color:#1f2329;line-height:1.35}
       .l2t-badges{display:flex;gap:4px;flex-wrap:wrap;flex-shrink:0}
       .l2t-badge{font-size:11px;padding:2px 7px;border-radius:6px;background:#f0eee9;color:#575d66;font-weight:600}
+      .l2t-badge.cloud{background:#e9f2ff;color:#205eaa}
       .l2t-badge.ok{background:#e9f7ef;color:#1b7a43}
       .l2t-badge.busy{background:#fff4e5;color:#b26a00}
       .l2t-badge.warn-btn{background:#fef3c7;border:1px solid #f59e0b;color:#92400e;cursor:pointer;transition:.15s}
@@ -1175,7 +1176,7 @@
         return `<div class="l2t-alerts"><div class="l2t-alert-row"><span>✓ 已扫描本讲语音，未发现明确作业/考试/调课通知。</span><button type="button" data-redistill-lec="${esc(lid)}" style="margin-left:auto;border:none;background:transparent;color:#8c1d24;font-size:11px;cursor:pointer;padding:0">↻ 重新提炼</button></div></div>`;
       }
       const rows = list.slice(0, 6).map(a => {
-        const jump = readerUrl(lid, false, false, true, a.time_sec || 0);
+        const jump = readerUrl(lid, true, false, true, a.time_sec || 0);
         return `<div class="l2t-alert-row">
           <span class="l2t-alert-tag">${esc(a.icon)} ${esc(a.label)}</span>
           <a class="l2t-alert-ts" href="${esc(jump)}">${esc(a.time_str)}</a>
@@ -1185,21 +1186,33 @@
       return `<div class="l2t-alerts">${rows}<div style="display:flex;justify-content:flex-end;margin-top:2px"><button type="button" data-redistill-lec="${esc(lid)}" style="border:none;background:transparent;color:#9ca3af;font-size:11px;cursor:pointer;padding:0">↻ 重新提炼</button></div></div>`;
     }
 
-    function renderGenCard(title, sub, lec, localCid, playUrl = '') {
+    const preparing = new Map();
+
+    function renderGenCard(title, sub, lec, localCid, playUrl = '', video = null) {
+      const remote = video?.cloud_lecture;
+      const pending = preparing.get(video?.video_id);
+      const cloudOnly = remote && !video.local_lecture?.has_pdf;
+      const needsVideo = video && !lec.has_video;
+      const status = pending || (video?.download?.status === 'downloading' ? '下载中…' : '');
+      const readLabel = status || '📖 联动阅读';
       const rUrl = readerUrl(lec.id, lec.has_pdf, lec.has_audio_pdf, lec.has_full_pdf);
       const csUrl = `${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}&lecture=${encodeURIComponent(lec.id)}`;
       const badges = [
         lec.review_warnings > 0
           ? `<button type="button" class="l2t-badge warn-btn" data-review-lec="${esc(lec.id)}" data-review-title="${esc(title)}" title="PDF 中已用红下划线与 ?N 标出待确认疑点，点击核对或一键消除红标">⚠ ${lec.review_warnings} 处待确认</button>`
           : '',
+        cloudOnly && !remote.up_to_date ? `<span class="l2t-badge cloud">☁ 云端 PDF ${esc(remote.size_kb)}KB</span>` :
         lec.has_pdf ? `<span class="l2t-badge ok">PDF ${lec.pdf_kb}KB</span>` : '',
         lec.n_boards ? `<span class="l2t-badge">${lec.n_boards} 板</span>` : '',
       ].filter(Boolean).join('');
+      if ((cloudOnly || lec.cloud_copy) && Array.isArray(remote?.alerts) && !Array.isArray(panelState.alertsMap[lec.id])) {
+        panelState.alertsMap[lec.id] = remote.alerts;
+      }
       const hasDistilled = panelState.distilledIds.has(lec.id) || Array.isArray(panelState.alertsMap[lec.id]);
       const isOpen = hasDistilled && panelState.alertsOpen.has(lec.id);
       const alertBtnCls = hasDistilled ? 'l2t-btn amber' : 'l2t-btn';
       const alertBtnTxt = hasDistilled ? (isOpen ? '📌 查看提醒 ▴' : '📌 查看提醒 ▾') : '📌 提炼提醒';
-      return `<article class="l2t-lec" data-lec-card="${esc(lec.id)}">
+      return `<article class="l2t-lec" data-lec-card="${esc(lec.id)}" data-study-vid="${esc(video?.video_id || '')}">
         <div class="l2t-lec-top">
           <div>
             <div class="l2t-lec-title">${esc(title)}</div>
@@ -1208,7 +1221,9 @@
           <div class="l2t-badges">${badges}</div>
         </div>
         <div class="l2t-lec-btns">
-          <a class="l2t-btn primary" href="${esc(rUrl)}">📖 联动阅读</a>
+          ${needsVideo || cloudOnly || status
+            ? `<button type="button" class="l2t-btn ${needsVideo ? '' : 'primary'}" data-study-read ${status ? 'disabled' : ''}>${esc(readLabel)}</button>`
+            : `<a class="l2t-btn primary" href="${esc(rUrl)}">📖 联动阅读</a>`}
           <div class="l2t-dd">
             <button type="button" class="l2t-btn" data-exp-toggle="1">⬇ 导出 PDF ▾</button>
             <div class="l2t-menu" hidden>
@@ -1218,7 +1233,7 @@
             </div>
           </div>
           <button type="button" class="${alertBtnCls}" data-distill-lec="${esc(lec.id)}">${alertBtnTxt}</button>
-          <a class="l2t-btn" href="${esc(csUrl)}">📑 速查卡</a>
+          <a class="l2t-btn" data-study-sheet href="${esc(csUrl)}">📑 速查卡</a>
           ${playUrl ? `<a class="l2t-btn" href="${esc(playUrl)}">▶ 原视频</a>` : ''}
         </div>
         <div class="l2t-alerts-slot" ${isOpen ? '' : 'hidden'}>${hasDistilled ? renderAlerts(lec.id, panelState.alertsMap[lec.id]) : ''}</div>
@@ -1230,8 +1245,12 @@
       const uncertain = String(v.video_id || '').startsWith('confirm_');
       const position = uncertain && v.source_position ? `教学网第${v.source_position}条` : '';
       const sub = [v.date, v.teacher, position].filter(Boolean).join(' · ');
-      if (lec && lec.has_pdf) {
-        return renderGenCard(v.title || lec.title, sub, lec, localCid, v.play_url);
+      if (lec?.has_pdf || v.cloud_lecture?.pdf_url) {
+        const card = lec?.has_pdf ? lec : {
+          id: lec?.id || 'cloud:' + v.video_id, has_pdf: true,
+          has_video: Boolean(lec?.has_video), pdf_kb: v.cloud_lecture.size_kb,
+        };
+        return renderGenCard(v.title || card.title, sub, card, localCid, v.play_url, v);
       }
       const dl = v.download;
       const job = v.job;
@@ -1272,23 +1291,6 @@
         } else {
           progHtml = `<div class="l2t-alerts" style="color:#b91c1c">⚠ ${esc(err.slice(0, 140))}</div>`;
         }
-      }
-      const cl = v.cloud_lecture;
-      if (cl && cl.pdf_url && !busy) {
-        const clBadge = cl.size_kb ? `☁️ 云端 PDF ${cl.size_kb}KB` : '☁️ 云端讲义';
-        return `<article class="l2t-lec">
-          <div class="l2t-lec-top">
-            <div>
-              <div class="l2t-lec-title">${esc(v.title)}</div>
-              ${sub ? `<div class="l2t-sub">${esc(sub)}</div>` : ''}
-            </div>
-            <div class="l2t-badges"><span class="l2t-badge ok">${clBadge}</span></div>
-          </div>
-          <div class="l2t-lec-btns">
-            <a class="l2t-btn primary" href="${LOCAL_BASE}${esc(cl.pdf_url)}" target="_blank" title="从云主机同步并打开本讲讲义 PDF（v${cl.version || 1}）">☁️ 打开云端讲义</a>
-            ${v.play_url ? `<a class="l2t-btn" href="${esc(v.play_url)}">▶ 观看原视频</a>` : ''}
-          </div>
-        </article>`;
       }
       return `<article class="l2t-lec">
         <div class="l2t-lec-top">
@@ -1386,8 +1388,8 @@
       `;
 
       const hasActive = panelState.capturingIds.size > 0 || vids.some(v => {
-        if (v.local_lecture && v.local_lecture.has_pdf) return false;
-        if (v.download && v.download.status === 'downloading') return true;
+        if (v.download?.status === 'downloading') return !preparing.has(v.video_id);
+        if (v.local_lecture?.has_pdf) return false;
         if (v.job && ['queued', 'running'].includes(v.job.status)) return true;
         if (v.download && v.download.status === 'enqueued' && (!v.job || !['done', 'succeeded', 'error', 'failed', 'cancelled'].includes(v.job.status))) return true;
         return false;
@@ -1442,6 +1444,74 @@
         return [];
       }
     })();
+
+    async function studyAction(v, action, style, seconds) {
+      const vid = v.video_id;
+      if (preparing.has(vid)) return;
+      function progress(label) {
+        preparing.set(vid, label);
+        renderViewObject(panelState.view);
+      }
+      progress('正在准备讲义…');
+      try {
+        const prepared = await api.pku_prepare_study(cid, vid);
+        if (prepared.error) throw new Error(prepared.error);
+        const lid = prepared.id;
+        if (action === 'export') {
+          const result = await api.pku_styled_pdf(lid, style);
+          if (result.error) throw new Error(result.error);
+          showToast('已导出到下载目录：' + result.filename);
+          return;
+        }
+        if (action === 'sheet') {
+          location.href = LOCAL_BASE + '/index.html#/cheatsheet?course=' +
+            encodeURIComponent(prepared.course) + '&lecture=' + encodeURIComponent(lid);
+          return;
+        }
+        let alerts = action === 'redistill' ? null : prepared.alerts;
+        if (!prepared.has_video && (action === 'read' || (!prepared.has_asr && !Array.isArray(alerts)))) {
+          if (!v.play_url) throw new Error('未找到对应实录，请刷新课程');
+          progress('正在解析原视频…');
+          const result = await api.pku_capture_stream(v.play_url, {
+            pku_course_id: cid, video_id: vid, title: v.title, date: v.date,
+            teacher: v.teacher, play_url: v.play_url, download_only: true,
+          });
+          if (!result?.ok) throw new Error(result?.error || '无法下载原视频');
+          while (panel.isConnected) {
+            const view = await api.pku_get_course_view(cid);
+            const current = view.videos?.find(row => row.video_id === vid);
+            const task = current?.download;
+            if (task?.status === 'error') throw new Error(task.error || '视频下载失败');
+            if (current?.local_lecture?.has_video && task?.status !== 'downloading') {
+              if (current.local_lecture.id !== lid) throw new Error('视频与讲义目录不一致，请刷新后重试');
+              break;
+            }
+            if (task?.status !== 'downloading') throw new Error(view.error || '未找到下载的视频，请刷新重试');
+            progress('下载视频 ' + Math.round(100 * (task.progress || 0)) + '%');
+            await new Promise(resolve => setTimeout(resolve, 1500));
+          }
+        }
+        if (!panel.isConnected) return;
+        if (action === 'read') {
+          location.href = readerUrl(lid, true, false, true, seconds);
+          return;
+        }
+        if (!Array.isArray(alerts)) {
+          progress(prepared.has_asr ? '正在提炼提醒…' : '正在本地转写并提炼提醒…');
+          const result = await api.pku_distill_alerts(lid, action === 'redistill');
+          if (result.error) throw new Error(result.error);
+          alerts = result.alerts;
+        }
+        panelState.alertsMap[lid] = alerts;
+        panelState.alertsOpen.add(lid);
+        panelState.distilledIds.add(lid);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        preparing.delete(vid);
+        if (panel.isConnected) await refreshPanel();
+      }
+    }
 
     panel.addEventListener('l2t-settings-saved', () => { refreshPanel().catch(() => {}); });
     panel.addEventListener('click', async (e) => {
@@ -1661,7 +1731,29 @@
         finally { bk.disabled = false; bk.textContent = orig; }
         return;
       }
+      const studyCard = e.target.closest('[data-study-vid]');
+      const video = studyCard && panelState.view?.videos?.find(v => v.video_id === studyCard.dataset.studyVid);
       const st = e.target.closest('[data-styled-lec]');
+      if (video) {
+        const jump = e.target.closest('a.l2t-alert-ts');
+        const read = e.target.closest('[data-study-read]');
+        const sheet = e.target.closest('[data-study-sheet]');
+        const again = e.target.closest('[data-redistill-lec]');
+        const distill = e.target.closest('[data-distill-lec]');
+        const missing = !video.local_lecture?.has_pdf;
+        let action;
+        if (read || (jump && (missing || !video.local_lecture?.has_video))) action = 'read';
+        else if (missing && st) action = 'export';
+        else if (missing && sheet) action = 'sheet';
+        else if (again) action = 'redistill';
+        else if (distill && !Array.isArray(panelState.alertsMap[distill.dataset.distillLec])) action = 'alerts';
+        if (action) {
+          e.preventDefault();
+          const seconds = jump ? Number(new URL(jump.href).searchParams.get('t')) : undefined;
+          await studyAction(video, action, st?.dataset.styledMode, seconds);
+          return;
+        }
+      }
       if (st) {
         const dd = st.closest('.l2t-dd');
         const menu = dd?.querySelector('.l2t-menu');

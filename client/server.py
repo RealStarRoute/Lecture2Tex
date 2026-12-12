@@ -730,6 +730,9 @@ class Handler(BaseHTTPRequestHandler):
         if hosted and method == "POST" and path == "/api/model/v1/images/generations":
             from app.routes import model_gateway
             return model_gateway.redraw(self)
+        if hosted and method == "PUT" and (study := re.fullmatch(r"/api/cloud/study/([0-9a-f]{64})", path)):
+            from app import cloud_study
+            return cloud_study.receive_alerts(self, cfg, study[1])
         public_read = method == "GET" and (path == "/api/cloud/catalog" or path.startswith("/api/cloud/pdf/"))
         contribution = method in ("PUT", "POST") and path.startswith("/api/cloud/contributions/")
         if hosted and (public_read or contribution):

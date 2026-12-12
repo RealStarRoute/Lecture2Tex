@@ -136,7 +136,22 @@
       saveProgress();
     }
 
-    player.addEventListener("timeupdate", () => saveVideoPosition());
+    let followedPage = null;
+    function followVideo() {
+      if (currentTab !== "tab-pdf" || !document.getElementById("followVideo")?.checked) return;
+      let best = -1, target = 1;
+      for (const [page, seconds] of DATA.page_times) {
+        if (seconds <= player.currentTime && seconds > best) {
+          target = page;
+          best = seconds;
+        }
+      }
+      if (target !== followedPage && content.querySelector(".pdf-page-wrap")) {
+        jumpPdfPage(target);
+        followedPage = target;
+      }
+    }
+    player.addEventListener("timeupdate", () => { saveVideoPosition(); followVideo(); });
     player.addEventListener("pause", () => saveVideoPosition(true));
     player.addEventListener("seeked", () => saveVideoPosition(true));
     window.addEventListener("pagehide", () => saveVideoPosition(true));
@@ -263,6 +278,13 @@
         <span id="pdfFindStatus" role="status"></span><span id="pdfStat" class="sub">正在加载 PDF…</span>
         <a href="${DATA.pdf_url}" target="_blank" rel="noopener">打开原 PDF</a>
       </div><div id="pdfPages"></div>`;
+      if (DATA.page_times?.length && DATA.media_url) {
+        const label = document.createElement("label");
+        label.innerHTML = '<input type="checkbox" id="followVideo" checked> 跟随视频';
+        content.querySelector(".pdf-toolbar").append(label);
+        followedPage = null;
+        label.onchange = () => { followedPage = null; followVideo(); };
+      }
       const pagesBox = document.getElementById("pdfPages");
       const stat = document.getElementById("pdfStat");
       try {

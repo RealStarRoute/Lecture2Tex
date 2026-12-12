@@ -44,7 +44,8 @@ export async function loadCheatsheetPage(params = new URLSearchParams()) {
     const wantCourse = params.get('course') || $('courseSelect')?.value || sel.value || (courses[0]?.id || '');
     const wantLec = params.get('lecture') || '';
     sel.innerHTML = courses.map(c => `<option value="${esc(c.id)}">${esc(c.name)}（${c.lectures.length} 讲）</option>`).join('');
-    if (wantCourse && [...sel.options].some(o => o.value === wantCourse)) sel.value = wantCourse;
+    const selected = courses.find(c => c.id === wantCourse) || courses.find(c => c.name === wantCourse);
+    if (selected) sel.value = selected.id;
     renderCsLectures(sel.value, wantLec);
   } catch (err) {
     showToast('加载课程失败：' + err.message);

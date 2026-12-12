@@ -510,6 +510,9 @@ def start_stream_download_and_enqueue(
                     )
                 else:
                     _download_mp4(stream_url, video_path, jwt, key)
+            if enqueue_fn is None:
+                _update_task(key, status="ready", progress=1.0, msg="视频已下载")
+                return
             _update_task(key, status="downloading", progress=0.99, msg="视频已就绪，正在加入讲义生成队列…")
             lec_label = lec_tag if vault.is_date_lecture_name(lec_tag) else f"第 {lec_tag} 讲"
             job_title = f"{course_name} · {lec_label}" + (f"（{title}）" if title and lec_label not in title else "")

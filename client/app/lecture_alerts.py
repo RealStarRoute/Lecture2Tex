@@ -80,7 +80,7 @@ def _load_asr_segments(asr_path: Path) -> list[tuple[float, str]]:
         raw = json.loads(asr_path.read_text(encoding="utf-8", errors="replace"))
     except Exception:
         return []
-    segs = raw.get("segments") or raw.get("utterances") or (raw if isinstance(raw, list) else [])
+    segs = raw if isinstance(raw, list) else raw.get("segments") or raw.get("utterances") or []
     out: list[tuple[float, str]] = []
     for seg in segs:
         if not isinstance(seg, dict):
@@ -155,8 +155,8 @@ def _normalize_alerts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         seen_txt.add(norm)
         try:
-            t_sec = max(0.0, float(it.get("time_sec") or 0.0))
-        except (TypeError, ValueError):
+            t_sec = min(86400.0, max(0.0, float(it.get("time_sec") or 0.0)))
+        except (TypeError, ValueError, OverflowError):
             t_sec = 0.0
         icon, label = _ICON_LABEL[kind]
         out.append({
@@ -193,6 +193,8 @@ def get_cached_alerts(ldir: Path) -> list[dict[str, Any]] | None:
     try:
         doc = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
     except Exception:
+        return None
+    if not asr_path.is_file() and not doc.get("alerts"):
         return None
     if asr_path.is_file() and doc.get("asr_mtime_ns") != asr_path.stat().st_mtime_ns:
         return None

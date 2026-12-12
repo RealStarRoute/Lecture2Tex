@@ -379,13 +379,20 @@ class DesktopActions:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def pku_distill_alerts(self, lecture_id):
+    def pku_prepare_study(self, cid, vid):
+        try:
+            return _post_local_json(self._base, "/api/pku/prepare-study",
+                                    {"pku_course_id": cid, "video_id": vid}, timeout=180)
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def pku_distill_alerts(self, lecture_id, force=False):
         try:
             return _post_local_json(
                 self._base,
                 "/api/tools/alerts/distill",
-                {"lecture_id": lecture_id, "force": True},
-                timeout=120,
+                {"lecture_id": lecture_id, "force": force},
+                timeout=7200,
             )
         except Exception as exc:
             return {"error": str(exc)}
@@ -633,6 +640,7 @@ class DesktopActions:
             "date": (meta or {}).get("date") or "",
             "teacher": (meta or {}).get("teacher") or res.get("lecturer_name") or "",
             "play_url": (meta or {}).get("play_url") or str(player_url),
+            "download_only": bool(meta.get("download_only")),
             "stream_url": res["stream_url"],
             "jwt": res.get("jwt") or "",
             "is_hls": bool(res.get("is_hls", False)),
@@ -643,6 +651,8 @@ class DesktopActions:
         }
         try:
             out = _post_local_json(self._base, "/api/pku/generate", payload)
+            if payload["download_only"]:
+                return {"ok": True, "msg": "正在下载原视频", "data": out}
             return {"ok": True, "msg": "已获取视频流，开始后台下载并生成讲义 PDF", "data": out}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

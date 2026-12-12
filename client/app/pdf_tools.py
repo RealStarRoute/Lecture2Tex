@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import tempfile
 import os
 import re
 import shutil
@@ -531,8 +532,38 @@ def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -
         }
 
     tex_path = ldir / "notes.tex"
+    if not tex_path.is_file() and orig_pdf and compile_pdf:
+        fitz = _import_pymupdf()
+        sig = hashlib.sha1(f"{lecture_id}|{style}|{orig_pdf.stat().st_mtime_ns}".encode()).hexdigest()[:10]
+        out_dir = STYLED_DIR / f"st_{sig}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        suffix = "iPad批注版" if style == "ipad" else "打印省纸版"
+        fname = f"{_safe_name(meta['title'])}_{suffix}.pdf"
+        final = out_dir / fname
+        with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+            path = Path(tmp) / "styled.pdf"
+            with fitz.open(orig_pdf) as src, fitz.open() as dst:
+                for i, page in enumerate(src):
+                    if style == "ipad":
+                        dest = dst.new_page(width=page.rect.width / .68, height=page.rect.height)
+                        box = page.rect
+                    else:
+                        if i % 2 == 0:
+                            dest = dst.new_page(width=842, height=595)
+                        x = 421 * (i % 2)
+                        box = fitz.Rect(x + 6, 6, x + 415, 589)
+                    if page.get_contents():
+                        dest.show_pdf_page(box, src, i)
+                n, count = len(src), len(dst)
+                dst.save(path, garbage=3, deflate=True)
+            if style == "ipad":
+                _decorate_ipad_margin(path)
+            path.replace(final)
+        return dict(ok=True, id=f"st_{sig}", style=style, title=meta["title"], filename=fname,
+                    compiled=True, pages_orig=n, pages_styled=count, size_bytes=final.stat().st_size,
+                    pdf_path=str(final), pdf_url=f"/api/tools/styled/st_{sig}/{fname}")
     if not tex_path.is_file():
-        raise ValueError("该讲次没有 notes.tex，无法重排（可能是旧版讲义）")
+        raise ValueError("该讲次没有可重排的讲义")
 
     orig_tex = tex_path.read_text(encoding="utf-8", errors="replace")
     styled_tex = _inject_style_tex(orig_tex, style, ldir)

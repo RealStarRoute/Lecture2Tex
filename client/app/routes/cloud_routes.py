@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app import cloud_sync as cloudmod
 from app import pku_sync as syncmod
+from app import cloud_study
 
 
 def _receive_contribution(handler, course_id: str) -> None:
@@ -53,6 +54,9 @@ def _receive_contribution(handler, course_id: str) -> None:
     try:
         result = cloudmod._put_pdf(url, data, admin_token=token, extra_headers=headers, timeout=120)
         skipped = bool(result["lecture"].get("skipped_existing"))
+        if not skipped or result["lecture"].get("sha256") == hashlib.sha256(data).hexdigest():
+            with pymupdf.open(stream=data, filetype="pdf") as pdf:
+                cloud_study.index_pdf(pdf, hashlib.sha256(data).hexdigest())
         # 重试已落盘的单讲时也检查合订，修复上次发布后合订失败的情况。
         if handler.headers.get("X-Defer-Booklet") != "1":
             cloudmod._rebuild_booklet(endpoint, course_id, token, 120)
@@ -137,6 +141,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         result = cloudmod.fetch_catalog(cfg, force=force)
         if srv.cfgmod.hosted_service():
             result = {key: result[key] for key in ("online", "enabled", "courses", "updated_at") if key in result}
+            if result.get("courses"):
+                result["courses"] = cloud_study.enrich_catalog(result["courses"])
         handler._json(result)
         return True
 

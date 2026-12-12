@@ -95,6 +95,10 @@ def _run_media_tool(tool: str, executable: str, args: list[str],
             linux_args[index] = _wsl_path(path.resolve(), prefix)
         try:
             result = subprocess.run([*prefix, tool, *linux_args], **options)
+            if result.returncode == 127 or (result.returncode and "execvpe(" + tool in result.stderr):
+                result = subprocess.run([*prefix, "bash", "-lc",
+                                         'export PATH="$HOME/.local/bin:$PATH"; exec "$@"',
+                                         "lecture2tex-media", tool, *linux_args], **options)
         except FileNotFoundError as wsl_error:
             raise RuntimeError(f"Windows 无可用的 {tool}，也找不到 WSL。请安装 Windows 版 FFmpeg。") from wsl_error
         if result.returncode and ("Wsl/Service/" in result.stderr.replace("\0", "")):
@@ -194,7 +198,7 @@ def qwen_asr_available() -> bool:
         return False
     try:
         result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0

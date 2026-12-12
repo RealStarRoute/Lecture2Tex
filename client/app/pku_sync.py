@@ -745,7 +745,7 @@ def publishable_lectures(cid: str, rec: dict, lectures: list) -> dict[str, str]:
             confirmed_links.setdefault(lid, []).append(vid)
     matches = {}
     for lec in lectures:
-        if not lec.get("has_pdf"):
+        if not lec.get("has_pdf") or lec.get("cloud_copy"):
             continue
         lid = lec["id"]
         folder = vault.resolve_lecture_dir(lid)

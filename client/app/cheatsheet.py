@@ -228,6 +228,25 @@ def extract_lecture_essentials(
                 if len(formulas) >= 6:
                     break
 
+    elif max_items > 0 and (pdf := vault._find_pdf(ldir)):
+        import pymupdf
+        excerpts = []
+        with pymupdf.open(pdf) as doc:
+            for page in doc:
+                blocks = []
+                for block in page.get_text("blocks"):
+                    text = re.sub(r"\s+", " ", block[4]).strip()
+                    text = re.sub(r"\[(?:\d+:){1,2}\d\d\]", "", text).strip()
+                    if len(re.findall(r"[\u4e00-\u9fff]", text)) >= 10 and not re.search(r"[.·… ]{4,}", text):
+                        blocks.append(text)
+                if blocks:
+                    best = max(blocks, key=lambda s: (bool(re.search("定理|定义|性质|结论|推论|公式|注意|称为", s)), min(len(s), 130)))
+                    excerpts.append((page.number + 1, best))
+        for i in range(min(max_items, len(excerpts))):
+            page_no, text = excerpts[i * len(excerpts) // min(max_items, len(excerpts))]
+            plain = text[:160].replace("$", "＄").replace("\\", "＼")
+            items.append({"kind": "section", "title": f"第 {page_no} 页", "body": _tex_escape_plain(plain)})
+
     # 4. 提取 ⑥b 校验报告中的易错点 / 反例（高价值防坑提示）
     if include_pitfalls:
         rev_path = ldir / "content_review.json"
@@ -368,7 +387,7 @@ def _compile_tex_to_pdf(tex_path: Path) -> tuple[bool, str]:
         r = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             env=env,
             timeout=90,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
