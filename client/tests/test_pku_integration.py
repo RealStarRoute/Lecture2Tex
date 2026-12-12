@@ -269,6 +269,47 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertEqual(view["videos"][0]["local_lecture"]["id"], "数学分析 (I)__2026-09-07")
         self.assertTrue(view["videos"][0]["local_lecture"]["has_pdf"])
 
+    def test_partial_replay_sync_preserves_cached_later_pages(self):
+        cid = "_100708_1"
+        first = {"video_id": "v_001", "title": "第一讲", "date": "2026-12-07"}
+        second = {"video_id": "v_002", "title": "第二讲", "date": "2026-12-02"}
+        pku_sync.merge_course_payload(cid, {"videos": [first, second]})
+        pku_sync.bind_video_to_lecture(cid, "v_002", "数学分析 (I)-王振富__1")
+        rec = pku_sync.merge_course_payload(cid, {"videos": [first], "videos_partial": True})
+        self.assertEqual([v["video_id"] for v in rec["videos"]], ["v_001", "v_002"])
+        self.assertEqual(rec["videos"][1]["vault_lecture_id"], "数学分析 (I)-王振富__1")
+        rec = pku_sync.merge_course_payload(cid, {"videos": [first], "videos_partial": False})
+        self.assertEqual([v["video_id"] for v in rec["videos"]], ["v_001"])
+
+    def test_stale_row_ids_do_not_hide_linked_and_uniquely_matching_lectures(self):
+        cid = "_100708_1"
+        course = "数学分析 (I)-王振富"
+        videos = []
+        metadata = [
+            ("2026-12-07", "3-4", True),
+            ("2026-12-02", "5-6", False),
+        ]
+        for index, (day, period, linked) in enumerate(metadata, 2):
+            folder = self.root / course / str(index)
+            (folder / "build").mkdir(parents=True)
+            (folder / "build" / "notes.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            title = f"{day}第{period}节"
+            (folder / "pku_meta.json").write_text(json.dumps({
+                "pku_course_id": cid, "video_id": f"row_{index}_{title}",
+                "title": title, "date": day, "teacher": "王振富",
+            }, ensure_ascii=False), encoding="utf-8")
+            videos.append({"video_id": f"slot_{index}", "title": title, "date": day, "teacher": "王振富",
+                           "vault_lecture_id": f"{course}__{index}" if linked else ""})
+        videos.append({**videos[1], "video_id": "other_period", "title": "2026-12-02第3-4节"})
+        with (patch.object(pku_sync, "load_course_record", return_value={"clean_name": "数学分析 (I)", "videos": videos}),
+              patch.object(pku_sync.cloud_sync, "cloud_settings", return_value={"enabled": False})):
+            view = pku_sync.build_course_view(cid)
+        by_vid = {v["video_id"]: v for v in view["videos"]}
+        self.assertEqual(view["stats"]["generated_count"], 2)
+        self.assertEqual(by_vid["slot_2"]["local_lecture"]["id"], f"{course}__2")
+        self.assertEqual(by_vid["slot_3"]["local_lecture"]["id"], f"{course}__3")
+        self.assertIsNone(by_vid["other_period"]["local_lecture"])
+
     def test_stream_download_and_auto_enqueue(self):
         pku_sync.upsert_course_list([{
             "pku_course_id": "_100708_1",

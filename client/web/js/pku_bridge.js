@@ -941,19 +941,106 @@
     return { doc: new DOMParser().parseFromString(html, 'text/html'), finalUrl: r.url || url };
   }
 
-  async function syncSingleCourseDeep(cid, rawName, navLinks, onSynced) {
+  function replayNextControl(doc) {
+    const paging = '#listContainer_pagingcontrols, #listContainer_navpaging_top, #listContainer_navpaging_bot, .inventory_paging';
+    const selector = `${paging.split(', ').map(s => `${s} a, ${s} button, ${s} input[type=button]`).join(', ')}, a[rel~=next]`;
+    return Array.from(doc.querySelectorAll(selector)).find(el => {
+      if (el.matches(':disabled, [aria-disabled=true], .disabled') || el.closest('.disabled, [aria-disabled=true]')) return false;
+      const img = el.querySelector('img');
+      const label = [el.rel, el.id, el.title, el.getAttribute('aria-label'), el.textContent, el.value, img?.alt, img?.title].join(' ');
+      return /下一页|下页|\bnext\b|nextpage|pagingnext|^\s*[›»>]\s*$/i.test(label)
+        || /(?:^|[_-])next(?:[_-]|btn|link|$)/i.test(el.id);
+    });
+  }
+
+  async function fetchAllReplayPages(url) {
+    const start = new URL(url, location.href);
+    const courseId = parseCourseIdFromUrl(start.href);
+    start.search = new URLSearchParams({ course_id: courseId, mode: 'view' }).toString();
+    start.hash = '';
+    const isReplayPage = href => {
+      const page = new URL(href, start);
+      return page.origin === start.origin && page.pathname === start.pathname && parseCourseIdFromUrl(page.href) === courseId;
+    };
+    const isList = doc => doc.querySelector('#listContainer_databody, table.inventory');
+    const signature = rows => JSON.stringify(rows);
+    const maxPages = 100;
+
+    async function collect(first, nextPage) {
+      const gathered = [];
+      const previousRows = new Set();
+      const pages = new Set();
+      let page = first;
+      while (page && isReplayPage(page.finalUrl) && isList(page.doc) && pages.size < maxPages) {
+        const rows = parseVideoListDoc(page.doc, page.finalUrl);
+        const key = signature(rows);
+        if (pages.has(key)) break;
+        pages.add(key);
+        gathered.push(...rows.filter(row => !previousRows.has(JSON.stringify(row))));
+        rows.forEach(row => previousRows.add(JSON.stringify(row)));
+        const next = replayNextControl(page.doc);
+        if (!next) {
+          const itemCount = page.doc.querySelector('#listContainer_itemcount')?.textContent || '';
+          const total = Number(/(?:\bof|共)\s*([\d,]+)/i.exec(itemCount)?.[1]?.replace(/,/g, '') || 0);
+          return { videos: gathered, complete: gathered.length >= total };
+        }
+        try { page = await nextPage(next, page, key); } catch (_) { break; }
+      }
+      return { videos: gathered, complete: false };
+    }
+
+    let needsNativePaging = false;
+    const first = await fetchDoc(start.href);
+    const result = await collect(first, async (next, page) => {
+      const href = next.getAttribute('href');
+      if (!href || href.startsWith('#') || /^javascript:/i.test(href) || next.hasAttribute('onclick')) {
+        needsNativePaging = true;
+        return null;
+      }
+      const nextUrl = new URL(href, page.finalUrl);
+      return isReplayPage(nextUrl.href) ? fetchDoc(nextUrl.href) : null;
+    });
+    if (!needsNativePaging) return result;
+
+    // Blackboard 的按钮可能只调用页面脚本。让同源课程页自己执行翻页。
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.title = '后台同步课堂实录';
+    frame.src = start.href;
+    document.body.appendChild(frame);
+    async function waitForPage(previous) {
+      for (let i = 0; i < 100; i++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const doc = frame.contentDocument;
+        const finalUrl = doc?.URL;
+        if (finalUrl && isReplayPage(finalUrl) && doc.readyState === 'complete' && isList(doc)
+            && signature(parseVideoListDoc(doc, finalUrl)) !== previous) return { doc, finalUrl };
+      }
+      return null;
+    }
+    try {
+      const native = await collect(await waitForPage(null), async (next, _page, key) => {
+        next.click();
+        return waitForPage(key);
+      });
+      return native.complete || native.videos.length >= result.videos.length ? native : result;
+    } finally {
+      frame.remove();
+    }
+  }
+
+  async function syncSingleCourseDeep(cid, rawName, navLinks, onSynced, { includeVideos = true } = {}) {
     const api = await waitPyApi(4000);
     if (!api || typeof api.pku_sync_course !== 'function') return;
     const payload = { raw_name: rawName, nav_links: navLinks };
 
-    try {
-      const vUrl = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cid)}&mode=view`;
-      const got = await fetchDoc(vUrl);
-      if (got) {
-        const videos = parseVideoListDoc(got.doc, got.finalUrl);
-        if (videos.length) payload.videos = videos;
-      }
-    } catch (_) {}
+    if (includeVideos) {
+      try {
+        const vUrl = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cid)}&mode=view`;
+        const result = await fetchAllReplayPages(vUrl);
+        if (result.videos.length) Object.assign(payload, { videos: result.videos, videos_partial: !result.complete });
+      } catch (_) {}
+    }
 
     for (const ln of (navLinks || [])) {
       const t = ln.title || '';
@@ -1054,7 +1141,6 @@
       title: a.textContent.trim(),
       url: absUrl(a.getAttribute('href') || '', pageHref),
     }));
-    const domVideos = isSpa ? [] : parseVideoListDoc(document, pageHref);
 
     const panelState = {
       view: null,
@@ -1232,7 +1318,7 @@
       const asgns = view.assignments || [];
       const mats = view.materials || [];
       const vids = view.videos || [];
-      const extras = view.extra_local_lectures || [];
+      const extras = (view.extra_local_lectures || []).filter(lec => lec.has_pdf || lec.has_video);
       const cn = view.cloud_note || {};
       const chub = view.cloud_hub || {};
       const cloudBtnHtml = cn.available && cn.lectures?.length
@@ -1278,6 +1364,10 @@
           <div class="l2t-grid">
             ${vids.length ? vids.map(v => renderVideoCard(v, localCid)).join('') : '<div class="l2t-sub">当前课程暂无课堂实录记录</div>'}
           </div>
+          ${extras.length ? `<details class="l2t-meta-box">
+            <summary>未匹配教学网实录的本地讲次（${extras.length}）</summary>
+            <ul>${extras.map(lec => `<li><a href="${esc(readerUrl(lec.id, lec.has_pdf, lec.has_audio_pdf, lec.has_full_pdf))}">${esc(lec.title)}</a></li>`).join('')}</ul>
+          </details>` : ''}
         </section>
       `;
 
@@ -1325,18 +1415,15 @@
       renderViewObject(view);
     }
 
-    // 后台同步当前实录表（SPA 模式下异步拉取教学网实录页增量更新，不阻塞首屏秒开）
+    // 已缓存列表先显示，分页同步在后台完成后刷新面板。
     const syncFirst = (async () => {
       try {
-        let vids = domVideos;
-        if (isSpa) {
-          const got = await fetchDoc(pageHref);
-          if (got) vids = parseVideoListDoc(got.doc, got.finalUrl);
+        const result = await fetchAllReplayPages(pageHref);
+        if (result.videos.length) {
+          await api.pku_sync_course(cid, { raw_name: rawName, videos: result.videos,
+            videos_partial: !result.complete, nav_links: navLinks });
         }
-        if (vids.length || !isSpa) {
-          await api.pku_sync_course(cid, { raw_name: rawName, videos: vids, nav_links: navLinks });
-        }
-        return vids;
+        return result.videos;
       } catch (_) {
         return [];
       }
@@ -1683,17 +1770,26 @@
       await refreshPanel();
     } else {
       syncFirst.then((freshVids) => {
-        if (freshVids && freshVids.length && freshVids.length !== (panelState.view?.videos || []).length) {
+        if (freshVids.length && panel.isConnected) {
           refreshPanel();
         }
       });
     }
     if (stale || !hadVideos) {
-      syncSingleCourseDeep(cid, rawName, navLinks, refreshPanel).catch(() => {});
+      syncSingleCourseDeep(cid, rawName, navLinks, refreshPanel, { includeVideos: false }).catch(() => {});
     }
   }
 
   // ======================== 6. 秒切「课堂实录」+ 全局点击加载反馈 ========================
+  function hasCourseReplayShell(href) {
+    const target = new URL(href, location.href);
+    const cid = parseCourseIdFromUrl(target.href);
+    const menu = document.querySelector('#courseMenuPalette_contents');
+    const content = document.querySelector('#content') || document.querySelector('#contentPanel');
+    return Boolean(target.origin === location.origin && cid && cid === parseCourseIdFromUrl(location.href)
+      && menu?.querySelector('a[href]') && content && !content.contains(menu));
+  }
+
   function mountFastNavigation() {
     if (window.__L2T_FAST_NAV_BOUND__) return;
     window.__L2T_FAST_NAV_BOUND__ = true;
@@ -1724,14 +1820,11 @@
       const fullHref = absUrl(rawHref, location.href);
 
       // 在课程内点击左侧栏「课堂实录」：直接原地 SPA 秒切记学讲义面板，彻底绕开教学网 2–4 秒服务端等待！
-      if (/videoList\.action/i.test(fullHref) && (document.querySelector('#content') || document.querySelector('#contentPanel'))) {
-        const targetCid = parseCourseIdFromUrl(fullHref);
-        if (targetCid) {
-          e.preventDefault();
-          try { history.pushState({ l2tSpaVideoList: true, url: fullHref }, '', fullHref); } catch (_) {}
-          takeoverVideoListPage(fullHref, { spaMode: true });
-          return;
-        }
+      if (/videoList\.action/i.test(fullHref) && hasCourseReplayShell(fullHref)) {
+        e.preventDefault();
+        try { history.pushState({ l2tSpaVideoList: true, url: fullHref }, '', fullHref); } catch (_) {}
+        takeoverVideoListPage(fullHref, { spaMode: true });
+        return;
       }
 
       // 其它普通教学网跳转：点击瞬间立即点亮顶部加载进度条，消除“点了没反应”的卡顿感
@@ -1742,7 +1835,8 @@
 
     window.addEventListener('popstate', () => {
       if (/videoList\.action/i.test(location.href)) {
-        takeoverVideoListPage(location.href, { spaMode: true });
+        if (hasCourseReplayShell(location.href)) takeoverVideoListPage(location.href, { spaMode: true });
+        else location.reload();
       } else if (document.getElementById('l2tCoursePanel')) {
         location.reload();
       }

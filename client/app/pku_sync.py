@@ -548,6 +548,10 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
                 "job_id": prev.get("job_id") or "",
             })
         if merged_videos:
+            if payload.get("videos_partial") is True:
+                seen = {_video_key(v) for v in merged_videos}
+                replaced = {vid for v in merged_videos for vid in v["previous_ids"]}
+                merged_videos.extend(v for v in old_list if _video_key(v) not in seen | replaced)
             rec["videos"] = merged_videos
 
     for field in ("announcements", "assignments", "materials"):
@@ -629,6 +633,11 @@ def _read_meta(folder: Path) -> dict:
 
 def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
     exact, inferred = {}, {}
+    video_keys = {_video_key(v) for v in videos}
+    links = {}
+    for video in videos:
+        if lid := video.get("vault_lecture_id"):
+            links.setdefault(lid, []).append(_video_key(video))
     for lec in lectures:
         folder = vault.resolve_lecture_dir(lec["id"])
         if folder is None:
@@ -641,12 +650,16 @@ def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
             continue
         if meta.get("video_id"):
             vid = canonical_video_id(videos, meta["video_id"])
-            lec["bound_video_id"] = vid
-            exact[vid] = lec
-            continue
-        linked = [v for v in videos if v.get("vault_lecture_id") == lec["id"]]
+            if vid in video_keys:
+                lec["bound_video_id"] = vid
+                exact.setdefault(vid, []).append(lec)
+                continue
+        # 旧 row ID 可能随实录列表变动失效，优先使用课程记录里现存的本地讲次绑定。
+        linked = links.get(lec["id"], [])
         if len(linked) == 1:
-            exact[_video_key(linked[0])] = lec
+            exact.setdefault(linked[0], []).append(lec)
+            continue
+        if linked or (meta.get("video_id") and not _legacy_row(meta["video_id"])):
             continue
         meta.setdefault("title", lec.get("title"))
         if not _lecture_date(meta) and not meta.get("source_filename"):
@@ -654,7 +667,8 @@ def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
         choices = _candidates(meta, videos)
         if len(choices) == 1 and not _video_key(choices[0]).startswith("confirm_"):
             inferred.setdefault(_video_key(choices[0]), []).append(lec)
-    return {**{k: group[0] for k, group in inferred.items() if len(group) == 1}, **exact}
+    return {**{k: group[0] for k, group in inferred.items() if len(group) == 1 and k not in exact},
+            **{k: group[0] for k, group in exact.items() if len(group) == 1}}
 
 
 def remember_source(folder: Path, original: str) -> None:
