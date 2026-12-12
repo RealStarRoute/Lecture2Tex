@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import threading
 import urllib.parse
 from pathlib import Path
 
@@ -149,17 +148,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
 
         m_course = re.match(r"^/api/cloud/pdf/([^/]+)$", path)
         if m_course:
-            rcid = urllib.parse.unquote(m_course.group(1))
-            try:
-                res = cloudmod.pull_course_pdf(cfg, rcid, include_lectures=False)
-                # 后台异步增量同步该课所有单讲 PDF 到本地缓存，不阻塞打开合订本
-                threading.Thread(
-                    target=lambda: cloudmod.pull_course_pdf(cfg, rcid, include_lectures=True),
-                    daemon=True,
-                ).start()
-                _serve_pdf_file(handler, Path(res["path"]), f"{rcid}.pdf")
-            except Exception as exc:
-                handler._json({"error": str(exc)}, 400)
+            handler._json({"error": "云端仅提供单讲讲义"}, 410)
             return True
 
     return False

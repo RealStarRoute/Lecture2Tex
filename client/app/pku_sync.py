@@ -9,6 +9,9 @@ import hashlib
 import json
 import re
 import time
+import urllib.parse
+import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -324,6 +327,9 @@ def load_course_record(pku_course_id: str) -> dict[str, Any]:
         try:
             doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if isinstance(doc, dict):
+                videos = doc.get("videos") or []
+                if any(_legacy_row(v.get("video_id")) for v in videos):
+                    doc["videos"] = _recording_ids(pku_course_id, videos, legacy=True)
                 return doc
         except Exception:
             pass
@@ -404,13 +410,82 @@ def upsert_course_list(courses: list[dict[str, Any]]) -> dict[str, Any]:
     return {"ok": True, "synced": count, "total_courses": len(idx["courses"])}
 
 
+def _legacy_row(value: str | None) -> bool:
+    return bool(re.match(r"^row_\d+_", str(value or "")))
+
+
+def _source_id(v: dict) -> str:
+    value = str(v.get("video_id") or v.get("id") or "").strip()
+    if value and not _legacy_row(value):
+        return value
+    try:
+        query = urllib.parse.urlsplit(v.get("play_url") or "").query
+    except ValueError:
+        return ""
+    # 只读明确的参数名，不能把 course_id 的后缀或临时 token 当成视频 ID。
+    params = {k.lower(): val.strip() for k, val in urllib.parse.parse_qsl(query)}
+    for key in ("coursevideoid", "course_video_id", "videoid", "video_id", "sub_id", "subid", "id"):
+        candidate = params.get(key)
+        if candidate and candidate not in (params.get("course_id"), params.get("courseid")):
+            return candidate
+    return ""
+
+
+def _digest(*fields) -> str:
+    serialized = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _slot_id(cid: str, v: dict) -> str:
+    date = _lecture_date(v)
+    period = _period(str(v.get("title") or "")) or _period(str(v.get("date") or ""))
+    if not date or not period:
+        return ""
+    teacher = re.sub(r"\s+", "", clean_teacher_name(v.get("teacher") or ""))
+    return "slot_" + _digest(cid, date, period, teacher)
+
+
+def _recording_ids(cid: str, rows: list, *, legacy: bool = False) -> list[dict]:
+    rows = [v for v in rows if isinstance(v, dict)]
+    slots = Counter(_slot_id(cid, v) for v in rows)
+    def label(v):
+        return _digest(cid, v.get("title"), v.get("date"), v.get("teacher"))
+    labels = Counter(label(v) for v in rows)
+    result, seen = [], set()
+    for position, v in enumerate(rows, 1):
+        old = v.get("video_id")
+        slot = _slot_id(cid, v)
+        vid = _source_id(v)
+        if not vid and slot and slots[slot] == 1:
+            vid = slot
+        if not vid:
+            # 不把无法区分的两段实录合并，也不跨刷新复用冲突的绑定。
+            suffix = label(v)
+            if labels[suffix] > 1:
+                suffix = _digest(cid, old) if legacy else uuid.uuid4().hex
+            vid = "confirm_" + suffix
+        if vid in seen:
+            continue
+        seen.add(vid)
+        row = {**v, "video_id": vid, "source_position": position}
+        if legacy and _legacy_row(old):
+            row["previous_ids"] = [old]
+        result.append(row)
+    return result
+
+
+def canonical_video_id(videos: list, vid: str) -> str:
+    for v in videos:
+        if vid and vid in (v.get("previous_ids") or []):
+            return _video_key(v)
+    return vid
+
+
 def _video_key(v: dict[str, Any]) -> str:
     vid = str(v.get("video_id") or v.get("id") or "").strip()
     if vid:
         return vid
-    play = str(v.get("play_url") or "").strip()
-    title = str(v.get("title") or "").strip()
-    return hashlib.sha1(f"{play}|{title}".encode("utf-8")).hexdigest()[:12]
+    return _source_id(v) or "confirm_" + _digest(v.get("title"), v.get("date"), v.get("teacher"))
 
 
 def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -431,19 +506,40 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
         old_list = rec.get("videos") or []
         old_by_key = {_video_key(v): v for v in old_list}
         merged_videos: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for raw_v in payload["videos"]:
-            if not isinstance(raw_v, dict):
-                continue
+        incoming = _recording_ids(pku_course_id, payload["videos"])
+        slot_counts = Counter(_slot_id(pku_course_id, v) for v in incoming)
+        urls = Counter(v.get("play_url") for v in incoming)
+        for raw_v in incoming:
             vk = _video_key(raw_v)
-            if vk in seen:
-                continue
-            seen.add(vk)
             raw_title = str(raw_v.get("title") or "").strip()
             raw_date = str(raw_v.get("date") or "").strip()
             prev = old_by_key.get(vk) or {}
+            # 同名同节的实录仅在原链接仍唯一且不变时复用上次确认。
+            url = raw_v.get("play_url")
+            if not prev and vk.startswith("confirm_") and url and urls[url] == 1:
+                same_url = [v for v in old_list if v.get("play_url") == url
+                            and _video_key(v).startswith("confirm_")
+                            and _slot_id(pku_course_id, v) == _slot_id(pku_course_id, raw_v)]
+                if len(same_url) == 1:
+                    prev = same_url[0]
+                    vk = _video_key(prev)
+            slot = _slot_id(pku_course_id, raw_v)
+            # 首次拿到真实 ID 时，仅继承同节唯一的合成 ID，绝不串到另一真实 ID。
+            if not prev and slot and slot_counts[slot] == 1 and not vk.startswith("confirm_"):
+                same = [v for v in old_list if _slot_id(pku_course_id, v) == slot]
+                if len(same) == 1 and not _video_key(same[0]).startswith("confirm_"):
+                    if _video_key(same[0]) == slot:
+                        prev = same[0]
+                    elif vk == slot:
+                        prev = same[0]
+                        vk = _video_key(prev)
+            aliases = list(prev.get("previous_ids") or [])
+            if prev and _video_key(prev) != vk:
+                aliases.append(_video_key(prev))
             merged_videos.append({
                 "video_id": vk,
+                "previous_ids": aliases,
+                "source_position": raw_v["source_position"],
                 "title": raw_title or str(prev.get("title") or "").strip(),
                 "date": raw_date or str(prev.get("date") or "").strip(),
                 "teacher": str(raw_v.get("teacher") or prev.get("teacher") or "").strip(),
@@ -499,13 +595,13 @@ def _candidates(source: dict, videos: list) -> list:
     """只有日期或完整标题吻合才考虑绑定。已知的节次、教师冲突不能降级匹配。"""
     title = str(source.get("title") or "").strip()
     date = _lecture_date(source)
-    period = _period(title)
+    period = _period(title) or _period(str(source.get("date") or ""))
     teacher = clean_teacher_name(source.get("teacher") or "")
     hits = []
     for v in videos:
         vt = str(v.get("title") or "").strip()
         vd = _lecture_date(v)
-        vp = _period(vt)
+        vp = _period(vt) or _period(str(v.get("date") or ""))
         teacher_v = clean_teacher_name(v.get("teacher") or "")
         if teacher and teacher_v and teacher != teacher_v:
             continue
@@ -544,8 +640,9 @@ def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
         if meta.get("pku_course_id") and meta["pku_course_id"] != cid:
             continue
         if meta.get("video_id"):
-            lec["bound_video_id"] = meta["video_id"]
-            exact[meta["video_id"]] = lec
+            vid = canonical_video_id(videos, meta["video_id"])
+            lec["bound_video_id"] = vid
+            exact[vid] = lec
             continue
         linked = [v for v in videos if v.get("vault_lecture_id") == lec["id"]]
         if len(linked) == 1:
@@ -555,7 +652,7 @@ def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
         if not _lecture_date(meta) and not meta.get("source_filename"):
             meta["date"] = folder.name
         choices = _candidates(meta, videos)
-        if len(choices) == 1:
+        if len(choices) == 1 and not _video_key(choices[0]).startswith("confirm_"):
             inferred.setdefault(_video_key(choices[0]), []).append(lec)
     return {**{k: group[0] for k, group in inferred.items() if len(group) == 1}, **exact}
 
@@ -575,14 +672,17 @@ def import_matches(course: str, filename: str, folder: Path | None = None) -> li
     """从同步索引查找本地文件对应的实录，保留所有同名班级供确认。"""
     meta = _read_meta(folder) if folder else {}
     if meta.get("video_id") and meta.get("pku_course_id"):
-        return [meta]
+        videos = load_course_record(meta["pku_course_id"]).get("videos") or []
+        vid = canonical_video_id(videos, meta["video_id"])
+        if any(_video_key(v) == vid for v in videos):
+            return [{**meta, "video_id": vid, "needs_confirmation": False}]
     parsed = parse_media_filename(meta.get("source_filename") or filename)
     source = {"title": parsed.get("lecture_title") or meta.get("title") or Path(meta.get("source_filename") or filename).stem,
               "date": parsed.get("date") or meta.get("date"),
               "teacher": parsed.get("teacher") or meta.get("teacher")}
     if not _lecture_date(source) and folder and not meta.get("source_filename"):
         source["date"] = folder.name
-    if not course or not _lecture_date(source):
+    if not course or not (_lecture_date(source) or source["title"]):
         return []
     results = []
     for cid, entry in (load_index().get("courses") or {}).items():
@@ -592,8 +692,16 @@ def import_matches(course: str, filename: str, folder: Path | None = None) -> li
         if teacher and source["teacher"] and teacher != clean_teacher_name(source["teacher"]):
             continue
         rec = load_course_record(cid)
-        for v in _candidates(source, rec.get("videos") or []):
+        videos = rec.get("videos") or []
+        candidates = _candidates(source, videos)
+        if not candidates and not _lecture_date(source):
+            # 只知道课程时交给用户选择，绝不把文件上传日期当作上课日期。
+            candidates = videos
+        for v in candidates:
             results.append({"pku_course_id": cid, "video_id": _video_key(v),
+                            "source_position": v.get("source_position"),
+                            "needs_confirmation": bool(meta.get("video_id")) or
+                            _video_key(v).startswith("confirm_") or not _lecture_date(source),
                             "title": v.get("title") or source["title"],
                             "date": v.get("date") or source["date"],
                             "teacher": v.get("teacher") or teacher, "term": rec.get("term") or ""})
@@ -602,7 +710,7 @@ def import_matches(course: str, filename: str, folder: Path | None = None) -> li
 
 def persist_import(folder: Path, match: dict) -> None:
     meta = _read_meta(folder)
-    if meta.get("video_id"):
+    if meta.get("video_id") == match["video_id"] and meta.get("pku_course_id") == match["pku_course_id"]:
         return
     meta.update(match)
     meta["lecture_date"] = _lecture_date(match)
@@ -628,7 +736,7 @@ def publishable_lectures(cid: str, rec: dict, lectures: list) -> dict[str, str]:
             meta = _read_meta(folder)
         except (OSError, ValueError):
             continue
-        vid = str(meta.get("video_id") or "").strip()
+        vid = canonical_video_id(rec.get("videos") or [], str(meta.get("video_id") or "").strip())
         if meta.get("pku_course_id") != cid or vid not in videos:
             continue
         linked = videos[vid].get("vault_lecture_id")
@@ -655,10 +763,11 @@ def _match_cloud_lecture(video: dict, lectures: list, videos: dict) -> dict | No
     candidates = [lec for lec in lectures if isinstance(lec, dict) and lec.get("pdf_url")]
     if vid:
         for lec in candidates:
-            if str(lec.get("video_id") or "").strip() == vid:
+            if canonical_video_id(videos.values(), str(lec.get("video_id") or "").strip()) == vid:
                 return lec
     # 同日可能有多节课。已明确属于另一段实录的 PDF 不参与日期、标题兜底。
-    candidates = [lec for lec in candidates if str(lec.get("video_id") or "").strip() not in videos]
+    candidates = [lec for lec in candidates if canonical_video_id(
+        videos.values(), str(lec.get("video_id") or "").strip()) not in videos]
     matches = _candidates(video, candidates)
     if len(matches) != 1:
         return None
@@ -675,6 +784,7 @@ def has_cloud_lecture(cfg: dict, cid: str, vid: str, meta: dict) -> bool:
         return False
     rec = load_course_record(cid)
     videos = {_video_key(v): v for v in rec.get("videos") or []}
+    vid = canonical_video_id(videos.values(), vid)
     video = videos.get(vid, {})
     catalog = cloud_sync.fetch_catalog(cfg, force=True)
     course = cloud_sync.match_course(
@@ -716,7 +826,7 @@ def build_course_view(
     matched_local_ids: set[str] = set()
     video_cards: list[dict[str, Any]] = []
 
-    for _, v in indexed_videos:
+    for index, v in indexed_videos:
         vk = _video_key(v)
         v_title = str(v.get("title") or "").strip()
         lec = by_vid.get(vk)
@@ -729,6 +839,7 @@ def build_course_view(
 
         video_cards.append({
             "video_id": vk,
+            "source_position": v.get("source_position", index + 1),
             "title": v_title or (lec["title"] if lec else "未命名实录"),
             "date": v.get("date") or "",
             "teacher": v.get("teacher") or "",

@@ -184,6 +184,12 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         if not cid or not vid or (not stream_url and not reuse):
             handler._json({"error": "缺少课程 ID、实录 ID 或视频流地址"}, 400)
             return True
+        if vid.startswith(("row_", "slot_", "confirm_")):
+            videos = syncmod.load_course_record(cid).get("videos") or []
+            vid = syncmod.canonical_video_id(videos, vid)
+            if not any(v.get("video_id") == vid for v in videos):
+                handler._json({"error": "实录列表已变化，请刷新后重新确认"}, 409)
+                return True
         if syncmod.has_cloud_lecture(cfg, cid, vid, body):
             handler._json({"error": "本讲已有云端讲义，请在课堂实录中打开云端讲义，无需本地生成。"}, 409)
             return True

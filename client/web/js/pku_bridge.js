@@ -870,17 +870,18 @@
   function parseVideoListDoc(doc, baseHref) {
     const videos = [];
     const rows = doc.querySelectorAll('#listContainer_databody > tr, table.inventory tbody > tr');
-    rows.forEach((tr, idx) => {
+    rows.forEach(tr => {
       const cells = Array.from(tr.querySelectorAll('td, th')).map(c => c.textContent.trim().replace(/\s+/g, ' '));
-      const a = tr.querySelector('a[href*="playVideo"], a[href*="video"], a');
+      const a = tr.querySelector('a[href*="playVideo"]') || tr.querySelector('a[href*="video"]') || tr.querySelector('a');
       const title = (cells[0] || '').replace(/^名称\s*[:：]\s*/, '');
       if (!title || title === '名称') return;
       const dateStr = (cells[1] || '').replace(/^时间\s*[:：]\s*/, '');
       const teacher = (cells[2] || '').replace(/^教师\s*[:：]\s*/, '');
       const playUrl = a ? absUrl(a.getAttribute('href') || '', baseHref) : '';
-      const vidMatch = playUrl.match(/(?:videoId|id|sub_id|courseVideoId)=([^&]+)/i);
+      // 链接参数与无 ID 实录统一由后端解析，行号随列表排序变化。
+      const videoId = a?.getAttribute('data-video-id') || tr.getAttribute('data-video-id') || '';
       videos.push({
-        video_id: vidMatch ? vidMatch[1] : `row_${idx}_${title.slice(0, 24)}`,
+        video_id: videoId,
         title,
         date: dateStr,
         teacher,
@@ -1130,7 +1131,9 @@
 
     function renderVideoCard(v, localCid) {
       const lec = v.local_lecture;
-      const sub = [v.date, v.teacher].filter(Boolean).join(' · ');
+      const uncertain = String(v.video_id || '').startsWith('confirm_');
+      const position = uncertain && v.source_position ? `教学网第${v.source_position}条` : '';
+      const sub = [v.date, v.teacher, position].filter(Boolean).join(' · ');
       if (lec && lec.has_pdf) {
         return renderGenCard(v.title || lec.title, sub, lec, localCid, v.play_url);
       }
@@ -1202,6 +1205,7 @@
         <div class="l2t-lec-btns">
           <button type="button" class="l2t-btn primary" ${busy ? 'disabled' : ''}
             data-reuse-video="${v.reuse_video ? '1' : '0'}"
+            data-confirm-recording="${uncertain ? esc(position || v.title) : ''}"
             data-gen-vid="${esc(v.video_id)}" data-gen-title="${esc(v.title)}"
             data-gen-date="${esc(v.date)}" data-gen-teacher="${esc(v.teacher)}"
             data-gen-play="${esc(v.play_url)}">
@@ -1231,14 +1235,13 @@
       const extras = view.extra_local_lectures || [];
       const cn = view.cloud_note || {};
       const chub = view.cloud_hub || {};
-      const cnTeacher = cn.teacher ? ` · ${cn.teacher}` : '';
-      const cloudBtnHtml = cn.available
-        ? `<a class="l2t-btn primary" href="${LOCAL_BASE}${esc(cn.pdf_url)}" target="_blank" title="云端整课讲义 v${cn.version || 1}${cnTeacher}${cn.lecture_count ? ` · ${cn.lecture_count} 讲` : ''}${cn.update_available ? '（有新版）' : ''}">☁️ ${cn.update_available ? '更新并打开云端讲义' : `云端讲义 PDF (v${cn.version || 1}${cnTeacher})`}</a>`
+      const cloudBtnHtml = cn.available && cn.lectures?.length
+        ? '<button type="button" class="l2t-btn primary" data-cloud-list="1">☁️ 云端单讲列表</button>'
         : (cn.match_status === 'ambiguous' && (cn.candidates || []).length
           ? `<button type="button" class="l2t-btn" data-cloud-choose="1">☁️ ${cn.reason === 'different_teacher' ? '其他班云端讲义' : '选择匹配的云端课程'} (${cn.candidates.length})</button>`
           : '');
       const cloudPubHtml = (chub.can_publish && chub.publishable_count > 0)
-        ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(view.local_course || view.clean_name || '')}" data-cloud-name="${esc(view.clean_name || view.local_course || '')}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}" data-cloud-teacher="${esc(view.teacher || '')}">☁️ 合订并发布到云端</button>`
+        ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(view.local_course || view.clean_name || '')}" data-cloud-name="${esc(view.clean_name || view.local_course || '')}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}" data-cloud-teacher="${esc(view.teacher || '')}">☁️ 发布单讲到云端</button>`
         : '';
 
       panel.innerHTML = `
@@ -1366,11 +1369,32 @@
         }
         return;
       }
+      if (e.target.closest('[data-cloud-list]')) {
+        const dialog = document.createElement('dialog');
+        dialog.style.cssText = 'max-width:85vw;max-height:70vh;overflow:auto;border:0;border-radius:12px;padding:20px';
+        const close = document.createElement('button');
+        close.textContent = '关闭';
+        close.onclick = () => dialog.close();
+        dialog.append(close);
+        for (const lecture of panelState.view?.cloud_note?.lectures || []) {
+          const link = document.createElement('a');
+          link.href = LOCAL_BASE + lecture.pdf_url;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.textContent = lecture.title || lecture.lecture_key;
+          link.style.cssText = 'display:block;margin:12px 0';
+          dialog.append(link);
+        }
+        dialog.onclose = () => dialog.remove();
+        document.body.append(dialog);
+        dialog.showModal();
+        return;
+      }
       const pubBtn = e.target.closest('[data-cloud-publish]');
       if (pubBtn) {
         e.preventDefault(); e.stopPropagation();
         const origTxt = pubBtn.textContent;
-        pubBtn.disabled = true; pubBtn.textContent = '☁️ 合订上传中…';
+        pubBtn.disabled = true; pubBtn.textContent = '☁️ 上传单讲中…';
         try {
           const res = await api.pku_cloud_publish({
             pku_course_id: pubBtn.dataset.cloudPublish || cid,
@@ -1381,9 +1405,8 @@
             teacher: pubBtn.dataset.cloudTeacher || '',
           });
           if (res && res.ok) {
-            const ver = res.course?.version || 1;
             const skipped = res.skipped_lectures ? `，跳过 ${res.skipped_lectures} 份未确认绑定的讲义` : '';
-            showToast(`已发布到云主机（v${ver}，共 ${res.total_lectures || 0} 讲${skipped}）`);
+            showToast(`已上传 ${res.uploaded_lectures || 0} 份单讲，共 ${res.total_lectures || 0} 讲${skipped}`);
             await refreshPanel();
           } else {
             showToast('发布失败：' + (res?.error || '未知错误'));
@@ -1623,6 +1646,9 @@
       const gen = e.target.closest('[data-gen-vid]');
       if (gen) {
         const vid = gen.dataset.genVid;
+        if (gen.dataset.confirmRecording && !window.confirm(
+          `这条实录缺少唯一标识。请核对原视频，确认使用${gen.dataset.confirmRecording}「${gen.dataset.genTitle}」生成讲义？`
+        )) return;
         const playUrl = gen.dataset.genPlay;
         panelState.capturingIds.add(vid);
         refreshPanel();

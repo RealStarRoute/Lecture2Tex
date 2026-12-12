@@ -48,7 +48,7 @@ def _finish_upload(srv, info: dict) -> None:
         original = info.get("orig_name") or path.name
         pku_sync.remember_source(path.parent, original)
         matches = pku_sync.import_matches(info["course"], original, path.parent)
-        if len(matches) == 1:
+        if len(matches) == 1 and not matches[0].get("needs_confirmation"):
             pku_sync.persist_import(path.parent, matches[0])
     info["path"] = srv.cfgmod.project_reference(path)
 

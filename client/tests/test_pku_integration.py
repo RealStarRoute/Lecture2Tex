@@ -164,9 +164,56 @@ class PkuIntegrationTest(unittest.TestCase):
         folder = self.root / course / "2026-12-07"
         folder.mkdir(parents=True)
         pku_sync.remember_source(folder, "unknown.mp4")
-        self.assertEqual(pku_sync.import_matches(course, "2026-12-07.mp4", folder), [])
+        matches = pku_sync.import_matches(course, "2026-12-07.mp4", folder)
+        self.assertEqual(len(matches), 2)
+        self.assertTrue(all(m["needs_confirmation"] for m in matches))
         (folder / "clip.part.mp4").write_bytes(b"partial")
         self.assertIsNone(vault._find_video(folder))
+
+    def test_recording_identity_survives_refresh_and_upgrade(self):
+        row = {"title": "2026-12-07第1-2节", "teacher": "李老师",
+               "play_url": "https://example.invalid/play?course_id=classA&token=old"}
+        old = "row_0_" + row["title"]
+        pku_sync.save_course_record({"pku_course_id": "classA", "clean_name": "高等代数",
+            "videos": [{**row, "video_id": old, "vault_lecture_id": "lec", "job_id": "job"}]})
+        slot = pku_sync.load_course_record("classA")["videos"][0]["video_id"]
+        self.assertTrue(slot.startswith("slot_"))
+        self.assertNotEqual(slot, pku_sync._slot_id("classB", row))
+        self.assertNotEqual(slot, pku_sync._slot_id("classA", dict(row, teacher="王老师")))
+        moved = dict(row, title="2026-12-07第1至2节", play_url="?token=new")
+        def sync(v):
+            return pku_sync.merge_course_payload("classA", {"videos": [
+                dict(row, title="2026-12-07第3-4节"), v]})["videos"]
+        videos = sync(moved)
+        self.assertEqual(videos[1]["video_id"], slot)
+        self.assertNotEqual(videos[0]["video_id"], slot)
+        videos = sync(dict(moved, play_url="?course_id=classA&id=generic&videoId=real%2D42"))
+        self.assertEqual(videos[1]["video_id"], "real-42")
+        self.assertEqual(pku_sync.canonical_video_id(videos, old), "real-42")
+        self.assertEqual(pku_sync.canonical_video_id(videos, slot), "real-42")
+        self.assertEqual(sync(moved)[1]["job_id"], "job")
+        self.assertEqual(sync(moved)[1]["video_id"], "real-42")
+        self.assertEqual(sync(dict(moved, video_id="different"))[1]["job_id"], "")
+
+    def test_ambiguous_recordings_require_confirmation(self):
+        row = {"title": "2026-12-07第1-2节", "teacher": "李老师"}
+        def sync(keys):
+            return pku_sync.merge_course_payload("classA", {"raw_name": "高等代数",
+                "videos": [dict(row, play_url="?token=" + k) for k in keys]})["videos"]
+        first = sync("ab")
+        ids = [v["video_id"] for v in first]
+        self.assertEqual(len(set(ids)), 2)
+        self.assertTrue(all(vid.startswith("confirm_") for vid in ids))
+        pku_sync.bind_video_to_lecture("classA", ids[0], "lec")
+        reordered = sync("ba")
+        self.assertEqual(reordered[1]["vault_lecture_id"], "lec")
+        self.assertFalse(any(v["vault_lecture_id"] for v in sync("cd")))
+        matches = pku_sync.import_matches("高等代数-李老师", "高等代数 - 2026-12-07第1-2节 - 李老师.mp4")
+        self.assertEqual([m["source_position"] for m in matches], [1, 2])
+        self.assertTrue(all(m["needs_confirmation"] for m in matches))
+        pku_sync.merge_course_payload("classA", {"videos": [{"title": "2026-12-09", "teacher": "李老师"}]})
+        single = pku_sync.import_matches("高等代数-李老师", "高等代数 - 2026-12-09 - 李老师.mp4")
+        self.assertTrue(single[0]["needs_confirmation"])
 
     def test_clean_course_name_strips_term(self):
         self.assertEqual(pku_sync.clean_course_name("数学分析 (I) (26-27学年第1学期)"), "数学分析 (I)")

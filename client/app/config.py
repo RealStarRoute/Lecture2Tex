@@ -43,8 +43,8 @@ DEFAULTS = {
         "base_url": "http://10.129.80.196:8780",  # 云主机 (0) 默认地址
         "read_token": "",          # 只读访问令牌（拉取/阅读课程讲义）
         "admin_token": "",         # 管理员发布令牌（仅生产机填写，用于上传/删除）
-        "auto_publish": False,     # 勾选后，新讲次成功产出 PDF 时按课程串行重新合订并发布
-        "include_lectures": True,  # 发布整课合订 PDF 时同时同步各单讲 PDF
+        "auto_publish": False,     # 勾选后，新讲次成功产出 PDF 时按课程串行发布单讲
+        "include_lectures": True,  # 兼容旧配置，云端仅支持单讲 PDF
         "timeout": 30,
     },
     "outputs_dir": "",             # 留空默认落盘到 data/.lecture2tex/outputs

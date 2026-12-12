@@ -60,6 +60,7 @@ def _allocate_lecture_dir(
     date: str = "",
     title: str = "",
     course_id: str = "",
+    previous_ids: tuple[str, ...] = (),
 ) -> tuple[Path, str]:
     """为课程分配讲次目录：
     1. 只复用同课程、同实录 ID 的目录，标题相同不能证明视频相同；
@@ -82,7 +83,7 @@ def _allocate_lecture_dir(
             try:
                 m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
                 if (
-                    video_id and str(m.get("video_id") or "") == video_id
+                    video_id and str(m.get("video_id") or "") in (video_id, *previous_ids)
                     and (not course_id or not m.get("pku_course_id") or m["pku_course_id"] == course_id)
                 ):
                     return child, child.name
@@ -405,7 +406,8 @@ def enqueue_bound_video(cid: str, vid: str, enqueue_fn) -> dict:
     lid = video.get("vault_lecture_id") or ""
     folder = vault.resolve_lecture_dir(lid)
     meta = pku_sync._read_meta(folder) if folder else {}
-    if not folder or meta.get("pku_course_id") != cid or meta.get("video_id") != vid:
+    if not folder or meta.get("pku_course_id") != cid or pku_sync.canonical_video_id(
+            [video], meta.get("video_id")) != vid:
         raise ValueError("视频绑定已变化，请刷新课堂实录")
     path = vault._find_video(folder)
     if not path or path.resolve().parent != folder.resolve():
@@ -455,8 +457,10 @@ def start_stream_download_and_enqueue(
     base_clean = pku_sync.clean_course_name(rec.get("clean_name") or rec.get("raw_name") or pku_course_id)
     course_teacher = pku_sync.extract_course_teacher(rec) or pku_sync.clean_teacher_name(teacher)
     course_name = pku_sync.format_local_course_name(base_clean, course_teacher)
+    recording = next((v for v in rec.get("videos") or [] if v.get("video_id") == video_id), {})
     ldir, lec_tag = _allocate_lecture_dir(course_name, video_id, date=date, title=title,
-                                          course_id=pku_course_id)
+                                          course_id=pku_course_id,
+                                          previous_ids=tuple(recording.get("previous_ids") or []))
     video_path = ldir / f"{lec_tag}.mp4"
     vault_lid = f"{course_name}__{lec_tag}"
     lecture_date = vault.extract_date_from_name(str(date or "")) or vault.extract_date_from_name(str(title or "")) or ""

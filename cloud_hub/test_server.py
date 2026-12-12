@@ -48,6 +48,8 @@ class CloudHubServerTest(unittest.TestCase):
 
     def _req(self, method: str, path: str, *, token: str = "", data: bytes | None = None, headers: dict | None = None):
         hdrs = dict(headers or {})
+        if path.endswith("/lectures/one"):
+            hdrs.setdefault("X-Video-Id", "v1")
         if token:
             hdrs["Authorization"] = f"Bearer {token}"
         if data is not None:
@@ -71,22 +73,27 @@ class CloudHubServerTest(unittest.TestCase):
         self.assertEqual(json.loads(body)["role"], "read")
 
         pdf1 = b"%PDF-1.5\nhello course v1\n%%EOF\n"
-        st, _, _ = self._req("PUT", "/api/v1/courses/_100_1/pdf", token=self.read_tok, data=pdf1)
+        st, _, _ = self._req("PUT", "/api/v1/courses/_100_1/lectures/one", token=self.read_tok, data=pdf1)
         self.assertEqual(st, 403)
 
         # 非 PDF 内容被拒 400
-        st, _, _ = self._req("PUT", "/api/v1/courses/_100_1/pdf", token=self.admin_tok, data=b"NOT_A_PDF")
+        st, _, _ = self._req("PUT", "/api/v1/courses/_100_1/lectures/one", token=self.admin_tok, data=b"NOT_A_PDF")
         self.assertEqual(st, 400)
 
         # 错误 SHA-256 被拒 400
         st, _, _ = self._req(
-            "PUT", "/api/v1/courses/_100_1/pdf", token=self.admin_tok, data=pdf1,
+            "PUT", "/api/v1/courses/_100_1/lectures/one", token=self.admin_tok, data=pdf1,
             headers={"X-Content-SHA256": "0" * 64},
         )
         self.assertEqual(st, 400)
 
+    def test_booklet_disabled(self):
+        url = "/api/v1/courses/example/pdf"
+        self.assertEqual(self._req("PUT", url, token=self.admin_tok, data=b"%PDF-1.5\\n%%EOF")[0], 410)
+        self.assertEqual(self._req("GET", url, token=self.read_tok)[0], 410)
+
     def test_failed_update_preserves_published_pdf(self):
-        url = "/api/v1/courses/rollback/pdf"
+        url = "/api/v1/courses/rollback/lectures/one"
         original = b"%PDF-1.5\noriginal\n%%EOF\n"
         self.assertEqual(self._req("PUT", url, token=self.admin_tok, data=original)[0], 200)
         status, _, _ = self._req("PUT", url, token=self.admin_tok,
@@ -101,7 +108,7 @@ class CloudHubServerTest(unittest.TestCase):
         pdf_v1 = b"%PDF-1.5\n" + (b"A" * 4096) + b"\n%%EOF\n"
         sha_v1 = hashlib.sha256(pdf_v1).hexdigest()
         st, _, body = self._req(
-            "PUT", "/api/v1/courses/_200_1/pdf", token=self.admin_tok, data=pdf_v1,
+            "PUT", "/api/v1/courses/_200_1/lectures/one", token=self.admin_tok, data=pdf_v1,
             headers={
                 "X-Course-Name": urllib.parse.quote("数学分析 Ⅰ"),
                 "X-Course-Term": urllib.parse.quote("26-27学年第1学期"),
@@ -110,25 +117,25 @@ class CloudHubServerTest(unittest.TestCase):
             },
         )
         self.assertEqual(st, 200)
-        c1 = json.loads(body)["course"]
+        c1 = json.loads(body)["lecture"]
         self.assertEqual(c1["version"], 1)
         self.assertEqual(c1["sha256"], sha_v1)
-        self.assertEqual(c1["file"], "course.v1.pdf")
+        self.assertEqual(c1["file"], "one.v1.pdf")
 
         # ETag 304 校验
-        st, hdrs, raw = self._req("GET", "/api/v1/courses/_200_1/pdf", token=self.read_tok)
+        st, hdrs, raw = self._req("GET", "/api/v1/courses/_200_1/lectures/one", token=self.read_tok)
         self.assertEqual(st, 200)
         self.assertEqual(raw, pdf_v1)
         etag1 = hdrs.get("ETag")
         st304, _, _ = self._req(
-            "GET", "/api/v1/courses/_200_1/pdf", token=self.read_tok,
+            "GET", "/api/v1/courses/_200_1/lectures/one", token=self.read_tok,
             headers={"If-None-Match": etag1},
         )
         self.assertEqual(st304, 304)
 
         # Range 断点续传 206
         st206, hdrs206, part = self._req(
-            "GET", "/api/v1/courses/_200_1/pdf", token=self.read_tok,
+            "GET", "/api/v1/courses/_200_1/lectures/one", token=self.read_tok,
             headers={"Range": "bytes=100-199", "If-Range": etag1},
         )
         self.assertEqual(st206, 206)
@@ -137,12 +144,12 @@ class CloudHubServerTest(unittest.TestCase):
 
         # 发布 v2：If-Range 带旧 ETag 时应自动退回 200 完整新版
         pdf_v2 = b"%PDF-1.5\n" + (b"B" * 5000) + b"\n%%EOF\n"
-        st, _, body2 = self._req("PUT", "/api/v1/courses/_200_1/pdf", token=self.admin_tok, data=pdf_v2)
+        st, _, body2 = self._req("PUT", "/api/v1/courses/_200_1/lectures/one", token=self.admin_tok, data=pdf_v2)
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(body2)["course"]["version"], 2)
+        self.assertEqual(json.loads(body2)["lecture"]["version"], 2)
 
         st_full, _, got_v2 = self._req(
-            "GET", "/api/v1/courses/_200_1/pdf", token=self.read_tok,
+            "GET", "/api/v1/courses/_200_1/lectures/one", token=self.read_tok,
             headers={"Range": "bytes=100-199", "If-Range": etag1},
         )
         self.assertEqual(st_full, 200)
@@ -175,7 +182,7 @@ class CloudHubServerTest(unittest.TestCase):
                 base2 = f"http://127.0.0.1:{port2}"
                 pdf = b"%PDF-1.5\nopen read course\n%%EOF\n"
                 # 无令牌 PUT -> 403
-                req_no = urllib.request.Request(f"{base2}/api/v1/courses/_500_1/pdf", data=pdf,
+                req_no = urllib.request.Request(f"{base2}/api/v1/courses/_500_1/lectures/one", data=pdf,
                                                 headers={"Content-Length": str(len(pdf))}, method="PUT")
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     NO_PROXY.open(req_no, timeout=10)
@@ -183,8 +190,8 @@ class CloudHubServerTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 403)
                 # 带 admin_token PUT -> 200
                 req_ok = urllib.request.Request(
-                    f"{base2}/api/v1/courses/_500_1/pdf", data=pdf,
-                    headers={"Authorization": "Bearer only_admin", "Content-Length": str(len(pdf))},
+                    f"{base2}/api/v1/courses/_500_1/lectures/one", data=pdf,
+                    headers={"X-Video-Id": "v1", "Authorization": "Bearer only_admin", "Content-Length": str(len(pdf))},
                     method="PUT",
                 )
                 with NO_PROXY.open(req_ok, timeout=10) as r:
@@ -193,7 +200,7 @@ class CloudHubServerTest(unittest.TestCase):
                 with NO_PROXY.open(f"{base2}/api/v1/catalog", timeout=10) as r:
                     self.assertEqual(r.status, 200)
                     self.assertIn("_500_1", json.loads(r.read())["courses"])
-                with NO_PROXY.open(f"{base2}/api/v1/courses/_500_1/pdf", timeout=10) as r:
+                with NO_PROXY.open(f"{base2}/api/v1/courses/_500_1/lectures/one", timeout=10) as r:
                     self.assertEqual(r.status, 200)
                     self.assertEqual(r.read(), pdf)
             finally:
@@ -337,7 +344,7 @@ class HubResourceLimitTest(unittest.TestCase):
         # 匿名管理被拒：PUT / DELETE 均 403
         for method in ("PUT", "DELETE"):
             req = urllib.request.Request(
-                f"http://127.0.0.1:{srv.server_address[1]}/api/v1/courses/_900_1/pdf",
+                f"http://127.0.0.1:{srv.server_address[1]}/api/v1/courses/_900_1/lectures/one",
                 data=pdf if method == "PUT" else None,
                 headers={"Content-Length": str(len(pdf))} if method == "PUT" else {},
                 method=method,
@@ -353,14 +360,14 @@ class HubResourceLimitTest(unittest.TestCase):
         self.assertEqual(self._get_status(srv, "/api/v1/catalog"), 200)
         st, _, _ = self._put(srv, pdf, token="only_admin")
         self.assertEqual(st, 200)
-        self.assertEqual(self._get_status(srv, "/api/v1/courses/_901_1/pdf"), 200)
+        self.assertEqual(self._get_status(srv, "/api/v1/courses/_901_1/lectures/one"), 200)
 
     def _put(self, srv, pdf: bytes, *, token: str = ""):
-        hdrs = {"Content-Length": str(len(pdf))}
+        hdrs = {"X-Video-Id": "v1", "Content-Length": str(len(pdf))}
         if token:
             hdrs["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(
-            f"http://127.0.0.1:{srv.server_address[1]}/api/v1/courses/_901_1/pdf",
+            f"http://127.0.0.1:{srv.server_address[1]}/api/v1/courses/_901_1/lectures/one",
             data=pdf, headers=hdrs, method="PUT",
         )
         try:

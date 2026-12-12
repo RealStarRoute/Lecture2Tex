@@ -134,25 +134,25 @@ class CloudSyncClientTest(unittest.TestCase):
             p1 = self.root / "v1.pdf"
             p1.write_bytes(pdf_v1)
             cloud_sync._put_pdf_file(
-                f"{self.base}/api/v1/courses/_301_1/pdf", p1,
-                admin_token="atok", extra_headers={"X-Course-Name": "TestCourse"}, timeout=15,
+                f"{self.base}/api/v1/courses/_301_1/lectures/one", p1,
+                admin_token="atok", extra_headers={"X-Video-Id":"v1", "X-Course-Name": "TestCourse"}, timeout=15,
             )
 
             # 模拟下载中断：预先写入前 2000 字节的 .pdf.part 与 .part.etag
-            cdir = self.cache_dir / "courses" / "_301_1"
+            cdir = self.cache_dir / "courses" / "_301_1" / "lectures"
             cdir.mkdir(parents=True, exist_ok=True)
-            (cdir / "course.pdf.part").write_bytes(pdf_v1[:2000])
-            (cdir / "course.pdf.part.etag").write_text(sha_v1, encoding="utf-8")
+            (cdir / "one.pdf.part").write_bytes(pdf_v1[:2000])
+            (cdir / "one.pdf.part.etag").write_text(sha_v1, encoding="utf-8")
 
             # 客户端续传并完成 SHA-256 校验与原子替换
-            r1 = cloud_sync.pull_course_pdf(self.cfg_read, "_301_1", force=True)
+            r1 = cloud_sync.pull_lecture_pdf(self.cfg_read, "_301_1", "one", force=True)
             self.assertTrue(r1["ok"])
             self.assertEqual(r1["sha256"], sha_v1)
             self.assertEqual(Path(r1["path"]).read_bytes(), pdf_v1)
-            self.assertFalse((cdir / "course.pdf.part").exists())
+            self.assertFalse((cdir / "one.pdf.part").exists())
 
             # 二次拉取命中本地缓存
-            r2 = cloud_sync.pull_course_pdf(self.cfg_read, "_301_1")
+            r2 = cloud_sync.pull_lecture_pdf(self.cfg_read, "_301_1", "one")
             self.assertTrue(r2["from_cache"])
 
             # 生产端发布 v2 -> 客户端感知更新并下载新版
@@ -161,21 +161,21 @@ class CloudSyncClientTest(unittest.TestCase):
             p2 = self.root / "v2.pdf"
             p2.write_bytes(pdf_v2)
             cloud_sync._put_pdf_file(
-                f"{self.base}/api/v1/courses/_301_1/pdf", p2,
-                admin_token="atok", extra_headers={"X-Course-Name": "TestCourse"}, timeout=15,
+                f"{self.base}/api/v1/courses/_301_1/lectures/one", p2,
+                admin_token="atok", extra_headers={"X-Video-Id":"v1", "X-Course-Name": "TestCourse"}, timeout=15,
             )
             cat = cloud_sync.fetch_catalog(self.cfg_read, force=True)
             m = cloud_sync.match_course("_301_1", "TestCourse", cat["courses"])
             self.assertTrue(m["update_available"])
 
-            r3 = cloud_sync.pull_course_pdf(self.cfg_read, "_301_1", force=True)
+            r3 = cloud_sync.pull_lecture_pdf(self.cfg_read, "_301_1", "one", force=True)
             self.assertEqual(r3["sha256"], sha_v2)
             self.assertEqual(Path(r3["path"]).read_bytes(), pdf_v2)
 
             # 断网兜底：关闭服务端后依然能读到已缓存的 v2
             self.srv.shutdown()
             self.srv.server_close()
-            r_off = cloud_sync.pull_course_pdf(self.cfg_read, "_301_1", force=True)
+            r_off = cloud_sync.pull_lecture_pdf(self.cfg_read, "_301_1", "one", force=True)
             self.assertTrue(r_off["from_cache"])
             self.assertEqual(Path(r_off["path"]).read_bytes(), pdf_v2)
 
@@ -205,8 +205,8 @@ class CloudSyncClientTest(unittest.TestCase):
             p = self.root / "prio.pdf"
             p.write_bytes(pdf)
             cloud_sync._put_pdf_file(
-                f"{self.base}/api/v1/courses/_401_1/pdf", p,
-                admin_token="atok", extra_headers={"X-Course-Name": "Prio"}, timeout=15,
+                f"{self.base}/api/v1/courses/_401_1/lectures/one", p,
+                admin_token="atok", extra_headers={"X-Video-Id":"v1", "X-Course-Name": "Prio"}, timeout=15,
             )
             cfg_both = {
                 "cloud_hub": {"enabled": True, "base_url": self.base,
@@ -215,7 +215,7 @@ class CloudSyncClientTest(unittest.TestCase):
             cat = cloud_sync.fetch_catalog(cfg_both, force=True)
             self.assertTrue(cat["online"])
             self.assertIn("_401_1", cat["courses"])
-            r = cloud_sync.pull_course_pdf(cfg_both, "_401_1", force=True)
+            r = cloud_sync.pull_lecture_pdf(cfg_both, "_401_1", "one", force=True)
             self.assertEqual(Path(r["path"]).read_bytes(), pdf)
 
     def test_publish_and_pull_two_lectures(self):
@@ -233,15 +233,13 @@ class CloudSyncClientTest(unittest.TestCase):
                     "video_id": "1" if key == "wrong-course" else key,
                 })
         bind("course")
-        book = self.root / "book.pdf"
-        book.write_bytes(b"%PDF-1.5\n" + b"book" * 2000 + b"\n%%EOF\n")
         with (
             patch.object(cloud_sync, "cache_root", return_value=self.cache_dir),
             patch.object(cloud_sync.vault, "list_lectures", return_value=lectures),
             patch.object(cloud_sync.vault, "resolve_lecture_dir", side_effect=lambda key: self.root / key),
             patch.object(pku_sync, "load_course_record", side_effect=lambda cid: {
                 "pku_course_id": cid, "videos": [{"video_id": "1"}, {"video_id": "2"}]}),
-            patch.object(cloud_sync.pdf_tools, "build_course_booklet", return_value={"pdf_path": str(book)}) as build,
+            patch("app.pdf_tools.build_course_booklet", side_effect=AssertionError("禁止云端合订")) as build,
         ):
             def publish(cid, include=True):
                 return cloud_sync.publish_course(self.cfg_admin, pku_course_id=cid,
@@ -253,12 +251,16 @@ class CloudSyncClientTest(unittest.TestCase):
             published = publish("course")
             self.assertEqual(published["uploaded_lectures"], 2)
             self.assertEqual(published["skipped_lectures"], 3)
-            build.assert_called_once_with("数学分析", lecture_ids=["1", "2"])
+            build.assert_not_called()
+            self.assertFalse(published["course"]["file"])
+            self.assertEqual(published["course"]["teacher"], "王老师")
+            self.assertEqual(published["course"]["lecture_count"], 2)
+            self.assertFalse(list(self.hub_dir.glob("courses/*/course*.pdf")))
             result = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
             self.assertEqual(result["lecture_errors"], [])
             self.assertEqual(result["synced_lectures"], 2)
-            path = Path(result["path"])
-            self.assertEqual(path.read_bytes(), book.read_bytes())
+            path = self.cache_dir / "courses" / "course" / "course.pdf"
+            self.assertFalse(path.exists())
             for key in ("1", "2"):
                 self.assertEqual((path.parent / "lectures" / (key + ".pdf")).read_bytes(),
                                  (self.root / key / "notes.pdf").read_bytes())
@@ -269,22 +271,22 @@ class CloudSyncClientTest(unittest.TestCase):
             updated = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
             self.assertEqual((updated["synced_lectures"], updated["cached_lectures"]), (1, 1))
             self.assertEqual((path.parent / "lectures/2.pdf").read_bytes(), second.read_bytes())
-            bind("bookonly")
-            self.assertEqual(publish("bookonly", False)["uploaded_lectures"], 0)
-            build.assert_called_with("数学分析", lecture_ids=["1", "2"])
-            self.assertEqual(cloud_sync.pull_course_pdf(self.cfg_read, "bookonly")["total_lectures"], 0)
+            with self.assertRaisesRegex(ValueError, "单讲"):
+                publish("course", False)
+            build.assert_not_called()
+            path = path.parent / "lectures/2.pdf"
             path.write_bytes(b"broken")
-            repaired = cloud_sync.pull_course_pdf(self.cfg_read, "course")
+            repaired = cloud_sync.pull_lecture_pdf(self.cfg_read, "course", "2")
             self.assertFalse(repaired["from_cache"])
-            self.assertEqual(path.read_bytes(), book.read_bytes())
+            self.assertEqual(path.read_bytes(), second.read_bytes())
 
     def test_short_response_and_concurrent_resume(self):
         pdf = b"%PDF-1.5\n" + b"data" * 10000 + b"\n%%EOF\n"
         sha = hashlib.sha256(pdf).hexdigest()
         source = self.root / "source.pdf"
         source.write_bytes(pdf)
-        url = self.base + "/api/v1/courses/resume/pdf"
-        cloud_sync._put_pdf_file(url, source, admin_token="atok", extra_headers={}, timeout=10)
+        url = self.base + "/api/v1/courses/resume/lectures/one"
+        cloud_sync._put_pdf_file(url, source, admin_token="atok", extra_headers={"X-Video-Id":"v1", }, timeout=10)
         target = self.cache_dir / "course.pdf"
 
         def download():

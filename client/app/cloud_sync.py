@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfgmod
-from . import pdf_tools, vault
+from . import vault
 
 _CATALOG_TTL = 20.0
 _CATALOG_MEM_LOCK = threading.Lock()
@@ -95,7 +95,7 @@ def cloud_settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "read_token": read_token,
         "admin_token": admin_token,
         "auto_publish": bool(raw.get("auto_publish", False)),
-        "include_lectures": bool(raw.get("include_lectures", True)),
+        "include_lectures": True,
         "timeout": max(5, int(raw.get("timeout") or 30)),
     }
 
@@ -267,27 +267,6 @@ def _local_course_cache_dir(remote_course_id: str) -> Path:
     return cache_root() / "courses" / _safe_id(remote_course_id)
 
 
-def _cached_pdf_state(remote_course_id: str, remote_sha256: str) -> dict[str, Any]:
-    cdir = _local_course_cache_dir(remote_course_id)
-    pdf_p = cdir / "course.pdf"
-    meta_p = cdir / "meta.json"
-    cached_sha = ""
-    if meta_p.is_file():
-        try:
-            cached_sha = str(json.loads(meta_p.read_text(encoding="utf-8")).get("sha256") or "")
-        except Exception:
-            cached_sha = ""
-    has_pdf = pdf_p.is_file() and pdf_p.stat().st_size > 0
-    up_to_date = bool(has_pdf and remote_sha256 and cached_sha == remote_sha256)
-    return {
-        "cached": has_pdf,
-        "cached_sha256": cached_sha,
-        "up_to_date": up_to_date,
-        "update_available": bool(has_pdf and remote_sha256 and cached_sha != remote_sha256),
-        "local_path": str(pdf_p) if has_pdf else "",
-    }
-
-
 def _cached_lecture_state(remote_course_id: str, lecture_key: str, remote_sha256: str) -> dict[str, Any]:
     safe_lkey = _safe_id(lecture_key)
     ldir = _local_course_cache_dir(remote_course_id) / "lectures"
@@ -355,9 +334,9 @@ def match_course(
     def _pack(entry: dict[str, Any], match_type: str) -> dict[str, Any]:
         rcid = str(entry.get("pku_course_id") or "")
         sha = str(entry.get("sha256") or "")
-        cstate = _cached_pdf_state(rcid, sha)
+        lectures = _pack_lecture_list(rcid, entry.get("lectures") or {})
         return {
-            "available": bool(entry.get("file") or entry.get("lectures")),
+            "available": bool(lectures),
             "match_status": "matched",
             "match_type": match_type,
             "remote_course_id": rcid,
@@ -370,9 +349,8 @@ def match_course(
             "page_count": int(entry.get("page_count") or 0),
             "lecture_count": int(entry.get("lecture_count") or 0),
             "updated_at": entry.get("updated_at") or 0,
-            "lectures": _pack_lecture_list(rcid, entry.get("lectures") or {}),
-            "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(rcid, safe='')}",
-            **cstate,
+            "lectures": lectures,
+            "update_available": any(x["cached"] and not x["up_to_date"] for x in lectures),
         }
 
     def _ambiguous(entries: list[dict[str, Any]], reason: str = "multiple") -> dict[str, Any]:
@@ -596,52 +574,33 @@ def pull_course_pdf(
     force: bool = False,
     include_lectures: bool = True,
 ) -> dict[str, Any]:
-    """增量拉取指定云端课程主讲义 PDF，默认同时增量同步该课程下所有云端单讲 PDF 到本地缓存。"""
-    s = cloud_settings(cfg)
-    if not s["enabled"]:
-        raise RuntimeError("未启用云主机同步，请先在设置中配置云主机地址")
+    """按课程批量同步单讲，不再请求合订本。"""
+    if not include_lectures:
+        raise ValueError("云端仅提供单讲讲义")
     cat = fetch_catalog(cfg, force=force)
     entry = (cat.get("courses") or {}).get(remote_course_id) or {}
-    expected_sha = str(entry.get("sha256") or "")
-    cdir = _local_course_cache_dir(remote_course_id)
-    url = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(remote_course_id, safe='')}/pdf"
-    res = _download_with_resume(
-        url,
-        cdir / "course.pdf",
-        cdir / "meta.json",
-        token=_auth_token(s, require_admin=False),
-        expected_sha256="" if force else expected_sha,
-        timeout=max(60, s["timeout"]),
-    )
+    if not entry.get("lectures"):
+        raise RuntimeError("未找到云端单讲讲义")
     synced_lectures = 0
     cached_lectures = 0
     lecture_errors: list[str] = []
-    if include_lectures:
-        lectures_map = entry.get("lectures") or {}
-        for raw_k, lm in lectures_map.items():
-            lkey = str((lm or {}).get("lecture_key") or raw_k or "").strip()
-            if not lkey:
-                continue
-            try:
-                lr = pull_lecture_pdf(cfg, remote_course_id, lkey, force=force, catalog=cat)
-                if lr.get("from_cache"):
-                    cached_lectures += 1
-                else:
-                    synced_lectures += 1
-            except Exception as exc:
-                lecture_errors.append(f"{lkey}: {exc}")
+    lectures_map = entry.get("lectures") or {}
+    for raw_k, lm in lectures_map.items():
+        lkey = str((lm or {}).get("lecture_key") or raw_k or "").strip()
+        if not lkey:
+            continue
+        try:
+            lr = pull_lecture_pdf(cfg, remote_course_id, lkey, force=force, catalog=cat)
+            if lr.get("from_cache"):
+                cached_lectures += 1
+            else:
+                synced_lectures += 1
+        except Exception as exc:
+            lecture_errors.append(f"{lkey}: {exc}")
     return {
-        "ok": True,
-        "remote_course_id": remote_course_id,
-        "path": str(res["path"]),
-        "sha256": res["sha256"],
-        "from_cache": bool(res.get("from_cache")),
-        "stale_fallback": bool(res.get("stale_fallback")),
-        "synced_lectures": synced_lectures,
-        "cached_lectures": cached_lectures,
-        "total_lectures": len(entry.get("lectures") or {}),
-        "lecture_errors": lecture_errors,
-        "pdf_url": f"/api/cloud/pdf/{urllib.parse.quote(remote_course_id, safe='')}",
+        "ok": not lecture_errors, "remote_course_id": remote_course_id,
+        "synced_lectures": synced_lectures, "cached_lectures": cached_lectures,
+        "total_lectures": len(lectures_map), "lecture_errors": lecture_errors,
     }
 
 
@@ -725,7 +684,7 @@ def publish_course(
     aliases: list[str] | None = None,
     include_lectures: bool | None = None,
 ) -> dict[str, Any]:
-    """按课程串行合订整课讲义 PDF 并原子发布到云主机 (0)。"""
+    """按课程串行发布已绑定实录的单讲 PDF。"""
     s = cloud_settings(cfg)
     if not s["enabled"]:
         raise RuntimeError("请先在设置中启用并填写云主机地址")
@@ -756,7 +715,8 @@ def publish_course(
     if cname.startswith("vault-"):
         cname = cname[6:]
 
-    do_lectures = s["include_lectures"] if include_lectures is None else bool(include_lectures)
+    if include_lectures is False:
+        raise ValueError("云端仅支持单讲发布，不能单独发布合订本")
     lock = _get_publish_lock(cid)
     with lock:
         all_pdfs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf")]
@@ -765,88 +725,42 @@ def publish_course(
         if not lecs:
             raise RuntimeError(f"课程「{lcourse}」没有已绑定教学网实录的讲义 PDF，无法发布")
 
-        # 1. 合订整课讲义 PDF（复用现有 build_course_booklet；若单讲合订失败回退单讲 PDF）
-        def _resolve_lec_pdf(lid: str) -> Path | None:
-            ld = vault.resolve_lecture_dir(lid)
-            if not ld:
-                return None
-            return vault._find_pdf(ld) or vault.find_built_pdf(ld)
-
-        booklet_pdf: Path | None = None
-        page_count = 0
-        try:
-            bk = pdf_tools.build_course_booklet(lcourse, lecture_ids=[x["id"] for x in lecs])
-            raw_path = str(bk.get("pdf_path") or "").strip()
-            cand = Path(raw_path) if raw_path else pdf_tools.resolve_booklet_file(
-                str(bk.get("id") or bk.get("booklet_id") or ""),
-                str(bk.get("filename") or ""),
-            )
-            if cand and cand.is_file():
-                booklet_pdf = cand
-                page_count = int(bk.get("total_pages") or 0)
-        except Exception:
-            if len(lecs) == 1:
-                booklet_pdf = _resolve_lec_pdf(lecs[0]["id"])
-            else:
-                raise
-        if booklet_pdf is None or not booklet_pdf.is_file():
-            raise RuntimeError("整课合订 PDF 生成失败")
-
-        # 2. 先上传可选单讲 PDF（如已存在且 SHA-256 相同则跳过，增量上传）
-        uploaded_lectures = 0
-        if do_lectures:
-            cur_cat = fetch_catalog(cfg, force=True).get("courses") or {}
-            remote_lecs = (cur_cat.get(cid) or {}).get("lectures") or {}
-            for lec in lecs:
-                lpdf = _resolve_lec_pdf(lec["id"])
-                if not lpdf or not lpdf.is_file():
-                    continue
-                ldir = vault.resolve_lecture_dir(lec["id"])
-                lkey = _safe_id(ldir.name if ldir else lec["id"])
-                lsha = _sha256_file(lpdf)
-                vid_id = bindings[lec["id"]]
-                previous = remote_lecs.get(lkey) or {}
-                if previous.get("sha256") == lsha and previous.get("video_id") == vid_id:
-                    continue
-                ldate = vault.extract_date_from_name(ldir.name if ldir else lec.get("title") or "") or ""
-                lurl = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/lectures/{urllib.parse.quote(lkey, safe='')}"
-                _put_pdf_file(
-                    lurl, lpdf, admin_token=admin_token,
-                    extra_headers={
-                        "X-Lecture-Title": urllib.parse.quote(str(lec.get("title") or lkey)),
-                        "X-Lecture-Date": urllib.parse.quote(ldate),
-                        "X-Video-Id": urllib.parse.quote(vid_id),
-                        "X-Course-Name": urllib.parse.quote(cname),
-                        "X-Course-Term": urllib.parse.quote(term),
-                    },
-                    timeout=s["timeout"],
-                )
-                uploaded_lectures += 1
-
-        # 3. 上传整课合订 PDF（作为最终原子提交点）
         alias_list = list(aliases or [])
-        if lcourse and lcourse != cname and lcourse not in alias_list:
+        if lcourse != cname and lcourse not in alias_list:
             alias_list.append(lcourse)
-        url = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/pdf"
-        resp = _put_pdf_file(
-            url,
-            booklet_pdf,
-            admin_token=admin_token,
-            extra_headers={
-                "X-Course-Name": urllib.parse.quote(cname),
-                "X-Course-Raw-Name": urllib.parse.quote(raw_name),
-                "X-Course-Term": urllib.parse.quote(term),
-                "X-Course-Teacher": urllib.parse.quote(teacher),
-                "X-Course-Aliases": urllib.parse.quote("|".join(alias_list)),
-                "X-Lecture-Count": str(len(lecs)),
-                "X-Page-Count": str(page_count),
-            },
-            timeout=s["timeout"],
-        )
-        # 刷新目录缓存
-        with _CATALOG_MEM_LOCK:
-            _CATALOG_MEM["ts"] = 0.0
-        entry = resp.get("course") or {}
+        uploaded_lectures = 0
+        cur_cat = fetch_catalog(cfg, force=True).get("courses") or {}
+        remote_lecs = (cur_cat.get(cid) or {}).get("lectures") or {}
+        for lec in lecs:
+            ldir = vault.resolve_lecture_dir(lec["id"])
+            lpdf = (vault._find_pdf(ldir) or vault.find_built_pdf(ldir)) if ldir else None
+            if not lpdf or not lpdf.is_file():
+                raise RuntimeError("待发布的单讲 PDF 已不存在，请刷新课程")
+            lkey = _safe_id(ldir.name if ldir else lec["id"])
+            lsha = _sha256_file(lpdf)
+            vid_id = bindings[lec["id"]]
+            previous = remote_lecs.get(lkey) or {}
+            if previous.get("sha256") == lsha and previous.get("video_id") == vid_id:
+                continue
+            ldate = vault.extract_date_from_name(ldir.name if ldir else lec.get("title") or "") or ""
+            lurl = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/lectures/{urllib.parse.quote(lkey, safe='')}"
+            _put_pdf_file(
+                lurl, lpdf, admin_token=admin_token,
+                extra_headers={
+                    "X-Lecture-Title": urllib.parse.quote(str(lec.get("title") or lkey)),
+                    "X-Lecture-Date": urllib.parse.quote(ldate),
+                    "X-Video-Id": urllib.parse.quote(vid_id),
+                    "X-Course-Name": urllib.parse.quote(cname),
+                    "X-Course-Term": urllib.parse.quote(term),
+                    "X-Course-Raw-Name": urllib.parse.quote(raw_name),
+                    "X-Course-Teacher": urllib.parse.quote(teacher),
+                    "X-Course-Aliases": urllib.parse.quote("|".join(alias_list)),
+                },
+                timeout=s["timeout"],
+            )
+            uploaded_lectures += 1
+
+        entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
         return {
             "ok": True,
             "course": entry,

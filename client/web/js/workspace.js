@@ -464,19 +464,25 @@ function chooseRecording(choices, path){
     const name=document.createElement('p');
     name.textContent=path.split(/[\\/]/).pop();
     dialog.append(title,name);
-    let selected=null;
+    const finish=selected=>{
+      dialog.onclose=null;
+      dialog.close();
+      dialog.remove();
+      resolve(selected);
+    };
     for(const v of choices){
       const button=document.createElement('button');
       button.type='button';
-      button.textContent=[v.title,v.date,v.teacher,v.term,v.pku_course_id,v.video_id].filter(Boolean).join(' · ');
-      button.onclick=()=>{selected=[v.pku_course_id,v.video_id]; dialog.close()};
+      const position=v.source_position ? '教学网第'+v.source_position+'条' : '';
+      button.textContent=[position,v.title,v.date,v.teacher,v.term,v.pku_course_id].filter(Boolean).join(' · ');
+      button.onclick=()=>finish([v.pku_course_id,v.video_id]);
       dialog.append(button,document.createElement('br'));
     }
     const cancel=document.createElement('button');
     cancel.textContent='取消本次生成';
-    cancel.onclick=()=>dialog.close();
+    cancel.onclick=()=>finish(null);
     dialog.append(cancel);
-    dialog.onclose=()=>{dialog.remove();resolve(selected)};
+    dialog.onclose=()=>finish(null);
     document.body.append(dialog);
     dialog.showModal();
   });

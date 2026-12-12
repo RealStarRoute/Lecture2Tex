@@ -275,8 +275,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                     if not match:
                         handler._json({"error": "实录列表已变化，请重新选择"}, 409)
                         return True
-                elif len(choices) > 1:
-                    handler._json({"error": "同一日期有多条课堂实录，请选择对应视频",
+                elif len(choices) > 1 or (choices and choices[0].get("needs_confirmation")):
+                    handler._json({"error": "请确认文件对应的教学网实录",
                                    "pku_choices": choices}, 409)
                     return True
                 elif choices:

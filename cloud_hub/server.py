@@ -4,10 +4,10 @@
 
 核心设计：
 - 双 Token 鉴权：READ_TOKEN（只读拉取目录与 PDF）与 ADMIN_TOKEN（上传/删除）；
-- 原子发布：新 PDF 先落盘到版本化文件 `course.v{N}.pdf` 并校验 `%PDF-` 与 SHA-256，
+- 原子发布：新 PDF 先落盘到版本化文件 `{lecture_key}.v{N}.pdf` 并校验 `%PDF-` 与 SHA-256，
   最后通过原子替换 `catalog.json` 统一切换版本号、SHA-256 与下载文件（保留前 1 版防断流）；
 - 增量同步与断点续传：全面支持 `ETag` / `If-None-Match`（304）与 `Range` / `If-Range`（206）；
-- 支持整课合订讲义 PDF（主文件）及可选单讲 PDF 列表；
+- 仅接收带实录 ID 的单讲 PDF，旧版合订本接口返回 HTTP 410；
 - 资源防护：并发线程上限（满载直接关闭新连接）+ 每连接空闲超时，防止慢连接拖垮进程。
 
 环境变量：
@@ -171,74 +171,6 @@ class HubStore:
             raise ValueError("实际接收字节数与 Content-Length 不符")
         return h.hexdigest(), total
 
-    def publish_course_pdf(
-        self,
-        course_id: str,
-        rfile,
-        content_length: int,
-        *,
-        clean_name: str = "",
-        raw_name: str = "",
-        term: str = "",
-        teacher: str = "",
-        aliases: list[str] | None = None,
-        lecture_count: int = 0,
-        page_count: int = 0,
-        expected_sha256: str = "",
-    ) -> dict[str, Any]:
-        cid = (course_id or "").strip()
-        if not cid:
-            raise ValueError("缺少 course_id")
-        safe_cid = _safe_id(cid)
-        cdir = self.courses_dir / safe_cid
-        tmp_path = cdir / f".upload_{os.getpid()}_{threading.get_ident()}.tmp"
-
-        # 1. 在锁外流式落盘 + 校验 PDF 与 SHA-256，不阻塞其他课程并发读
-        sha256, size_bytes = self._stream_to_tmp(rfile, content_length, tmp_path)
-        if expected_sha256 and expected_sha256.lower() != sha256.lower():
-            tmp_path.unlink(missing_ok=True)
-            raise ValueError(f"SHA-256 校验失败：期望 {expected_sha256[:12]}，实际 {sha256[:12]}")
-
-        # 2. 加锁切版本并以 catalog.json 为原子提交点
-        with self._lock:
-            doc, _ = self.load_catalog()
-            prev = doc["courses"].get(cid) or {}
-            prev_ver = int(prev.get("version") or 0)
-            prev_file = str(prev.get("file") or "")
-            new_ver = prev_ver + 1
-            new_filename = f"course.v{new_ver}.pdf"
-            target = cdir / new_filename
-            os.replace(tmp_path, target)
-
-            merged_aliases = list(prev.get("aliases") or [])
-            for a in (aliases or []):
-                a = str(a or "").strip()
-                if a and a not in merged_aliases:
-                    merged_aliases.append(a)
-
-            entry = {
-                "pku_course_id": cid,
-                "safe_id": safe_cid,
-                "clean_name": clean_name or prev.get("clean_name") or cid,
-                "raw_name": raw_name or prev.get("raw_name") or "",
-                "term": term or prev.get("term") or "",
-                "teacher": teacher or prev.get("teacher") or "",
-                "aliases": merged_aliases,
-                "version": new_ver,
-                "file": new_filename,
-                "sha256": sha256,
-                "size_bytes": size_bytes,
-                "lecture_count": lecture_count or int(prev.get("lecture_count") or 0),
-                "page_count": page_count or int(prev.get("page_count") or 0),
-                "updated_at": round(time.time(), 1),
-                "lectures": dict(prev.get("lectures") or {}),
-            }
-            doc["courses"][cid] = entry
-            _atomic_write_json(cdir / "meta.json", entry)
-            self._save_catalog(doc)
-            self._prune_old_versions(cdir, "course", new_filename, keep_prev=prev_file)
-            return entry
-
     def publish_lecture_pdf(
         self,
         course_id: str,
@@ -249,6 +181,9 @@ class HubStore:
         title: str = "",
         date: str = "",
         video_id: str = "",
+        teacher: str = "",
+        raw_name: str = "",
+        aliases: list[str] | None = None,
         clean_name: str = "",
         term: str = "",
         expected_sha256: str = "",
@@ -308,21 +243,19 @@ class HubStore:
             }
             lectures[safe_lkey] = lec_meta
             entry["lectures"] = lectures
-            entry["lecture_count"] = max(int(entry.get("lecture_count") or 0), len(lectures))
+            entry["lecture_count"] = len(lectures)
+            entry["version"] = int(entry.get("version") or 0) + 1
+            entry["teacher"] = teacher or entry.get("teacher") or ""
+            entry["clean_name"] = clean_name or entry.get("clean_name") or cid
+            entry["term"] = term or entry.get("term") or ""
+            entry["raw_name"] = raw_name or entry.get("raw_name") or ""
+            entry["aliases"] = list(dict.fromkeys([*(entry.get("aliases") or []), *(aliases or [])]))
             entry["updated_at"] = round(time.time(), 1)
             doc["courses"][cid] = entry
             _atomic_write_json(self.courses_dir / safe_cid / "meta.json", entry)
             self._save_catalog(doc)
             self._prune_old_versions(ldir, safe_lkey, new_lfile, keep_prev=prev_lfile)
             return lec_meta
-
-    def resolve_course_pdf(self, course_id: str) -> tuple[Path | None, dict[str, Any] | None]:
-        doc, _ = self.load_catalog()
-        entry = doc["courses"].get(course_id)
-        if not entry or not entry.get("file"):
-            return None, None
-        p = self.courses_dir / str(entry["safe_id"]) / str(entry["file"])
-        return (p if p.is_file() else None), entry
 
     def resolve_lecture_pdf(self, course_id: str, lecture_key: str) -> tuple[Path | None, dict[str, Any] | None]:
         doc, _ = self.load_catalog()
@@ -509,13 +442,8 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
 
             m_course = re.match(r"^/api/v1/courses/([^/]+)/pdf$", path)
             if m_course:
-                cid = urllib.parse.unquote(m_course.group(1))
-                pdf_path, entry = store.resolve_course_pdf(cid)
-                if not pdf_path or not entry:
-                    self._send_json({"error": "未找到该课程的云端讲义 PDF"}, 404)
-                    return
-                dl_name = f"{entry.get('clean_name') or cid}.pdf"
-                self._send_pdf(pdf_path, str(entry["sha256"]), dl_name)
+                self.close_connection = True
+                self._send_json({"error": "已停用云端合订本，请按单讲访问"}, 410)
                 return
 
             m_lec = re.match(r"^/api/v1/courses/([^/]+)/lectures/([^/]+)$", path)
@@ -547,30 +475,8 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
 
             m_course = re.match(r"^/api/v1/courses/([^/]+)/pdf$", path)
             if m_course:
-                cid = urllib.parse.unquote(m_course.group(1))
-                aliases_raw = _decode_header_val(self.headers.get("X-Course-Aliases"))
-                aliases = [x.strip() for x in aliases_raw.split("|") if x.strip()] if aliases_raw else []
-                try:
-                    entry = store.publish_course_pdf(
-                        cid,
-                        self.rfile,
-                        clen,
-                        clean_name=_decode_header_val(self.headers.get("X-Course-Name")),
-                        raw_name=_decode_header_val(self.headers.get("X-Course-Raw-Name")),
-                        term=_decode_header_val(self.headers.get("X-Course-Term")),
-                        teacher=_decode_header_val(self.headers.get("X-Course-Teacher")),
-                        aliases=aliases,
-                        lecture_count=_parse_int_header(self.headers.get("X-Lecture-Count"), 0),
-                        page_count=_parse_int_header(self.headers.get("X-Page-Count"), 0),
-                        expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
-                    )
-                except OverflowError as exc:
-                    self._send_json({"error": str(exc)}, 413)
-                    return
-                except ValueError as exc:
-                    self._send_json({"error": str(exc)}, 400)
-                    return
-                self._send_json({"ok": True, "course": entry}, 200)
+                self.close_connection = True
+                self._send_json({"error": "已停用云端合订本，请按单讲访问"}, 410)
                 return
 
             m_lec = re.match(r"^/api/v1/courses/([^/]+)/lectures/([^/]+)$", path)
@@ -586,6 +492,9 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str):
                         title=_decode_header_val(self.headers.get("X-Lecture-Title")),
                         date=_decode_header_val(self.headers.get("X-Lecture-Date")),
                         video_id=_decode_header_val(self.headers.get("X-Video-Id")),
+                        teacher=_decode_header_val(self.headers.get("X-Course-Teacher")),
+                        raw_name=_decode_header_val(self.headers.get("X-Course-Raw-Name")),
+                        aliases=[v for v in _decode_header_val(self.headers.get("X-Course-Aliases")).split("|") if v],
                         clean_name=_decode_header_val(self.headers.get("X-Course-Name")),
                         term=_decode_header_val(self.headers.get("X-Course-Term")),
                         expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
