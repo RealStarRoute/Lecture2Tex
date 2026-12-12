@@ -77,6 +77,7 @@ for mod, hint in [
     ("numpy", "numpy"),
     ("sympy", "sympy"),
     ("ultralytics", "ultralytics"),          # YOLOE-26 黑板检测
+    ("clip", "https://codeload.github.com/ultralytics/CLIP/zip/7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40"),
     ("faster_whisper", "faster-whisper"),
     ("transformers", "transformers"),
     ("requests", "requests"),

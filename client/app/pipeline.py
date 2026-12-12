@@ -812,14 +812,15 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             # 后面紧接着用本地模型做总结：别让 run.sh 关掉 ⑥ 的 llama-server，省一次
             # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
             env["KEEP_LLM"] = "1"
+    use_wsl = windows and not use_win_native
     if cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY:
         cert = str(cfgmod.GATEWAY_CERT)
-        if windows and not use_win_native:
+        if use_wsl:
             cert = _wsl_path(cfgmod.GATEWAY_CERT, prefix)
         env["SSL_CERT_FILE"] = cert
         env["REQUESTS_CA_BUNDLE"] = cert
         env["NO_PROXY"] = ",".join(filter(None, [env.get("NO_PROXY"), "10.129.246.27"]))
-    if windows and not use_win_native:
+    if use_wsl:
         _wsl_environment(env)
     mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else ("通过 WSL 运行主流水线" if windows else "运行主流水线")
     on_log(mode_tag + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
@@ -881,7 +882,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             if cancel.wait(1.0):
                 if proc.poll() is None:
                     on_log("取消：通知流水线退出（会关掉它拉起的 llama-server）…")
-                    if windows and wsl_pid is None:
+                    if use_wsl and wsl_pid is None:
                         time.sleep(0.1)
                         continue
                     stop_group(signal.SIGINT)
@@ -902,7 +903,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         for raw in proc.stdout:
             # wsl.exe 的宿主错误可能使用 UTF-16，去掉空字符以识别错误码。
             line = _ANSI_RE.sub("", raw.replace("\0", "").rstrip("\n"))
-            if windows and "Wsl/Service/" in line:
+            if use_wsl and "Wsl/Service/" in line:
                 wsl_connection_lost = True
             if not line.strip():
                 continue
@@ -952,10 +953,10 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         raise PipelineError(f"讲义流水线被系统终止（SIGTERM），可从已完成阶段继续。日志：{work}/logs/")
     if rc in (-9, 137) or (windows and rc == 9):
         raise PipelineError(f"讲义流水线进程被强制停止（SIGKILL），请检查内存用量后重试。日志：{work}/logs/")
-    if windows and rc and (wsl_connection_lost or (rc == 1 and _wsl_unavailable(prefix))):
+    if use_wsl and rc and (wsl_connection_lost or (rc == 1 and _wsl_unavailable(prefix))):
         stage = f"（{last_stage}）" if last_stage else ""
         raise PipelineError(f"Windows 与 WSL 的连接中断{stage}。WSL 恢复后可重试原任务。")
-    if rc == 127 and windows and wsl_pid is None:
+    if rc == 127 and use_wsl and wsl_pid is None:
         raise PipelineError("WSL 无法启动讲义流水线，请确认发行版已安装 bash 和 util-linux，且能读取仓库、视频及输出目录")
     if rc != 0:
         stage = f"（{last_stage}）" if last_stage else ""
