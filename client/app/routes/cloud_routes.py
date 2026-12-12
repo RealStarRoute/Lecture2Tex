@@ -5,6 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
 import urllib.parse
 from pathlib import Path
 
@@ -33,16 +38,25 @@ def _receive_contribution(handler, course_id: str) -> None:
     data = handler.rfile.read(int(length))
     if len(data) != int(length) or not data.startswith(b"%PDF-"):
         return handler._json({"error": "PDF 文件不完整"}, 400)
-    try:
-        import pymupdf
-    except ImportError:
-        return handler._json({"error": "讲义发布服务未安装 PDF 组件"}, 503)
-    try:
-        with pymupdf.open(stream=data, filetype="pdf") as pdf:
-            if pdf.needs_pass or not pdf.page_count:
+    from app import gateway_security
+    subject = getattr(handler, "gateway_subject", "")
+    if not gateway_security.consume("all", "upload-bytes", len(data), 1024*1024*1024, 86400):
+        return handler._json({"error": "今日归档流量较多，请稍后重试"}, 429)
+    if shutil.disk_usage(tempfile.gettempdir()).free < 1024*1024*1024:
+        return handler._json({"error": "归档空间不足，请稍后重试"}, 503)
+    # 解析在受限子进程中进行，崩溃、超时不会拖垮 HTTP 工作线程。
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "lecture.pdf"
+        source.write_bytes(data)
+        try:
+            result = subprocess.run([sys.executable, str(Path(__file__).parents[1] / "pdf_inspect.py"), str(source)],
+                                    capture_output=True, timeout=22,
+                                    env={k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH") if k in os.environ})
+            if result.returncode or len(result.stdout) > 65536:
                 raise ValueError
-    except (pymupdf.FileDataError, ValueError):
-        return handler._json({"error": "无法读取成品 PDF"}, 400)
+            index = json.loads(result.stdout)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return handler._json({"error": "PDF 无法读取、过大或包含不支持的主动内容"}, 400)
 
     # 课程/实录 ID 由客户端使用已同步的教学网记录填写。Hub 提供原子去重。
     lecture_key = "video-" + hashlib.sha256(video_id.encode()).hexdigest()[:32]
@@ -50,13 +64,14 @@ def _receive_contribution(handler, course_id: str) -> None:
     headers = {key: urllib.parse.quote(urllib.parse.unquote(handler.headers.get(key, ""))[:240], safe="")
                for key in ("X-Lecture-Title", "X-Lecture-Date", "X-Course-Name", "X-Course-Term")}
     headers["X-Video-Id"] = video_id
+    headers["X-Contributor"] = subject
     headers["X-Skip-Existing-Video"] = "1"
     try:
         result = cloudmod._put_pdf(url, data, admin_token=token, extra_headers=headers, timeout=120)
         skipped = bool(result["lecture"].get("skipped_existing"))
         if not skipped or result["lecture"].get("sha256") == hashlib.sha256(data).hexdigest():
-            with pymupdf.open(stream=data, filetype="pdf") as pdf:
-                cloud_study.index_pdf(pdf, hashlib.sha256(data).hexdigest())
+            cloudmod._atomic_write_json(cloud_study._file(hashlib.sha256(data).hexdigest(), "pages"),
+                                         {"pages": index["pages"]})
         # 重试已落盘的单讲时也检查合订，修复上次发布后合订失败的情况。
         if handler.headers.get("X-Defer-Booklet") != "1":
             cloudmod._rebuild_booklet(endpoint, course_id, token, 120)

@@ -10,6 +10,7 @@ files = (
     "README.md", "SERVICE.md", "requirements.txt", "server.py", "worker.py", "config.example.json",
 )
 with ZipFile(target, "w", compression=ZIP_DEFLATED) as archive:
+    archive.write(client.parent / "gateway_access.py", "gateway_access.py")
     for name in files:
         archive.write(client / name, "client/" + name)
     for dirname in ("app", "web"):

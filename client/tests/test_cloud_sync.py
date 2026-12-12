@@ -87,6 +87,9 @@ class CloudSyncClientTest(unittest.TestCase):
                 headers = {
                            "Content-Type": "application/pdf", "X-Video-Id": video_id,
                            "X-Course-Name": quote("信息科学中的物理学（上）")}
+                from app import gateway_security
+                with patch.object(gateway_security.config, "db_dir", return_value=self.root / "security"):
+                    headers["X-L2T-Session"] = gateway_security._sign({"kind": "access", "sid": "student-test", "exp": __import__("time").time()+60})
                 if origin:
                     headers["Origin"] = origin
                 conn = http.client.HTTPConnection("127.0.0.1", public.server_port, timeout=10)
@@ -102,7 +105,9 @@ class CloudSyncClientTest(unittest.TestCase):
                 with patch.dict(os.environ, {"LECTURE_HOSTED_SERVICE": "1",
                                              "VIDSUM_PUBLIC_ORIGIN": "https://lectures.example.edu",
                                              "L2T_GENERATED_HUB_URL": self.base,
-                                             "L2T_GENERATED_HUB_TOKEN": "generated-test-token"}):
+                                             "L2T_GENERATED_HUB_TOKEN": "generated-test-token"}), patch.object(
+                        gateway.cfgmod, "db_dir", return_value=self.root / "security"), patch.object(
+                        gateway.cfgmod, "runtime_dir", return_value=self.root / "runtime"):
                     self.assertEqual(submit("first", first, origin="https://unrelated.example")[0], 403)
                     self.assertEqual(submit("first", b"%PDF-invalid")[0], 400)
                     self.assertEqual(submit("first", first), (200, {"ok": True, "skipped_existing": False}))
@@ -122,6 +127,9 @@ class CloudSyncClientTest(unittest.TestCase):
             self.assertEqual(course["booklet_version"], 2)
             first_saved = next(row for row in course["lectures"].values() if row["video_id"] == "first")
             self.assertEqual(first_saved["sha256"], hashlib.sha256(first).hexdigest())
+            candidates = list(self.hub_dir.rglob("candidates/*/*.pdf"))
+            self.assertEqual(len(candidates), 1)
+            self.assertEqual(candidates[0].with_suffix(".json").is_file(), True)
 
     def test_course_matching_priority_and_ambiguity(self):
         with patch.object(cloud_sync, "cache_root", return_value=self.cache_dir):

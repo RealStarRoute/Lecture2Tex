@@ -1,0 +1,229 @@
+"""网关鉴权、自动接入、配额和共享内容边界回归。所有数据放临时目录。"""
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from http.server import ThreadingHTTPServer
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+import gateway_access
+from app import cloud_study, cloud_sync, config, gateway_security as security
+from app.routes import model_gateway
+
+
+class GatewaySecurityTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = dict(LECTURE_HOSTED_SERVICE='1', L2T_GATEWAY_URL='',
+                        L2T_MODEL_BASE_URL='https://private.invalid/v1', L2T_MODEL_KEY='test-only-key',
+                        L2T_TEXT_MODEL='allowed', L2T_VISION_MODEL='vision', L2T_MODEL_DAILY_REQUESTS='100', L2T_IMAGE_DAILY_REQUESTS='100',
+                        LOCALAPPDATA=str(self.root))
+        for ctx in (patch.dict(os.environ, self.env),
+                    patch.object(config, 'db_dir', return_value=self.root/'db'),
+                    patch.object(config, 'runtime_dir', return_value=self.root/'runtime')):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        self.srv = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def request(self, method, path, body=None, token=None):
+        headers = {'Content-Type': 'application/json'}
+        if token:
+            headers['X-L2T-Session'] = token
+        data = json.dumps(body).encode() if body is not None else None
+        conn = http.client.HTTPConnection('127.0.0.1', self.srv.server_port, timeout=15)
+        try:
+            conn.request(method, path, data, headers)
+            response = conn.getresponse()
+            return response.status, json.load(response)
+        finally:
+            conn.close()
+
+    def token(self, sid='test'):
+        return security._sign(dict(kind='access', sid=sid, exp=time.time()+60))
+
+    def test_anonymous_and_forged_requests_cannot_write_or_bill(self):
+        with patch.object(model_gateway, 'upstream_open') as upstream:
+            for path in ('/api/model/v1/chat/completions', '/api/model/v1/images/generations',
+                         '/api/cloud/contributions/_101_1', '/api/cloud/contributions/_101_1/finish',
+                         '/api/cloud/study/'+'a'*64+'/distill'):
+                method = 'PUT' if path.endswith('_101_1') else 'POST'
+                for token in (None, self.token()+'bad'):
+                    self.assertEqual(self.request(method, path, {}, token)[0], 401, path)
+            upstream.assert_not_called()
+        self.assertEqual(self.request('PUT', '/api/cloud/study/'+'a'*64, {'alerts': []})[0], 410)
+
+    def test_enrollment_replay_expiry_refresh_and_revoke(self):
+        status, doc = self.request('GET', '/api/access/challenge')
+        self.assertEqual(status, 200)
+        prefix, proof = doc['challenge']+':', 0
+        while int.from_bytes(hashlib.sha256((prefix+str(proof)).encode()).digest(), 'big') >> (256-doc['bits']):
+            proof += 1
+        body = dict(challenge=doc['challenge'], proof=str(proof))
+        code, result = self.request('POST', '/api/access/enroll', body)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.request('POST', '/api/access/enroll', body)[0], 401)
+        sid = security.verify(result['access'], 'access')['sid']
+        code, renewed = self.request('POST', '/api/access/renew', {'refresh': result['refresh']})
+        self.assertEqual(code, 200)
+        self.assertEqual(security.verify(renewed['access'], 'access')['sid'], sid)
+        with security.database() as db:
+            db.execute('INSERT INTO revoked VALUES (?)', (sid,))
+            db.commit()
+        self.assertEqual(self.request('POST', '/api/access/renew', {'refresh': result['refresh']})[0], 401)
+        with self.assertRaises(ValueError):
+            security.verify(security._sign(dict(kind='access', sid='x', exp=0)), 'access')
+
+    def test_persistent_budget_and_parallel_admission(self):
+        self.assertTrue(security.consume('s', 'test', 2, 3))
+        self.assertFalse(security.consume('s', 'test', 2, 3))
+        self.assertTrue(security.consume('s', 'test', 1, 3))
+        self.assertFalse(security.consume('s', 'test', 1, 3))
+        self.assertFalse(security.consume('new', 'test', 4, 3))
+        self.assertTrue(security.consume('new', 'test', 3, 3))
+        class Handler:
+            headers = {'X-L2T-Session': self.token()}
+            def _json(h, body, code): h.status = code
+        h = Handler()
+        with security.admission(h, 'finish') as first:
+            self.assertTrue(first)
+            with security.admission(h, 'finish') as second:
+                self.assertFalse(second)
+                self.assertEqual(h.status, 429)
+        with security.admission(h, 'finish') as released:
+            self.assertTrue(released)
+
+    def test_zero_configuration_transport_and_models(self):
+        base = 'https://students.example'
+        self.addCleanup(gateway_access._CACHE.clear)
+        local = f'http://127.0.0.1:{self.srv.server_port}'
+        real = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        observed = []
+        class Transport:
+            def open(_, req, timeout):
+                observed.append((req.full_url, bool(req.get_header('X-l2t-session'))))
+                mapped = urllib.request.Request(req.full_url.replace(base, local), data=req.data,
+                           headers=dict(req.header_items()), method=req.get_method())
+                return real.open(mapped, timeout=timeout)
+        def upstream(req, timeout):
+            if req.full_url.endswith("/images/generations"):
+                return io.BytesIO(b'{"task_id":"image-test"}')
+            if "/images/tasks/" in req.full_url:
+                return io.BytesIO(b'{"status":"succeed","data":[{"url":"https://aitoken-image.qnaigc.com/test.png"}]}')
+            if req.full_url.endswith("/test.png"):
+                return io.BytesIO(b"\x89PNG\r\n\x1a\nimage-test")
+            self.assertEqual(req.get_header('Authorization'), 'Bearer test-only-key')
+            self.assertEqual(json.loads(req.data)['model'], 'vision' if b'image_url' in req.data else 'allowed')
+            return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+        with patch.dict(os.environ, L2T_GATEWAY_URL=base), patch.object(gateway_access, '_opener', return_value=Transport()), \
+             patch.object(model_gateway, 'upstream_open', side_effect=upstream):
+            for content in ('hello', [{'type':'image_url','image_url':{'url':'data:image/png;base64,AA=='}}]):
+                request = urllib.request.Request(base+'/api/model/v1/chat/completions',
+                          data=json.dumps({'messages':[{'role':'user','content':content}]}).encode(),
+                          headers={'Content-Type':'application/json'})
+                with gateway_access.open_request(request) as response:
+                    self.assertEqual(json.load(response)['choices'][0]['message']['content'], 'ok')
+            # OCR、互证、内容校验与图片 SDK 都走同一个自动连接通道。
+            import importlib.util
+            repo = Path(server.__file__).resolve().parent.parent
+            def load(name, relative):
+                source = repo / relative
+                sys.path.insert(0, str(source.parent))
+                spec = importlib.util.spec_from_file_location(name, source)
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[name] = module
+                spec.loader.exec_module(module)
+                return module
+            api = load("security_api_base", "steps/03_ocr/api_base.py")
+            sdk = api.APIClient({"base_url": base+"/api/model/v1", "api_key":"no-key", "endpoints":{},
+                                "max_retries":0, "timeout_s":15})
+            self.assertEqual(sdk._json("POST","/chat/completions",payload={
+                "messages":[{"role":"user","content":"hello"}]})["choices"][0]["message"]["content"],"ok")
+            refine = load("security_refine_llm", "steps/05_refine/llm.py")
+            with patch.dict(os.environ, REFINE_LLM_NO_CACHE="1", LECTURE_USAGE_SKIP_SQLITE="1"):
+                client = refine.LlmClient(refine.LlmConfig(base_url=base+"/api/model/v1", api_key="no-key"))
+                self.assertEqual(client.chat("system", "hello"), "ok")
+            pgl = load("security_pgl", "steps/06b_content_review/pgl_adapter.py")
+            callback = pgl.openai_complete(base+"/api/model/v1", "lecture", api_key="no-key", recorder=lambda **k:None)
+            self.assertEqual(callback([{"role":"user","content":"hello"}]), "ok")
+            image = load("security_image", "steps/04_pictures/image_api.py")
+            client = image.ImageAPIClient({"base_url":base+"/api/model/v1","api_key":"no-key","model":"lecture"})
+            import base64
+            payload = {"prompt":"redraw", "image":"data:image/png;base64,"+base64.b64encode(b"\x89PNG\r\n\x1a\nimage-test").decode()}
+            with patch.object(model_gateway.time, "sleep", lambda _:None):
+                code, raw = client._http_post("/images/generations",json.dumps(payload).encode(),"application/json")
+            self.assertEqual(code, 200, raw)
+            self.assertEqual(base64.b64decode(json.loads(raw)["data"][0]["b64_json"]),b"\x89PNG\r\n\x1a\nimage-test")
+        self.assertEqual(sum(url.endswith('/enroll') for url, _ in observed), 1)
+        self.assertTrue(all(auth for url, auth in observed if '/api/model/' in url))
+
+    def test_shared_alerts_are_model_generated_and_empty_cannot_claim(self):
+        digest = 'b'*64
+        path = '/api/cloud/study/'+digest+'/distill'
+        catalog = {'courses': {'c': {'lectures': {'l': {'sha256': digest}}}}}
+        reply = {'choices':[{'message':{'content':'[{"kind":"exam","time_sec":120,"text":"下周安排课堂考试"}]'}}]}
+        with patch.object(cloud_sync, 'fetch_catalog', return_value=catalog), \
+             patch.object(model_gateway, 'upstream_open', side_effect=lambda *a, **k: io.BytesIO(json.dumps(reply).encode())) as upstream:
+            code, _ = self.request('POST', path, {'snippets': []}, self.token())
+            self.assertEqual(code, 200)
+            self.assertFalse(cloud_study._file(digest, 'alerts').exists())
+            code, result = self.request('POST', path, {'snippets':[{'time_sec':120,'context':'下周有考试'}]}, self.token())
+            self.assertEqual(code, 200)
+            self.assertEqual(result['alerts'][0]['text'], '下周安排课堂考试')
+            self.assertEqual(self.request('POST', path, {'alerts': []}, self.token())[0], 400)
+            self.assertEqual(self.request('POST', path, {'snippets':[]}, self.token('other'))[1], result)
+            self.assertEqual(upstream.call_count, 1)
+        saved = json.loads(cloud_study._file(digest, 'alerts').read_text())
+        self.assertEqual(saved['source'], 'server-model')
+
+    def test_one_device_cannot_spend_entire_team_budget(self):
+        path = "/api/model/v1/chat/completions"
+        body = {"messages": [{"role": "user", "content": "hello"}]}
+        with patch.dict(os.environ, L2T_MODEL_DAILY_REQUESTS="4"), patch.object(
+                model_gateway, "upstream_open", side_effect=lambda *a, **k:
+                io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')) as upstream:
+            for _ in range(3):
+                self.assertEqual(self.request("POST", path, body, self.token("one"))[0], 200)
+            self.assertEqual(self.request("POST", path, body, self.token("one"))[0], 429)
+            self.assertEqual(self.request("POST", path, body, self.token("two"))[0], 200)
+            self.assertEqual(upstream.call_count, 4)
+
+    def test_pdf_parser_rejects_actions_but_accepts_page_destination(self):
+        import pymupdf
+        import subprocess
+        script = Path(server.__file__).parent / "app/pdf_inspect.py"
+        path = self.root / "lecture.pdf"
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((72,72), "Lecture [05:19]")
+            doc.xref_set_key(doc.pdf_catalog(), "OpenAction", f"[{page.xref} 0 R /Fit]")
+            doc.save(path)
+        safe = subprocess.run([sys.executable, str(script), str(path)], capture_output=True, timeout=25)
+        self.assertEqual(safe.returncode, 0, safe.stderr)
+        self.assertEqual(json.loads(safe.stdout)["pages"], [[1,319]])
+        with pymupdf.open(path) as doc:
+            doc.xref_set_key(doc.pdf_catalog(), "OpenAction", "<</S/JavaScript/JS(test)>>")
+            doc.save(self.root / "bad.pdf")
+        bad = subprocess.run([sys.executable, str(script), str(self.root/"bad.pdf")], capture_output=True, timeout=25)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_unverified_legacy_alerts_are_not_shared(self):
+        digest = 'c'*64
+        cloud_sync._atomic_write_json(cloud_study._file(digest, 'alerts'), {'alerts': [{'text':'fake'}]})
+        catalog = {'c': {'lectures': {'l': {'sha256': digest}}}}
+        self.assertNotIn('alerts', cloud_study.enrich_catalog(catalog)['c']['lectures']['l'])

@@ -17,6 +17,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from gateway_access import gateway_for, open_request as gateway_open
 from typing import Any
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -25,6 +27,8 @@ _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def _urlopen(req_or_url: Any, timeout: float):
     """本地回环地址绕过系统代理，避免开代理时 llama-server/本地测试返回 502。"""
     url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    if gateway_for(url):
+        return gateway_open(req_or_url, timeout=timeout)
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1"):
         return _DIRECT_OPENER.open(req_or_url, timeout=timeout)

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import base64
+import sys
 import json
 import os
 import threading
@@ -36,6 +37,8 @@ _COMMON = str(Path(__file__).resolve().parents[1] / "common")
 if _COMMON not in sys.path:
     sys.path.insert(0, _COMMON)
 import cv_image_io
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from gateway_access import gateway_for, open_request as gateway_open
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -329,7 +332,8 @@ class APIClient:
         for attempt in range(n_retry + 1):
             try:
                 req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
-                with opener(req, timeout=float(self.cfg["timeout_s"])) as resp:
+                request_open = gateway_open if gateway_for(url) else opener
+                with request_open(req, timeout=float(self.cfg["timeout_s"])) as resp:
                     return resp.getcode(), resp.read()
             except urllib.error.HTTPError as exc:
                 detail = exc.read()[:2000].decode("utf-8", "replace")

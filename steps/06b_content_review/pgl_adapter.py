@@ -9,6 +9,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from gateway_access import gateway_for, open_request as gateway_open
 
 from pgl_errors import CallFailure, ModelFormatError, OutputTruncated, Unavailable
 
@@ -134,6 +136,8 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                     _open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
                 else:
                     _open = urllib.request.urlopen
+                if gateway_for(url):
+                    _open = gateway_open
                 with _open(req, timeout=timeout) as resp:
                     raw = resp.read(4 << 20).decode("utf-8", "replace")
                 latency = int((time.monotonic() - t0) * 1000)

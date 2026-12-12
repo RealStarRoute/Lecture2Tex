@@ -188,6 +188,7 @@ class HubStore:
         term: str = "",
         expected_sha256: str = "",
         skip_existing_video: bool = False,
+        contributor: str = "",
     ) -> dict[str, Any]:
         cid = (course_id or "").strip()
         if not cid:
@@ -229,6 +230,19 @@ class HubStore:
                 for existing in lectures.values():
                     filename = str(existing.get("file") or "")
                     if existing.get("video_id") == video_id and filename and (ldir / filename).is_file():
+                        if existing.get("sha256") != sha256 and contributor:
+                            # 冲突版本保留供恢复，不覆盖同学已经在看的成品。
+                            candidates = ldir / "candidates" / hashlib.sha256(video_id.encode()).hexdigest()[:32]
+                            candidates.mkdir(parents=True, exist_ok=True)
+                            candidate = candidates / (sha256 + ".pdf")
+                            if not candidate.exists() and len(list(candidates.glob("*.pdf"))) < 8:
+                                os.replace(tmp_path, candidate)
+                                _atomic_write_json(candidate.with_suffix(".json"), {
+                                    "sha256": sha256, "contributor": contributor,
+                                    "video_id": video_id, "title": title, "date": date,
+                                    "created_at": time.time()})
+                            tmp_path.unlink(missing_ok=True)
+                            return {**existing, "skipped_existing": True, "candidate_saved": candidate.exists()}
                         tmp_path.unlink(missing_ok=True)
                         return {**existing, "skipped_existing": True}
                 # 自动上传不能因同一日期的目录名相同而覆盖另一段实录。
@@ -245,6 +259,7 @@ class HubStore:
                 "title": title or prev_lec.get("title") or safe_lkey,
                 "date": date or prev_lec.get("date") or "",
                 "video_id": video_id or prev_lec.get("video_id") or "",
+                "contributor": contributor or prev_lec.get("contributor") or "",
                 "version": new_lver,
                 "file": new_lfile,
                 "sha256": sha256,
@@ -566,6 +581,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                         clean_name=_decode_header_val(self.headers.get("X-Course-Name")),
                         term=_decode_header_val(self.headers.get("X-Course-Term")),
                         expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
+                        contributor=_decode_header_val(self.headers.get("X-Contributor")) if role == "generated" else "",
                         skip_existing_video=role == "generated" or self.headers.get("X-Skip-Existing-Video") == "1",
                     )
                 except OverflowError as exc:

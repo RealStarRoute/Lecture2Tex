@@ -1,6 +1,7 @@
 """托管入口仅转发本机讲义流水线的非流式文本与板书请求。"""
 import base64
 import json
+import math
 import urllib.parse
 import os
 import sqlite3
@@ -8,6 +9,12 @@ import time
 import urllib.request
 
 from app import config
+from app import gateway_security
+from gateway_access import NoRedirect
+
+
+def upstream_open(request, timeout):
+    return urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout)
 
 
 def reserve_request(limit, *, images=False):
@@ -64,17 +71,36 @@ def complete(handler):
     model = os.environ.get("L2T_VISION_MODEL" if vision else "L2T_TEXT_MODEL", "").strip()
     if not model:
         return handler._json({"error": "对应模型尚未配置"}, 503)
+    payload = {}
+    try:
+        for field, maximum in (("temperature", 2), ("top_p", 1)):
+            if field in body:
+                value = float(body[field])
+                if not math.isfinite(value) or not 0 <= value <= maximum:
+                    raise ValueError
+                payload[field] = value
+        if body.get("response_format", {}).get("type") == "json_object":
+            payload["response_format"] = {"type": "json_object"}
+    except (ValueError, TypeError, AttributeError):
+        return handler._json({"error": "模型参数无效"}, 400)
+    sid = getattr(handler, "gateway_subject", "")
+    if not gateway_security.consume(sid, "model-fair-daily", limit=max(1, limit*3//4), period=86400):
+        return handler._json({"error": "本设备今日生成量较多，已为其他同学保留额度"}, 429)
+    if not gateway_security.consume(sid, "model-tokens", budget, 24000000, 86400):
+        return handler._json({"error": "本设备今日生成量较多，请稍后重试"}, 429)
     if not reserve_request(limit):
         return handler._json({"error": "今日团队模型调用次数已用完"}, 429)
-    payload = {k: body[k] for k in ("temperature", "top_p", "response_format") if k in body}
     payload.update(model=model, messages=messages, max_tokens=budget, stream=False,
                    thinking={"type": "disabled"}, chat_template_kwargs={"enable_thinking": False})
     request = urllib.request.Request(endpoint + "/chat/completions", data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
     request.add_unredirected_header("Authorization", "Bearer " + key)
     try:
-        with urllib.request.urlopen(request, timeout=150) as response:
-            result = json.load(response)
+        with upstream_open(request, timeout=150) as response:
+            raw = response.read(16*1024*1024+1)
+            if len(raw) > 16*1024*1024:
+                raise ValueError
+            result = json.loads(raw)
         choice = result["choices"][0]
         content = choice["message"]["content"]
         usage = result.get("usage") or {}
@@ -111,13 +137,16 @@ def redraw(handler):
             raise ValueError
     except (ValueError, TypeError, AttributeError, KeyError):
         return handler._json({"error": "需要有效的 PNG 参考图及重绘说明"}, 400)
+    sid = getattr(handler, "gateway_subject", "")
+    if not gateway_security.consume(sid, "image-fair-daily", limit=max(1, limit*3//4), period=86400):
+        return handler._json({"error": "本设备今日重绘量较多，已为其他同学保留额度"}, 429)
     if not reserve_request(limit, images=True):
         return handler._json({"error": "今日重绘次数已用完"}, 429)
 
     def upstream(path, data=None):
         request = urllib.request.Request(endpoint + path, data=data, headers={"Content-Type": "application/json"})
         request.add_unredirected_header("Authorization", "Bearer " + key)
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with upstream_open(request, timeout=20) as response:
             return json.load(response)
 
     try:
@@ -135,7 +164,9 @@ def redraw(handler):
             target = urllib.parse.urlsplit(url)
             if target.scheme != "https" or target.hostname not in ("aitoken-result-cn.qnaigc.com", "aitoken-image.qnaigc.com"):
                 break
-            with urllib.request.urlopen(url, timeout=20) as response:
+            if target.port not in (None, 443) or target.username or target.password:
+                break
+            with upstream_open(urllib.request.Request(url), timeout=20) as response:
                 raw = response.read(16 * 1024 * 1024 + 1)
             if len(raw) > 16 * 1024 * 1024 or not raw.startswith((b"\x89PNG", b"\xff\xd8")):
                 break

@@ -651,7 +651,7 @@ def _wsl_environment(env: dict[str, str]) -> None:
              "LECTURE_API_JOB", "LECTURE_USAGE_DB",
              "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL",
-             "IMAGE_API_KEY", "IMAGE_API_BASE_URL", "IMAGE_API_MODEL")
+             "IMAGE_API_KEY", "IMAGE_API_BASE_URL", "IMAGE_API_MODEL", "L2T_GATEWAY_URL")
     entries = [entry for entry in env.get("WSLENV", "").split(":")
                if entry and entry.split("/")[0] not in names]
     entries.extend(name + "/u" for name in names if name in env)

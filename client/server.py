@@ -13,6 +13,7 @@ import mimetypes
 import os
 import re
 import socket
+import threading
 import sys
 import traceback
 import urllib.parse
@@ -718,6 +719,13 @@ class Handler(BaseHTTPRequestHandler):
         cfg = cfgmod.load()
 
         hosted = cfgmod.hosted_service()
+        if hosted and path.startswith("/api/access/"):
+            from app import gateway_security
+            return gateway_security.access(self, method, path)
+        if hosted and method in ("POST", "PUT"):
+            if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+                self.close_connection = True
+                return self._json({"error": "请求长度无效"}, 400)
         if hosted and path == "/healthz" and method == "GET":
             return self._json({"ok": True})
         local_client = (not hosted and os.environ.get("LECTURE_LOCAL_CLIENT") == "1"
@@ -726,17 +734,40 @@ class Handler(BaseHTTPRequestHandler):
         token = auth.token_from(self.headers.get("Cookie"))
         if hosted and method == "POST" and path == "/api/model/v1/chat/completions":
             from app.routes import model_gateway
-            return model_gateway.complete(self)
+            from app.gateway_security import admission
+            with admission(self, "model") as accepted:
+                if accepted:
+                    return model_gateway.complete(self)
+            return
         if hosted and method == "POST" and path == "/api/model/v1/images/generations":
             from app.routes import model_gateway
-            return model_gateway.redraw(self)
+            from app.gateway_security import admission
+            with admission(self, "image") as accepted:
+                if accepted:
+                    return model_gateway.redraw(self)
+            return
         if hosted and method == "PUT" and (study := re.fullmatch(r"/api/cloud/study/([0-9a-f]{64})", path)):
             from app import cloud_study
-            return cloud_study.receive_alerts(self, cfg, study[1])
+            # 旧版直接提交提醒已关闭，提醒必须由服务端提炼。
+            return self._json({"error": "请使用新版客户端提炼提醒"}, 410)
+        if hosted and method == "POST" and (study := re.fullmatch(r"/api/cloud/study/([0-9a-f]{64})/distill", path)):
+            from app import cloud_study
+            from app.gateway_security import admission
+            with admission(self, "study") as accepted:
+                if accepted:
+                    return cloud_study.distill_shared(self, cfg, study[1])
+            return
         public_read = method == "GET" and (path == "/api/cloud/catalog" or path.startswith("/api/cloud/pdf/"))
         contribution = method in ("PUT", "POST") and path.startswith("/api/cloud/contributions/")
         if hosted and (public_read or contribution):
             from app.routes import cloud_routes
+            if contribution:
+                from app.gateway_security import admission
+                kind = "finish" if path.endswith("/finish") else "upload"
+                with admission(self, kind) as accepted:
+                    if accepted:
+                        cloud_routes.dispatch(sys.modules[__name__], self, method, path, q, cfg, "", False)
+                return
             if cloud_routes.dispatch(sys.modules[__name__], self, method, path, q, cfg, "", False):
                 return
             return self._json({"error": "未知讲义接口"}, 404)
@@ -913,6 +944,29 @@ def _match_job(path: str):
 
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
     """浏览器关闭标签页时不要打印无意义的连接重置 traceback。"""
+
+    request_queue_size = 128
+    _connections = threading.BoundedSemaphore(128)
+
+    def process_request(self, request, client_address):
+        if not cfgmod.hosted_service():
+            return super().process_request(request, client_address)
+        if not self._connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            return super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        hosted = cfgmod.hosted_service()
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if hosted:
+                self._connections.release()
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]

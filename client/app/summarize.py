@@ -150,8 +150,14 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
             if local or _needs_direct(url):
                 req_kw["proxies"] = {"http": None, "https": None}
             from . import config as cfgmod
-            if url.startswith(cfgmod.STUDENT_GATEWAY + "/"):
-                req_kw["verify"] = str(cfgmod.GATEWAY_CERT)
+            from gateway_access import gateway_for, credentials
+            gateway = gateway_for(url)
+            if gateway:
+                if gateway == cfgmod.STUDENT_GATEWAY:
+                    req_kw["verify"] = str(cfgmod.GATEWAY_CERT)
+                headers["X-L2T-Session"] = credentials(gateway)
+                req_kw["allow_redirects"] = False
+                req_kw["proxies"] = {"http": None, "https": None}
             r = requests.post(url, **req_kw)
             latency_ms = int((time.monotonic() - t0) * 1000)
             if r.status_code in (429, 500, 502, 503, 504) and attempt < retries:
@@ -159,6 +165,9 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
                 last_status = r.status_code
                 last_err = RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
                 time.sleep(wait)
+                continue
+            if r.status_code == 401 and gateway and attempt < retries:
+                credentials(gateway, force=True)
                 continue
             if r.status_code == 401:
                 usagemod.record(

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+import time
 import tempfile
 import unittest
 from contextlib import closing
@@ -269,6 +270,9 @@ class QueueServerTest(unittest.TestCase):
     def _raw(self, path, body, headers, cookie=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         h = {"Cookie": cookie or self.cookie, **headers}
+        if os.environ.get("LECTURE_HOSTED_SERVICE") == "1" and path.startswith("/api/model/"):
+            from app import gateway_security
+            h["X-L2T-Session"] = gateway_security._sign({"kind": "access", "sid": "queue-test", "exp": time.time()+60})
         c.request("POST", path, body=body, headers=h)
         r = c.getresponse(); data = r.read(); c.close()
         return r.status, json.loads(data) if data else {}
@@ -276,6 +280,9 @@ class QueueServerTest(unittest.TestCase):
     def _req(self, method, path, body=None, cookie=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         headers = {"Cookie": cookie or self.cookie}
+        if os.environ.get("LECTURE_HOSTED_SERVICE") == "1" and path.startswith("/api/model/"):
+            from app import gateway_security
+            headers["X-L2T-Session"] = gateway_security._sign({"kind": "access", "sid": "queue-test", "exp": time.time()+60})
         if body is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(body).encode()
@@ -338,12 +345,12 @@ class QueueServerTest(unittest.TestCase):
         endpoint = "https://private.example/v1"
         env = {"LECTURE_HOSTED_SERVICE": "1", "L2T_MODEL_BASE_URL": endpoint,
                "L2T_MODEL_KEY": "test-only-secret", "L2T_TEXT_MODEL": "allowed",
-               "L2T_VISION_MODEL": "vision", "L2T_MODEL_DAILY_REQUESTS": "2"}
+               "L2T_VISION_MODEL": "vision", "L2T_MODEL_DAILY_REQUESTS": "3"}
         path = "/api/model/v1/chat/completions"
         body = {"model": "client-selected", "messages": [{"role": "user", "content": "hello"}]}
         with (mock.patch.dict(os.environ, env),
               mock.patch.object(model_gateway.config, "db_dir", return_value=Path(self.td.name)),
-              mock.patch.object(model_gateway.urllib.request, "urlopen") as upstream):
+              mock.patch.object(model_gateway, "upstream_open") as upstream):
             upstream.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
             code, out = self._req("POST", path, body)
             self.assertEqual(code, 200, out)

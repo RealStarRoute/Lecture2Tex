@@ -134,6 +134,9 @@ def _admin_auth_token(settings: dict[str, Any]) -> str:
 
 
 def _http_open(req: urllib.request.Request, timeout: int):
+    from gateway_access import gateway_for, open_request
+    if gateway_for(req.full_url):
+        return open_request(req, timeout)
     auth = req.headers.pop("Authorization", "")
     if auth:
         req.add_unredirected_header("Authorization", auth)

@@ -1398,7 +1398,7 @@ class SharedArgsParityTest(unittest.TestCase):
         )
         import subprocess
         out = subprocess.run([sys.executable, "-c",
-                              code % (str(CR.__file__).rsplit("/", 1)[0],
+                              code % (str(Path(CR.__file__).parent),
                                       list(args))],
                              capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stderr)

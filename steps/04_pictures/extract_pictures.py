@@ -16,6 +16,8 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from gateway_access import gateway_for, open_request as gateway_open
 from typing import Any, Iterable
 
 _COMMON = str(Path(__file__).resolve().parents[1] / "common")
@@ -426,7 +428,8 @@ def _vl_ask(image: np.ndarray, prompt: str, base: str, key: str, model: str,
             pass
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        request_open = gateway_open if gateway_for(req.full_url) else urllib.request.urlopen
+        with request_open(req, timeout=timeout) as resp:
             doc = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         _rec_vl({}, status="error", http_status=getattr(exc, "code", None), error=str(exc)[:300])

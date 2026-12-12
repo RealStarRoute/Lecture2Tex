@@ -25,6 +25,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from gateway_access import gateway_for, open_request as gateway_open
 from typing import Any
 
 _COMMON = str(Path(__file__).resolve().parents[1] / "common")
@@ -323,7 +325,8 @@ class ImageAPIClient:
         for attempt in range(self.max_retries):
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                request_open = gateway_open if gateway_for(url) else urllib.request.urlopen
+                with request_open(req, timeout=self.timeout) as resp:
                     return int(resp.status), resp.read()
             except urllib.error.HTTPError as exc:
                 raw = exc.read()
