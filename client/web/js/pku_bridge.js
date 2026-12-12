@@ -1139,13 +1139,13 @@
       const cap = panelState.capturingIds.has(v.video_id);
       let busy = false;
       let progHtml = '';
-      let badgeText = busy ? '处理中' : '未生成讲义';
+      let badgeText = v.reuse_video ? '已下载视频' : '未生成讲义';
       let badgeCls = busy ? 'busy' : '';
       if (cap) {
         busy = true;
-        badgeText = '解析中';
+        badgeText = v.reuse_video ? '正在入队' : '解析中';
         badgeCls = 'busy';
-        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:12%"></i></div><div class="l2t-progmeta"><span>正在解析教学网视频流与解密密钥…</span><span>解析中</span></div></div>`;
+        progHtml = v.reuse_video ? '' : `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:12%"></i></div><div class="l2t-progmeta"><span>正在解析教学网视频流与解密密钥…</span><span>解析中</span></div></div>`;
       } else if (dl && dl.status === 'downloading') {
         busy = true;
         badgeText = '下载中';
@@ -1187,12 +1187,6 @@
           </div>
           <div class="l2t-lec-btns">
             <a class="l2t-btn primary" href="${LOCAL_BASE}${esc(cl.pdf_url)}" target="_blank" title="从云主机同步并打开本讲讲义 PDF（v${cl.version || 1}）">☁️ 打开云端讲义</a>
-            <button type="button" class="l2t-btn"
-              data-gen-vid="${esc(v.video_id)}" data-gen-title="${esc(v.title)}"
-              data-gen-date="${esc(v.date)}" data-gen-teacher="${esc(v.teacher)}"
-              data-gen-play="${esc(v.play_url)}">
-              🎬 本地生成
-            </button>
             ${v.play_url ? `<a class="l2t-btn" href="${esc(v.play_url)}">▶ 观看原视频</a>` : ''}
           </div>
         </article>`;
@@ -1207,10 +1201,11 @@
         </div>
         <div class="l2t-lec-btns">
           <button type="button" class="l2t-btn primary" ${busy ? 'disabled' : ''}
+            data-reuse-video="${v.reuse_video ? '1' : '0'}"
             data-gen-vid="${esc(v.video_id)}" data-gen-title="${esc(v.title)}"
             data-gen-date="${esc(v.date)}" data-gen-teacher="${esc(v.teacher)}"
             data-gen-play="${esc(v.play_url)}">
-            ${busy ? '⏳ 处理中…' : '🎬 一键生成讲义 PDF'}
+            ${busy ? '⏳ 处理中…' : v.reuse_video ? '使用已下载视频生成讲义' : '🎬 一键生成讲义 PDF'}
           </button>
           ${v.play_url ? `<a class="l2t-btn" href="${esc(v.play_url)}">▶ 观看原视频</a>` : ''}
         </div>
@@ -1242,7 +1237,7 @@
         : (cn.match_status === 'ambiguous' && (cn.candidates || []).length
           ? `<button type="button" class="l2t-btn" data-cloud-choose="1">☁️ ${cn.reason === 'different_teacher' ? '其他班云端讲义' : '选择匹配的云端课程'} (${cn.candidates.length})</button>`
           : '');
-      const cloudPubHtml = (chub.can_publish && st.generated_count > 0)
+      const cloudPubHtml = (chub.can_publish && chub.publishable_count > 0)
         ? `<button type="button" class="l2t-btn" data-cloud-publish="${esc(cid)}" data-cloud-local="${esc(view.local_course || view.clean_name || '')}" data-cloud-name="${esc(view.clean_name || view.local_course || '')}" data-cloud-raw="${esc(view.raw_name || '')}" data-cloud-term="${esc(view.term || '')}" data-cloud-teacher="${esc(view.teacher || '')}">☁️ 合订并发布到云端</button>`
         : '';
 
@@ -1387,7 +1382,8 @@
           });
           if (res && res.ok) {
             const ver = res.course?.version || 1;
-            showToast(`已发布到云主机（v${ver}，共 ${res.total_lectures || 0} 讲）`);
+            const skipped = res.skipped_lectures ? `，跳过 ${res.skipped_lectures} 份未确认绑定的讲义` : '';
+            showToast(`已发布到云主机（v${ver}，共 ${res.total_lectures || 0} 讲${skipped}）`);
             await refreshPanel();
           } else {
             showToast('发布失败：' + (res?.error || '未知错误'));
@@ -1633,6 +1629,7 @@
         try {
           // 直接把 playVideo.action 交给隐藏 WebView2 窗口（原生跟随 302 跳转并带完整登录态，不走易被 CORS 拦的 fetch）
           const res = await api.pku_capture_stream(playUrl, {
+            reuse_video: gen.dataset.reuseVideo === '1',
             pku_course_id: cid,
             video_id: vid,
             title: gen.dataset.genTitle || '',
@@ -1642,7 +1639,7 @@
           });
           panelState.capturingIds.delete(vid);
           if (res && res.ok) showToast(res.msg || '已开始后台下载并生成讲义 PDF');
-          else showToast('解析视频流失败：' + ((res && res.error) || '请先点击一次「观看原视频」'));
+          else showToast((res && res.error) || '请先点击一次「观看原视频」');
         } catch (err) {
           panelState.capturingIds.delete(vid);
           showToast('解析视频流失败：' + err.message);

@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -24,7 +24,7 @@ import server  # noqa: E402
 import worker  # noqa: E402
 from app import config as cfgmod  # noqa: E402
 from app import pipeline, pku_downloader, pku_sync, store, vault  # noqa: E402
-from app.routes import pku_routes  # noqa: E402
+from app.routes import jobs_routes, pku_routes, system_routes  # noqa: E402
 
 
 class PkuIntegrationTest(unittest.TestCase):
@@ -48,6 +48,125 @@ class PkuIntegrationTest(unittest.TestCase):
     def tearDown(self):
         self._p_root.stop()
         self.tmp.cleanup()
+
+    def test_cloud_lecture_blocks_generation_before_download(self):
+        cloud = pku_sync.cloud_sync
+        cid = "_100708_1"
+        cfg = {"cloud_hub": {"enabled": True, "base_url": "https://example.invalid"}}
+        record = {"clean_name": "数学分析", "videos": [
+            {"video_id": "v_001", "title": "第一讲", "date": "2026-12-07"},
+            {"video_id": "v_002", "title": "第二讲", "date": "2026-12-07"},
+        ]}
+        course = {"pku_course_id": cid, "file": "book.pdf",
+                  "lectures": {"1": {"video_id": "v_001", "title": "第一讲", "date": "2026-12-07"}}}
+        catalog = {"courses": {cid: course}, "online": False}
+        handler = Mock()
+        body = {"pku_course_id": cid, "video_id": "v_001", "stream_url": "test"}
+        handler._body.return_value = body
+        with (
+            patch.object(pku_sync, "load_course_record", return_value=record),
+            patch.object(cloud, "cache_root", return_value=self.root / "cache"),
+            patch.object(cloud, "fetch_catalog", return_value=catalog) as fetch,
+            patch.object(pipeline, "available", return_value=(False, "pipeline")) as available,
+            patch.object(pku_downloader, "start_stream_download_and_enqueue") as download,
+        ):
+            def submit():
+                pku_routes.dispatch(None, handler, "POST", "/api/pku/generate", {}, cfg, "tester", True)
+                return handler._json.call_args.args[1]
+
+            self.assertEqual(submit(), 409)
+            fetch.assert_called_once_with(cfg, force=True)
+            available.assert_not_called()
+            download.assert_not_called()
+            body["video_id"] = "v_002"
+            self.assertEqual(submit(), 400)
+            available.assert_called_once()
+            course["lectures"] = {"2026-12-07": {"title": "单讲"}}
+            self.assertEqual(submit(), 400)
+            course["lectures"]["2026-12-07"]["title"] = "第二讲"
+            self.assertEqual(submit(), 409)
+            course["lectures"] = {}
+            self.assertFalse(pku_sync.has_cloud_lecture(cfg, cid, "v_001", body))
+            self.assertFalse(pku_sync.has_cloud_lecture({}, cid, "v_001", body))
+
+    def _recordings(self, cid="classA"):
+        pku_sync.save_course_record({"pku_course_id": cid, "clean_name": "高等代数", "videos": [
+            {"video_id": key, "title": "2026-12-07第" + period + "节",
+             "teacher": "李老师", "date": "2026-12-07"}
+            for key, period in [("a", "1-2"), ("b", "3-4")]]})
+        return "高等代数-李老师"
+
+    def test_import_period_and_reuse(self):
+        course = self._recordings()
+        srv = Mock(cfgmod=cfgmod)
+        name = "高等代数 - 2026-12-07第3至4节 - 李老师.mp4"
+        path, info = system_routes._course_allocator(srv, course)(name)
+        path.write_bytes(b"x" * 2048)
+        system_routes._finish_upload(srv, dict(info, path=str(path), orig_name=name))
+        self.assertEqual(pku_sync._read_meta(path.parent)["video_id"], "b")
+        self.assertEqual(pku_downloader._allocate_lecture_dir(course, "b", course_id="classA")[0], path.parent)
+        for cid, vid in [("classA", "a"), ("classB", "b")]:
+            other, _ = pku_downloader._allocate_lecture_dir(
+                course, vid, course_id=cid, title="2026-12-07第3-4节", date="2026-12-07")
+            self.assertNotEqual(other, path.parent)
+        with patch.object(pku_sync.cloud_sync, "cloud_settings", return_value={"enabled": False}):
+            cards = pku_sync.build_course_view("classA")["videos"]
+        self.assertIsNone(cards[0]["local_lecture"])
+        self.assertIsNotNone(cards[1]["local_lecture"])
+        self.assertTrue(cards[1]["reuse_video"])
+        enqueue = Mock(return_value="reuse-job")
+        for _ in range(2):
+            state = pku_downloader.enqueue_bound_video("classA", "b", enqueue)
+            self.assertEqual(state["job_id"], "reuse-job")
+        enqueue.assert_called_once()
+        self.assertEqual(cfgmod.project_path(enqueue.call_args.kwargs["media_path"]), path)
+        with self.assertRaises(ValueError):
+            pku_downloader.enqueue_bound_video("classA", "a", enqueue)
+        self.assertFalse(pku_sync.import_matches(course, name.replace("李老师", "赵老师")))
+        self.assertFalse(pku_sync.import_matches(course, name.replace("3至4", "7至8")))
+        self._recordings("classB")
+        self.assertEqual(len(pku_sync.import_matches(course, name)), 2)
+
+    def test_confirm_import_then_guard_cloud(self):
+        course = self._recordings()
+        srv = Mock(cfgmod=cfgmod)
+        srv._queue_enabled.return_value = False
+        name = "高等代数 - 2026-12-07 - 李老师.mp4"
+        path, info = system_routes._course_allocator(srv, course)(name)
+        path.write_bytes(b"x" * 2048)
+        system_routes._finish_upload(srv, dict(info, path=str(path), orig_name=name))
+        body = {"path": str(path), "mode": "notes", "backend": "api"}
+        handler = Mock()
+        handler._body.return_value = body
+        def submit():
+            jobs_routes.dispatch(srv, handler, "POST", "/api/jobs", {}, {}, "tester", True)
+            return handler._json.call_args.args
+        with patch.object(pipeline, "available", return_value=(True, "")):
+            response, status = submit()
+            self.assertEqual(status, 409)
+            self.assertEqual(len(response["pku_choices"]), 2)
+            body["pku_selection"] = ["classA", "wrong"]
+            self.assertEqual(submit()[1], 409)
+            srv.MGR.create.assert_not_called()
+            body["pku_selection"] = ["classA", "b"]
+            self.assertIn("job", submit()[0])
+            self.assertEqual(pku_sync._read_meta(path.parent)["video_id"], "b")
+            body.pop("pku_selection")
+            with patch.object(pku_sync, "has_cloud_lecture", return_value=True):
+                self.assertEqual(submit()[1], 409)
+            srv.MGR.create.assert_called_once()
+        pku_sync.merge_course_payload("classA", {"videos": [
+            {"video_id": "new", "title": "2026-12-07第3-4节", "date": "2026-12-07"}]})
+        self.assertFalse(pku_sync.load_course_record("classA")["videos"][0]["vault_lecture_id"])
+
+    def test_upload_date_is_not_recording_date(self):
+        course = self._recordings()
+        folder = self.root / course / "2026-12-07"
+        folder.mkdir(parents=True)
+        pku_sync.remember_source(folder, "unknown.mp4")
+        self.assertEqual(pku_sync.import_matches(course, "2026-12-07.mp4", folder), [])
+        (folder / "clip.part.mp4").write_bytes(b"partial")
+        self.assertIsNone(vault._find_video(folder))
 
     def test_clean_course_name_strips_term(self):
         self.assertEqual(pku_sync.clean_course_name("数学分析 (I) (26-27学年第1学期)"), "数学分析 (I)")

@@ -18,29 +18,15 @@ def _course_allocator(srv, raw_course: str):
         vaultmod.sanitize_course_name(raw_course)
 
     def _alloc(orig_name: str):
-        inferred = syncmod.infer_course_from_text(orig_name)
         target_course = raw_course
         if target_course == "__auto__":
+            inferred = syncmod.infer_course_from_text(orig_name)
             if inferred and inferred.get("course"):
                 target_course = inferred["course"]
             else:
                 raise ValueError(f"无法从文件名「{orig_name}」自动识别课程，请先选择或输入课程名")
         ldir, cname, tag = vaultmod.allocate_lecture_dir(target_course, source_name=orig_name)
-        # 若文件名符合教学网回放格式（含标题/日期/教师），补写轻量 pku_meta.json 便于与教学网实录精准对齐
-        if inferred and (inferred.get("lecture_title") or inferred.get("teacher") or inferred.get("date")):
-            meta_p = ldir / "pku_meta.json"
-            if not meta_p.is_file():
-                try:
-                    meta_p.write_text(json.dumps({
-                        "pku_course_id": inferred.get("pku_course_id") or "",
-                        "title": inferred.get("lecture_title") or "",
-                        "date": inferred.get("date") or "",
-                        "lecture_date": inferred.get("date") or "",
-                        "teacher": inferred.get("teacher") or "",
-                        "source_filename": orig_name,
-                    }, ensure_ascii=False, indent=2), encoding="utf-8")
-                except OSError:
-                    pass
+        # 原文件名保留到上传完成，不能把系统分配的目录日期误当作上课日期。
         ext = Path(orig_name).suffix.lower() or ".mp4"
         return ldir / f"{tag}{ext}", {
             "course": cname,
@@ -50,6 +36,21 @@ def _course_allocator(srv, raw_course: str):
         }
 
     return _alloc
+
+
+def _finish_upload(srv, info: dict) -> None:
+    """只有完整文件保存成功后才把唯一匹配的实录写入索引。"""
+    if not info.get("path"):
+        return
+    path = Path(info["path"])
+    if info.get("course") and info.get("lecture_tag"):
+        from app import pku_sync
+        original = info.get("orig_name") or path.name
+        pku_sync.remember_source(path.parent, original)
+        matches = pku_sync.import_matches(info["course"], original, path.parent)
+        if len(matches) == 1:
+            pku_sync.persist_import(path.parent, matches[0])
+    info["path"] = srv.cfgmod.project_reference(path)
 
 
 def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
@@ -126,8 +127,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 srv.cfgmod.upload_max_bytes(cfg), username,
                 final_allocator=allocator,
             )
-            if info.get("path"):
-                info["path"] = srv.cfgmod.project_reference(info["path"])
+            _finish_upload(srv, info)
             handler._json(info)
         except ValueError as e:
             handler.close_connection = True
@@ -151,8 +151,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 srv.cfgmod.upload_max_bytes(cfg),
                 final_allocator=allocator,
             )
-            if info.get("path"):
-                info["path"] = srv.cfgmod.project_reference(info["path"])
+            _finish_upload(srv, info)
             handler._json(info)
         except ValueError as e:
             handler.close_connection = True

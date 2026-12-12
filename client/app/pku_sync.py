@@ -430,8 +430,6 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
     if isinstance(payload.get("videos"), list):
         old_list = rec.get("videos") or []
         old_by_key = {_video_key(v): v for v in old_list}
-        old_by_title = {str(v.get("title") or "").strip(): v for v in old_list if str(v.get("title") or "").strip()}
-        old_by_date = {str(v.get("date") or "").strip(): v for v in old_list if str(v.get("date") or "").strip()}
         merged_videos: list[dict[str, Any]] = []
         seen: set[str] = set()
         for raw_v in payload["videos"]:
@@ -443,12 +441,7 @@ def merge_course_payload(pku_course_id: str, payload: dict[str, Any]) -> dict[st
             seen.add(vk)
             raw_title = str(raw_v.get("title") or "").strip()
             raw_date = str(raw_v.get("date") or "").strip()
-            prev = (
-                old_by_key.get(vk)
-                or (old_by_title.get(raw_title) if raw_title else None)
-                or (old_by_date.get(raw_date) if raw_date else None)
-                or {}
-            )
+            prev = old_by_key.get(vk) or {}
             merged_videos.append({
                 "video_id": vk,
                 "title": raw_title or str(prev.get("title") or "").strip(),
@@ -489,40 +482,160 @@ def bind_video_to_lecture(
         save_course_record(rec)
 
 
-def _scan_local_pku_bindings(
-    course_name: str,
-    local_lecs: list[dict[str, Any]] | None = None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """扫描本地 data/<课程名>/*/pku_meta.json 及日期目录名，建立 (by_vid, by_title, by_date) 稳定映射。"""
-    by_vid: dict[str, dict[str, Any]] = {}
-    by_title: dict[str, dict[str, Any]] = {}
-    by_date: dict[str, dict[str, Any]] = {}
-    lecs = local_lecs if local_lecs is not None else vault.list_lectures(course_name=course_name)
-    for lec in lecs:
-        ldir = vault.resolve_lecture_dir(lec["id"])
-        if ldir is None:
+def _period(text: str) -> tuple[int, int] | None:
+    m = re.search(r"第\s*(\d+)\s*(?:[-~至—–－]\s*(\d+))?\s*节", text)
+    return (int(m[1]), int(m[2] or m[1])) if m else None
+
+
+def _lecture_date(item: dict) -> str:
+    for key in ("lecture_date", "date", "lecture_key", "title"):
+        date = vault.extract_date_from_name(str(item.get(key) or ""))
+        if date:
+            return date
+    return ""
+
+
+def _candidates(source: dict, videos: list) -> list:
+    """只有日期或完整标题吻合才考虑绑定。已知的节次、教师冲突不能降级匹配。"""
+    title = str(source.get("title") or "").strip()
+    date = _lecture_date(source)
+    period = _period(title)
+    teacher = clean_teacher_name(source.get("teacher") or "")
+    hits = []
+    for v in videos:
+        vt = str(v.get("title") or "").strip()
+        vd = _lecture_date(v)
+        vp = _period(vt)
+        teacher_v = clean_teacher_name(v.get("teacher") or "")
+        if teacher and teacher_v and teacher != teacher_v:
             continue
-        dir_date = vault.extract_date_from_name(ldir.name)
-        if dir_date and dir_date not in by_date:
-            by_date[dir_date] = lec
-        meta_p = ldir / "pku_meta.json"
-        if meta_p.is_file():
-            try:
-                m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
-                vid = str(m.get("video_id") or "").strip()
-                if vid:
-                    by_vid[vid] = lec
-                title = str(m.get("title") or "").strip()
-                if title and title not in by_title:
-                    by_title[title] = lec
-                mdate = vault.extract_date_from_name(
-                    str(m.get("lecture_date") or m.get("date") or m.get("title") or "")
-                )
-                if mdate and mdate not in by_date:
-                    by_date[mdate] = lec
-            except Exception:
-                pass
-    return by_vid, by_title, by_date
+        if period and vp and period != vp:
+            continue
+        if date and vd:
+            if date != vd:
+                continue
+        elif not title or title != vt:
+            continue
+        hits.append((bool(period and vp), bool(title and title == vt), v))
+    best = max((h[:2] for h in hits), default=None)
+    return [v for a, b, v in hits if (a, b) == best]
+
+
+def _read_meta(folder: Path) -> dict:
+    path = folder / "pku_meta.json"
+    if not path.is_file():
+        return {}
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError("讲次元数据格式错误")
+    return meta
+
+
+def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
+    exact, inferred = {}, {}
+    for lec in lectures:
+        folder = vault.resolve_lecture_dir(lec["id"])
+        if folder is None:
+            continue
+        try:
+            meta = _read_meta(folder)
+        except (OSError, ValueError):
+            continue
+        if meta.get("pku_course_id") and meta["pku_course_id"] != cid:
+            continue
+        if meta.get("video_id"):
+            lec["bound_video_id"] = meta["video_id"]
+            exact[meta["video_id"]] = lec
+            continue
+        linked = [v for v in videos if v.get("vault_lecture_id") == lec["id"]]
+        if len(linked) == 1:
+            exact[_video_key(linked[0])] = lec
+            continue
+        meta.setdefault("title", lec.get("title"))
+        if not _lecture_date(meta) and not meta.get("source_filename"):
+            meta["date"] = folder.name
+        choices = _candidates(meta, videos)
+        if len(choices) == 1:
+            inferred.setdefault(_video_key(choices[0]), []).append(lec)
+    return {**{k: group[0] for k, group in inferred.items() if len(group) == 1}, **exact}
+
+
+def remember_source(folder: Path, original: str) -> None:
+    path = folder / "pku_meta.json"
+    if path.exists():
+        return
+    parsed = parse_media_filename(original)
+    cloud_sync._atomic_write_json(path, {
+        "source_filename": original, "title": parsed.get("lecture_title") or Path(original).stem,
+        "teacher": parsed.get("teacher") or "", "date": parsed.get("date") or "",
+    })
+
+
+def import_matches(course: str, filename: str, folder: Path | None = None) -> list[dict]:
+    """从同步索引查找本地文件对应的实录，保留所有同名班级供确认。"""
+    meta = _read_meta(folder) if folder else {}
+    if meta.get("video_id") and meta.get("pku_course_id"):
+        return [meta]
+    parsed = parse_media_filename(meta.get("source_filename") or filename)
+    source = {"title": parsed.get("lecture_title") or meta.get("title") or Path(meta.get("source_filename") or filename).stem,
+              "date": parsed.get("date") or meta.get("date"),
+              "teacher": parsed.get("teacher") or meta.get("teacher")}
+    if not _lecture_date(source) and folder and not meta.get("source_filename"):
+        source["date"] = folder.name
+    if not course or not _lecture_date(source):
+        return []
+    results = []
+    for cid, entry in (load_index().get("courses") or {}).items():
+        if course not in (entry.get("local_course"), entry.get("clean_name")):
+            continue
+        teacher = clean_teacher_name(entry.get("teacher") or "")
+        if teacher and source["teacher"] and teacher != clean_teacher_name(source["teacher"]):
+            continue
+        rec = load_course_record(cid)
+        for v in _candidates(source, rec.get("videos") or []):
+            results.append({"pku_course_id": cid, "video_id": _video_key(v),
+                            "title": v.get("title") or source["title"],
+                            "date": v.get("date") or source["date"],
+                            "teacher": v.get("teacher") or teacher, "term": rec.get("term") or ""})
+    return results
+
+
+def persist_import(folder: Path, match: dict) -> None:
+    meta = _read_meta(folder)
+    if meta.get("video_id"):
+        return
+    meta.update(match)
+    meta["lecture_date"] = _lecture_date(match)
+    cloud_sync._atomic_write_json(folder / "pku_meta.json", meta)
+    bind_video_to_lecture(match["pku_course_id"], match["video_id"], f"{folder.parent.name}__{folder.name}")
+
+
+def publishable_lectures(cid: str, rec: dict, lectures: list) -> dict[str, str]:
+    """仅接受同课程的已绑定实录。日期、标题推测结果不作为发布凭据。"""
+    if not cid or rec.get("pku_course_id") != cid:
+        return {}
+    videos = {str(v["video_id"]): v for v in rec.get("videos") or []
+              if isinstance(v, dict) and v.get("video_id")}
+    matches = {}
+    for lec in lectures:
+        if not lec.get("has_pdf"):
+            continue
+        lid = lec["id"]
+        folder = vault.resolve_lecture_dir(lid)
+        if not folder:
+            continue
+        try:
+            meta = _read_meta(folder)
+        except (OSError, ValueError):
+            continue
+        vid = str(meta.get("video_id") or "").strip()
+        if meta.get("pku_course_id") != cid or vid not in videos:
+            continue
+        linked = videos[vid].get("vault_lecture_id")
+        if linked and linked != lid:
+            continue
+        matches.setdefault(vid, []).append(lid)
+    return {ids[0]: vid for vid, ids in matches.items() if len(ids) == 1}
 
 
 def _video_sort_key(v: dict[str, Any], orig_idx: int) -> tuple[int, str, int]:
@@ -534,6 +647,46 @@ def _video_sort_key(v: dict[str, Any], orig_idx: int) -> tuple[int, str, int]:
     if extracted:
         return (1, extracted, -orig_idx)
     return (0, str(v.get("title") or ""), -orig_idx)
+
+
+def _match_cloud_lecture(video: dict, lectures: list, videos: dict) -> dict | None:
+    """实录卡片和生成入口共用同一套单讲匹配规则。"""
+    vid = str(video.get("video_id") or "").strip()
+    candidates = [lec for lec in lectures if isinstance(lec, dict) and lec.get("pdf_url")]
+    if vid:
+        for lec in candidates:
+            if str(lec.get("video_id") or "").strip() == vid:
+                return lec
+    # 同日可能有多节课。已明确属于另一段实录的 PDF 不参与日期、标题兜底。
+    candidates = [lec for lec in candidates if str(lec.get("video_id") or "").strip() not in videos]
+    matches = _candidates(video, candidates)
+    if len(matches) != 1:
+        return None
+    if vid in videos:
+        reverse = _candidates(matches[0], list(videos.values()))
+        if len(reverse) != 1 or _video_key(reverse[0]) != vid:
+            return None
+    return matches[0]
+
+
+def has_cloud_lecture(cfg: dict, cid: str, vid: str, meta: dict) -> bool:
+    """提交前刷新目录，离线时 fetch_catalog 会返回本机缓存。"""
+    if not cloud_sync.cloud_settings(cfg)["enabled"]:
+        return False
+    rec = load_course_record(cid)
+    videos = {_video_key(v): v for v in rec.get("videos") or []}
+    video = videos.get(vid, {})
+    catalog = cloud_sync.fetch_catalog(cfg, force=True)
+    course = cloud_sync.match_course(
+        cid, rec.get("clean_name") or clean_course_name(rec.get("raw_name") or cid),
+        catalog.get("courses") or {}, term=str(rec.get("term") or ""),
+        teacher=extract_course_teacher(rec) or str(meta.get("teacher") or ""),
+    )
+    return bool(course.get("available") and _match_cloud_lecture({
+        "video_id": vid,
+        "date": video.get("date") or meta.get("date"),
+        "title": video.get("title") or meta.get("title"),
+    }, course.get("lectures") or [], videos))
 
 
 def build_course_view(
@@ -548,8 +701,7 @@ def build_course_view(
     base_clean = rec.get("clean_name") or clean_course_name(rec.get("raw_name") or pku_course_id)
     local_course = format_local_course_name(base_clean, teacher)
     local_lecs = vault.list_lectures(course_name=local_course)
-    local_by_id = {x["id"]: x for x in local_lecs}
-    by_vid, by_title, by_date = _scan_local_pku_bindings(local_course, local_lecs)
+    by_vid = _scan_local_pku_bindings(pku_course_id, rec.get("videos") or [], local_lecs)
 
     jobs_map = jobs_by_id or {}
     dl_map = downloads_by_key or {}
@@ -567,21 +719,7 @@ def build_course_view(
     for _, v in indexed_videos:
         vk = _video_key(v)
         v_title = str(v.get("title") or "").strip()
-        v_date = vault.extract_date_from_name(str(v.get("date") or v_title))
-        lec = by_vid.get(vk) or local_by_id.get(v.get("vault_lecture_id") or "")
-        if lec is None and v_title:
-            cand = by_title.get(v_title)
-            if cand is not None and cand["id"] not in matched_local_ids:
-                lec = cand
-        if lec is None and v_date:
-            cand = by_date.get(v_date)
-            if cand is not None and cand["id"] not in matched_local_ids:
-                lec = cand
-        if lec is None and v_date:
-            for cand in local_lecs:
-                if cand["id"] not in matched_local_ids and v_date in (cand.get("title") or ""):
-                    lec = cand
-                    break
+        lec = by_vid.get(vk)
         if lec is not None:
             matched_local_ids.add(lec["id"])
 
@@ -596,6 +734,7 @@ def build_course_view(
             "teacher": v.get("teacher") or "",
             "play_url": v.get("play_url") or "",
             "local_lecture": lec,
+            "reuse_video": bool(lec and lec.get("has_video") and lec.get("bound_video_id") == vk),
             "download": dl_state,
             "job": job,
         })
@@ -631,34 +770,9 @@ def build_course_view(
     # 将云端单讲 PDF 精确挂载到对应的教学网视频卡片上（优先 video_id -> 日期 -> lecture_key -> 标题）
     cloud_lecs_list = list(cloud_note.get("lectures") or []) if cloud_note.get("available") else []
     if cloud_lecs_list:
-        cl_by_vid: dict[str, dict[str, Any]] = {}
-        cl_by_date: dict[str, dict[str, Any]] = {}
-        cl_by_key: dict[str, dict[str, Any]] = {}
-        cl_by_title: dict[str, dict[str, Any]] = {}
-        for cl in cloud_lecs_list:
-            if not isinstance(cl, dict):
-                continue
-            cvid = str(cl.get("video_id") or "").strip()
-            if cvid:
-                cl_by_vid[cvid] = cl
-            ckey = str(cl.get("lecture_key") or "").strip()
-            if ckey:
-                cl_by_key[ckey] = cl
-            cdate = vault.extract_date_from_name(str(cl.get("date") or ckey or cl.get("title") or ""))
-            if cdate and cdate not in cl_by_date:
-                cl_by_date[cdate] = cl
-            ctitle = str(cl.get("title") or "").strip()
-            if ctitle and ctitle not in cl_by_title:
-                cl_by_title[ctitle] = cl
+        videos_by_id = {_video_key(v): v for v in raw_videos}
         for vc in video_cards:
-            vk = str(vc.get("video_id") or "")
-            v_title = str(vc.get("title") or "").strip()
-            v_date = vault.extract_date_from_name(str(vc.get("date") or v_title))
-            hit = cl_by_vid.get(vk)
-            if hit is None and v_date:
-                hit = cl_by_date.get(v_date) or cl_by_key.get(v_date)
-            if hit is None and v_title:
-                hit = cl_by_title.get(v_title)
+            hit = _match_cloud_lecture(vc, cloud_lecs_list, videos_by_id)
             if hit is not None:
                 vc["cloud_lecture"] = hit
 
@@ -681,6 +795,8 @@ def build_course_view(
         "cloud_hub": {
             "enabled": cloud_cfg["enabled"],
             "can_publish": bool(cloud_cfg["enabled"] and cloud_cfg["admin_token"]),
+            "publishable_count": len(publishable_lectures(pku_course_id, rec, local_lecs))
+                                 if cloud_cfg["enabled"] and cloud_cfg["admin_token"] else 0,
         },
         "stats": {
             "video_count": len(video_cards),

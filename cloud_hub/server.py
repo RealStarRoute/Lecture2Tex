@@ -257,6 +257,8 @@ class HubStore:
         if not cid:
             raise ValueError("缺少 course_id")
         safe_cid = _safe_id(cid)
+        if not video_id.strip():
+            raise ValueError("单讲发布需要教学网实录 ID，请先绑定视频")
         safe_lkey = _safe_id(lecture_key or date or title or "lecture")
         ldir = self.courses_dir / safe_cid / "lectures"
         tmp_path = ldir / f".upload_{safe_lkey}_{os.getpid()}_{threading.get_ident()}.tmp"

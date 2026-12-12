@@ -9,7 +9,7 @@ let resEpoch='', reviewAutoEpoch='';
 async function api(path, opts){
   const r=await fetch(path,opts);
   const j=await r.json().catch(()=>({error:'响应解析失败'}));
-  if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
+  if(!r.ok) throw Object.assign(new Error(j.error||('HTTP '+r.status)),{pkuChoices:j.pku_choices});
   return j;
 }
 function toast(msg,ok=true){const t=$('toast');t.textContent=msg;t.style.borderColor=ok?'var(--acc)':'var(--err)';t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',2600);}
@@ -456,15 +456,47 @@ function uploadFileChunked(file, course='', batchPrefix=''){
     throw new Error('已取消');
   })();
 }
+function chooseRecording(choices, path){
+  return new Promise(resolve=>{
+    const dialog=document.createElement('dialog');
+    const title=document.createElement('h3');
+    title.textContent='选择对应的课堂实录';
+    const name=document.createElement('p');
+    name.textContent=path.split(/[\\/]/).pop();
+    dialog.append(title,name);
+    let selected=null;
+    for(const v of choices){
+      const button=document.createElement('button');
+      button.type='button';
+      button.textContent=[v.title,v.date,v.teacher,v.term,v.pku_course_id,v.video_id].filter(Boolean).join(' · ');
+      button.onclick=()=>{selected=[v.pku_course_id,v.video_id]; dialog.close()};
+      dialog.append(button,document.createElement('br'));
+    }
+    const cancel=document.createElement('button');
+    cancel.textContent='取消本次生成';
+    cancel.onclick=()=>dialog.close();
+    dialog.append(cancel);
+    dialog.onclose=()=>{dialog.remove();resolve(selected)};
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
 async function createJobForPath(p, course){
   const audio=$('mode').value==='audio';
-  return api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({path:p,mode:'notes',backend:$('backend').value,
+  const payload={path:p,mode:'notes',backend:$('backend').value,
                          input_source:audio?'audio':undefined,
                          course:course||selectedCourseName(),
                          summarize:!audio&&$('alsoSum').checked,
                          language:$('lang').value,style:$('style').value,
-                         extra_request:$('extraReq').value.trim()})});
+                         extra_request:$('extraReq').value.trim()};
+  const submit=()=>api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
+                                     body:JSON.stringify(payload)});
+  try{return await submit()}catch(e){
+    if(!e.pkuChoices?.length) throw e;
+    payload.pku_selection=await chooseRecording(e.pkuChoices,p);
+    if(!payload.pku_selection) throw new Error('已取消本讲生成');
+    return submit();
+  }
 }
 async function uploadFiles(fileList){
   const files=Array.from(fileList||[]);

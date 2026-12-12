@@ -14,12 +14,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
-for p in (str(REPO / "client"), str(REPO / "cloud_hub")):
+for p in (str(REPO / "client"), str(REPO)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import server as hub  # noqa: E402
-from app import cloud_sync  # noqa: E402
+from cloud_hub import server as hub  # noqa: E402
+from app import cloud_sync, pku_sync  # noqa: E402
 
 
 class CloudSyncClientTest(unittest.TestCase):
@@ -221,24 +221,39 @@ class CloudSyncClientTest(unittest.TestCase):
     def test_publish_and_pull_two_lectures(self):
         # 只替代本地课程发现和排版，上传、下载与服务端存储均走真实 HTTP。
         lectures = []
-        for key in ("1", "2"):
+        for key in ("1", "2", "unbound", "wrong-course", "old-video"):
             folder = self.root / key
             folder.mkdir()
             (folder / "notes.pdf").write_bytes(b"%PDF-1.5\n" + key.encode() * 300000 + b"\n%%EOF\n")
             lectures.append(dict(id=key, title="第" + key + "讲", has_pdf=True))
+        def bind(cid):
+            for key in ("1", "2", "wrong-course", "old-video"):
+                cloud_sync._atomic_write_json(self.root / key / "pku_meta.json", {
+                    "pku_course_id": "other" if key == "wrong-course" else cid,
+                    "video_id": "1" if key == "wrong-course" else key,
+                })
+        bind("course")
         book = self.root / "book.pdf"
         book.write_bytes(b"%PDF-1.5\n" + b"book" * 2000 + b"\n%%EOF\n")
         with (
             patch.object(cloud_sync, "cache_root", return_value=self.cache_dir),
             patch.object(cloud_sync.vault, "list_lectures", return_value=lectures),
             patch.object(cloud_sync.vault, "resolve_lecture_dir", side_effect=lambda key: self.root / key),
-            patch.object(cloud_sync.pdf_tools, "build_course_booklet", return_value={"pdf_path": str(book)}),
+            patch.object(pku_sync, "load_course_record", side_effect=lambda cid: {
+                "pku_course_id": cid, "videos": [{"video_id": "1"}, {"video_id": "2"}]}),
+            patch.object(cloud_sync.pdf_tools, "build_course_booklet", return_value={"pdf_path": str(book)}) as build,
         ):
             def publish(cid, include=True):
                 return cloud_sync.publish_course(self.cfg_admin, pku_course_id=cid,
                     clean_name="数学分析", teacher="王老师", include_lectures=include)
 
-            self.assertEqual(publish("course")["uploaded_lectures"], 2)
+            with self.assertRaisesRegex(RuntimeError, "没有已绑定"):
+                publish("another")
+            build.assert_not_called()
+            published = publish("course")
+            self.assertEqual(published["uploaded_lectures"], 2)
+            self.assertEqual(published["skipped_lectures"], 3)
+            build.assert_called_once_with("数学分析", lecture_ids=["1", "2"])
             result = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
             self.assertEqual(result["lecture_errors"], [])
             self.assertEqual(result["synced_lectures"], 2)
@@ -254,7 +269,9 @@ class CloudSyncClientTest(unittest.TestCase):
             updated = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
             self.assertEqual((updated["synced_lectures"], updated["cached_lectures"]), (1, 1))
             self.assertEqual((path.parent / "lectures/2.pdf").read_bytes(), second.read_bytes())
+            bind("bookonly")
             self.assertEqual(publish("bookonly", False)["uploaded_lectures"], 0)
+            build.assert_called_with("数学分析", lecture_ids=["1", "2"])
             self.assertEqual(cloud_sync.pull_course_pdf(self.cfg_read, "bookonly")["total_lectures"], 0)
             path.write_bytes(b"broken")
             repaired = cloud_sync.pull_course_pdf(self.cfg_read, "course")

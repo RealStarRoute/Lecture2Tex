@@ -253,16 +253,40 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             req_course = (body.get("course") or "").strip()
             work_dir = ""
             detected = vaultmod.detect_vault_lecture_dir(Path(media))
+            folder = detected[0] if detected and detected[2] is not None else None
+            if detected and vaultmod.is_date_lecture_name(detected[0].name):
+                folder = detected[0]
+            if detected:
+                req_course = detected[1]
+            elif not req_course or req_course == "__auto__":
+                inferred = syncmod.infer_course_from_text(media)
+                if inferred and inferred.get("course"):
+                    req_course = inferred["course"]
+            match = None
+            if mode == "notes":
+                try:
+                    choices = syncmod.import_matches(req_course, Path(media).name, folder)
+                except (ValueError, OSError):
+                    handler._json({"error": "无法读取讲次绑定信息，请检查本地讲次目录"}, 400)
+                    return True
+                selected = body.get("pku_selection")
+                if selected is not None:
+                    match = next((v for v in choices if selected == [v["pku_course_id"], v["video_id"]]), None)
+                    if not match:
+                        handler._json({"error": "实录列表已变化，请重新选择"}, 409)
+                        return True
+                elif len(choices) > 1:
+                    handler._json({"error": "同一日期有多条课堂实录，请选择对应视频",
+                                   "pku_choices": choices}, 409)
+                    return True
+                elif choices:
+                    match = choices[0]
+                if match and syncmod.has_cloud_lecture(cfg, match["pku_course_id"], match["video_id"], match):
+                    handler._json({"error": "本讲已有云端讲义，请打开云端讲义"}, 409)
+                    return True
             if detected is not None:
-                vdir, vcname, _vno = detected
-                work_dir = str(vdir)
-                if not req_course:
-                    req_course = vcname
+                work_dir = str(detected[0])
             else:
-                if not req_course or req_course == "__auto__":
-                    inferred = syncmod.infer_course_from_text(media)
-                    if inferred and inferred.get("course"):
-                        req_course = inferred["course"]
                 if req_course and req_course != "__auto__":
                     try:
                         ldir, cname, tag = vaultmod.allocate_lecture_dir(
@@ -271,13 +295,17 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                         ext = Path(media).suffix.lower() or ".mp4"
                         dest_media = ldir / f"{tag}{ext}"
                         shutil.copy2(media, dest_media)
+                        syncmod.remember_source(ldir, Path(media).name)
                         media = str(dest_media)
                         work_dir = str(ldir)
+                        folder = ldir
                         req_course = cname
                     except (OSError, ValueError) as e:
                         handler._json({"error": f"分配课程目录失败: {e}"}, 400)
                         return True
 
+            if match and folder:
+                syncmod.persist_import(folder, match)
             dir_tag = Path(work_dir).name if work_dir else ""
             if body.get("title"):
                 title = body.get("title")

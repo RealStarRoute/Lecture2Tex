@@ -439,7 +439,9 @@ def _is_lecture_dir(d: Path) -> bool:
         return False
     return any((d / name).is_file() for name in (
         "fuse.json", "boards.json", "notes.tex", "notes.pdf", _LINK_FILE,
-    )) or _find_pdf(d) is not None
+    )) or _find_pdf(d) is not None or (
+        bool(_load_json(d / "pku_meta.json").get("video_id")) and _find_video(d) is not None
+    )
 
 
 _INVALID_COURSE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -649,6 +651,8 @@ def _find_video(d: Path) -> Path | None:
         return _source(_load_json(d / _LINK_FILE).get("video"), _VIDEO_EXTS)
     for ext in _VIDEO_EXTS:
         for cand in sorted(d.glob(f"*{ext}")):
+            if cand.name.endswith(".part" + ext):
+                continue
             try:
                 if cand.is_file() and cand.stat().st_size > 0:
                     return cand

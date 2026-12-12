@@ -122,7 +122,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         try:
             res = cloudmod.publish_course(
                 cfg,
-                pku_course_id=cid or local_course,
+                pku_course_id=cid,
                 clean_name=clean_name or local_course,
                 local_course=local_course,
                 raw_name=raw_name,

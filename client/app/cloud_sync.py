@@ -730,6 +730,14 @@ def publish_course(
     if not s["enabled"]:
         raise RuntimeError("请先在设置中启用并填写云主机地址")
     admin_token = _admin_auth_token(s)
+    from . import pku_sync
+
+    cid = (pku_course_id or "").strip()
+    if not cid:
+        raise RuntimeError("请选择已同步的教学网课程")
+    rec = pku_sync.load_course_record(cid)
+    if rec.get("pku_course_id") != cid or not rec.get("videos"):
+        raise RuntimeError("请先同步该课程的教学网课堂实录")
 
     # 快速预检云主机连通性（5s 超时，避免云端未启动时长时间卡死）
     try:
@@ -741,22 +749,21 @@ def publish_course(
             f"无法连接云主机 {s['base_url']}（请确认云主机服务已部署并启动，且 8780 端口可达）：{exc}"
         ) from exc
 
-    cid = (pku_course_id or "").strip()
     cname = (clean_name or local_course or cid).strip()
     lcourse = (local_course or cname).strip()
     if lcourse.startswith("vault-"):
         lcourse = lcourse[6:]
     if cname.startswith("vault-"):
         cname = cname[6:]
-    if not cid:
-        cid = _safe_id(lcourse)
 
     do_lectures = s["include_lectures"] if include_lectures is None else bool(include_lectures)
     lock = _get_publish_lock(cid)
     with lock:
-        lecs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf")]
+        all_pdfs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf")]
+        bindings = pku_sync.publishable_lectures(cid, rec, all_pdfs)
+        lecs = [x for x in all_pdfs if x["id"] in bindings]
         if not lecs:
-            raise RuntimeError(f"课程「{lcourse}」本地暂无已生成的讲义 PDF")
+            raise RuntimeError(f"课程「{lcourse}」没有已绑定教学网实录的讲义 PDF，无法发布")
 
         # 1. 合订整课讲义 PDF（复用现有 build_course_booklet；若单讲合订失败回退单讲 PDF）
         def _resolve_lec_pdf(lid: str) -> Path | None:
@@ -768,7 +775,7 @@ def publish_course(
         booklet_pdf: Path | None = None
         page_count = 0
         try:
-            bk = pdf_tools.build_course_booklet(lcourse)
+            bk = pdf_tools.build_course_booklet(lcourse, lecture_ids=[x["id"] for x in lecs])
             raw_path = str(bk.get("pdf_path") or "").strip()
             cand = Path(raw_path) if raw_path else pdf_tools.resolve_booklet_file(
                 str(bk.get("id") or bk.get("booklet_id") or ""),
@@ -797,14 +804,10 @@ def publish_course(
                 ldir = vault.resolve_lecture_dir(lec["id"])
                 lkey = _safe_id(ldir.name if ldir else lec["id"])
                 lsha = _sha256_file(lpdf)
-                if (remote_lecs.get(lkey) or {}).get("sha256") == lsha:
+                vid_id = bindings[lec["id"]]
+                previous = remote_lecs.get(lkey) or {}
+                if previous.get("sha256") == lsha and previous.get("video_id") == vid_id:
                     continue
-                vid_id = ""
-                if ldir and (ldir / "pku_meta.json").is_file():
-                    try:
-                        vid_id = str(json.loads((ldir / "pku_meta.json").read_text(encoding="utf-8")).get("video_id") or "")
-                    except Exception:
-                        pass
                 ldate = vault.extract_date_from_name(ldir.name if ldir else lec.get("title") or "") or ""
                 lurl = f"{s['base_url']}/api/v1/courses/{urllib.parse.quote(cid, safe='')}/lectures/{urllib.parse.quote(lkey, safe='')}"
                 _put_pdf_file(
@@ -848,5 +851,6 @@ def publish_course(
             "ok": True,
             "course": entry,
             "uploaded_lectures": uploaded_lectures,
+            "skipped_lectures": len(all_pdfs) - len(lecs),
             "total_lectures": len(lecs),
         }

@@ -180,8 +180,12 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         cid = str(body.get("pku_course_id") or "").strip()
         vid = str(body.get("video_id") or "").strip()
         stream_url = str(body.get("stream_url") or "").strip()
-        if not cid or not vid or not stream_url:
+        reuse = body.get("reuse_video") is True
+        if not cid or not vid or (not stream_url and not reuse):
             handler._json({"error": "缺少课程 ID、实录 ID 或视频流地址"}, 400)
+            return True
+        if syncmod.has_cloud_lecture(cfg, cid, vid, body):
+            handler._json({"error": "本讲已有云端讲义，请在课堂实录中打开云端讲义，无需本地生成。"}, 409)
             return True
         ok_pipe, why_pipe = pipeline.available()
         if not ok_pipe:
@@ -195,6 +199,10 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 if j.get("status") in ("queued", "running")
             }
             dlmod.clear_stale_enqueued(f"{cid}:{vid}", active_job_ids=active_jids)
+            if reuse:
+                state = dlmod.enqueue_bound_video(cid, vid, _make_enqueue_fn(srv, cfg, username))
+                handler._json({"ok": True, "download": state})
+                return True
             state = dlmod.start_stream_download_and_enqueue(
                 pku_course_id=cid,
                 video_id=vid,

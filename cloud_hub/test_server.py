@@ -154,6 +154,11 @@ class CloudHubServerTest(unittest.TestCase):
             "PUT", "/api/v1/courses/_200_1/lectures/2026-12-07", token=self.admin_tok, data=lec_pdf,
             headers={"X-Lecture-Date": "2026-12-07"},
         )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            "PUT", "/api/v1/courses/_200_1/lectures/2026-12-07", token=self.admin_tok, data=lec_pdf,
+            headers={"X-Lecture-Date": "2026-12-07", "X-Video-Id": "video1"},
+        )
         self.assertEqual(st, 200)
         st, _, got_lec = self._req("GET", "/api/v1/courses/_200_1/lectures/2026-12-07", token=self.read_tok)
         self.assertEqual(st, 200)

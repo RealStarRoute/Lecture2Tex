@@ -540,6 +540,16 @@ class DesktopActions:
         使用 _cap_serial 串行锁：用户连续快速点击多节「一键生成讲义 PDF」时自动按序逐个解析，
         绝不互相覆盖 _cap_event 导致前一条解析超时失败。
         """
+        if meta.get("reuse_video"):
+            try:
+                result = _post_local_json(self._base, "/api/pku/generate", {
+                    "pku_course_id": meta["pku_course_id"], "video_id": meta["video_id"],
+                    "reuse_video": True,
+                })
+                return {**result, "msg": "已使用本地视频提交生成任务"}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
         import webview
 
         with self._cap_serial:

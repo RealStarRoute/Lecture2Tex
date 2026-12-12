@@ -59,9 +59,10 @@ def _allocate_lecture_dir(
     *,
     date: str = "",
     title: str = "",
+    course_id: str = "",
 ) -> tuple[Path, str]:
     """为课程分配讲次目录：
-    1. 若已有子目录（日期目录或数字目录）的 pku_meta.json 绑定过该 video_id 或同标题，直接复用；
+    1. 只复用同课程、同实录 ID 的目录，标题相同不能证明视频相同；
     2. 若实录带日期（YYYY-MM-DD），优先按日期命名目录（同日冲突自动顺延 _2/_3），与磁磁盘日期排序一致；
     3. 否则按 1, 2, 3... 顺延分配。
     """
@@ -81,8 +82,8 @@ def _allocate_lecture_dir(
             try:
                 m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
                 if (
-                    str(m.get("video_id") or "") == video_id
-                    or (clean_title and str(m.get("title") or "").strip() == clean_title)
+                    video_id and str(m.get("video_id") or "") == video_id
+                    and (not course_id or not m.get("pku_course_id") or m["pku_course_id"] == course_id)
                 ):
                     return child, child.name
             except Exception:
@@ -93,16 +94,21 @@ def _allocate_lecture_dir(
         while True:
             tag = date_tag if seq == 1 else f"{date_tag}_{seq}"
             ldir = cdir / tag
-            if not ldir.exists():
-                ldir.mkdir(parents=True, exist_ok=True)
+            try:
+                ldir.mkdir()
                 return ldir, tag
-            seq += 1
+            except FileExistsError:
+                seq += 1
 
     next_no = max_no + 1
-    tag = str(next_no)
-    ldir = cdir / tag
-    ldir.mkdir(parents=True, exist_ok=True)
-    return ldir, tag
+    while True:
+        tag = str(next_no)
+        ldir = cdir / tag
+        try:
+            ldir.mkdir()
+            return ldir, tag
+        except FileExistsError:
+            next_no += 1
 
 
 def _download_mp4(url: str, dest: Path, jwt: str, key: str) -> None:
@@ -391,6 +397,36 @@ def _download_hls_ffmpeg(
             pass
 
 
+def enqueue_bound_video(cid: str, vid: str, enqueue_fn) -> dict:
+    """按服务端保存的双向绑定取视频，不接收前端文件路径。"""
+    key = f"{cid}:{vid}"
+    rec = pku_sync.load_course_record(cid)
+    video = next((v for v in rec.get("videos") or [] if pku_sync._video_key(v) == vid), {})
+    lid = video.get("vault_lecture_id") or ""
+    folder = vault.resolve_lecture_dir(lid)
+    meta = pku_sync._read_meta(folder) if folder else {}
+    if not folder or meta.get("pku_course_id") != cid or meta.get("video_id") != vid:
+        raise ValueError("视频绑定已变化，请刷新课堂实录")
+    path = vault._find_video(folder)
+    if not path or path.resolve().parent != folder.resolve():
+        raise ValueError("已下载的视频不存在，请刷新课堂实录")
+    with _LOCK:
+        prev = _TASKS.get(key)
+        if prev and prev.get("status") in ("downloading", "enqueued"):
+            return dict(prev)
+        _TASKS[key] = {"key": key, "status": "downloading", "msg": "正在复用本地视频"}
+    try:
+        jid = enqueue_fn(media_path=cfgmod.project_reference(path), title=video.get("title") or folder.name,
+                         category=folder.parent.name, work_dir=cfgmod.project_reference(folder))
+    except Exception as exc:
+        _update_task(key, status="error", error=str(exc))
+        raise
+    state = _update_task(key, status="enqueued", job_id=jid, vault_lecture_id=lid,
+                         progress=1.0, msg="已使用本地视频入队")
+    pku_sync.bind_video_to_lecture(cid, vid, lid, job_id=jid)
+    return state
+
+
 def start_stream_download_and_enqueue(
     *,
     pku_course_id: str,
@@ -419,7 +455,8 @@ def start_stream_download_and_enqueue(
     base_clean = pku_sync.clean_course_name(rec.get("clean_name") or rec.get("raw_name") or pku_course_id)
     course_teacher = pku_sync.extract_course_teacher(rec) or pku_sync.clean_teacher_name(teacher)
     course_name = pku_sync.format_local_course_name(base_clean, course_teacher)
-    ldir, lec_tag = _allocate_lecture_dir(course_name, video_id, date=date, title=title)
+    ldir, lec_tag = _allocate_lecture_dir(course_name, video_id, date=date, title=title,
+                                          course_id=pku_course_id)
     video_path = ldir / f"{lec_tag}.mp4"
     vault_lid = f"{course_name}__{lec_tag}"
     lecture_date = vault.extract_date_from_name(str(date or "")) or vault.extract_date_from_name(str(title or "")) or ""
@@ -454,8 +491,8 @@ def start_stream_download_and_enqueue(
 
     def _worker():
         try:
-            # 若本地已有完整视频文件（>1MB）直接复用，避免重复下载
-            if not (video_path.is_file() and video_path.stat().st_size > 1024 * 1024):
+            # 下载完成才会从临时文件原子替换为正式文件，短视频也可以复用。
+            if not (video_path.is_file() and video_path.stat().st_size >= 1024):
                 if is_hls or re.search(r"\.m3u8(?:$|\?)", stream_url, re.I):
                     _download_hls_ffmpeg(
                         stream_url,
