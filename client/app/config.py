@@ -5,12 +5,15 @@ from __future__ import annotations
 import copy
 import json
 import os
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = ROOT.parent
 AUDIO_NOTES_DIR = "audio-only"
 CONFIG_PATH = ROOT / "config.json"
+STUDENT_GATEWAY = "https://10.129.246.27"
+GATEWAY_CERT = ROOT / "app" / "l2t-edge.pem"
 
 
 def hosted_service() -> bool:
@@ -80,6 +83,16 @@ def load_file() -> dict:
     return cfg
 
 
+def gateway_url() -> str:
+    gateway = os.environ.get("L2T_GATEWAY_URL", "").strip().rstrip("/")
+    if gateway:
+        parsed = urllib.parse.urlsplit(gateway)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment):
+            raise ValueError("请配置有效的统一 HTTPS 入口")
+    return gateway
+
+
 def load() -> dict:
     cfg = load_file()
     # 环境变量覆盖 API 配置（兼容任意 OpenAI 格式服务）
@@ -116,6 +129,13 @@ def load() -> dict:
         if v:
             cfg["cloud_hub"][field] = v
             cfg["cloud_hub"]["enabled"] = True
+    gateway = gateway_url()
+    if gateway and not hosted_service():
+        # 兼容既有 SDK 非空字段校验，入口不使用客户端凭据。
+        cfg["llm"].update(provider="api", base_url=gateway + "/api/model/v1",
+                          api_key="no-key", model="lecture")
+        cfg["image_api"].update(base_url=gateway + "/api/model/v1",
+                                api_key="public-gateway", model="lecture-redraw")
     return cfg
 
 
@@ -154,6 +174,8 @@ NOTES_API_CONFIG = ROOT.parent / "steps" / "03_ocr" / "api_config.json"
 
 def notes_api_source(cfg: dict) -> str | None:
     """按优先级查找讲义 API 配置来源。"""
+    if os.environ.get("L2T_GATEWAY_URL", "").strip() and not hosted_service():
+        return "settings"
     if os.environ.get("DEEPSEEK_API_KEY", "").strip():
         return "pipeline"
     try:

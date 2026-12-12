@@ -44,6 +44,7 @@
   </nav>
   <main id="page-root">
     <section class="page" id="page-workspace" data-page="workspace">
+      <p id="localGenerationNotice" hidden>讲义在本机客户端生成。此网址用于查看云端讲义。</p>
       <div class="workspace-grid">
 
   <section>
@@ -378,6 +379,8 @@
   <div class="mbox">
     <header2><span>设置</span><button onclick="closeModal('mSettings')">✕</button></header2>
     <div class="mbody">
+      <p id="managedNotice" hidden>团队模型由统一入口提供。已匹配课堂实录的讲义 PDF 会自动上传，供同学查看。</p>
+      <div id="modelCredentials">
       <h2 style="color:var(--acc2);font-size:13px">大模型 API 配置（支持所有 OpenAI 兼容接口）</h2>
       <label>API Key（留空或含 **** 表示不修改）</label>
       <input id="sKey" type="password" placeholder="粘贴 API Key（sk-... 等）">
@@ -401,6 +404,7 @@
         <div><label>生图接口地址（Base URL，可选）</label><input id="sImgBase" placeholder="留空使用默认接口地址"></div>
       </div>
 
+      </div>
       <h2 style="color:var(--acc2);font-size:13px;margin-top:22px">云端讲义中心（云主机 0，多电脑同步课件）</h2>
       <div class="formgrid">
         <div style="grid-column:1/-1;display:flex;align-items:center;gap:14px">

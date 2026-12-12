@@ -149,6 +149,9 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
             req_kw = {"headers": headers, "json": payload, "timeout": timeout}
             if local or _needs_direct(url):
                 req_kw["proxies"] = {"http": None, "https": None}
+            from . import config as cfgmod
+            if url.startswith(cfgmod.STUDENT_GATEWAY + "/"):
+                req_kw["verify"] = str(cfgmod.GATEWAY_CERT)
             r = requests.post(url, **req_kw)
             latency_ms = int((time.monotonic() - t0) * 1000)
             if r.status_code in (429, 500, 502, 503, 504) and attempt < retries:

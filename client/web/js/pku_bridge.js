@@ -771,7 +771,7 @@
             <label style="display:flex;align-items:center;gap:14px;font-weight:600;color:#7f1d1d">
               <span>☁️ 云端讲义中心（云主机 0）</span>
               <span style="font-weight:400;color:#374151"><input id="fCloudEn" type="checkbox" ${ch.enabled ? 'checked' : ''} style="width:auto;margin-right:4px">启用</span>
-              <span style="font-weight:400;color:#374151"><input id="fCloudAuto" type="checkbox" ${ch.auto_publish ? 'checked' : ''} style="width:auto;margin-right:4px">新讲次完成后自动发布</span>
+              <span style="font-weight:400;color:#374151"><input id="fCloudAuto" type="checkbox" ${ch.managed ? 'disabled' : ''} ${ch.auto_publish ? 'checked' : ''} style="width:auto;margin-right:4px">新讲次完成后自动发布</span>
             </label>
           </div>
           <div class="l2t-field"><label>讲义服务地址</label><input id="fCloudUrl" value="${esc(ch.base_url || '')}" placeholder="https://lectures.example.edu" ${ch.managed ? 'readonly' : ''}></div>
@@ -782,6 +782,13 @@
         <div id="l2tTestOut" style="margin-top:10px;font-size:12.5px;color:#4b5563"></div>
       `;
 
+      if (ch.managed) {
+        for (const input of body.querySelectorAll('[id^="fLlm"], [id^="fImg"], [id^="fPrice"], #fCloudAdmin')) {
+          input.closest('.l2t-field').style.display = 'none';
+        }
+        mask.querySelector('#l2tTestLlmBtn').style.display = 'none';
+        body.querySelector('#fCloudEn').disabled = true;
+      }
       mask.querySelector('#l2tTestCloudBtn').onclick = async () => {
         const out = mask.querySelector('#l2tCloudTestOut');
         out.textContent = '测试中…';
@@ -1340,6 +1347,7 @@
           <div class="l2t-head">
             <div>
               <h2>${esc(view.clean_name || view.raw_name || cid)}</h2>
+              ${chub.managed ? '<p class="l2t-sub">已匹配课堂实录的讲义 PDF 会自动上传，供同学查看。</p>' : ''}
               <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 已生成讲义 ${st.generated_count || 0} 份${cn.available ? ` · 云端已同步 ${cn.lecture_count || (cn.lectures || []).length || 0} 讲` : ''} · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
             </div>
             <div class="l2t-actions">

@@ -132,6 +132,9 @@ def load_image_api_config(
     cfg["max_retries"] = max(1, int(cfg.get("max_retries") or 3))
     cfg["backoff_s"] = float(cfg.get("backoff_s") or 2.0)
 
+    if cfg["model"] == "lecture-redraw":
+        # 异步重绘由入口轮询，避免超时后重复提交付费任务。
+        cfg.update(timeout=660, max_retries=1, protocol="generations_json", fallback_model="")
     if require_key and not is_real_api_key(cfg.get("api_key")):
         raise ImageAPIConfigError(
             f"缺少生图 API key：请复制 {HERE / 'image_api_config.example.json'} "

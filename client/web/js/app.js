@@ -1,6 +1,6 @@
 import { loadUsage, bindUsage } from './usage.js';
 import { apiGet, esc } from './api.js';
-import { loadCoursesHub, bindCoursesHub, bindGlobalSearch } from './hub.js';
+import { loadCloudCourses, loadCoursesHub, bindCoursesHub, bindGlobalSearch } from './hub.js';
 import {
   loadCheatsheetPage, bindCheatsheetPage,
   loadExamMapPage, bindExamMapPage,
@@ -32,6 +32,8 @@ const TITLE = {
   usage: '用量看板',
 };
 
+let hosted = false;
+
 function currentRoute() {
   const raw = (location.hash || '#/courses').replace(/^#\/?/, '');
   const [nameRaw, qs] = raw.split('?');
@@ -55,6 +57,10 @@ async function loadGlobalCourseSelect() {
 
 async function applyRoute() {
   const { name, params } = currentRoute();
+  if (hosted && !['courses', 'workspace'].includes(name)) {
+    location.hash = '#/courses';
+    return;
+  }
   document.querySelectorAll('.page').forEach(p => { p.hidden = p.id !== PAGE[name]; });
   document.querySelectorAll('[data-route]').forEach(a => {
     a.classList.toggle('on', a.dataset.route === name);
@@ -62,7 +68,7 @@ async function applyRoute() {
   document.title = (TITLE[name] || '课程讲义') + ' · 记学';
 
   if (name === 'usage') await loadUsage();
-  if (name === 'courses') await loadCoursesHub();
+  if (name === 'courses') await (hosted ? loadCloudCourses() : loadCoursesHub());
   if (name === 'cheatsheet') await loadCheatsheetPage(params);
   if (name === 'exam-map') await loadExamMapPage(params);
 }
@@ -126,8 +132,15 @@ function bind() {
 }
 
 async function init() {
+  const session = await apiGet('/api/auth/me').catch(() => null);
+  hosted = Boolean(session?.hosted_service);
+  if (hosted) {
+    document.querySelectorAll('[data-route="usage"], [data-route="cheatsheet"], [data-route="exam-map"], .course-pick, .gsearch-wrap, .workbench-actions [onclick], .sidenav a[href="/reader.html"]').forEach(el => {
+      el.style.display = 'none';
+    });
+  }
   bind();
-  await loadGlobalCourseSelect();
+  if (!hosted) await loadGlobalCourseSelect();
   await applyRoute();
 }
 

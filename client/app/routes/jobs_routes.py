@@ -205,59 +205,11 @@ def _stream_memory_job_inner(srv, handler, job, q: dict) -> None:
         time.sleep(0.35)
 
 
-def _queue_hosted_upload(srv, handler, cfg: dict, username: str) -> None:
-    from app import pku_sync
-
-    body = handler._body()
-    if not isinstance(body, dict) or not str(body.get("path") or "").startswith("upload:"):
-        handler._json({"error": "请选择已上传到生成服务的视频"}, 400)
-        return
-    upload_id = str(body["path"]).removeprefix("upload:")
-    conn = srv._qconn()
-    try:
-        upload = storemod.get_upload(conn, username, upload_id)
-        if not upload or not Path(upload["path"]).is_file():
-            handler._json({"error": "上传文件不存在"}, 404)
-            return
-        course = str(body.get("course") or "").strip()
-        if not course or course == "__auto__":
-            hit = pku_sync.infer_course_from_text(upload["name"]) or {}
-            course = hit.get("course") or ""
-        choices = pku_sync.import_matches(course, upload["name"])
-        selected = body.get("pku_selection")
-        match = next((v for v in choices if selected == [v["pku_course_id"], v["video_id"]]), None)
-        if selected is None and len(choices) == 1 and not choices[0].get("needs_confirmation"):
-            match = choices[0]
-        if match is None:
-            handler._json({"error": "请确认文件对应的教学网实录", "pku_choices": choices}, 409)
-            return
-        cid, vid = match["pku_course_id"], match["video_id"]
-        if pku_sync.has_cloud_lecture(cfg, cid, vid, match):
-            handler._json({"error": "本讲已有云端讲义，请打开云端讲义"}, 409)
-            return
-        ok, _ = pipeline.available()
-        if not ok:
-            handler._json({"error": "生成服务暂不可用"}, 503)
-            return
-        params = {"mode": "notes", "backend": "api", "course": course, "category": course,
-                  "publication": match}
-        if body.get("input_source") == "audio":
-            params = storemod.audio_notes_params(params)
-        title = match.get("title") or upload["name"]
-        jid, how = storemod.create_job(conn, username, upload["path"], params,
-                                      upload_id=upload_id, idem_key=f"hosted:{upload_id}:{cid}:{vid}:{params.get('input_source', '')}",
-                                      title=title)
-        row = storemod.get_job(conn, username, jid)
-    finally:
-        conn.close()
-    handler._json({"job": srv._queue_view(row), "idempotent": how == "exists"}, 202 if how == "created" else 200)
-
-
 def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
              username: str, local_client: bool) -> bool:
     if path == "/api/jobs":
         if method == "GET":
-            jobs = [] if srv.cfgmod.hosted_service() else srv.MGR.list()
+            jobs = srv.MGR.list()
             if srv._queue_enabled():
                 conn = srv._qconn()
                 try:
@@ -270,9 +222,6 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             return True
 
         if method == "POST":
-            if srv.cfgmod.hosted_service():
-                _queue_hosted_upload(srv, handler, cfg, username)
-                return True
             body = handler._body()
             media = (body.get("path") or "").strip()
             if not media:
@@ -425,7 +374,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             if srv._queue_route(handler, qrow, action, method, q):
                 return True
             return False
-        if srv.cfgmod.hosted_service() or srv.MGR is None:
+        if srv.MGR is None:
             handler._json({"error": "任务不存在"}, 404)
             return True
 

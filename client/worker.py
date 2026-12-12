@@ -33,7 +33,7 @@ from app.utils import build_srt, build_txt, fmt_dur
 
 
 def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
-    """启用自动发布时只检查本次生成的单讲，云端已有则跳过。"""
+    """学生端补齐本课已绑定的讲义，受信发布机沿用单讲发布。"""
     try:
         endpoint = os.environ.get("L2T_GENERATED_HUB_URL", "").strip()
         token = os.environ.get("L2T_GENERATED_HUB_TOKEN", "").strip()
@@ -41,7 +41,7 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
         cfg = ({"cloud_hub": {"enabled": True, "base_url": endpoint, "admin_token": token}}
                if service_publish else cfgmod.load())
         cs = cloud_sync.cloud_settings(cfg, use_public_gateway=not service_publish)
-        if not service_publish and not (cs["enabled"] and cs["auto_publish"] and cs["admin_token"]):
+        if not service_publish and not (cs["enabled"] and cs["auto_publish"] and (cs["student"] or cs["admin_token"])):
             return
     except Exception:
         return
@@ -86,10 +86,12 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
                 local_course=local_course,
                 raw_name=raw_name,
                 term=term,
-                generated_lecture_dir=work,
+                generated_lecture_dir=None if cs["student"] else work,
                 service_publish=service_publish,
             )
-            if res.get("existing_lectures"):
+            if cs["student"]:
+                ex.log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲")
+            elif res.get("existing_lectures"):
                 ex.log("云端已有本讲讲义，已跳过自动发布")
             else:
                 ex.log("本讲讲义已自动发布")
@@ -97,7 +99,10 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
             print(f"[cloud_sync] 自动发布失败（{local_course}）：{exc}", flush=True)
 
     ex.log(f"正在检查本讲是否需要自动发布：{local_course}")
-    threading.Thread(target=_run, daemon=True).start()
+    if cs["student"]:
+        _run()
+    else:
+        threading.Thread(target=_run, daemon=True).start()
 
 WORKER_ID = f"worker-{time.strftime('%m%d-%H%M%S')}-{time.time_ns() % 100000:05d}"
 
@@ -387,15 +392,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                 gpu_gate.release(ex.jid)
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
-    if recording := params.get("publication"):
-        try:
-            uploaded = cloud_sync.publish_hosted_result(pdf, recording)
-            ex.log("讲义和合订本已归档" if uploaded else "云端已有本讲讲义，合订本已检查")
-        except (OSError, RuntimeError, ValueError) as exc:
-            print(f"[archive] {ex.jid}: {exc}", flush=True)
-            raise RuntimeError("讲义已生成，云端归档未完成；可重试归档") from exc
-    else:
-        _maybe_auto_publish_cloud(work, params, ex)
+    _maybe_auto_publish_cloud(work, params, ex)
     if audio_only:
         pipeline.export_transcript(work)
     elif params.get("summarize"):
@@ -515,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="最大流水重叠任务数（默认 2：1 路 GPU + 1 路云端 API 并行）")
     ap.add_argument("--once", action="store_true", help="只领一个任务，测试/单次执行用")
     args = ap.parse_args(argv)
+    if cfgmod.hosted_service():
+        ap.error("讲义须在本机生成，公开阅读服务不能启动生成 Worker")
     max_conc = 1 if args.once else max(1, int(args.concurrency))
 
     conn = store.connect(args.db)

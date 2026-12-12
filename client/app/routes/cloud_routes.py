@@ -2,12 +2,65 @@
 """云主机 (0) 课程讲义同步与发布路由（/api/cloud/*）。"""
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import urllib.parse
 from pathlib import Path
 
 from app import cloud_sync as cloudmod
 from app import pku_sync as syncmod
+
+
+def _receive_contribution(handler, course_id: str) -> None:
+    endpoint = os.environ.get("L2T_GENERATED_HUB_URL", "").strip().rstrip("/")
+    token = os.environ.get("L2T_GENERATED_HUB_TOKEN", "").strip()
+    if not (endpoint and token):
+        return handler._json({"error": "讲义发布服务尚未配置"}, 503)
+
+    length = handler.headers.get("Content-Length", "")
+    if not re.fullmatch(r"[0-9]{1,10}", length) or int(length) < 5:
+        return handler._json({"error": "缺少有效的 PDF 文件长度"}, 400)
+    if int(length) > 32 * 1024 * 1024:
+        return handler._json({"error": "单讲 PDF 最大 32 MiB"}, 413)
+    if handler.headers.get_content_type() != "application/pdf":
+        return handler._json({"error": "请提交成品 PDF"}, 415)
+
+    video_id = urllib.parse.unquote(handler.headers.get("X-Video-Id", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", video_id):
+        return handler._json({"error": "缺少有效的教学网实录 ID"}, 400)
+    data = handler.rfile.read(int(length))
+    if len(data) != int(length) or not data.startswith(b"%PDF-"):
+        return handler._json({"error": "PDF 文件不完整"}, 400)
+    try:
+        import pymupdf
+    except ImportError:
+        return handler._json({"error": "讲义发布服务未安装 PDF 组件"}, 503)
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as pdf:
+            if pdf.needs_pass or not pdf.page_count:
+                raise ValueError
+    except (pymupdf.FileDataError, ValueError):
+        return handler._json({"error": "无法读取成品 PDF"}, 400)
+
+    # 课程/实录 ID 由客户端使用已同步的教学网记录填写。Hub 提供原子去重。
+    lecture_key = "video-" + hashlib.sha256(video_id.encode()).hexdigest()[:32]
+    url = f"{endpoint}/api/v1/courses/{course_id}/lectures/{lecture_key}"
+    headers = {key: urllib.parse.quote(urllib.parse.unquote(handler.headers.get(key, ""))[:240], safe="")
+               for key in ("X-Lecture-Title", "X-Lecture-Date", "X-Course-Name", "X-Course-Term")}
+    headers["X-Video-Id"] = video_id
+    headers["X-Skip-Existing-Video"] = "1"
+    try:
+        result = cloudmod._put_pdf(url, data, admin_token=token, extra_headers=headers, timeout=120)
+        skipped = bool(result["lecture"].get("skipped_existing"))
+        # 重试已落盘的单讲时也检查合订，修复上次发布后合订失败的情况。
+        if handler.headers.get("X-Defer-Booklet") != "1":
+            cloudmod._rebuild_booklet(endpoint, course_id, token, 120)
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return handler._json({"error": "云端归档暂未完成，请重试"}, 502)
+    with cloudmod._CATALOG_MEM_LOCK:
+        cloudmod._CATALOG_MEM["ts"] = 0
+    return handler._json({"ok": True, "skipped_existing": skipped})
 
 
 def _serve_pdf_file(handler, pdf_path: Path, download_name: str = "course.pdf") -> None:
@@ -30,6 +83,30 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
              username: str, local_client: bool) -> bool:
     if not path.startswith("/api/cloud/"):
         return False
+
+    if method == "POST" and srv.cfgmod.hosted_service():
+        finish = re.fullmatch(r"/api/cloud/contributions/(_[0-9]{1,28}_[0-9]{1,12})/finish", path)
+        if finish:
+            endpoint = os.environ.get("L2T_GENERATED_HUB_URL", "").strip().rstrip("/")
+            token = os.environ.get("L2T_GENERATED_HUB_TOKEN", "").strip()
+            if not (endpoint and token):
+                handler._json({"error": "讲义发布服务尚未配置"}, 503)
+                return True
+            try:
+                cloudmod._rebuild_booklet(endpoint, finish[1], token, 120)
+            except (OSError, ValueError, KeyError, RuntimeError):
+                handler._json({"error": "归档未完成，下次同步重试"}, 502)
+                return True
+            with cloudmod._CATALOG_MEM_LOCK:
+                cloudmod._CATALOG_MEM["ts"] = 0
+            handler._json({"ok": True})
+            return True
+
+    if method == "PUT" and srv.cfgmod.hosted_service():
+        route = re.fullmatch(r"/api/cloud/contributions/(_[0-9]{1,28}_[0-9]{1,12})", path)
+        if route:
+            _receive_contribution(handler, route[1])
+            return True
 
     if method == "GET" and path == "/api/cloud/status":
         s = cloudmod.cloud_settings(cfg)

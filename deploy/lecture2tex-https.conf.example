@@ -1,3 +1,10 @@
+# 在 nginx 的 http 块中加载本文件。
+map $request_method $lecture_write_ip {
+    default "";
+    PUT $binary_remote_addr;
+    POST $binary_remote_addr;
+}
+limit_req_zone $lecture_write_ip zone=lecture_writes:10m rate=4r/s;
 server {
     listen 443 ssl;
     server_name lectures.example.edu;
@@ -5,21 +12,19 @@ server {
     ssl_certificate     /etc/ssl/lecture2tex/fullchain.pem;
     ssl_certificate_key /etc/ssl/lecture2tex/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
-
-    # 浏览器每次上传一个 16 MiB 分块。
+    limit_req zone=lecture_writes burst=32 nodelay;
+    limit_req_status 429;
     client_max_body_size 32m;
 
     location / {
-        # 在入口机上把该回环端口接到生成服务的受保护监听端口。
+        # 在入口机上把该回环端口接到讲义服务。
         proxy_pass http://127.0.0.1:8322;
         proxy_set_header Host 127.0.0.1:8322;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-Host $host;
-        # 默认使用记学账号。接学校认证时只填写认证服务实际返回的标识。
-        proxy_set_header X-L2T-Login-Subject "";
-        proxy_set_header X-L2T-Login-Gateway-Key "";
+        proxy_read_timeout 630s;
         proxy_http_version 1.1;
-        proxy_request_buffering off;
+        proxy_request_buffering on;
         proxy_buffering off;
         proxy_redirect off;
     }

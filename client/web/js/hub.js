@@ -34,6 +34,30 @@ function renderAlertsHtml(lectureId, alerts) {
   </div>`;
 }
 
+export async function loadCloudCourses() {
+  const box = $('courseList');
+  $('coursesSource').textContent = '云端讲义';
+  box.innerHTML = '<div class="ro-loading">正在加载云端讲义…</div>';
+  try {
+    const catalog = await apiGet('/api/cloud/catalog');
+    const courses = Object.entries(catalog.courses || {});
+    box.innerHTML = courses.map(([id, course]) => {
+      const pdf = `/api/cloud/pdf/${encodeURIComponent(id)}`;
+      const booklet = course.file ? `<a class="btn-link" href="${esc(pdf)}">整课合订本 PDF</a>` : '';
+      const lectures = Object.entries(course.lectures || {}).map(([key, lecture]) => {
+        const href = `${pdf}/lectures/${encodeURIComponent(key)}`;
+        return `<li><a href="${esc(href)}">${esc(lecture.title || lecture.date || key)}</a></li>`;
+      }).join('');
+      return `<section class="card course-group-card">
+        <div class="course-group-head"><h3>${esc(course.clean_name || course.raw_name || id)}</h3>${booklet}</div>
+        ${lectures ? `<ul>${lectures}</ul>` : ''}
+      </section>`;
+    }).join('') || `<div class="ro-empty">${catalog.online ? '暂无云端讲义。' : '云端讲义暂时无法读取。'}</div>`;
+  } catch (err) {
+    box.innerHTML = `<div class="ro-err">加载云端讲义失败：${esc(err.message)}</div>`;
+  }
+}
+
 export async function loadCoursesHub() {
   const box = $('courseList');
   if (!box) return;

@@ -1,0 +1,145 @@
+"""托管入口仅转发本机讲义流水线的非流式文本与板书请求。"""
+import base64
+import json
+import urllib.parse
+import os
+import sqlite3
+import time
+import urllib.request
+
+from app import config
+
+
+def reserve_request(limit, *, images=False):
+    """多个网关线程共享每日总量，重启后保留计数。"""
+    day = int(time.time() // 86400)
+    directory = config.db_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(directory / ("image_budget.sqlite3" if images else "model_budget.sqlite3"))
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS usage (day INTEGER PRIMARY KEY, count INTEGER)")
+            changed = db.execute(
+                "INSERT INTO usage VALUES (?, 1) ON CONFLICT(day) DO UPDATE "
+                "SET count=count+1 WHERE count < ?", (day, limit))
+            return changed.rowcount == 1
+    finally:
+        db.close()
+
+
+def complete(handler):
+    handler.close_connection = True
+    endpoint = os.environ.get("L2T_MODEL_BASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("L2T_MODEL_KEY", "").strip()
+    limit = int(os.environ.get("L2T_MODEL_DAILY_REQUESTS", "0"))
+    if not endpoint.startswith("https://") or not key or limit <= 0:
+        return handler._json({"error": "团队模型尚未启用"}, 503)
+    length = handler.headers.get("Content-Length", "")
+    size = int(length) if length.isascii() and length.isdigit() and len(length) <= 10 else 0
+    if size <= 0 or size > 12 * 1024 * 1024:
+        return handler._json({"error": "模型请求大小无效"}, 413)
+    try:
+        body = handler._body()
+        messages = body["messages"]
+        if not isinstance(messages, list) or not 1 <= len(messages) <= 64:
+            raise ValueError
+        vision = False
+        for message in messages:
+            if message["role"] not in ("user", "assistant", "system"):
+                raise ValueError
+            content = message["content"]
+            if isinstance(content, str):
+                continue
+            if not isinstance(content, list):
+                raise ValueError
+            for part in content:
+                if part["type"] == "text":
+                    continue
+                if part["type"] != "image_url" or not part["image_url"]["url"].startswith("data:image/"):
+                    raise ValueError
+                vision = True
+        budget = min(16384, max(1, int(body.get("max_tokens", 8192))))
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return handler._json({"error": "模型请求格式无效"}, 400)
+    model = os.environ.get("L2T_VISION_MODEL" if vision else "L2T_TEXT_MODEL", "").strip()
+    if not model:
+        return handler._json({"error": "对应模型尚未配置"}, 503)
+    if not reserve_request(limit):
+        return handler._json({"error": "今日团队模型调用次数已用完"}, 429)
+    payload = {k: body[k] for k in ("temperature", "top_p", "response_format") if k in body}
+    payload.update(model=model, messages=messages, max_tokens=budget, stream=False,
+                   thinking={"type": "disabled"}, chat_template_kwargs={"enable_thinking": False})
+    request = urllib.request.Request(endpoint + "/chat/completions", data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+    request.add_unredirected_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(request, timeout=150) as response:
+            result = json.load(response)
+        choice = result["choices"][0]
+        content = choice["message"]["content"]
+        usage = result.get("usage") or {}
+        counts = {k: int(usage.get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
+        if not isinstance(content, str) or key in content or endpoint in content:
+            raise ValueError
+    except (OSError, ValueError, TypeError, IndexError, KeyError):
+        return handler._json({"error": "团队模型暂时无法响应"}, 502)
+    handler._json({"choices": [{"message": {"role": "assistant", "content": content},
+                                "finish_reason": "length" if choice.get("finish_reason") == "length" else "stop"}],
+                   "usage": counts})
+
+def redraw(handler):
+    """把七牛异步图生图任务转为本地绘图步骤所需的单张图片响应。"""
+    handler.close_connection = True
+    endpoint = os.environ.get("L2T_MODEL_BASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("L2T_MODEL_KEY", "").strip()
+    limit = int(os.environ.get("L2T_IMAGE_DAILY_REQUESTS", "0"))
+    if not endpoint.startswith("https://") or not key or limit <= 0:
+        return handler._json({"error": "重绘服务尚未启用"}, 503)
+    length = handler.headers.get("Content-Length", "")
+    if not length.isdecimal() or len(length) > 10 or not 0 < int(length) <= 8 * 1024 * 1024:
+        return handler._json({"error": "图片请求大小无效"}, 413)
+    try:
+        body = handler._body()
+        prompt = body["prompt"]
+        image = body["image"]
+        if not isinstance(prompt, str) or not 1 <= len(prompt) <= 2500:
+            raise ValueError
+        if not image.startswith("data:image/png;base64,"):
+            raise ValueError
+        encoded = image.split(",", 1)[1]
+        if not base64.b64decode(encoded, validate=True).startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return handler._json({"error": "需要有效的 PNG 参考图及重绘说明"}, 400)
+    if not reserve_request(limit, images=True):
+        return handler._json({"error": "今日重绘次数已用完"}, 429)
+
+    def upstream(path, data=None):
+        request = urllib.request.Request(endpoint + path, data=data, headers={"Content-Type": "application/json"})
+        request.add_unredirected_header("Authorization", "Bearer " + key)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+
+    try:
+        payload = {"model": "kling-v2-1", "image": encoded, "prompt": prompt, "n": 1, "aspect_ratio": "1:1"}
+        task = upstream("/images/generations", json.dumps(payload).encode())["task_id"]
+        deadline = time.monotonic() + 560
+        while time.monotonic() < deadline:
+            time.sleep(3)
+            result = upstream("/images/tasks/" + urllib.parse.quote(task, safe=""))
+            if result["status"] == "failed":
+                break
+            if result["status"] != "succeed":
+                continue
+            url = result["data"][0]["url"]
+            target = urllib.parse.urlsplit(url)
+            if target.scheme != "https" or target.hostname not in ("aitoken-result-cn.qnaigc.com", "aitoken-image.qnaigc.com"):
+                break
+            with urllib.request.urlopen(url, timeout=20) as response:
+                raw = response.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024 or not raw.startswith((b"\x89PNG", b"\xff\xd8")):
+                break
+            return handler._json({"data": [{"b64_json": base64.b64encode(raw).decode("ascii")}]})
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return handler._json({"error": "重绘服务暂时无法响应"}, 502)
+    return handler._json({"error": "重绘未完成"}, 502)

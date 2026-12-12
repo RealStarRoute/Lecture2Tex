@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
+import json
 from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
 import os
 import sys
 import tempfile
@@ -12,6 +15,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[2]
 for p in (str(REPO / "client"), str(REPO)):
@@ -65,6 +69,59 @@ class CloudSyncClientTest(unittest.TestCase):
         except Exception:
             pass
         self.td.cleanup()
+
+    def test_pku_student_contribution_skips_existing_and_updates_booklet(self):
+        import pymupdf
+        import server as gateway
+
+        def pdf(text):
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((72, 72), text)
+                return doc.tobytes()
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), gateway.Handler) as public:
+            thread = threading.Thread(target=public.serve_forever, daemon=True)
+            thread.start()
+
+            def submit(video_id, data, origin=None):
+                headers = {
+                           "Content-Type": "application/pdf", "X-Video-Id": video_id,
+                           "X-Course-Name": quote("信息科学中的物理学（上）")}
+                if origin:
+                    headers["Origin"] = origin
+                conn = http.client.HTTPConnection("127.0.0.1", public.server_port, timeout=10)
+                try:
+                    conn.request("PUT", "/api/cloud/contributions/_101_1", data, headers)
+                    reply = conn.getresponse()
+                    return reply.status, json.load(reply)
+                finally:
+                    conn.close()
+
+            first = pdf("First recording")
+            try:
+                with patch.dict(os.environ, {"LECTURE_HOSTED_SERVICE": "1",
+                                             "VIDSUM_PUBLIC_ORIGIN": "https://lectures.example.edu",
+                                             "L2T_GENERATED_HUB_URL": self.base,
+                                             "L2T_GENERATED_HUB_TOKEN": "generated-test-token"}):
+                    self.assertEqual(submit("first", first, origin="https://unrelated.example")[0], 403)
+                    self.assertEqual(submit("first", b"%PDF-invalid")[0], 400)
+                    self.assertEqual(submit("first", first), (200, {"ok": True, "skipped_existing": False}))
+                    self.assertEqual(submit("first", pdf("Replacement")),
+                                     (200, {"ok": True, "skipped_existing": True}))
+                    self.assertEqual(submit("second", pdf("Second recording")),
+                                     (200, {"ok": True, "skipped_existing": False}))
+            finally:
+                public.shutdown()
+                thread.join()
+
+        with patch.object(cloud_sync, "cache_root", return_value=self.cache_dir):
+            catalog = cloud_sync.fetch_catalog(self.cfg_read, force=True)
+            course = catalog["courses"]["_101_1"]
+            self.assertEqual(course["lecture_count"], 2)
+            self.assertEqual(course["page_count"], 2)
+            self.assertEqual(course["booklet_version"], 2)
+            first_saved = next(row for row in course["lectures"].values() if row["video_id"] == "first")
+            self.assertEqual(first_saved["sha256"], hashlib.sha256(first).hexdigest())
 
     def test_course_matching_priority_and_ambiguity(self):
         with patch.object(cloud_sync, "cache_root", return_value=self.cache_dir):

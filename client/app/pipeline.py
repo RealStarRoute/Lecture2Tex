@@ -675,7 +675,7 @@ def _wsl_unavailable(prefix: list[str]) -> bool:
 
 def _wsl_environment(env: dict[str, str]) -> None:
     # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
-    names = ("SKIP", "START_LLM", "ASR_BATCH", "GENTLE_MODE", "SCAN_WORKERS", "FFMPEG_THREADS",
+    names = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NO_PROXY", "SKIP", "START_LLM", "ASR_BATCH", "GENTLE_MODE", "SCAN_WORKERS", "FFMPEG_THREADS",
              "LECTURE_API_JOB", "LECTURE_USAGE_DB",
              "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL",
@@ -812,6 +812,13 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             # 后面紧接着用本地模型做总结：别让 run.sh 关掉 ⑥ 的 llama-server，省一次
             # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
             env["KEEP_LLM"] = "1"
+    if cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY:
+        cert = str(cfgmod.GATEWAY_CERT)
+        if windows and not use_win_native:
+            cert = _wsl_path(cfgmod.GATEWAY_CERT, prefix)
+        env["SSL_CERT_FILE"] = cert
+        env["REQUESTS_CA_BUNDLE"] = cert
+        env["NO_PROXY"] = ",".join(filter(None, [env.get("NO_PROXY"), "10.129.246.27"]))
     if windows and not use_win_native:
         _wsl_environment(env)
     mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else ("通过 WSL 运行主流水线" if windows else "运行主流水线")

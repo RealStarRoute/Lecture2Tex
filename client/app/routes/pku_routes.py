@@ -5,7 +5,7 @@ from __future__ import annotations
 import urllib.parse
 
 from app import config as cfgmod
-from app import pipeline
+from app import cloud_sync, pipeline
 from app import pku_downloader as dlmod
 from app import pku_sync as syncmod
 from app import store as storemod
@@ -147,6 +147,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             return True
         try:
             rec = syncmod.merge_course_payload(cid, body)
+            if local_client and rec.get("videos") and body.get("videos"):
+                cloud_sync.schedule_course_archive(cfg, rec)
             handler._json({"ok": True, "pku_course_id": cid, "clean_name": rec.get("clean_name")})
         except ValueError as exc:
             handler._json({"error": str(exc)}, 400)

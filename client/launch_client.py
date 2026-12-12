@@ -665,11 +665,12 @@ def main(argv: list[str] | None = None) -> int:
             print("缺少 pywebview，请运行 client/setup_client.bat。", file=sys.stderr)
             return 2
 
-    from app.config import project_path
+    from app.config import STUDENT_GATEWAY, project_path
 
     vault = project_path(args.vault).resolve()
     env = dict(os.environ, LECTURE_LOCAL_CLIENT="1", LECTURE_VAULT_DIR=str(vault),
                WEBUI_QUEUE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+    env.setdefault("L2T_GATEWAY_URL", STUDENT_GATEWAY)
     runtime = Path(env.get("LOCALAPPDATA") or Path.home()) / "lecture2tex-webui"
     runtime.mkdir(parents=True, exist_ok=True)
     if "WEBUI_QUEUE_DB" not in env and vault != (REPO / "data").resolve():

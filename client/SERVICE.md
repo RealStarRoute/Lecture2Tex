@@ -41,12 +41,15 @@ cd client
 - `WEBUI_QUEUE=0 ./run.sh` 可退回旧的内存任务执行（仅用于兼容/排查）。
 - 第一版限制：一个 Worker、一条 GPU 流水线；Worker 异常退出后任务进入 `interrupted`，需要显式 retry；阶段级产物复用尚未实现。
 
-### 托管学生入口
+### 云端讲义阅读入口
 
-- Web 服务设置 `LECTURE_HOSTED_SERVICE=1`、`VIDSUM_PUBLIC_ORIGIN=https://<入口域名>` 和 `L2T_GATEWAY_URL=https://<入口域名>`。Web 与生成 Worker 使用同一个 `WEBUI_QUEUE_DB`、产物目录和教学网实录缓存。Web 监听回环地址。学生上传的视频以账号隔离，生成请求只接受本人上传的文件标识。已匹配到云端讲义的实录直接跳过生成。
+- 学生视频、转写、写稿与 PDF 编译在桌面客户端所在电脑运行。HTTPS 服务设置 `LECTURE_HOSTED_SERVICE=1`、`VIDSUM_PUBLIC_ORIGIN=https://<入口域名>` 和 `L2T_GATEWAY_URL=https://<入口域名>`，提供云端目录、PDF 读取和成品 PDF 归档与受限模型转发。公开视频上传和云端生成入口关闭。
 - 入口使用 [`deploy/lecture2tex-https.conf.example`](../deploy/lecture2tex-https.conf.example)。域名应指向独立入口，源站通过内网或隧道接到入口机的回环端口。源站的 Web、Hub 和 SSH 端口不对学生开放。健康检查使用 `/healthz`。
-- Web 服务设置 `L2T_HUB_READ_URL` 与可选的 `L2T_HUB_READ_TOKEN`，只用于内部目录检查和 PDF 转发。Worker 单独设置团队 LLM 密钥、`L2T_GENERATED_HUB_URL` 和 `L2T_GENERATED_HUB_TOKEN`。Hub 配置匹配的 `HUB_GENERATED_TOKEN`，并在运行环境安装 PyMuPDF。公网入口无需暴露 Hub 的写接口。
-- 接入获批的校内登录网关时，在 Web 服务和受信反代配置同一个私有 `L2T_LOGIN_GATEWAY_KEY`。反代验证登录后覆盖 `X-L2T-Login-Subject` 和 `X-L2T-Login-Gateway-Key`，不得使用客户端提供的头值。没有配置该密钥时，托管入口使用记学账号。
+- 阅读服务设置 `L2T_HUB_READ_URL` 与可选的 `L2T_HUB_READ_TOKEN`，用于目录和 PDF 转发。归档服务使用 `L2T_GENERATED_HUB_URL` 与 `L2T_GENERATED_HUB_TOKEN`，Hub 配置匹配的 `HUB_GENERATED_TOKEN`。入口和 Hub 均需安装 PyMuPDF。学生安装包无需分发 Hub 写凭据。
+- `PUT /api/cloud/contributions/<教学网课程 ID>` 接收 `application/pdf`，单讲上限 32 MiB。请求携带 `X-Video-Id`，可附 `X-Lecture-Title`、`X-Lecture-Date`、`X-Course-Name` 和 `X-Course-Term`；中文元数据按 UTF-8 百分号编码。成功返回 `ok` 和 `skipped_existing`。已归档单讲会保留现有 PDF，合订失败后重试同一请求会补做合订。
+- 内网入口的 TLS 证书随桌面端分发在 `client/app/l2t-edge.pem`，换证时需同步更新客户端。桌面发行时预置公开的 `L2T_GATEWAY_URL`。教学网登录只负责获取课程实录。同步实录和本机 Worker 生成完成时，客户端按课程及实录 ID 检查缺失的单讲，上传时设置 `X-Defer-Booklet: 1`，最后请求 `POST /api/cloud/contributions/<课程 ID>/finish` 更新合订本。Hub 用 `booklet_pending` 记录待合订课程，下一次同步自动补做。
+- 学生端不持有团队密钥。入口服务设置 `L2T_MODEL_BASE_URL`（上游 HTTPS 地址，含版本路径）、`L2T_MODEL_KEY`、`L2T_TEXT_MODEL`、`L2T_VISION_MODEL` 和 `L2T_MODEL_DAILY_REQUESTS`（按 UTC 日统计，默认 0 表示关闭）。`/api/model/v1/chat/completions` 转发非流式文本及内嵌板书图像，模型由服务端选择。该接口按整台入口的调用次数限制，无法区分同学，调用次数与费用不等价。手绘重绘走同一入口的 `/api/model/v1/images/generations`，由服务端轮询可灵 2.1，另设 `L2T_IMAGE_DAILY_REQUESTS`，默认 0 关闭。
+- 统一入口的读写接口免登录，部署者需按预期使用范围配置网络访问。知道入口的人均可提交合规格式的 PDF 和使用已开启的模型配额。Nginx 示例按来源 IP 限制写请求速率，发布时需替换域名及证书路径。
 
 ### 零板书回归（data/3/16 考试课，约 2 小时）
 

@@ -26,12 +26,20 @@ function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').repl
 let notesBackendChosen=false;
 async function loadSys(){
   SYS=await api('/api/system');
+  if(SYS.hosted_service){
+    const notice=$('localGenerationNotice');
+    for(const child of notice.parentElement.children){
+      if(child!==notice) child.style.display='none';
+    }
+    notice.hidden=false;
+    return;
+  }
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
     `<span class="badge ${SYS.asr_available?'ok':'bad'}">ASR: ${SYS.asr_model||'-'}${SYS.asr_available===false?'（环境未就绪）':''}</span>`,
     `<span class="badge">LLM: ${SYS.llm_model||'-'}${SYS.llm_provider_effective==='local'?'（本地）':'（云端）'}</span>`,
     `<span class="badge ${SYS.notes_api?'ok':''}">讲义: ${SYS.notes_api?'云端 API':'本地模型'}</span>`,
-    `<span class="badge ${SYS.has_key?'ok':'bad'}">${SYS.has_key?('🔑 '+SYS.key_masked):'⚠ 未配置 API Key'}</span>`,
+    SYS.managed ? '<span class="badge">团队模型</span>' : `<span class="badge ${SYS.has_key?'ok':'bad'}">${SYS.has_key?('🔑 '+SYS.key_masked):'⚠ 未配置 API Key'}</span>`,
   ].join('');
   $('sysline').innerHTML=badges;
   if(!notesBackendChosen) $('backend').value=SYS.default_backend||'local';
@@ -42,10 +50,12 @@ function syncNotesBackend(chosen=false){
   const isAudio=$('mode').value==='audio';
   const useApi=$('backend').value==='api';
   $('notesBackendInfo').hidden=false;
-  $('notesApiSettings').hidden=SYS?.notes_api_source==='pipeline' && useApi;
+  $('notesApiSettings').hidden=Boolean(SYS?.managed) || (SYS?.notes_api_source==='pipeline' && useApi);
   const status=$('notesBackendStatus');
   if(!useApi){
     status.textContent=isAudio?'使用本地模型写稿。':'使用本地模型识别和写稿。';
+  }else if(SYS?.managed){
+    status.textContent='本机生成讲义，文字和板书图片通过统一入口调用团队模型。';
   }else if(SYS?.notes_api_source==='settings'){
     status.textContent=isAudio?'自动使用设置中的 API 写稿。':'自动使用设置中的 API。板书识别需要模型支持图片输入。';
   }else if(SYS?.notes_api_source==='pipeline'){
@@ -70,6 +80,11 @@ async function openSettings(){
   if($('sImgModel')) $('sImgModel').value=img.model||'';
   if($('sImgBase')) $('sImgBase').value=img.base_url||'';
   const ch=CFG.cloud_hub||{};
+  $('modelCredentials').hidden=Boolean(ch.managed);
+  $('managedNotice').hidden=!ch.managed;
+  $('sCloudUrl').readOnly=Boolean(ch.managed);
+  $('sCloudEnabled').disabled=Boolean(ch.managed);
+  $('sCloudAutoPub').disabled=Boolean(ch.managed);
   if($('sCloudEnabled')) $('sCloudEnabled').checked=Boolean(ch.enabled);
   if($('sCloudAutoPub')) $('sCloudAutoPub').checked=Boolean(ch.auto_publish);
   if($('sCloudUrl')) $('sCloudUrl').value=ch.base_url||'';
@@ -394,12 +409,10 @@ async function uploadFile(file){
   uploadSingleFile(file, course).then(r=>{
     const tag=r.lecture_tag||r.lecture_no||'';
     const destNote=r.course&&tag?`data/${r.course}/${tag}/${r.saved_name||r.name}`:r.name;
-    $('upText').textContent=SYS?.hosted_service
-      ? `已上传 ${destNote}（${fmtSize(r.size)}），点“开始”提交服务端生成`
-      : `已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
+    $('upText').textContent=`已保存到 ${destNote}（${fmtSize(r.size)}），点“开始”原地运行`;
     $('mediaPath').value=r.path;
     loadCourseDirs(r.course||course);
-    toast(SYS?.hosted_service ? '已上传到生成服务' : `已保存到 data/${r.course||course}/${tag}`);
+    toast(`已保存到 data/${r.course||course}/${tag}`);
   }).catch(e=>{
     if(String(e.message)==='已取消'){ $('upRow').style.display='none'; toast('已取消上传',false); }
     else { $('upText').textContent='上传失败：'+e.message; toast('上传失败：'+e.message,false); }

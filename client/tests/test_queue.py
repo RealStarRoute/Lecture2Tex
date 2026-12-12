@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app import auth  # noqa: E402
+from app import cloud_sync  # noqa: E402
 from app import jobs as jobsmod  # noqa: E402
 from app import store  # noqa: E402
 import server  # noqa: E402
@@ -272,43 +273,6 @@ class QueueServerTest(unittest.TestCase):
         c.close()
         return r.status, json.loads(data) if data else {}
 
-    def test_hosted_job_requires_owned_upload_and_hides_service_settings(self):
-        from app import pku_sync
-        course = {"pku_course_id": "_123_1", "video_id": "recording", "title": "第一讲"}
-        cfg = {**server.cfgmod.load_file(), "upload": {"dir": str(Path(self.td.name) / "hosted-uploads"), "max_bytes": 1000}}
-        cfg["llm"].update(api_key="test-private-key", base_url="https://private.example.test/v1")
-        with (mock.patch.dict(os.environ, {"LECTURE_HOSTED_SERVICE": "1", "L2T_GATEWAY_URL": "https://public.example.test"}),
-              mock.patch.object(server.cfgmod, "load", return_value=cfg),
-              mock.patch.object(pku_sync, "import_matches", return_value=[course]),
-              mock.patch.object(pku_sync, "has_cloud_lecture", return_value=False),
-              mock.patch.object(server.pipeline, "available", return_value=(True, ""))):
-            status, config = self._req("GET", "/api/config")
-            self.assertEqual(status, 200)
-            self.assertNotIn("test-private-key", str(config))
-            self.assertNotIn("private.example.test", str(config))
-            self.assertEqual(config["cloud_hub"]["base_url"], "https://public.example.test")
-            self.assertEqual(self._req("GET", "/api/browse")[0], 403)
-            self.assertEqual(self._req("POST", "/api/jobs", {"path": str(self.media)})[0], 400)
-            headers = {"Content-Type": "application/octet-stream", "X-Upload-Name": "test.mp4",
-                       "X-Upload-Id": "hosted-student-test", "X-Upload-Offset": "0", "X-Upload-Total": "5"}
-            status, upload = self._raw("/api/upload/chunk", b"video", headers)
-            self.assertEqual(status, 200, upload)
-            self.assertTrue(upload["path"].startswith("upload:"))
-            body = {"path": upload["path"], "course": "测试课程", "backend": "local"}
-            self.assertEqual(self._req("POST", "/api/jobs", body, self.other_cookie)[0], 404)
-            status, out = self._req("POST", "/api/jobs", body)
-            self.assertEqual(status, 202, out)
-            jid = out["job"]["id"]
-            self.assertNotIn("work_dir", out["job"])
-            self.assertEqual(self._req("GET", f"/api/jobs/{jid}", cookie=self.other_cookie)[0], 404)
-            conn = store.connect(self.db)
-            try:
-                row = store.get_job(conn, "queueuser", jid)
-                self.assertEqual(store.params_of(row)["backend"], "api")
-                self.assertEqual(store.params_of(row)["publication"], course)
-            finally:
-                conn.close()
-
     def test_submit_list_detail_and_cancel(self):
         st, out = self._req("POST", "/api/jobs", {
             "path": str(self.media), "mode": "notes", "backend": "local"})
@@ -331,6 +295,59 @@ class QueueServerTest(unittest.TestCase):
         st, out = self._req("POST", f"/api/jobs/{jid}/cancel")
         self.assertEqual(st, 200)
         self.assertTrue(out["ok"])
+
+    def test_hosted_reader_rejects_generation_and_video_upload(self):
+        status = {"notes_pipeline": True, "llm_base_url": "https://model.example",
+                  "key_masked": "masked"}
+        with mock.patch.dict(os.environ, {"LECTURE_HOSTED_SERVICE": "1"}):
+            for path in ("/api/jobs", "/api/upload/chunk"):
+                with self.subTest(path=path):
+                    code, out = self._req("POST", path, {})
+                    self.assertEqual(code, 403, out)
+                    self.assertIn("本机客户端", out["error"])
+            with mock.patch.object(server, "api_system", return_value=status):
+                code, out = self._req("GET", "/api/system")
+            self.assertEqual(code, 200, out)
+            self.assertTrue(out["hosted_service"])
+            self.assertFalse(out["notes_pipeline"])
+            self.assertNotIn("llm_base_url", out)
+            self.assertNotIn("key_masked", out)
+            catalog = {"online": True, "courses": {"physics": {"clean_name": "信物"}},
+                       "error": "private origin"}
+            with mock.patch.object(cloud_sync, "fetch_catalog", return_value=catalog):
+                code, out = self._req("GET", "/api/cloud/catalog")
+            self.assertEqual(code, 200, out)
+            self.assertEqual(out["courses"], catalog["courses"])
+            self.assertNotIn("error", out)
+
+    def test_model_gateway_fixed_upstream_and_quota(self):
+        import io
+        from app.routes import model_gateway
+        endpoint = "https://private.example/v1"
+        env = {"LECTURE_HOSTED_SERVICE": "1", "L2T_MODEL_BASE_URL": endpoint,
+               "L2T_MODEL_KEY": "test-only-secret", "L2T_TEXT_MODEL": "allowed",
+               "L2T_VISION_MODEL": "vision", "L2T_MODEL_DAILY_REQUESTS": "2"}
+        path = "/api/model/v1/chat/completions"
+        body = {"model": "client-selected", "messages": [{"role": "user", "content": "hello"}]}
+        with (mock.patch.dict(os.environ, env),
+              mock.patch.object(model_gateway.config, "db_dir", return_value=Path(self.td.name)),
+              mock.patch.object(model_gateway.urllib.request, "urlopen") as upstream):
+            upstream.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+            code, out = self._req("POST", path, body)
+            self.assertEqual(code, 200, out)
+            request = upstream.call_args.args[0]
+            self.assertEqual(request.full_url, endpoint + "/chat/completions")
+            self.assertEqual(json.loads(request.data)["model"], "allowed")
+            self.assertNotIn("test-only-secret", str(out))
+            upstream.side_effect = OSError(endpoint + " test-only-secret")
+            body["messages"][0]["content"] = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+            code, out = self._req("POST", path, body)
+            self.assertEqual(code, 502)
+            self.assertEqual(json.loads(upstream.call_args.args[0].data)["model"], "vision")
+            self.assertNotIn("private.example", str(out))
+            self.assertNotIn("test-only-secret", str(out))
+            self.assertEqual(self._req("POST", path, body)[0], 429)
+            self.assertEqual(upstream.call_count, 2)
 
     def test_project_relative_job_is_persisted_and_serves_media(self):
         with tempfile.TemporaryDirectory() as td:

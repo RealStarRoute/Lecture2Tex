@@ -254,6 +254,7 @@ class HubStore:
             lectures[safe_lkey] = lec_meta
             entry["lectures"] = lectures
             entry["lecture_count"] = len(lectures)
+            entry["booklet_pending"] = True
             entry["version"] = int(entry.get("version") or 0) + 1
             entry["teacher"] = teacher or entry.get("teacher") or ""
             entry["clean_name"] = clean_name or entry.get("clean_name") or cid
@@ -313,7 +314,7 @@ class HubStore:
                 size = temp.stat().st_size
                 os.replace(temp, directory / filename)
                 entry.update(file=filename, page_count=pages, size_bytes=size, sha256=digest.hexdigest(),
-                             booklet_signature=signature, booklet_version=version, updated_at=round(time.time(), 1))
+                             booklet_signature=signature, booklet_pending=False, booklet_version=version, updated_at=round(time.time(), 1))
                 _atomic_write_json(directory / "meta.json", entry)
                 self._save_catalog(doc)
                 self._prune_old_versions(directory, "course", filename, keep_prev=prior)
