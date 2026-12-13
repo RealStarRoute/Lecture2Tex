@@ -789,6 +789,33 @@
         <div id="l2tTestOut" style="margin-top:10px;font-size:12.5px;color:#4b5563"></div>
       `;
 
+      if (typeof api.pku_storage === 'function') {
+        const area = document.createElement('div');
+        body.prepend(area);
+        const storageView = async (action = 'list', kind = 'vault') => {
+          const result = await api.pku_storage(action, kind);
+          if (result?.error) return showToast(result.error);
+          if (!result?.current) return;
+          area.innerHTML = '<strong>文件位置</strong>';
+          for (const [key, label] of [['vault', '课程资料和视频'], ['exports', '导出讲义']]) {
+            const row = document.createElement('div');
+            row.style.cssText = 'margin:10px 0;overflow-wrap:anywhere';
+            const active = result.current[key], next = result.selected[key];
+            row.innerHTML = '<div>' + label + ' · ' + esc(active) + '</div>' +
+              (active === next ? '' : '<div>重启后使用 ' + esc(next) + '</div>');
+            for (const [op, name] of [['open', '打开目录'], ['choose', '更改位置'], ['reset', '恢复默认']]) {
+              const btn = document.createElement('button');
+              btn.className = 'l2t-btn'; btn.type = 'button'; btn.textContent = name;
+              btn.onclick = () => storageView(op, key).catch(e => showToast(e.message));
+              row.appendChild(btn);
+            }
+            area.appendChild(row);
+          }
+          area.insertAdjacentHTML('beforeend', '<p>目录选择立即保存，重启后生效。请选择专用文件夹，已有文件留在原目录。</p>');
+        };
+        storageView().catch(e => showToast(e.message));
+      }
+
       if (ch.managed) {
         for (const input of body.querySelectorAll('[id^="fLlm"], [id^="fImg"], [id^="fPrice"], #fCloudAdmin')) {
           input.closest('.l2t-field').style.display = 'none';

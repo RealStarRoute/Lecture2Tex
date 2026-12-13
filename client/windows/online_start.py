@@ -23,6 +23,8 @@ def configure():
 if __name__ == "__main__":
     configure()
     try:
+        from app import student_storage
+        student_storage.configure()
         from webview.platforms import winforms
         if winforms.renderer != "edgechromium":
             raise RuntimeError("请先安装 Microsoft Edge WebView2 Runtime")

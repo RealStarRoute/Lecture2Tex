@@ -11,31 +11,68 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 class Online {
+    // Keep the interpreter under an ASCII path. Never reuse another user's tree.
+    static void PrivateFolder(string path, SecurityIdentifier sid) {
+        var acl=new DirectorySecurity();
+        acl.SetAccessRuleProtection(true,false);
+        acl.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+        var dir=Directory.CreateDirectory(path,acl);
+        if ((dir.Attributes & FileAttributes.ReparsePoint)!=0 ||
+            !dir.GetAccessControl().GetOwner(typeof(SecurityIdentifier)).Equals(sid))
+            throw new UnauthorizedAccessException("目录不属于当前账户或为链接："+path);
+        if (!dir.GetAccessControl().AreAccessRulesProtected)
+            throw new UnauthorizedAccessException("请选择独立的安装目录。");
+    }
+    static string DataFolder(string root) {
+        var parent=Directory.GetParent(root);
+        return Path.Combine(parent.Parent.FullName,"记学"+parent.Name.Substring("Jixue".Length));
+    }
     static string ChooseRoot() {
-        var local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Jixue");
-        string record=Path.Combine(local,"install-v1.txt");
-        if(File.Exists(record)) return File.ReadAllText(record).Trim();
+        string local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Jixue");
         Directory.CreateDirectory(local);
+        string record=Path.Combine(local,"install-v1.txt");
         var sid=WindowsIdentity.GetCurrent().User;
+        string old=File.Exists(record)?File.ReadAllText(record).Trim():null;
+        if(old!=null) {
+            if(!Directory.Exists(old)) throw new IOException("原安装目录不可用，请检查磁盘："+old);
+            if(Path.GetFileName(old)=="runtime") {
+                PrivateFolder(Path.GetDirectoryName(old),sid);
+                PrivateFolder(old,sid);
+                PrivateFolder(DataFolder(old),sid);
+                return old;
+            }
+            if(!(String.Equals(old,Path.Combine(local,"v1"),StringComparison.OrdinalIgnoreCase) ||
+                 String.Equals(old,Path.Combine(Path.GetPathRoot(old),"Jixue-"+sid.Value),StringComparison.OrdinalIgnoreCase))
+                 || !File.Exists(Path.Combine(old,".desktop")))
+                throw new IOException("无法确认旧版安装目录，已保留原文件。");
+            PrivateFolder(old,sid);
+        }
         var choices=DriveInfo.GetDrives().Where(d=>d.IsReady && d.DriveType==DriveType.Fixed && d.DriveFormat=="NTFS")
             .OrderByDescending(d=>d.AvailableFreeSpace);
         foreach(var drive in choices) {
-            string dest=Path.Combine(drive.Name,"Jixue-"+sid.Value);
-            if(drive.Name==Path.GetPathRoot(local) && local.All(c=>c<128) && local.Length<70)
-                dest=Path.Combine(local,"v1");
-            try {
-                var acl=new DirectorySecurity();
-                acl.SetAccessRuleProtection(true,false);
-                acl.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
-                var dir=Directory.CreateDirectory(dest,acl);
-                if ((dir.Attributes & FileAttributes.ReparsePoint)!=0 ||
-                    !dir.GetAccessControl().GetOwner(typeof(SecurityIdentifier)).Equals(sid)) continue;
-                File.WriteAllText(record,dest);
+            if(old!=null && !String.Equals(drive.Name,Path.GetPathRoot(old),StringComparison.OrdinalIgnoreCase)) continue;
+            for(int i=1;i<=9;i++) {
+                string parent=Path.Combine(drive.Name,i==1?"Jixue":"Jixue-"+i);
+                string dest=Path.Combine(parent,"runtime");
+                string data=Path.Combine(drive.Name,i==1?"记学":"记学-"+i);
+                try {
+                    PrivateFolder(parent,sid);
+                    PrivateFolder(data,sid);
+                    if(old!=null && Directory.Exists(dest)) continue;
+                    if(old==null) PrivateFolder(dest,sid);
+                } catch(UnauthorizedAccessException) {continue;} catch(IOException) {continue;}
+                string pending=record+".new";
+                File.WriteAllText(pending,dest);
+                if(old!=null) {
+                    Directory.Move(old,dest);
+                    try { File.Replace(pending,record,null); }
+                    catch { Directory.Move(dest,old); throw; }
+                } else File.Move(pending,record);
                 return dest;
-            } catch(UnauthorizedAccessException) {} catch(IOException) {}
+            }
         }
-        throw new Exception("找不到可写的 NTFS 安装盘。");
+        throw new Exception("找不到可写的 NTFS 安装盘，请检查磁盘权限。");
     }
     static void Extract(string name,string root) {
         Directory.CreateDirectory(root);
@@ -53,6 +90,18 @@ class Online {
             try {mutex.WaitOne();} catch(AbandonedMutexException) {}
             try {
                 string root=path??ChooseRoot();
+                if(path==null) {
+                    string data=DataFolder(root);
+                    string courses=Path.Combine(data,"课程资料");
+                    string previous=Path.Combine(root,"data");
+                    if(Directory.Exists(previous) && !File.Exists(Path.Combine(root,".storage-v2"))) {
+                        if(Directory.Exists(courses)) throw new IOException("新旧课程目录同时存在，已保留两份，请先整理："+courses);
+                        Directory.Move(previous,courses);
+                    }
+                    Directory.CreateDirectory(courses);
+                    Directory.CreateDirectory(Path.Combine(data,"导出讲义"));
+                    File.WriteAllText(Path.Combine(root,".storage-v2"),data);
+                }
                 string marker=Path.Combine(root,".desktop");
                 string version=Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString();
                 if(!File.Exists(marker)||File.ReadAllText(marker)!=version ||

@@ -425,6 +425,27 @@ class DesktopActions:
         except Exception as exc:
             return {"error": str(exc)}
 
+    def pku_storage(self, action="list", kind="vault"):
+        if os.environ.get("L2T_ON_DEMAND") != "1" or not (REPO / ".storage-v2").exists():
+            return {}
+        from app import student_storage as storage
+        try:
+            if kind not in storage.NAMES:
+                raise ValueError("无效目录")
+            current = {k: os.environ[v] for k, v in storage.ENV.items()}
+            if action == "open":
+                os.startfile(current[kind])
+            elif action == "choose":
+                directory = _pick_path(self._window, folder=True)
+                if directory:
+                    storage.save_choice(kind, directory)
+            elif action == "reset" and self._window.create_confirmation_dialog(
+                    "恢复默认位置", "重启后使用默认目录，原有文件将保留在原处。"):
+                storage.save_choice(kind, None)
+            return {"current": current, "selected": storage.selected()}
+        except (OSError, ValueError, KeyError) as exc:
+            return {"error": str(exc)}
+
     def pku_get_config(self):
         try:
             return _get_local_json(self._base, "/api/config")
@@ -660,7 +681,7 @@ class DesktopActions:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lecture2TeX × PKU-Art 原生桌面客户端")
-    parser.add_argument("--vault", default=str(REPO / "data"))
+    parser.add_argument("--vault", default=os.environ.get("LECTURE_VAULT_DIR") or str(REPO / "data"))
     parser.add_argument("--port", type=int, default=8322)
     parser.add_argument("--page", default="")
     parser.add_argument("--classic", action="store_true", help="打开经典本地工作台而非北大教学网")
@@ -683,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     env.setdefault("L2T_GATEWAY_URL", STUDENT_GATEWAY)
     runtime = Path(env.get("LOCALAPPDATA") or Path.home()) / "lecture2tex-webui"
     runtime.mkdir(parents=True, exist_ok=True)
-    if "WEBUI_QUEUE_DB" not in env and vault != (REPO / "data").resolve():
+    if "WEBUI_QUEUE_DB" not in env and vault != (REPO / "data").resolve() and env.get("L2T_ON_DEMAND") != "1":
         digest = hashlib.sha256(os.fsencode(vault)).hexdigest()[:20]
         env["WEBUI_QUEUE_DB"] = str(runtime / "vaults" / digest / "queue.sqlite3")
     ffmpeg = REPO / "client" / "bin" / "ffmpeg.exe"

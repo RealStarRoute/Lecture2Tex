@@ -61,7 +61,7 @@ if not args.app_only:
 
 with zipfile.ZipFile(src/"app.zip") as z, zipfile.ZipFile(out/"client.zip","w",zipfile.ZIP_DEFLATED) as w:
     paths = set(z.namelist())
-    paths.add("client/app/ondemand.py")
+    paths.update({"client/app/ondemand.py", "client/app/student_storage.py"})
     for n in sorted(paths):
         f = ROOT/n if n != "verify.py" else HERE/n
         if f.is_file():

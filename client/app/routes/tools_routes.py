@@ -23,6 +23,8 @@ from app import readonly as readonlymod
 
 
 def _downloads_dir() -> Path:
+    if os.environ.get("JIXUE_EXPORT_DIR"):
+        return Path(os.environ["JIXUE_EXPORT_DIR"])
     if os.name == "nt":
         import winreg
         try:
