@@ -69,7 +69,7 @@ class MediaToolFallbackTest(unittest.TestCase):
         source = Path("video.mp4")
         target = Path("audio.wav")
         result = subprocess.CompletedProcess([], 0, "", "")
-        with patch.object(transcribe, "os", SimpleNamespace(name="nt")), \
+        with patch.object(transcribe, "os", SimpleNamespace(name="nt", environ={"L2T_RUNTIME": "wsl"})), \
                 patch.object(pipeline, "_wsl_prefix", return_value=prefix), \
                 patch.object(pipeline, "_wsl_path", side_effect=["/data/中文.mp4", "/tmp/audio.wav"]) as convert, \
                 patch.object(transcribe.subprocess, "run", side_effect=[error, result]) as run:
@@ -80,6 +80,18 @@ class MediaToolFallbackTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], [*prefix, "ffmpeg", "-i", "/data/中文.mp4", "/tmp/audio.wav"])
         self.assertEqual([call.args[0] for call in convert.call_args_list],
                          [source.resolve(), target.resolve()])
+
+    def test_windows_native_does_not_fallback_to_wsl(self):
+        error = OSError("invalid executable format")
+        error.winerror = 193
+        source = Path("video.mp4")
+        target = Path("audio.wav")
+        with patch.object(transcribe, "os", SimpleNamespace(name="nt", environ={})), \
+                patch.object(transcribe.subprocess, "run", side_effect=error) as run:
+            with self.assertRaises(OSError):
+                transcribe._run_media_tool("ffmpeg", "ffmpeg.exe",
+                                           ["-i", str(source), str(target)], {1: source, 2: target})
+        self.assertEqual(run.call_count, 1)
 
 
 class PipelineHelpersTest(unittest.TestCase):
