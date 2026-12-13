@@ -65,7 +65,7 @@
     });
   }
 
-  function showToast(msg) {
+  function showToast(msg, duration = 3600) {
     let el = document.getElementById('l2tBridgeToast');
     if (!el) {
       el = document.createElement('div');
@@ -79,7 +79,7 @@
     el.style.opacity = '1';
     el.style.display = 'block';
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => { el.style.opacity = '0'; setTimeout(() => { el.style.display = 'none'; }, 220); }, 3600);
+    showToast._t = setTimeout(() => { el.style.opacity = '0'; setTimeout(() => { el.style.display = 'none'; }, 220); }, duration);
   }
 
   // ======================== 2. onlineroomse 视频流捕获 ========================
@@ -1451,6 +1451,14 @@
       }
     })();
 
+    async function exportLecturePdf(lid, style) {
+      const result = await api.pku_styled_pdf(lid, style);
+      if (!result?.ok || !result.saved_path) {
+        throw new Error(result?.error || '未确认 PDF 保存位置，请重试');
+      }
+      showToast('PDF 已保存到 ' + result.saved_path, 10000);
+    }
+
     async function studyAction(v, action, style, seconds) {
       const vid = v.video_id;
       if (preparing.has(vid)) return;
@@ -1464,9 +1472,7 @@
         if (prepared.error) throw new Error(prepared.error);
         const lid = prepared.id;
         if (action === 'export') {
-          const result = await api.pku_styled_pdf(lid, style);
-          if (result.error) throw new Error(result.error);
-          showToast('已导出到下载目录：' + result.filename);
+          await exportLecturePdf(lid, style);
           return;
         }
         if (action === 'sheet') {
@@ -1739,9 +1745,7 @@
         const orig = btn.textContent;
         btn.disabled = true; btn.textContent = '⏳ 导出中…';
         try {
-          const res = await api.pku_styled_pdf(st.dataset.styledLec, st.dataset.styledMode);
-          if (res.error) throw new Error(res.error);
-          showToast(`已导出 ${res.filename} 到下载目录`);
+          await exportLecturePdf(st.dataset.styledLec, st.dataset.styledMode);
         } catch (err) { showToast('导出失败：' + err.message); }
         finally { btn.disabled = false; btn.textContent = orig; }
         return;

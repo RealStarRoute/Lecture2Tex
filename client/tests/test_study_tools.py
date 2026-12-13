@@ -106,6 +106,30 @@ class StudyToolsTest(unittest.TestCase):
         cheatsheet.CHEATSHEET_DIR, pdf_tools.BOOKLET_DIR, pdf_tools.STYLED_DIR = self._orig_dirs
         self.tmp.cleanup()
 
+    def test_cloud_export_without_video(self):
+        from unittest.mock import Mock
+        from app.routes import tools_routes as tools
+        folder = self.course_dir / "2026-12-03"
+        folder.mkdir()
+        _make_dummy_pdf(folder / "cloud.pdf", "Cloud", pages=3)
+        (folder / "pku_meta.json").write_text('{"video_id":"v1"}')
+        lid = vault._encode_id(folder.relative_to(self.root).as_posix())
+        downloads = self.root / "下载 目录"
+        with patch.object(tools, "_downloads_dir", return_value=downloads), patch.object(tools.subprocess, "Popen"):
+            for style, count in (("standard", 3), ("ipad", 3), ("print", 2), ("standard", 3)):
+                handler = Mock()
+                handler._body.return_value = dict(lecture_id=lid, style=style, save=True)
+                tools.dispatch(None, handler, "POST", "/api/tools/styled-pdf", {}, {}, "local", True)
+                resp = handler._json.call_args.args[0]
+                self.assertTrue(resp.get("ok"), resp)
+                saved = downloads / resp["filename"]
+                self.assertEqual(saved, Path(resp["saved_path"]))
+                with pdf_tools._import_pymupdf().open(saved) as pdf:
+                    self.assertEqual(len(pdf), count)
+            self.assertEqual(len(list(downloads.glob("*.pdf"))), 4)
+            tools.dispatch(None, handler, "POST", "/api/tools/styled-pdf", {}, {}, "local", False)
+            self.assertIn("error", handler._json.call_args.args[0])
+
     def test_course_booklet_pdf_with_cover_toc_and_bookmarks(self):
         lecs = vault.list_lectures()
         cid = lecs[0]["course_id"]

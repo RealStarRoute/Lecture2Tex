@@ -22,19 +22,52 @@ from app import pdf_tools as pdfmod
 from app import readonly as readonlymod
 
 
+def _downloads_dir() -> Path:
+    if os.name == "nt":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+                folder, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
+                path = Path(os.path.expandvars(folder))
+                if path.is_absolute():
+                    return path
+        except OSError:
+            pass
+    return Path.home() / "Downloads"
+
+
 def _save_file_to_downloads(src: Path, filename: str) -> Path:
-    dl_dir = Path.home() / "Downloads"
-    if not dl_dir.is_dir():
-        dl_dir = Path.home()
-    target = dl_dir / filename
-    if src.resolve() != target.resolve():
-        shutil.copy2(src, target)
+    folder = _downloads_dir()
+    name = Path(filename)
+    if name.name != filename or name.suffix.lower() != ".pdf":
+        raise ValueError("无效的 PDF 文件名")
+    folder.mkdir(parents=True, exist_ok=True)
+    expected = src.stat().st_size
+    if not expected:
+        raise ValueError("讲义文件为空")
+    # 独占创建，保留已有导出；使用本次导出时间，方便按修改时间查找。
+    for i in range(1000):
+        target = folder / (filename if not i else f"{name.stem} ({i}).pdf")
+        try:
+            output = target.open("xb")
+        except FileExistsError:
+            continue
+        try:
+            with output, src.open("rb") as source:
+                shutil.copyfileobj(source, output)
+            if target.stat().st_size != expected:
+                raise OSError("保存的文件大小不符")
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        break
+    else:
+        raise ValueError("下载目录同名文件过多，请先整理")
     if os.name == "nt":
         try:
-            subprocess.Popen(
-                ["explorer.exe", f"/select,{target}"],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            subprocess.Popen(["explorer.exe", "/select,", str(target)],
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError:
             pass
     return target
@@ -80,7 +113,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             )
             if body.get("save") and local_client:
                 saved = _save_file_to_downloads(Path(res["pdf_path"]), res["filename"])
-                res["saved_path"] = str(saved)
+                res.update(saved_path=str(saved), filename=saved.name)
             handler._json(res)
         except (ValueError, RuntimeError) as exc:
             handler._json({"error": str(exc)}, 400)
@@ -102,11 +135,17 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         lecture_id = str(body.get("lecture_id") or "").strip()
         style = str(body.get("style") or "").strip().lower()
         try:
+            if body.get("save") and not local_client:
+                raise ValueError("请从本地客户端导出 PDF")
             res = pdfmod.build_styled_pdf(lecture_id, style, compile_pdf=True)
-            if body.get("save") and local_client and res.get("pdf_path"):
+            if body.get("save"):
+                if not res.get("pdf_path"):
+                    raise ValueError("未生成可保存的 PDF 文件")
                 saved = _save_file_to_downloads(Path(res["pdf_path"]), res["filename"])
-                res["saved_path"] = str(saved)
+                res.update(saved_path=str(saved), filename=saved.name)
             handler._json(res)
+        except OSError as exc:
+            handler._json({"error": f"保存 PDF 失败，请检查下载目录和磁盘空间。{exc}"}, 400)
         except (ValueError, RuntimeError) as exc:
             handler._json({"error": str(exc)}, 400)
         return True
