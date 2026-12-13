@@ -186,6 +186,8 @@ class Execution:
         with self._db_lock:
             store.append_event(self.conn, self.jid, self.attempt, "log",
                                {"type": type_, "msg": str(msg)})
+        if str(msg).startswith("准备组件 · "):
+            self.beat(stage="install", pipeline_step=str(msg))
         print(f"[{self.jid[:6]}] {msg}", flush=True)
 
     def live(self, data: dict):

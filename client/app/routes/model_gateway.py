@@ -105,6 +105,15 @@ def complete(handler):
         content = choice["message"]["content"]
         usage = result.get("usage") or {}
         counts = {k: int(usage.get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
+        from app import usage as billing
+        counts["prompt_cache_hit_tokens"] = billing.tokens_of(usage)[2]
+        actual = billing._opt_float(usage.get("cost_cny"))
+        if actual is not None and actual >= 0:
+            counts["cost_cny"] = actual
+        else:
+            estimate = billing.gateway_estimate(model, counts)
+            if estimate is not None:
+                counts["estimated_cost_cny"] = estimate
         if not isinstance(content, str) or key in content or endpoint in content:
             raise ValueError
     except (OSError, ValueError, TypeError, IndexError, KeyError):
@@ -170,7 +179,9 @@ def redraw(handler):
                 raw = response.read(16 * 1024 * 1024 + 1)
             if len(raw) > 16 * 1024 * 1024 or not raw.startswith((b"\x89PNG", b"\xff\xd8")):
                 break
-            return handler._json({"data": [{"b64_json": base64.b64encode(raw).decode("ascii")}]})
+            from app import usage as billing
+            return handler._json({"data": [{"b64_json": base64.b64encode(raw).decode("ascii")}],
+                                  "usage": {"estimated_cost_cny": billing.gateway_estimate(payload["model"], {})}})
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return handler._json({"error": "重绘服务暂时无法响应"}, 502)
     return handler._json({"error": "重绘未完成"}, 502)

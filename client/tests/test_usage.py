@@ -114,6 +114,25 @@ class AggregationTest(unittest.TestCase):
         self.patcher.stop()
         self.tmp.cleanup()
 
+    def test_gateway_usage_and_read_only_legacy_pricing(self):
+        ts = _mktime(2026, 12, 13, 2)
+        url = "https://test.invalid/api/model/v1"
+        usage.record(base_url=url, model="lecture", stage="考前速查卡",
+                     usage=SAMPLE_USAGE, created_at=ts)
+        usage.record(base_url=url, model="lecture-redraw",
+                     usage={"estimated_cost_cny": 0.2}, created_at=ts)
+        usage.record(base_url=url, model="lecture", stage="未知",
+                     usage=SAMPLE_USAGE, created_at=ts)
+        for _ in range(2):
+            ov = usage.overview(days=1, now_ts=ts+1)
+            self.assertAlmostEqual(ov["summary_cards"]["today"]["cost_cny"], 2.808)
+            self.assertEqual(ov["totals"]["unpriced_ok"], 1)
+            self.assertEqual(ov["recent"][-1]["price_source"], "gateway_estimate")
+        with usage._db() as conn:
+            self.assertIsNone(conn.execute("SELECT cost_cny FROM api_usage WHERE stage='考前速查卡'").fetchone()[0])
+        self.assertEqual(usage.gateway_estimate("qwen/qwen3.5-plus", {"prompt_tokens": 1000}), 0.0008)
+        self.assertEqual(usage.estimate("lecture", {"estimated_cost_cny": 2, "cost_cny": 1})["cost_cny"], 1)
+
     def test_local_url_skipped_by_default(self):
         res = usage.record(
             base_url="http://127.0.0.1:8080/v1",

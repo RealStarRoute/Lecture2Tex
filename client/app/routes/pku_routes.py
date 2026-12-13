@@ -217,6 +217,12 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         elif syncmod.has_cloud_lecture(cfg, cid, vid, body):
             handler._json({"error": "本讲已有云端讲义，请在课堂实录中打开云端讲义，无需本地生成。"}, 409)
             return True
+        if not download_only and pipeline.ondemand.enabled():
+            try:
+                pipeline.ondemand.detect()
+            except RuntimeError as exc:
+                handler._json({"error": str(exc)}, 400)
+                return True
         ok_pipe, why_pipe = (True, "") if download_only else pipeline.available()
         if not ok_pipe:
             handler._json({"error": why_pipe}, 400)

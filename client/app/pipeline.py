@@ -24,6 +24,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import ondemand
 from . import config as cfgmod
 from . import usage as usagemod
 from .lecture_pdf import find_notes_pdf
@@ -285,6 +286,9 @@ def native_windows_python() -> Path | None:
         return None
     if os.environ.get("L2T_RUNTIME", "").strip().lower() == "wsl":
         return None
+    if ondemand.enabled():
+        engine = REPO / "python/python.exe"
+        return engine if engine.is_file() else REPO / "desktop/python/python.exe"
     cands: list[Path] = []
     env_py = os.environ.get("L2T_PYTHON", "").strip()
     if env_py:
@@ -318,6 +322,7 @@ def build_tex_compile_cmd(
     script: Path, tex_path: Path, out_dir: Path, repo_root: Path,
 ) -> tuple[list[str] | None, dict[str, str], str]:
     """构造本地 TeX→PDF 编译命令：Windows 优先走原生 Python + tectonic.exe，不可用时回退 WSL。"""
+    ondemand.ensure("tex")
     env = _native_tools_env(repo_root)
     if os.name == "nt":
         native_py = native_windows_python()
@@ -611,6 +616,8 @@ def _wsl_unc(path: str) -> tuple[str, str] | None:
 
 
 def _wsl_prefix(repo: Path) -> list[str]:
+    if ondemand.enabled():
+        raise PipelineError("单文件版只使用 Windows 本地组件，请重试以修复缺失组件")
     repo_unc = _wsl_unc(str(repo))
     distro = repo_unc[0] if repo_unc else os.environ.get("LECTURE_PIPELINE_WSL_DISTRO", "").strip()
     return ["wsl.exe", *(["-d", distro] if distro else []), "--exec"]
@@ -717,6 +724,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if not ok:
         raise PipelineError(why)
     media = Path(media_path).resolve()
+    generation_env = ondemand.ensure("generate", lambda msg: on_log("准备组件 · " + msg), cancel)
     env = dict(os.environ)
     if job_name and str(job_name).strip():
         env["LECTURE_API_JOB"] = str(job_name).strip()[:120]
@@ -759,6 +767,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         if native_py is not None and RUN_PY.is_file():
             use_win_native = True
             env.update(_native_tools_env(REPO))
+            env.update(generation_env)
             env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
             env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
             env.pop("LECTURE_USAGE_DB", None)

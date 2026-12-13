@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 import wave
 from typing import Callable
 
+from . import ondemand
 from .config import ROOT, project_path
 
 REPO_ROOT = ROOT.parent
@@ -64,10 +65,12 @@ def _find_bin(name: str, env_key: str) -> str:
 
 
 def _find_ffmpeg() -> str:
+    ondemand.ensure("media")
     return _find_bin("ffmpeg", "LECTURE_FFMPEG")
 
 
 def _find_ffprobe() -> str:
+    ondemand.ensure("media")
     ffprobe = _find_bin("ffprobe", "LECTURE_FFPROBE")
     if Path(ffprobe).is_file():
         return ffprobe
@@ -190,6 +193,8 @@ def _qwen_wsl_command(prefix: list[str], args: list[str]) -> list[str]:
 
 
 def qwen_asr_available() -> bool:
+    if ondemand.enabled():
+        return True
     if not ASR_QWEN_SCRIPT.is_file():
         return False
     has_bundled_vad = (REPO_ROOT / "steps" / "02_asr" / "assets" / "silero_vad_v6.onnx").is_file()
@@ -259,7 +264,8 @@ def transcribe_qwen(
         raise FileNotFoundError(f"未找到 Qwen3-ASR 脚本：{ASR_QWEN_SCRIPT}")
     wav_abs = Path(wav_path).resolve()
     q_lang = _qwen_language(language)
-    py_exe = _find_qwen_asr_python()
+    generated = ondemand.ensure("generate", on_log, cancel)
+    py_exe = generated.get("ASR_PY") or _find_qwen_asr_python()
     use_wsl = (os.name == "nt" and not py_exe and bool(shutil.which("wsl.exe")))
     if not py_exe and not use_wsl:
         raise FileNotFoundError("未找到 Qwen3-ASR 运行环境（~/venvs/asr/bin/python），请先配置 ASR_PY 或安装环境")
@@ -271,6 +277,7 @@ def transcribe_qwen(
     with TemporaryDirectory(dir=wav_abs.parent) as tmp:
         out_json = Path(tmp) / "asr.json"
         env = _clean_subproc_env()
+        env.update(generated)
         if use_wsl:
             from . import pipeline as pipelinemod
             prefix = pipelinemod._wsl_prefix(REPO_ROOT)
@@ -287,7 +294,7 @@ def transcribe_qwen(
             cmd = [
                 py_exe, str(ASR_QWEN_SCRIPT), str(wav_abs),
                 "--language", q_lang,
-                "--batch-size", "16",
+                "--batch-size", env.get("ASR_BATCH", "16"),
                 "--json", str(out_json),
             ]
             if ASR_HOTWORDS.is_file():

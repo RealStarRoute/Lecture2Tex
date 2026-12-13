@@ -3,12 +3,19 @@ import { apiGet, esc } from './api.js';
 const $ = (id) => document.getElementById(id);
 const state = { bound: false, period: 'day', data: null };
 
+function usageAmount(row) {
+  if (!row || row.cost_cny == null) return '未定价';
+  const missing = Number(row.unpriced_ok || 0);
+  if (missing && missing === row.requests) return '未定价';
+  return fmtYuan(row.cost_cny) + (missing ? '（另有 ' + missing + ' 次未定价）' : '');
+}
+
 function fmtYuan(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return '—';
   const a = Math.abs(n);
   if (a === 0) return '¥0.00';
-  if (a < 0.01) return '¥' + n.toFixed(4);
+  if (a < 0.01) return '¥' + n.toFixed(Math.abs(n) < 0.0001 ? 6 : 4);
   if (a < 100) return '¥' + n.toFixed(2);
   return '¥' + n.toFixed(1);
 }
@@ -34,7 +41,7 @@ function renderStats(ov) {
   const today = cards.today || {};
   const card = (title, item, subPrefix) => `
     <div class="stat">
-      <b>${fmtYuan(item.cost_cny || 0)}</b>
+      <b>${usageAmount(item)}</b>
       <span>${esc(title)} · ${fmtInt(item.ok || 0)} 次 · ${fmtTokensShort(item.prompt_tokens, item.completion_tokens)}${subPrefix ? `（${esc(subPrefix)}）` : ''}</span>
     </div>`;
   $('usageStats').innerHTML = [
@@ -61,7 +68,7 @@ function renderTrend() {
   const daysSel = $('usageDays') ? $('usageDays').value : '30';
   const spanLabel = daysSel === 'all' ? '全部时间' : `最近 ${daysSel} 天`;
   $('usageTrendMeta').textContent = meta.list.length
-    ? `${spanLabel}合计 ${fmtYuan(t.cost_cny || 0)} · ${fmtInt(t.ok || 0)} 次成功调用（共 ${meta.list.length} ${meta.unit}）`
+    ? `${spanLabel}合计 ${usageAmount(t)} · ${fmtInt(t.ok || 0)} 次成功调用（共 ${meta.list.length} ${meta.unit}）`
     : `${spanLabel}暂无成功调用`;
 
   if (!meta.list.length) {
@@ -74,7 +81,7 @@ function renderTrend() {
     const cost = Number(d.cost_cny) || 0;
     const h = cost > 0 ? Math.max(4, Math.round((cost / max) * 100)) : 2;
     const tipKey = state.period === 'week' ? `${d.key} (${d.label})` : d.key;
-    const tip = `${tipKey}：${fmtYuan(cost)} · ${fmtInt(d.requests)} 次 · 输入 ${fmtInt(d.prompt_tokens)} / 输出 ${fmtInt(d.completion_tokens)}`;
+    const tip = `${tipKey}：${usageAmount(d)} · ${fmtInt(d.requests)} 次 · 输入 ${fmtInt(d.prompt_tokens)} / 输出 ${fmtInt(d.completion_tokens)}`;
     const xLabel = i % step === 0 ? esc(d.label || d.key) : '';
     return `<div class="cbar" title="${esc(tip)}">
       <em class="cbar-val">${meta.list.length <= 12 && cost > 0 ? esc(fmtYuan(cost)) : ''}</em>
@@ -96,7 +103,7 @@ function renderStages(stages) {
     <div class="sbar">
       <span title="${esc(s.stage)}">${esc(shortText(stageShort(s.stage), 18))}</span>
       <div class="track"><i style="width:${Math.round((s.share || 0) * 100)}%"></i></div>
-      <span class="val">${fmtYuan(s.cost_cny)} · ${Math.round((s.share || 0) * 100)}% · ${fmtInt(s.requests)} 次</span>
+      <span class="val">${usageAmount(s)} · ${Math.round((s.share || 0) * 100)}% · ${fmtInt(s.requests)} 次</span>
     </div>`).join('');
 }
 
@@ -114,7 +121,7 @@ function renderVideos(videos) {
       <td class="num">${fmtInt(v.requests)}</td>
       <td class="num" title="其中缓存命中 ${fmtInt(v.cached_tokens)}">${fmtInt(v.prompt_tokens)}</td>
       <td class="num">${fmtInt(v.completion_tokens)}</td>
-      <td class="num"><b>${fmtYuan(v.cost_cny)}</b></td>
+      <td class="num"><b>${usageAmount(v)}</b></td>
       <td class="num">${esc(shortTs(v.last_iso))}</td>
     </tr>`).join('');
 }
@@ -131,7 +138,7 @@ function renderRecent(recent) {
     const badge = r.status === 'ok'
       ? '<span class="badge ok">成功</span>'
       : `<span class="badge bad" title="${esc(r.error)}">失败 ${r.http_status ?? ''}</span>`;
-    const tierTag = r.tier === 'peak' ? ' <span class="conf mid">峰</span>'
+    const tierTag = r.price_source === 'gateway_estimate' ? ' <span class="conf low">估算</span>' : r.tier === 'peak' ? ' <span class="conf mid">峰</span>'
       : (r.tier === 'offpeak' ? ' <span class="conf low">谷</span>'
         : (r.price_source === 'custom' ? ' <span class="conf low">自定义</span>'
           : (r.price_source === 'api' ? ' <span class="conf low">实付</span>' : '')));

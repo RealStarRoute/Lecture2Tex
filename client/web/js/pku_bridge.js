@@ -671,8 +671,14 @@
     const fmtYuan = (v) => {
       const n = Number(v) || 0;
       if (n === 0) return '¥0.00';
-      return n < 0.01 ? '¥' + n.toFixed(4) : '¥' + n.toFixed(2);
+      return n < 0.01 ? '¥' + n.toFixed(Math.abs(n) < 0.0001 ? 6 : 4) : '¥' + n.toFixed(2);
     };
+    function usageAmount(row) {
+      if (!row || row.cost_cny == null) return '未定价';
+      const missing = Number(row.unpriced_ok || 0);
+      if (missing && missing === row.requests) return '未定价';
+      return fmtYuan(row.cost_cny) + (missing ? '（另有 ' + missing + ' 次未定价）' : '');
+    }
     const fmtTok = (p, c) => {
       const t = (Number(p) || 0) + (Number(c) || 0);
       if (t >= 1e6) return (t / 1e6).toFixed(2) + 'M tok';
@@ -708,18 +714,19 @@
         return;
       }
       const cards = ov.summary_cards || {};
-      const mkCard = (label, it) => `<div class="l2t-stat"><b>${fmtYuan(it?.cost_cny)}</b><span>${esc(label)} · ${(it?.ok || 0).toLocaleString()} 次 · ${fmtTok(it?.prompt_tokens, it?.completion_tokens)}</span></div>`;
+      const mkCard = (label, it) => `<div class="l2t-stat"><b>${usageAmount(it)}</b><span>${esc(label)} · ${(it?.ok || 0).toLocaleString()} 次 · ${fmtTok(it?.prompt_tokens, it?.completion_tokens)}</span></div>`;
       const stages = (ov.by_stage || []).map(s =>
-        `<tr><td>${esc(s.stage)}</td><td class="num">${s.requests}</td><td class="num">${fmtTok(s.prompt_tokens, s.completion_tokens)}</td><td class="num"><b>${fmtYuan(s.cost_cny)}</b></td></tr>`
+        `<tr><td>${esc(s.stage)}</td><td class="num">${s.requests}</td><td class="num">${fmtTok(s.prompt_tokens, s.completion_tokens)}</td><td class="num"><b>${usageAmount(s)}</b></td></tr>`
       ).join('');
       const videos = (ov.videos || []).slice(0, 12).map(v =>
-        `<tr><td>${esc(v.job)}</td><td class="num">${v.requests}</td><td class="num">${fmtTok(v.prompt_tokens, v.completion_tokens)}</td><td class="num"><b>${fmtYuan(v.cost_cny)}</b></td></tr>`
+        `<tr><td>${esc(v.job)}</td><td class="num">${v.requests}</td><td class="num">${fmtTok(v.prompt_tokens, v.completion_tokens)}</td><td class="num"><b>${usageAmount(v)}</b></td></tr>`
       ).join('');
       const recent = (ov.recent || []).slice(0, 12).map(r =>
-        `<tr><td>${esc(String(r.iso || '').slice(5, 16))}</td><td>${esc(r.job || '')}</td><td>${esc(r.stage || '')}</td><td>${esc(r.model || '')}</td><td class="num">${fmtYuan(r.cost_cny)}</td></tr>`
+        `<tr><td>${esc(String(r.created_iso || '').slice(5, 16))}</td><td>${esc(r.job || '')}</td><td>${esc(r.stage || '')}</td><td>${esc(r.model || '')}</td><td class="num">${r.status === 'error' && r.cost_cny == null ? '—' : (r.price_source === 'gateway_estimate' ? '≈' : '') + usageAmount(r)}</td></tr>`
       ).join('');
 
       body.innerHTML = `
+        <p style="font-size:12px;color:#646b78">仅统计本机调用，含参考价估算。≈ 表示网关估价，未定价调用不计入费用。</p>
         <div class="l2t-stat-grid">
           ${mkCard('累计合计', cards.all_time || ov.totals)}
           ${mkCard('本月费用', cards.month)}
@@ -1271,10 +1278,12 @@
         progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:${pct}%"></i></div><div class="l2t-progmeta"><span>${esc(dl.msg || '正在下载视频…')}</span><span>${pct}%</span></div></div>`;
       } else if (job && ['queued', 'running'].includes(job.status)) {
         busy = true;
-        badgeText = '生成中';
+        const preparing = (job.pipeline_step || '').startsWith('准备组件 · ');
+        badgeText = preparing ? '准备组件' : '生成中';
         badgeCls = 'busy';
-        const pct = Math.max(5, Math.round((job.progress || 0) * 100));
-        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:${pct}%"></i></div><div class="l2t-progmeta"><span>${esc(job.pipeline_step || job.stage_label || '生成讲义中…')}</span><span>${pct}%</span></div></div>`;
+        const part = preparing && job.pipeline_step.match(/(\d+)%/);
+        const pct = preparing ? (part ? Math.min(100, Number(part[1])) : 0) : Math.max(5, Math.round((job.progress || 0) * 100));
+        progHtml = `<div class="l2t-prog"><div class="l2t-progbar"><i style="width:${pct}%"></i></div><div class="l2t-progmeta"><span>${esc(job.pipeline_step || job.stage_label || '生成讲义中…')}</span><span>${preparing ? '' : pct + '%'}</span></div></div>`;
       } else if (dl && dl.status === 'enqueued' && (!job || !['done', 'succeeded', 'error', 'failed', 'cancelled'].includes(job.status))) {
         busy = true;
         badgeText = '排队中';

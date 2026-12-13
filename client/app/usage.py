@@ -373,6 +373,43 @@ def _calc_from_rates(prompt: int, completion: int, cached: int, rates: dict[str,
     return round((miss * p_rate + cached * c_rate + completion * o_rate) / 1_000_000.0, 6)
 
 
+def gateway_estimate(model, usage, ts=None):
+    """七牛参考价，按实际请求类型计费。缺少计量信息时保持未定价。"""
+    prompt, completion, cached = tokens_of(usage)
+    if model == "kling-v2-1":
+        return 0.20  # 当前重绘接口固定一张图生图
+    if not (prompt or completion):
+        return None
+    if model == "deepseek/deepseek-v4.1-flash-1017":
+        rates = DEFAULT_PRICES["DeepSeek-V4.1-Flash"]["peak" if is_peak(ts) else "offpeak"]
+    elif model == "qwen/qwen3.5-plus":
+        p, c, o = ((0.8, 0.16, 4.8) if prompt <= 128000 else
+                   (2, 0.4, 12) if prompt <= 256000 else (4, 0.8, 24))
+        rates = dict(prompt=p, cached_prompt=c, completion=o)
+    else:
+        return None
+    return _calc_from_rates(prompt, completion, cached, rates)
+
+
+def _historical_gateway_costs(conn):
+    """只对已知的旧版纯文本任务估价，保留原始账本。"""
+    conn.create_function("lecture_estimate", 4, lambda p, c, h, ts: gateway_estimate(
+        "deepseek/deepseek-v4.1-flash-1017",
+        dict(prompt_tokens=p, completion_tokens=c, prompt_cache_hit_tokens=h), ts))
+    conn.execute("""
+        CREATE TEMP VIEW api_usage AS
+        WITH raw AS (SELECT *, cost_cny IS NULL AND model='lecture'
+            AND base_url LIKE '%/api/model/v1%' AND (prompt_tokens>0 OR completion_tokens>0)
+            AND stage IN ('真题热力图','真题考点统计','考前速查卡','纯语音总结') AS legacy
+            FROM main.api_usage)
+        SELECT id, created_at, base_url, model, tier, job, stage, prompt_tokens, completion_tokens,
+            cached_tokens, latency_ms, status, http_status, error,
+            CASE WHEN legacy THEN 'gateway_estimate' ELSE price_source END AS price_source,
+            CASE WHEN legacy THEN lecture_estimate(prompt_tokens,completion_tokens,cached_tokens,created_at)
+                 ELSE cost_cny END AS cost_cny FROM raw
+    """)
+
+
 def estimate(
     model: str,
     usage: dict | None,
@@ -394,6 +431,11 @@ def estimate(
             "cost_cny": reported,
         }
 
+    estimated = _opt_float(usage.get("estimated_cost_cny")) if isinstance(usage, dict) else None
+    if estimated is not None and estimated >= 0:
+        return dict(model=model, tier="gateway", price_source="gateway_estimate",
+                    prompt_tokens=prompt, completion_tokens=completion,
+                    cached_tokens=cached, cost_cny=round(estimated, 6))
     loaded = cfg if cfg is not None else _load_client_config()
     raw_model = (model or "").strip()
     cfg_model, custom_rates = _settings_custom_rates(loaded)
@@ -485,7 +527,7 @@ def record(
 
     p_tok, c_tok, _ = tokens_of(usage)
     has_billable_usage = (p_tok > 0 or c_tok > 0 or _reported_cost(usage) is not None)
-    if status == "ok" or has_billable_usage:
+    if status == "ok" or has_billable_usage or (isinstance(usage, dict) and usage.get("estimated_cost_cny") is not None):
         est = estimate(model, usage, ts)
         rec_model = est["model"] or (model or "").strip()
         tier = est["tier"]
@@ -562,6 +604,7 @@ def _empty_bucket(key: str, label: str, extra: dict | None = None) -> dict[str, 
         "key": key,
         "label": label,
         "requests": 0,
+        "unpriced_ok": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "cached_tokens": 0,
@@ -574,6 +617,7 @@ def _empty_bucket(key: str, label: str, extra: dict | None = None) -> dict[str, 
 
 def _add_bucket(bucket: dict[str, Any], row: sqlite3.Row) -> None:
     bucket["requests"] += 1
+    bucket["unpriced_ok"] += int(row["cost_cny"] is None)
     bucket["prompt_tokens"] += int(row["prompt_tokens"] or 0)
     bucket["completion_tokens"] += int(row["completion_tokens"] or 0)
     bucket["cached_tokens"] += int(row["cached_tokens"] or 0)
@@ -591,6 +635,7 @@ def _period_totals(conn: sqlite3.Connection, now_ts: float | None = None) -> dic
     def _agg(since_ts: float | None, label: str) -> dict[str, Any]:
         cols = (
             "SELECT COUNT(*) AS requests,"
+            f" SUM(CASE WHEN {_BILLABLE_PRED} AND cost_cny IS NULL THEN 1 ELSE 0 END) AS unpriced_ok,"
             " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
@@ -604,6 +649,7 @@ def _period_totals(conn: sqlite3.Connection, now_ts: float | None = None) -> dic
             r = conn.execute(cols + " WHERE created_at >= ?", (since_ts,)).fetchone()
         return {
             "label": label,
+            "unpriced_ok": int(r["unpriced_ok"] or 0),
             "requests": int(r["requests"] or 0),
             "ok": int(r["ok"] or 0),
             "prompt_tokens": int(r["prompt_tokens"] or 0),
@@ -752,6 +798,7 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
     ok_scope = f"{scope} AND {_BILLABLE_PRED}"
     conn = connect()
     try:
+        _historical_gateway_costs(conn)
         t = conn.execute(
             "SELECT COUNT(*) AS requests,"
             " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
@@ -816,7 +863,7 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
             " COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,"
             " COALESCE(SUM(completion_tokens),0) AS completion_tokens,"
             " COALESCE(SUM(cached_tokens),0) AS cached_tokens,"
-            " COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny"
+            " SUM(cost_cny IS NULL) AS unpriced_ok, COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny"
             f" FROM api_usage{ok_scope} GROUP BY stage",
             args,
         ):
@@ -824,7 +871,7 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
             row = stages.setdefault(
                 name,
                 {
-                    "stage": name,
+                    "stage": name, "unpriced_ok": 0,
                     "requests": 0,
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
@@ -832,7 +879,7 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
                     "cost_cny": 0.0,
                 },
             )
-            for k in ("requests", "prompt_tokens", "completion_tokens", "cached_tokens"):
+            for k in ("requests", "prompt_tokens", "completion_tokens", "cached_tokens", "unpriced_ok"):
                 row[k] += int(r[k] or 0)
             row["cost_cny"] = round(row["cost_cny"] + float(r["cost_cny"] or 0.0), 6)
         by_stage = sorted(stages.values(), key=lambda x: (-x["cost_cny"], -x["requests"]))
@@ -844,7 +891,7 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
             " COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,"
             " COALESCE(SUM(completion_tokens),0) AS completion_tokens,"
             " COALESCE(SUM(cached_tokens),0) AS cached_tokens,"
-            " COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny,"
+            " SUM(cost_cny IS NULL) AS unpriced_ok, COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny,"
             " COUNT(DISTINCT stage) AS stage_count,"
             " MIN(created_at) AS first_at, MAX(created_at) AS last_at"
             f" FROM api_usage{ok_scope} GROUP BY job ORDER BY last_at DESC LIMIT 300",

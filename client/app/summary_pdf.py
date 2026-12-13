@@ -788,6 +788,8 @@ def compile_summary_pdf(
             parts.insert(0, b)
     env["PATH"] = os.pathsep.join(parts)
 
+    from . import ondemand
+    ondemand.ensure("tex", on_log)
     local_tectonic = _find_tectonic()
     use_wsl = (os.name == "nt" and not local_tectonic and bool(shutil.which("wsl.exe")))
     if not local_tectonic and not use_wsl:

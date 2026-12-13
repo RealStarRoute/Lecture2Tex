@@ -363,6 +363,8 @@ def _download_hls_ffmpeg(
         _update_task(key, status="downloading", progress=0.93, msg="分片下载完成，等待本地解密封装 MP4…")
         last_err_text = ""
         remux_ok = False
+        from . import ondemand
+        ondemand.ensure("media", lambda msg: _update_task(key, status="downloading", progress=0.94, msg=msg))
         with _REMUX_LOCK:
             _update_task(key, status="downloading", progress=0.95, msg="正在本地解密封装 MP4…")
             for use_bsf in (True, False):

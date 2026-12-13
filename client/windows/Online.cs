@@ -1,0 +1,102 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+class Online {
+    static string ChooseRoot() {
+        var local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Jixue");
+        string record=Path.Combine(local,"install-v1.txt");
+        if(File.Exists(record)) return File.ReadAllText(record).Trim();
+        Directory.CreateDirectory(local);
+        var sid=WindowsIdentity.GetCurrent().User;
+        var choices=DriveInfo.GetDrives().Where(d=>d.IsReady && d.DriveType==DriveType.Fixed && d.DriveFormat=="NTFS")
+            .OrderByDescending(d=>d.AvailableFreeSpace);
+        foreach(var drive in choices) {
+            string dest=Path.Combine(drive.Name,"Jixue-"+sid.Value);
+            if(drive.Name==Path.GetPathRoot(local) && local.All(c=>c<128) && local.Length<70)
+                dest=Path.Combine(local,"v1");
+            try {
+                var acl=new DirectorySecurity();
+                acl.SetAccessRuleProtection(true,false);
+                acl.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+                var dir=Directory.CreateDirectory(dest,acl);
+                if ((dir.Attributes & FileAttributes.ReparsePoint)!=0 ||
+                    !dir.GetAccessControl().GetOwner(typeof(SecurityIdentifier)).Equals(sid)) continue;
+                File.WriteAllText(record,dest);
+                return dest;
+            } catch(UnauthorizedAccessException) {} catch(IOException) {}
+        }
+        throw new Exception("找不到可写的 NTFS 安装盘。");
+    }
+    static void Extract(string name,string root) {
+        Directory.CreateDirectory(root);
+        using(var zip=new ZipArchive(Assembly.GetExecutingAssembly().GetManifestResourceStream(name),ZipArchiveMode.Read)) {
+            foreach(var e in zip.Entries) {
+                string dst=Path.GetFullPath(Path.Combine(root,e.FullName));
+                if(!dst.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException();
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                e.ExtractToFile(dst,true);
+            }
+        }
+    }
+    static string Prepare(string path) {
+        using(var mutex=new Mutex(false,@"Local\JixueDesktop-v1")) {
+            try {mutex.WaitOne();} catch(AbandonedMutexException) {}
+            try {
+                string root=path??ChooseRoot();
+                string marker=Path.Combine(root,".desktop");
+                string version=Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString();
+                if(!File.Exists(marker)||File.ReadAllText(marker)!=version ||
+                   !File.Exists(Path.Combine(root,@"desktop\python\pythonw.exe")) ||
+                   !File.Exists(Path.Combine(root,@"client\launch_client.py"))) {
+                    Extract("desktop",Path.Combine(root,"desktop"));
+                    Extract("client",root);
+                    File.WriteAllText(marker,version);
+                }
+                return root;
+            } finally {mutex.ReleaseMutex();}
+        }
+    }
+    [STAThread] static int Main(string[] args) {
+        bool test=args.Length==2 && args[0]=="--prepare";
+        Application.EnableVisualStyles();
+        try {
+            if(test) {
+                string root=Path.GetFullPath(args[1]);
+                if(Directory.Exists(root)) throw new IOException("测试目录必须为空且不存在");
+                Prepare(root);
+                return 0;
+            }
+            string folder;
+            using(var form=new Form {Text="记学", Width=450, Height=145, StartPosition=FormStartPosition.CenterScreen,
+                ControlBox=false,FormBorderStyle=FormBorderStyle.FixedDialog}) {
+                form.Controls.Add(new Label {Text="正在启动记学，首次打开需要展开客户端…",Left=26,Top=24,Width=395,Height=30});
+                form.Controls.Add(new ProgressBar {Style=ProgressBarStyle.Marquee,Left=26,Top=65,Width=380});
+                var task=Task.Run(()=>Prepare(null));
+                while(!task.IsCompleted) {
+                    if(!form.Visible)form.Show();
+                    Application.DoEvents();Thread.Sleep(60);
+                }
+                folder=task.GetAwaiter().GetResult();
+            }
+            var psi=new ProcessStartInfo(Path.Combine(folder,@"desktop\python\pythonw.exe"),"-Es -X utf8 online_start.py")
+                {WorkingDirectory=folder,UseShellExecute=false,CreateNoWindow=true};
+            psi.EnvironmentVariables.Remove("PYTHONHOME");
+            psi.EnvironmentVariables.Remove("PYTHONPATH");
+            Process.Start(psi);
+            return 0;
+        } catch(Exception ex) {
+            if(!test)MessageBox.Show(ex.Message,"记学启动失败");
+            return 1;
+        }
+    }
+}

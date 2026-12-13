@@ -1,0 +1,80 @@
+"""将离线包拆成单文件学生客户端和按需分发的资源。"""
+import argparse
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+parser = argparse.ArgumentParser()
+parser.add_argument("offline", type=Path)
+parser.add_argument("out", type=Path)
+parser.add_argument("--app-only", action="store_true")
+args = parser.parse_args()
+out = args.out.resolve()
+out.mkdir(exist_ok=True, parents=True)
+src = args.offline.resolve()
+manifest = out / "assets.json"
+packages = set("""webview pythonnet clr_loader clr.py _cffi_backend cffi pycparser
+proxy_tools bottle.py typing_extensions.py requests idna certifi urllib3 charset_normalizer
+pymupdf fitz pywebview""".split())
+
+
+def light(n):
+    if not n.startswith("python/") or "/pymupdf/layout/" in n:
+        return False
+    if "/site-packages/" not in n:
+        return not n.startswith(("python/tcl/", "python/Lib/test/", "python/Lib/idlelib/"))
+    top = n.split("/site-packages/")[1].split("/")[0]
+    return (top in packages or top.startswith("_cffi_backend.") or
+            (top.endswith(".dist-info") and top.split("-")[0] in packages))
+
+
+if not args.app_only:
+    with zipfile.ZipFile(src/"runtime.zip") as z:
+        selections = {
+            "desktop": light,
+            "media": lambda n: n.startswith("tools/bin/ff"),
+            "tex": lambda n: n.startswith("tex-cache/") or n.endswith("/tectonic.exe"),
+        }
+        for label, keep in selections.items():
+            print("生成", label, flush=True)
+            with zipfile.ZipFile(out/(label+".zip"), "w", zipfile.ZIP_DEFLATED, compresslevel=6) as w:
+                for f in z.infolist():
+                    if keep(f.filename):
+                        w.writestr(f.filename, z.read(f))
+    data = {}
+    for name in ("runtime", "models", "media", "tex"):
+        p = (src if name in ("runtime", "models") else out)/(name+".zip")
+        with zipfile.ZipFile(p) as z:
+            size = sum(f.file_size for f in z.infolist())
+        digest = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(4 << 20), b""):
+                digest.update(chunk)
+        data[name] = dict(size=p.stat().st_size, unpack=size, sha256=digest.hexdigest())
+    manifest.write_text(json.dumps(data, indent=2), encoding="ascii")
+
+with zipfile.ZipFile(src/"app.zip") as z, zipfile.ZipFile(out/"client.zip","w",zipfile.ZIP_DEFLATED) as w:
+    paths = set(z.namelist())
+    paths.add("client/app/ondemand.py")
+    for n in sorted(paths):
+        f = ROOT/n if n != "verify.py" else HERE/n
+        if f.is_file():
+            if re.search(rb"10\.129\.80\.196|sk-[\w-]{24,}|l2t_a_[\w-]{16,}|BEGIN .*PRIVATE KEY-----", f.read_bytes()):
+                raise ValueError("疑似私密配置 "+n)
+            w.write(f, n)
+        else:
+            raise FileNotFoundError(f)
+    w.write(manifest,"assets.json")
+    w.write(HERE/"online_start.py","online_start.py")
+csc = Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+subprocess.run([csc, "/nologo", "/target:winexe", "/platform:x64", "/codepage:65001",
+                "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
+                "/resource:desktop.zip,desktop", "/resource:client.zip,client",
+                "/out:记学.exe", HERE/"Online.cs"], cwd=out, check=True)
+print(out/"记学.exe")
