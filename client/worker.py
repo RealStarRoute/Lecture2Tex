@@ -302,14 +302,15 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
     ex.log(f"任务开始：{job['media_path']}（backend={backend}）")
 
     pdf = pipeline.resolve_result_file(work, "notes.pdf")
-    if pdf.exists():
+    from app.vault import writing_failed
+    if pdf.exists() and not writing_failed(work) and not (work / ".publication-pending").exists():
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:
         skip = pipeline.reuse_skip(work, media, params)
         options = {"skip": skip}
         if audio_only:
             options["audio_only"] = True
-        if params.get("ignore_review_block"):
+        if params.get("ignore_review_block") and not writing_failed(work):
             options["unblocked_review"] = True
             if (work / "notes.tex").is_file() and (work / "notes.tex").stat().st_size > 20:
                 # 已有 notes.tex 且用户选择忽略剩余校验争议/手工微调后直接编 PDF
@@ -369,6 +370,8 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                     pdf = _invoke_run(options)
                     break
                 except pipeline.PipelineError:
+                    if writing_failed(work):
+                        raise
                     # 若在 ⑥b 内容校验被拦截且 notes.tex 已存在，刷新 manifest 哈希（兼容局部补丁已更新 TeX）
                     # 并自动从断点续跑 ⑥b+⑦（不重跑 ①–⑥，最多重试 max_review_retries 轮）。
                     if ex.cancel_event.is_set() or params.get("ignore_review_block"):

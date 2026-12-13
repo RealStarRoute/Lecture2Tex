@@ -127,8 +127,25 @@ class FakeRunShBase(unittest.TestCase):
         repo = Path(self.td.name) / "repo"
         repo.mkdir()
         self.run_sh = repo / "run.sh"
-        self.run_sh.write_text(FAKE_RUN_SH, encoding="utf-8")
+        self.run_sh.write_text(FAKE_RUN_SH, encoding="utf-8", newline="\n")
         self.run_sh.chmod(0o755)
+        if os.name == "nt":
+            # Windows 原生入口不读取 RUN_SH，必须同时隔离 RUN_PY，避免启动真实生成。
+            import shutil
+            git = Path(shutil.which("git") or "git")
+            bash = git.parent.parent / "bin" / "bash.exe"
+            if not bash.exists():
+                self.skipTest("此 shell 测试需要 Git Bash")
+            runner = repo / "run_pipeline.py"
+            runner.write_text(
+                "import sys, subprocess, pathlib\n"
+                f"cmd = [{bash.as_posix()!r}, {self.run_sh.as_posix()!r}]\n"
+                "cmd += [pathlib.Path(sys.argv[1]).as_posix(), *sys.argv[2:]]\n"
+                "sys.exit(subprocess.call(cmd))\n", encoding="utf8")
+            for name, value in (("RUN_PY", runner), ("native_windows_python", lambda: Path(sys.executable))):
+                patcher = mock.patch.object(pipeline, name, value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
         self.media = Path(self.td.name) / "1.mp4"
         self.media.write_bytes(b"fake-video")
         self.work = Path(self.td.name) / "work"

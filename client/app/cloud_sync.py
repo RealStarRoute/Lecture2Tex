@@ -873,7 +873,7 @@ def publish_course(
         raise ValueError("云端仅支持单讲发布，不能单独发布合订本")
     lock = _get_publish_lock(cid)
     with lock:
-        all_pdfs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf")]
+        all_pdfs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf") and not x.get("writing_failed")]
         bindings = pku_sync.publishable_lectures(cid, rec, all_pdfs)
         if generated_lecture_dir is not None:
             generated = generated_lecture_dir.resolve()
@@ -890,17 +890,20 @@ def publish_course(
             alias_list.append(lcourse)
         uploaded_lectures = 0
         existing_lectures = 0
+        rejected = 0
         catalog = fetch_catalog(cfg, force=True, use_public_gateway=False) if service_publish else fetch_catalog(cfg, force=True)
         if s["student"] and not catalog.get("online"):
             raise RuntimeError("云端目录暂不可用，下次同步将重试")
         cur_cat = (catalog.get("courses") or {}) if catalog.get("online") else {}
         remote_lecs = (cur_cat.get(cid) or {}).get("lectures") or {}
+        repairs = {row["video_id"]: row["sha256"] for row in remote_lecs.values()
+                   if row.get("video_id") and row.get("needs_replacement") and row.get("sha256")}
         remote_video_ids = {entry.get("video_id") for entry in remote_lecs.values() if entry.get("file")}
         contribution_url = f"{s['base_url']}/api/cloud/contributions/{urllib.parse.quote(cid, safe='')}"
         recordings = {v["video_id"]: v for v in rec["videos"] if v.get("video_id")}
         for lec in lecs:
             vid_id = bindings[lec["id"]]
-            if skip_existing and vid_id in remote_video_ids:
+            if skip_existing and vid_id in remote_video_ids and vid_id not in repairs:
                 existing_lectures += 1
                 continue
             ldir = vault.resolve_lecture_dir(lec["id"])
@@ -909,6 +912,9 @@ def publish_course(
                 raise RuntimeError("待发布的单讲 PDF 已不存在，请刷新课程")
             lkey = _safe_id(ldir.name if ldir else lec["id"])
             lsha = _sha256_file(lpdf)
+            if repairs.get(vid_id) == lsha:
+                existing_lectures += 1
+                continue
             previous = remote_lecs.get(lkey) or {}
             if previous.get("sha256") == lsha and previous.get("video_id") == vid_id:
                 existing_lectures += 1
@@ -919,22 +925,29 @@ def publish_course(
             if s["student"]:
                 lurl = contribution_url
                 ldate = str(recording.get("date") or ldate)
-            reply = _put_pdf_file(
-                lurl, lpdf, admin_token=publish_token,
-                extra_headers={
-                    "X-Lecture-Title": urllib.parse.quote(str(recording.get("title") or lec.get("title") or lkey)),
-                    "X-Lecture-Date": urllib.parse.quote(ldate),
-                    "X-Video-Id": urllib.parse.quote(vid_id),
-                    "X-Course-Name": urllib.parse.quote(cname),
-                    "X-Course-Term": urllib.parse.quote(term),
-                    "X-Course-Raw-Name": urllib.parse.quote(raw_name),
-                    "X-Course-Teacher": urllib.parse.quote(teacher),
-                    "X-Course-Aliases": urllib.parse.quote("|".join(alias_list)),
-                    **({"X-Defer-Booklet": "1"} if s["student"] else {}),
-                    **({"X-Skip-Existing-Video": "1"} if skip_existing else {}),
-                },
-                timeout=s["timeout"],
-            )
+            try:
+                reply = _put_pdf_file(
+                    lurl, lpdf, admin_token=publish_token,
+                    extra_headers={
+                        **({"X-Replace-SHA256": repairs[vid_id]} if vid_id in repairs else {}),
+                        "X-Lecture-Title": urllib.parse.quote(str(recording.get("title") or lec.get("title") or lkey)),
+                        "X-Lecture-Date": urllib.parse.quote(ldate),
+                        "X-Video-Id": urllib.parse.quote(vid_id),
+                        "X-Course-Name": urllib.parse.quote(cname),
+                        "X-Course-Term": urllib.parse.quote(term),
+                        "X-Course-Raw-Name": urllib.parse.quote(raw_name),
+                        "X-Course-Teacher": urllib.parse.quote(teacher),
+                        "X-Course-Aliases": urllib.parse.quote("|".join(alias_list)),
+                        **({"X-Defer-Booklet": "1"} if s["student"] else {}),
+                        **({"X-Skip-Existing-Video": "1"} if skip_existing else {}),
+                    },
+                    timeout=s["timeout"],
+                )
+            except RuntimeError as exc:
+                if not isinstance(exc.__cause__, urllib.error.HTTPError) or exc.__cause__.code != 422:
+                    raise
+                rejected += 1
+                continue
             if s["student"] and not reply.get("ok"):
                 raise RuntimeError("讲义归档尚未完成")
             if reply.get("skipped_existing") or (reply.get("lecture") or {}).get("skipped_existing"):
@@ -956,6 +969,8 @@ def publish_course(
         else:
             entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
         sources = _publish_sources(lecs, bindings, entry, contribution_url, s["timeout"]) if s["student"] else (0, 0)
+        if rejected:
+            raise RuntimeError(f"{rejected} 份讲义未通过云端质量检查，请重新生成。其他讲义已处理。")
         return {
             "ok": True,
             "course": entry,

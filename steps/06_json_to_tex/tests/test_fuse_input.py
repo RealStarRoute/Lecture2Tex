@@ -36,6 +36,27 @@ def _fuse() -> dict:
 
 
 class FuseInputTest(unittest.TestCase):
+    def test_retry_only_failed_section(self):
+        import json_to_tex as writer
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = _fuse()
+            data["sections"].append(dict(data["sections"][0], id=2, title="第二节"))
+            (root / "fuse.json").write_text(json.dumps(data), encoding="utf8")
+            tex = root / "notes.tex"
+            tex.write_text("old", encoding="utf8")
+            args = [tmp, "--no-plan", "--workers", "1", "--api", "mock"]
+            good = (r"\section{函数}函数的定义域为实数。", {"prompt_tokens": 1, "completion_tokens": 1})
+            with patch.object(writer, "chat", side_effect=[good, RuntimeError("offline"), good]) as chat, \
+                    patch.object(writer, "section_compile_error", return_value=None):
+                self.assertEqual(writer.main(args), 1)
+                self.assertEqual(tex.read_text("utf8"), "old")
+                self.assertTrue((root / ".writing-incomplete").exists())
+                self.assertEqual(writer.main(args), 0)
+                self.assertEqual(chat.call_count, 3)
+                self.assertFalse((root / ".writing-incomplete").exists())
+
     def test_reads_fuse_without_upstream_files(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -167,7 +167,7 @@ def _download_queue():
                 if view["cloud_note"].get("offline"):
                     raise ConnectionError("云端目录离线")
                 missing = [v for v in reversed(view["videos"])
-                           if v.get("cloud_lecture") and not (v.get("local_lecture") or {}).get("has_pdf")]
+                           if v.get("cloud_lecture") and _needs_download(v)]
                 for i, video in enumerate(missing):
                     with _sync_lock:
                         _progress[cid].update(done=i, total=len(missing))
@@ -189,6 +189,17 @@ def _download_queue():
             return
 
 
+def _needs_download(video):
+    local = video.get("local_lecture") or {}
+    if not local.get("has_pdf"):
+        return True
+    cloud = video["cloud_lecture"]
+    if local.get("cloud_copy") and cloud.get("replaces_sha256"):
+        folder = vault.resolve_lecture_dir(local["id"])
+        return bool(folder and vault._load_json(folder / "cloud_index.json").get("sha256") != cloud["sha256"])
+    return False
+
+
 def prepare(cfg, cid, vid, *, snapshot=None):
     from . import pku_downloader
     with _LOCKS[hash(cid) % len(_LOCKS)]:
@@ -205,8 +216,12 @@ def prepare(cfg, cid, vid, *, snapshot=None):
             course = vault.sanitize_course_name(view["local_course"])
             folder, _ = pku_downloader._allocate_lecture_dir(
                 course, vid, course_id=cid, date=video["date"], title=video["title"])
-        if snapshot and vault._find_pdf(folder):
-            return
+        if snapshot:
+            current = vault._find_pdf(folder)
+            refresh = (local.get("cloud_copy") and cloud.get("replaces_sha256")
+                       and current == folder / "cloud.pdf")
+            if current and not refresh:
+                return
         meta = vault._load_json(folder / "pku_meta.json")
         if not meta.get("video_id") and meta.get("pku_course_id", cid) == cid:
             match = {"pku_course_id": cid, "video_id": vid,

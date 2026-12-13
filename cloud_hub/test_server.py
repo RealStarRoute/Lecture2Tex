@@ -187,6 +187,32 @@ class CloudHubServerTest(unittest.TestCase):
         self.assertNotEqual(json.loads(body)["lecture"]["lecture_key"], "one")
         self.assertEqual(self._req("GET", course + "one", token=self.read_tok)[2], first)
 
+    def test_repair_only_flagged_current_version(self):
+        import hashlib
+        import os
+        from unittest.mock import patch
+        path = "/api/v1/courses/_222_1/lectures/example"
+        old = b"%PDF-1.5\nold\n%%EOF\n"
+        new = old.replace(b"old", b"new")
+        headers = {"X-Video-Id": "vid", "X-Skip-Existing-Video": "1"}
+
+        def put(data):
+            status, _, body = self._req("PUT", path, token=self.admin_tok, data=data, headers=headers)
+            self.assertEqual(status, 200)
+            return json.loads(body)["lecture"]
+
+        digest = hashlib.sha256(old).hexdigest()
+        put(old)
+        headers["X-Replace-SHA256"] = digest
+        self.assertTrue(put(new)["skipped_existing"])
+        with patch.dict(os.environ, HUB_REPAIR_SHA256=digest):
+            headers["X-Replace-SHA256"] = "0" * 64
+            self.assertTrue(put(new)["skipped_existing"])
+            headers["X-Replace-SHA256"] = digest
+            self.assertEqual(put(new)["replaces_sha256"], digest)
+            self.assertTrue(put(old)["skipped_existing"])
+            self.assertEqual(self._req("GET", path, token=self.read_tok)[2], new)
+
     def test_open_read_with_admin_only_publish_token(self):
         # 未设 read_token、仅设 admin_token：所有人无需令牌即可 GET，但 PUT/DELETE 仍被 403 拦截
         with tempfile.TemporaryDirectory() as td2:

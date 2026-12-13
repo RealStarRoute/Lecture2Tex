@@ -65,6 +65,14 @@ def _receive_contribution(handler, course_id: str) -> None:
                for key in ("X-Lecture-Title", "X-Lecture-Date", "X-Course-Name", "X-Course-Term")}
     headers["X-Video-Id"] = video_id
     headers["X-Contributor"] = subject
+    if index.get("quality_issue"):
+        return handler._json({"error": "检测到大量原始转写或空章节，请重新生成讲义"}, 422)
+    replace = handler.headers.get("X-Replace-SHA256", "")
+    if replace:
+        if (not re.fullmatch("[0-9a-f]{64}", replace) or index.get("text_length", 0) < 1500
+                or not index.get("pages")):
+            return handler._json({"error": "修订版缺少正文、时间定位或有效版本信息"}, 422)
+        headers["X-Replace-SHA256"] = replace
     headers["X-Skip-Existing-Video"] = "1"
     try:
         result = cloudmod._put_pdf(url, data, admin_token=token, extra_headers=headers, timeout=120)

@@ -816,11 +816,12 @@ def has_cloud_lecture(cfg: dict, cid: str, vid: str, meta: dict) -> bool:
         catalog.get("courses") or {}, term=str(rec.get("term") or ""),
         teacher=extract_course_teacher(rec) or str(meta.get("teacher") or ""),
     )
-    return bool(course.get("available") and _match_cloud_lecture({
+    hit = course.get("available") and _match_cloud_lecture({
         "video_id": vid,
         "date": video.get("date") or meta.get("date"),
         "title": video.get("title") or meta.get("title"),
-    }, course.get("lectures") or [], videos))
+    }, course.get("lectures") or [], videos)
+    return bool(hit and not hit.get("needs_replacement"))
 
 
 def build_course_view(

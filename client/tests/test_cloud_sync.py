@@ -83,13 +83,15 @@ class CloudSyncClientTest(unittest.TestCase):
             thread = threading.Thread(target=public.serve_forever, daemon=True)
             thread.start()
 
-            def submit(video_id, data, origin=None, digest=None):
+            def submit(video_id, data, origin=None, digest=None, replace=None):
                 headers = {
                            "Content-Type": "application/pdf", "X-Video-Id": video_id,
                            "X-Course-Name": quote("信息科学中的物理学（上）")}
                 from app import gateway_security
                 with patch.object(gateway_security.config, "db_dir", return_value=self.root / "security"):
                     headers["X-L2T-Session"] = gateway_security._sign({"kind": "access", "sid": "student-test", "exp": __import__("time").time()+60})
+                if replace:
+                    headers["X-Replace-SHA256"] = replace
                 if origin:
                     headers["Origin"] = origin
                 conn = http.client.HTTPConnection("127.0.0.1", public.server_port, timeout=10)
@@ -134,7 +136,17 @@ class CloudSyncClientTest(unittest.TestCase):
                         conn.close()
                     self.assertEqual(submit("first", pdf("Replacement")),
                                      (200, {"ok": True, "skipped_existing": True}))
-                    self.assertEqual(submit("second", pdf("Second recording")),
+                    second = pdf("Second recording")
+                    self.assertEqual(submit("second", second),
+                                     (200, {"ok": True, "skipped_existing": False}))
+                    old = hashlib.sha256(second).hexdigest()
+                    with pymupdf.open() as doc:
+                        page = doc.new_page()
+                        page.insert_text((72, 72), ("[01:25] Calculus and linear algebra. Section two.\n" * 38))
+                        fixed = doc.tobytes()
+                    with patch.dict(os.environ, HUB_REPAIR_SHA256=old):
+                        self.assertEqual(submit("second", pdf("Empty"), replace=old)[0], 422)
+                        self.assertEqual(submit("second", fixed, replace=old),
                                      (200, {"ok": True, "skipped_existing": False}))
             finally:
                 public.shutdown()
@@ -145,7 +157,8 @@ class CloudSyncClientTest(unittest.TestCase):
             course = catalog["courses"]["_101_1"]
             self.assertEqual(course["lecture_count"], 2)
             self.assertEqual(course["page_count"], 2)
-            self.assertEqual(course["booklet_version"], 2)
+            self.assertEqual(course["booklet_version"], 3)
+            self.assertIn(hashlib.sha256(fixed).hexdigest(), [r["sha256"] for r in course["lectures"].values()])
             first_saved = next(row for row in course["lectures"].values() if row["video_id"] == "first")
             self.assertEqual(first_saved["sha256"], hashlib.sha256(first).hexdigest())
             candidates = list(self.hub_dir.rglob("candidates/*/*.pdf"))

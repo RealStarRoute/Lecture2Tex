@@ -36,7 +36,7 @@ class ReviewAnnotateClientTest(unittest.TestCase):
         (self.lec_dir / "notes.tex").write_text(SAMPLE_NOTES, encoding="utf-8")
         (self.lec_dir / "notes.annotated.tex").write_text(SAMPLE_NOTES, encoding="utf-8")
         (self.lec_dir / "build" / "2026-12-10.pdf").write_bytes(b"%PDF-1.5 fake\n")
-        notes_sha = hashlib.sha256(SAMPLE_NOTES.encode("utf-8")).hexdigest()
+        notes_sha = hashlib.sha256((self.lec_dir / "notes.tex").read_bytes()).hexdigest()
         (self.lec_dir / "content_review.json").write_text(
             json.dumps({
                 "status": "errors",

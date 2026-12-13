@@ -727,6 +727,20 @@ def _audio_notes_pdf(d: Path) -> Path | None:
     return None
 
 
+def writing_failed(d: Path) -> bool:
+    if (d / ".writing-incomplete").exists():
+        return True
+    tex = d / "notes.tex"
+    if not tex.is_file():
+        return False
+    try:
+        src = tex.read_text("utf8", errors="replace")
+    except OSError:
+        return True
+    return ("% L2T_SECTION_FALLBACK" in src or "本节没有可排的内容" in src
+            or any(part.count(r"\begin{quote}") >= 30 for part in src.split(r"\section{")))
+
+
 def _find_pdf(d: Path, *, audio_only: bool = False) -> Path | None:
     return _audio_notes_pdf(d) if audio_only else _full_notes_pdf(d) or _audio_notes_pdf(d)
 
@@ -872,6 +886,7 @@ def list_lectures(root: Path | None = None, *, course_name: str | None = None) -
             "video_name": vid.name if vid else "",
             "has_pdf": pdf is not None,
             "cloud_copy": pdf == d / "cloud.pdf",
+            "writing_failed": writing_failed(content) or (content / ".publication-pending").exists(),
             "has_full_pdf": full_pdf is not None,
             "has_audio_pdf": audio_pdf is not None,
             "pdf_kb": round(pdf.stat().st_size / 1024, 1) if pdf else 0.0,

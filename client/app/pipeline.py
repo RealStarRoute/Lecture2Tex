@@ -591,6 +591,8 @@ def _skip_for_completed(n: int) -> str | None:
 def reuse_skip(work: Path, media: Path | str | None = None,
                 params: dict | None = None) -> str | None:
     """按阶段清单决定 SKIP；没有可信清单时只允许「TeX 已存在 → 只编译」。"""
+    from .vault import writing_failed
+    failed = writing_failed(work)
     path = work / MANIFEST_NAME
     if path.is_file():
         try:
@@ -598,10 +600,12 @@ def reuse_skip(work: Path, media: Path | str | None = None,
         except (OSError, ValueError):
             m = {}
         if m:
+            if failed and isinstance(m.get("completed_steps"), int):
+                m["completed_steps"] = min(5, m["completed_steps"])
             if _manifest_matches(m, media, params, work):
                 return _skip_for_completed(int(m.get("completed_steps") or 0))
             return None                    # 指纹/哈希不匹配：整条重跑，不猜
-    if (work / "notes.tex").is_file():
+    if not failed and (work / "notes.tex").is_file():
         return "1,2,3,4,5,7"
     return None
 
@@ -895,6 +899,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             m = _STAGE_RE.search(line)
             if m:
                 last_stage = f"{m.group(1)}/7 {m.group(2)}"
+                if m.group(1) == "6" and resolve_result_file(work, "notes.pdf").exists():
+                    (work / ".publication-pending").touch()
                 sync_usage()
                 on_stage(int(m.group(1)), m.group(2))
             m = _REVIEW_STATE_RE.search(line)
@@ -940,6 +946,9 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if rc == 127 and use_wsl and wsl_pid is None:
         raise PipelineError("WSL 无法启动讲义流水线，请确认发行版已安装 bash 和 util-linux，且能读取仓库、视频及输出目录")
     if rc != 0:
+        pending = work / ".writing-incomplete"
+        if pending.exists() and last_stage.startswith("6"):
+            raise PipelineError(pending.read_text("utf8") + "，详见 " + str(work / "logs"))
         stage = f"（{last_stage}）" if last_stage else ""
         # ⑥b 阻断：别只丢一个退出码，把状态/报告位置/为什么没覆盖讲清楚。
         # 判据必须看「这次实际停在哪」：run.sh 在 CONTENT_REVIEW=0 降级时也会先打印
@@ -959,6 +968,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         raise PipelineError(f"主流水线退出码 {rc}{stage}，日志目录：{work}/logs/")
     if not pdf.exists():
         raise PipelineError(f"流水线跑完但没有生成 PDF，详见 {work}/logs/tex_to_pdf.log")
+    (work / ".publication-pending").unlink(missing_ok=True)
     return pdf
 
 

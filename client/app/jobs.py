@@ -326,7 +326,8 @@ class JobManager:
 
                 work = j.lecture_work_dir()
                 pdf = pipeline.resolve_result_file(work, "notes.pdf")
-                if pdf.exists():
+                from .vault import writing_failed
+                if pdf.exists() and not writing_failed(work) and not (work / ".publication-pending").exists():
                     # 「重新总结」：讲义已经出过，不再整条重跑（一次要几十分钟）
                     j.log(f"讲义已存在，跳过主流水线：{pdf}")
                 else:

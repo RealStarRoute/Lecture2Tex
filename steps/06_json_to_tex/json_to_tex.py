@@ -67,6 +67,8 @@ def find_tectonic() -> str:
     return shutil.which("tectonic") or "/tmp/tectonic"
 
 # 档1 的 build_tex.py 是上一个流程（07_tier1_tex），跨文件夹 import。
+sys.path.insert(0, str(ROOT))
+from gateway_access import gateway_for, open_request as gateway_open
 sys.path.insert(0, str(HERE))
 from build_tex import (  # noqa: E402
     _esc_text, assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
@@ -336,6 +338,29 @@ def load_feedback(path) -> dict:
             "titles": list((doc.get("notes") or {}).get("sections") or []),
             "notes_sha256": str((doc.get("notes") or {}).get("sha256") or "")}
 
+def _checkpoint(folder, inputs, compute):
+    """只复用输入完全相同且已校验成功的片段。缓存不含请求头、密钥或提示词。"""
+    import hashlib
+    import tempfile
+    key = hashlib.sha256(json.dumps(inputs, ensure_ascii=False, sort_keys=True,
+                                    default=str).encode()).hexdigest()
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / (key + ".json")
+    try:
+        row = json.loads(path.read_text("utf8"))
+        text = row["text"]
+        if text.strip() and hashlib.sha256(text.encode()).hexdigest() == row["sha256"]:
+            return text, ["复用已完成片段 " + key[:8]], False
+    except (OSError, KeyError, ValueError, AttributeError, TypeError):
+        pass
+    text, log, failed = compute()
+    if not failed and text.strip():
+        with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf8", delete=False) as fp:
+            json.dump({"text": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}, fp)
+        Path(fp.name).replace(path)
+    return text, log, failed
+
+
 def chat(api: str, model: str, system: str, user: str, *,
          max_tokens: int = 2048, temperature: float = 0.2,
          timeout: int = 900, api_key: str | None = None) -> tuple[str, dict]:
@@ -393,7 +418,8 @@ def chat(api: str, model: str, system: str, user: str, *,
     for attempt in range(1, 61):          # 最多等 ~5 分钟
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            send = gateway_open if gateway_for(req.full_url) else urllib.request.urlopen
+            with send(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode("utf-8"))
             latency_ms = int((time.monotonic() - t0) * 1000)
             u = d.get("usage") if isinstance(d, dict) and isinstance(d.get("usage"), dict) else {}
@@ -1837,9 +1863,12 @@ def main(argv=None) -> int:
                 def _plan_chat(system: str, user: str) -> str:
                     plan_budget = 32768 if os.environ.get("TIER2_REASONING_EFFORT") else 8192
                     plan_budget = int(os.environ.get("TIER2_PLAN_MAX_TOKENS", plan_budget))
-                    txt, _u = chat(args.api, _pm, system, user, max_tokens=plan_budget,
-                                   temperature=0.0, api_key=_api_key)
-                    return txt
+                    def plan_request():
+                        txt, _u = chat(args.api, _pm, system, user, max_tokens=plan_budget,
+                                       temperature=0.0, api_key=_api_key)
+                        return txt, [], False
+                    return _checkpoint(d / "llm_raw" / "plans",
+                                       [args.api, _pm, system, user, plan_budget], plan_request)[0]
                 _new, _audit = replan_sections(fuse_doc, _plan_chat)
                 (d / "plan.json").write_text(
                     json.dumps(_audit, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1979,15 +2008,15 @@ def main(argv=None) -> int:
                               temperature=args.temperature,
                               api_key=_api_key)
         except Exception as exc:                       # noqa: BLE001
-            log.append("      ❌ API 失败：%s；本节改用确定性兜底" % exc)
-            return _fallback_section_tex(seg), log, True
+            log.append("      ❌ API 失败：%s；请重试本节" % exc)
+            return "", log, True
         # 模型裸输出另存一份：seg_XX.tex 是后处理之后的，守卫删错东西时没法对照
         (raw_dir / ("seg_%02d.raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         txt, n_fig = _postprocess_section(txt, seg)
         if not txt:
             log.append("      ❌ 片段 %d 输出为空或结构不完整，"
-                       "本节改用确定性兜底" % seg["label"])
-            return _fallback_section_tex(seg), log, True
+                       "请重试本节" % seg["label"])
+            return "", log, True
         if seg.get("figures"):
             log.append("     插图 %d 幅（按模型占位 %d 幅，其余补在节末）"
                        % (len(seg["figures"]), n_fig))
@@ -2043,8 +2072,8 @@ def main(argv=None) -> int:
                             return repaired_marked, log, False
                 except Exception as exc:               # noqa: BLE001
                     log.append("      ⚠️ 自动修复调用异常：%s" % exc)
-            log.append("      ⚠️ 本节排版验证失败（%s），保留互证素材的确定性排版" % err_orig[:80])
-            return _fallback_section_tex(seg), log, True
+            log.append("      ⚠️ 本节排版验证失败（%s），请重试本节" % err_orig[:80])
+            return "", log, True
         return txt, log, False
 
     # 云端各节并发写（data/1 实测串行 8 节 ~4 分钟）；本地 llama-server 单槽位、
@@ -2094,12 +2123,19 @@ def main(argv=None) -> int:
             pass
 
     _flush_preview()
+    pending = d / ".writing-incomplete"
+    pending.write_text("写稿尚未完成", encoding="utf8")
 
     def _write_one_with_preview(pair: tuple[int, dict]) -> tuple[str, list[str], bool]:
         idx, seg = pair
-        txt_out, log_out, empty_out = _write_one(seg)
+        prompt = build_prompt(seg, asr["segments"], user_template)
+        key = ["validated-v1", system, prompt, seg, args.model, args.api, args.max_tokens,
+               args.temperature, args.mark_mode, args.no_repair_formulas,
+               os.environ.get("TIER2_REASONING_EFFORT")]
+        txt_out, log_out, empty_out = _checkpoint(
+            raw_dir / "validated", key, lambda: _write_one(seg))
         with _preview_lock:
-            _preview_sections[idx]["status"] = "done"
+            _preview_sections[idx]["status"] = "failed" if empty_out else "done"
             _preview_sections[idx]["tex"] = txt_out
             m_sec = re.search(r"\\section\*?\{([^}]+)\}", txt_out)
             if m_sec:
@@ -2121,12 +2157,13 @@ def main(argv=None) -> int:
             print("\n".join(log))
         if empty:
             empty_segs.append(seg["label"])
-            txt = f"% L2T_SECTION_FALLBACK {seg['label']}\n" + txt
         bodies.append((seg, txt))
 
     if empty_segs:
-        print("\n  ⚠️ 有 %d 个片段写稿或排版失败：%s（已用素材兜底，需复核）"
-              % (len(empty_segs), empty_segs))
+        reason = "写稿或排版失败，未发布。请重试失败章节：" + ", ".join(map(str, empty_segs))
+        pending.write_text(reason, encoding="utf8")
+        print(reason, file=sys.stderr, flush=True)
+        return 1
 
     if args.dry_run:
         return 0
@@ -2167,6 +2204,7 @@ def main(argv=None) -> int:
     src = renumber_and_sync_figures(src)
     # ⑥b 按原始字节定位补丁，Windows 下也须输出 LF。
     out.write_text(src, encoding="utf-8", newline="\n")
+    pending.unlink(missing_ok=True)
 
     print()
     probs = check_tex(src)

@@ -108,13 +108,20 @@ class HubStore:
     def load_catalog(self) -> tuple[dict[str, Any], str]:
         with self._lock:
             raw = self.catalog_path.read_bytes()
-            etag = hashlib.sha256(raw).hexdigest()[:24]
+            repair = os.environ.get("HUB_REPAIR_SHA256", "")
+            etag = hashlib.sha256(raw + repair.encode()).hexdigest()[:24]
             try:
                 doc = json.loads(raw.decode("utf-8"))
             except Exception:
                 doc = {"schema_version": 1, "hub_version": HUB_VERSION, "updated_at": 0, "courses": {}}
             if not isinstance(doc.get("courses"), dict):
                 doc["courses"] = {}
+            flagged = set(repair.split(",")) - {""}
+            for course in doc["courses"].values():
+                for row in (course.get("lectures") or {}).values():
+                    row.pop("needs_replacement", None)
+                    if row.get("video_id") and row.get("sha256") in flagged:
+                        row["needs_replacement"] = True
             return doc, etag
 
     def _save_catalog(self, doc: dict[str, Any]) -> None:
@@ -188,6 +195,7 @@ class HubStore:
         term: str = "",
         expected_sha256: str = "",
         skip_existing_video: bool = False,
+        replace_sha256: str = "",
         contributor: str = "",
     ) -> dict[str, Any]:
         cid = (course_id or "").strip()
@@ -227,9 +235,14 @@ class HubStore:
                 }
             lectures = dict(entry.get("lectures") or {})
             if skip_existing_video:
-                for existing in lectures.values():
+                for existing_key, existing in lectures.items():
                     filename = str(existing.get("file") or "")
                     if existing.get("video_id") == video_id and filename and (ldir / filename).is_file():
+                        # 在锁内核对实录及旧版本，避免并发重试覆盖已修好的版本。
+                        if (existing.get("needs_replacement") and replace_sha256 == existing.get("sha256")
+                                and sha256 not in os.environ.get("HUB_REPAIR_SHA256", "").split(",")):
+                            safe_lkey = existing_key
+                            break
                         if existing.get("sha256") != sha256 and contributor:
                             # 冲突版本保留供恢复，不覆盖同学已经在看的成品。
                             candidates = ldir / "candidates" / hashlib.sha256(video_id.encode()).hexdigest()[:32]
@@ -266,6 +279,8 @@ class HubStore:
                 "size_bytes": size_bytes,
                 "updated_at": round(time.time(), 1),
             }
+            if prev_lec.get("needs_replacement"):
+                lec_meta["replaces_sha256"] = prev_lec["sha256"]
             lectures[safe_lkey] = lec_meta
             entry["lectures"] = lectures
             entry["lecture_count"] = len(lectures)
@@ -582,6 +597,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                         term=_decode_header_val(self.headers.get("X-Course-Term")),
                         expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
                         contributor=_decode_header_val(self.headers.get("X-Contributor")) if role == "generated" else "",
+                        replace_sha256=self.headers.get("X-Replace-SHA256", ""),
                         skip_existing_video=role == "generated" or self.headers.get("X-Skip-Existing-Video") == "1",
                     )
                 except OverflowError as exc:

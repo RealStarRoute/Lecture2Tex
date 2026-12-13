@@ -1224,6 +1224,8 @@
     function renderGenCard(title, sub, lec, localCid, playUrl = '', video = null) {
       const remote = video?.cloud_lecture;
       const pending = preparing.get(video?.video_id);
+      const repairBusy = video && (panelState.capturingIds.has(video.video_id)
+        || ['queued', 'running'].includes(video.job?.status) || video.download?.status === 'downloading');
       const cloudOnly = remote && !video.local_lecture?.has_pdf;
       const needsVideo = video && !lec.has_video;
       const status = pending || (video?.download?.status === 'downloading' ? '下载中…' : '');
@@ -1254,6 +1256,12 @@
           <div class="l2t-badges">${badges}</div>
         </div>
         <div class="l2t-lec-btns">
+          ${video && (remote?.needs_replacement || lec.writing_failed && !remote)
+            ? `<button type="button" class="l2t-btn primary" data-reuse-video="${lec.has_video ? '1' : '0'}"
+                data-gen-vid="${esc(video.video_id)}" data-gen-title="${esc(video.title)}"
+                data-gen-date="${esc(video.date)}" data-gen-teacher="${esc(video.teacher)}"
+                data-gen-play="${esc(video.play_url)}" ${status || repairBusy ? 'disabled' : ''}>
+                ${repairBusy ? '正在重新生成…' : '重新生成问题讲义'}</button>` : ''}
           ${needsVideo || cloudOnly || status
             ? `<button type="button" class="l2t-btn ${needsVideo ? '' : 'primary'}" data-study-read ${status ? 'disabled' : ''}>${esc(readLabel)}</button>`
             : `<a class="l2t-btn primary" href="${esc(rUrl)}">📖 联动阅读</a>`}
