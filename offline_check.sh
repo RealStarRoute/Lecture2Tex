@@ -171,35 +171,17 @@ run_t() {                       # run_t <名称> <超时秒> <日志> <命令...
 echo
 echo "════ ③ 逐模块断网实跑 ════"
 
-# 公共素材：从短片抽几帧，给视觉类模块当输入（ffmpeg 本地，不联网）
-if [ -f "$CLIP" ]; then
-  mkdir -p "$TMP/frames"
-  # 24 帧：segment_board 的参照四边形迭代至少需要 8 个有效样本，
-  # 6 帧会崩（已给它加了明确报错，但自检本身也要喂够）
-  ffmpeg -loglevel error -i "$CLIP" -vf fps=2 -frames:v 24 "$TMP/frames/f%04d.jpg" -y 2>/dev/null
-  FRAMES=$TMP/frames
-  ok "素材：$CLIP → $TMP/frames（$(ls "$TMP/frames" | wc -l) 帧）"
-else
-  FRAMES=""
-  warn "没有测试短片 $CLIP，视觉类模块会被跳过（设 CLIP= 指定）"
-  warn "再生成：ffmpeg -ss 60 -t 10 -i data/1/1.mp4 -c copy $CLIP -y"
-fi
-
 echo
-echo "  ── 视觉前处理（板级链路 + 已归档的早期探索模块）──"
-echo "     标"已归档"的三项在 archive/ 下，只做回归验证，不属于主链路"
+echo "  ── 视觉前处理（板级链路）──"
+if [ ! -f "$CLIP" ]; then
+  warn "没有测试短片 $CLIP，跳过板书捕获和语音转写"
+fi
 
 # capture.py：板级换代后的第①步。YOLOE 掩码、MobileCLIP（set_classes 拉的
 # .ts）、DBNet 边缘轨迹全在这一个入口里 —— 旧 board_timeline / detect_board
 # 两个独立检查合并成一个（那两个文件已随按行切管线退役）。
-[ -n "$FRAMES" ] && run_t "capture（YOLOE+MobileCLIP+DBNet 边缘）" 900 "$TMP/cap.log" \
+[ -f "$CLIP" ] && run_t "capture（YOLOE+MobileCLIP+DBNet 边缘）" 900 "$TMP/cap.log" \
   "$PY" $S/01_wholeboard_capture/capture.py "$CLIP" --outdir "$TMP/cap" --max-boards 1
-
-[ -n "$FRAMES" ] && run_t "compose_board（已归档）" 600 "$TMP/cb.log" \
-  "$PY" archive/compose_board.py "$FRAMES" --start 0 --end 6 --out "$TMP/clean.png"
-
-[ -n "$FRAMES" ] && run_t "segment_board（已归档）" 600 "$TMP/sb.log" \
-  "$PY" archive/segment_board.py "$FRAMES" --out "$TMP/seg"
 
 echo
 echo "  ── 语音与文字识别 ──"
@@ -207,14 +189,6 @@ echo "  ── 语音与文字识别 ──"
 # asr_qwen：② 的默认后端；确认模型从本地快照加载、断网能转写
 [ -f "$CLIP" ] && run_t "asr_qwen（Qwen3-ASR + ForcedAligner local）" 1200 "$TMP/asr_qwen.log" \
   "$ASR_PY" $S/02_asr/asr_qwen.py "$CLIP" --json "$TMP/asr.json" --quiet
-
-# extract_frames 需要 asr.json
-if [ -f "$TMP/asr.json" ]; then
-  run_t "extract_frames（已归档）" 600 "$TMP/ex.log" \
-    "$PY" archive/extract_frames.py "$CLIP" --asr "$TMP/asr.json" --out "$TMP/ex"
-else
-  skip "extract_frames（没有 asr.json）"
-fi
 
 # OCR：板级 board_ocr（PaddleOCR-VL，本地快照）——拿一块真板，单图全流程
 # （区域分组 + 识别），验证的是**和链路第③步完全相同的代码路径**。
