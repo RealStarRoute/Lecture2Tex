@@ -54,7 +54,13 @@ def prepare(py, check, role="client"):
     if check:
         return
     pip = [py, "-m", "pip", "--disable-pip-version-check", "install", "--timeout", "90", "--retries", "3"]
-    if role == "asr":
+    if role == "shared":
+        run(*pip, "--index-url", TORCH_INDEX, "torch==2.8.0+cu128", "torchaudio==2.8.0+cu128",
+            "torchvision==0.23.0+cu128")
+        run(*pip, *GUI, "ultralytics>=8.4.0", "scikit-image", "sympy", "httpx",
+            "qwen-asr==0.0.6", "transformers==4.57.6", "accelerate", "onnxruntime",
+            "soundfile", "setuptools<81", CLIP)
+    elif role == "asr":
         run(*pip, "--index-url", TORCH_INDEX, "torch==2.8.0+cu128", "torchaudio==2.8.0+cu128")
         run(*pip, "qwen-asr==0.0.6", "transformers==4.57.6", "accelerate", "onnxruntime", "soundfile")
     elif role == "scinote":
@@ -201,6 +207,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--client-only", action="store_true", help="仅安装桌面客户端")
     parser.add_argument("--check", action="store_true", help="只检查，不安装")
+    parser.add_argument("--shared", action="store_true", help="ASR 和视觉共用 CUDA 环境")
     args = parser.parse_args()
     full = (ROOT / "run_pipeline.py").is_file() and not args.client_only
     if not full:
@@ -211,16 +218,19 @@ def main():
         return
 
     py = interpreter("scinote", "L2T_PYTHON")
-    asr = interpreter("asr", "ASR_PY")
-    if py.resolve() == asr.resolve():
+    marker = py.with_name("l2t-shared-asr")
+    shared = args.shared or marker.exists()
+    asr = py if shared else interpreter("asr", "ASR_PY")
+    if not shared and py.resolve() == asr.resolve():
         raise ValueError("主流水线与语音识别须使用独立的 Python 环境")
     if CACHE.is_dir():
         os.environ.setdefault("HF_HOME", str(CACHE))
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-    prepare(py, args.check, "scinote")
+    prepare(py, args.check, "shared" if shared else "scinote")
     check_gui(py)
-    prepare(asr, args.check, "asr")
-    for exe in (py, asr):
+    if not shared:
+        prepare(asr, args.check, "asr")
+    for exe in dict.fromkeys((py, asr)):
         run(exe, "-m", "pip", "check")
         run(exe, "-c", "import torch; print(torch.__version__); torch.cuda.init()")
     run(py, "-c", "import cv2, skimage, sympy, onnxruntime, torchvision;"
@@ -232,6 +242,8 @@ def main():
                        "models/diagram_v7_yolo11s.pt"])
     vision(args.check)
     tools(args.check)
+    if shared and not args.check:
+        marker.touch()
     print("Windows 原生讲义环境检查通过。请在客户端确认 API 设置后启动任务。")
 
 

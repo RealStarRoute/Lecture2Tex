@@ -18,6 +18,7 @@ import argparse
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -120,12 +121,18 @@ def main(argv=None) -> int:
     sc = scan(args.video, cal, args.sample_s, args.workers, det)
     t2 = time.time()
     print(f"[粗扫] {t2 - t1:.1f}s  {len(sc['t'])} 帧", flush=True)
-    save_scan(out / "scan.npz", cal, sc)
-    print(f"[缓存] {time.time() - t2:.1f}s → {out / 'scan.npz'}", flush=True)
-    deliver(
-        args.video, cal, sc, out, det,
-        filter_screen=filter_screen, screen_cls_model=args.screen_cls_model,
-    )
+    # 粗扫结果在分页和压缩时均只读。等待两项完成，写盘错误仍向上抛出。
+    def cache_scan():
+        save_scan(out / "scan.npz", cal, sc)
+        print(f"[缓存] {time.time() - t2:.1f}s → {out / 'scan.npz'}", flush=True)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cached = pool.submit(cache_scan)
+        deliver(
+            args.video, cal, sc, out, det,
+            filter_screen=filter_screen, screen_cls_model=args.screen_cls_model,
+        )
+        cached.result()
     return 0
 
 

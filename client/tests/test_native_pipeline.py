@@ -10,6 +10,28 @@ from app import pipeline
 
 
 class NativePipelineTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_shared_runtime(self):
+        import run_pipeline
+        from app import transcribe, usage
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "ASR_PY": "", "PY": "", "L2T_RUNTIME": "", "LECTURE_USAGE_SYNC_WSL": "",
+        }):
+            py = Path(tmp) / "python.exe"
+            py.touch()
+            py.with_name("l2t-shared-asr").touch()
+            os.environ["L2T_PYTHON"] = str(py)
+            self.assertEqual(run_pipeline._resolve_runtime_paths(), (str(py), str(py)))
+            self.assertEqual(transcribe._find_qwen_asr_python(), str(py))
+            with patch.object(usage, "_fetch_wsl_usage_rows") as fetch:
+                self.assertEqual(usage.sync_from_wsl(), 0)
+                fetch.assert_not_called()
+            override = Path(tmp) / "override.exe"
+            override.touch()
+            os.environ["ASR_PY"] = str(override)
+            self.assertEqual(run_pipeline._resolve_runtime_paths()[1], str(override))
+            self.assertEqual(transcribe._find_qwen_asr_python(), str(override))
+
     def test_manifest_tracks_dated_pdf(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "2026-12-10"

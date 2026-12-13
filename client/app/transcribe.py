@@ -45,6 +45,7 @@ def _find_bin(name: str, env_key: str) -> str:
         cands.extend([str(project_path(env_val)), env_val])
     cands.extend([
         str(ROOT / "bin" / exe),
+        str(REPO_ROOT / "tools" / "bin" / exe),
         str(REPO_ROOT / "bin" / exe),
     ])
     which = shutil.which(name) or shutil.which(exe)
@@ -162,6 +163,13 @@ def _find_qwen_asr_python() -> str | None:
     if env_py and Path(env_py).is_file():
         return env_py
     if os.name == "nt":
+        from .pipeline import native_windows_python
+        shared = native_windows_python()
+        if shared and Path(shared).with_name("l2t-shared-asr").is_file():
+            return str(shared)
+        cand = Path(r"D:\venvs\asr\Scripts\python.exe")
+        if cand.is_file():
+            return str(cand)
         cand = Path.home() / "venvs" / "asr" / "Scripts" / "python.exe"
         return str(cand) if cand.is_file() else None
     for cand in (
@@ -218,6 +226,8 @@ def _clean_subproc_env() -> dict[str, str]:
             env["LD_LIBRARY_PATH"] = orig
         else:
             env.pop("LD_LIBRARY_PATH", None)
+    if os.name == "nt" and Path(r"D:\venvs\cache\huggingface").is_dir():
+        env.setdefault("HF_HOME", r"D:\venvs\cache\huggingface")
     extra_bins: list[str] = []
     local_bin = Path.home() / ".local" / "bin"
     if local_bin.is_dir():

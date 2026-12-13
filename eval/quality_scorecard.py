@@ -79,6 +79,11 @@ def evaluate_lecture(workdir: Path) -> dict[str, Any]:
     pdf_kb = round(pdf_path.stat().st_size / 1024, 1) if pdf_exists else 0.0
 
     alerts: list[str] = []
+    fallback = re.findall(r"^% L2T_SECTION_FALLBACK (\d+)", tex_text, re.M)
+    if fallback:
+        alerts.append("section_fallback=" + ",".join(fallback))
+    if re.search(r"^(?:黑板下方水印[：:]|(?:\\#){3}\s*[左右]栏\s*$)", tex_text, re.M):
+        alerts.append("raw_ocr_artifacts")
     if autoheal_n > 0:
         alerts.append(f"autoheal_comments={autoheal_n}")
     if placeholder_n > 0:

@@ -9,6 +9,7 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \setcounter{MaxMatrixCols}{32}
 \DeclareMathOperator{\rank}{rank}
 \usepackage{geometry}
+\usepackage{enumitem}
 \usepackage{graphicx}
 \usepackage{adjustbox}
 \setlength{\emergencystretch}{3em}

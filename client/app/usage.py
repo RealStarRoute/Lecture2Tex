@@ -676,6 +676,10 @@ def sync_from_wsl(*, force: bool = False, distro: str | None = None) -> int:
     if os.environ.get("LECTURE_USAGE_SYNC_WSL") == "0":
         return 0
     if not force:
+        if os.name == "nt" and not os.environ.get("LECTURE_USAGE_SYNC_WSL"):
+            from .pipeline import native_windows_python
+            if native_windows_python():
+                return 0
         if os.name != "nt":
             return 0
         # 显式指定测试/隔离库时不自动拉取宿主机 WSL 历史

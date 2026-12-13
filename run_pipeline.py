@@ -61,6 +61,8 @@ def _resolve_runtime_paths() -> tuple[str, str]:
     if IS_WIN and os.environ.get("L2T_PYTHON"):
         py_cands.insert(0, Path(os.environ["L2T_PYTHON"]))
     py = _find_python("PY", py_cands, sys.executable)
+    if IS_WIN and Path(py).with_name("l2t-shared-asr").is_file():
+        asr_cands.insert(0, Path(py))
     asr_py = _find_python("ASR_PY", asr_cands, py)
     return py, asr_py
 
@@ -147,7 +149,11 @@ def _prepare_base_env() -> dict[str, str]:
         if not env.get("BOARDSCAN_RENDER_MAX_FRAMES"):
             ram = _total_ram_mb()
             env["BOARDSCAN_RENDER_MAX_FRAMES"] = "16" if (0 < ram <= 10240) else "24"
-        env.setdefault("FFMPEG_THREADS", "2")
+        # 每路解码最多 6 线程，给特征提取和前台应用留出 CPU。
+        if IS_WIN and cpus >= 16 and env["SCAN_WORKERS"] == "2":
+            env.setdefault("FFMPEG_THREADS", str(min(6, cpus // 4)))
+        else:
+            env.setdefault("FFMPEG_THREADS", "2")
         if not env.get("ASR_BATCH"):
             vram = _vram_mb()
             if vram >= 14000:

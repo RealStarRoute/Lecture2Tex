@@ -752,6 +752,7 @@ def _find_tectonic() -> str | None:
         os.environ.get("TECTONIC"),
         str(Path.home() / "bin" / exe),
         str(Path.home() / ".local" / "bin" / exe),
+        str(REPO_ROOT / "tools" / "bin" / exe),
         str(ROOT / "bin" / exe),
         "/tmp/tectonic",
     ):

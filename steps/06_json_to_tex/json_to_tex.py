@@ -1980,7 +1980,7 @@ def main(argv=None) -> int:
                               api_key=_api_key)
         except Exception as exc:                       # noqa: BLE001
             log.append("      ❌ API 失败：%s；本节改用确定性兜底" % exc)
-            return _fallback_section_tex(seg), log, False
+            return _fallback_section_tex(seg), log, True
         # 模型裸输出另存一份：seg_XX.tex 是后处理之后的，守卫删错东西时没法对照
         (raw_dir / ("seg_%02d.raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         txt, n_fig = _postprocess_section(txt, seg)
@@ -2121,10 +2121,11 @@ def main(argv=None) -> int:
             print("\n".join(log))
         if empty:
             empty_segs.append(seg["label"])
+            txt = f"% L2T_SECTION_FALLBACK {seg['label']}\n" + txt
         bodies.append((seg, txt))
 
     if empty_segs:
-        print("\n  ⚠️ 有 %d 个片段输出为空：%s（已用确定性兜底）"
+        print("\n  ⚠️ 有 %d 个片段写稿或排版失败：%s（已用素材兜底，需复核）"
               % (len(empty_segs), empty_segs))
 
     if args.dry_run:
