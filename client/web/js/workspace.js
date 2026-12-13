@@ -1353,7 +1353,7 @@ function rvIssueHtml(it, idx){
       'onclick="rvEditTexLine(this,'+lnNum+','+lnEnd+')">✎ 修改此行并重编</button>')
     :'';
   return '<div class="rv-item">'+
-    '<div class="rv-item-top"><span class="rv-cat">'+esc(rvCatLabel(o))+'</span>'+
+    '<div class="rv-item-top"><span class="rv-cat">'+esc([o.issue_id,o.severity,rvCatLabel(o)].filter(Boolean).join(' · '))+'</span>'+
     (line?'<span class="rv-lines">'+esc(line)+'</span>':'')+
     (section?'<span class="rv-sec-name">'+esc(section)+'</span>':'')+
     (conf?'<span class="rv-conf">'+esc(conf==='high'?'高置信':conf==='low'?'低置信':conf)+'</span>':'')+
@@ -1368,7 +1368,7 @@ async function rvIgnoreAndCompile(){
   if(!CUR) return;
   try{
     const r=await api(`/api/jobs/${encodeURIComponent(CUR)}/ignore-review`,{method:'POST'});
-    if(r&&r.ok){toast('正在生成标红 PDF，自动上传设置保持不变');await refreshJobs();pollDetail()}
+    if(r&&r.ok){toast('正在复核并标红剩余疑点，原稿保留');await refreshJobs();pollDetail()}
     else toast('当前任务状态不支持继续编译',false);
   }catch(e){toast(e.message||'操作失败',false)}
 }
@@ -1532,9 +1532,9 @@ function renderReviewReport(doc, md, j, rv){
   if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
   if(rvTxt(doc.generated_at)) kv.push(['报告时间',rvTxt(doc.generated_at)]);
 
-  const ignoreBtn=(status==='errors'&&rvArr(doc.confirmed_errors).length>0)
+  const ignoreBtn=(RV_BLOCKING.has(status)||status==='errors')
     ?('<div class="rv-actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'+
-      '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile()">忽略剩余问题并生成标红 PDF</button>'+
+      '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile()">保留疑点，标红编译并按设置上传</button>'+
       '</div>')
     :'';
   const sum='<div class="rv-sum '+cls+'">'+
@@ -1549,7 +1549,7 @@ function renderReviewReport(doc, md, j, rv){
   // 快照只覆盖改动行，代表不了初审结论。措辞只在真的提交后说「已修补」。
   const patched=!!(applied.length||committed||performed||refused.length);
   let issues=confirmed, issuesNote='';
-  if(!issues.length&&(patched||status==='pass'||status==='patched')){
+  if(!rvArr(doc.issue_history).length&&!issues.length&&(patched||status==='pass'||status==='patched')){
     const isFull=a=>{const k=rvTxt(rvObj(rvObj(a).scope).kind);return !k||k==='full_document'};
     const withErrs=a=>rvArr(rvObj(a).confirmed_errors).length>0;
     let pick=null;
@@ -1576,10 +1576,24 @@ function renderReviewReport(doc, md, j, rv){
   // 待复核：单独折叠，不与「确认错误」混在一起
   const pendingSec=pending.length?'<details class="rv-sec"><summary>待复核 <span class="rv-count">'+
     pending.length+' 条</span></summary>'+
-    '<p class="rv-sub">评审没形成共识，只作线索；不会自动改稿。</p>'+
+    '<p class="rv-sub">C 为可补充的推导，D 为表达建议，E 为待核实线索。均不触发自动改稿。</p>'+
     pending.map(rvIssueHtml).join('')+'</details>':'';
 
   // 补丁：只列真正写进去的改动与拒绝原因
+  const records=rvArr(doc.issue_history);
+  const names={confirmed:'确认错误',withdrawn:'已撤销',pending:'待核实',resolved:'已验收',
+    candidate_rolled_back:'仅候选稿，已回滚'};
+  const historySec=records.length?'<details class="rv-sec"><summary>问题追踪（'+records.length+'）</summary>'+
+    records.map(row=>{
+      const item=rvObj(row);
+      const events=rvArr(item.events).map(raw=>{
+        const ev=rvObj(raw), f=rvObj(ev.finding);
+        const why=f.rebuttal||rvObj(f.arbitration).proof||f.reason;
+        return '<div class="rv-sub">'+esc([names[ev.state]||ev.state,f.severity,
+          f.tex_line?'L'+f.tex_line:'',why].filter(Boolean).join(' · '))+'</div>';
+      }).join('');
+      return '<div class="rv-item">'+esc(rvTxt(item.id))+events+'</div>';
+    }).join('')+'</details>':'';
   const patchLines=[];
   if(applied.length) patchLines.push('<div class="rv-sub">共 '+applied.length+' 处改动</div>'+
     applied.map(rvPatchHtml).join(''));
@@ -1633,7 +1647,7 @@ function renderReviewReport(doc, md, j, rv){
 
   const rawMd=md?'<details class="rv-sec"><summary>原始 Markdown 报告（逐字）</summary>'+
     '<pre class="rv-raw">'+esc(md)+'</pre></details>':'';
-  return '<div class="rv">'+head+sum+issueSec+pendingSec+patchSec+scopeSec+
+  return '<div class="rv">'+head+sum+issueSec+pendingSec+historySec+patchSec+scopeSec+
     notCoveredSec+history+rawMd+'</div>';
 }
 

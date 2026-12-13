@@ -183,7 +183,6 @@ def read_review(work: Path) -> dict:
     patch = _as_dict(doc.get("patch"))
     notes = _as_dict(doc.get("notes"))
     out.update({
-        "repair_rounds": len(_as_list(doc.get("repair_rounds"))),
         "status": status,
         "review_status": str(review_cov.get("status") or "").strip(),
         "scope": str(scope.get("kind") or "").strip(),
@@ -659,7 +658,7 @@ def _wsl_unavailable(prefix: list[str]) -> bool:
 
 def _wsl_environment(env: dict[str, str]) -> None:
     # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
-    names = ("L2T_IGNORE_REVIEW", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NO_PROXY", "SKIP", "START_LLM", "ASR_BATCH", "GENTLE_MODE", "SCAN_WORKERS", "FFMPEG_THREADS",
+    names = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NO_PROXY", "SKIP", "START_LLM", "ASR_BATCH", "GENTLE_MODE", "SCAN_WORKERS", "FFMPEG_THREADS",
              "LECTURE_API_JOB", "LECTURE_USAGE_DB",
              "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL",
@@ -735,7 +734,9 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         env["LECTURE_API_JOB"] = str(job_name).strip()[:120]
     if skip:
         env["SKIP"] = skip
-
+    if unblocked_review:
+        env["CONTENT_REVIEW_ANNOTATE"] = "1"
+        env["CONTENT_PATCH"] = "0"
     # 兼容旧客户端启动器留下的 CUDA 路径，防止与独立 ASR 环境冲突。
     if "VIDSUM_ORIG_LD_LIBRARY_PATH" in env:
         orig = env.pop("VIDSUM_ORIG_LD_LIBRARY_PATH")
@@ -805,8 +806,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         env["SSL_CERT_FILE"] = cert
         env["REQUESTS_CA_BUNDLE"] = cert
         env["NO_PROXY"] = ",".join(filter(None, [env.get("NO_PROXY"), "10.129.246.27"]))
-    # 仅本次用户操作有效，不从启动环境继承放行。
-    env["L2T_IGNORE_REVIEW"] = "1" if unblocked_review else "0"
     if use_wsl:
         _wsl_environment(env)
     mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else ("通过 WSL 运行主流水线" if windows else "运行主流水线")

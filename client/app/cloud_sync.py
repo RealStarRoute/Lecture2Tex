@@ -220,7 +220,7 @@ def test_connection(cfg: dict[str, Any] | None = None, *, overrides: dict[str, A
         return {"ok": False, "error": f"无法连接云主机：{exc}"}
 
 
-def fetch_catalog(cfg: dict[str, Any] | None = None, *, force: bool = False,
+def fetch_catalog(cfg: dict[str, Any] | None = None, *, force: bool = False, cache_only: bool = False,
                   use_public_gateway: bool = True) -> dict[str, Any]:
     """拉取云端目录（带 ETag 304 与本地磁盘快照降级）。"""
     s = cloud_settings(cfg, use_public_gateway=use_public_gateway)
@@ -242,6 +242,9 @@ def fetch_catalog(cfg: dict[str, Any] | None = None, *, force: bool = False,
             cached_doc = json.loads(cpath.read_text(encoding="utf-8"))
         except Exception:
             cached_doc = None
+
+    if cache_only:
+        return cached_doc or {}
 
     token = _auth_token(s, require_admin=False)
     headers: dict[str, str] = {}

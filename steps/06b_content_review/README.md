@@ -1,8 +1,18 @@
 # ⑥b 内容校验（ProofGrader Lite）
 
+## 第五版验收规则
+
+- 桌面任务至多自动纠错三轮。A 类为数学错误，B 类为有实质依据的逻辑错误。C 类推导省略、D 类表达建议和 E 类不确定线索均不触发修补。评审覆盖不完整与发现错误分开记账，单路诊断不得作为通过凭据。
+- 评审按主节、逻辑环境和公式边界分块，附带前文行号及节标题。评审员的严重指控需核对证据并单独辩护，明确分歧才触发仲裁。各角色可以共用模型，独立调用不保证统计独立。
+- 规则仅处理能识别的阶定义、独立行间多项式求导与积分、整数矩阵乘积等。匹配不到不代表正确。标注样例可用 `python eval/bench_review_quality.py` 在已配置模型的开发环境复测，五个标注点只用于回归。
+- 正式稿与候选稿分别记入 `issue_history` 和 `candidate_reviews`。未再检出不算解决。暂存稿必须覆盖全部原问题、逐条通过两次验收，且候选全文通过，才能整体提交。回滚保留原稿及旧 PDF。
+- 默认不带疑点编译。学生显式选择保留疑点后以 `CONTENT_REVIEW_ANNOTATE=1` 标红编译，原始 TeX 保持干净。手动改稿后重新检验。
+
+
+
 > 位于 ⑥ 写稿与 ⑦ 编译之间：只读 `notes.tex`（+ `fuse.json`），产出评审报告
 > `content_review.json` / `.md`，**决定这份稿子能不能拿去编译**。
-> 本身不写稿、不编译；确认问题后**可选**打一次局部补丁并只复查改动区域。
+> 本身不写稿、不编译；确认问题后**可选**打一次局部补丁并逐条验收并复查全文。
 
 ## 1. 它解决什么
 
@@ -13,7 +23,7 @@ a^2-b^2 = (a+b)^2        % 讲的是平方差，抄成了完全平方
 ```
 
 以前这种稿子直接进 ⑦，编出 PDF 就当成"成功"。现在多一道闸：**多路模型独立评审 →
-输出评审报告 → 严格共识确认的问题可选打一次局部补丁 → 只复查改动区域**。
+输出评审报告 → 严格共识确认的问题可选打一次局部补丁 → 逐条验收并复查全文**。
 仍有共识问题就不编译新 PDF（旧 PDF 原样保留）。
 
 ### 判定只认项级证据，不认分数
@@ -212,7 +222,7 @@ $PY steps/06b_content_review/content_review.py <V> --patch
 
 有共识错误时**不再让 ⑥ 重写全文**：`--patch` 按报告里的真实行号 + 逐字引文
 定位最小可改单元（完整公式环境或整段），只让模型回一段**结构化替换**，
-校验通过后写暂存副本 `<stem>.patch.tex`，再**只复查改动行 ± 同节上下文**，
+校验通过后写暂存副本 `<stem>.patch.tex`，再**逐项进行两次独立验收并重新检查候选全文**，
 复查通过才把暂存副本原子替换到 `notes.tex`。
 
 * **改哪一段**：`local_patch.plan_ranges()`；跨节、越界、引文对不上、命中
@@ -264,7 +274,7 @@ $PY steps/06b_content_review/content_review.py <V> --patch
 * `coverage.blocks` / `coverage.review` / `coverage.evidence` / `coverage.failures` /
   `coverage.not_covered` —— 覆盖范围与限制。
 
-`report_version`（当前 `pgl-4`）与 `review.config.id`（评审配置指纹）一变，
+`report_version`（当前 `pgl-5`）与 `review.config.id`（评审配置指纹）一变，
 旧报告立刻作废 —— 旧版本留下的「通过」报告**不能**用来跳过本版校验。
 `pgl-4` = `pgl-3` 之上追加定点复核：`pgl-3` 的「通过」报告没经过这层复核，语义不同。
 
@@ -336,7 +346,7 @@ $PY -m unittest discover -s steps/06b_content_review/tests -p 'test_*.py' \
 | `test_core.py` | 63 | 归一化、JSON 解析、引文行号/TeX 控制词、五种聚合（含 `consistency` 值重复语义）、四种工作流（含 reflect 只取终审）、缺 `findings`/`judgements` 即失败、证据 src/摘录/时间编造一律驳回 |
 | `test_pipeline.py` | 69 | 假 OpenAI 端点端到端：四工作流 × 五聚合、非零温度确实上线、坏 JSON→`failed` 与 503→`unavailable` 分流、`partial` 禁止重写、伪造投票、缓存指纹（配置/端点/参考/评分细则/fuse 消失）、adjustbox 不被切块、主节标题 |
 | `test_local_patch.py` | 20 | 严格字节解码（CRLF/非法 UTF-8/NUL 全拒）、范围之外字节不变、一处被拒即整份放弃、暂存后提交（暂存不动正式稿 / 哈希过期拒提交 / 暂存被改拒提交）、暂存文件清理、复查失败与 CLI 失败都保留原稿、`changed_regions` 不可当全文复查复用、复查范围含邻近未改动正文且不跨节、相邻区域合并 |
-| `test_run_sh.py` | 15 | `bash -n`、编译断点不能靠旧报告绕过、阻断时旧 PDF 不变、**评审→局部补丁→只复查改动区域**（含邻近正文进复查提示、范围外字节不变、fuse 证据仍在）、补丁被拒/复查不可用都保留原稿与旧 PDF、`CONTENT_REVIEW_*` 覆盖真的进 argv、各降级开关 |
+| `test_run_sh.py` | 15 | `bash -n`、编译断点不能靠旧报告绕过、阻断时旧 PDF 不变、**评审→局部补丁→逐条验收并复查全文**（含邻近正文进复查提示、范围外字节不变、fuse 证据仍在）、补丁被拒/复查不可用都保留原稿与旧 PDF、`CONTENT_REVIEW_*` 覆盖真的进 argv、各降级开关 |
 | `test_pipeline.py::FocusReviewTest` | 11 | 定点复核：跨类别候选收敛为一个、一块多条候选只发一次请求、首审来源被驳回仍需复核成立才成票、成立项标 `focus_review` 且 `votes=1`（不伪装两轮一致）、邻近根因归因（引文须出自归因行）、未知 id / 引文找不到 / 空列表 / 缺 verdict 一律判格式失败、`single`/`reflect` 不启用、复核失败记 `partial` 且保留原 `kind`、`focus=False` 行为与旧版一致 |
 
 全部用**合成** TeX/fuse 与本地假端点：不联网、不调真实课程 API、不碰 `data/`。

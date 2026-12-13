@@ -228,8 +228,6 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     labels = {"queued": "排队中", "pipeline": "生成讲义", "extracting": "抽取音频",
               "transcribing": "本地转写", "summarizing": "大模型总结",
               "done": "完成", "error": "出错", "cancelled": "已取消"}
-    if row.get("status") == "interrupted" and str(row.get("error", "")).startswith("内容校验暂停"):
-        labels["error"] = "待处理：内容校验暂停"
     out, work = _job_dirs(cfg, row["id"], params)
     d = {
         "id": row["id"], "title": row.get("title") or params.get("title") or row["id"],
@@ -367,10 +365,6 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
     if action == "ignore-review" and method == "POST":
         # 用户在 WebUI 确认忽略剩余校验争议，直接继续编译 PDF
         _, work_dir = _job_dirs(cfgmod.load(), jid, _queue_params(row))
-        review = pipeline.read_review(work_dir)
-        if review.get("state") not in ("errors", "annotated") or not review.get("errors"):
-            handler._json({"error": "没有对应当前讲义的共识问题，请重新校验"}, 409)
-            return True
         conn = _qconn()
         try:
             attempt = storemod.retry(conn, owner, jid,
@@ -407,13 +401,14 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         tmp = tex_path.with_suffix(".tex.edit.tmp")
         tmp.write_text("\n".join(new_lines), encoding="utf-8", newline="\n")
         tmp.replace(tex_path)
+        (work_dir / ".publication-pending").touch()
         attempt = None
         if body.get("recompile", True):
             conn = _qconn()
             try:
                 attempt = storemod.retry(conn, owner, jid,
                                          allow_succeeded=True,
-                                         params_patch={"review_edited": True})
+                                         params_patch={"ignore_review_block": False, "review_edited_tex": True})
             finally:
                 conn.close()
         handler._json({"ok": True, "lines": len(new_lines), "attempt": attempt})

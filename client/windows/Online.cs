@@ -104,11 +104,15 @@ class Online {
                 }
                 string marker=Path.Combine(root,".desktop");
                 string version=Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString();
+                bool hasHotUpdate=File.Exists(Path.Combine(root,@".updates\state.json")) &&
+                    File.Exists(Path.Combine(root,@"client\launch_client.py"));
                 if(!File.Exists(marker)||File.ReadAllText(marker)!=version ||
                    !File.Exists(Path.Combine(root,@"desktop\python\pythonw.exe")) ||
                    !File.Exists(Path.Combine(root,@"client\launch_client.py"))) {
                     Extract("desktop",Path.Combine(root,"desktop"));
-                    Extract("client",root);
+                    if(!hasHotUpdate) {
+                        Extract("client",root);
+                    }
                     File.WriteAllText(marker,version);
                 }
                 return root;

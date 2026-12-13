@@ -32,6 +32,7 @@ import re
 import threading
 import time
 import urllib.parse
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -93,10 +94,13 @@ class HubStore:
     def __init__(self, data_dir: Path, *, max_bytes: int = 500 * 1024 * 1024) -> None:
         self.data_dir = Path(data_dir).resolve()
         self.courses_dir = self.data_dir / "courses"
+        self.updates_dir = self.data_dir / "updates"
         self.catalog_path = self.data_dir / "catalog.json"
+        self.latest_update_path = self.updates_dir / "latest.json"
         self.max_bytes = max(1024 * 1024, int(max_bytes))
         self._lock = threading.RLock()
         self.courses_dir.mkdir(parents=True, exist_ok=True)
+        self.updates_dir.mkdir(parents=True, exist_ok=True)
         if not self.catalog_path.is_file():
             _atomic_write_json(self.catalog_path, {
                 "schema_version": 1,
@@ -372,6 +376,135 @@ class HubStore:
                     pass
             return True
 
+    # ── 客户端程序热更新包分发（仅分发 ~1-2 MB client.zip，原子切换 latest.json）──
+
+    _VER_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,47}$")
+    _MAX_UPDATE_BYTES = 80 * 1024 * 1024
+
+    def _validate_version(self, version: str) -> str:
+        v = str(version or "").strip()
+        if not self._VER_RE.fullmatch(v) or ".." in v:
+            raise ValueError("版本号格式非法（仅允许字母、数字、点、横线与下划线）")
+        return v
+
+    def load_client_latest(self) -> tuple[dict[str, Any] | None, str]:
+        with self._lock:
+            if not self.latest_update_path.is_file():
+                return None, ""
+            raw = self.latest_update_path.read_bytes()
+            etag = hashlib.sha256(raw).hexdigest()[:24]
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+                return (doc if isinstance(doc, dict) else None), etag
+            except Exception:
+                return None, ""
+
+    def resolve_client_package(self, version: str) -> tuple[Path | None, dict[str, Any] | None]:
+        try:
+            v = self._validate_version(version)
+        except ValueError:
+            return None, None
+        with self._lock:
+            pkg = self.updates_dir / f"client-{v}.zip"
+            if not pkg.is_file():
+                return None, None
+            latest, _ = self.load_client_latest()
+            if latest and latest.get("version") == v and latest.get("sha256"):
+                sha = str(latest["sha256"])
+            else:
+                h = hashlib.sha256()
+                with pkg.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(CHUNK_SIZE), b""):
+                        h.update(chunk)
+                sha = h.hexdigest()
+            return pkg, {"version": v, "sha256": sha, "size": pkg.stat().st_size}
+
+    def publish_client_package(
+        self,
+        version: str,
+        stream,
+        content_length: int,
+        *,
+        min_launcher: int = 1,
+        notes: str = "",
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        v = self._validate_version(version)
+        if content_length <= 0:
+            raise ValueError("请求体为空，需要提供有效的 Content-Length")
+        if content_length > self._MAX_UPDATE_BYTES:
+            raise OverflowError(f"更新包大小超过上限（最大 {self._MAX_UPDATE_BYTES // (1024 * 1024)} MB）")
+
+        self.updates_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.updates_dir / f".upload-{v}.{os.getpid()}.{threading.get_ident()}.zip"
+        try:
+            written = 0
+            h = hashlib.sha256()
+            head = b""
+            with tmp.open("wb") as out:
+                remaining = content_length
+                while remaining > 0:
+                    chunk = stream.read(min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        break
+                    if len(head) < 4:
+                        head += chunk[: 4 - len(head)]
+                    out.write(chunk)
+                    h.update(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            if written != content_length:
+                raise ValueError(f"更新包传输不完整（预期 {content_length} 字节，实收 {written} 字节）")
+            if not head.startswith(b"PK"):
+                raise ValueError("上传文件不是有效的 ZIP 压缩包")
+            digest = h.hexdigest()
+            if expected_sha256 and digest.lower() != expected_sha256.strip().lower():
+                raise ValueError("SHA-256 校验失败，上传已拒绝")
+
+            # 校验 ZIP 完整性、防 Zip Slip 路径穿越，并确认包含客户端入口
+            with zipfile.ZipFile(tmp, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    raise ValueError(f"ZIP 文件损坏：{bad}")
+                names = zf.namelist()
+                if "client/launch_client.py" not in names:
+                    raise ValueError("更新包缺少 client/launch_client.py")
+                for n in names:
+                    if n.startswith(("/", "\\")) or ".." in Path(n).parts or ":" in n:
+                        raise ValueError(f"更新包包含非法路径：{n}")
+
+            final_pkg = self.updates_dir / f"client-{v}.zip"
+            with self._lock:
+                os.replace(tmp, final_pkg)
+                meta = {
+                    "schema_version": 1,
+                    "version": v,
+                    "min_launcher": max(1, int(min_launcher or 1)),
+                    "size": written,
+                    "sha256": digest,
+                    "url": f"/api/v1/client/packages/{urllib.parse.quote(v)}.zip",
+                    "notes": str(notes or "").strip()[:1000],
+                    "updated_at": round(time.time(), 1),
+                }
+                _atomic_write_json(self.latest_update_path, meta)
+                # 保留最近 4 个版本的更新包，清理更早的旧包
+                zips = sorted(
+                    self.updates_dir.glob("client-*.zip"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for old in zips[4:]:
+                    if old != final_pkg:
+                        try:
+                            old.unlink()
+                        except OSError:
+                            pass
+                return meta
+        finally:
+            tmp.unlink(missing_ok=True)
+
 
 def _parse_range(header: str, total_size: int) -> tuple[int, int] | None:
     """解析单段 HTTP Range: bytes=start-end；非法返回 None。"""
@@ -436,6 +569,12 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                 self.wfile.write(body)
 
         def _send_pdf(self, pdf_path: Path, sha256: str, download_name: str) -> None:
+            self._send_file(pdf_path, sha256, _safe_filename(download_name),
+                            content_type="application/pdf", disposition="inline")
+
+        def _send_file(self, file_path: Path, sha256: str, download_name: str,
+                       *, content_type: str = "application/octet-stream",
+                       disposition: str = "attachment") -> None:
             etag = f'"{sha256}"'
             inm = (self.headers.get("If-None-Match") or "").strip()
             if inm and (inm == etag or inm == sha256 or inm == f"W/{etag}"):
@@ -445,7 +584,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                 self.end_headers()
                 return
 
-            total = pdf_path.stat().st_size
+            total = file_path.stat().st_size
             range_hdr = self.headers.get("Range")
             if_range = (self.headers.get("If-Range") or "").strip()
             use_range = bool(range_hdr)
@@ -467,20 +606,20 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                 status = HTTPStatus.PARTIAL_CONTENT
 
             length = end - start + 1
-            quoted_name = urllib.parse.quote(_safe_filename(download_name))
+            quoted_name = urllib.parse.quote(Path(download_name).name)
             self.send_response(status)
-            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("ETag", etag)
             self.send_header("X-Content-SHA256", sha256)
-            self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quoted_name}")
+            self.send_header("Content-Disposition", f"{disposition}; filename*=UTF-8''{quoted_name}")
             if status == HTTPStatus.PARTIAL_CONTENT:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
             self.send_header("Content-Length", str(length))
             self.end_headers()
             if self.command == "HEAD":
                 return
-            with pdf_path.open("rb") as fh:
+            with file_path.open("rb") as fh:
                 fh.seek(start)
                 rem = length
                 while rem > 0:
@@ -507,6 +646,33 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                     "courses_count": len(doc.get("courses") or {}),
                     "updated_at": doc.get("updated_at", 0),
                 })
+                return
+
+            # 客户端强制更新检查与下载（免令牌公开只读，确保所有学生端始终可拉取更新）
+            if path == "/api/v1/client/latest":
+                latest, etag = store.load_client_latest()
+                if not latest:
+                    self._send_json({"error": "尚未发布客户端更新"}, 404)
+                    return
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if inm and (inm == f'"{etag}"' or inm == etag):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", f'"{etag}"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(latest, 200, etag=etag)
+                return
+
+            m_pkg = re.match(r"^/api/v1/client/packages/([^/]+)\.zip$", path)
+            if m_pkg:
+                ver = urllib.parse.unquote(m_pkg.group(1))
+                pkg_path, meta = store.resolve_client_package(ver)
+                if not pkg_path or not meta:
+                    self._send_json({"error": "未找到该版本的客户端更新包"}, 404)
+                    return
+                self._send_file(pkg_path, str(meta["sha256"]), f"client-{meta['version']}.zip",
+                                content_type="application/zip", disposition="attachment")
                 return
 
             role = self._role()
@@ -570,6 +736,31 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             clen = _parse_int_header(self.headers.get("Content-Length"), 0)
+
+            m_pkg = re.match(r"^/api/v1/client/packages/([^/]+)\.zip$", path)
+            if m_pkg:
+                if role != "admin":
+                    self.close_connection = True
+                    self._send_json({"error": "权限不足：仅管理员可发布客户端更新"}, 403)
+                    return
+                ver = urllib.parse.unquote(m_pkg.group(1))
+                try:
+                    meta = store.publish_client_package(
+                        ver,
+                        self.rfile,
+                        clen,
+                        min_launcher=_parse_int_header(self.headers.get("X-Min-Launcher"), 1),
+                        notes=_decode_header_val(self.headers.get("X-Release-Notes")),
+                        expected_sha256=(self.headers.get("X-Content-SHA256") or "").strip(),
+                    )
+                except OverflowError as exc:
+                    self._send_json({"error": str(exc)}, 413)
+                    return
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                self._send_json({"ok": True, "release": meta}, 200)
+                return
 
             m_course = re.match(r"^/api/v1/courses/([^/]+)/pdf$", path)
             if m_course:

@@ -106,7 +106,11 @@ class MockWriter(BaseHTTPRequestHandler):
         MockWriter.calls.append({"review": is_review, "patch": is_patch,
                                  "has_feedback": "已确认错误" in user,
                                  "system": system, "user": user})
-        if is_patch:
+        if "课堂讲义辩护人" in system:
+            content = json.dumps({"decision": "error", "proof": "L6 代入 a=b=1，原式左边为零，右边为四"})
+        elif "独立验收员" in system:
+            content = json.dumps({"decision": "fixed", "proof": "L6 改为平方差，代入 a=b=1 两边均为零"})
+        elif is_patch:
             content = self._patch(user)
             MockWriter.rewritten = True
         elif is_review:
@@ -263,7 +267,7 @@ class RunShBase(unittest.TestCase):
     def write_notes(self, body: str) -> Path:
         p = self.work / "notes.tex"
         p.write_text(TEX_PREAMBLE + body + r"\end{document}" "\n",
-                     encoding="utf-8")
+                     encoding="utf-8", newline="\n")
         return p
 
     def env(self, **over):
@@ -449,10 +453,10 @@ class LocalPatchLoopTest(RunShBase):
         # 只该有公式那一行不同（段落/节标题/导言区全部原样）
         self.assertEqual(len(diff), 1, diff)
         self.assertIn(b"a^2-b^2", diff[0][1])
-        # ③ 复查只覆盖改动区域 + 上下文，并如实标注
+        # ③ 验收后复查候选全文
         scope = rep["coverage"]["scope"]
-        self.assertEqual(scope["kind"], "changed_regions")
-        self.assertLess(scope["covered_lines"], scope["lecture_lines"])
+        self.assertEqual(scope["kind"], "full_document")
+        self.assertTrue(rep["patch"]["acceptance"][0]["acceptance"]["accepted"])
         if self.cache:
             pdfs = list((self.work / "build").glob("????-??-??.pdf"))
             self.assertEqual(len(pdfs), 1)
@@ -474,8 +478,8 @@ class LocalPatchLoopTest(RunShBase):
         joined = "\n".join(c["user"] for c in after)
         # 改动行之外的真实正文（L75 那句前提）必须在复查范围里
         self.assertIn("由平方差公式可得", joined)
-        # 但复查范围不能顺手扩成全文：小结那节不该被评
-        self.assertNotIn("平方差公式把两个平方的差", joined)
+        # 定向验收后还需全文复查，确保修订不与小结冲突
+        self.assertIn("平方差公式把两个平方的差", joined)
 
     def test_persistent_error_blocks_compile_and_keeps_old_pdf(self):
         MockWriter.mode = "always_bad"
@@ -617,14 +621,14 @@ class DegradeTest(RunShBase):
 
 
 class EndpointDownTest(RunShBase):
-    def test_unreachable_endpoint_marks_unavailable_but_compiles(self):
+    def test_unreachable_endpoint_marks_unavailable_and_stops(self):
         # SKIP 含 7：不跑写稿（写稿端点同样会被指到死地址），只测评审端点的降级
         self.write_notes(BAD_BODY)
         res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7",
                           env=self.env(TIER2_API="http://127.0.0.1:9/v1",
                                        CONTENT_REVIEW_TIMEOUT="5"))
         out = res.stdout + res.stderr
-        self.assertEqual(res.returncode, 0, out[-4000:])
+        self.assertNotEqual(res.returncode, 0, out[-4000:])
         self.assertIn("unavailable", out, out[-4000:])
         rep = self.report()
         self.assertEqual(rep["status"], "unavailable")

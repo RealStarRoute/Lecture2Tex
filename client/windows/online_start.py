@@ -23,8 +23,22 @@ def configure():
 if __name__ == "__main__":
     configure()
     try:
-        from app import student_storage
+        from app import student_storage, updater
         student_storage.configure()
+        if "--updated" not in sys.argv:
+            try:
+                upd = updater.run_mandatory_update_ui(ROOT)
+            except updater.LauncherUpgradeRequired as exc:
+                ctypes.windll.user32.MessageBoxW(0, str(exc), "请更新记学启动器", 48)
+                sys.exit(1)
+            if upd.get("updated"):
+                import subprocess
+                subprocess.Popen(
+                    [sys.executable, "-Es", "-X", "utf8", str(ROOT / "online_start.py"), "--updated"],
+                    cwd=str(ROOT),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                sys.exit(0)
         from webview.platforms import winforms
         if winforms.renderer != "edgechromium":
             raise RuntimeError("请先安装 Microsoft Edge WebView2 Runtime")

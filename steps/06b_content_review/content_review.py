@@ -69,6 +69,7 @@ ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import review_policy as policy
 import local_patch as LPATCH     # noqa: E402
 import proofgrader_lite as PGL  # noqa: E402
 
@@ -86,7 +87,7 @@ MARKDOWN_NAME = "content_review.md"
 #: 凑不齐严格共识时，把已定位线索交给一次独立复核；来源标 focus_review）。
 #: pgl-3 的「通过」报告没有经过这层复核，语义不同，必须作废重跑。
 SCHEMA_VERSION = 3
-REPORT_VERSION = "pgl-4"
+REPORT_VERSION = "pgl-5"
 
 #: 分块预算：块太大容易超上下文，太小会把一段推导切碎。
 DEFAULT_BLOCK_LINES = 80
@@ -94,9 +95,6 @@ DEFAULT_BLOCK_CHARS = 6000
 DEFAULT_REVIEW_MAX_TOKENS = 2400
 #: 每块最多附多少条 fuse 证据（防止一块吃掉整个上下文）。
 MAX_EVIDENCE = 12
-#: pending 上限：真出问题也是同一类，多了只是刷屏（截断条数如实进报告）。
-MAX_PENDING = 200
-
 _DISPLAY_OPEN = re.compile(r"\\begin\{(equation\*?|align\*?|gather\*?|flalign\*?|"
                            r"multline\*?|eqnarray\*?|displaymath|math|array|cases|"
                            r"matrix|pmatrix|bmatrix|vmatrix|Vmatrix|smallmatrix|"
@@ -289,7 +287,30 @@ def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
         })
         cur, n_chars = [], 0
 
-    for unit in scan["units"]:
+    def logical_units():
+        # 能放入单块的定理、证明和例题尽量整体评审，超长环境保留原子公式边界。
+        units = scan["units"]
+        idx = 0
+        while idx < len(units):
+            unit = units[idx]
+            start = unit["start"]
+            idx += 1
+            opening = re.match(r"\s*\\begin\{(theorem|lemma|proposition|proof|example|definition|corollary)\*?\}",
+                               lines[start-1])
+            if opening:
+                close = opening[0].strip().replace("begin", "end")
+                for k in range(idx-1, len(units)):
+                    end = units[k]["end"]
+                    if (end-start+1 > max_lines or units[k]["start"] in heading_lines
+                            or sum(len(x)+8 for x in lines[start-1:end]) > max_chars):
+                        break
+                    if close in lines[end-1]:
+                        unit = {"start": start, "end": end}
+                        idx = k+1
+                        break
+            yield unit
+
+    for unit in logical_units():
         start, end = unit["start"], unit["end"]
         chunk = [{"line": n, "text": lines[n - 1]} for n in range(start, end + 1)]
         add = sum(len(x["text"]) + 8 for x in chunk)
@@ -652,72 +673,6 @@ def build_symbol_ledger(scan: dict, before_line: int, *,
     return "\n".join(out)
 
 
-_MATH_DENSE_RE = re.compile(
-    r"\\begin\{(?:theorem|lemma|proposition|corollary|proof|definition|equation|align|gather|cases|array|pmatrix|bmatrix)\*?\}"
-    r"|\\\[|\$\$|\\frac|\\sum|\\int|\\lim|\\sqrt|\\forall|\\exists|\\Rightarrow|\\iff"
-)
-
-
-_DERIVATION_RE = re.compile(r"\\(?:Long)?(?:Rightarrow|Leftrightarrow|iff|implies)\b")
-_HIGH_RISK_RE_REVIEW_ENV_RE = re.compile(
-    r"\\begin\{(?:theorem|lemma|proposition|corollary|proof|example|solution)\*?\}"
-)
-
-
-def _is_high_risk_block(block: dict, evidence: list[dict] | None = None) -> bool:
-    """内容风险分级：
-    - 高风险（强制双路精审）：定理/引理/推论/证明/例题/多行公式环境、多步推导（= >= 3 或蕴含箭头）、
-      或 OCR×ASR 证据存在冲突标记的块；
-    - 普通块（单路快筛 + 疑似升级 + 10% 抽检）：纯叙述、课堂介绍、一般概念解释、简单单行公式。
-    """
-    txt = "\n".join(str(r.get("text") or "") for r in (block.get("lines") or []))
-    if _MATH_DENSE_RE.search(txt) or _DERIVATION_RE.search(txt):
-        return True
-    if txt.count("=") >= 3:
-        return True
-    for ev in (evidence or []):
-        if isinstance(ev, dict):
-            if ev.get("conflict") or "冲突" in str(ev.get("note") or "") or "conflict" in str(ev.get("kind") or "").lower():
-                return True
-    return False
-
-
-def _spot_check_ordinary_block(block: dict, rate: float = 0.10) -> bool:
-    """对快筛通过的普通块按固定比例（默认 10%）做确定性抽检精审，控制漏检率。"""
-    if rate <= 0:
-        return False
-    lines = block.get("lines") or []
-    key = "%s:%s:%s" % (
-        block.get("title") or "",
-        lines[0].get("line") if lines else 0,
-        len(lines),
-    )
-    bucket = hashlib.sha256(key.encode("utf-8")).digest()[0] / 256.0
-    return bucket < rate
-
-
-def _needs_dual_re_review(focus_blocks: list[dict], applied_patches: list[dict],
-                          all_errors: list[dict], repair_round_no: int = 0) -> bool:
-    """按修改类型决定复查强度：
-    - 整例/小节重写（第 3 轮）、定理条件（missing_condition）、证明缺口（proof_gap）、
-      或改动区含定理/证明/例题环境 → 强制双路独立复查；
-    - 简单笔误/局部单公式修补 → 允许单路低温定向复查（省 75% 复查 token 并减少随机误拒）。
-    """
-    if repair_round_no >= 3:
-        return True
-    for p in (applied_patches or []):
-        for idx in (p.get("errors") or []):
-            if 0 <= idx < len(all_errors):
-                cat = str(all_errors[idx].get("category") or "")
-                if cat in ("proof_gap", "missing_condition"):
-                    return True
-    for b in (focus_blocks or []):
-        txt = "\n".join(str(r.get("text") or "") for r in (b.get("lines") or []))
-        if _HIGH_RISK_RE_REVIEW_ENV_RE.search(txt):
-            return True
-    return False
-
-
 def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                reference=None, rubric=None, progress=None,
                blocks: list[dict] | None = None) -> dict:
@@ -737,6 +692,9 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     lanes_ok = 0
     n_lines = 0
 
+    # 先独立计算确定性证据，检查失败也不会被模型的沉默抵消。
+    rule_hits = [(block, list(policy.rule_findings(block))) for block in blocks]
+
     # 对真实远端 HTTP 端点（complete.is_remote_http=True）启用分块并发，把长讲义耗时压缩 ~4×；
     # 测试里的假回调与本地 127.0.0.1 假端点保持严格串行以维持顺序确定性。
     workers = int(cfg.get("workers") or os.environ.get("CONTENT_REVIEW_WORKERS") or 4)
@@ -751,36 +709,30 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
         i, block = pair
         evidence = attach_evidence(block, index)
         ctx_ledger = build_symbol_ledger(scan, block["lines"][0]["line"]) if block.get("lines") else ""
+        if block["lines"]:
+            ctx_ledger += "\n" + policy.context(scan, block["lines"][0]["line"])
         payload = {"title": block["title"], "lines": block["lines"],
                    "evidence": evidence, "context": ctx_ledger}
         try:
-            # 内容风险分级漏斗（仅远端 HTTP 模型启用）：
-            # 普通块先走 1 次轻量单路快筛；零疑点则按 10% 抽检精审，其余直接放行；
-            # 若快筛报出任何疑点或未成功，立即升级完整双路独立精审。
-            if (getattr(complete, "is_remote_http", False)
-                    and cfg["workflow"] in ("decompose-then-judge", "repeat-and-aggregate")
-                    and not _is_high_risk_block(block, evidence)):
-                fast = PGL.review(payload, complete=complete, workflow="single", runs=1,
-                                  aggregate=cfg["aggregate"], reference=reference,
-                                  rubric=rubric, focus=False)
-                if fast["status"] == "ok" and not fast.get("items"):
-                    spot_rate = float(os.environ.get("CONTENT_REVIEW_SPOT_CHECK_RATE", "0.10") or 0.10)
-                    if not _spot_check_ordinary_block(block, rate=spot_rate):
-                        return i, block, evidence, fast, None
             res = PGL.review(payload, complete=complete,
                              workflow=cfg["workflow"], runs=cfg["runs"],
                              aggregate=cfg["aggregate"],
                              reference=reference, rubric=rubric,
-                             focus=cfg.get("focus_review", True))
+                             focus=cfg.get("focus_review", True), verify_upheld=False)
             # 远端单块偶发 JSON 截断/超时导致 partial 时，定点补评 1 次避免 1 块拖死全文补丁
             if getattr(complete, "is_remote_http", False) and res.get("status") != "ok":
                 retry_res = PGL.review(payload, complete=complete,
                                        workflow=cfg["workflow"], runs=cfg["runs"],
                                        aggregate=cfg["aggregate"],
                                        reference=reference, rubric=rubric,
-                                       focus=cfg.get("focus_review", True))
+                                       focus=cfg.get("focus_review", True), verify_upheld=False)
                 if retry_res.get("status") == "ok":
                     res = retry_res
+            for item in res["consensus"]:
+                if policy.contextual_rebuttal(item, scan):
+                    item["severity"] = "E"
+                else:
+                    item["severity"] = policy.challenge(item, payload, complete)
             return i, block, evidence, res, None
         except Exception as exc:                       # noqa: BLE001
             return i, block, evidence, None, exc
@@ -813,20 +765,20 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
         # 主节标题：写稿端按它匹配反馈，必须是 \section 层级
         section = block["title"] or scan["section_at"](
             block["lines"][0]["line"])["title"]
-        seen_det: set[int] = set()
         for item in res["consensus"]:
-            confirmed.append(_error_entry(item, section, block))
-            if item.get("tex_line") is not None:
-                seen_det.add(int(item["tex_line"]))
-        det_hits = 0
-        if res["status"] != "not_run":
-            for item in _find_unnecessary_underlines(block):
-                if int(item["tex_line"]) not in seen_det:
-                    confirmed.append(_error_entry(item, section, block))
-                    det_hits += 1
+            entry = {**_error_entry(item, section, block),
+                     **{k: item[k] for k in ("severity", "state", "defense", "arbitration") if k in item}}
+            if item["severity"] in ("A", "B"):
+                confirmed.append(entry)
+            else:
+                entry.update(confirmed=False, why_pending=item.get("reason"))
+                pending.append(entry)
+        for item in _find_unnecessary_underlines(block):
+            pending.append({**_pending_entry(item, section, block), "severity": policy.grade(item)})
         for item in res["pending"]:
-            if len(pending) < MAX_PENDING:
-                pending.append(_pending_entry(item, section, block))
+            level = policy.grade(item)
+            pending.append({**_pending_entry(item, section, block),
+                            "severity": level if level in ("C", "D") else "E"})
         for f in res["failures"]:
             failures.append({**f, "block": {"line_start": block["lines"][0]["line"],
                                             "line_end": block["lines"][-1]["line"]}})
@@ -842,7 +794,8 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
             "evidence": len(evidence),
             "score": res["score"]["value"], "per_run": res["score"]["per_run"],
             "n_valid": res["score"]["n_valid"], "n_failed": res["score"]["n_failed"],
-            "consensus": len(res["consensus"]) + det_hits, "pending": len(res["pending"]),
+            "consensus": sum(x["severity"] in ("A", "B") for x in res["consensus"]),
+            "pending": len(res["pending"]) + sum(x["severity"] not in ("A", "B") for x in res["consensus"]),
             "failures": len(res["failures"]),
             # 定点复核的逐块轨迹：候选数/成立数/否定数/是否失败
             "focus": res.get("focus") or {},
@@ -854,7 +807,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     status, reason = _review_status(cfg, blocks, per_block, lanes_ok, failures)
 
     return {
-        "blocks": blocks, "per_block": per_block, "confirmed": confirmed,
+        "blocks": blocks, "rule_hits": rule_hits, "per_block": per_block, "confirmed": confirmed,
         "pending": pending, "pending_truncated": max(0, total_pending - len(pending)),
         "failures": failures, "review_status": status, "review_status_reason": reason,
         "n_lines": n_lines, "block_scores": scores,
@@ -897,6 +850,9 @@ def _review_status(cfg: dict, blocks: list[dict], per_block: list[dict],
                     % _first_failure_reason(failures))
         return ("failed", "所有分块的模型响应都无法解析：%s"
                 % _first_failure_reason(failures))
+    if (cfg["workflow"] not in ("decompose-then-judge", "repeat-and-aggregate")
+            or cfg["runs"] < 2 or any(b.get("n_valid", 0) < 2 for b in per_block)):
+        return "partial", "至少需要两路有效独立评审，单路结果仅供诊断"
     if unfinished:
         return ("partial", "有 %d/%d 块评审未完成：未覆盖的部分不代表没有问题"
                 % (len(unfinished), len(per_block)))
@@ -965,6 +921,20 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
                  patch: dict | None = None,
                  scope: dict | None = None) -> dict:
     confirmed = result["confirmed"]
+    hits = result.get("rule_hits")
+    if hits is None:
+        hits = [(block, list(policy.rule_findings(block))) for block in result["blocks"]]
+    for block, findings in hits:
+        for hit in findings:
+            entry = {**_error_entry(hit, block["title"], block), **hit}
+            if hit["severity"] == "A":
+                confirmed[:] = [e for e in confirmed if not (
+                    hit.get("rule") == "order_positive" and e.get("tex_line") == hit["tex_line"]
+                    and "阶" in e.get("reason", "") and "0" in policy.compact(e.get("quote") or ""))]
+                confirmed.append(entry)
+            else:
+                entry.update(confirmed=False)
+                result["pending"].append(entry)
     status = "errors" if confirmed else "pass"
     # 评审没完成时绝不能报 pass（否则 run.sh 会把它当「已检查」）
     if not confirmed and result["review_status"] != "ok":
@@ -1020,13 +990,24 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
                            "note": "全文分块评审（每个块都独立评过）"},
         "not_covered": [
             "分数只作参考，判定只看项级证据；分数再低也不会单独产生确认错误",
-            "每块独立评审，看不到块外上下文：跨块的推导结构可能被判为跳步，这类只能待复核",
+            "各块附带前文摘要和来源行号，长程依赖仍需核对原稿",
             "分块按行间公式整块切分，但超长公式块可能占满一块的预算",
             "来源冲突一律待复核：必须先对齐板书/语音证据，不自动改稿",
             "共识是多次模型评审的一致意见，不等同于形式化证明",
         ],
     }
-    confirmed = confirmed[:max(1, MAX_PENDING)]
+    for row in confirmed[:] + result["pending"][:]:
+        rebuttal = policy.contextual_rebuttal(row, scan)
+        if rebuttal:
+            if row in confirmed:
+                confirmed.remove(row)
+                result["pending"].append(row)
+            row.update(state="withdrawn", confirmed=False, severity="E", rebuttal=rebuttal)
+    policy.link_order_evidence(confirmed, result["pending"])
+    result["withdrawn"] = [e for e in result["pending"] if e.get("state") == "withdrawn"]
+    result["pending"][:] = [e for e in result["pending"] if e.get("state") != "withdrawn"]
+    if not confirmed:
+        status = "pass" if result["review_status"] == "ok" else result["review_status"]
     return {
         "schema_version": SCHEMA_VERSION,
         "report_version": REPORT_VERSION,
@@ -1046,6 +1027,7 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
         "coverage": coverage,
         "confirmed_errors": confirmed,
         "pending": result["pending"],
+        "withdrawn": result.get("withdrawn", []),
         "pending_truncated": result["pending_truncated"],
         "attempts": attempts,
         "rewrite_allowed": bool(confirmed) and result["review_status"] == "ok",
@@ -1093,6 +1075,12 @@ def write_markdown(report: dict, path: Path) -> None:
     if rv["status"] != "ok":
         L.append("> ⚠️ 评审状态 `%s`：%s\n" % (rv["status"], rv["reason"] or "-"))
 
+    if report.get("issue_history"):
+        L.append("## 问题追踪（A 数学错误、B 实质逻辑错误、C 推导省略、D 表达、E 待核实）\n")
+        for issue in report["issue_history"]:
+            ev = issue["events"][-1]["finding"]
+            L.append(f"- {issue['id']} · {ev.get('severity', 'E')} · L{issue['line']} · "
+                     f"{issue['state']} · {ev.get('reason', '')}\n")
     L.append("## 共识通过的可重写问题（%d）\n" % len(report["confirmed_errors"]))
     if not report["confirmed_errors"]:
         L.append("（无）\n")
@@ -1245,6 +1233,8 @@ def rewrite_allowed(doc: dict, *, cfg: dict | None = None, notes_sha: str = "",
             why.append("报告依据的 fuse.json 与当前证据不一致")
         elif not fuse_found and old_fuse:
             why.append("报告依据的 fuse.json 已不存在")
+    if any(e.get("needs_relocation") for e in doc.get("confirmed_errors") or []):
+        why.append("手动修改后问题未重新定位，禁止按旧行号自动修改")
     if not doc.get("confirmed_errors"):
         why.append("没有共识通过的可重写问题")
     if doc.get("rewrite_allowed") is False:
@@ -1296,7 +1286,7 @@ def _patch_evidence_for_cand(cand: dict, scan: dict,
 
 
 def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
-                          complete, allow_partial: bool = False, repair_round_no: int = 0, feedback: str = "",
+                          complete, allow_partial: bool = False,
                           index: list[dict] | None = None) -> dict:
     """把报告里的共识错误变成**暂存**的局部补丁（只写 ``*.patch.tex``）。
 
@@ -1310,8 +1300,7 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
     """
     before_text, before_raw = LPATCH.read_strict(notes_path)
     errors = list(report.get("confirmed_errors") or [])
-    wide = repair_round_no == 3
-    plan = LPATCH.rewrite_ranges(scan, errors) if wide else LPATCH.plan_ranges(scan, errors)
+    plan = LPATCH.plan_ranges(scan, errors)
     applied: list[dict] = []
     refused: list[dict] = list(plan["refused"])
     deferred: list[dict] = list(plan.get("deferred") or [])
@@ -1319,27 +1308,19 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
     def _patch_one(cand: dict) -> tuple[dict | None, dict | None]:
         ev = _patch_evidence_for_cand(cand, scan, index)
         ledger = build_symbol_ledger(scan, cand["start"])
-        builder = LPATCH.rewrite_messages if wide else LPATCH.build_messages
-        base_msgs = builder(cand, errors, evidence=ev, symbol_ledger=ledger)
-        if feedback:
-            base_msgs[-1]["content"] += "\n【上一轮驳回原因】" + feedback
-            if not wide:
-                base_msgs[-1]["content"] += (
-                    f"\n严格按以下格式输出，保留全部定界行，逐字引用原文：\nSTART_LINE: {cand['start']}"
-                    f"\nEND_LINE: {cand['end']}\nWHY: 纠正推导\n<<<QUOTE\n{cand['quote']}\n===\n修正后的完整内容\n>>>END")
+        base_msgs = LPATCH.build_messages(cand, errors, evidence=ev, symbol_ledger=ledger)
         msgs = base_msgs
         patch = None
         last_exc = None
-        for attempt in range(1 if repair_round_no else 2):
+        for attempt in range(2):
             try:
                 raw = complete(msgs)
-                parsed = LPATCH.parse_rewrite(cand, raw) if wide else LPATCH.parse(raw)
-                patch = LPATCH.validate(scan, cand, parsed)
+                patch = LPATCH.validate(scan, cand, LPATCH.parse(raw))
                 break
             except LPATCH.PatchError as exc:
                 last_exc = exc
                 patch = None
-                if not repair_round_no and attempt == 0 and getattr(complete, "is_remote_http", False):
+                if attempt == 0 and getattr(complete, "is_remote_http", False):
                     # 角色重标定（Role-Relabeling）：不把失败输出放进 assistant 角色，
                     # 改为以「外部提交的待修正草稿」放入 user 消息，打破模型自我锚定。
                     retry_user = (
@@ -1724,7 +1705,6 @@ def _parser() -> argparse.ArgumentParser:
                     help="只判断已有报告能否复用（0 可复用 / 1 不可）")
     ap.add_argument("--check-rewrite", action="store_true",
                     help="只判断已有报告是否允许自动重写（0 允许 / 1 不允许）")
-    ap.add_argument("--auto-repair", action="store_true", help="最多两轮局部修补和一轮完整例题或小节重写")
     ap.add_argument("--patch", action="store_true",
                     help="按已有报告的共识错误打**局部补丁**（不重写全文）："
                          "先生成 notes.patch.tex，局部复查通过后才提交")
@@ -1807,7 +1787,7 @@ def _attempt_record(attempt_no: int, *, notes_sha: str, result: dict, cfg: dict,
         "failures": len(result["failures"]),
         "fuse_found": fuse_found,
         "confirmed_errors": result["confirmed"],
-        "pending": result["pending"][:50],
+        "pending": result["pending"],
         "review_status": result["review_status"],
         # 这次尝试评的是全文还是只有改动区域（局部复查会改成 changed_regions）
         "scope": "full_document",
@@ -1892,55 +1872,10 @@ def _discard_staged(notes_path: Path) -> None:
             pass
 
 
-
-def _auto_repair(args, **kwargs):
-    """两轮局部纠错，最后一轮重写完整单元。失败始终以正式稿的行号标注。"""
-    out = kwargs["out_path"]
-    original = _load_report(out)
-    if not rewrite_allowed(original, **{k: kwargs[k] for k in
-                           ("cfg", "notes_sha", "fuse_sha", "fuse_found")})["allowed"]:
-        return 5
-    rounds = []
-    feedback = ""
-    for number in (1, 2, 3):
-        if _sha256(kwargs["notes_path"]) != kwargs["notes_sha"]:
-            return 5
-        mode = "重写完整例题或小节" if number == 3 else "局部纠错"
-        print(f"  第 {number}/3 轮：{mode}", flush=True)
-        rc = _patch_main(args, **kwargs, repair_round_no=number, feedback=feedback)
-        report = _load_report(out)
-        patch = report.get("patch") or {}
-        reasons = [str(r.get("reason", ""))[:240] for r in patch.get("refused", [])]
-        if rc == 1:
-            reasons.extend(str(e.get("reason", ""))[:240] for e in report.get("confirmed_errors", []))
-        feedback = "；".join(reasons)[:1200] or str(patch.get("commit_reason", ""))[:400]
-        rounds.append(dict(round=number, mode=mode, code=rc, detail=feedback))
-        if rc == 0:
-            report["repair_rounds"] = rounds
-            _write_report(report, out)
-            return 0
-        # 按逻辑单元部分提交后，正式稿已安全合入通过的单元：刷新 notes_sha 与报告，下轮仅重试剩余失败单元
-        if rc == 1 and patch.get("partial_commit") and report.get("confirmed_errors"):
-            new_sha = _sha256(kwargs["notes_path"])
-            kwargs["notes_sha"] = new_sha
-            original = report
-            original["repair_rounds"] = rounds
-            _write_report(original, out)
-            continue
-        if rc not in (1, 5) or _sha256(kwargs["notes_path"]) != kwargs["notes_sha"]:
-            return rc
-        # 未通过复查的候选稿不能替换原稿的共识错误和定位。
-        original["repair_rounds"] = rounds
-        original["patch"] = patch
-        _write_report(original, out)
-    print("  三轮纠错均未通过，保留原稿，等待用户处理。", flush=True)
-    return rc
-
-
-def _patch_main(args, *, repair_round_no=0, feedback="", notes_path: Path, fuse_path: Path, out_path: Path,
+def _patch_main(args, *, notes_path: Path, fuse_path: Path, out_path: Path,
                 cfg: dict, notes_sha: str, fuse_sha: str,
                 fuse_found: bool) -> int:
-    """``--patch``：生成暂存补丁 + 只复查改动区域 + 通过后才提交。
+    """``--patch``：生成暂存补丁 + 逐项验收 + 全文复查通过后才提交。
 
     fuse 必须用 ``main()`` 已解析的**真实**路径/哈希：报告是在「有证据」的前提下
     评出来的，这里若谎报「没有 fuse」，正常流水线会被自己的前置检查判成「证据已
@@ -1969,8 +1904,7 @@ def _patch_main(args, *, repair_round_no=0, feedback="", notes_path: Path, fuse_
             return 4
         prepared = prepare_local_patches(
             notes_path=notes_path, report=doc, scan=scan, complete=complete,
-            allow_partial=bool(getattr(complete, "is_remote_http", False)) and repair_round_no in (0, 1, 2),
-            repair_round_no=repair_round_no, feedback=feedback,
+            allow_partial=False,
             index=index,
         )
     except LPATCH.PatchError as exc:
@@ -2003,310 +1937,71 @@ def _patch_main(args, *, repair_round_no=0, feedback="", notes_path: Path, fuse_
         return 5
 
     print("  %s" % prepared["reason"])
-    changed = [{"start": r["start"], "end": r["end"],
-                "changed": {"old_start": r["old_start"], "old_end": r["old_end"],
-                            "errors": r["errors"]}}
-               for r in prepared["regions"]]
-    # ── 只复查「改动行 + 同节上下文」（不是全文复查，报告会如实标注）──────
+    # 整批提交前逐条验收；局部静默不等于修复，最终以候选全文为准。
+    staged = Path(prepared["staged"])
     try:
-        staged_scan = scan_notes(Path(prepared["staged"]))
-        # 复查范围必须**扩到上下文**：只看改动行无法判断是否与前提/相邻推导冲突。
-        # 边界（导言区/正文/不跨节）由 local_patch 统一处理，这里不另写一套。
-        scope = list(changed)
-        if repair_round_no in (1, 2):
-            units = LPATCH.rewrite_ranges(staged_scan, [{"tex_line": r["start"]} for r in changed])
-            for unit in units["candidates"]:
-                if unit["kind"] == "example":
-                    for i, r in enumerate(changed):
-                        if unit["start"] <= r["start"] <= unit["end"]:
-                            scope[i] = dict(r, start=unit["start"], end=max(r["end"], unit["end"]))
-        focus = build_focus_blocks(staged_scan, LPATCH.re_review_regions(staged_scan, scope))
-        # 按修改风险分级复查：复杂/定理/证明/整例重写保持双路独立复查；简单笔误/孤立公式走单路定向复查
-        re_review_cfg = dict(cfg)
-        if (getattr(complete, "is_remote_http", False)
-                and not _needs_dual_re_review(
-                    focus, prepared.get("applied") or [],
-                    doc.get("confirmed_errors") or [], repair_round_no)):
-            re_review_cfg["workflow"] = "single"
-            re_review_cfg["runs"] = 1
-            re_review_cfg["focus_review"] = False
-        result = run_review(staged_scan, index, complete=complete, cfg=re_review_cfg,
-                            blocks=focus)
-    except Exception as exc:                            # noqa: BLE001
-        print("❌ 局部复查程序故障：%s: %s" % (type(exc).__name__, str(exc)[:300]),
-              file=sys.stderr)
+        staged_scan = scan_notes(staged)
+        checks = []
+        for idx, issue in enumerate(doc["confirmed_errors"]):
+            region = next((r for r in prepared["regions"] if idx in r["errors"]), None)
+            check = (policy.acceptance(issue, staged_scan, region["start"], region["end"], complete)
+                     if region else {"accepted": False, "reason": "补丁未覆盖该问题"})
+            checks.append({**issue, "acceptance": check})
+        result = run_review(staged_scan, index, complete=complete, cfg=cfg,
+                            reference=_read_text_arg(args.reference), rubric=_read_text_arg(args.rubric))
+        history = list(doc.get("attempts") or [])
+        history.append(_attempt_record(len(history)+1, notes_sha=prepared["after_sha256"],
+                                       result=result, cfg=cfg, fuse_found=fuse_found))
+        history[-1]["scope"] = "candidate_full_document"
+        candidate = build_report(notes_path=staged, fuse_path=fuse_path if fuse_found else None,
+                                 scan=staged_scan, cfg=cfg, result=result, attempts=history,
+                                 rewrite={"performed": True, "run": 1}, fuse_found=fuse_found,
+                                 fuse_sha=fuse_sha, patch=meta)
+    except Exception as exc:
         _discard_staged(notes_path)
+        print("候选稿验收失败，原稿未动：%s" % type(exc).__name__, file=sys.stderr)
         return 4
-
-    covered = sum(len(b["lines"]) for b in focus)
-    scope = {"kind": "changed_regions",
-             "note": "只复查改动范围及同节上下文（%d 行 / 全文 %d 行），不是全文复查"
-                     % (covered, staged_scan["n_lines"]),
-             "regions": [{"start": b["lines"][0]["line"],
-                          "end": b["lines"][-1]["line"]} for b in focus],
-             "covered_lines": covered, "lecture_lines": staged_scan["n_lines"]}
-    rewrite = {"performed": True, "run": 1,
-               "reason": "按共识错误打局部补丁（未重写全文）",
-               "report_before": {"attempt": 1,
-                                 "confirmed_errors": len(doc.get("confirmed_errors") or []),
-                                 "notes_sha256": prepared["before_sha256"]}}
-    # 报告里的路径/哈希一律指**正式** notes.tex：复查对象是暂存稿，但对外
-    # 说明的必须是磁盘上真实存在的那份（否则 run.sh 查指纹会判成 stale）。
-    report = build_report(notes_path=Path(prepared["staged"]),
-                          fuse_path=fuse_path if fuse_found else None,
-                          scan=staged_scan, cfg=cfg, result=result,
-                          attempts=[], rewrite=rewrite, fuse_found=fuse_found,
-                          fuse_sha=fuse_sha, patch=meta, scope=scope)
-
-    fresh = report["status"] == "pass"
-    commit = {"committed": False, "reason": "局部复查未通过：不提交补丁"}
-    rolled_back: list[dict] = []
-    partial_commit = False
-    repair_round = False
-    if fresh:
-        commit = commit_patch(prepared, notes_path)
-        # 若本轮有被 plan/parse 拒绝的未修补错误（allow_partial=True），
-        # 不能因已修子集复查通过就把整篇判 pass，应记为 partial_commit 并把剩余未修错误留给下一轮
-        if commit.get("committed") and (prepared.get("refused") or prepared.get("deferred")):
-            partial_commit = True
-            applied_now = prepared.get("applied") or []
-            committed_err_idxs = {
-                ei for p in applied_now for ei in (p.get("errors") or [])
-            }
-            orig_errs = doc.get("confirmed_errors") or []
-            remapped: list[dict] = []
-            for idx, err in enumerate(orig_errs):
-                if idx in committed_err_idxs:
-                    continue
-                ln = err.get("tex_line")
-                shift = 0
-                if isinstance(ln, int):
-                    for p in applied_now:
-                        if p["end"] < ln:
-                            shift += len(p["replacement"].split("\n")) - (p["end"] - p["start"] + 1)
-                e_copy = dict(err)
-                if isinstance(ln, int):
-                    e_copy["tex_line"] = ln + shift
-                if isinstance(e_copy.get("tex_line_end"), int):
-                    e_copy["tex_line_end"] = e_copy["tex_line_end"] + shift
-                remapped.append(e_copy)
-            if remapped:
-                report["confirmed_errors"] = remapped
-                commit["reason"] = (
-                    "按逻辑单元部分提交：已提交 %d 组复查通过的修补，剩余 %d 处未覆盖错误进入下一轮"
-                    % (len(applied_now), len(remapped))
-                )
-            else:
-                partial_commit = False
-    elif (repair_round_no in (1, 2) and result.get("review_status") == "ok"
-          and report["status"] == "errors" and len(prepared.get("applied") or []) > 1):
-        # 在 --auto-repair 第 1/2 轮中，按数学逻辑单元独立验收并提交复查通过的组，
-        # 避免 1 个单元未通过连累全部已通过单元回滚（不额外嵌套重试，严格遵守 3 轮上限）。
-        clean_applied, dirty_rolled = _partition_clean_patches(
-            prepared, focus, result.get("confirmed") or [])
-        if clean_applied and dirty_rolled:
-            sub = commit_partial_patches(prepared, clean_applied, notes_path)
-            if sub.get("committed"):
-                partial_commit = True
-                rolled_back = dirty_rolled
-                commit = {
-                    "committed": True,
-                    "reason": ("按逻辑单元部分提交：已保存 %d/%d 组复查通过的修补，"
-                               "剩余 %d 组进入下一轮重试"
-                               % (len(clean_applied), len(prepared["applied"]),
-                                  len(dirty_rolled))),
-                }
-                staged_scan = scan_notes(notes_path)
-                # 仅保留未提交组的错误，并按已提交补丁的行号偏移量重算行号
-                committed_err_idxs = {
-                    ei for p in clean_applied for ei in (p.get("errors") or [])
-                }
-                orig_errs = doc.get("confirmed_errors") or []
-                remapped: list[dict] = []
-                for idx, err in enumerate(orig_errs):
-                    if idx in committed_err_idxs:
-                        continue
-                    ln = err.get("tex_line")
-                    shift = 0
-                    if isinstance(ln, int):
-                        for p in clean_applied:
-                            if p["end"] < ln:
-                                old_n = p["end"] - p["start"] + 1
-                                new_n = len(p["replacement"].split("\n"))
-                                shift += (new_n - old_n)
-                    e_copy = dict(err)
-                    if isinstance(ln, int):
-                        e_copy["tex_line"] = ln + shift
-                    if isinstance(e_copy.get("tex_line_end"), int):
-                        e_copy["tex_line_end"] = e_copy["tex_line_end"] + shift
-                    remapped.append(e_copy)
-                report["confirmed_errors"] = remapped
-    elif (not repair_round_no and result.get("review_status") == "ok"
-          and report["status"] == "errors"
-          and bool(getattr(complete, "is_remote_http", False))):
-        # 1) 对未通过复查的区域做最多 1 轮带反馈的定向二次修补 + 二次局部复查
-        clean_applied, repaired_patches, still_rolled = _repair_failed_patches(
-            prepared=prepared, scan=scan, focus_blocks=focus,
-            confirmed_errors=result.get("confirmed") or [], complete=complete,
-            index=index,
-        )
-        if repaired_patches:
-            repair_round = True
-            merged = sorted(clean_applied + repaired_patches, key=lambda p: p["start"])
-            try:
-                rep_raw = LPATCH.apply_patches(
-                    prepared["before_raw"], prepared["before_text"], merged)
-                rep_probs = LPATCH.outside_unchanged(
-                    prepared["before_raw"], rep_raw, merged)
-            except LPATCH.PatchError:
-                rep_raw, rep_probs = None, ["apply_failed"]
-            if rep_raw is not None and not rep_probs:
-                staged_p = Path(prepared["staged"])
-                staged_p.write_bytes(rep_raw)
-                rep_scan = scan_notes(staged_p)
-                rep_regions = LPATCH.shifted_ranges(merged)
-                # 只复查二次修补过的区域
-                repaired_starts = {p["start"] for p in repaired_patches}
-                rep_changed = [
-                    {"start": r["start"], "end": r["end"],
-                     "changed": {"old_start": r["old_start"], "old_end": r["old_end"],
-                                 "errors": r["errors"]}}
-                    for p, r in zip(merged, rep_regions)
-                    if p["start"] in repaired_starts
-                ]
-                rep_focus = build_focus_blocks(
-                    rep_scan, LPATCH.re_review_regions(rep_scan, rep_changed))
-                rep_res = run_review(rep_scan, index, complete=complete, cfg=cfg,
-                                     blocks=rep_focus)
-                if rep_res.get("review_status") == "ok":
-                    rep_prep_view = {"applied": merged, "regions": rep_regions}
-                    clean_after, dirty_after = _partition_clean_patches(
-                        rep_prep_view, rep_focus, rep_res.get("confirmed") or [])
-                    # 第一轮已干净的补丁不在 rep_focus 中，默认保持干净
-                    clean_applied = clean_after
-                    rolled_back = still_rolled + dirty_after
-                    if not rolled_back and len(clean_applied) == len(prepared["applied"]):
-                        sub_prep = {
-                            "performed": True,
-                            "staged": str(staged_p),
-                            "before_sha256": prepared["before_sha256"],
-                            "after_sha256": hashlib.sha256(rep_raw).hexdigest(),
-                        }
-                        commit = commit_patch(sub_prep, notes_path)
-                        if commit.get("committed"):
-                            commit["reason"] = (
-                                "二次定向修补后局部复查全部通过，已提交 %d 处补丁（范围之外字节未变）"
-                                % len(clean_applied))
-                            staged_scan = rep_scan
-                            report["status"] = "pass"
-                            report["confirmed_errors"] = []
-                            report["next_action"] = _next_action("pass")
-                            report["patch"]["applied"] = clean_applied
-                            result = rep_res
-                    else:
-                        result = rep_res
-                else:
-                    rolled_back = still_rolled + [
-                        {"range": [p["start"], p["end"]],
-                         "errors": list(p.get("errors") or []),
-                         "why": p.get("why") or "",
-                         "reason": "二次复查未完成，保守回滚"}
-                        for p in repaired_patches
-                    ]
-            else:
-                rolled_back = still_rolled + [
-                    {"range": [p["start"], p["end"]],
-                     "errors": list(p.get("errors") or []),
-                     "why": p.get("why") or "",
-                     "reason": "二次修补应用校验未通过，回滚"}
-                    for p in repaired_patches
-                ]
-        else:
-            rolled_back = still_rolled
-
-        # 2) 若二次修补后仍有部分区域未通过，则按区局部提交已复查干净的补丁
-        if not commit["committed"] and clean_applied and rolled_back:
-            sub = commit_partial_patches(prepared, clean_applied, notes_path)
-            if sub.get("committed"):
-                partial_commit = True
-                commit = {
-                    "committed": True,
-                    "reason": ("按区局部提交：已提交 %d/%d 处复查通过的补丁，"
-                               "回滚 %d 处未通过补丁（原稿仍含未消除错误）"
-                               % (len(clean_applied), len(prepared["applied"]),
-                                  len(rolled_back))),
-                }
-                staged_scan = scan_notes(notes_path)
-    report["patch"].update({"committed": commit["committed"],
-                            "partial_commit": partial_commit,
-                            "repair_round": repair_round,
-                            "committed_count": (
-                                len(prepared["applied"]) - len(rolled_back)
-                                if commit["committed"] else 0),
-                            "rolled_back": rolled_back,
-                            "commit_reason": commit["reason"],
-                            "re_review": {"status": report["status"],
-                                          "scope": scope}})
-    if not commit["committed"]:
-        _discard_staged(notes_path)
-        # 复查没过/提交被拒：报告与 md 仍然落盘（如实记录这次尝试），但原稿/PDF 不动。
-        # 关键：**当前** notes.tex 里那些共识错误还在，报告绝不能再报 pass：
-        # 复查自己没跑完就照实记（unavailable/partial），复查通过了却没提交才记 errors。
-        if report["status"] == "pass":
-            report["status"] = "errors"
-        report["next_action"] = _next_action(report["status"])
-    elif partial_commit:
-        _discard_staged(notes_path)
-        # 按区部分提交：仍有未通过复查的错误留在正式稿中，报告诚实保持 errors
-        report["status"] = "errors"
-        report["next_action"] = _next_action("errors")
-    # 报告的 notes/fuse 永远指向磁盘上真实的那份，免得查指纹时被判成 stale
-    report["notes"] = {"path": str(notes_path),
-                       "sha256": _sha256(notes_path),
-                       "lines": scan["n_lines"] if not commit["committed"]
-                                else staged_scan["n_lines"],
-                       "sections": [{"title": s["title"], "line": s["line"]}
-                                    for s in (scan if not commit["committed"]
-                                              else staged_scan)["sections"]]}
-    # 尝试历史：第 1 次是「全文评审发现共识问题」，第 2 次是「局部复查」
-    history = [a for a in (doc.get("attempts") or [])
-               if isinstance(a, dict) and a.get("notes_sha256") == prepared["before_sha256"]]
-    if not history:
-        history = [{"attempt": 1, "when": doc.get("generated_at") or _now(),
-                    "status": "errors", "notes_sha256": prepared["before_sha256"],
-                    "review_config_id": cfg["id"], "workflow": cfg["workflow"],
-                    "runs": cfg["runs"], "aggregate": cfg["aggregate"],
-                    "blocks": {"total": (doc.get("coverage") or {}).get(
-                                   "blocks", {}).get("total", 0),
-                               "failed": 0},
-                    "scores": [], "failures": 0, "fuse_found": fuse_found,
-                    "confirmed_errors": doc.get("confirmed_errors") or [],
-                    "pending": [], "review_status": "ok",
-                    "scope": "full_document"}]
-    history.append(_attempt_record(len(history) + 1,
-                                   notes_sha=report["notes"]["sha256"],
-                                   result=result, cfg=cfg,
-                                   fuse_found=fuse_found))
-    history[-1]["scope"] = "changed_regions"      # 第 2 次只复查了改动区域
-    history[-1]["reviewed_regions"] = scope["regions"]
-    report["attempt_count"] = len(history)
-    report["attempts"] = history
+    passed = candidate["status"] == "pass" and all(c["acceptance"]["accepted"] for c in checks)
+    commit = commit_patch(prepared, notes_path) if passed else {
+        "committed": False, "reason": "逐条验收或全文复查未通过，保留原稿"}
+    if commit["committed"]:
+        report = candidate
+        report["notes"]["path"] = str(notes_path)
+        policy.track(report, doc, accepted=checks)
+    else:
+        report = doc
+        report["attempts"] = history
+        report["attempt_count"] = len(history)
+        # 候选中的新问题若也位于未改动的正式原文，则移回正式稿对应行。
+        # 仅在候选稿出现的内容另存，不能按暂存稿行号给正式稿打补丁。
+        findings = candidate["confirmed_errors"] + candidate["pending"]
+        evidence = {"sha256": prepared["after_sha256"], "findings": findings,
+                    "status": candidate["status"], "acceptance": checks}
+        for issue in findings:
+            quote = policy.compact(issue.get("quote") or "")
+            if not quote:
+                continue
+            hits = [n for n, line in enumerate(scan["lines"], 1) if quote in policy.compact(line)]
+            if len(hits) != 1 or any(policy.tag(issue) == policy.tag(cur)
+                                     for cur in report["confirmed_errors"] + report["pending"]):
+                continue
+            n = hits[0]
+            entry = dict(issue, tex_line=n, tex_line_end=n, section=scan["section_at"](n)["title"])
+            # 即使引文未变，附近前提也可能变了。交给下一轮正式稿核实。
+            entry.update(confirmed=False, state="pending", why_pending="候选复查发现，待正式稿核对")
+            report["pending"].append(entry)
+        policy.track(report, doc, candidate=evidence)
+    report["patch"] = {**meta, "committed": commit["committed"], "commit_reason": commit["reason"],
+                       "acceptance": checks, "re_review": {"status": candidate["status"],
+                                                          "scope": {"kind": "full_document"}}}
     _write_report(report, out_path)
-
-    if commit["committed"] and not partial_commit:
-        _discard_staged(notes_path)      # 提交成功后清掉自己的暂存/记录
-        print("  ✅ %s" % commit["reason"])
+    _discard_staged(notes_path)
+    print(commit["reason"])
+    if commit["committed"]:
         return 0
-    if partial_commit:
-        print("  ⚠️ %s" % commit["reason"])
-        return 3 if args.unblocked else 1
-    print("  ⚠️ %s" % commit["reason"])
-    if report["status"] in ("unavailable", "not_reviewed", "partial"):
-        # 复查没跑完：改稿依据无法验证，原稿保留（run.sh 按降级开关决定是否继续）
+    if result["review_status"] != "ok":
         return 6
-    if report["status"] == "errors":
-        return 3 if args.unblocked else 1
-    return 5
+    return 3 if args.unblocked else 1
 
 
 def main(argv=None) -> int:
@@ -2346,9 +2041,8 @@ def main(argv=None) -> int:
     fuse_found = fuse_path.is_file()
     fuse_sha = _sha256(fuse_path) if fuse_found else ""
 
-    if args.patch or args.auto_repair:
-        repair = _auto_repair if args.auto_repair else _patch_main
-        return repair(args, notes_path=notes_path, fuse_path=fuse_path,
+    if args.patch:
+        return _patch_main(args, notes_path=notes_path, fuse_path=fuse_path,
                            out_path=out_path, cfg=cfg, notes_sha=notes_sha,
                            fuse_sha=fuse_sha, fuse_found=fuse_found)
 
@@ -2432,22 +2126,23 @@ def main(argv=None) -> int:
     attempt_no = args.attempt
     if attempt_no is None:
         attempt_no = (max((a.get("attempt") or 0) for a in attempts) if attempts else 0) + 1
-    if attempt_no <= 1:
-        attempts, prev_rewrite = [], {}
+    continuing = attempt_no <= 1 and bool(attempts)
+    if continuing:
+        attempt_no = max(a.get("attempt", 0) for a in attempts) + 1
     round_run = prev_rewrite.get("run")
     if not isinstance(round_run, int):
         round_run = attempt_no
-    if attempt_no <= 1:
+    if attempt_no <= 1 or continuing:
         round_run = 1
     attempts = [a for a in attempts if (a.get("attempt") or 0) < attempt_no]
     attempts.append(_attempt_record(attempt_no, notes_sha=notes_sha, result=result,
                                     cfg=cfg, fuse_found=fuse_found))
     attempts.sort(key=lambda a: a.get("attempt") or 0)
 
-    rewrite = dict(prev_rewrite) if attempt_no > 1 else {"performed": False}
+    rewrite = dict(prev_rewrite) if attempt_no > 1 and not continuing else {"performed": False}
     rewrite.setdefault("performed", False)
     rewrite["run"] = round_run
-    if attempt_no > 1 and not rewrite.get("performed"):
+    if attempt_no > 1 and not continuing and not rewrite.get("performed"):
         rewrite["performed"] = True
         rewrite.setdefault("reason", "第 1 次校验发现共识问题，已带报告反馈重写")
         rewrite.setdefault("report_before", {
@@ -2460,11 +2155,9 @@ def main(argv=None) -> int:
                           fuse_path=fuse_path if fuse_found else None,
                           scan=scan, cfg=cfg, result=result, attempts=attempts,
                           rewrite=rewrite, fuse_found=fuse_found, fuse_sha=fuse_sha)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(out_path)
-    write_markdown(report, out_path.parent / MARKDOWN_NAME)
+    policy.carry(report, prev, scan, complete)
+    report["next_action"] = _next_action(report["status"])
+    _write_report(report, out_path)
 
     if not args.quiet:
         print("⑥b 内容校验：%s（第 %d 次；评审 %s，%d 块，配置 %s）"

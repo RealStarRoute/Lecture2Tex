@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import re
 import time
 import urllib.parse
@@ -864,6 +865,7 @@ def has_cloud_lecture(cfg: dict, cid: str, vid: str, meta: dict) -> bool:
 def build_course_view(
     pku_course_id: str,
     *,
+    cached_catalog: bool = False,
     jobs_by_id: dict[str, dict[str, Any]] | None = None,
     downloads_by_key: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -931,7 +933,7 @@ def build_course_view(
     try:
         cloud_cfg = cloud_sync.cloud_settings()
         if cloud_cfg["enabled"]:
-            cat = cloud_sync.fetch_catalog()
+            cat = cloud_sync.fetch_catalog(cache_only=cached_catalog)
             cloud_note = cloud_sync.match_course(
                 pku_course_id,
                 rec.get("clean_name") or base_clean,
@@ -1014,6 +1016,20 @@ _CLASSIFY_SYSTEM = (
     "请严格只输出一个 JSON 对象，键为课程 id，值为允许分类列表中的确切字符串，不要 Markdown 代码块或任何多余文字。"
 )
 
+_HOME_LOCK = threading.RLock()
+# 只强制匹配公共必修课，避免把马克思研究、近现代史专题等专业课一并改掉。
+_PUBLIC_POLITICS = re.compile(
+    r"习近平新时代中国特色社会主义思想|马克思主义基本原理|毛泽东思想和中国特色社会主义"
+    r"|中国近现代史纲要|思想道德(?:与法治|修养)|形势[与和]政策|军事理论|军训视频课程"
+    r"|国家安全(?:学概论|教育|概论)|大学生思想文化素养|大学生思想政治|思想政治理论课"
+    r"|^(?:习概|马原|毛概|思修|史纲|形策|军训|四史)(?:$|[（(ⅠⅡ一二上下实践课])"
+)
+
+
+def _public_politics(name):
+    return bool(_PUBLIC_POLITICS.search(re.sub(r"\s+", "", clean_course_name(name))))
+
+
 _RULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("思政课", re.compile(
         r"习近平|马克思|毛泽东|毛概|马原|近现代史|思修|思想道德|法治|形势与政策|社会主义|中国特色社会主义|党史|军事理论|国防教育",
@@ -1062,6 +1078,7 @@ def _normalize_layout(doc: dict[str, Any] | None) -> dict[str, Any]:
         if not str(k).strip() or not isinstance(v, dict):
             continue
         replay_status[str(k)] = {
+            "confirmed_empty": bool(v.get("confirmed_empty")),
             "has_replay": bool(v.get("has_replay")),
             "video_count": int(v.get("video_count") or 0),
             "checked_at": float(v.get("checked_at") or 0.0),
@@ -1111,12 +1128,13 @@ def get_home_layout_view() -> dict[str, Any]:
                 "checked_at": max(float((meta or {}).get("updated_at") or 0.0), float(prev.get("checked_at") or 0.0)),
             }
     layout["replay_status"] = replays
+    layout["politics_pattern"] = _PUBLIC_POLITICS.pattern
     cloud_cfg: dict[str, Any] = {"enabled": False, "admin_token": ""}
     cloud_notes: dict[str, dict[str, Any]] = {}
     try:
         cloud_cfg = cloud_sync.cloud_settings()
         if cloud_cfg["enabled"]:
-            cat = cloud_sync.fetch_catalog()
+            cat = cloud_sync.fetch_catalog(cache_only=True)
             remote_courses = cat.get("courses") or {}
             for cid, meta in (idx.get("courses") or {}).items():
                 meta = meta or {}
@@ -1187,21 +1205,26 @@ def classify_home_courses(
             continue
         if cid in manual_set:
             continue
+        if _public_politics(name):
+            if cc.get(cid) != "思政课":
+                pending.append((cid, clean_course_name(name)))
+            continue
         if not force and cid in cc and cc[cid] in allowed_set:
             continue
         pending.append((cid, clean_course_name(name)))
 
     used_llm = False
     llm_error = ""
-    if pending:
-        llm_map: dict[str, str] = {}
+    unresolved = [(cid, name) for cid, name in pending if not _public_politics(name)]
+    llm_map: dict[str, str] = {}
+    if unresolved:
         try:
             llm_cfg = dict(summarize.resolve_summary_llm(cfg or cfgmod.load()))
             llm_cfg["temperature"] = 0.0
             llm_cfg["_usage_job"] = "教学网首页课程分类"
             llm_cfg["_usage_stage"] = "课程自动分类"
             cats_str = "、".join(allowed)
-            lines = [f'- id="{cid}" | 课程名="{cname}"' for cid, cname in pending]
+            lines = [f'- id="{cid}" | 课程名="{cname}"' for cid, cname in unresolved]
             user_msg = (
                 f"允许的分类列表（必须严格从中选择）：{cats_str}\n"
                 f"待分类课程：\n" + "\n".join(lines)
@@ -1220,14 +1243,19 @@ def classify_home_courses(
         except Exception as exc:
             llm_error = str(exc)
 
-        for cid, cname in pending:
-            picked = llm_map.get(cid, "")
-            if picked not in allowed_set:
-                picked = _rule_classify_course(cname, allowed)
-            cc[cid] = picked
-
-        layout["course_category"] = cc
-        layout = save_home_layout(layout)
+    if pending:
+        # 模型请求期间用户可能拖动了课程，探测也可能写入了新回放状态。
+        with _HOME_LOCK:
+            layout = load_home_layout()
+            cc = layout["course_category"]
+            for cid, cname in pending:
+                if cid in layout["manual_overrides"]:
+                    continue
+                picked = "思政课" if _public_politics(cname) else llm_map.get(cid, "")
+                if picked not in layout["categories"]:
+                    picked = _rule_classify_course(cname, layout["categories"])
+                cc[cid] = picked
+            save_home_layout(layout)
 
     view = get_home_layout_view()
     view["classified_count"] = len(pending)
@@ -1243,16 +1271,17 @@ def add_home_category(name: str) -> dict[str, Any]:
         raise ValueError("分类名称不能为空")
     if len(clean) > 24:
         raise ValueError("分类名称过长（最多 24 个字符）")
-    layout = load_home_layout()
-    if clean not in layout["categories"]:
-        # 插在「其他」之前更符合阅读习惯
-        cats = list(layout["categories"])
-        if "其他" in cats:
-            cats.insert(cats.index("其他"), clean)
-        else:
-            cats.append(clean)
-        layout["categories"] = cats
-        save_home_layout(layout)
+    with _HOME_LOCK:
+        layout = load_home_layout()
+        if clean not in layout["categories"]:
+            # 插在「其他」之前更符合阅读习惯
+            cats = list(layout["categories"])
+            if "其他" in cats:
+                cats.insert(cats.index("其他"), clean)
+            else:
+                cats.append(clean)
+            layout["categories"] = cats
+            save_home_layout(layout)
     return get_home_layout_view()
 
 
@@ -1262,15 +1291,16 @@ def delete_home_category(name: str) -> dict[str, Any]:
         raise ValueError("缺少分类名称")
     if clean in DEFAULT_HOME_CATEGORIES:
         raise ValueError(f"默认分类「{clean}」不可删除")
-    layout = load_home_layout()
-    if clean not in layout["categories"]:
-        return get_home_layout_view()
-    layout["categories"] = [c for c in layout["categories"] if c != clean]
-    fallback = "其他" if "其他" in layout["categories"] else layout["categories"][0]
-    for cid, cat in list(layout["course_category"].items()):
-        if cat == clean:
-            layout["course_category"][cid] = fallback
-    save_home_layout(layout)
+    with _HOME_LOCK:
+        layout = load_home_layout()
+        if clean not in layout["categories"]:
+            return get_home_layout_view()
+        layout["categories"] = [c for c in layout["categories"] if c != clean]
+        fallback = "其他" if "其他" in layout["categories"] else layout["categories"][0]
+        for cid, cat in list(layout["course_category"].items()):
+            if cat == clean:
+                layout["course_category"][cid] = fallback
+        save_home_layout(layout)
     return get_home_layout_view()
 
 
@@ -1279,33 +1309,36 @@ def move_home_course(pku_course_id: str, category: str) -> dict[str, Any]:
     cat = str(category or "").strip()
     if not cid or not cat:
         raise ValueError("缺少课程 ID 或目标分类")
-    layout = load_home_layout()
-    if cat not in layout["categories"]:
-        raise ValueError(f"目标分类「{cat}」不存在")
-    layout["course_category"][cid] = cat
-    overrides = set(layout["manual_overrides"])
-    overrides.add(cid)
-    layout["manual_overrides"] = sorted(overrides)
-    save_home_layout(layout)
+    with _HOME_LOCK:
+        layout = load_home_layout()
+        if cat not in layout["categories"]:
+            raise ValueError(f"目标分类「{cat}」不存在")
+        layout["course_category"][cid] = cat
+        overrides = set(layout["manual_overrides"])
+        overrides.add(cid)
+        layout["manual_overrides"] = sorted(overrides)
+        save_home_layout(layout)
     return get_home_layout_view()
 
 
 def update_replay_status(replays: dict[str, Any]) -> dict[str, Any]:
-    layout = load_home_layout()
-    now = round(time.time(), 1)
-    changed = False
-    for cid, info in (replays or {}).items():
-        k = str(cid or "").strip()
-        if not k or not isinstance(info, dict):
-            continue
-        vc = int(info.get("video_count") or 0)
-        has_r = bool(info.get("has_replay", vc > 0))
-        layout["replay_status"][k] = {
-            "has_replay": has_r,
-            "video_count": vc,
-            "checked_at": now,
-        }
-        changed = True
-    if changed:
-        save_home_layout(layout)
+    with _HOME_LOCK:
+        layout = load_home_layout()
+        now = round(time.time(), 1)
+        changed = False
+        for cid, info in (replays or {}).items():
+            k = str(cid or "").strip()
+            if not k or not isinstance(info, dict):
+                continue
+            vc = int(info.get("video_count") or 0)
+            has_r = bool(info.get("has_replay", vc > 0))
+            layout["replay_status"][k] = {
+                "confirmed_empty": not has_r and bool(info.get("confirmed_empty")),
+                "has_replay": has_r,
+                "video_count": vc,
+                "checked_at": now,
+            }
+            changed = True
+        if changed:
+            save_home_layout(layout)
     return get_home_layout_view()
