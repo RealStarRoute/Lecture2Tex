@@ -81,9 +81,15 @@ with zipfile.ZipFile(src/"app.zip") as z, zipfile.ZipFile(out/"client.zip","w",z
     w.write(manifest,"assets.json")
     w.write(HERE/"online_start.py","online_start.py")
     w.writestr("app_version.txt", app_version + "\n")
+# 恢复程序必须独立于可热替换的 client.zip。
+with zipfile.ZipFile(out/"boot.zip", "w", zipfile.ZIP_DEFLATED) as boot:
+    boot.write(HERE/"update_boot.py", "update_boot.py")
+    boot.write(ROOT/"client/app/updater.py", "recovery.py")
+import runpy
+runpy.run_path(str(ROOT/"client/app/updater.py"))["_validate_zip"](out/"client.zip")
 csc = Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 subprocess.run([csc, "/nologo", "/target:winexe", "/platform:x64", "/codepage:65001",
                 "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
-                "/resource:desktop.zip,desktop", "/resource:client.zip,client",
+                "/resource:boot.zip,boot", "/resource:desktop.zip,desktop", "/resource:client.zip,client",
                 "/out:记学.exe", HERE/"Online.cs"], cwd=out, check=True)
 print(out/"记学.exe")

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -153,6 +154,63 @@ class ClientUpdaterE2ETest(unittest.TestCase):
         self.assertEqual((self.app_root / "client" / "launch_client.py").read_text(encoding="utf-8"), "# v1\n")
         self.assertTrue((self.app_root / "client" / "old_only.py").is_file())
         self.assertFalse((self.app_root / "client" / "broken_only.py").exists())
+
+    def test_interrupted_install_and_failed_recovery(self):
+        root = self.app_root
+        pkg = _make_client_zip(self.tmp/"app.zip", {
+            "client/launch_client.py": "v2", "gateway_access.py": "new",
+            "eval/asr_terms.py": "new", "lecture2tex.json": "{}"})
+        def interrupt(*args):
+            (root/"client/launch_client.py").write_text("broken")
+            raise KeyboardInterrupt
+        with patch.object(updater, "_atomic_extract_zip", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                updater.apply_package(root, pkg, version="2")
+        with patch.object(updater, "_atomic_extract_zip", side_effect=OSError):
+            with self.assertRaises(OSError):
+                updater.recover_failed_boot(root)
+        self.assertTrue(updater.load_state(root)["boot_trial"])
+        self.assertEqual(updater.recover_failed_boot(root), "2")
+        self.assertEqual((root/"client/launch_client.py").read_text(), "# v1\n")
+        self.assertIn("client/old_only.py", updater.load_state(root)["installed_files"])
+
+    def test_bootstrap_restarts_stable_after_trial_exit(self):
+        with patch.dict(sys.modules, {"recovery": updater}):
+            import update_boot
+        pkg = _make_client_zip(self.tmp / "trial.zip", {
+            "client/launch_client.py": "# v2\n", "app_version.txt": "2026.12.15.1\n",
+        })
+        calls = []
+
+        def run(cmd, cwd):
+            calls.append("--updated" in cmd)
+            if len(calls) == 1:
+                updater.apply_package(cwd, pkg, version="2026.12.15.1")
+                return 42
+            if len(calls) == 2:
+                return 1
+            self.assertEqual((cwd / "client/launch_client.py").read_text(), "# v1\n")
+            return 0
+
+        self.assertEqual(update_boot.start(self.app_root, run), 0)
+        self.assertEqual(calls, [False, True, False])
+
+    def test_download_via_gateway(self):
+        import server
+        from http.server import ThreadingHTTPServer
+        package = _make_client_zip(self.tmp/"pkg.zip", {"client/launch_client.py":"v2"})
+        version = "2026.12.16.1"
+        publish_update.publish_zip(package, version=version, hub_url=self.base_url, admin_token=self.admin_token)
+        with ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as gateway, patch.dict(
+                os.environ, LECTURE_HOSTED_SERVICE="1", L2T_HUB_READ_URL=self.base_url,
+                LECTURE_UPDATE_URL=f"http://127.0.0.1:{gateway.server_port}/api/v1/client/latest"):
+            threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            try:
+                result = updater.enforce_update(self.app_root)
+                self.assertEqual(result["to_version"], version)
+                self.assertEqual((self.app_root/"client/launch_client.py").read_text(), "v2")
+            finally:
+                gateway.shutdown()
 
     def test_min_launcher_guard_and_offline_fallback(self):
         pkg_v3 = _make_client_zip(self.tmp / "v3.zip", {

@@ -755,11 +755,6 @@ def main(argv: list[str] | None = None) -> int:
             if worker.poll() is not None:
                 print(f"任务 Worker 启动失败，日志：{log.name}", file=sys.stderr)
                 return 1
-            try:
-                from app import updater as _updater
-                _updater.mark_boot_ok(REPO)
-            except Exception:
-                pass
             if args.no_window:
                 print(base + page, flush=True)
                 try:
@@ -806,6 +801,15 @@ def main(argv: list[str] | None = None) -> int:
                 actions._window.events.loaded += lambda: threading.Thread(target=_boot_to_pku, daemon=True).start()
             profile_dir = runtime / "webview_profile"
             profile_dir.mkdir(parents=True, exist_ok=True)
+            def confirm_boot(*_):
+                # 初始空白引导页加载不代表课程窗口已经可用。
+                if not use_classic and not (actions._window.get_current_url() or "").startswith("https://"):
+                    return
+                if server.poll() is None and worker.poll() is None:
+                    from app import updater
+                    updater.mark_boot_ok(REPO)
+
+            actions._window.events.loaded += confirm_boot
             webview.start(private_mode=False, storage_path=str(profile_dir))
             return 0
 

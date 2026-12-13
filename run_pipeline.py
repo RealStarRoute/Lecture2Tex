@@ -696,7 +696,16 @@ def main(argv: list[str] | None = None) -> int:
         return r.returncode, (r.stdout or "").strip()
 
     tex_to_compile = v / "notes.tex"
-    if not skip(9):
+    if env.get("L2T_IGNORE_REVIEW") == "1":
+        tex_to_compile = v / "notes.annotated.tex"
+        rc = _run_to_log([py, "-u", str(STEPS / "06b_content_review" / "annotate_tex.py"),
+                          str(v), "--out", str(tex_to_compile), "--state", "manual"],
+                         logs / "annotate_tex.log", stage_env())
+        if rc or not tex_to_compile.is_file():
+            print("标红失败，已停止编译，请重新校验", file=sys.stderr)
+            return 1
+        print("  内容校验状态：annotated（用户选择保留标红疑点）", flush=True)
+    elif not skip(9):
         review_state = "failed"
         if not (v / "notes.tex").is_file():
             if not skip(7):
@@ -740,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
                     patch_log = logs / "content_patch.log"
                     p_rc = _run_to_log(
                         [py, "-u", str(STEPS / "06b_content_review" / "content_review.py"),
-                         str(v), "--patch", *review_common_args()],
+                         str(v), "--auto-repair", *review_common_args()],
                         patch_log, stage_env(),
                     )
                     _print_tail(patch_log, 8)
@@ -769,7 +778,7 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"  内容校验状态：{review_state}（报告 {v / 'content_review.json'}）", flush=True)
         ann_script = STEPS / "06b_content_review" / "annotate_tex.py"
-        ann_enabled = env.get("CONTENT_REVIEW_ANNOTATE", "1") == "1"
+
 
         if review_state in ("pass", "reused", "patched"):
             if ann_script.is_file():
@@ -777,32 +786,10 @@ def main(argv: list[str] | None = None) -> int:
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                cwd=str(ROOT), env=stage_env(), creationflags=_creationflags(env))
         elif review_state in ("errors", "errors_after_patch", "patch_refused", "errors_no_rewrite"):
-            if env.get("CONTENT_REVIEW", "1") == "0":
-                if ann_script.is_file():
-                    subprocess.run([py, "-u", str(ann_script), str(v), "--clear"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   cwd=str(ROOT), env=stage_env(), creationflags=_creationflags(env))
-                print("  ⚠️ CONTENT_REVIEW=0：仍有共识问题，按降级策略继续编译（见报告）", flush=True)
-            elif ann_enabled and ann_script.is_file():
-                ann_out = v / "notes.annotated.tex"
-                r_ann = subprocess.run(
-                    [py, "-u", str(ann_script), str(v), "--out", str(ann_out), "--state", review_state],
-                    cwd=str(ROOT), env=stage_env(), creationflags=_creationflags(env),
-                )
-                if r_ann.returncode == 0 and ann_out.is_file():
-                    tex_to_compile = ann_out
-                    review_state = "annotated"
-                    print("  ⚠️ 讲义仍有待确认疑点：已在临时副本标红（红色下划线 + ?N）并继续编译 PDF；原 notes.tex 保持干净未改动", flush=True)
-                    print(f"  内容校验状态：{review_state}（报告 {v / 'content_review.json'}）", flush=True)
-                else:
-                    subprocess.run([py, "-u", str(ann_script), str(v), "--clear"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   cwd=str(ROOT), env=stage_env(), creationflags=_creationflags(env))
-            else:
-                print("❌ 讲义仍有共识通过的可重写问题：本次不编译新 PDF（旧 PDF 原样保留）", file=sys.stderr, flush=True)
-                return 1
-        elif review_state in ("patch_failed", "failed", "unverified_after_patch", "unavailable"):
-            if env.get("CONTENT_REVIEW", "1") != "0":
+            print("内容校验暂停：仍有共识问题，保留旧 PDF。请重试或手动选择标红编译。", file=sys.stderr)
+            return 1
+        elif review_state in ("patch_failed", "failed", "unverified_after_patch"):
+            if review_state != "failed" or env.get("CONTENT_REVIEW", "1") != "0":
                 print(f"❌ 内容校验或局部纠错未完成（状态 {review_state}）：不覆盖旧 PDF", file=sys.stderr, flush=True)
                 return 1
 
@@ -815,19 +802,6 @@ def main(argv: list[str] | None = None) -> int:
              str(tex_to_compile), "--outdir", str(v / "build")],
             pdf_log, stage_env(),
         )
-        if rc_pdf != 0 and tex_to_compile != (v / "notes.tex"):
-            print("  ⚠️ 带红标副本编译失败，清理红标并回退编译干净版 notes.tex", file=sys.stderr, flush=True)
-            _print_tail(pdf_log, 8, stream=sys.stderr)
-            ann_script = STEPS / "06b_content_review" / "annotate_tex.py"
-            if ann_script.is_file():
-                subprocess.run([py, "-u", str(ann_script), str(v), "--clear"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               cwd=str(ROOT), env=stage_env(), creationflags=_creationflags(env))
-            rc_pdf = _run_to_log(
-                [py, "-u", str(STEPS / "07_tex_to_pdf" / "tex_to_pdf.py"),
-                 str(v / "notes.tex"), "--outdir", str(v / "build")],
-                pdf_log, stage_env(),
-            )
         if rc_pdf != 0:
             print(f"⚠️ PDF 编译失败；详见 {pdf_log}", file=sys.stderr, flush=True)
             _print_tail(pdf_log, 12, stream=sys.stderr)

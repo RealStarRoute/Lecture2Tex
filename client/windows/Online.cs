@@ -106,13 +106,19 @@ class Online {
                 string version=Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString();
                 bool hasHotUpdate=File.Exists(Path.Combine(root,@".updates\state.json")) &&
                     File.Exists(Path.Combine(root,@"client\launch_client.py"));
-                if(!File.Exists(marker)||File.ReadAllText(marker)!=version ||
+                if(!File.Exists(Path.Combine(root,@"desktop\update_boot.py")) ||
+                   !File.Exists(marker)||File.ReadAllText(marker)!=version ||
                    !File.Exists(Path.Combine(root,@"desktop\python\pythonw.exe")) ||
                    !File.Exists(Path.Combine(root,@"client\launch_client.py"))) {
                     Extract("desktop",Path.Combine(root,"desktop"));
+                    Extract("boot",Path.Combine(root,"desktop"));
                     if(!hasHotUpdate) {
                         Extract("client",root);
                     }
+                    // 有热更新记录时，由固定引导器先恢复未完成的安装，再比较版本。
+                    string bundle=Path.Combine(root,@"desktop\bundled.zip");
+                    using(var src=Assembly.GetExecutingAssembly().GetManifestResourceStream("client"))
+                    using(var dst=File.Create(bundle)) src.CopyTo(dst);
                     File.WriteAllText(marker,version);
                 }
                 return root;
@@ -141,7 +147,7 @@ class Online {
                 }
                 folder=task.GetAwaiter().GetResult();
             }
-            var psi=new ProcessStartInfo(Path.Combine(folder,@"desktop\python\pythonw.exe"),"-Es -X utf8 online_start.py")
+            var psi=new ProcessStartInfo(Path.Combine(folder,@"desktop\python\pythonw.exe"),"-Es -X utf8 desktop/update_boot.py")
                 {WorkingDirectory=folder,UseShellExecute=false,CreateNoWindow=true};
             psi.EnvironmentVariables.Remove("PYTHONHOME");
             psi.EnvironmentVariables.Remove("PYTHONPATH");

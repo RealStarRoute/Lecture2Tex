@@ -274,7 +274,7 @@ $PY steps/06b_content_review/content_review.py <V> --patch
 * `coverage.blocks` / `coverage.review` / `coverage.evidence` / `coverage.failures` /
   `coverage.not_covered` —— 覆盖范围与限制。
 
-`report_version`（当前 `pgl-5`）与 `review.config.id`（评审配置指纹）一变，
+`report_version`（当前 `pgl-6`）与 `review.config.id`（评审配置指纹）一变，
 旧报告立刻作废 —— 旧版本留下的「通过」报告**不能**用来跳过本版校验。
 `pgl-4` = `pgl-3` 之上追加定点复核：`pgl-3` 的「通过」报告没经过这层复核，语义不同。
 

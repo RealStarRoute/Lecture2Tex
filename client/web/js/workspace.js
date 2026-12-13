@@ -1532,7 +1532,7 @@ function renderReviewReport(doc, md, j, rv){
   if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
   if(rvTxt(doc.generated_at)) kv.push(['报告时间',rvTxt(doc.generated_at)]);
 
-  const ignoreBtn=(RV_BLOCKING.has(status)||status==='errors')
+  const ignoreBtn=(status==='errors'&&rvArr(doc.confirmed_errors).length>0)
     ?('<div class="rv-actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'+
       '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile()">保留疑点，标红编译并按设置上传</button>'+
       '</div>')

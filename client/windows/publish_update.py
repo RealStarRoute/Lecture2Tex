@@ -39,7 +39,7 @@ def publish_zip(
     version: str,
     hub_url: str,
     admin_token: str,
-    min_launcher: int = 1,
+    min_launcher: int = 2,
     notes: str = "",
     verify: str | bool = True,
 ) -> dict:
@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--offline", type=Path, default=None, help="离线包目录（用于自动调用 build_online.py --app-only）")
     ap.add_argument("--out", type=Path, default=None, help="在线包输出目录")
     ap.add_argument("--version", default="", help="发布版本号（默认 YYYY.MM.DD.HHMM）")
-    ap.add_argument("--min-launcher", type=int, default=1, help="最低启动器版本（仅改动 Online.cs/desktop.zip 时递增）")
+    ap.add_argument("--min-launcher", type=int, default=2, help="最低启动器版本（仅改动 Online.cs/desktop.zip 时递增）")
     ap.add_argument("--notes", default="", help="本次更新说明")
     ap.add_argument("--hub", default=os.environ.get("LECTURE_HUB_URL", ""), help="cloud_hub 根地址（如 https://... 或 http://...:8780）")
     ap.add_argument("--token", default=os.environ.get("HUB_ADMIN_TOKEN", ""), help="管理员发布令牌（或设环境变量 HUB_ADMIN_TOKEN）")

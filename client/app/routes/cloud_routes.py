@@ -11,11 +11,62 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from app import cloud_sync as cloudmod
 from app import pku_sync as syncmod
 from app import cloud_study
+
+
+def client_download(handler, path, cfg):
+    """只代理 Hub 的公开更新清单和包，不向学生端转发内部地址或凭证。"""
+    manifest = path == "/api/v1/client/latest"
+    if not manifest and not re.fullmatch(
+            r"/api/v1/client/packages/[0-9A-Za-z][0-9A-Za-z._-]{0,47}\.zip", path):
+        return handler._json({"error": "未知版本"}, 404)
+    if ".." in path:
+        return handler._json({"error": "版本无效"}, 400)
+    limit = 65536 if manifest else 80 * 1024 * 1024
+    try:
+        base = (os.environ.get("L2T_HUB_READ_URL") or os.environ.get("L2T_CLOUD_URL") or "").strip().rstrip("/")
+        if not base:
+            base = cloudmod.cloud_settings(cfg, use_public_gateway=False)["base_url"]
+        if not base:
+            return handler._json({"error": "尚未发布更新"}, 404)
+        # 使用固定 Hub 路径。Range 不转发，客户端收到 200 会重新下载完整文件。
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(base + path, timeout=20) as resp:
+            raw = resp.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError
+        if manifest:
+            doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                raise ValueError
+            version = doc["version"]
+            if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,47}", version) or ".." in version:
+                raise ValueError
+            public = {k: doc[k] for k in ("version", "size", "sha256", "min_launcher")}
+            public["url"] = f"/api/v1/client/packages/{version}.zip"
+            return handler._json(public)
+        if not raw.startswith(b"PK"):
+            raise ValueError
+    except urllib.error.HTTPError as exc:
+        return handler._json({"error": "未找到更新包"}, 404 if exc.code == 404 else 502)
+    except (OSError, KeyError, ValueError, TypeError):
+        return handler._json({"error": "更新服务暂时不可用"}, 502)
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/zip")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
 
 
 def _receive_contribution(handler, course_id: str) -> None:

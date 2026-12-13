@@ -91,7 +91,10 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
             )
             if cs["student"]:
                 ex.log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲，"
-                       f"补传 TeX {res.get('uploaded_tex', 0)} 份，待重试 {res.get('failed_tex', 0)} 份")
+                       f"补传 TeX {res.get('uploaded_tex', 0)} 份，待重试 {res.get('failed_tex', 0)} 份，"
+                       f"候选版本 {res.get('candidate_lectures', 0)} 讲，版本冲突未发布 {res.get('conflicting_lectures', 0)} 讲")
+            elif res.get("conflicting_lectures") or res.get("candidate_lectures"):
+                ex.log("本讲与云端 PDF 版本不同，未覆盖已发布版本")
             elif res.get("existing_lectures"):
                 ex.log("云端已有本讲讲义，已跳过自动发布")
             else:
@@ -303,19 +306,22 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
 
     pdf = pipeline.resolve_result_file(work, "notes.pdf")
     from app.vault import writing_failed
-    review_only = params.get("ignore_review_block") or params.get("review_edited_tex")
-    if pdf.exists() and not review_only and not writing_failed(work) and not (work / ".publication-pending").exists():
+    resume_review = params.get("review_edited") or params.get("ignore_review_block")
+    if (pdf.exists() and not resume_review and not writing_failed(work)
+            and not (work / ".publication-pending").exists()
+            and pipeline.read_review(work).get("state") not in ("errors", "annotated")):
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
     else:
         skip = pipeline.reuse_skip(work, media, params)
         options = {"skip": skip}
         if audio_only:
             options["audio_only"] = True
-        if review_only and not writing_failed(work):
-            options["unblocked_review"] = bool(params.get("ignore_review_block"))
-            if (work / "notes.tex").is_file() and (work / "notes.tex").stat().st_size > 20:
-                # 已有 notes.tex 且用户选择忽略剩余校验争议/手工微调后直接编 PDF
-                options["skip"] = "1,2,3,4,5,6,7"
+        if resume_review and not writing_failed(work):
+            if not (work / "notes.tex").is_file():
+                raise pipeline.PipelineError("找不到待校验的讲义原稿")
+            options["skip"] = "1,2,3,4,5,7"
+            if params.get("ignore_review_block"):
+                options["unblocked_review"] = True
 
         needs_gpu = _skip_needs_gpu(str(options.get("skip") or ""), audio_only, backend)
         if gpu_gate is not None and needs_gpu:
@@ -363,7 +369,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                     else:
                         os.environ["LECTURE_API_JOB"] = prev_job_env
 
-        max_review_retries = min(2, max(0, int(os.environ.get("WEBUI_REVIEW_AUTO_RETRY", "2") or "2")))
+        max_review_retries = max(0, int(os.environ.get("WEBUI_REVIEW_AUTO_RETRY", "2") or "2"))
         review_retry = 0
         try:
             while True:
@@ -380,6 +386,11 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                     if not (work / "notes.tex").is_file():
                         raise
                     rev = pipeline.read_review(work)
+                    if rev.get("status") == "errors" and rev.get("repair_rounds", 0) >= 3 and not rev.get("stale"):
+                        pipeline.record_stage(work, media, params, 6)
+                        reason = "内容校验暂停：三轮纠错后仍有共识问题。请手动修订、重试或选择标红编译。"
+                        ex.log(reason, "warn")
+                        return "interrupted", reason
                     if not rev.get("blocking"):
                         raise
                     pipeline.record_stage(work, media, params, 6)

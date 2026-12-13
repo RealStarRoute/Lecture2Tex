@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
-LAUNCHER_VERSION = 1
+LAUNCHER_VERSION = 2
 UPDATES_DIR_NAME = ".updates"
 STATE_FILE_NAME = "state.json"
 ROLLBACK_ZIP_NAME = "rollback.zip"
@@ -29,6 +29,9 @@ APP_VERSION_FILE = "app_version.txt"
 #: 允许更新包写入的顶层目录/文件白名单（绝不触碰运行库、模型、工具与用户数据）
 ALLOWED_TOP_LEVELS = frozenset({
     "client",
+    "eval",
+    "gateway_access.py",
+    "lecture2tex.json",
     "steps",
     "run_pipeline.py",
     "run.sh",
@@ -123,7 +126,8 @@ def _is_safe_member(name: str) -> bool:
     parts = [p for p in norm.split("/") if p]
     if not parts or any(p in (".", "..") for p in parts):
         return False
-    return parts[0] in ALLOWED_TOP_LEVELS
+    return (parts[0] in ALLOWED_TOP_LEVELS and norm == "/".join(parts)
+            and (len(parts) == 1 or parts[0] in {"client", "eval", "steps"}))
 
 
 def _validate_zip(zip_path: Path, expected_sha256: str = "", expected_size: int = 0) -> list[str]:
@@ -197,30 +201,20 @@ def recover_failed_boot(root: Path) -> str | None:
     bad_ver = str(st.get("version") or "").strip()
     prev_ver = str(st.get("previous_version") or "0").strip()
     rb = Path(root) / UPDATES_DIR_NAME / ROLLBACK_ZIP_NAME
-    if rb.is_file():
-        try:
-            with zipfile.ZipFile(rb, "r") as zf:
-                rb_files = [
-                    info.filename.replace("\\", "/")
-                    for info in zf.infolist()
-                    if not info.is_dir() and _is_safe_member(info.filename.replace("\\", "/"))
-                ]
-            _atomic_extract_zip(rb, root, rb_files)
-            # 清理新版本独有、旧版本没有的文件
-            new_only = set(st.get("installed_files") or []) - set(rb_files)
-            root_res = Path(root).resolve()
-            for rel in new_only:
-                if _is_safe_member(rel):
-                    p = (root_res / rel).resolve()
-                    if p.is_file() and str(p).startswith(str(root_res) + os.sep):
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
-            if prev_ver and prev_ver != "0":
-                (root_res / APP_VERSION_FILE).write_text(prev_ver + "\n", encoding="utf-8")
-        except Exception:
-            pass
+    # 恢复失败必须保留试运行标志和快照，下次启动仍可重试。
+    if not rb.is_file():
+        raise RuntimeError("回滚快照缺失，请重新安装学生版")
+    with zipfile.ZipFile(rb) as zf:
+        rb_files = [info.filename for info in zf.infolist() if not info.is_dir()]
+        if not all(_is_safe_member(name) for name in rb_files) or zf.testzip():
+            raise RuntimeError("回滚快照损坏，请重新安装学生版")
+    _atomic_extract_zip(rb, root, rb_files)
+    base = Path(root).resolve()
+    for rel in set(st.get("installed_files") or []) - set(rb_files):
+        path = (base / rel).resolve()
+        if _is_safe_member(rel) and base in path.parents:
+            path.unlink(missing_ok=True)
+    st = st.get("previous_state") or {"installed_files": rb_files}
     st["boot_trial"] = False
     st["version"] = prev_ver
     st["failed_version"] = bad_ver
@@ -238,6 +232,7 @@ def mark_boot_ok(root: Path | None = None) -> None:
     st = load_state(base)
     if st.get("boot_trial"):
         st["boot_trial"] = False
+        st.pop("previous_state", None)
         st["boot_ok_at"] = round(time.time(), 1)
         save_state(base, st)
 
@@ -292,7 +287,7 @@ def _download_package(
 
     part = dest.with_suffix(".zip.part")
     part.parent.mkdir(parents=True, exist_ok=True)
-    if part.is_file() and expected_size and part.stat().st_size > expected_size:
+    if part.is_file() and expected_size and part.stat().st_size >= expected_size:
         part.unlink()
 
     offset = part.stat().st_size if part.is_file() else 0
@@ -326,6 +321,8 @@ def _download_package(
                 for chunk in resp.iter_content(128 * 1024):
                     if not chunk:
                         continue
+                    if expected_size and done + len(chunk) > expected_size:
+                        raise ValueError("下载内容超过清单大小")
                     fh.write(chunk)
                     done += len(chunk)
                     if progress_cb and total > 0:
@@ -352,33 +349,25 @@ def apply_package(
     old_installed = set(old_state.get("installed_files") or [])
 
     # 备份所有将被覆盖或删除的旧文件，用于新版本崩溃时一键回滚
-    backup_targets = sorted(set(files) | old_installed)
+    backup_targets = sorted(set(files) | old_installed | {APP_VERSION_FILE})
     _backup_for_rollback(root_res, backup_targets)
 
-    # 原子替换新文件
-    _atomic_extract_zip(zip_path, root_res, files)
-
-    # 删除旧版中已移除的废弃文件（严格限制在白名单内）
-    removed = old_installed - set(files)
-    for rel in removed:
-        if _is_safe_member(rel):
+    # 在首次覆盖前持久化回滚日志。包括版本文件，即便旧版包没有它。
+    save_state(root_res, {
+        "version": version, "previous_version": old_ver, "previous_state": old_state,
+        "installed_files": sorted(set(files) | {APP_VERSION_FILE}), "boot_trial": True,
+        "updated_at": round(time.time(), 1), "notes": str(notes or "")[:500],
+    })
+    try:
+        _atomic_extract_zip(zip_path, root_res, files)
+        for rel in old_installed - set(files) - {APP_VERSION_FILE}:
             p = (root_res / rel).resolve()
-            if p.is_file() and str(p).startswith(str(root_res) + os.sep):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-
-    (root_res / APP_VERSION_FILE).write_text(str(version).strip() + "\n", encoding="utf-8")
-    new_state = {
-        "version": str(version).strip(),
-        "previous_version": old_ver,
-        "installed_files": files,
-        "boot_trial": True,
-        "updated_at": round(time.time(), 1),
-        "notes": str(notes or "")[:500],
-    }
-    save_state(root_res, new_state)
+            if _is_safe_member(rel) and root_res in p.parents:
+                p.unlink(missing_ok=True)
+        (root_res / APP_VERSION_FILE).write_text(version + "\n", encoding="utf-8")
+    except Exception:
+        recover_failed_boot(root_res)
+        raise
     return {
         "updated": True,
         "status": "updated",
@@ -432,6 +421,11 @@ def enforce_update(
     expected_sha = str(latest.get("sha256") or "").strip()
     expected_size = int(latest.get("size") or 0)
 
+    if (not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,47}", remote_ver)
+            or ".." in remote_ver or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha)
+            or not 0 < expected_size <= 80 * 1024 * 1024
+            or urllib.parse.urlsplit(pkg_url)[:2] != urllib.parse.urlsplit(latest_url)[:2]):
+        raise ValueError("更新清单中的版本、校验值、大小或下载地址无效")
     if progress_cb:
         progress_cb(2, 0, expected_size, f"发现新版本 {remote_ver}，正在下载…")
     _download_package(
