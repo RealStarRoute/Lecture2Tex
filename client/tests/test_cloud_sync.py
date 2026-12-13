@@ -83,7 +83,7 @@ class CloudSyncClientTest(unittest.TestCase):
             thread = threading.Thread(target=public.serve_forever, daemon=True)
             thread.start()
 
-            def submit(video_id, data, origin=None):
+            def submit(video_id, data, origin=None, digest=None):
                 headers = {
                            "Content-Type": "application/pdf", "X-Video-Id": video_id,
                            "X-Course-Name": quote("信息科学中的物理学（上）")}
@@ -94,7 +94,11 @@ class CloudSyncClientTest(unittest.TestCase):
                     headers["Origin"] = origin
                 conn = http.client.HTTPConnection("127.0.0.1", public.server_port, timeout=10)
                 try:
-                    conn.request("PUT", "/api/cloud/contributions/_101_1", data, headers)
+                    if digest:
+                        import hashlib
+                        headers.update({"X-PDF-SHA256": digest, "Content-Type": "application/x-tex",
+                                        "X-Content-SHA256": hashlib.sha256(data).hexdigest()})
+                    conn.request("PUT", "/api/cloud/contributions/_101_1" + ("/tex" if digest else ""), data, headers)
                     reply = conn.getresponse()
                     return reply.status, json.load(reply)
                 finally:
@@ -111,6 +115,23 @@ class CloudSyncClientTest(unittest.TestCase):
                     self.assertEqual(submit("first", first, origin="https://unrelated.example")[0], 403)
                     self.assertEqual(submit("first", b"%PDF-invalid")[0], 400)
                     self.assertEqual(submit("first", first), (200, {"ok": True, "skipped_existing": False}))
+                    import hashlib
+                    digest = hashlib.sha256(first).hexdigest()
+                    rows = {"_101_1": {"lectures": {"k": {"sha256": digest, "video_id": "first"}}}}
+                    from app import cloud_study
+                    with patch.object(cloud_sync, "fetch_catalog", return_value={"courses": rows}):
+                        tex = rb"\begin{document}Theorem $x^2$% private"
+                        self.assertEqual(submit("wrong", tex, digest=digest)[0], 409)
+                        self.assertEqual(submit("first", tex, digest=digest),
+                                         (200, {"ok": True, "skipped_existing": False}))
+                        self.assertEqual(submit("first", b"other", digest=digest),
+                                         (200, {"ok": True, "skipped_existing": True}))
+                        self.assertTrue(cloud_study.enrich_catalog(rows)["_101_1"]["lectures"]["k"]["has_tex"])
+                        conn = http.client.HTTPConnection("127.0.0.1", public.server_port, timeout=10)
+                        conn.request("GET", "/api/cloud/tex/" + digest)
+                        with conn.getresponse() as reply:
+                            self.assertEqual(reply.read(), b"Theorem $x^2$")
+                        conn.close()
                     self.assertEqual(submit("first", pdf("Replacement")),
                                      (200, {"ok": True, "skipped_existing": True}))
                     self.assertEqual(submit("second", pdf("Second recording")),

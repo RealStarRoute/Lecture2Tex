@@ -149,6 +149,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             rec = syncmod.merge_course_payload(cid, body)
             if local_client and rec.get("videos") and body.get("videos"):
                 cloud_sync.schedule_course_archive(cfg, rec)
+                from app import cloud_study
+                cloud_study.schedule_downloads(cfg, cid)
             handler._json({"ok": True, "pku_course_id": cid, "clean_name": rec.get("clean_name")})
         except ValueError as exc:
             handler._json({"error": str(exc)}, 400)

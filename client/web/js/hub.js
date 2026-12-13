@@ -142,7 +142,7 @@ export async function loadCoursesHub() {
           </div>
           <div class="course-group-actions">
             ${pdfCount ? `<button type="button" class="primary" data-booklet-course="${esc(g.id)}">📘 整课合订本 PDF</button>` : ''}
-            <a class="btn-link" href="#/cheatsheet?course=${encodeURIComponent(g.id)}">📑 一页 A4 速查卡</a>
+            <a class="btn-link" href="#/cheatsheet?course=${encodeURIComponent(g.id)}">📑 A4 速查卡</a>
             <a class="btn-link" href="#/exam-map?course=${encodeURIComponent(g.id)}">🔥 真题反查</a>
           </div>
         </div>

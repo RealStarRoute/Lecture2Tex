@@ -135,7 +135,7 @@ async function init() {
   const session = await apiGet('/api/auth/me').catch(() => null);
   hosted = Boolean(session?.hosted_service);
   if (hosted) {
-    document.querySelectorAll('[data-route="usage"], [data-route="cheatsheet"], [data-route="exam-map"], .course-pick, .gsearch-wrap, .workbench-actions [onclick], .sidenav a[href="/reader.html"]').forEach(el => {
+    document.querySelectorAll('[data-route="usage"], [data-route="cheatsheet"], [data-route="exam-map"], .course-pick, .gsearch-wrap, .sidenav a[href="/reader.html"]').forEach(el => {
       el.style.display = 'none';
     });
   }

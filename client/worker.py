@@ -90,7 +90,8 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
                 service_publish=service_publish,
             )
             if cs["student"]:
-                ex.log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲")
+                ex.log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲，"
+                       f"补传 TeX {res.get('uploaded_tex', 0)} 份，待重试 {res.get('failed_tex', 0)} 份")
             elif res.get("existing_lectures"):
                 ex.log("云端已有本讲讲义，已跳过自动发布")
             else:

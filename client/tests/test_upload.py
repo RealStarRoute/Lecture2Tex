@@ -84,6 +84,17 @@ class UploadTest(unittest.TestCase):
         finally:
             c.close()
 
+    def test_exam_file_upload_is_scoped(self):
+        url = "/api/tools/exam-map/upload?course=course&filename=exam.md"
+        data = "1. 什么是角动量守恒？".encode()
+        headers = {"Content-Type": "application/octet-stream"}
+        with mock.patch("app.exam_mapper.map_exam_to_course", return_value={"question_count": 1}) as mapper:
+            self.assertEqual(self._req("POST", url, data, headers), (200, {"question_count": 1}))
+            mapper.assert_called_once_with("course", data.decode())
+            self.assertEqual(self._req("POST", url, data, dict(headers, Origin="https://unrelated.invalid"))[0], 403)
+            self.assertEqual(self._req("POST", "/api/tools/exam-map", data, headers)[0], 415)
+            self.assertEqual(self._req("POST", url, data, headers, auth=False)[0], 401)
+
     def test_upload_ok_and_bytes_match(self):
         payload = b"FAKEVIDEODATA" * 40          # 520 B，单块内完成
         st, r = self._req("POST", "/api/upload", body=_multipart([("file", "hello.mp4", payload)]))

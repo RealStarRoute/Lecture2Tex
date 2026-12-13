@@ -655,11 +655,10 @@
       <a class="l2t-brand" href="${LOCAL_BASE}/index.html#/courses">记学 · 全部讲义</a>
       <a href="${LOCAL_BASE}/index.html#/workspace">🎬 本地加工</a>
       <button type="button" id="l2tOpenUsageBtn">📊 用量</button>
-      <button type="button" id="l2tOpenSettingsBtn">⚙ 设置</button>
     `;
     document.body.appendChild(bar);
 
-    // 独立浮窗容器（用量看板 & 设置，完全不依赖记学工作台页面）
+    // 独立浮窗容器（用量看板 & 云端发布配置，完全不依赖记学工作台页面）
     const mask = document.createElement('div');
     mask.id = 'l2tFloatModalMask';
     mask.className = 'l2t-modal-mask';
@@ -1333,9 +1332,8 @@
       const extras = (view.extra_local_lectures || []).filter(lec => lec.has_pdf || lec.has_video);
       const cn = view.cloud_note || {};
       const chub = view.cloud_hub || {};
-      const cloudBtnHtml = cn.available && cn.lectures?.length
-        ? '<button type="button" class="l2t-btn primary" data-cloud-list="1">☁️ 云端单讲列表</button>'
-        : (cn.match_status === 'ambiguous' && (cn.candidates || []).length
+      const sync = cn.download || {};
+      const cloudBtnHtml = (cn.match_status === 'ambiguous' && (cn.candidates || []).length
           ? `<button type="button" class="l2t-btn" data-cloud-choose="1">☁️ ${cn.reason === 'different_teacher' ? '其他班云端讲义' : '选择匹配的云端课程'} (${cn.candidates.length})</button>`
           : '');
       const cloudPubHtml = (chub.can_publish && chub.publishable_count > 0)
@@ -1349,18 +1347,17 @@
           <div class="l2t-head">
             <div>
               <h2>${esc(view.clean_name || view.raw_name || cid)}</h2>
-              ${chub.managed ? '<p class="l2t-sub">已匹配课堂实录的讲义 PDF 会自动上传，供同学查看。</p>' : ''}
-              <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 已生成讲义 ${st.generated_count || 0} 份${cn.available ? ` · 云端已同步 ${cn.lecture_count || (cn.lectures || []).length || 0} 讲` : ''} · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
+              ${chub.managed ? '<p class="l2t-sub">自动分享讲义 PDF 和清理后的 TeX 正文，自动下载本机缺少的 PDF。</p>' : ''}
+              <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 本地讲义 ${st.generated_count || 0} 份${cn.available ? ` · 云端 ${cn.lecture_count || (cn.lectures || []).length || 0} 讲` : ''}${sync.failed ? ' · 部分讲义同步失败，重新进入课程可重试' : ''} · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
             </div>
             <div class="l2t-actions">
               ${cloudBtnHtml}
-              ${cn.booklet_url ? `<a class="l2t-btn" target="_blank" rel="noopener" href="${LOCAL_BASE}${esc(cn.booklet_url)}">☁️ 云端合订本 PDF</a>` : ''}
               ${cloudPubHtml}
-              ${st.generated_count > 0 ? `<button type="button" class="l2t-btn primary" data-bk-course="${esc(localCid)}">📘 整课合订本 PDF</button>` : ''}
-              <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}">📑 一页 A4 速查卡</a>
+              ${sync.running ? `<button type="button" class="l2t-btn" disabled>正在同步讲义${sync.total ? ' ' + sync.done + '/' + sync.total : '…'}</button>` :
+                st.generated_count > 0 ? `<button type="button" class="l2t-btn primary" data-bk-course="${esc(localCid)}">📘 整课合订本 PDF</button>` : ''}
+              <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}">📑 A4 速查卡</a>
               <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/exam-map?course=${encodeURIComponent(localCid)}">🔥 真题热力图</a>
               <button type="button" class="l2t-btn" data-toggle-meta="1">📋 通知/作业/课件</button>
-              <button type="button" class="l2t-btn" data-toggle-orig="1">原始表格</button>
             </div>
           </div>
           <div class="l2t-meta-drawer" ${panelState.metaOpen ? '' : 'hidden'}>
@@ -1387,7 +1384,7 @@
         </section>
       `;
 
-      const hasActive = panelState.capturingIds.size > 0 || vids.some(v => {
+      const hasActive = sync.running || panelState.capturingIds.size > 0 || vids.some(v => {
         if (v.download?.status === 'downloading') return !preparing.has(v.video_id);
         if (v.local_lecture?.has_pdf) return false;
         if (v.job && ['queued', 'running'].includes(v.job.status)) return true;
@@ -1535,35 +1532,6 @@
         panelState.metaOpen = !panelState.metaOpen;
         const d = panel.querySelector('.l2t-meta-drawer');
         if (d) d.hidden = !panelState.metaOpen;
-        return;
-      }
-      if (e.target.closest('[data-toggle-orig]')) {
-        if (isSpa) {
-          location.href = pageHref;
-        } else if (origContainer) {
-          origContainer.style.display = origContainer.style.display === 'none' ? '' : 'none';
-        }
-        return;
-      }
-      if (e.target.closest('[data-cloud-list]')) {
-        const dialog = document.createElement('dialog');
-        dialog.style.cssText = 'max-width:85vw;max-height:70vh;overflow:auto;border:0;border-radius:12px;padding:20px';
-        const close = document.createElement('button');
-        close.textContent = '关闭';
-        close.onclick = () => dialog.close();
-        dialog.append(close);
-        for (const lecture of panelState.view?.cloud_note?.lectures || []) {
-          const link = document.createElement('a');
-          link.href = LOCAL_BASE + lecture.pdf_url;
-          link.target = '_blank';
-          link.rel = 'noopener';
-          link.textContent = lecture.title || lecture.lecture_key;
-          link.style.cssText = 'display:block;margin:12px 0';
-          dialog.append(link);
-        }
-        dialog.onclose = () => dialog.remove();
-        document.body.append(dialog);
-        dialog.showModal();
         return;
       }
       const pubBtn = e.target.closest('[data-cloud-publish]');

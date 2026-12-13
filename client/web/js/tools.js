@@ -20,7 +20,7 @@ function groupCourses(lecs) {
   return [...map.values()];
 }
 
-/* =========================== 1. 一页 A4 考前速查卡 =========================== */
+/* =========================== 1. A4 考前速查卡 =========================== */
 function renderCsLectures(courseId, preselectLecture = '') {
   const box = $('csLectureList');
   if (!box) return;
@@ -65,6 +65,7 @@ export function bindCheatsheetPage() {
     if (!cid) return showToast('请先选择课程');
     const checked = [...document.querySelectorAll('#csLectureList input[type="checkbox"]:checked')].map(c => c.value);
     const layout = $('csLayout')?.value || '3-land';
+    const pages = Number($('csPages')?.value || 1);
     const columns = layout.startsWith('2') ? 2 : 3;
     const landscape = layout.endsWith('land');
     const btn = $('csGenerateBtn');
@@ -72,11 +73,12 @@ export function bindCheatsheetPage() {
     btn.disabled = true;
     btn.textContent = '⏳ 正在抽取并编译 A4 PDF…';
     box.hidden = false;
-    box.innerHTML = '<div class="ro-loading">正在从讲义源码抽取定理/公式/易错反例并调用 Tectonic 编译 A4 速查卡…</div>';
+    box.innerHTML = `<div class="ro-loading">正在检查已有速查卡，按 ${pages} 页排版。首次生成整课可能需要几分钟…</div>`;
     try {
       const res = await apiPost('/api/tools/cheatsheet', {
         course_id: cid,
         lecture_ids: checked.length ? checked : null,
+        pages,
         columns,
         landscape,
         include_formulas: Boolean($('csFormulas')?.checked),
@@ -87,7 +89,7 @@ export function bindCheatsheetPage() {
         <div class="panel-heading">
           <div>
             <h3>${esc(res.course)} · A4 考前速查卡</h3>
-            <span class="sub">覆盖 ${res.lectures} 讲 · 抽取核心条目 ${res.items} 条 · 展示公式 ${res.formulas} 条 · ⑥b 易错反例 ${res.pitfalls} 条</span>
+            <span class="sub">${res.cached ? '已复用上次成品' : '新生成'} · ${res.pages} 页${res.pages < pages ? '（内容较少，已减少页数）' : ''} · 覆盖 ${res.lectures} 讲 · 抽取核心条目 ${res.items} 条 · 数学片段 ${res.formulas} 处 · 易错提示 ${res.pitfalls} 条</span>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${res.compiled && res.pdf_url ? `<a class="btn-link primary" href="${esc(res.pdf_url)}" target="_blank">📄 打开 / 下载 A4 PDF</a>` : ''}
@@ -98,7 +100,7 @@ export function bindCheatsheetPage() {
         <details style="margin-top:10px"><summary style="cursor:pointer;color:var(--fg2)">预览生成的 LaTeX 源码</summary>
           <pre class="res pre" style="margin-top:8px;max-height:360px">${esc(res.tex_preview || '')}</pre>
         </details>`;
-      showToast(res.compiled ? 'A4 考前速查卡 PDF 已生成' : '已生成速查卡 TeX 源码');
+      showToast(res.cached ? '已复用上次生成的速查卡' : res.compiled ? 'A4 考前速查卡 PDF 已生成' : '已生成速查卡 TeX 源码');
     } catch (err) {
       box.innerHTML = `<div class="ro-err">生成失败：${esc(err.message)}</div>`;
     } finally {
@@ -109,40 +111,105 @@ export function bindCheatsheetPage() {
 }
 
 /* =========================== 2. 历年真题反查 + 热力图 =========================== */
+function bindExamChart(root, points, total) {
+  const items = [...root.querySelectorAll('[data-point]')];
+  const center = root.querySelector('.em-donut-center');
+  const activate = (index) => {
+    const point = points[index];
+    root.classList.toggle('em-highlight', Boolean(point));
+    items.forEach(el => el.classList.toggle('is-active', Boolean(point) && el.dataset.point === String(index)));
+    if (center) {
+      center.replaceChildren();
+      const strong = document.createElement('strong');
+      const label = document.createElement('span');
+      strong.textContent = point ? point.name : points.length;
+      strong.className = point ? 'em-center-name' : '';
+      label.textContent = point ? `${point.question_count} 题 · ${(point.question_count / total * 100).toFixed(1)}%` : '个考点';
+      center.append(strong, label);
+    }
+  };
+  items.forEach(el => {
+    el.addEventListener('pointerenter', () => activate(el.dataset.point));
+    el.addEventListener('pointerleave', () => activate(null));
+    el.addEventListener('focus', () => activate(el.dataset.point));
+    el.addEventListener('blur', () => activate(null));
+    if (!el.classList.contains('heat-row')) {
+      const jump = () => {
+        const index = el.dataset.point;
+        const card = root.querySelector(`#em-point-${index}`);
+        const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        card?.scrollIntoView({behavior:reduce ? 'instant' : 'smooth',block:'center'});
+        activate(index);
+      };
+      el.addEventListener('click', jump);
+      if (el.tagName.toLowerCase() === 'path') el.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); jump(); }
+      });
+    }
+  });
+}
+
 function renderExamMapResult(res) {
   const out = $('emOutput');
   if (!out) return;
   out.hidden = false;
-  $('emHeatMeta').textContent = `${res.course} · 共解析 ${res.question_count} 道真题，成功反查定位 ${res.matched_question_count} 道`;
+  const points = res.heatmap_points || [];
+  const note = res.point_grouping === 'fallback'
+    ? '考点归并失败，请重新分析。'
+    : (res.point_grouping === 'section' ? '当前为关键词模式，考点名取自命中的讲义章节标题。' : '');
+  $('emHeatMeta').textContent = `${res.course} · ${res.cached ? '已复用模型分析' : '模型分析'} · 共 ${res.question_count} 题，归并为 ${points.length} 个考点，${res.matched_question_count} 题在讲义中找到依据。同一道题可计入多个考点，占比之和可能超过 100%。${note}`;
 
-  const bars = (res.heatmap_lectures || []).map(h => {
-    const pct = Math.max(2, Math.round((h.intensity || 0) * 100));
-    const hotCls = h.intensity >= 0.7 ? 'hot-high' : (h.intensity >= 0.35 ? 'hot-mid' : 'hot-low');
-    const secs = (h.top_sections || []).map(s => `<span class="badge">${esc(s)}</span>`).join(' ');
-    return `<div class="heat-row">
-      <div class="heat-label">
-        <strong>${esc(h.lecture_title)}</strong>
-        ${h.pdf_url ? `<a class="btn-link" style="padding:1px 7px;font-size:11px" href="${esc(h.pdf_url)}" target="_blank">PDF</a>` : ''}
-      </div>
-      <div class="heat-track"><i class="${hotCls}" style="width:${h.question_hits ? pct : 0}%"></i></div>
-      <div class="heat-val">${h.question_hits} 题 · ${h.share_pct}%</div>
-      ${secs ? `<div class="heat-secs">${secs}</div>` : ''}
+  const rows = points.map((p, i) => {
+    const pct = Math.round((p.intensity || 0) * 100);
+    const hotCls = p.intensity >= 0.7 ? 'hot-high' : (p.intensity >= 0.35 ? 'hot-mid' : 'hot-low');
+    const lecs = (p.lectures || []).map(l => {
+      const evi = (l.sections || []).map(s => `
+        <div>
+          <strong>${esc(s.section_title)}</strong> <span class="sub">· 第 ${s.questions.join('、')} 题</span>
+          ${(s.evidence || []).map(e => `<div class="heat-quote"><b>第 ${e.question} 题</b> ${esc(e.reason)}<br>讲义摘录 · ${esc(e.quote)}</div>`).join('')}
+        </div>`).join('');
+      return `<div class="heat-lec">
+        <div class="heat-lec-head">
+          ${l.pdf_url ? `<a class="btn-link" href="${esc(l.pdf_url)}" target="_blank">📄 ${esc(l.lecture_title)}</a>` : `<strong>${esc(l.lecture_title)}</strong>`}
+        </div>
+        <details class="heat-more"><summary>查看依据</summary><div class="heat-ev">${evi}</div></details>
+      </div>`;
+    }).join('');
+    return `<div class="heat-row" id="em-point-${i}" data-point="${i}">
+      <div class="heat-label heat-point"><strong>#${i + 1} ${esc(p.name)}</strong></div>
+      <div class="heat-track"><i class="${hotCls}" style="width:${pct}%"></i></div>
+      <div class="heat-val">${p.question_count} 题 · ${p.share_pct}%</div>
+      ${lecs ? `<details class="heat-courses"><summary>相关讲义 <span class="sub">${p.lectures.length} 讲</span></summary><div class="heat-lecs">${lecs}</div></details>` : '<div class="heat-lec"><span class="badge bad">讲义未覆盖</span> <span class="sub">已扫描讲义中未找到该考点的原文依据</span></div>'}
     </div>`;
   }).join('');
-  $('emHeatBars').innerHTML = bars || '<div class="ro-empty">暂无热力数据</div>';
+  const total = points.reduce((sum, p) => sum + Math.max(0, Number(p.question_count) || 0), 0);
+  let angle = 0;
+  const segments = [];
+  const legend = points.map((p, i) => {
+    const count = Math.max(0, Number(p.question_count) || 0);
+    const color = `hsl(${points.length > 1 ? i / (points.length - 1) * 285 : 0} 65% 46%)`;
+    const start = angle;
+    angle += total ? count / total * 100 : 0;
+    const polar = (r, a) => { const t = (a / 100 * 360 - 90) * Math.PI / 180; return [140 + r * Math.cos(t), 140 + r * Math.sin(t)]; };
+    const from = polar(108, start), to = polar(108, angle === 100 && start === 0 ? 99.9999 : angle);
+    const innerTo = polar(72, angle === 100 && start === 0 ? 99.9999 : angle), innerFrom = polar(72, start);
+    const large = angle - start > 50 ? 1 : 0;
+    const mid = ((start + angle) / 2 / 100 * 360 - 90) * Math.PI / 180;
+    const percent = total ? (count / total * 100).toFixed(1) : '0';
+    if (count) segments.push(`<path class="em-sector" data-point="${i}" tabindex="0" role="button" aria-label="${esc(p.name)}，${count} 题，${percent}%，点击定位考点" style="fill:${color};--dx:${Math.cos(mid)*7}px;--dy:${Math.sin(mid)*7}px" d="M ${from} A 108 108 0 ${large} 1 ${to} L ${innerTo} A 72 72 0 ${large} 0 ${innerFrom} Z"><title>${esc(p.name)} · ${count} 题 · ${percent}%</title></path>`);
+    return `<button type="button" class="em-donut-key" data-point="${i}"><i style="background:${color}"></i><span>${esc(p.name)}</span><b>${total ? (count / total * 100).toFixed(1) : 0}%</b></button>`;
+  }).join('');
+  const chart = total ? `<section class="em-distribution">
+    <h4>考点分布</h4>
+    <p class="sub">按涉及题次数分配，一道题可涉及多个考点。以下占比合计为 100%。</p>
+    <div class="em-donut-layout">
+      <div class="em-donut"><svg viewBox="0 0 280 280" aria-label="考点分布，可悬浮查看或点击定位">${segments.join('')}</svg><div class="em-donut-center"><strong>${points.length}</strong><span>个考点</span></div></div>
+      <div class="em-donut-legend">${legend}</div>
+    </div>
+  </section>` : '';
+  $('emHeatBars').innerHTML = points.length ? `<div class="em-point-grid">${rows}</div>${chart}` : '<div class="ro-empty">暂无热力数据</div>';
 
-  const hotSecs = (res.hot_sections || []).slice(0, 8);
-  $('emHotSections').innerHTML = hotSecs.length
-    ? `<h4 style="margin:0 0 8px;font-size:13px;color:var(--fg2)">🔥 最高频考点章节 TOP ${hotSecs.length}</h4>
-       <div class="hot-sec-grid">${hotSecs.map((s, i) => `
-         <div class="hot-sec-chip">
-           <span class="badge ok">#${i + 1}</span>
-           <strong>${esc(s.section_title)}</strong>
-           <span class="sub">${esc(s.lecture_title)} · 命中 ${s.hits} 次</span>
-           ${s.pdf_url ? `<a href="${esc(s.pdf_url)}" target="_blank" style="margin-left:auto;font-size:12px">打开 PDF →</a>` : ''}
-         </div>`).join('')}</div>`
-    : '';
-
+  bindExamChart($('emHeatBars'), points, total);
   $('emQuestions').innerHTML = (res.questions || []).map(q => {
     const matches = (q.matches || []).length
       ? q.matches.map(m => `
@@ -150,17 +217,25 @@ function renderExamMapResult(res) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <span class="badge ok">${esc(m.lecture_title)}</span>
               <strong>${esc(m.section_title)}</strong>
-              <span class="sub">匹配词：${esc((m.matched_terms || []).join(' / '))}</span>
+
               ${m.pdf_url ? `<a class="btn-link" style="margin-left:auto;padding:2px 8px;font-size:12px" href="${esc(m.pdf_url)}" target="_blank">📄 看讲义 PDF</a>` : ''}
             </div>
+            <p style="margin:6px 0">${esc(m.reason)}</p>
+            <div class="sub" style="border-left:3px solid #c9b395;padding-left:10px;overflow-wrap:anywhere">讲义摘录 · ${esc(m.evidence)}</div>
           </div>`).join('')
-      : '<div class="sub">未在当前课程讲义中找到强匹配章节</div>';
-    return `<article class="exam-q-card">
-      <div class="exam-q-head"><strong>第 ${q.index} 题</strong></div>
+      : '<div class="sub">当前讲义中没有找到充分依据，所属考点在上方标注为讲义未覆盖</div>';
+    return `<details class="exam-q-card">
+      <summary class="exam-q-head"><strong>第 ${q.index} 题</strong>${q.point ? ` <span class="badge">${esc(q.point)}</span>` : ''}${q.concept ? ` <strong>${esc(q.concept)}</strong>` : ''}</summary>
       <p class="exam-q-text">${esc(q.question)}</p>
       <div class="em-matches">${matches}</div>
-    </article>`;
+    </details>`;
   }).join('');
+  if (typeof window.renderMathInElement === 'function') {
+    window.renderMathInElement(out, {
+      delimiters: [{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}],
+      throwOnError:false, trust:false, maxExpand:500, maxSize:10
+    });
+  }
 }
 
 export async function loadExamMapPage(params = new URLSearchParams()) {
@@ -189,12 +264,13 @@ export function bindExamMapPage() {
     const btn = $('emRunBtn');
     const st = $('emStatus');
     btn.disabled = true;
-    st.textContent = '正在扫描全课讲义并计算真题命中热力图…';
+    $('emOutput').hidden = true;
+    st.textContent = '正在从试卷提取并统计考点，然后逐讲扫描全部正文。首次分析可能需要几分钟…';
     try {
       let res;
       if (file) {
         const url = `/api/tools/exam-map/upload?course=${encodeURIComponent(cid)}&filename=${encodeURIComponent(file.name)}`;
-        const r = await fetch(url, { method: 'POST', body: file });
+        const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
         res = await r.json();
         if (!r.ok) throw new Error(res.error || '上传分析失败');
       } else {

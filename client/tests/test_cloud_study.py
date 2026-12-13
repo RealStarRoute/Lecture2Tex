@@ -56,6 +56,62 @@ class CloudStudyTest(unittest.TestCase):
             self.assertFalse(pku_sync.publishable_lectures(cid, pku_sync.load_course_record(cid),
                                                           vault.list_lectures()))
 
+    def test_startup_download_and_local_booklet(self):
+        from app import pdf_tools
+        with pymupdf.open() as doc:
+            doc.new_page()
+            data = doc.tobytes()
+        pdf = self.root / "sample.pdf"
+        pdf.write_bytes(data)
+        catalog = {}
+        for cid in ("Physics", "Math"):
+            videos = [dict(video_id=k, title=k, date="2026-11-0"+str(i))
+                      for i, k in enumerate(("one", "two"), 1)]
+            pku_sync.save_course_record(dict(pku_course_id=cid, clean_name=cid, videos=videos))
+            catalog[cid] = dict(pku_course_id=cid, lectures={
+                v["video_id"]: dict(**v, sha256=hashlib.sha256(data).hexdigest()) for v in videos})
+            folder = self.root / cid / "2026-11-01"
+            folder.mkdir(parents=True)
+            (folder / "notes.pdf").write_bytes(data)
+            pku_sync.persist_import(folder, dict(**videos[0], pku_course_id=cid))
+        settings = dict(enabled=True, student=True, admin_token="")
+        with patch.object(cloud_sync, "cloud_settings", return_value=settings), \
+                patch.object(cloud_sync, "fetch_catalog", return_value=dict(courses=catalog)), \
+                patch.object(cloud_sync, "pull_lecture_pdf", return_value={"path": pdf}) as pull, \
+                patch.object(pdf_tools, "BOOKLET_DIR", self.root / ".booklets"), \
+                patch.object(cloud_study.threading.Thread, "start", lambda t: t.run()):
+            cloud_study.schedule_downloads({})
+            cloud_study.schedule_downloads({})
+            self.assertEqual(pull.call_count, 2)
+            for cid in catalog:
+                self.assertEqual((self.root / cid / "2026-11-02" / "cloud.pdf").read_bytes(), data)
+                self.assertFalse((self.root / cid / "2026-11-01" / "cloud.pdf").exists())
+                view = pku_sync.build_course_view(cid)
+                self.assertEqual(view["cloud_hub"]["publishable_count"], 1)
+                self.assertEqual(view["stats"]["generated_count"], 2)
+                result = pdf_tools.build_course_booklet(view["local_course_id"], use_tex_front=False)
+                self.assertEqual(result["lectures"], 2)
+
+    def test_rescan_when_recordings_change_during_download(self):
+        cid = "late"
+        first = {"videos": [{"video_id": "a", "cloud_lecture": {"lecture_key": "a"}}], "cloud_note": {}}
+        second = {"videos": [{"video_id": "b", "cloud_lecture": {"lecture_key": "b"}}], "cloud_note": {}}
+        seen = []
+
+        def on_download(cfg, key, vid, **kwargs):
+            seen.append(vid)
+            if vid == "a":
+                cloud_study.schedule_downloads(cfg, key)
+
+        with patch.object(cloud_sync, "cloud_settings", return_value={"student": True}), \
+                patch.object(pku_sync, "load_course_record", return_value=first), \
+                patch.object(pku_sync, "build_course_view", side_effect=[first, second]), \
+                patch.object(cloud_study, "prepare", side_effect=on_download), \
+                patch.object(cloud_study.threading.Thread, "start", lambda t: t.run()):
+            cloud_study.schedule_downloads({}, cid)
+        self.assertEqual(seen, ["a", "b"])
+        self.assertEqual(cloud_study.download_status(cid), {"running": False, "failed": 0})
+
     def test_missing_asr_is_created_once(self):
         folder = self.root / "Physics" / "lecture"
         folder.mkdir(parents=True)

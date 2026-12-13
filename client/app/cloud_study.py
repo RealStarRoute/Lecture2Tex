@@ -54,6 +54,7 @@ def enrich_catalog(courses):
             digest = row.get("sha256") or ""
             extra = {}
             if re.fullmatch("[0-9a-f]{64}", digest):
+                extra["has_tex"] = _file(digest, "source").with_suffix(".tex").is_file()
                 for kind in ("pages", "alerts"):
                     path = _file(digest, kind)
                     if path.is_file():
@@ -129,10 +130,69 @@ def distill_shared(handler, cfg, digest):
         return handler._json({"alerts": alerts})
 
 
-def prepare(cfg, cid, vid):
+_sync_lock = threading.Lock()
+_pending = {}
+_progress = {}
+
+
+def download_status(cid):
+    with _sync_lock:
+        return dict(_progress.get(cid, {}))
+
+
+def schedule_downloads(cfg, cid=None):
+    """启动、更新实录或手动绑定时排队，单线程补齐本地讲义。"""
+    if not cloud_sync.cloud_settings(cfg)["student"]:
+        return
+    ids = [cid] if cid else list(pku_sync.load_index()["courses"])
+    with _sync_lock:
+        start = not _pending
+        for key in ids:
+            # 新分页或绑定到达时替换任务标记，正在执行的课程结束后再扫描一次。
+            _pending[key] = (cfg, object())
+            _progress[key] = {"running": True}
+    if start and ids:
+        threading.Thread(target=_download_queue, daemon=True).start()
+
+
+def _download_queue():
+    while True:
+        with _sync_lock:
+            cid = next(iter(_pending))
+            cfg, token = _pending[cid]
+        failed = 0
+        try:
+            if pku_sync.load_course_record(cid).get("videos"):
+                view = pku_sync.build_course_view(cid)
+                if view["cloud_note"].get("offline"):
+                    raise ConnectionError("云端目录离线")
+                missing = [v for v in reversed(view["videos"])
+                           if v.get("cloud_lecture") and not (v.get("local_lecture") or {}).get("has_pdf")]
+                for i, video in enumerate(missing):
+                    with _sync_lock:
+                        _progress[cid].update(done=i, total=len(missing))
+                    try:
+                        prepare(cfg, cid, video["video_id"], snapshot=view)
+                    except Exception as exc:
+                        failed += 1
+                        print(f"[cloud] {cid} 单讲下载失败 {type(exc).__name__}", flush=True)
+        except Exception as exc:
+            failed += 1
+            print(f"[cloud] {cid} 课程同步失败 {type(exc).__name__}", flush=True)
+        finally:
+            with _sync_lock:
+                if _pending[cid][1] is token:
+                    _progress[cid] = {"running": False, "failed": failed}
+                    _pending.pop(cid)
+                more = bool(_pending)
+        if not more:
+            return
+
+
+def prepare(cfg, cid, vid, *, snapshot=None):
     from . import pku_downloader
     with _LOCKS[hash(cid) % len(_LOCKS)]:
-        view = pku_sync.build_course_view(cid)
+        view = snapshot or pku_sync.build_course_view(cid)
         video = next((v for v in view["videos"] if v["video_id"] == vid), None)
         if not video:
             raise ValueError("实录已变化，请刷新课程")
@@ -145,10 +205,18 @@ def prepare(cfg, cid, vid):
             course = vault.sanitize_course_name(view["local_course"])
             folder, _ = pku_downloader._allocate_lecture_dir(
                 course, vid, course_id=cid, date=video["date"], title=video["title"])
+        if snapshot and vault._find_pdf(folder):
+            return
         meta = vault._load_json(folder / "pku_meta.json")
         if not meta.get("video_id") and meta.get("pku_course_id", cid) == cid:
-            pku_sync.persist_import(folder, {"pku_course_id": cid, "video_id": vid,
-                                          "title": video["title"], "date": video["date"]})
+            match = {"pku_course_id": cid, "video_id": vid,
+                     "title": video["title"], "date": video["date"]}
+            if snapshot:
+                # 仅写讲次绑定，避免覆盖教学网正在同步的课程记录。
+                cloud_sync._atomic_write_json(folder / "pku_meta.json",
+                                              {**meta, **match, "lecture_date": video["date"]})
+            else:
+                pku_sync.persist_import(folder, match)
         if cloud and (not local.get("has_pdf") or local.get("cloud_copy")):
             digest = cloud["sha256"]
             cached = folder / "cloud.pdf"
@@ -162,6 +230,8 @@ def prepare(cfg, cid, vid):
                 tmp.replace(cached)
             cloud_sync._atomic_write_json(folder / "cloud_index.json",
                                           {"sha256": digest, "pages": cloud.get("pages", [])})
+        if snapshot:
+            return
         lid = folder.relative_to(vault.vault_root()).as_posix().replace("/", "__")
         alerts = lecture_alerts.get_cached_alerts(folder)
         if alerts is None and "alerts" in cloud and (

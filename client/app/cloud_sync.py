@@ -733,6 +733,71 @@ def _rebuild_booklet(base_url: str, course_id: str, token: str, timeout: int) ->
 _ARCHIVING: set[str] = set()
 
 
+TEX_LIMIT = 1024 * 1024
+
+
+def clean_tex(text):
+    """仅分享讲义正文，丢弃导言、注释、图片路径和外部引用。"""
+    body = text.split(r"\begin{document}", 1)[-1].split(r"\end{document}", 1)[0]
+    body = re.sub(r"(?<!\\)%[^\n]*", "", body)
+    body = re.sub(r"\\(?:includegraphics|input|include|url|href|hypertarget)\*?(?:\[[^\]]*\])?\{[^{}]*\}", "", body)
+    body = re.sub(r"\\(?:tsmarkcopy|tsmark)\{[^{}]*\}", "", body)
+    return "\n".join(line.strip() for line in body.splitlines() if line.strip()
+                     and not re.search(r"(?i)(?:[a-z]:[\\/]|/(?:home|mnt|Users|tmp)/|https?://|sk-[\w-]{12,}|l2t_[a-z]_[\w-]{12,}|api[_-]?key\s*=)", line))
+
+
+def fetch_tex(pdf):
+    s = cloud_settings()
+    if not s["student"]:
+        return ""
+    digest = _sha256_file(pdf)
+    path = cache_root() / "sources" / (digest + ".tex")
+    if path.is_file():
+        return path.read_text(encoding="utf8")
+    try:
+        req = urllib.request.Request(s["base_url"] + "/api/cloud/tex/" + digest)
+        with _http_open(req, timeout=10) as resp:
+            data = resp.read(TEX_LIMIT + 1)
+            if len(data) > TEX_LIMIT or hashlib.sha256(data).hexdigest() != resp.headers.get("X-Content-SHA256"):
+                return ""
+        text = data.decode("utf8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        return text
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def _publish_sources(lecs, bindings, course, url, timeout):
+    rows = {r.get("video_id"): r for r in (course.get("lectures") or {}).values()}
+    uploaded = failed = 0
+    for lec in lecs:
+        vid = bindings[lec["id"]]
+        row = rows.get(vid)
+        if not row or row.get("has_tex"):
+            continue
+        folder = vault.resolve_lecture_dir(lec["id"])
+        if not folder or not (folder / "notes.tex").is_file():
+            continue
+        try:
+            pdf = vault.find_built_pdf(folder)
+            if not pdf or _sha256_file(pdf) != row.get("sha256"):
+                continue
+            data = clean_tex((folder / "notes.tex").read_text(encoding="utf8")).encode()
+            if not 0 < len(data) <= TEX_LIMIT:
+                raise ValueError
+            result = _put_pdf(url + "/tex", data, admin_token="", timeout=timeout, extra_headers={
+                "Content-Type": "application/x-tex", "X-Video-Id": urllib.parse.quote(vid),
+                "X-PDF-SHA256": row["sha256"]})
+            uploaded += int(not result.get("skipped_existing"))
+        except (RuntimeError, OSError, ValueError):
+            failed += 1
+            print("[cloud] 讲义源码未上传，下次同步重试", flush=True)
+    return uploaded, failed
+
+
 def schedule_course_archive(cfg: dict, record: dict) -> None:
     """教学网同步完成后检查整课，断网或退出后在下次同步补传。"""
     cid = record.get("pku_course_id")
@@ -890,9 +955,12 @@ def publish_course(
             entry = _rebuild_booklet(s["base_url"], cid, publish_token, s["timeout"])
         else:
             entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
+        sources = _publish_sources(lecs, bindings, entry, contribution_url, s["timeout"]) if s["student"] else (0, 0)
         return {
             "ok": True,
             "course": entry,
+            "uploaded_tex": sources[0],
+            "failed_tex": sources[1],
             "uploaded_lectures": uploaded_lectures,
             "existing_lectures": existing_lectures,
             "skipped_lectures": len(all_pdfs) - len(lecs),

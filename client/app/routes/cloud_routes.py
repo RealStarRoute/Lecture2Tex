@@ -82,6 +82,44 @@ def _receive_contribution(handler, course_id: str) -> None:
     return handler._json({"ok": True, "skipped_existing": skipped})
 
 
+def _receive_tex(handler, cfg, cid):
+    from app import gateway_security
+    length = handler.headers.get("Content-Length", "")
+    digest = handler.headers.get("X-PDF-SHA256", "")
+    vid = urllib.parse.unquote(handler.headers.get("X-Video-Id", ""))
+    if handler.headers.get_content_type() != "application/x-tex":
+        return handler._json({"error": "请提交 TeX 正文"}, 415)
+    if not re.fullmatch(r"\d{1,8}", length) or not 0 < int(length) <= cloudmod.TEX_LIMIT:
+        return handler._json({"error": "源码大小无效"}, 413)
+    if not re.fullmatch("[0-9a-f]{64}", digest) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", vid):
+        return handler._json({"error": "无效讲次"}, 400)
+    data = handler.rfile.read(int(length))
+    if len(data) != int(length) or hashlib.sha256(data).hexdigest() != handler.headers.get("X-Content-SHA256"):
+        return handler._json({"error": "源码传输不完整"}, 400)
+    if not gateway_security.consume("all", "upload-bytes", len(data), 1024*1024*1024, 86400):
+        return handler._json({"error": "今日归档流量较多"}, 429)
+    course = cloudmod.fetch_catalog(cfg).get("courses", {}).get(cid, {})
+    if not any(row.get("video_id") == vid and row.get("sha256") == digest
+               for row in (course.get("lectures") or {}).values()):
+        return handler._json({"error": "未匹配同版本讲义"}, 409)
+    try:
+        text = cloudmod.clean_tex(data.decode("utf8"))
+        if not text or "\x00" in text:
+            raise ValueError
+    except ValueError:
+        return handler._json({"error": "源码格式无效"}, 400)
+    target = cloud_study._file(digest, "source").with_suffix(".tex")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        tmp = Path(folder) / "source.tex"
+        tmp.write_text(text, encoding="utf8")
+        try:
+            os.link(tmp, target)
+        except FileExistsError:
+            return handler._json({"ok": True, "skipped_existing": True})
+    return handler._json({"ok": True, "skipped_existing": False})
+
+
 def _serve_pdf_file(handler, pdf_path: Path, download_name: str = "course.pdf") -> None:
     if not pdf_path.is_file():
         handler._json({"error": "PDF 文件不存在"}, 404)
@@ -121,7 +159,27 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             handler._json({"ok": True})
             return True
 
+    source = re.fullmatch(r"/api/cloud/tex/([0-9a-f]{64})", path)
+    if method == "GET" and source and srv.cfgmod.hosted_service():
+        target = cloud_study._file(source[1], "source").with_suffix(".tex")
+        if not target.is_file():
+            handler._json({"error": "暂无源码"}, 404)
+            return True
+        data = target.read_bytes()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/plain; charset=utf-8")
+        handler.send_header("Content-Disposition", 'attachment; filename="notes.tex"')
+        handler.send_header("Content-Length", str(len(data)))
+        handler.send_header("X-Content-SHA256", hashlib.sha256(data).hexdigest())
+        handler.end_headers()
+        handler.wfile.write(data)
+        return True
+
     if method == "PUT" and srv.cfgmod.hosted_service():
+        source = re.fullmatch(r"/api/cloud/contributions/(_[0-9]{1,28}_[0-9]{1,12})/tex", path)
+        if source:
+            _receive_tex(handler, cfg, source[1])
+            return True
         route = re.fullmatch(r"/api/cloud/contributions/(_[0-9]{1,28}_[0-9]{1,12})", path)
         if route:
             _receive_contribution(handler, route[1])
@@ -174,6 +232,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 str(body.get("pku_course_id") or "").strip(),
                 str(body.get("remote_course_id") or "").strip(),
             )
+            cloud_study.schedule_downloads(cfg, str(body["pku_course_id"]).strip())
             handler._json({"ok": True, "bindings": bindings})
         except ValueError as exc:
             handler._json({"error": str(exc)}, 400)

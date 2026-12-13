@@ -164,6 +164,40 @@ class StudyToolsTest(unittest.TestCase):
             self.assertEqual(len(cached), 2)
             self.assertEqual(mock_chat.call_count, 1)
 
+    def test_sheet_page_count_and_final_cache(self):
+        from app import card_extract
+        cid = vault.list_lectures()[0]["course_id"]
+
+        def extract(folder, *_):
+            return [dict(topic="主题", title="判据", body=folder.name+" 条件与结论", priority=4)]
+
+        def compile_page(path):
+            _make_dummy_pdf(path.with_suffix(".pdf"), "ok", pages=1)
+            return True, ""
+
+        with patch.object(card_extract, "extract", side_effect=extract) as calls, \
+                patch.object(cheatsheet, "_compile_tex_to_pdf", side_effect=compile_page) as compiler:
+            with self.assertRaises(ValueError):
+                cheatsheet.generate_cheatsheet(cid, pages=0)
+            first = cheatsheet.generate_cheatsheet(cid, pages=2)
+            self.assertFalse(first["cached"])
+            self.assertEqual(first["pages"], 2)
+            pdf = cheatsheet.CHEATSHEET_DIR / first["id"] / "cheatsheet.pdf"
+            import pymupdf
+            with pymupdf.open(pdf) as doc:
+                self.assertEqual(len(doc), 2)
+            before = calls.call_count, compiler.call_count
+            second = cheatsheet.generate_cheatsheet(cid, pages=2)
+            self.assertTrue(second["cached"])
+            self.assertEqual(first["pdf_url"], second["pdf_url"])
+            self.assertEqual(before, (calls.call_count, compiler.call_count))
+            other = cheatsheet.generate_cheatsheet(cid, pages=1)
+            self.assertNotEqual(first["id"], other["id"])
+            pdf.write_bytes(b"broken")
+            self.assertFalse(cheatsheet.generate_cheatsheet(cid, pages=2)["cached"])
+            (self.l2 / "notes.tex").write_text("updated", encoding="utf8")
+            self.assertNotEqual(first["id"], cheatsheet.generate_cheatsheet(cid, pages=2)["id"])
+
     def test_cheatsheet_generation_and_pitfalls(self):
         lecs = vault.list_lectures()
         cid = lecs[0]["course_id"]
@@ -184,6 +218,42 @@ class StudyToolsTest(unittest.TestCase):
         self.assertFalse(out.rstrip().endswith(r"\begin"))
         self.assertEqual(cheatsheet._tex_escape_plain("高等代数 Ⅰ · 第 2 讲"), "高等代数 I · 第 2 讲")
 
+    def test_markdown_exam_ignores_answers_and_keeps_subquestions(self):
+        text = ("> 平均分 75\n# 填空题\n>角动量的量纲是？\n\n答案一\n"
+                "> 气旋由什么产生？\n\n答案二\n# 计算题\n## T1\n"
+                "> 双星运动。\n> （1）求距离\n> （2）求周期\n")
+        self.assertEqual(exam_mapper.split_exam_questions(text),
+                         ["角动量的量纲是？", "气旋由什么产生？", "双星运动。 （1）求距离 （2）求周期"])
+
+    def test_points_are_independent_and_scan_all_lectures(self):
+        from app import exam_points as ep
+        calls = []
+        points = {"points":[{"name":"守恒", "description":"条件", "questions":[1,2,2]},
+                            {"name":"碰撞", "description":"弹性", "questions":[2]}]}
+        sections = [dict(lecture_id=str(i),lecture_title=str(i),lecture_no=i,
+                         section_title="章节",content="这段讲义说明守恒成立需要的条件",pdf_url="/pdf") for i in range(5)]
+        def chat(cfg, messages):
+            payload=json.loads(messages[1]["content"])
+            calls.append(payload)
+            if isinstance(payload,dict) and "sections" in payload:
+                row=payload["sections"][0]
+                return json.dumps({"matches":[{"point":0,"section":row["id"],
+                    "reason":"教授守恒", "quote":row["text"]},
+                    {"point":1,"section":row["id"],"reason":"伪证据", "quote":"模型编造的引文无依据"}]})
+            return json.dumps(points)
+        with patch.object(ep.config,"runtime_dir",return_value=self.root), patch.object(ep.summarize,"_chat",side_effect=chat):
+            groups,cached=ep.extract(["第一题","第二题"])
+            self.assertEqual(calls[0],{"1":"第一题","2":"第二题"})
+            result=ep.map_points("course",["第一题","第二题"],groups,sections,cached)
+            self.assertEqual(len(result["heatmap_points"][0]["lectures"]),5)
+            self.assertEqual(result["heatmap_points"][0]["question_count"],2)
+            self.assertEqual(result["heatmap_points"][1]["lectures"],[])
+            self.assertIn("碰撞",result["questions"][1]["concept"])
+            before=len(calls)
+            g,c=ep.extract(["第一题","第二题"])
+            self.assertTrue(ep.map_points("course",["第一题","第二题"],g,sections,c)["cached"])
+            self.assertEqual(len(calls),before)
+
     def test_exam_mapper_and_heatmap(self):
         lecs = vault.list_lectures()
         cid = lecs[0]["course_id"]
@@ -192,12 +262,16 @@ class StudyToolsTest(unittest.TestCase):
             "2. 设 f(x) 为非常数多项式，证明：f 为不可约多项式的幂当且仅当 f|gh 且 f 不整除 g 推出存在 m 使 f|h^m。\n"
             "3. 利用正定矩阵的定义判断给定二次型是否正定。\n"
         )
-        res = exam_mapper.map_exam_to_course(cid, exam_text)
+        res = exam_mapper.map_exam_to_course(cid, exam_text, semantic=False)
         self.assertEqual(res["question_count"], 3)
         self.assertEqual(res["matched_question_count"], 3)
-        heat_by_no = {h["lecture_no"]: h for h in res["heatmap_lectures"]}
-        self.assertEqual(heat_by_no[1]["question_hits"], 2)
-        self.assertEqual(heat_by_no[2]["question_hits"], 1)
+        # 关键词模式没有模型考点：考点名取自最佳命中章节，同章节的题合并计数
+        self.assertEqual(res["point_grouping"], "section")
+        points = {p["name"]: p for p in res["heatmap_points"]}
+        self.assertEqual(points["正定矩阵与行列式不等式"]["question_indexes"], [1, 3])
+        self.assertEqual(points["正定矩阵与行列式不等式"]["lectures"][0]["lecture_no"], 1)
+        self.assertEqual(points["不可约多项式与唯一分解"]["question_indexes"], [2])
+        self.assertEqual(points["不可约多项式与唯一分解"]["lectures"][0]["lecture_no"], 2)
 
 
 if __name__ == "__main__":

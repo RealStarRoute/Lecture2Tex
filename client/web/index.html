@@ -21,7 +21,6 @@
   <div class="workbench-actions">
     <span id="accountName" hidden></span><button id="logoutButton" hidden>退出登录</button>
     <a href="#/usage" class="header-action-btn" data-route="usage" id="navUsageBtn">📊 用量看板</a>
-    <button type="button" class="header-action-btn" onclick="openSettings()">⚙ 设置</button>
   </div>
 </header>
 
@@ -114,7 +113,6 @@
       </div>
       <div class="notes-backend-status" id="notesBackendInfo" hidden>
         <span id="notesBackendStatus" aria-live="polite"></span>
-        <button id="notesApiSettings" type="button" onclick="openSettings()">API 设置</button>
       </div>
       <p class="sub" id="summaryInputHint">按 0 块板处理，直接用语音转写分节生成讲义。</p>
       <label id="sumBox" style="display:none"><input type="checkbox" id="alsoSum" style="width:auto;margin-right:6px" onchange="syncMode()">讲义完成后再生成一份总结（用流水线的转写，不重复识别）</label>
@@ -197,8 +195,8 @@
     <section class="page" id="page-cheatsheet" data-page="cheatsheet" hidden>
       <div class="page-head">
         <div>
-          <h2>一页 A4 考前速查卡（Cheat Sheet）</h2>
-          <p class="sub">从单讲或整门课的讲义源码自动抽取核心定义、定理、公式与 ⑥b 易错反例，一键编译紧凑双栏/三栏 A4 开卷 PDF。</p>
+          <h2>A4 考前速查卡（Cheat Sheet）</h2>
+          <p class="sub">优先读取本地或云端 TeX，缺少源码时解析 PDF。模型提炼并复核知识点后，按所选页数自动排版。重要公式请对照原讲义确认。</p>
         </div>
       </div>
       <div class="card">
@@ -208,9 +206,26 @@
             <select id="csCourse"><option value="">加载中…</option></select>
           </div>
           <div>
+            <label for="csPages">目标页数</label>
+            <select id="csPages">
+              <option value="1">1 页（精简）</option>
+              <option value="2">2 页</option>
+              <option value="3">3 页</option>
+              <option value="4">4 页</option>
+              <option value="5">5 页</option>
+              <option value="6">6 页</option>
+              <option value="7">7 页</option>
+              <option value="8">8 页</option>
+              <option value="9">9 页</option>
+              <option value="10">10 页</option>
+              <option value="11">11 页</option>
+              <option value="12">12 页</option>
+            </select>
+          </div>
+          <div>
             <label for="csLayout">排版密度</label>
             <select id="csLayout">
-              <option value="3-land">横向三栏（A4 单页装最多 · 开卷推荐）</option>
+              <option value="3-land">横向三栏（紧凑 · 开卷推荐）</option>
               <option value="2-port">纵向双栏（清晰护眼 · 适合背诵）</option>
             </select>
           </div>
@@ -227,7 +242,7 @@
         </div>
         <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-top:14px">
           <label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="csFormulas" checked style="width:auto"> 包含关键展示公式</label>
-          <label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="csPitfalls" checked style="width:auto"> 包含 ⑥b 校验抓出的易错反例</label>
+          <label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="csPitfalls" checked style="width:auto"> 包含易错提示与反例</label>
           <button type="button" class="primary" id="csGenerateBtn" style="margin-left:auto">⚡ 生成 A4 速查卡 PDF</button>
         </div>
       </div>
@@ -238,7 +253,7 @@
       <div class="page-head">
         <div>
           <h2>历年真题反查讲义 &amp; 考点热力图</h2>
-          <p class="sub">粘贴历年期末真题/作业题，或直接上传试卷 PDF，秒级定位每道题对应的讲次章节，并统计整门课高频考点分布。</p>
+          <p class="sub">模型会通过团队网关分析题目、课程目录和候选讲义片段。先独立从真题提取并统计考点（一题可有多个考点），再遍历全部讲义列出有原文依据的讲次；讲义中找不到依据的考点会标注为未覆盖。</p>
         </div>
       </div>
       <div class="card">
@@ -262,10 +277,9 @@
       <div id="emOutput" hidden>
         <div class="card">
           <div class="panel-heading">
-            <div><h3>整门课讲次考点热力图</h3><span class="sub" id="emHeatMeta"></span></div>
+            <div><h3>真题考点热度统计</h3><span class="sub" id="emHeatMeta"></span></div>
           </div>
           <div id="emHeatBars"></div>
-          <div id="emHotSections" style="margin-top:14px"></div>
         </div>
         <div class="card">
           <div class="panel-heading"><div><h3>逐题反查定位</h3><span class="sub">点击讲次按钮可直接打开对应 PDF 讲义复习</span></div></div>

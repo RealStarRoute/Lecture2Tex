@@ -50,18 +50,17 @@ function syncNotesBackend(chosen=false){
   const isAudio=$('mode').value==='audio';
   const useApi=$('backend').value==='api';
   $('notesBackendInfo').hidden=false;
-  $('notesApiSettings').hidden=Boolean(SYS?.managed) || (SYS?.notes_api_source==='pipeline' && useApi);
   const status=$('notesBackendStatus');
   if(!useApi){
     status.textContent=isAudio?'使用本地模型写稿。':'使用本地模型识别和写稿。';
   }else if(SYS?.managed){
     status.textContent='本机生成讲义，文字和板书图片通过统一入口调用团队模型。';
   }else if(SYS?.notes_api_source==='settings'){
-    status.textContent=isAudio?'自动使用设置中的 API 写稿。':'自动使用设置中的 API。板书识别需要模型支持图片输入。';
+    status.textContent=isAudio?'自动使用已配置的 API 写稿。':'自动使用已配置的 API。板书识别需要模型支持图片输入。';
   }else if(SYS?.notes_api_source==='pipeline'){
     status.textContent='使用已配置的讲义 API。';
   }else{
-    status.textContent='请在设置中填写 API 地址、模型和密钥。';
+    status.textContent='讲义 API 尚未配置，请改用「本地模型」，或联系管理员。';
   }
 }
 async function openSettings(){
@@ -527,8 +526,7 @@ async function uploadFiles(fileList){
   if(upXHR || upBatchRunning) return toast('已有上传在进行中',false);
   const fallbackCourse=selectedCourseName();
   if($('backend').value==='api' && SYS && !SYS.notes_api){
-    toast('请先配置讲义 API',false);
-    await openSettings();
+    toast('讲义 API 未配置，请改用「本地模型」，或联系管理员',false);
     return;
   }
   const bad=files.filter(f=>!upMediaOk(f.name));
@@ -648,8 +646,7 @@ async function startJob(){
   $('btnStart').disabled=true;
   try{
     if($('backend').value==='api' && SYS && !SYS.notes_api){
-      toast('请先配置讲义 API',false);
-      await openSettings();
+      toast('讲义 API 未配置，请改用「本地模型」，或联系管理员',false);
       return;
     }
     const r=await createJobForPath(p, selectedCourseName());

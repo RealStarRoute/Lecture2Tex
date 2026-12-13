@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -401,6 +402,201 @@ def _compile_tex_to_pdf(tex_path: Path) -> tuple[bool, str]:
         return False, str(exc)
 
 
+_SHEET_LOCK = threading.Lock()
+
+
+def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, compile_pdf, pages):
+    from . import card_extract, cloud_sync
+    import pymupdf
+    from concurrent.futures import ThreadPoolExecutor
+
+    folders = [vault.resolve_lecture_dir(x["id"]) for x in selected]
+    folders = [d for d in folders if d and ((d / "notes.tex").is_file() or vault._find_pdf(d))]
+    if not folders:
+        raise ValueError("没有可用讲义")
+    inputs = []
+    for folder in folders:
+        source = folder / "notes.tex"
+        if not source.is_file():
+            source = vault._find_pdf(folder)
+        review = folder / "content_review.json"
+        inputs.append((folder.name, source.name, cloud_sync._sha256_file(source),
+                       cloud_sync._sha256_file(review) if pitfalls and review.is_file() else ""))
+    signature = json.dumps(["layout-3", course_name, inputs, columns, landscape, formulas, pitfalls,
+                            compile_pdf, pages, card_extract.PROMPT, card_extract.REVIEW,
+                            cfgmod.llm_settings(cfgmod.load()).get("model")], ensure_ascii=False)
+    digest = hashlib.sha256(signature.encode()).hexdigest()
+    ident = "cs_" + digest[:10]
+    dest = CHEATSHEET_DIR / ident
+    manifest = dest / "result.json"
+    with _SHEET_LOCK:
+        saved = vault._load_json(manifest)
+        if saved.get("digest") == digest and all(
+            (dest / name).is_file() and cloud_sync._sha256_file(dest / name) == saved.get(name)
+            for name in (["cheatsheet.tex", "cheatsheet.pdf"] if compile_pdf else ["cheatsheet.tex"])
+        ):
+            return dict(saved["result"], cached=True)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            groups = list(pool.map(lambda d: card_extract.extract(d, 34, formulas, pitfalls), folders))
+        for folder, group in zip(folders, groups):
+            if not group:
+                raise ValueError(f"{folder.name}：没有可用的知识点")
+        # 讲次足够时一讲不跨页。单讲多页时按原文顺序分配知识点。
+        if pages <= len(groups):
+            batches = [groups[i*len(groups)//pages:(i+1)*len(groups)//pages] for i in range(pages)]
+        else:
+            batches = []
+            remaining = min(pages, sum(map(len, groups)))
+            for i, group in enumerate(groups):
+                rest = groups[i+1:]
+                n = max(1, remaining-sum(map(len, rest)),
+                        min(len(group), remaining-len(rest),
+                            round(remaining*len(group)/(len(group)+sum(map(len, rest))))))
+                batches.extend([[group[j*len(group)//n:(j+1)*len(group)//n]] for j in range(n)])
+                remaining -= n
+        CHEATSHEET_DIR.mkdir(parents=True, exist_ok=True)
+        sources, chosen = [], []
+        with pymupdf.open() as merged:
+            for i, batch in enumerate(batches, 1):
+                try:
+                    src, pdf, items = _layout_page(course_name, batch, columns, landscape,
+                                                   compile_pdf, i, len(batches))
+                except ValueError as exc:
+                    raise ValueError(f"第 {i} 页：{exc}") from exc
+                sources.append(src)
+                chosen.extend(items)
+                if pdf:
+                    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+                        merged.insert_pdf(doc)
+            data = merged.tobytes(garbage=4, deflate=True) if compile_pdf else b""
+        src = sources[0]
+        if len(sources) > 1:
+            parts = [x.split(r"\begin{document}",1)[1].split(r"\end{document}",1)[0] for x in sources]
+            src = src.split(r"\begin{document}",1)[0] + r"\begin{document}" + r"\clearpage".join(parts) + r"\end{document}"
+        coverage = sum(any(card is x for card in group for x in chosen) for group in groups)
+        dest.mkdir(parents=True, exist_ok=True)
+        files = {"cheatsheet.tex": src.encode()}
+        if data:
+            files["cheatsheet.pdf"] = data
+        hashes = {}
+        for name, content in files.items():
+            tmp = dest / (name + ".part")
+            tmp.write_bytes(content)
+            tmp.replace(dest / name)
+            hashes[name] = hashlib.sha256(content).hexdigest()
+        base = "/api/tools/cheatsheet/" + ident
+        result = dict(id=ident, course=course_name, lectures=coverage, items=len(chosen),
+                      pages=len(batches), requested_pages=pages, cached=False,
+                      formulas=sum(x["body"].count("$")//2 for x in chosen),
+                      pitfalls=sum(bool(x.get("warning")) for x in chosen),
+                      compiled=bool(data), compile_error="", tex_preview=src[:4000],
+                      tex_url=base+"/cheatsheet.tex", pdf_url=base+"/cheatsheet.pdf" if data else "")
+        cloud_sync._atomic_write_json(manifest, dict(digest=digest, result=result, **hashes))
+        return result
+
+
+def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, total):
+    import pymupdf
+    from tempfile import TemporaryDirectory
+    ranked, seen = [], set()
+    for lecture, group in enumerate(groups):
+        for rank, card in enumerate(sorted(group, key=lambda x: -x["priority"])):
+            key = re.sub(r"\s+", "", card["body"])
+            if key not in seen:
+                seen.add(key)
+                ranked.append((rank, -card["priority"], lecture, card))
+    ranked.sort(key=lambda x: x[:3])
+    if not ranked:
+        raise ValueError("讲义没有足够的可核实内容")
+    cols = 2 if columns == 2 else 3
+    course = _tex_escape_plain(course_name.replace("$", ""))
+    best = None
+    limit = min(len(ranked), 40)
+    font = 9.0
+    page_label = f" {number}/{total}" if total > 1 else ""
+    tried = set()
+    with TemporaryDirectory(dir=CHEATSHEET_DIR) as work:
+        path = Path(work) / "cheatsheet.tex"
+        for attempt in range(10):
+            if (font, limit) in tried:
+                break
+            tried.add((font, limit))
+            chosen = [x[-1] for x in ranked[:limit]]
+            topics = {}
+            for group in groups:
+                for card in group:
+                    if any(card is x for x in chosen):
+                        topics.setdefault(card["topic"], []).append(card)
+            rows = []
+            for topic, cards in topics.items():
+                if len(cards) == 1 and len(topics) > 1:
+                    topic = cards[0]["title"]
+                rows.append(r"\cslec{" + _tex_escape_plain(topic) + "}")
+                for card in cards:
+                    label = _tex_escape_plain(card["title"])
+                    body = _tex_escape_plain(card["body"])
+                    color = "warnfg" if card.get("warning") else "accent"
+                    prefix = rf"{{\bfseries\color{{{color}}}{label}：}}" if label != _tex_escape_plain(topic) else ""
+                    rows.append(rf"\noindent {prefix}{body}\par")
+            src = render_cheatsheet_tex(course_name.replace("$", ""), [], columns=cols, landscape=landscape)
+            src = src.split(r"\begin{document}")[0].replace("[9pt]", "[10pt]")
+            src += rf"""\begin{{document}}
+\pagestyle{{empty}}
+\fontsize{{{font}}}{{{font*1.32:.1f}}}\selectfont
+\setlength{{\parskip}}{{2pt}}
+\setlength{{\multicolsep}}{{5pt}}
+\setlength{{\emergencystretch}}{{2em}}
+\raggedright
+{{\large\bfseries\color{{accent}} {course}}}\hfill
+{{\small 考前速查卡{page_label} \quad {len(topics)} 个主题 \quad {len(chosen)} 个要点}}
+\par\hrule
+\begin{{multicols}}{{{cols}}}
+\raggedcolumns
+\interlinepenalty=10000
+""" + "\n".join(rows) + "\n\\end{multicols}\n\\end{document}\n"
+            path.write_text(src, encoding="utf8")
+            if not compile_pdf:
+                best = (0, src, b"", chosen)
+                break
+            ok, err = _compile_tex_to_pdf(path)
+            if not ok:
+                if best:
+                    break
+                raise ValueError("速查卡排版失败：" + err[-220:])
+            log = path.with_suffix(".log")
+            report = log.read_text(encoding="utf8", errors="ignore") if log.exists() else ""
+            if "Missing character:" in report:
+                raise ValueError("速查卡存在缺字，请检查数学符号")
+            overflow = any(float(v) > 2 for v in re.findall(r"Overfull \\hbox \(([0-9.]+)pt", report))
+            pdf = path.with_suffix(".pdf").read_bytes()
+            with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+                page = doc[-1]
+                blocks = page.get_text("blocks")
+                bottom = max((b[3] for b in blocks), default=0)
+                overflow = overflow or any(b[2] > page.rect.width-15 for b in blocks)
+                used = len(doc)-1 + bottom / (page.rect.height-28)
+                fits = len(doc) == 1 and used <= 1.01 and not overflow
+            if fits:
+                if not best or used > best[0]:
+                    best = (used, src, pdf, chosen)
+                if used >= .91 or font >= 14:
+                    break
+                font = min(14, font + max(.25, round((.95-used)*font*2)/4))
+            elif font > 7.5:
+                if best:
+                    smaller = [x for x, n in tried if n == limit and x < font]
+                    font = round((font + max(smaller, default=7.5)) * 2) / 4
+                else:
+                    font = max(7.5, font - 1)
+            else:
+                limit = min(limit-1, int(limit * .92/max(1,used)))
+                if limit <= 0:
+                    break
+    if not best:
+        raise ValueError("无法在一页内安全排版，请减少讲次或改用双栏")
+    return best[1:]
+
+
 def generate_cheatsheet(
     course_id: str,
     lecture_ids: list[str] | None = None,
@@ -410,6 +606,7 @@ def generate_cheatsheet(
     include_formulas: bool = True,
     include_pitfalls: bool = True,
     compile_pdf: bool = True,
+    pages: int = 1,
 ) -> dict[str, Any]:
     """为指定课程（或指定讲次列表）生成 A4 考前速查卡。"""
     all_lecs = vault.list_lectures()
@@ -424,6 +621,11 @@ def generate_cheatsheet(
         raise ValueError("未找到所选课程或讲次的本地讲义")
 
     course_name = selected[0]["course"]
+    if type(pages) is not int or not 1 <= pages <= 12:
+        raise ValueError("页数须为 1 到 12 的整数")
+    if cfgmod.gateway_url() or compile_pdf or pages > 1:
+        return _smart_sheet(course_name, selected, columns, landscape, include_formulas,
+                            include_pitfalls, compile_pdf, pages)
     # 多讲时每讲条目上限自动收紧，确保能压进 1–2 页 A4
     per_lec_max = 16 if len(selected) <= 2 else (8 if len(selected) <= 6 else 5)
     extracted = []

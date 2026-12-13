@@ -834,6 +834,8 @@ def build_course_view(
     teacher = extract_course_teacher(rec)
     base_clean = rec.get("clean_name") or clean_course_name(rec.get("raw_name") or pku_course_id)
     local_course = format_local_course_name(base_clean, teacher)
+    from .cloud_study import download_status
+    progress = download_status(pku_course_id)
     local_lecs = vault.list_lectures(course_name=local_course)
     by_vid = _scan_local_pku_bindings(pku_course_id, rec.get("videos") or [], local_lecs)
 
@@ -900,8 +902,12 @@ def build_course_view(
                 teacher=teacher,
             )
     except Exception:
-        pass
+        cloud_note["offline"] = True
+    else:
+        if cloud_cfg["enabled"] and cat.get("online") is False:
+            cloud_note["offline"] = True
 
+    cloud_note["download"] = progress
     # 将云端单讲 PDF 精确挂载到对应的教学网视频卡片上（优先 video_id -> 日期 -> lecture_key -> 标题）
     cloud_lecs_list = list(cloud_note.get("lectures") or []) if cloud_note.get("available") else []
     if cloud_lecs_list:

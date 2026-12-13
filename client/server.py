@@ -679,6 +679,8 @@ class Handler(BaseHTTPRequestHandler):
         ctype = (self.headers.get("Content-Type") or "").lower()
         return ((p == "/api/upload" and "multipart/form-data" in ctype)
                 or (p == "/api/upload/chunk" and "application/octet-stream" in ctype)
+                or (p == "/api/tools/exam-map/upload"
+                    and ctype.split(";", 1)[0].strip() in ("application/octet-stream", "application/pdf", "text/markdown"))
                 or (p == "/api/exam-points/import"
                     and ctype.split(";", 1)[0].strip() in ("application/octet-stream", "application/pdf", "application/zip")))
 
@@ -757,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
                 if accepted:
                     return cloud_study.distill_shared(self, cfg, study[1])
             return
-        public_read = method == "GET" and (path == "/api/cloud/catalog" or path.startswith("/api/cloud/pdf/"))
+        public_read = method == "GET" and (path == "/api/cloud/catalog" or path.startswith(("/api/cloud/pdf/", "/api/cloud/tex/")))
         contribution = method in ("PUT", "POST") and path.startswith("/api/cloud/contributions/")
         if hosted and (public_read or contribution):
             from app.routes import cloud_routes
@@ -1006,6 +1008,9 @@ def main():
     lan_ip = _lan_ip() if host in ("0.0.0.0", "::", "") else ""
     if lan_ip and not lan_ip.startswith("127."):
         print(f"  WSL / 局域网访问: http://{lan_ip}:{port}", flush=True)
+    if not cfgmod.hosted_service() and os.environ.get("LECTURE_LOCAL_CLIENT") == "1":
+        from app import cloud_study
+        cloud_study.schedule_downloads(cfg)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

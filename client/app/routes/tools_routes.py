@@ -208,6 +208,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             res = csmod.generate_cheatsheet(
                 course_id,
                 lecture_ids=[str(x) for x in lecture_ids] if lecture_ids else None,
+                pages=body.get("pages", 1),
                 columns=int(body.get("columns") or 3),
                 landscape=bool(body.get("landscape", True)),
                 include_formulas=bool(body.get("include_formulas", True)),
