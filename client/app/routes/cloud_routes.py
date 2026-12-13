@@ -87,7 +87,11 @@ def _receive_contribution(handler, course_id: str) -> None:
         return handler._json({"error": "云端归档暂未完成，请重试"}, 502)
     with cloudmod._CATALOG_MEM_LOCK:
         cloudmod._CATALOG_MEM["ts"] = 0
-    return handler._json({"ok": True, "skipped_existing": skipped})
+    response = {"ok": True, "skipped_existing": skipped}
+    if skipped:
+        response["identical"] = result["lecture"].get("sha256") == hashlib.sha256(data).hexdigest()
+        response["candidate_saved"] = bool(result["lecture"].get("candidate_saved"))
+    return handler._json(response)
 
 
 def _receive_tex(handler, cfg, cid):
@@ -296,6 +300,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 term=term,
                 teacher=teacher,
                 include_lectures=body.get("include_lectures"),
+                include_tex=body.get("include_tex") is True,
             )
             handler._json(res)
         except Exception as exc:

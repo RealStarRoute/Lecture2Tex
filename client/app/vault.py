@@ -76,7 +76,7 @@ def _find_ffmpeg() -> str | None:
                 return str(candidate)
     portable_names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg",)
     for name in portable_names:
-        for base in (REPO_ROOT / "client" / "bin", REPO_ROOT / "bin"):
+        for base in (REPO_ROOT / "client" / "bin", REPO_ROOT / "tools" / "bin", REPO_ROOT / "bin"):
             cand = base / name
             if cand.is_file():
                 return str(cand)
@@ -196,7 +196,7 @@ def prepare_media(src: Path) -> tuple[Path | None, str | None]:
     - 原生 ISO BMFF (`ftyp`) 直接秒返 `(src, None)`；
     - MPEG-TS 等非原生封装使用 FFmpeg `-c copy +faststart` 无损转封装并缓存；
     - Windows 下若源视频位于 WSL UNC 路径（`\\wsl.localhost\\<distro>\\...`），
-      优先在对应 WSL 发行版内直接读取 Linux 路径转封装，避开 9P 跨盘慢速 I/O。
+      仅显式选择 WSL 时在对应发行版内转封装。
     """
     try:
         st = src.stat()
@@ -304,6 +304,8 @@ def prepare_media(src: Path) -> tuple[Path | None, str | None]:
 
         # Windows 访问 \\wsl.localhost\... 时优先在 WSL 内原生转封装，避免 9P 跨盘慢速拷贝
         attempts = (_try_wsl_ffmpeg, _try_native_ffmpeg) if (os.name == "nt" and distro) else (_try_native_ffmpeg, _try_wsl_ffmpeg)
+        if os.environ.get("L2T_RUNTIME", "").strip().lower() != "wsl":
+            attempts = (_try_native_ffmpeg,)
         for fn in attempts:
             res = fn()
             if res is not None:
@@ -317,7 +319,7 @@ def prepare_media(src: Path) -> tuple[Path | None, str | None]:
         if not ff and os.name != "nt":
             errors.append("未找到 ffmpeg（请安装 ffmpeg 或放入 client/bin/）")
         elif not ff and not errors:
-            errors.append("本机与 WSL 均未找到 ffmpeg（请安装 ffmpeg 或放入 client/bin/ffmpeg.exe）")
+            errors.append("未找到可用的 ffmpeg（请安装 ffmpeg 或放入 client/bin/ffmpeg.exe）")
         return None, "；".join(errors) if errors else "视频转封装失败"
 
 

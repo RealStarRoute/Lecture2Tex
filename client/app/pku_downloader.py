@@ -170,7 +170,7 @@ def _build_local_remux_cmd(local_m3u8: Path, dest_tmp: Path, *, use_aac_bsf: boo
     if Path(ffmpeg).is_file() or shutil.which(ffmpeg):
         return [ffmpeg, *common_args, "-i", str(local_m3u8), *out_args, str(dest_tmp)]
 
-    if os.name == "nt":
+    if os.name == "nt" and os.environ.get("L2T_RUNTIME", "").strip().lower() == "wsl":
         prefix = pipeline._wsl_prefix(cfgmod.ROOT.parent)
         if prefix and not pipeline._wsl_unavailable(prefix):
             wsl_in = pipeline._wsl_path(local_m3u8, prefix)
@@ -189,7 +189,7 @@ def _build_local_remux_cmd(local_m3u8: Path, dest_tmp: Path, *, use_aac_bsf: boo
             )
             return [*prefix, "bash", "-lc", bash_cmd]
 
-    raise RuntimeError("未找到 ffmpeg（本机及 WSL 均未安装），无法封装 MP4")
+    raise RuntimeError("未找到可用的 ffmpeg，无法封装 MP4")
 
 
 def _lookup_prefetched_key(aes_keys: dict[str, str] | None, key_url: str, raw_uri: str) -> bytes | None:

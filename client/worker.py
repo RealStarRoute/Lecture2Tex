@@ -91,7 +91,9 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
             )
             if cs["student"]:
                 ex.log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲，"
-                       f"补传 TeX {res.get('uploaded_tex', 0)} 份，待重试 {res.get('failed_tex', 0)} 份")
+                       f"候选版本 {res.get('candidate_lectures', 0)} 讲，版本冲突未发布 {res.get('conflicting_lectures', 0)} 讲")
+            elif res.get("conflicting_lectures") or res.get("candidate_lectures"):
+                ex.log("本讲与云端 PDF 版本不同，未覆盖已发布版本")
             elif res.get("existing_lectures"):
                 ex.log("云端已有本讲讲义，已跳过自动发布")
             else:

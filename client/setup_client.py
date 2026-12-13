@@ -79,14 +79,41 @@ def check_files(folder, files):
             raise ValueError(f"文件缺失或为空 {file}")
 
 
+def _read_lx_link(path):
+    """直接读取 NTFS 的 LX_SYMLINK 重解析数据，不需要启动 Linux。"""
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    create.restype = w.HANDLE
+    # OPEN_EXISTING | FILE_FLAG_OPEN_REPARSE_POINT，读取链接本身。
+    handle = create(str(path), 0, 7, None, 3, 0x00200000, None)
+    if handle == w.HANDLE(-1).value:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        buf = ct.create_string_buffer(16384)
+        size = w.DWORD()
+        if not kernel.DeviceIoControl(w.HANDLE(handle), 0x900A8, None, 0, buf, len(buf),
+                                      ct.byref(size), None):
+            raise ct.WinError(ct.get_last_error())
+        raw = buf.raw[:size.value]
+        # 8 字节重解析头 + LX 版本号 + UTF-8 目标。
+        if (int.from_bytes(raw[:4], "little") != 0xA000001D
+                or int.from_bytes(raw[8:12], "little") != 2):
+            raise ValueError(f"不支持的模型链接格式 {path}")
+        return raw[12:].decode("utf-8")
+    finally:
+        kernel.CloseHandle(w.HANDLE(handle))
+
+
 def repair_links(snapshot):
     """WSL 的 LX_SYMLINK 在 Windows 表现为 0 字节。仅接受本模型 blobs 内的目标。"""
     for f in snapshot.iterdir():
         if getattr(f.lstat(), "st_reparse_tag", 0) != 0xA000001D:
             continue
-        target = subprocess.check_output(
-            ["wsl.exe", "--cd", str(snapshot), "--exec", "readlink", "--", f.name], text=True
-        ).strip()
+        target = _read_lx_link(f)
         if not re.fullmatch(r"\.\./\.\./blobs/(?:[a-f0-9]{40}|[a-f0-9]{64})", target):
             raise ValueError(f"模型链接目标异常 {f}")
         blob = snapshot.parents[1] / "blobs" / Path(target).name

@@ -733,6 +733,43 @@ def persist_import(folder: Path, match: dict) -> None:
     bind_video_to_lecture(match["pku_course_id"], match["video_id"], f"{folder.parent.name}__{folder.name}")
 
 
+def verified_legacy_bindings(lectures: list, catalog: dict) -> list[tuple[Path, dict]]:
+    """只恢复与同课历史归档逐字节相同、且教学网唯一匹配的讲义。只读。"""
+    result = []
+    for lec in lectures:
+        if not lec.get("has_pdf") or lec.get("cloud_copy"):
+            continue
+        folder = vault.resolve_lecture_dir(lec["id"])
+        if not folder or (folder / "pku_meta.json").exists():
+            continue
+        if not (folder / (folder.name + ".mp4")).is_file():
+            continue
+        matches = import_matches(folder.parent.name, folder.name + ".mp4", folder)
+        if len(matches) != 1 or matches[0].get("needs_confirmation"):
+            continue
+        match = matches[0]
+        cid, vid = match["pku_course_id"], match["video_id"]
+        record = load_course_record(cid)
+        if record.get("local_course") != folder.parent.name or _lecture_date(match) != folder.name:
+            continue
+        videos = [v for v in record.get("videos", []) if _video_key(v) == vid]
+        if len(videos) != 1 or videos[0].get("vault_lecture_id") not in ("", None, lec["id"]):
+            continue
+        pdf = vault._find_pdf(folder) or vault.find_built_pdf(folder)
+        if not pdf:
+            continue
+        digest = cloud_sync._sha256_file(pdf)
+        rows = (catalog.get("courses", {}).get(cid) or {}).get("lectures") or {}
+        same = [r for r in rows.values() if r.get("sha256") == digest and r.get("file")]
+        if len(same) != 1 or _lecture_date(same[0]) != folder.name:
+            continue
+        if same[0].get("video_id") not in (None, "", vid):
+            continue
+        result.append((folder, dict(match, binding_source="legacy_pdf_sha256", binding_sha256=digest)))
+    counts = Counter((m["pku_course_id"], m["video_id"]) for _, m in result)
+    return [(p, m) for p, m in result if counts[m["pku_course_id"], m["video_id"]] == 1]
+
+
 def publishable_lectures(cid: str, rec: dict, lectures: list) -> dict[str, str]:
     """仅接受同课程的已绑定实录。日期、标题推测结果不作为发布凭据。"""
     if not cid or rec.get("pku_course_id") != cid:

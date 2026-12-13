@@ -835,6 +835,7 @@ def publish_course(
     include_lectures: bool | None = None,
     generated_lecture_dir: Path | None = None,
     service_publish: bool = False,
+    include_tex: bool = False,
 ) -> dict[str, Any]:
     """按课程串行发布已绑定实录的单讲 PDF。"""
     s = cloud_settings(cfg, use_public_gateway=not service_publish)
@@ -890,6 +891,7 @@ def publish_course(
             alias_list.append(lcourse)
         uploaded_lectures = 0
         existing_lectures = 0
+        candidates = conflicts = 0
         rejected = 0
         catalog = fetch_catalog(cfg, force=True, use_public_gateway=False) if service_publish else fetch_catalog(cfg, force=True)
         if s["student"] and not catalog.get("online"):
@@ -898,20 +900,32 @@ def publish_course(
         remote_lecs = (cur_cat.get(cid) or {}).get("lectures") or {}
         repairs = {row["video_id"]: row["sha256"] for row in remote_lecs.values()
                    if row.get("video_id") and row.get("needs_replacement") and row.get("sha256")}
-        remote_video_ids = {entry.get("video_id") for entry in remote_lecs.values() if entry.get("file")}
+        remote_by_video = {row["video_id"]: row for row in remote_lecs.values()
+                           if row.get("file") and row.get("video_id")}
+        legacy_hashes = {row["sha256"] for row in remote_lecs.values()
+                         if row.get("file") and not row.get("video_id") and row.get("sha256")}
         contribution_url = f"{s['base_url']}/api/cloud/contributions/{urllib.parse.quote(cid, safe='')}"
         recordings = {v["video_id"]: v for v in rec["videos"] if v.get("video_id")}
         for lec in lecs:
             vid_id = bindings[lec["id"]]
-            if skip_existing and vid_id in remote_video_ids and vid_id not in repairs:
-                existing_lectures += 1
-                continue
             ldir = vault.resolve_lecture_dir(lec["id"])
             lpdf = (vault._find_pdf(ldir) or vault.find_built_pdf(ldir)) if ldir else None
             if not lpdf or not lpdf.is_file():
                 raise RuntimeError("待发布的单讲 PDF 已不存在，请刷新课程")
             lkey = _safe_id(ldir.name if ldir else lec["id"])
             lsha = _sha256_file(lpdf)
+            remote = remote_by_video.get(vid_id) or {}
+            previous_sha = remote.get("sha256")
+            # 旧目录可能还没有实录 ID，完全相同的 PDF 不重复建讲。
+            if skip_existing and (previous_sha == lsha or (not remote and lsha in legacy_hashes)):
+                existing_lectures += 1
+                continue
+            # 不把冲突稿当成已发布。仅对云端确认保存的同一版本组合去重。
+            key = hashlib.sha256(json.dumps([s["base_url"], cid, vid_id, previous_sha, lsha]).encode()).hexdigest()
+            receipt = _local_course_cache_dir(cid) / "candidates" / (key + ".json")
+            if skip_existing and remote and vid_id not in repairs and receipt.is_file():
+                candidates += 1
+                continue
             if repairs.get(vid_id) == lsha:
                 existing_lectures += 1
                 continue
@@ -950,8 +964,16 @@ def publish_course(
                 continue
             if s["student"] and not reply.get("ok"):
                 raise RuntimeError("讲义归档尚未完成")
-            if reply.get("skipped_existing") or (reply.get("lecture") or {}).get("skipped_existing"):
-                existing_lectures += 1
+            result = reply.get("lecture") or reply
+            if result.get("skipped_existing"):
+                if result.get("candidate_saved"):
+                    candidates += 1
+                    if previous_sha:
+                        _atomic_write_json(receipt, {"candidate": lsha, "published": previous_sha})
+                elif result.get("sha256") == lsha or result.get("identical"):
+                    existing_lectures += 1
+                else:
+                    conflicts += 1
             else:
                 uploaded_lectures += 1
 
@@ -968,7 +990,8 @@ def publish_course(
             entry = _rebuild_booklet(s["base_url"], cid, publish_token, s["timeout"])
         else:
             entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
-        sources = _publish_sources(lecs, bindings, entry, contribution_url, s["timeout"]) if s["student"] else (0, 0)
+        sources = (_publish_sources(lecs, bindings, entry, contribution_url, s["timeout"])
+                   if s["student"] and include_tex and generated_lecture_dir is None else (0, 0))
         if rejected:
             raise RuntimeError(f"{rejected} 份讲义未通过云端质量检查，请重新生成。其他讲义已处理。")
         return {
@@ -978,6 +1001,8 @@ def publish_course(
             "failed_tex": sources[1],
             "uploaded_lectures": uploaded_lectures,
             "existing_lectures": existing_lectures,
+            "candidate_lectures": candidates,
+            "conflicting_lectures": conflicts,
             "skipped_lectures": len(all_pdfs) - len(lecs),
             "total_lectures": len(lecs),
         }

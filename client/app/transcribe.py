@@ -89,8 +89,9 @@ def _run_media_tool(tool: str, executable: str, args: list[str],
     try:
         return subprocess.run([executable, *args], **options)
     except OSError as exc:
-        if os.name != "nt" or (not isinstance(exc, FileNotFoundError)
-                              and getattr(exc, "winerror", None) not in (193, 216)):
+        use_wsl = os.name == "nt" and os.environ.get("L2T_RUNTIME", "").strip().lower() == "wsl"
+        if not use_wsl or (not isinstance(exc, FileNotFoundError)
+                           and getattr(exc, "winerror", None) not in (193, 216)):
             raise
         from .pipeline import _wsl_path, _wsl_prefix
         prefix = _wsl_prefix(REPO_ROOT)

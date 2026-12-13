@@ -1600,7 +1600,9 @@
           });
           if (res && res.ok) {
             const skipped = res.skipped_lectures ? `，跳过 ${res.skipped_lectures} 份未确认绑定的讲义` : '';
-            showToast(`已上传 ${res.uploaded_lectures || 0} 份单讲，共 ${res.total_lectures || 0} 讲${skipped}`);
+            const candidates = res.candidate_lectures ? `，${res.candidate_lectures} 份另存为候选稿` : '';
+            const conflicts = res.conflicting_lectures ? `，${res.conflicting_lectures} 份版本冲突未确认发布` : '';
+            showToast(`已上传 ${res.uploaded_lectures || 0} 份单讲，已有相同版本 ${res.existing_lectures || 0} 份${candidates}${conflicts}${skipped}`);
             await refreshPanel();
           } else {
             showToast('发布失败：' + (res?.error || '未知错误'));

@@ -135,7 +135,8 @@ class CloudSyncClientTest(unittest.TestCase):
                             self.assertEqual(reply.read(), b"Theorem $x^2$")
                         conn.close()
                     self.assertEqual(submit("first", pdf("Replacement")),
-                                     (200, {"ok": True, "skipped_existing": True}))
+                                     (200, {"ok": True, "skipped_existing": True,
+                                            "identical": False, "candidate_saved": True}))
                     second = pdf("Second recording")
                     self.assertEqual(submit("second", second),
                                      (200, {"ok": True, "skipped_existing": False}))
@@ -401,7 +402,8 @@ class CloudSyncClientTest(unittest.TestCase):
             automatic = cloud_sync.publish_course(self.cfg_admin, pku_course_id="course",
                 clean_name="数学分析", generated_lecture_dir=second.parent)
             self.assertEqual((automatic["uploaded_lectures"], automatic["existing_lectures"],
-                              automatic["total_lectures"]), (0, 1, 1))
+                              automatic["total_lectures"]), (0, 0, 1))
+            self.assertEqual(automatic["conflicting_lectures"], 1)
             self.assertEqual(publish("course")["uploaded_lectures"], 1)
             updated = cloud_sync.pull_course_pdf(self.cfg_read, "course", include_lectures=True)
             self.assertEqual((updated["synced_lectures"], updated["cached_lectures"]), (1, 1))

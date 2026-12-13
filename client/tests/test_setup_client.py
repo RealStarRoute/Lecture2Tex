@@ -33,7 +33,7 @@ class SetupTest(unittest.TestCase):
                     return SimpleNamespace(st_reparse_tag=0xA000001D)
                 return original(path)
 
-            with patch.object(Path, "lstat", fake_stat), patch.object(setup.subprocess, "check_output") as link:
+            with patch.object(Path, "lstat", fake_stat), patch.object(setup, "_read_lx_link") as link:
                 link.return_value = "../../outside/" + blob.name
                 with self.assertRaises(ValueError):
                     setup.repair_links(folder)
