@@ -74,8 +74,21 @@ export function bindCheatsheetPage() {
     btn.textContent = '⏳ 正在抽取并编译 A4 PDF…';
     box.hidden = false;
     box.innerHTML = `<div class="ro-loading">正在检查已有速查卡，按 ${pages} 页排版。首次生成整课可能需要几分钟…</div>`;
+    const requestId = crypto.randomUUID();
+    const loading = box.querySelector('.ro-loading');
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (polling || !loading.isConnected) return;
+      polling = true;
+      try {
+        const state = await apiGet('/api/tools/cheatsheet-progress?request_id=' + requestId);
+        if (state.stage) loading.textContent = state.stage + ' · 已完成 ' + state.done + ' / ' + state.total;
+      } catch (_) { /* 进度查询失败不影响生成 */ }
+      finally { polling = false; }
+    }, 1200);
     try {
       const res = await apiPost('/api/tools/cheatsheet', {
+        request_id: requestId,
         course_id: cid,
         lecture_ids: checked.length ? checked : null,
         pages,
@@ -96,14 +109,17 @@ export function bindCheatsheetPage() {
             <a class="btn-link" href="${esc(res.tex_url)}" target="_blank">🧾 下载 LaTeX 源码</a>
           </div>
         </div>
+        ${res.skipped?.length ? '<div>已跳过 ' + esc(res.skipped.join('、')) + '</div>' : ''}
+        ${res.failed?.length ? '<div class="errbox warn">仅生成部分内容。重新生成可复用已完成讲次，重试失败项。' + esc(res.failed.join('、')) + '</div>' : ''}
         ${res.compile_error ? `<div class="errbox warn">PDF 编译提示：${esc(res.compile_error)}</div>` : ''}
         <details style="margin-top:10px"><summary style="cursor:pointer;color:var(--fg2)">预览生成的 LaTeX 源码</summary>
           <pre class="res pre" style="margin-top:8px;max-height:360px">${esc(res.tex_preview || '')}</pre>
         </details>`;
-      showToast(res.cached ? '已复用上次生成的速查卡' : res.compiled ? 'A4 考前速查卡 PDF 已生成' : '已生成速查卡 TeX 源码');
+      showToast(res.failed?.length ? '已生成部分速查卡，请查看失败讲次' : res.cached ? '已复用上次生成的速查卡' : res.compiled ? 'A4 考前速查卡 PDF 已生成' : '已生成速查卡 TeX 源码');
     } catch (err) {
       box.innerHTML = `<div class="ro-err">生成失败：${esc(err.message)}</div>`;
     } finally {
+      clearInterval(timer);
       btn.disabled = false;
       btn.textContent = '⚡ 生成 A4 速查卡 PDF';
     }

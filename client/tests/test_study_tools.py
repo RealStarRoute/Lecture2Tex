@@ -188,6 +188,29 @@ class StudyToolsTest(unittest.TestCase):
             self.assertEqual(len(cached), 2)
             self.assertEqual(mock_chat.call_count, 1)
 
+    def test_partial_sheet_retries_and_reuses_reviewed_cards(self):
+        from app import card_extract
+        cid = vault.list_lectures()[0]["course_id"]
+        updates = []
+
+        def extract(folder, *_):
+            if folder == self.l1 and not recovered:
+                raise ValueError("审校失败")
+            return [dict(topic="代数", title="判据", body=folder.name, priority=4)]
+
+        recovered = False
+        with patch.object(card_extract, "extract", side_effect=extract):
+            partial = cheatsheet.generate_cheatsheet(cid, compile_pdf=False, pages=2,
+                                                      progress=lambda *x: updates.append(x))
+            self.assertTrue(partial["failed"])
+            self.assertIn(("提炼与审校", 2, 2), updates)
+            recovered = True
+            full = cheatsheet.generate_cheatsheet(cid, compile_pdf=False, pages=2)
+            self.assertNotEqual(partial["id"], full["id"])
+            self.assertEqual(full["failed"], [])
+            self.assertEqual(full["lectures"], 2)
+            self.assertTrue(cheatsheet.generate_cheatsheet(cid, compile_pdf=False, pages=2)["cached"])
+
     def test_sheet_page_count_and_final_cache(self):
         from app import card_extract
         cid = vault.list_lectures()[0]["course_id"]

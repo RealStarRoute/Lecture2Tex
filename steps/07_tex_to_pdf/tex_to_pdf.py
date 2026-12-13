@@ -317,7 +317,7 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         pdf = outdir / (tex.stem + ".pdf")
         resource_error = any(token in last_out.lower() for token in (
             "not loadable", "tfm", "font not found", "file not found",
-            "failed to download", "could not resolve", "network", ".sty' not found"))
+            "failed to download", "could not resolve", "network", ".sty' not found", ".clo' not found"))
         if r.returncode != 0 and not online and (resource_error or not _bad_lines(last_out)):
             online = True          # 缺字体也带源码行号；先补资源，不可注释正文
             continue

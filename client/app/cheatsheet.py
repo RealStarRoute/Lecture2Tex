@@ -405,10 +405,10 @@ def _compile_tex_to_pdf(tex_path: Path) -> tuple[bool, str]:
 _SHEET_LOCK = threading.Lock()
 
 
-def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, compile_pdf, pages):
+def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, compile_pdf, pages, progress=None):
     from . import card_extract, cloud_sync
     import pymupdf
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     folders = [vault.resolve_lecture_dir(x["id"]) for x in selected]
     folders = [d for d in folders if d and ((d / "notes.tex").is_file() or vault._find_pdf(d))]
@@ -422,7 +422,7 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
         review = folder / "content_review.json"
         inputs.append((folder.name, source.name, cloud_sync._sha256_file(source),
                        cloud_sync._sha256_file(review) if pitfalls and review.is_file() else ""))
-    signature = json.dumps(["layout-3", course_name, inputs, columns, landscape, formulas, pitfalls,
+    signature = json.dumps(["layout-6", course_name, inputs, columns, landscape, formulas, pitfalls,
                             compile_pdf, pages, card_extract.PROMPT, card_extract.REVIEW,
                             cfgmod.llm_settings(cfgmod.load()).get("model")], ensure_ascii=False)
     digest = hashlib.sha256(signature.encode()).hexdigest()
@@ -436,11 +436,43 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
             for name in (["cheatsheet.tex", "cheatsheet.pdf"] if compile_pdf else ["cheatsheet.tex"])
         ):
             return dict(saved["result"], cached=True)
+        skipped, failed = [], []
+        by_folder = {}
+        def report(stage, done, total):
+            if progress:
+                progress(stage, done, total)
+
+        report("提炼与审校", 0, len(folders))
         with ThreadPoolExecutor(max_workers=3) as pool:
-            groups = list(pool.map(lambda d: card_extract.extract(d, 34, formulas, pitfalls), folders))
-        for folder, group in zip(folders, groups):
-            if not group:
-                raise ValueError(f"{folder.name}：没有可用的知识点")
+            tasks = {pool.submit(card_extract.extract, d, 34, formulas, pitfalls): d for d in folders}
+            for done, future in enumerate(as_completed(tasks), 1):
+                folder = tasks[future]
+                try:
+                    group = future.result()
+                    if not group:
+                        raise ValueError("缺少可提炼的正文")
+                    by_folder[folder] = group
+                except card_extract.NoLessonContent as exc:
+                    skipped.append(f"{folder.name}（{exc}）")
+                except Exception as exc:
+                    reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    failed.append(f"{folder.name}（{reason.removeprefix(folder.name + '：')}）")
+                report("提炼与审校", done, len(folders))
+        groups = [by_folder[d] for d in folders if d in by_folder]
+        if not groups:
+            raise ValueError("没有可排版的知识点：" + "、".join(failed + skipped))
+        # 按优先级跨讲次去重，同一讲保留原文顺序，优先让每讲都有入选机会。
+        seen = set()
+        unique = [[] for _ in groups]
+        ranked = sorted(((-card["priority"], idx, n, card)
+                         for n, group in enumerate(groups) for idx, card in enumerate(group)),
+                        key=lambda row: row[:3])
+        for _, idx, n, card in ranked:
+            key = re.sub(r"\s+", "", card["body"])
+            if key not in seen:
+                unique[n].append((idx, card))
+                seen.add(key)
+        groups = [[card for _, card in sorted(group)] for group in unique if group]
         # 讲次足够时一讲不跨页。单讲多页时按原文顺序分配知识点。
         if pages <= len(groups):
             batches = [groups[i*len(groups)//pages:(i+1)*len(groups)//pages] for i in range(pages)]
@@ -458,6 +490,7 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
         sources, chosen = [], []
         with pymupdf.open() as merged:
             for i, batch in enumerate(batches, 1):
+                report("排版与编译", i-1, len(batches))
                 try:
                     src, pdf, items = _layout_page(course_name, batch, columns, landscape,
                                                    compile_pdf, i, len(batches))
@@ -474,6 +507,10 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
             parts = [x.split(r"\begin{document}",1)[1].split(r"\end{document}",1)[0] for x in sources]
             src = src.split(r"\begin{document}",1)[0] + r"\begin{document}" + r"\clearpage".join(parts) + r"\end{document}"
         coverage = sum(any(card is x for card in group for x in chosen) for group in groups)
+        if failed:
+            # 部分结果允许下载，但不能遮蔽下一次重试或覆盖完整成品。
+            ident = "cs_" + hashlib.sha256((digest + src).encode()).hexdigest()[:10]
+            dest = CHEATSHEET_DIR / ident
         dest.mkdir(parents=True, exist_ok=True)
         files = {"cheatsheet.tex": src.encode()}
         if data:
@@ -486,33 +523,54 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
             hashes[name] = hashlib.sha256(content).hexdigest()
         base = "/api/tools/cheatsheet/" + ident
         result = dict(id=ident, course=course_name, lectures=coverage, items=len(chosen),
+                      skipped=sorted(skipped), failed=sorted(failed), processed=len(by_folder),
                       pages=len(batches), requested_pages=pages, cached=False,
                       formulas=sum(x["body"].count("$")//2 for x in chosen),
                       pitfalls=sum(bool(x.get("warning")) for x in chosen),
                       compiled=bool(data), compile_error="", tex_preview=src[:4000],
                       tex_url=base+"/cheatsheet.tex", pdf_url=base+"/cheatsheet.pdf" if data else "")
-        cloud_sync._atomic_write_json(manifest, dict(digest=digest, result=result, **hashes))
+        if not failed:
+            cloud_sync._atomic_write_json(manifest, dict(digest=digest, result=result, **hashes))
         return result
 
 
 def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, total):
     import pymupdf
     from tempfile import TemporaryDirectory
-    ranked, seen = [], set()
-    for lecture, group in enumerate(groups):
-        for rank, card in enumerate(sorted(group, key=lambda x: -x["priority"])):
-            key = re.sub(r"\s+", "", card["body"])
-            if key not in seen:
-                seen.add(key)
-                ranked.append((rank, -card["priority"], lecture, card))
-    ranked.sort(key=lambda x: x[:3])
+    # 每轮每讲取一个要点。优先级相同时优先可直接使用的关系式和适用条件，
+    # 避免讲义开头的定义、同一主题下的连续例题占满整页。
+    def relations(card):
+        return {re.sub(r"\s+", "", part) for part in card["body"].split("$")[1::2]
+                if re.search(r"=|\\(?:le|ge|iff)\b", part)}
+
+    def usefulness(card):
+        equations = relations(card)
+        condition = bool(re.search("条件|适用|前提|注意", card["body"]))
+        return (card["priority"], bool(equations), condition, not card.get("warning", False))
+
+    ranked, seen_topics, seen_equations = [], set(), set()
+    queues = [sorted(g, key=usefulness, reverse=True) for g in groups]
+    while any(queues) and len(ranked) < 40:
+        layer = []
+        for lecture, queue in enumerate(queues):
+            if not queue:
+                continue
+            # 公式相同、解释不同的条目降序候选，不丢弃唯一的适用条件。
+            pos = min(range(len(queue)), key=lambda i: (
+                -queue[i]["priority"], bool(relations(queue[i]) & seen_equations),
+                queue[i]["topic"] in seen_topics))
+            card = queue.pop(pos)
+            seen_equations.update(relations(card))
+            seen_topics.add(card["topic"])
+            layer.append((lecture, card))
+        ranked.extend(sorted(layer, key=lambda row: usefulness(row[1]), reverse=True))
     if not ranked:
         raise ValueError("讲义没有足够的可核实内容")
     cols = 2 if columns == 2 else 3
     course = _tex_escape_plain(course_name.replace("$", ""))
     best = None
-    limit = min(len(ranked), 40)
-    font = 9.0
+    limit = min(len(ranked), 34 if len(groups) >= 20 else 40)
+    font = 7.5 if len(groups) >= 20 else 9.0
     page_label = f" {number}/{total}" if total > 1 else ""
     tried = set()
     with TemporaryDirectory(dir=CHEATSHEET_DIR) as work:
@@ -537,6 +595,8 @@ def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, t
                     body = _tex_escape_plain(card["body"])
                     color = "warnfg" if card.get("warning") else "accent"
                     prefix = rf"{{\bfseries\color{{{color}}}{label}：}}" if label != _tex_escape_plain(topic) else ""
+                    if card.get("warning"):
+                        prefix = r"{\bfseries\color{warnfg}易错提醒}\enspace " + prefix
                     rows.append(rf"\noindent {prefix}{body}\par")
             src = render_cheatsheet_tex(course_name.replace("$", ""), [], columns=cols, landscape=landscape)
             src = src.split(r"\begin{document}")[0].replace("[9pt]", "[10pt]")
@@ -607,6 +667,7 @@ def generate_cheatsheet(
     include_pitfalls: bool = True,
     compile_pdf: bool = True,
     pages: int = 1,
+    progress=None,
 ) -> dict[str, Any]:
     """为指定课程（或指定讲次列表）生成 A4 考前速查卡。"""
     all_lecs = vault.list_lectures()
@@ -625,7 +686,7 @@ def generate_cheatsheet(
         raise ValueError("页数须为 1 到 12 的整数")
     if cfgmod.gateway_url() or compile_pdf or pages > 1:
         return _smart_sheet(course_name, selected, columns, landscape, include_formulas,
-                            include_pitfalls, compile_pdf, pages)
+                            include_pitfalls, compile_pdf, pages, progress)
     # 多讲时每讲条目上限自动收紧，确保能压进 1–2 页 A4
     per_lec_max = 16 if len(selected) <= 2 else (8 if len(selected) <= 6 else 5)
     extracted = []

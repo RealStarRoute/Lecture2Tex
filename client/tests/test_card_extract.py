@@ -8,6 +8,15 @@ from app import card_extract as cards, cloud_sync, config
 
 
 class CardTests(unittest.TestCase):
+    def test_exam_only_not_a_failed_model_call(self):
+        text = r"\section{考试结束}仅有考务，交卷签到。"
+        with patch.object(cards, "source", return_value=text), patch.object(cards.summarize, "_chat") as chat:
+            with self.assertRaises(cards.NoLessonContent):
+                cards.extract(Path("exam"), 34, True, True)
+            chat.assert_not_called()
+        self.assertFalse(cards._exam_only(text + r"\section{热力学}理想气体"))
+        self.assertFalse(cards._exam_only(text + r"$pV=nRT$"))
+
     def test_math_only(self):
         self.assertTrue(cards.safe_body(r"有限域 $|E|=p^{n}$，$E\supseteq\mathbb{F}_{p}$。"))
         for text in (r"$\input{file}$", r"\write18{bad}", r"$\csname input\endcsname$",
