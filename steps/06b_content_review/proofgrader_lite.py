@@ -528,7 +528,8 @@ def validate_verdict(obj: dict, block: dict) -> dict:
                              "quote": quote[:120], "reason": why})
             continue
         real_t = hit.get("t")
-        findings.append({
+        suggested_fix = str(raw.get("suggested_fix") or "").strip()[:320]
+        finding_item = {
             "tex_line": line,
             "tex_line_end": span[1],
             "quote": quote.strip(),
@@ -548,7 +549,10 @@ def validate_verdict(obj: dict, block: dict) -> dict:
                 "excerpt": str(ev.get("excerpt")
                                or hit.get("text") or "")[:240],
             },
-        })
+        }
+        if suggested_fix:
+            finding_item["suggested_fix"] = suggested_fix
+        findings.append(finding_item)
 
     return {"score": score, "findings": findings, "rejected": rejected,
             "summary": str(obj.get("summary") or "")[:600]}
@@ -664,6 +668,13 @@ def aggregate_items(votes: list[dict], *, valid_lanes: int) -> tuple[list, list]
 
         item = dict(g["finding"])
         item.pop("confidence", None)
+        best_fix = max(
+            (str(v["finding"].get("suggested_fix") or "").strip() for v in g["votes"].values()),
+            key=len,
+            default="",
+        )
+        if best_fix:
+            item["suggested_fix"] = best_fix
         item["tex_line"] = key[0]
         item.update({
             "category_label": CATEGORY_LABELS.get(category, category),

@@ -34,6 +34,21 @@ def _notes(body: str = BAD, *, tail: str = "\\end{document}\n") -> str:
     return PREAMBLE + body + tail
 
 
+class WholeExampleTest(unittest.TestCase):
+    def test_answer_after_environment_and_summary_boundary(self):
+        body = ("\\section{题目}\n\\begin{example}\n求积分\n\\end{example}\n"
+                "\\tsmarkcopy{1:00}{解答}\n结果错误\n\\paragraph{本节小结}\n其他内容\n")
+        with _Workdir(_notes(body)) as w:
+            units = LP.rewrite_ranges(CR.scan_notes(w.notes), [{"tex_line": 7}, {"tex_line": 8}])
+            self.assertEqual(len(units["candidates"]), 1)
+            unit = units["candidates"][0]
+            self.assertEqual((unit["start"], unit["end"]), (4, 8))
+            raw = "<<<TEX\n" + unit["quote"].replace("结果错误", "结果正确") + "\n>>>END"
+            self.assertIn("结果正确", LP.parse_rewrite(unit, raw)["replacement"])
+            with self.assertRaises(LP.PatchError):
+                LP.parse_rewrite(unit, raw.replace("1:00", "1:30"))
+
+
 class _Workdir:
     def __init__(self, text: str = _notes()):
         self.td = tempfile.TemporaryDirectory()
@@ -1255,6 +1270,113 @@ class DelimitedAndSubstringPatchTest(unittest.TestCase):
                     "why": "self-closed outer env",
                 })
             self.assertIn("整篇配平失败", str(ctx.exception))
+
+    def test_delimited_patch_allows_marker_whitespace_preserves_body(self):
+        """定界符行首尾带空白或外层围栏应容错，但正文首尾空白保持逐字节不变。"""
+        raw = (
+            "```text\n"
+            "START_LINE: 10\n"
+            "END_LINE: 10\n"
+            "WHY: 修正系数\n"
+            "  <<<QUOTE  \n"
+            "  $f'(x)=x$ \n"
+            " === \n"
+            "  $f'(x)=2x$ \n"
+            "  >>>END  \n"
+            "```\n"
+        )
+        p = LP.parse(raw)
+        self.assertEqual(p["start_line"], 10)
+        self.assertEqual(p["quote"], "  $f'(x)=x$ ")
+        self.assertEqual(p["replacement"], "  $f'(x)=2x$ ")
+
+    def test_suggested_fix_injected_into_patch_messages(self):
+        """评审产生的 suggested_fix 应直接传入局部修补提示词。"""
+        body = "\\section{积分}\n由换元可得 $\\int \\frac{dx}{\\sin 4x} = \\frac{1}{2}\\ln|\\tan 2x|+C$。\n"
+        with _Workdir(_notes(body)) as wd:
+            ln = _line_of(wd.notes, "\\sin 4x")
+            scan = CR.scan_notes(wd.notes)
+            err = _err(line=ln, quote="\\frac{1}{2}\\ln|\\tan 2x|+C")
+            err["suggested_fix"] = "系数应为 \\frac{1}{4}，即 \\frac{1}{4}\\ln|\\tan 2x|+C"
+            cand = LP.plan_ranges(scan, [err])["candidates"][0]
+            msgs = LP.build_messages(cand, [err])
+            self.assertIn("建议修正：", msgs[-1]["content"])
+            self.assertIn("\\frac{1}{4}", msgs[-1]["content"])
+
+    def test_logical_unit_merges_errors_in_same_proof_env(self):
+        """同一 proof 环境内间隔较远的多个错误应归为同一逻辑单元一起修补与验收。"""
+        body = (
+            "\\section{例题}\n"
+            "\\begin{proof}\n"
+            "第一步：$a = b + 1$。\n"
+            "说明行 1。\n"
+            "说明行 2。\n"
+            "说明行 3。\n"
+            "说明行 4。\n"
+            "说明行 5。\n"
+            "说明行 6。\n"
+            "因此 $a = b + 2$。\n"
+            "\\end{proof}\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            l1 = _line_of(wd.notes, "a = b + 1")
+            l2 = _line_of(wd.notes, "a = b + 2")
+            scan = CR.scan_notes(wd.notes)
+            errs = [_err(line=l1, quote="a = b + 1"), _err(line=l2, quote="a = b + 2")]
+            plan = LP.plan_ranges(scan, errs)
+            self.assertEqual(len(plan["candidates"]), 1)
+            self.assertEqual(plan["candidates"][0]["errors"], [0, 1])
+
+    def test_risk_tier_and_dual_re_review_policy(self):
+        """内容风险分级与分级定向复查策略。"""
+        ordinary = {"title": "引言", "lines": [{"line": 1, "text": "本节先回顾上节课关于 $f$ 的背景介绍。"}]}
+        self.assertFalse(CR._is_high_risk_block(ordinary))
+        self.assertTrue(CR._is_high_risk_block(ordinary, evidence=[{"kind": "conflict", "note": "OCR/ASR 冲突"}]))
+        proof_blk = {"title": "定理", "lines": [{"line": 10, "text": "\\begin{proof}\n由条件得 $x=1$。\n\\end{proof}"}]}
+        self.assertTrue(CR._is_high_risk_block(proof_blk))
+
+        # 简单公式局部补丁 -> 单路复查；proof_gap / missing_condition / 第3轮 / proof 环境 -> 双路独立复查
+        simple_err = [{"category": "formula_error"}]
+        proof_err = [{"category": "proof_gap"}]
+        applied = [{"errors": [0]}]
+        self.assertFalse(CR._needs_dual_re_review([ordinary], applied, simple_err, repair_round_no=1))
+        self.assertTrue(CR._needs_dual_re_review([ordinary], applied, proof_err, repair_round_no=1))
+        self.assertTrue(CR._needs_dual_re_review([ordinary], applied, simple_err, repair_round_no=3))
+        self.assertTrue(CR._needs_dual_re_review([proof_blk], applied, simple_err, repair_round_no=1))
+
+    def test_forbidden_include_does_not_reject_includegraphics(self):
+        """越权命令检查必须拒绝 \\include{...}，但绝不能误杀合法的 \\includegraphics{...}。"""
+        body = (
+            "\\section{图示}\n"
+            "\\begin{center}\n"
+            "\\includegraphics[width=0.6\\linewidth]{pictures/fig_0001.png}\n"
+            "\\end{center}\n"
+            "结论：$1+1=3$。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            scan = CR.scan_notes(wd.notes)
+            l_start = _line_of(wd.notes, "\\begin{center}")
+            l_end = _line_of(wd.notes, "1+1=3")
+            orig = "\n".join(scan["lines"][l_start - 1:l_end])
+            cand = {
+                "start": l_start, "end": l_end, "quote": orig,
+                "errors": [0], "kind": "subsection",
+                "context_before": [], "context_after": [],
+            }
+            p = LP.validate(scan, cand, {
+                "start_line": l_start, "end_line": l_end,
+                "quote": orig,
+                "replacement": orig.replace("1+1=3", "1+1=2"),
+                "why": "保留插图并修正等式",
+            })
+            self.assertIn("\\includegraphics", p["replacement"])
+            with self.assertRaises(LP.PatchError):
+                LP.validate(scan, cand, {
+                    "start_line": l_start, "end_line": l_end,
+                    "quote": orig,
+                    "replacement": orig.replace("1+1=3", "\\include{evil}"),
+                    "why": "越权 include",
+                })
 
 
 if __name__ == "__main__":

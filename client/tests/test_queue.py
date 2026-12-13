@@ -706,6 +706,42 @@ class PipelineOverlapTest(unittest.TestCase):
             )
             self.assertEqual(worker.pipeline.reuse_skip(work, video, params), "1,2,3,4,5,7")
 
+    def test_three_round_pause_and_manual_publish(self):
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as td, closing(store.connect(Path(td) / "q.sqlite3")) as conn:
+            db = Path(td) / "q.sqlite3"
+            store.create_job(conn, "alice", "/tmp/v.mp4", {"mode": "notes", "backend": "api"})
+            job = store.claim_next(conn, "w1")
+
+            def simulate(media, work, *args, **options):
+                tex = work / "notes.tex"
+                tex.write_text("test", encoding="utf-8")
+                pdf = work / "build" / "notes.pdf"
+                pdf.parent.mkdir(parents=True, exist_ok=True)
+                if options.get("unblocked_review"):
+                    pdf.write_bytes(b"%PDF annotated")
+                    return pdf
+                pdf.write_bytes(b"%PDF old")
+                (work / "content_review.json").write_text(json.dumps({
+                    "status": "errors", "notes": {"sha256": worker.pipeline._short_sha(tex)},
+                    "confirmed_errors": [{"id": 1}], "repair_rounds": [{}, {}, {}],
+                }), encoding="utf-8")
+                raise worker.pipeline.PipelineError("内容校验未通过")
+
+            with (mock.patch.object(worker.cfgmod, "outputs_dir", return_value=Path(td) / "outputs"),
+                  mock.patch.object(worker.pipeline, "run_notes", side_effect=simulate) as run,
+                  mock.patch.object(worker, "_maybe_auto_publish_cloud") as publish):
+                status, err = worker.execute(conn, job, "w1", db)
+                self.assertEqual(status, "interrupted", err)
+                run.assert_called_once()
+                publish.assert_not_called()
+                job = dict(job)
+                job["params_json"] = json.dumps({"mode": "notes", "backend": "api", "ignore_review_block": True})
+                status, err = worker.execute(conn, job, "w1", db)
+                self.assertEqual(status, "succeeded", err)
+                publish.assert_called_once()
+                self.assertTrue(run.call_args.kwargs["unblocked_review"])
+
     def test_review_block_auto_retries_06b_only(self):
         """⑥b 校验拦截时，worker 应自动以 skip=1,2,3,4,5,7 续跑 ⑥b+⑦ 直到通过。"""
         with tempfile.TemporaryDirectory() as td:

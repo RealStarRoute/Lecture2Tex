@@ -346,12 +346,14 @@ def retry(conn, owner_id: str, jid: str, *, allow_succeeded: bool = False,
         return None
     new_attempt = int(row["attempt"]) + 1
     params_json = row["params_json"]
-    if params_patch:
+    if params_patch or "ignore_review_block" in params_json or "review_edited" in params_json:
         try:
             cur_params = json.loads(params_json or "{}")
         except Exception:
             cur_params = {}
-        cur_params.update(params_patch)
+        cur_params.pop("ignore_review_block", None)
+        cur_params.pop("review_edited", None)
+        cur_params.update(params_patch or {})
         params_json = json.dumps(cur_params, ensure_ascii=False)
     conn.execute(
         "UPDATE jobs SET status='queued', stage='queued', progress=0, eta=0,"

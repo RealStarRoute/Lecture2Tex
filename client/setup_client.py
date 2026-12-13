@@ -57,7 +57,7 @@ def prepare(py, check, role="client"):
     if role == "shared":
         run(*pip, "--index-url", TORCH_INDEX, "torch==2.8.0+cu128", "torchaudio==2.8.0+cu128",
             "torchvision==0.23.0+cu128")
-        run(*pip, *GUI, "ultralytics>=8.4.0", "scikit-image", "sympy", "httpx",
+        run(*pip, *GUI, "ultralytics>=8.4.0", "scikit-image", "httpx",
             "qwen-asr==0.0.6", "transformers==4.57.6", "accelerate", "onnxruntime",
             "soundfile", "setuptools<81", CLIP)
     elif role == "asr":
@@ -65,7 +65,7 @@ def prepare(py, check, role="client"):
         run(*pip, "qwen-asr==0.0.6", "transformers==4.57.6", "accelerate", "onnxruntime", "soundfile")
     elif role == "scinote":
         run(*pip, "--index-url", TORCH_INDEX, "torch==2.11.0+cu128", "torchvision==0.26.0+cu128")
-        run(*pip, *GUI, "ultralytics>=8.4.0", "scikit-image", "onnxruntime", "sympy", "httpx")
+        run(*pip, *GUI, "ultralytics>=8.4.0", "scikit-image", "onnxruntime", "httpx")
         if subprocess.call([py, "-c", "from clip import tokenize, load"], stderr=subprocess.DEVNULL):
             run(*pip, CLIP)
     else:
@@ -260,7 +260,7 @@ def main():
     for exe in dict.fromkeys((py, asr)):
         run(exe, "-m", "pip", "check")
         run(exe, "-c", "import torch; print(torch.__version__); torch.cuda.init()")
-    run(py, "-c", "import cv2, skimage, sympy, onnxruntime, torchvision;"
+    run(py, "-c", "import cv2, skimage, onnxruntime, torchvision;"
         "from clip import tokenize, load; from ultralytics.nn.text_model import build_text_model")
     run(asr, "-c", "import torchaudio, onnxruntime, soundfile; from qwen_asr import Qwen3ASRModel")
     run(asr, "-c", "from client.setup_client import models; models(%s)" % args.check)

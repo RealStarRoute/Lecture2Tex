@@ -1368,7 +1368,7 @@ async function rvIgnoreAndCompile(){
   if(!CUR) return;
   try{
     const r=await api(`/api/jobs/${encodeURIComponent(CUR)}/ignore-review`,{method:'POST'});
-    if(r&&r.ok){toast('已忽略剩余校验争议，正在继续编译 PDF');await refreshJobs();pollDetail()}
+    if(r&&r.ok){toast('正在生成标红 PDF，自动上传设置保持不变');await refreshJobs();pollDetail()}
     else toast('当前任务状态不支持继续编译',false);
   }catch(e){toast(e.message||'操作失败',false)}
 }
@@ -1532,9 +1532,9 @@ function renderReviewReport(doc, md, j, rv){
   if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
   if(rvTxt(doc.generated_at)) kv.push(['报告时间',rvTxt(doc.generated_at)]);
 
-  const ignoreBtn=(RV_BLOCKING.has(status)||status==='errors')
+  const ignoreBtn=(status==='errors'&&rvArr(doc.confirmed_errors).length>0)
     ?('<div class="rv-actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'+
-      '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile()">忽略剩余问题并继续编译 PDF</button>'+
+      '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile()">忽略剩余问题并生成标红 PDF</button>'+
       '</div>')
     :'';
   const sum='<div class="rv-sum '+cls+'">'+

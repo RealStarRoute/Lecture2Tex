@@ -23,7 +23,7 @@
 #   暂存副本 notes.patch.tex，只复查「改动行 ± 同节上下文」，复查通过才由
 #   Python 原子替换到 notes.tex；任一环节不成立就整份放弃，正式 TeX 与旧 PDF
 #   都保持原样，非 0 退出。暂存文件归 Python 所有，本脚本不读也不复制它们。
-#   CONTENT_REVIEW=0 降级：仍然检查并出报告，但不阻断编译（报告里照样记录）；
+#   CONTENT_REVIEW=0 降级：仅初评程序故障降级，有共识问题仍暂停（报告里照样记录）；
 #   CONTENT_PATCH=0：只报告，连局部补丁也不打（等价于旧的只报告模式）。
 set -euo pipefail
 
@@ -634,7 +634,7 @@ fi
 # notes.patch.tex，**只复查改动区域+上下文**，通过后才原子替换 notes.tex；
 # 任何一步不通过（范围越界/引文不符/有被拒补丁/复查未过）都保留原 TeX 与旧 PDF，
 # 非 0 退出。CONTENT_PATCH=0 退回「只报告，不改稿」。
-# SKIP=9 跳过；CONTENT_REVIEW=0 降级为「照常出报告，但不阻断编译」。
+# SKIP=9 跳过；CONTENT_REVIEW=0 不绕过已确认的问题。
 # CONTENT_REVIEW_NO_MODEL=1 离线：只出报告（状态 not_reviewed），不算「已检查」，
 # 按既有约定不阻断编译；端点连不上同理（状态 unavailable），绝不冒充通过。
 # ⚠️ 断点续跑（SKIP=…,7 只编译）也要过校验：报告不存在、状态不是 pass、或者
@@ -704,7 +704,12 @@ review_current()  { review_query --check-report; }
 review_rewrite_ok() { review_query --check-rewrite; }
 review_status_word() { review_query --status-word; }
 
-if ! skip 9; then
+if [[ "${L2T_IGNORE_REVIEW:-0}" == "1" ]]; then
+  TEX_TO_COMPILE="$V/notes.annotated.tex"
+  "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --out "$TEX_TO_COMPILE" --state manual || exit 1
+  [[ -f "$TEX_TO_COMPILE" ]] || exit 1
+  echo "  内容校验状态：annotated（用户选择保留标红疑点）"
+elif ! skip 9; then
   if [[ ! -f "$V/notes.tex" ]]; then
     if ! skip 7; then
       echo "  ⚠️ 没有 notes.tex（⑥ 被跳过？）：校验无输入，已跳过" >&2
@@ -753,7 +758,7 @@ if ! skip 9; then
         ;;
     esac
 
-    # 有共识通过的可重写问题 → **只对错误所在的最小单元打补丁**（不重写全文）
+    # 有共识通过的可重写问题 → 先局部纠错，再重写例题或小节（不重写全文）
     if [[ "$REVIEW_STATE" == "errors" ]]; then
       echo "  ❌ 校验发现共识问题：报告 $V/content_review.json"
       if [[ "${CONTENT_REWRITE:-1}" != "1" || "${CONTENT_PATCH:-1}" != "1" ]]; then
@@ -765,7 +770,7 @@ if ! skip 9; then
         echo "  ⚠️ 报告不满足自动改稿条件（评审不完整或版本不符）：只报告，不改稿" >&2
         REVIEW_STATE="errors_no_rewrite"
       else
-        say "6/7 按报告做局部纠错（只改错误所在的最小单元）"
+        say "6/7 按报告做局部纠错（最多三轮，末轮扩大到例题或小节）"
         review_common_args
         # 补丁端点与评审共用；本地后端先确保服务在，否则连不上等于白跑
         if [[ "$TEX_BACKEND" != "api" ]]; then
@@ -773,7 +778,7 @@ if ! skip 9; then
           _ensure_llm || echo "  ⚠️ 本地 llama-server 没起来：局部纠错可能失败" >&2
         fi
         set +e
-        "$PY" -u "$S/06b_content_review/content_review.py" "$V" --patch \
+        "$PY" -u "$S/06b_content_review/content_review.py" "$V" --auto-repair \
             "${REVIEW_COMMON[@]}" > "$V/logs/content_patch.log" 2>&1
         REVIEW_RC=$?
         set -e
@@ -804,7 +809,7 @@ if ! skip 9; then
   echo "  内容校验状态：$REVIEW_STATE（报告 $V/content_review.json）"
 
   TEX_TO_COMPILE="$V/notes.tex"
-  CONTENT_REVIEW_ANNOTATE=${CONTENT_REVIEW_ANNOTATE:-1}
+
 
   case "$REVIEW_STATE" in
     pass|reused|patched)
@@ -813,38 +818,12 @@ if ! skip 9; then
     errors|errors_after_patch|patch_refused|errors_no_rewrite)
       [[ "$REVIEW_STATE" == "errors_no_rewrite" ]] && \
         echo "  ⚠️ CONTENT_REWRITE=0 / CONTENT_PATCH=0：只报告，不自动改稿" >&2
-      if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
-        "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --clear >/dev/null 2>&1 || true
-        echo "  ⚠️ CONTENT_REVIEW=0：仍有共识问题，按降级策略继续编译（见报告）"
-      elif [[ "$CONTENT_REVIEW_ANNOTATE" == "1" ]]; then
-        set +e
-        "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" \
-            --out "$V/notes.annotated.tex" --state "$REVIEW_STATE"
-        ANN_RC=$?
-        set -e
-        if [[ "$ANN_RC" == "0" && -f "$V/notes.annotated.tex" ]]; then
-          TEX_TO_COMPILE="$V/notes.annotated.tex"
-          REVIEW_STATE="annotated"
-          echo "  ⚠️ 讲义仍有待确认疑点：已在临时副本标红（红色下划线 + ?N）并继续编译 PDF；原 notes.tex 保持干净未改动"
-          echo "  内容校验状态：$REVIEW_STATE（报告 $V/content_review.json）"
-        else
-          "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --clear >/dev/null 2>&1 || true
-          echo "  ⚠️ 标红副本生成失败或无条目，回退编译干净版 notes.tex" >&2
-        fi
-      else
-        echo "❌ 讲义仍有共识通过的可重写问题：本次不编译新 PDF（旧 PDF 原样保留）" >&2
-        echo "   复核入口：$V/content_review.json / content_review.md（含每次尝试的定位与依据）" >&2
-        exit 1
-      fi
+      echo "内容校验暂停：仍有共识问题，不编译新 PDF，保留旧 PDF。请重试或手动选择标红编译。" >&2
+      exit 1
       ;;
     patch_failed)
-      if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
-        echo "  ⚠️ CONTENT_REVIEW=0：局部纠错自身失败，仍继续编译"
-      else
-        echo "❌ 局部纠错未能完成：无法确认本稿可编译（旧 PDF 原样保留）" >&2
-        echo "   排查：$V/logs/content_patch.log；报告 $V/content_review.json" >&2
-        exit 1
-      fi
+      echo "内容校验暂停：纠错或复查未完成（$REVIEW_STATE），不覆盖旧 PDF。" >&2
+      exit 1
       ;;
     failed)
       if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
@@ -856,16 +835,8 @@ if ! skip 9; then
       fi
       ;;
     unverified_after_patch)
-      # 补丁复查没跑完（端点不可用/离线）：改动是否改对了无法确认 → 默认不覆盖旧
-      # PDF。注意**不**用备份把 notes.tex 复制回去：提交补丁只由 Python 在复查
-      # 通过后原子完成，这里没有「回滚」动作可做，正式 TeX 本来就没变。
-      if [[ "${CONTENT_REVIEW:-1}" == "0" ]]; then
-        echo "  ⚠️ CONTENT_REVIEW=0：补丁复查未完成，按降级策略继续编译（见报告）"
-      else
-        echo "❌ 局部纠错后无法复查（状态 $REVIEW_STATE）：不覆盖旧 PDF（原样保留）" >&2
-        echo "   复核入口：$V/content_review.json（含改动范围与复查范围）" >&2
-        exit 1
-      fi
+      echo "内容校验暂停：纠错或复查未完成（$REVIEW_STATE），不覆盖旧 PDF。" >&2
+      exit 1
       ;;
     unverified|unavailable)
       # 首次评审未完成（离线/端点不可用）：报告存在且如实标注，按既有「宽松」
@@ -879,27 +850,12 @@ fi
 TEX_TO_COMPILE="${TEX_TO_COMPILE:-$V/notes.tex}"
 if ! skip 8; then
   say "7/7 TeX to PDF（本地编译）"
-  if [[ "$TEX_TO_COMPILE" != "$V/notes.tex" ]]; then
-    if ! "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$TEX_TO_COMPILE" \
-        --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1; then
-      echo "  ⚠️ 带红标副本编译失败，清理红标并回退编译干净版 notes.tex" >&2
-      tail -n 8 "$V/logs/tex_to_pdf.log" >&2 || true
-      "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --clear >/dev/null 2>&1 || true
-      "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$V/notes.tex" \
-          --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {
-            echo "⚠️ PDF 编译失败；详见 $V/logs/tex_to_pdf.log" >&2
-            tail -n 12 "$V/logs/tex_to_pdf.log" >&2
-            exit 1
-          }
-    fi
-  else
-    "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$V/notes.tex" \
-        --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {
-          echo "⚠️ PDF 编译失败；详见 $V/logs/tex_to_pdf.log" >&2
-          tail -n 12 "$V/logs/tex_to_pdf.log" >&2
-          exit 1
-        }
-  fi
+  "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$TEX_TO_COMPILE" \
+      --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {
+        echo "⚠️ PDF 编译失败；详见 $V/logs/tex_to_pdf.log" >&2
+        tail -n 12 "$V/logs/tex_to_pdf.log" >&2
+        exit 1
+      }
   tail -5 "$V/logs/tex_to_pdf.log"
 fi
 

@@ -454,7 +454,9 @@ class LocalPatchLoopTest(RunShBase):
         self.assertEqual(scope["kind"], "changed_regions")
         self.assertLess(scope["covered_lines"], scope["lecture_lines"])
         if self.cache:
-            self.assertTrue((self.work / "build" / "notes.pdf").is_file())
+            pdfs = list((self.work / "build").glob("????-??-??.pdf"))
+            self.assertEqual(len(pdfs), 1)
+            self.assertTrue(pdfs[0].read_bytes().startswith(b"%PDF-"))
         # ④ 暂存文件已清理
         self.assertFalse((self.work / "notes.patch.tex").exists())
         self.assertFalse((self.work / "notes.patch.json").exists())
@@ -501,8 +503,8 @@ class LocalPatchLoopTest(RunShBase):
         self.assertTrue(rep["confirmed_errors"][0]["evidence"]["src"])
         self.assertTrue((self.work / "content_review.md").is_file())
 
-    def test_persistent_error_annotates_and_compiles_by_default(self):
-        """默认（CONTENT_REVIEW_ANNOTATE=1）：仍有疑点时在临时副本标红并继续生成 PDF，正式 notes.tex 零改动。"""
+    def test_persistent_error_pauses_until_manual_annotation(self):
+        """默认暂停；仅明确选择后才标红并编译。"""
         MockWriter.mode = "always_bad"
         try:
             self.write_notes(BAD_BODY)
@@ -510,6 +512,11 @@ class LocalPatchLoopTest(RunShBase):
             res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7")
         finally:
             MockWriter.mode = "fix"
+        out = res.stdout + res.stderr
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.work / "notes.annotated.tex").exists())
+        self.assertEqual(len(self.report()["repair_rounds"]), 3)
+        res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7,9", env=self.env(L2T_IGNORE_REVIEW="1"))
         out = res.stdout + res.stderr
         self.assertEqual(res.returncode, 0, out[-4000:])
         self.assertIn("内容校验状态：annotated", out, out[-4000:])
@@ -553,7 +560,7 @@ class PostPatchUnavailableTest(RunShBase):
         self.assertEqual((self.work / "notes.tex").read_bytes(), before)
         self.assertFalse((self.work / "notes.patch.tex").exists())
 
-    def test_content_review_0_allows_compiling_after_unavailable_patch(self):
+    def test_content_review_0_blocks_compiling_after_unavailable_patch(self):
         self.write_notes(BAD_BODY)
         MockWriter.down_after_rewrite = True
         try:
@@ -563,19 +570,19 @@ class PostPatchUnavailableTest(RunShBase):
         finally:
             MockWriter.down_after_rewrite = False
         out = res.stdout + res.stderr
-        self.assertEqual(res.returncode, 0, out[-4000:])
+        self.assertNotEqual(res.returncode, 0, out[-4000:])
         self.assertIn("unverified_after_patch", out, out[-4000:])
-        self.assertIn("CONTENT_REVIEW=0", out)
+        self.assertIn("内容校验暂停", out)
 
 
 class DegradeTest(RunShBase):
-    def test_content_review_0_warns_but_compiles(self):
+    def test_content_review_0_blocks_known_errors(self):
         self.write_notes(BAD_BODY)
         res = self.run_sh("--TEXapi", env=self.env(CONTENT_REVIEW="0",
                                                    CONTENT_REWRITE="0"))
         out = res.stdout + res.stderr
-        self.assertEqual(res.returncode, 0, out[-3000:])
-        self.assertIn("CONTENT_REVIEW=0", out)
+        self.assertNotEqual(res.returncode, 0, out[-3000:])
+        self.assertIn("内容校验暂停", out)
         self.assertEqual(self.report()["status"], "errors")
 
     def test_content_rewrite_0_reports_only(self):

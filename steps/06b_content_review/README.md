@@ -294,7 +294,7 @@ review_status_word() { review_query --status-word;  }    # pass/errors/…
 
 | 环境变量 | 作用 |
 |---|---|
-| `CONTENT_REVIEW=0` | 照常检查出报告，但**不阻断**编译（退出码 3） |
+| `CONTENT_REVIEW=0` | 初评程序故障时允许降级，已确认的问题仍阻断编译 |
 | `CONTENT_REWRITE=0` / `CONTENT_PATCH=0` | 只报告，不自动改稿（`errors_no_rewrite`） |
 | `CONTENT_REVIEW_NO_MODEL=1` | 离线，只出报告（`not_reviewed`） |
 | `CONTENT_REVIEW_WORKFLOW` / `_RUNS` / `_AGGREGATE` | 覆盖工作流/轮数/聚合（进配置指纹） |
@@ -307,10 +307,7 @@ review_status_word() { review_query --status-word;  }    # pass/errors/…
 `--api-key` 仍保留给直接调 CLI 的场景。配置指纹只存端点 URL 的哈希，
 **从不保存 URL 本体或密钥**。
 
-默认行为：**有共识问题就阻断**，并且只对错误所在的最小单元**打一次局部补丁**
-（不重写全文）；补丁后的复查若没跑完（端点又挂了 / 只出报告没评审），默认
-**不覆盖旧 PDF**，且 `notes.tex` 保持补丁前那一版（补丁从未提交）—— 只有
-`CONTENT_REVIEW=0` 才允许带着未复查的稿子继续编译。
+流水线使用 `--auto-repair`，每次任务最多纠错三轮。前两轮局部纠错，格式错误时反馈原因重试。第三轮尝试重写完整例题或小节。每次有效改动先在暂存稿复审，通过才替换正式稿。三轮后仍有共识问题就暂停，保留旧 PDF。用户手动选择忽略后才编译标红副本，自动上传沿用现有规则。
 
 `run.sh` 只认状态词，补丁分支的映射：
 
@@ -319,7 +316,7 @@ review_status_word() { review_query --status-word;  }    # pass/errors/…
 | `0` | `pass` | `patched` | 继续编译新 PDF |
 | `1`/`3` | `errors` | `errors_after_patch` | 阻断，保留旧 PDF |
 | `5` | 上轮 `errors` | `patch_refused` | 阻断，保留旧 PDF（正式 TeX 一字节未动） |
-| `6` | `unavailable`/`partial` | `unverified_after_patch` | 阻断，保留旧 PDF（可被 `CONTENT_REVIEW=0` 降级放行） |
+| `6` | `unavailable`/`partial` | `unverified_after_patch` | 阻断，保留旧 PDF |
 | `4`/`2` | — | `patch_failed` | 阻断，保留旧 PDF（排查 `logs/content_patch.log`） |
 
 补丁过程的详细输出在 `<workdir>/logs/content_patch.log`；暂存文件

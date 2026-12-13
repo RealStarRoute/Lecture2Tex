@@ -415,6 +415,9 @@ def annotate_lecture(
 
     raw_bytes = notes_path.read_bytes()
     notes_sha = _sha256_bytes(raw_bytes)
+    if state == "manual" and (report.get("status") != "errors"
+                              or (report.get("notes") or {}).get("sha256") != notes_sha):
+        raise ValueError("校验报告已过期，请重新校验")
     tex_text = raw_bytes.decode("utf-8", errors="replace")
 
     begin_match = re.search(r"\\begin\{document\}", tex_text)
@@ -541,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         print("  ℹ️ 无未消解 confirmed_errors，跳过标红")
+        if args.state == "manual":
+            return 1
     return 0
 
 

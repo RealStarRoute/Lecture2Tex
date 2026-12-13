@@ -36,8 +36,8 @@ from pathlib import Path
 
 import proofgrader_lite as PGL
 
-#: 一个补丁最多覆盖多少行（公式环境整块可能偏长，段落一般远小于此）。
-MAX_PATCH_LINES = 24
+#: 一个补丁最多覆盖多少行（含多步推导/证明环境，段落一般远小于此）。
+MAX_PATCH_LINES = 40
 #: 每侧附带多少行只读上下文（同节、不进替换范围）。
 CONTEXT_LINES = 8
 #: 一次最多打几个补丁；``None`` 表示不截断（由逐区校验与局部复查兜底）。
@@ -232,22 +232,44 @@ def _math_symbols(text: str) -> set[str]:
     return {m for m in _MATH_SYM_RE.findall(cleaned) if m not in _MATH_STOP}
 
 
+_LOGICAL_ENV_RE = re.compile(
+    r"\\begin\{(proof|example|solution|theorem|lemma|proposition|corollary)\*?\}"
+)
+_LOGICAL_ENV_END_RE = re.compile(
+    r"\\end\{(proof|example|solution|theorem|lemma|proposition|corollary)\*?\}"
+)
+
+
+def _enclosing_logical_env(scan: dict, line: int) -> tuple[str, int, int] | None:
+    """若 ``line`` 位于同一个 proof/example/theorem 等逻辑环境内，返回 (env_name, start, end)。"""
+    lines = scan["lines"]
+    stack: list[tuple[str, int]] = []
+    for idx, text in enumerate(lines, 1):
+        m_open = _LOGICAL_ENV_RE.search(text)
+        if m_open:
+            stack.append((m_open.group(1), idx))
+        m_close = _LOGICAL_ENV_END_RE.search(text)
+        if m_close and stack:
+            env_name, start_ln = stack.pop()
+            if start_ln <= line <= idx:
+                return (env_name, start_ln, idx)
+    return None
+
+
 def _should_cascade_merge(scan: dict, last: dict, cand: dict, *,
                           max_lines: int, max_gap: int = 3) -> bool:
-    """判断相邻候选区是否应合并为同一推导链补丁（防止级联错误各自孤立修补而冲突）。
+    """判断相邻候选区是否应合并为同一逻辑单元/推导链补丁（防止级联错误各自孤立修补而冲突）。
 
-    保守条件：
+    合并条件：
     1. 重叠区间一律合并；
-    2. 非重叠但同主节、中间无节标题、合并后不超 ``max_lines``，且满足：
-       - 紧邻无间隔（``cand["start"] <= last["end"] + 1``），或
-       - 间距 ``<= max_gap``、至少一侧为行间公式块（``display``），且后段显式承接上式
-         （如「由此/从而/因此/代入…」）或两段共享数学符号（避免把互不相干的相邻公式硬合并）。
+    2. 同主节、中间无节标题、合并后不超 ``max_lines``，且满足以下任一：
+       - 位于同一个 ``proof``/``example``/``theorem`` 等逻辑环境内（即使行号相隔较远，如同一道积分例题多步推导）；
+       - 紧邻无间隔（``cand["start"] <= last["end"] + 1``）；
+       - 间距 ``<= max_gap``、至少一侧为行间公式块（``display``），且后段显式承接上式或共享数学符号；
+       - 同一小节内间距 ``<= 18``、两段均含数学公式且共享数学符号（同一道无环境包裹的例题推导链）。
     """
     if cand["start"] <= last["end"]:
         return True
-    gap = cand["start"] - last["end"] - 1
-    if gap > max_gap:
-        return False
     combined_end = max(last["end"], cand["end"])
     if combined_end - last["start"] + 1 > max_lines:
         return False
@@ -255,15 +277,24 @@ def _should_cascade_merge(scan: dict, last: dict, cand: dict, *,
         return False
     if any(last["end"] < h["line"] < cand["start"] for h in scan["headings"]):
         return False
+    # 同一逻辑环境（如同一 proof/example/theorem）内多个错误强制同组修补与验收
+    env_prev = _enclosing_logical_env(scan, last["end"])
+    env_next = _enclosing_logical_env(scan, cand["start"])
+    if env_prev is not None and env_prev == env_next:
+        return True
+    gap = cand["start"] - last["end"] - 1
     if gap == 0:
         return True
-    if not (last.get("has_display", False) or cand.get("has_display", False)):
-        return False
     t_prev = "\n".join(scan["lines"][last["start"] - 1:last["end"]])
     t_next = "\n".join(scan["lines"][cand["start"] - 1:cand["end"]])
-    if _CASCADE_CONNECTOR_RE.search(t_next):
+    shared_syms = _math_symbols(t_prev) & _math_symbols(t_next)
+    if gap <= max_gap and (last.get("has_display", False) or cand.get("has_display", False)):
+        if _CASCADE_CONNECTOR_RE.search(t_next) or shared_syms:
+            return True
+    # 同一小节内共享多个数学符号的多步推导（如无 \begin{example} 包裹的例题）
+    if gap <= 18 and len(shared_syms) >= 2 and (last.get("has_display", False) and cand.get("has_display", False)):
         return True
-    return bool(_math_symbols(t_prev) & _math_symbols(t_next))
+    return False
 
 
 def plan_ranges(scan: dict, errors: list[dict], *,
@@ -473,6 +504,8 @@ def build_messages(cand: dict, errors: list[dict], *,
             errs.append("   理由：%s" % _ws(e["reason"])[:300])
         if e.get("check"):
             errs.append("   复核方法：%s" % _ws(e["check"])[:300])
+        if e.get("suggested_fix"):
+            errs.append("   建议修正：%s" % _ws(e["suggested_fix"])[:320])
     parts = [
         "【位置】原文件第 %d–%d 行（节：%s；单元类型：%s）"
         % (cand["start"], cand["end"], cand.get("section") or "（无标题）", cand["kind"]),
@@ -524,6 +557,86 @@ def build_messages(cand: dict, errors: list[dict], *,
 # ═══════════════════════════════════════════════════════════════════════
 # 三、校验
 # ═══════════════════════════════════════════════════════════════════════
+
+def rewrite_ranges(scan: dict, errors: list[dict]) -> dict:
+    """在同一节内重写完整例题（含题后解答），没有例题时取当前小节正文。"""
+    lines = scan["lines"]
+    lo, hi = _clamp_body(scan, 1, len(lines))
+    headings = {h["line"] for h in scan["headings"]}
+    headings.update(i for i, s in enumerate(lines, 1)
+                    if re.match(r"^\s*\\(?:paragraph|subparagraph)\*?\{", s))
+    examples = {i for i, s in enumerate(lines, 1)
+                if re.match(r"^\s*\\begin\{example\*?\}", s)}
+    groups, refused = {}, []
+    for idx, err in enumerate(errors):
+        line = _as_int(err.get("tex_line"))
+        if not line or not lo <= line <= hi or line in headings:
+            refused.append({"error_index": idx, "reason": "无法安全定位例题或小节"})
+            continue
+        start = max([lo] + [h + 1 for h in headings if h < line])
+        end = min([hi] + [h - 1 for h in headings if h > line])
+        prev = [i for i in examples if start <= i <= line]
+        if prev:
+            start = max(prev)
+        end = min([end] + [i - 1 for i in examples if i > line])
+        while start < line and not lines[start-1].strip():
+            start += 1
+        while end > line and not lines[end-1].strip():
+            end -= 1
+        quote = "\n".join(lines[start-1:end])
+        if (end - start >= 160 or len(quote) > 10000 or _split_multi_unit(scan, start, end)
+                or (not prev and not headings) or _balanced(quote)):
+            refused.append({"error_index": idx, "reason": "完整重写范围过大或结构不完整"})
+            continue
+        cand = groups.setdefault((start, end), dict(start=start, end=end, quote=quote,
+            kind="example" if prev else "subsection", errors=[], error_lines=[],
+            **_context(scan, start, end)))
+        cand["errors"].append(idx)
+        cand["error_lines"].append(line)
+    return {"candidates": list(groups.values()), "refused": refused}
+
+
+_ANCHORS = re.compile(r"\\(?:tsmarkcopy|tsmark|hypertarget|label|includegraphics\*?(?:\[[^\]]*\])?)\{[^{}]*\}|\\(?:begin|end)\{example\*?\}")
+
+
+def rewrite_messages(cand, errors, **context):
+    user = build_messages(cand, errors, **context)[1]["content"].split("【输出】")[0]
+    anchors = _ANCHORS.findall(cand["quote"])
+    if anchors:
+        user += ("\n【必须逐一保留的 LaTeX 标记，顺序及出现次数不可变化】\n"
+                 + "\n".join(f"{i}. {s}" for i, s in enumerate(anchors, 1))
+                 + "\n每个时间戳后面仍要用花括号包住对应的新正文。")
+    user += "\n验算最终答案，积分题请对结果求导核对。输出示例格式：\n<<<TEX\n完整正文\n>>>END"
+    return [{"role": "system", "content":
+             "你是数学讲义校订者。前两轮局部纠错均失败，请重新推导并重写完整例题或小节，"
+             "同时修正依赖错误的中间步骤和最终答案。保留题意、其他知识点、环境、标签、图片及时间戳。"
+             "只输出待改区域的完整 LaTeX，首尾分别独占一行 <<<TEX 和 >>>END，"
+             "禁止行号前缀、Markdown、解释、节标题、导言区或抄入只读上下文。"},
+            {"role": "user", "content": user}]
+
+
+def parse_rewrite(cand, raw):
+    lines = raw.strip().splitlines()
+    if len(lines) < 3 or lines[0] != "<<<TEX" or lines[-1] != ">>>END" or (
+            lines.count("<<<TEX") != 1 or lines.count(">>>END") != 1):
+        raise PatchError("重写结果缺少唯一的完整 TeX 定界块")
+    replacement = "\n".join(lines[1:-1])
+    def anchors(text):
+        # 多个相邻讲解句可以重组成一句，但每个不同的时间定位都必须保留。
+        ordered = []
+        for token in _ANCHORS.findall(text):
+            if token.startswith(r"\tsmark") and ordered and token == ordered[-1]:
+                continue
+            ordered.append(token)
+        return ordered
+    if anchors(cand["quote"]) != anchors(replacement):
+        raise PatchError("重写改变了时间戳、引用、图片或例题边界")
+    if _ws(replacement) == _ws(cand["quote"]) or len(replacement) < len(cand["quote"]) // 3:
+        raise PatchError("重写未修改原文或丢失过多正文")
+    return dict(start_line=cand["start"], end_line=cand["end"], quote=cand["quote"],
+                replacement=replacement, why="完整例题或小节重写")
+
+
 def _balanced(text: str) -> list[str]:
     """括号 / 环境 / 数学定界符自平衡检查；返回问题列表（空 = 通过）。"""
     why = []
@@ -685,7 +798,8 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
             raise PatchError("replacement 里带了提示词行号前缀（模型在回抄输入）")
     low = replacement
     for token in _FORBIDDEN:
-        if token in low:
+        # 完整命令名边界匹配，避免把合法插图 \includegraphics 误杀成越权 \include
+        if re.search(re.escape(token) + r"(?![A-Za-z])", low):
             raise PatchError("replacement 含越权改动标记 %s" % token)
     if len(replacement) > MAX_GROWTH * len(original) + 400:
         raise PatchError("replacement 长度异常（%d 字符，原文 %d）"
@@ -725,9 +839,10 @@ def _parse_delimited_patch(text: str) -> dict:
     """严格解析零转义定界块协议；任一结构异常直接抛 PatchError（不回退 JSON）。"""
     raw = text.replace("\r\n", "\n")
     lines = raw.split("\n")
-    q_idxs = [i for i, ln in enumerate(lines) if ln == "<<<QUOTE"]
-    sep_idxs = [i for i, ln in enumerate(lines) if ln == "==="]
-    end_idxs = [i for i, ln in enumerate(lines) if ln == ">>>END"]
+    # 仅对定界符行容忍首尾空白；正文内容 lines[qi+1:si] / lines[si+1:ei] 严格原样保留
+    q_idxs = [i for i, ln in enumerate(lines) if ln.strip() == "<<<QUOTE"]
+    sep_idxs = [i for i, ln in enumerate(lines) if ln.strip() == "==="]
+    end_idxs = [i for i, ln in enumerate(lines) if ln.strip() == ">>>END"]
     if len(q_idxs) != 1 or len(sep_idxs) != 1 or len(end_idxs) != 1:
         raise PatchError(
             "定界块格式非法（要求 <<<QUOTE / === / >>>END 各独占一行且仅出现一次；"

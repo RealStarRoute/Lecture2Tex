@@ -31,7 +31,7 @@ JUDGE_SYSTEM = r"""你是一位严谨的数学讲义审稿人。你会读到一�
 如果参考解答与讲义写法不同但都正确，**不算问题**。不要臆造一个「标准答案」去要求讲义。
 
 只输出一个 JSON 对象，不要 markdown 围栏，不要任何解释文字：
-{"score": 0到7的整数, "findings": [{"line": 12, "quote": "...", "category": "formula_error", "reason": "...", "check": "...", "confidence": "high", "evidence": {"src": "", "t": null}}], "summary": "一句话结论"}
+{"score": 0到7的整数, "findings": [{"line": 12, "quote": "...", "category": "formula_error", "reason": "...", "check": "...", "suggested_fix": "正确公式或缺失条件的简短写法（选填）", "confidence": "high", "evidence": {"src": "", "t": null}}], "summary": "一句话结论"}
 
 score 只表示整体印象：7 = 这段推导找不到可确认的问题；4 = 有小瑕疵但主线成立；0 = 核心结论是错的。score 不参与判定，判定只看 findings。"""
 
@@ -165,7 +165,7 @@ FOCUS_SYSTEM = """你是一位严谨的数学讲义审稿人，现在做一次**
    只要存在合理的物理解释或数学等价变形使原文成立，一律 `reject`——**宁可漏过，绝不把对的改成错的**。
 
 只输出一个 JSON 对象，不要 markdown 围栏，不要解释文字：
-{"judgements": [{"id": 1, "verdict": "uphold", "line": 22, "quote": "...", "category": "formula_error", "reason": "...", "check": "..."}, {"id": 2, "verdict": "reject", "why": "..."}], "summary": "一句话结论"}"""
+{"judgements": [{"id": 1, "verdict": "uphold", "line": 22, "quote": "...", "category": "formula_error", "reason": "...", "check": "...", "suggested_fix": "正确公式或缺失条件的简短写法（选填）"}, {"id": 2, "verdict": "reject", "why": "..."}], "summary": "一句话结论"}"""
 
 FOCUS_DEFEND_SYSTEM = """你是一位严谨的理工科课程讲义作者辩护人。
 
