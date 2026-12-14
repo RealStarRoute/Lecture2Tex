@@ -6,6 +6,8 @@ import io
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 from pathlib import Path
 import sys
 
@@ -44,6 +46,31 @@ def _fuse() -> dict:
 
 
 class FuseInputTest(unittest.TestCase):
+    def test_gateway_rejection_stops_plan_and_writing(self):
+        for options in ([], ["--no-plan"]):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "fuse.json").write_text(json.dumps(_fuse()))
+                out = root / "notes.tex"
+                out.write_text("previous")
+                denial = HTTPError("https://example.invalid", 401, "Unauthorized", {}, None)
+                with patch.object(J, "gateway_open", side_effect=denial) as gateway, \
+                        patch.object(J, "gateway_for", return_value="https://example.invalid"):
+                    self.assertNotEqual(J.main([td, "--api", "https://example.invalid/api/model/v1", *options]), 0)
+                self.assertEqual(gateway.call_count, 1)
+                self.assertEqual(out.read_text(), "previous")
+                self.assertIn("401", (root / ".writing-incomplete").read_text(encoding="utf8"))
+
+    def test_empty_response_cannot_publish_transcript(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "fuse.json").write_text(json.dumps(_fuse()))
+            with patch.object(J, "chat", return_value=("", {})):
+                self.assertNotEqual(J.main([td, "--no-plan"]), 0)
+            self.assertFalse((root / "notes.tex").exists())
+            preview = json.loads((root / "notes.preview.json").read_text(encoding="utf-8"))
+            self.assertEqual(preview["sections_done"], 0)
+
     def test_missing_formula_is_repaired(self):
         seg = {"lines": [{"text": "D_f=X", "is_latex": True}]}
         txt, n = J.repair_missing_formulas(seg, "这里没有公式")

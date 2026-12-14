@@ -18,8 +18,8 @@ LLM 只负责写正文（定义/定理环境、公式整理、口语删减、层
 ============
 - ``--no-llm``：完全跳过 API，用 build_tex_boards.build_document_fuse()
   做确定性构建（同样带时间戳宏），适合离线验收 / 对照。
-- 单节 API 异常、超时或返回空：该节自动退回确定性构建，不静默缺节；
-  日志里会标出来，最终 notes.tex 始终完整。
+- 单节 API 异常、超时或返回空：保留成功章节供续写，停止发布。
+  网关鉴权失败后停止发起新的模型请求。
 - 公式漏写：默认从板书补录（``--no-repair-formulas`` 可关）。
 
 API
@@ -1843,6 +1843,26 @@ def main(argv=None) -> int:
 
     fuse_doc = None
     tier1_doc = None
+    import threading as _threading
+    auth_failed = _threading.Event()
+    pending = d / ".writing-incomplete"
+
+    def write_chat(*args, **kwargs):
+        if auth_failed.is_set():
+            raise RuntimeError("模型鉴权失败，停止后续请求")
+        try:
+            return chat(*args, **kwargs)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                auth_failed.set()
+            raise
+
+    def stop_for_auth():
+        reason = "模型鉴权失败（401/403），未发布。请检查网关连接并重试。"
+        pending.write_text(reason, encoding="utf8")
+        print(reason, file=sys.stderr, flush=True)
+        return 1
+
     _lecture_title = None          # 通读分节时模型从板书上认出的本讲标题
     if args.tier1:
         tier1_path = Path(args.tier1)
@@ -1864,12 +1884,14 @@ def main(argv=None) -> int:
                     plan_budget = 32768 if os.environ.get("TIER2_REASONING_EFFORT") else 8192
                     plan_budget = int(os.environ.get("TIER2_PLAN_MAX_TOKENS", plan_budget))
                     def plan_request():
-                        txt, _u = chat(args.api, _pm, system, user, max_tokens=plan_budget,
+                        txt, _u = write_chat(args.api, _pm, system, user, max_tokens=plan_budget,
                                        temperature=0.0, api_key=_api_key)
                         return txt, [], False
                     return _checkpoint(d / "llm_raw" / "plans",
                                        [args.api, _pm, system, user, plan_budget], plan_request)[0]
                 _new, _audit = replan_sections(fuse_doc, _plan_chat)
+                if auth_failed.is_set():
+                    return stop_for_auth()
                 (d / "plan.json").write_text(
                     json.dumps(_audit, ensure_ascii=False, indent=2), encoding="utf-8")
                 if _new is not fuse_doc:
@@ -2003,7 +2025,7 @@ def main(argv=None) -> int:
         if os.environ.get("TIER2_REASONING_EFFORT"):
             section_budget *= 2
         try:
-            txt, usage = chat(args.api, args.model, system, prompt,
+            txt, usage = write_chat(args.api, args.model, system, prompt,
                               max_tokens=section_budget,
                               temperature=args.temperature,
                               api_key=_api_key)
@@ -2060,7 +2082,7 @@ def main(argv=None) -> int:
                         "保持原内容与公式完整，直接输出修复后的本节 LaTeX 正文：\n\n"
                         + before_repair
                     )
-                    repaired_raw, _ = chat(
+                    repaired_raw, _ = write_chat(
                         args.api, args.model, fix_sys, fix_usr,
                         max_tokens=section_budget, temperature=0.0,
                         api_key=_api_key)
@@ -2090,7 +2112,6 @@ def main(argv=None) -> int:
     print("写稿   : %d 节，%d 路并发，模型 %s" % (len(segs), workers, args.model),
           flush=True)
     # 渐进式实时预览：写稿前先落盘大纲骨架，每写完一节原子更新 notes.preview.json 供 WebUI 边写边看
-    import threading as _threading
     _preview_lock = _threading.Lock()
     _preview_path = d / "notes.preview.json"
     _preview_sections = [
@@ -2123,7 +2144,6 @@ def main(argv=None) -> int:
             pass
 
     _flush_preview()
-    pending = d / ".writing-incomplete"
     pending.write_text("写稿尚未完成", encoding="utf8")
 
     def _write_one_with_preview(pair: tuple[int, dict]) -> tuple[str, list[str], bool]:
@@ -2159,6 +2179,8 @@ def main(argv=None) -> int:
             empty_segs.append(seg["label"])
         bodies.append((seg, txt))
 
+    if auth_failed.is_set():
+        return stop_for_auth()
     if empty_segs:
         reason = "写稿或排版失败，未发布。请重试失败章节：" + ", ".join(map(str, empty_segs))
         pending.write_text(reason, encoding="utf8")
