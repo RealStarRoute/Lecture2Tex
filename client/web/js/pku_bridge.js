@@ -1220,6 +1220,7 @@
     }
 
     const preparing = new Map();
+    let generationReady = false;
 
     function renderGenCard(title, sub, lec, localCid, playUrl = '', video = null) {
       const remote = video?.cloud_lecture;
@@ -1257,11 +1258,11 @@
         </div>
         <div class="l2t-lec-btns">
           ${video && (remote?.needs_replacement || lec.writing_failed && !remote)
-            ? `<button type="button" class="l2t-btn primary" data-reuse-video="${lec.has_video ? '1' : '0'}"
+            ? `<button type="button" class="l2t-btn primary" data-reuse-video="${video.reuse_video ? '1' : '0'}"
                 data-gen-vid="${esc(video.video_id)}" data-gen-title="${esc(video.title)}"
                 data-gen-date="${esc(video.date)}" data-gen-teacher="${esc(video.teacher)}"
-                data-gen-play="${esc(video.play_url)}" ${status || repairBusy ? 'disabled' : ''}>
-                ${repairBusy ? '正在重新生成…' : '重新生成问题讲义'}</button>` : ''}
+                data-gen-play="${esc(video.play_url)}" ${!generationReady || status || repairBusy ? 'disabled' : ''}>
+                ${!generationReady ? '正在载入实录…' : repairBusy ? '正在重新生成…' : '重新生成问题讲义'}</button>` : ''}
           ${needsVideo || cloudOnly || status
             ? `<button type="button" class="l2t-btn ${needsVideo ? '' : 'primary'}" data-study-read ${status ? 'disabled' : ''}>${esc(readLabel)}</button>`
             : `<a class="l2t-btn primary" href="${esc(rUrl)}">📖 联动阅读</a>`}
@@ -1430,8 +1431,8 @@
 
       const hasActive = sync.running || panelState.capturingIds.size > 0 || vids.some(v => {
         if (v.download?.status === 'downloading') return !preparing.has(v.video_id);
-        if (v.local_lecture?.has_pdf) return false;
         if (v.job && ['queued', 'running'].includes(v.job.status)) return true;
+        if (v.local_lecture?.has_pdf) return false;
         if (v.download && v.download.status === 'enqueued' && (!v.job || !['done', 'succeeded', 'error', 'failed', 'cancelled'].includes(v.job.status))) return true;
         return false;
       });
@@ -1451,7 +1452,7 @@
 
     const api = await waitPyApi(20000);
     if (!api) {
-      if (!panelState.view) {
+      if (!panelState.view || panel.querySelector('[data-gen-vid]')) {
         panel.innerHTML = `<section class="l2t-card"><div class="l2t-head"><div><h2>${esc(rawName)}</h2><p class="l2t-sub">本地客户端桥接响应较慢，请刷新重试。</p></div><div class="l2t-actions"><button type="button" class="l2t-btn primary" onclick="location.reload()">↻ 刷新页面</button></div></div></section>`;
       }
       return;
@@ -1887,12 +1888,15 @@
       const gen = e.target.closest('[data-gen-vid]');
       if (gen) {
         const vid = gen.dataset.genVid;
+        if (!generationReady || gen.disabled || panelState.capturingIds.has(vid)) return;
         if (gen.dataset.confirmRecording && !window.confirm(
           `这条实录缺少唯一标识。请核对原视频，确认使用${gen.dataset.confirmRecording}「${gen.dataset.genTitle}」生成讲义？`
         )) return;
         const playUrl = gen.dataset.genPlay;
         panelState.capturingIds.add(vid);
-        refreshPanel();
+        gen.disabled = true;
+        const label = gen.textContent;
+        gen.textContent = gen.dataset.reuseVideo === '1' ? '正在提交…' : '正在解析视频…';
         try {
           // 直接把 playVideo.action 交给隐藏 WebView2 窗口（原生跟随 302 跳转并带完整登录态，不走易被 CORS 拦的 fetch）
           const res = await api.pku_capture_stream(playUrl, {
@@ -1904,18 +1908,24 @@
             teacher: gen.dataset.genTeacher || '',
             play_url: playUrl,
           });
-          panelState.capturingIds.delete(vid);
           if (res && res.ok) showToast(res.msg || '已开始后台下载并生成讲义 PDF');
           else showToast((res && res.error) || '请先点击一次「观看原视频」');
         } catch (err) {
+          showToast('提交生成任务失败：' + err.message);
+        } finally {
           panelState.capturingIds.delete(vid);
-          showToast('解析视频流失败：' + err.message);
+          try {
+            await refreshPanel();
+          } finally {
+            gen.disabled = false;
+            gen.textContent = label;
+          }
         }
-        refreshPanel();
       }
     });
 
     // 先秒渲染本地缓存视图，再后台同步最新实录；若本地尚无该课记录再等待首次同步
+    generationReady = true;
     await refreshPanel();
     const hadVideos = (panelState.view?.videos || []).length > 0;
     const stale = (Date.now() / 1000 - (panelState.view?.updated_at || 0)) > 600;

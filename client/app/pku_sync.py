@@ -653,7 +653,9 @@ def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
         if meta.get("video_id"):
             vid = canonical_video_id(videos, meta["video_id"])
             if vid in video_keys:
-                lec["bound_video_id"] = vid
+                # 展示可单向匹配，复用视频必须与 enqueue_bound_video 的双向校验一致。
+                if meta.get("pku_course_id") == cid and links.get(lec["id"]) == [vid]:
+                    lec["bound_video_id"] = vid
                 exact.setdefault(vid, []).append(lec)
                 continue
         # 旧 row ID 可能随实录列表变动失效，优先使用课程记录里现存的本地讲次绑定。
