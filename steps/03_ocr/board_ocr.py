@@ -547,6 +547,11 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
     all_ok = True
     base_model = model
+    # 复读只对当前 OCR 运行有效。部分重跑或切换后端时不能复用旧的额外读数。
+    if not args.dry_run and not args.detect_only and outdir.name != "board_ocr_pass1":
+        cached = outdir / "math_views.json"
+        if cached.exists():
+            cached.replace(outdir / "math_views.previous.json")
     try:
         if workers == 1:
             for index, path in enumerate(paths, 1):
@@ -557,6 +562,15 @@ def main(argv: list[str] | None = None) -> int:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for ok in pool.map(process, range(1, len(paths) + 1), paths):
                     all_ok &= ok
+        if (need_model and args.ocr_backend == "local" and not args.detect_only
+                and outdir.name != "board_ocr_pass1"):
+            from math_views import reread
+            try:
+                report = reread(outdir, base_model, args.boards_json)
+                if report:
+                    print(f"[数学复读] {report['reads']} 次，{report['elapsed_s']} 秒")
+            except Exception as exc:
+                print(f"[数学复读] 回退至已有 OCR，{type(exc).__name__}")
     finally:
         if model is not None:
             model.unload()

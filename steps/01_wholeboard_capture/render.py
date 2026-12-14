@@ -816,6 +816,15 @@ def deliver(
             rows = [rows[i] for i in keep_idx]
             kept_bufs = [kept_bufs[i] for i in keep_idx]
 
+    # 分开保留原始整板与同屏局部书写；增量图仍走既有的 OCR、插图和互证入口。
+    if os.getenv("MIXED_BOARD_CAPTURE", "1") != "0":
+        from mixed_capture import video_pages
+        extras = [(row, _encode_png_fast(img)) for row, img in
+                  video_pages(video, sc, cal, rows)]
+        if extras:
+            merged = sorted(list(zip(rows, kept_bufs)) + extras, key=lambda pair: pair[0]["t_done"])
+            rows, kept_bufs = map(list, zip(*merged))
+            print(f"[同屏] 新增 {len(extras)} 个板书局部或课件页面", flush=True)
     (out / "boards").mkdir(exist_ok=True)
     for old in (out / "boards").glob("*.png"):
         old.unlink()

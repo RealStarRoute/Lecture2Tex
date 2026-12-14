@@ -305,6 +305,14 @@ def _assemble_section(section: Any, rows: list[AlignedLine], unit_map: dict[str,
         blocks.sort(key=lambda b: (b.get("t") is None, b.get("t") or 0.0,
                                    0 if b.get("kind") != "speech" else 1))
 
+    # Preserve per-source evidence even for merged blocks and union-guard repairs.
+    hints = {"ocr:" + r.line.key: r.line.teaching for r in rows if r.line.teaching}
+    for block in blocks:
+        refs = block.get("sources") or [block.get("src")]
+        evidence_by_line = {key: hints[key] for key in refs if key in hints}
+        if evidence_by_line:
+            block["teaching"] = evidence_by_line
+
     ts = [b["t"] for b in blocks if b.get("t") is not None]
     # 节跨度取**节窗口**（板级回溯窗口 / 相邻节边界），不是块的 min/max：
     # 块少时 min/max 会把跨度塌成一个点（实测 4/10 节 t_start==t_end），
@@ -537,6 +545,18 @@ def run(workdir: str | Path, video: str | None = None,
             fig_stats.update(_attach_figures(sections, bundle, pic_path, warnings))
         else:
             fig_stats["present"] = False
+        from teaching import attach_reference_crops
+        extra = attach_reference_crops(sections, bundle)
+        fig_stats["reference_crops"] = extra
+        fig_stats["figures"] += extra
+        fig_stats["placed"] += extra
+    from math_review import review
+    teaching_timeline = []
+    math_stats, math_events = review(sections, bundle, directory=board_ocr_dir,
+                                     timeline_out=teaching_timeline, allow_figures=not no_figures)
+    if math_stats.get("added_crops"):
+        for key in ("reference_crops", "figures", "placed"):
+            fig_stats[key] += math_stats["added_crops"]
     quality = {k: 0 for k in ("phrase", "unit", "interpolated", "board_only", "unknown")}
     for _, rows in aligned:
         for r in rows:
@@ -603,6 +623,7 @@ def run(workdir: str | Path, video: str | None = None,
                     "lexicon_corrections": sum("action" not in c for c in corrections)},
         "formula_format": "latex",
         "figures": fig_stats,
+        "math_review": math_stats,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     fuse = {"meta": meta, "sections": sections, "warnings": warnings}
@@ -613,6 +634,8 @@ def run(workdir: str | Path, video: str | None = None,
     audit = {
         "meta": meta,
         "inputs": bundle.source_paths,
+        "math_events": math_events,
+        "teaching_timeline": teaching_timeline,
         "asr": {"items": [x.to_dict() for x in bundle.asr_items],
                 "units": [x.to_dict() for x in bundle.asr_units]},
         "ocr": {"boards": [x.to_dict() for x in bundle.boards],

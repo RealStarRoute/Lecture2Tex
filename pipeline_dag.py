@@ -50,6 +50,7 @@ ALL_STAGES: tuple[StageSpec, ...] = (
             "steps/01_wholeboard_capture/scanner.py",
             "steps/01_wholeboard_capture/paginate.py",
             "steps/01_wholeboard_capture/render.py",
+            "steps/01_wholeboard_capture/mixed_capture.py",
             "steps/01_wholeboard_capture/detect_board.py",
             "steps/01_wholeboard_capture/weights.py",
             "eval/filter_screen_boards.py",
@@ -85,6 +86,7 @@ ALL_STAGES: tuple[StageSpec, ...] = (
             "steps/03_ocr/api_base.py",
             "steps/03_ocr/collect_board_ocr.py",
             "steps/03_ocr/arbitrate.py",
+            "steps/common/math_views.py",
         ),
     ),
     StageSpec(
@@ -92,6 +94,7 @@ ALL_STAGES: tuple[StageSpec, ...] = (
         sid="3b",
         code_files=(
             "steps/03_ocr/arbitrate.py",
+            "steps/common/math_views.py",
             "steps/03_ocr/collect_board_ocr.py",
         ),
     ),
@@ -118,6 +121,11 @@ ALL_STAGES: tuple[StageSpec, ...] = (
             "steps/05_refine/tune_ocr_asr.py",
             "steps/05_refine/figures.py",
             "steps/05_refine/ingest.py",
+            "steps/05_refine/teaching.py",
+            "steps/05_refine/math_review.py",
+            "steps/05_refine/math_speech.py",
+            "steps/common/math_views.py",
+            "steps/05_refine/figure_clock.py",
             "steps/05_refine/align.py",
             "steps/05_refine/fuse.py",
             "steps/05_refine/guard.py",
@@ -130,6 +138,7 @@ ALL_STAGES: tuple[StageSpec, ...] = (
         code_files=(
             "steps/figure_schema.py",
             "steps/06_json_to_tex/json_to_tex.py",
+            "steps/06_json_to_tex/build_tex_boards.py",
             "steps/06_json_to_tex/figure_render.py",
             "steps/06_json_to_tex/tex_preamble.py",
             "steps/06_json_to_tex/plan.py",

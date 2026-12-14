@@ -733,6 +733,23 @@ def _fuse_block_tex(b: dict, asr_mode: str = "quote",
     档1 must not go back to boards.json / board_ocr / asr.json for the same
     content.  Formulas stay raw LaTeX; speech is escaped prose.
     """
+    if b.get("reference_only"):
+        return ""
+    hints = list((b.get("teaching") or {}).values())
+    if hints and b.get("kind") not in ("speech", "figure"):
+        labels = {"emphasis_candidate": "板书与口头强调（待核）",
+                  "supplement": "补充板书", "spelling": "术语写法",
+                  "question": "课堂提问", "derivation": "补充推导"}
+        roles = {h.get("role") for h in hints}
+        label = labels.get(next(iter(roles))) if len(roles) == 1 else None
+        if all(h.get("writing") == "present_at_start" and
+               h.get("role") == "unverified" for h in hints):
+            label = "画面起始已有，归属待核"
+        if label:
+            plain = dict(b)
+            plain.pop("teaching")
+            body = _fuse_block_tex(plain, asr_mode, verify_formulas)
+            return (r"\par\noindent\textbf{" + label + r"}\par " + body) if body else ""
     kind = str(b.get("kind") or "text")
     text = str(b.get("text") or "").strip()
     if not text:

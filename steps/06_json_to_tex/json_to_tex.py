@@ -177,6 +177,26 @@ def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
 
     def _one_line(i: int, r: dict) -> str:
         body = r["text"] if r.get("is_latex") else ocrmix_to_tex(r["text"])
+        tags = []
+        for hint in (r.get("teaching") or {}).values():
+            if hint.get("mode") == "ppt":
+                tags.append("课件")
+                continue
+            tag = {"emphasis_candidate": "新增板书且有强调语，核实强调对象后再标重点",
+                   "spelling": "术语写法，融入讲解，不单列重点",
+                   "supplement": "补充板书，保留相关推导，不自动标重点",
+                   "question": "课堂提问，区分题设和答案，不能把待判断命题当作结论",
+                   "derivation": "教师补充推导，按原顺序保留可核实步骤",
+                   "referenced": "讲解提及，书写时间未确认",
+                   "unverified": "来源待核，可能是旧字，无关内容勿写入正文"}.get(hint.get("role"))
+            if tag:
+                if hint.get("slide"):
+                    tag += "，核对关联课件"
+                if hint.get("evidence") == "mixed_delta":
+                    tag += "，局部增量可能含旧字或残缺公式，结合口述核对"
+                tags.append(tag)
+        if tags:
+            body = "〔写稿提示，勿照抄：" + "；".join(dict.fromkeys(tags)) + "〕" + body
         env = _ENV_ZH.get(str(r.get("env") or ""))
         if not env:
             return "%d. %s" % (i, body)
@@ -1437,6 +1457,11 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
     for r in seg.get("lines", []):
         if not r.get("is_latex"):
             continue
+        hints = list((r.get("teaching") or {}).values())
+        # 不把模型已略过、开镜即在且无口述印证的旧公式强制补回。
+        if hints and all(h.get("writing") == "present_at_start" and
+                         h.get("role") == "unverified" for h in hints):
+            continue
         raw = str(r.get("text") or "").strip()
         if _is_prose_block(raw) or not _is_meaningful_formula(raw):
             continue
@@ -1610,11 +1635,17 @@ def load_segments_tier1(path_or_doc):
         lines: list[dict] = []
         speech: list[dict] = []
         figures: list[dict] = []
+        verified = {}
+        for b in sec.get("blocks") or []:
+            if isinstance(b, dict) and str(b.get("src")).startswith("math:"):
+                verified.setdefault(b.get("board"), []).append(b)
         for b in sec.get("blocks") or []:
             if not isinstance(b, dict):
                 continue
             kind = b.get("kind")
             text = str(b.get("text") or "")
+            if str(b.get("src")).startswith("math:"):
+                continue
             if kind == "figure" and b.get("image"):
                 # ⑥ 插进来的图：档2 不交给模型改写（改写只会丢图/改错路径），
                 # 由代码在节末原样排出来；派生字段由 steps/figure_schema.py 统一透传。
@@ -1630,6 +1661,8 @@ def load_segments_tier1(path_or_doc):
                     for _k in ("image_clean", "image_redraw", "image_redraw_score",
                                "image_vec", "tikz", "anchor_text"):
                         fig_item[_k] = b.get(_k)
+                if b["image"] in verified:
+                    fig_item["verified_blocks"] = verified.pop(b["image"])
                 figures.append(fig_item)
                 continue
             if kind == "speech":
@@ -1640,8 +1673,9 @@ def load_segments_tier1(path_or_doc):
                        "text": text, "src": b.get("src", "")}
                 speech.append(rec)
                 asr.append(rec)
-            elif text:
+            elif text and not b.get("reference_only"):
                 lines.append({"text": text, "is_latex": kind == "formula",
+                              "teaching": b.get("teaching"),
                               "id": b.get("src", ""), "t": b.get("t"),
                               "src": b.get("src", ""),
                               # 档1 已经从板书前缀认出「定义/定理/例…」，带上它

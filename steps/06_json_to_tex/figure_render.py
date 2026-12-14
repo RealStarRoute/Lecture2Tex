@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from build_tex import ocrmix_to_tex
-from build_tex_boards import fmt_clock, fmt_span, tstamp
+from build_tex_boards import _fuse_block_tex, fmt_clock, fmt_span, tstamp
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 插图：模型在正文里留 %%FIGk%% 占位，代码换成图（没留的补在本节小结之前）
@@ -37,7 +37,12 @@ def figure_tex(g: dict, base: Path) -> str:
         cap = (cap + " " + tstamp(fmt_clock(t), "图 · %s · %s"
                                   % (fmt_span(t, t), g.get("src") or "figure"))).strip()
     head = "图 %s" % g["_n"] if g.get("_n") else "图"
-    out = ["", "\\begin{center}"]
+    out = [""]
+    # 公式由确定性排版恢复，不能让写作模型重写符号。
+    for block in g.get("verified_blocks", []):
+        if block.get("kind") == "formula":
+            out.append(_fuse_block_tex(block, verify_formulas=True))
+    out.append("\\begin{center}")
     if tikz:
         if os.environ.get("TIKZ_DISPLAY", "side_by_side").strip().lower() == "replace":
             out += ["\\resizebox{.62\\linewidth}{!}{%s}" % tikz]
