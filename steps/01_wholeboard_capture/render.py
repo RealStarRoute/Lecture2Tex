@@ -670,6 +670,7 @@ def deliver(
     out: Path,
     det=None,
     *,
+    progress=None,
     filter_screen: bool | None = None,
     screen_cls_model: str | None = None,
 ) -> list[dict]:
@@ -701,6 +702,9 @@ def deliver(
     seen_list: list[float] = []
     img_widths: list[int] = []
 
+    processed = 0
+    if progress:
+        progress(0, len(pages))
     for chunk_idxs in chunks:
         chunk_frame_ids = sorted({i for k in chunk_idxs for i in views[k]})
         frames = read_frames(video, cal, sc["t"], chunk_frame_ids)
@@ -728,8 +732,11 @@ def deliver(
 
         for k in chunk_idxs:
             p = pages[k]
+            processed += 1
             v = [i for i in views[k] if i in frames]
             if not v:
+                if progress:
+                    progress(processed, len(pages))
                 continue
             if p.get("mode") == "ppt":
                 f = frames[v[0]]
@@ -754,6 +761,8 @@ def deliver(
             png_bufs.append(_encode_png_fast(im))
             del im, valid
 
+            if progress:
+                progress(processed, len(pages))
         del frames, person
         gc.collect()
 

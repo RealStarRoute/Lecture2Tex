@@ -131,7 +131,7 @@ def erase_pip_region(img: np.ndarray, pip_box: list[int] | None,
     return out
 
 
-def calibrate(video: str, det, k: int = 16) -> dict | None:
+def calibrate(video: str, det, k: int = 16, *, progress=None) -> dict | None:
     """两阶段视频画像校准（降采样到粗扫宽 WS + 批量检测，避免 1080p 逐帧重计算）：
     1. 先判断视频是否含 PPT（纯黑板 / 左右分栏 PPT / 画中画 PiP PPT）；
     2. 对画中画 PPT 定位现场小窗矩形；
@@ -146,6 +146,8 @@ def calibrate(video: str, det, k: int = 16) -> dict | None:
         ok, f = cap.read()
         if ok:
             raw_frames.append(f)
+        if progress:
+            progress(i + 1, k)
     cap.release()
     if not raw_frames:
         raise SystemExit("校准失败：无法读取视频帧")

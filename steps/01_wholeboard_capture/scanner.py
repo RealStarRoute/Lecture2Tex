@@ -197,7 +197,7 @@ class Feat:
 
 
 def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
-                           w: int, h: int, feat, *, batch_size: int = 16) -> list[tuple[float, dict]] | None:
+                           w: int, h: int, feat, *, batch_size: int = 16, progress=None) -> list[tuple[float, dict]] | None:
     """用 ffmpeg 管道按 1/sample_s fps 预缩放到 (w, h) 解码一段视频并批量提取特征。"""
     import shutil
     import subprocess
@@ -230,6 +230,8 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
         feats = feat.process_batch(fr_buf, prev_state) if hasattr(feat, "process_batch") else [feat(f) for f in fr_buf]
         for ts_val, fv in zip(ts_buf, feats):
             out.append((ts_val, fv))
+        if progress:
+            progress(len(out))
         ts_buf.clear()
         fr_buf.clear()
 
@@ -276,7 +278,7 @@ def _resolve_batch_size(det=None) -> int:
     return 4
 
 
-def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=None) -> dict:
+def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=None, *, progress=None) -> dict:
     """分段并行解码，每 sample_s 秒取一帧算特征。返回按时间排序的数组。"""
     fps, n = cal["fps"], cal["n_frames"]
     step = max(1, int(round(sample_s * fps)))
@@ -290,7 +292,18 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
     use_ffmpeg = bool(os.environ.get("BOARDSCAN_USE_FFMPEG", "1") != "0" and cal_w > 0 and cal_h > 0)
     batch_size = _resolve_batch_size(det)
 
+    counts = [0] * workers
+    count_lock = threading.Lock()
+    if progress:
+        progress(0, n_samp)
+
     def work(k: int):
+        def report(count):
+            # 解码回退时同一段从头读，不能重复累计。
+            with count_lock:
+                counts[k] = max(counts[k], min(count, j1 - j0))
+                progress(sum(counts), n_samp)
+
         j0, j1 = bounds[k], bounds[k + 1]
         if use_ffmpeg and j1 > j0:
             t0_seg = (j0 * step) / fps
@@ -298,7 +311,7 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
             # 直接在 ffmpeg 管道内缩放到粗扫尺寸 (WS, feat.hs)，省去 4× 管道拷贝与 Python resize
             ff_rows = _ffmpeg_decode_segment(
                 video, t0_seg, t1_seg, sample_s, WS, int(feat.hs), feat,
-                batch_size=batch_size)
+                batch_size=batch_size, **({"progress": report} if progress else {}))
             if ff_rows is not None:
                 return ff_rows
         cap = cv2.VideoCapture(video)
@@ -315,6 +328,8 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
                 return
             for ts_val, fv in zip(ts_buf, feat.process_batch(fr_buf, prev_state)):
                 out.append((ts_val, fv))
+            if progress:
+                report(len(out))
             ts_buf.clear()
             fr_buf.clear()
 

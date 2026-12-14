@@ -205,6 +205,38 @@ class ReuseSkipTest(unittest.TestCase):
 
 
 class WorkerOnceTest(unittest.TestCase):
+    def test_capture_heartbeat(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "queue.db"
+            with closing(store.connect(db)) as conn:
+                jid, _ = store.create_job(conn, "alice", "/tmp/v.mp4", {"mode": "notes"})
+                job = store.claim_next(conn, "test-worker")
+                ex = worker.Execution(conn, job, "test-worker", db)
+                ex.capture_log = Path(td) / "capture.log"
+                ex.on_stage(1, "整板采集")
+                def report(points, label, age=0):
+                    data = json.dumps([time.time() - age, points, label])
+                    ex.capture_log.write_text("BOARD_PROGRESS " + data + "\n")
+                report(30, "旧任务", 60)
+                self.assertEqual(ex.capture_update(), {})
+                report(8.5, "扫描视频 · 已处理 50/100 帧")
+                with mock.patch.object(store, "LEASE_HEARTBEAT", 0.02):
+                    thread = ex.start_heartbeat()
+                    try:
+                        for _ in range(100):
+                            row = store.get_job(conn, "alice", jid)
+                            if "50/100" in row["pipeline_step"]:
+                                break
+                            time.sleep(0.02)
+                        self.assertAlmostEqual(row["progress"], 0.085)
+                        self.assertIn("50/100", row["pipeline_step"])
+                        report(8, "回退")
+                        self.assertAlmostEqual(ex.capture_update()["progress"], 0.085)
+                        ex.on_stage(3, "板级 OCR · 首轮")
+                        self.assertEqual(ex.capture_update(), {})
+                    finally:
+                        ex.stop_heartbeat(thread)
+
     def test_worker_executes_one_notes_job(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "q.sqlite3"
