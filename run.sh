@@ -785,6 +785,8 @@ elif ! skip 9; then
         tail -8 "$V/logs/content_patch.log" || true
         REVIEW_WORD="$(review_status_word 2>/dev/null || echo missing)"
         case "$REVIEW_RC:$REVIEW_WORD" in
+          0:partial|0:unavailable|0:not_reviewed)
+                            REVIEW_STATE="unverified_after_patch";;
           0:*)              REVIEW_STATE="patched";;
           1:*|3:*)          REVIEW_STATE="errors_after_patch";;
           5:*)              REVIEW_STATE="patch_refused";;

@@ -1379,5 +1379,97 @@ class DelimitedAndSubstringPatchTest(unittest.TestCase):
                 })
 
 
+class TieredPatchingTest(unittest.TestCase):
+    """验证 Tier 2 完整数学环境 target_id、Tier 3 多目标原子事务回滚及补丁预算放宽。"""
+
+    def test_tier2_math_env_extract_parse_validate_and_hash_drift(self):
+        body = (
+            "\\section{分块矩阵}\n"
+            "设 $\\beta = G^T\\alpha$，取\n"
+            "\\begin{center}\n"
+            "\\begin{array}{l}\n"
+            "D=\\begin{pmatrix} I_{n-1} & -G^{-1}\\alpha \\\\ 0 & 1\\end{pmatrix},\n"
+            "\\end{array}\n"
+            "\\end{center}\n"
+            "则乘积右上块为零。\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            scan = CR.scan_notes(wd.notes)
+            l_d = _line_of(wd.notes, "-G^{-1}")
+            errs = [_err(line=l_d, quote="-G^{-1}\\alpha")]
+            plan = LP.plan_ranges(scan, errs)
+            cand = plan["candidates"][0]
+            tier, targets = LP.extract_patch_targets(scan, cand, errs)
+            self.assertEqual(tier, "tier2_math_env")
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(targets[0]["target_id"], "T1")
+            raw_out = (
+                "TARGET_ID: T1\n"
+                "WHY: 将右上块 -G^{-1}\\alpha 修正为 -G^T\\alpha\n"
+                "<<<REPLACE\n"
+                + targets[0]["original"].replace("-G^{-1}", "-G^T")
+                + "\n>>>END"
+            )
+            parsed = LP.parse_targeted_patches(raw_out, targets)
+            val = LP.validate_targeted_patches(scan, cand, targets, parsed, tier=tier)
+            self.assertEqual(len(val), 1)
+            self.assertIn("-G^T\\alpha", val[0]["replacement"])
+            # 模拟版本哈希漂移 → 必须拒绝
+            drifted = [dict(targets[0], sha256="0" * 64)]
+            with self.assertRaises(LP.PatchError) as drift_err:
+                LP.validate_targeted_patches(scan, cand, drifted, parsed, tier=tier)
+            self.assertIn("哈希校验失败", str(drift_err.exception))
+
+    def test_tier3_atomic_joint_and_group_rollback(self):
+        body = (
+            "\\section{二次型合成}\n"
+            "\\begin{example}\n"
+            "其中 $Q_1\\sim Q_3$，$Q_2\\nsim Q_3$，且 $h(-23)=3$。\n\n"
+            "\\begin{center}\n"
+            "$B\\equiv 1 \\pmod 2$\n"
+            "\\end{center}\n\n"
+            "取 $B\\equiv -1$ 的另一个解则得到 $Q_3$。\n"
+            "\\end{example}\n"
+        )
+        with _Workdir(_notes(body)) as wd:
+            scan = CR.scan_notes(wd.notes)
+            l1 = _line_of(wd.notes, "Q_1\\sim Q_3")
+            l2 = _line_of(wd.notes, "B\\equiv -1")
+            errs = [_err(line=l1, quote="Q_1\\sim Q_3"), _err(line=l2, quote="B\\equiv -1")]
+            plan = LP.plan_ranges(scan, errs)
+            cand = plan["candidates"][0]
+            tier, targets = LP.extract_patch_targets(scan, cand, errs)
+            self.assertEqual(tier, "tier3_atomic_joint")
+            self.assertEqual(len(targets), 2)
+            raw_out = (
+                "TARGET_ID: T1\nWHY: 修正等价关系\n<<<REPLACE\n"
+                + targets[0]["original"].replace("Q_1\\sim Q_3", "Q_1\\nsim Q_3")
+                + "\n>>>END\n"
+                "TARGET_ID: T2\nWHY: 修正同余解\n<<<REPLACE\n"
+                + targets[1]["original"].replace("B\\equiv -1", "B\\equiv 1 \\pmod 4")
+                + "\n>>>END\n"
+            )
+            parsed = LP.parse_targeted_patches(raw_out, targets)
+            val = LP.validate_targeted_patches(scan, cand, targets, parsed, tier=tier, tx_group="tx:1")
+            self.assertEqual(len(val), 2)
+            # 验证中间未被修改的 center 块字节级保持原样
+            before_text, before_raw = LP.read_strict(wd.notes)
+            new_raw = LP.apply_patches(before_raw, before_text, val)
+            self.assertEqual(LP.outside_unchanged(before_raw, new_raw, val), [])
+            # 验证原子事务回滚：若 T2 复查仍有错，T1 也必须一起回滚
+            prepared = {
+                "applied": val,
+                "regions": LP.shifted_ranges(val),
+            }
+            focus = [
+                {"lines": [{"line": l1, "text": val[0]["replacement"]}]},
+                {"lines": [{"line": l2, "text": val[1]["replacement"]}]},
+            ]
+            clean, rolled = CR._partition_clean_patches(prepared, focus, [{"tex_line": l2}])
+            self.assertEqual(clean, [])
+            self.assertEqual(len(rolled), 2)
+            self.assertTrue(any("原子事务组" in r["reason"] for r in rolled))
+
+
 if __name__ == "__main__":
     unittest.main()

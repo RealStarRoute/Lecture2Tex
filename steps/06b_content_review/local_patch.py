@@ -1020,7 +1020,285 @@ def describe() -> dict:
     return {"module": "local_patch", "max_patch_lines": MAX_PATCH_LINES,
             "context_lines": CONTEXT_LINES, "max_patches": MAX_PATCHES,
             "re_review_scope": "changed_regions",
+            "tiers": ["tier1_local_quote", "tier2_math_env", "tier3_atomic_joint"],
             "immutable": ["preamble", "outside_patch_ranges", "readonly_context"]}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 分级修补协议（Tier 2：完整数学环境 target_id；Tier 3：多目标原子联合事务）
+# ═══════════════════════════════════════════════════════════════════════
+_MATH_ENV_HINT_RE = re.compile(
+    r"\\begin\{(?:center|align\*?|aligned|equation\*?|gather\*?|array|pmatrix|bmatrix|vmatrix|cases|split)\}"
+    r"|\\\[|\$\$"
+)
+_TARGET_HEADER_RE = re.compile(r"^(TARGET_ID|WHY)\s*:\s*(.*)$")
+
+
+def extract_patch_targets(scan: dict, cand: dict, errors: list[dict]) -> tuple[str, list[dict]]:
+    """从候选区精确提取每个出错点对应的完整单元，分配唯一 target_id 并计算原文 SHA-256。
+
+    返回 ``(tier, targets)``：
+    * ``tier1_local_quote``：单个非多行数学环境单元（沿用现有 <<<QUOTE 精确局部补丁）；
+    * ``tier2_math_env``：单个跨行数学环境/矩阵/align 完整单元（程序定位 + target_id 替换）；
+    * ``tier3_atomic_joint``：多个离散精确定位目标组成的原子联合补丁（全过才提交，任一失败整组回滚）。
+    """
+    import hashlib
+
+    units = scan.get("units") or []
+    cand_err_idxs = list(cand.get("errors") or [])
+    matched_spans: dict[tuple[int, int], list[int]] = {}
+    for ei in cand_err_idxs:
+        if not (0 <= ei < len(errors)):
+            continue
+        e = errors[ei]
+        ln = _as_int(e.get("tex_line"))
+        if ln is None:
+            continue
+        ln_end = _as_int(e.get("tex_line_end")) or ln
+        # 找覆盖 [ln, ln_end] 的所有完整单元（多行公式块已被 scan["units"] 聚为整块）
+        hits = [u for u in units if u["start"] <= ln_end and u["end"] >= ln]
+        if not hits:
+            u_span = (max(cand["start"], ln), min(cand["end"], ln_end))
+            matched_spans.setdefault(u_span, []).append(ei)
+        else:
+            for u in hits:
+                u_span = (int(u["start"]), int(u["end"]))
+                matched_spans.setdefault(u_span, []).append(ei)
+
+    # 若未命中任何离散单元，退回整块 cand 作为单一目标
+    if not matched_spans:
+        matched_spans[(int(cand["start"]), int(cand["end"]))] = cand_err_idxs
+
+    targets: list[dict] = []
+    for idx, ((s, e), e_idxs) in enumerate(sorted(matched_spans.items()), 1):
+        orig = "\n".join(scan["lines"][s - 1:e])
+        is_math_env = (e > s and bool(_MATH_ENV_HINT_RE.search(orig))) or (
+            bool(_MATH_ENV_HINT_RE.search(orig)) and ("\\begin{array}" in orig or "\\begin{align" in orig or "\\begin{center}" in orig)
+        )
+        targets.append({
+            "target_id": "T%d" % idx,
+            "start": s,
+            "end": e,
+            "original": orig,
+            "sha256": hashlib.sha256(orig.encode("utf-8")).hexdigest(),
+            "is_math_env": is_math_env,
+            "errors": sorted(set(e_idxs)),
+        })
+
+    if len(targets) >= 2:
+        return "tier3_atomic_joint", targets
+    if len(targets) == 1 and targets[0]["is_math_env"]:
+        return "tier2_math_env", targets
+    return "tier1_local_quote", targets
+
+
+TIERED_SYSTEM = """你是讲义的精确局部纠错助手（分级定位模式）。程序已经精确锁定待修补目标并分配唯一 TARGET_ID，你只负责输出每个需要修改目标的**修正后完整内容**，无需抄写原文引文或行号。
+
+硬性要求：
+1. 只修改存在共识数学错误的语句或公式，保留该目标内其他所有正确公式、文字与 \\tsmarkcopy{...}{...} 时间戳标记。
+2. 若目标是多行数学环境（\\begin{center}/\\adjustbox/\\begin{array}/\\begin{align}/\\begin{pmatrix} 等），必须保留完整的外层定界符与配平括号，不可截断。
+3. 严禁把「只读上下文」里的行搬进输出，严禁加入 \\documentclass/\\section 等越权命令。
+4. 若某目标与其他目标存在数学联动（如前提条件、矩阵定义与后续推导），必须保证联动一致。
+5. 严格使用如下零转义定界块格式输出（只输出定界块文本，不要在 >>>END 外添加多余解释；LaTeX 反斜杠单写如 \\alpha、\\frac）：
+
+TARGET_ID: T1
+WHY: 一句话说明修正要点
+<<<REPLACE
+（这里放入修正后的完整 T1 内容）
+>>>END
+
+（若为多目标联合修改，依次输出每个修改目标的 TARGET_ID / WHY / <<<REPLACE ... >>>END 块。）"""
+
+
+def build_tiered_messages(cand: dict, targets: list[dict], errors: list[dict], *,
+                          evidence: list[dict] | None = None,
+                          symbol_ledger: str = "",
+                          tier: str = "tier2_math_env") -> list[dict]:
+    """为 Tier 2（完整数学环境）与 Tier 3（多目标原子联合补丁）构造提示词。"""
+    parts: list[str] = []
+    mode_label = "Tier 2（完整数学环境目标替换）" if tier == "tier2_math_env" else "Tier 3（多目标原子联合修补）"
+    parts.append("【修补模式】%s" % mode_label)
+    if symbol_ledger:
+        parts.append("【前文符号与定理账本（只读，用于保持记号一致）】\n%s" % symbol_ledger)
+    if cand.get("context_before"):
+        parts.append("【前文只读上下文（严禁抄入输出）】\n" + "\n".join(
+            "L%d: %s" % (x["line"], x["text"]) for x in cand["context_before"]))
+    parts.append("【待修补目标列表（由程序精确锁定并做哈希校验）】")
+    for t in targets:
+        parts.append(
+            "=== TARGET_ID: %s (L%d–L%d, sha256=%s) ===\n%s"
+            % (t["target_id"], t["start"], t["end"], t["sha256"][:12], t["original"])
+        )
+    if cand.get("context_after"):
+        parts.append("【后文只读上下文（严禁抄入输出）】\n" + "\n".join(
+            "L%d: %s" % (x["line"], x["text"]) for x in cand["context_after"]))
+    parts.append("【本组共识错误与参考建议】")
+    for ei in cand.get("errors") or []:
+        if not (0 <= ei < len(errors)):
+            continue
+        e = errors[ei]
+        tid = next((t["target_id"] for t in targets if ei in t["errors"]), "T1")
+        line_str = "- [%s] L%s (%s): %s" % (tid, e.get("tex_line"), e.get("category"), e.get("reason") or "")
+        sfix = e.get("focus_suggested_fix") or e.get("suggested_fix") or e.get("first_review_suggested_fix") or ""
+        if sfix:
+            line_str += "\n  参考修改方向：%s" % str(sfix)[:400]
+        parts.append(line_str)
+    if evidence:
+        parts.append("【原始板书/语音纯文本证据（只读，供核实记号）】\n" + "\n".join(
+            "- [%s %s] %s" % (ev.get("kind"), ev.get("clock") or "", ev.get("text") or "")
+            for ev in evidence[:6]))
+    parts.append(
+        "请按协议输出修正后的完整目标内容（仅输出需要修改的 TARGET_ID 块，每个块以 TARGET_ID / WHY / <<<REPLACE ... >>>END 严格闭合）。"
+    )
+    return [
+        {"role": "system", "content": TIERED_SYSTEM},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]
+
+
+def parse_targeted_patches(text: str, targets: list[dict]) -> list[dict]:
+    """严格解析一个或多个 TARGET_ID / WHY / <<<REPLACE ... >>>END 定界块。"""
+    if not isinstance(text, str) or not text.strip():
+        raise PatchError("分级补丁模型返回为空")
+    raw = text.replace("\r\n", "\n").strip()
+    # 容忍最外层单个 ``` 围栏
+    if raw.startswith("```"):
+        raw_lines = raw.split("\n")
+        if len(raw_lines) >= 2 and raw_lines[-1].strip().startswith("```"):
+            raw = "\n".join(raw_lines[1:-1])
+    lines = raw.split("\n")
+    valid_ids = {t["target_id"] for t in targets}
+    blocks: list[dict] = []
+    seen_ids: set[str] = set()
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i].strip()
+        if not ln or ln.startswith("```"):
+            i += 1
+            continue
+        headers: dict[str, str] = {}
+        while i < n and lines[i].strip() != "<<<REPLACE":
+            s = lines[i].strip()
+            if s and not s.startswith("```"):
+                m = _TARGET_HEADER_RE.match(s)
+                if m:
+                    headers[m.group(1)] = m.group(2).strip()
+                elif not blocks:
+                    raise PatchError("分级补丁头部含非法行：%s" % s[:120])
+            i += 1
+        if i >= n or lines[i].strip() != "<<<REPLACE":
+            if blocks and not headers:
+                break
+            raise PatchError("分级补丁缺少 <<<REPLACE 定界行")
+        tid = (headers.get("TARGET_ID") or "").strip()
+        if tid not in valid_ids:
+            raise PatchError("分级补丁 TARGET_ID=%r 不在允许列表 %s 内" % (tid, sorted(valid_ids)))
+        if tid in seen_ids:
+            raise PatchError("分级补丁重复输出了同一个 TARGET_ID=%s" % tid)
+        seen_ids.add(tid)
+        i += 1
+        rep_start = i
+        while i < n and lines[i].strip() != ">>>END":
+            i += 1
+        if i >= n or lines[i].strip() != ">>>END":
+            raise PatchError("分级补丁 %s 缺少 >>>END 闭合行" % tid)
+        replacement = "\n".join(lines[rep_start:i])
+        if not replacement.strip():
+            raise PatchError("分级补丁 %s 的替换内容为空" % tid)
+        blocks.append({
+            "target_id": tid,
+            "why": headers.get("WHY") or "",
+            "replacement": replacement,
+        })
+        i += 1
+    if not blocks:
+        raise PatchError("未能解析出任何有效的 TARGET_ID 修补块")
+    return blocks
+
+
+def validate_targeted_patches(scan: dict, cand: dict, targets: list[dict],
+                              parsed_list: list[dict], *,
+                              tier: str = "tier2_math_env",
+                              unreviewed_ranges: list[tuple[int, int]] | None = None,
+                              tx_group: str = "") -> list[dict]:
+    """对 Tier 2 / Tier 3 补丁执行原子级校验（哈希防漂移 + 未审区保护 + 数学环境配平 + 禁止越权/抄上下文）。"""
+    import hashlib
+
+    by_id = {t["target_id"]: t for t in targets}
+    unrev = list(unreviewed_ranges or [])
+    validated: list[dict] = []
+    # 先校验每一个独立目标
+    for item in parsed_list:
+        t = by_id[item["target_id"]]
+        start, end = int(t["start"]), int(t["end"])
+        for u_s, u_e in unrev:
+            if start <= u_e and end >= u_s:
+                raise PatchError(
+                    "目标 %s (L%d–L%d) 触及或跨越未完成审稿区域（L%d–L%d），禁止修改"
+                    % (t["target_id"], start, end, u_s, u_e)
+                )
+        cut = _split_multi_unit(scan, start, end)
+        if cut is not None:
+            raise PatchError(
+                "目标 %s (L%d–L%d) 截断了多行单元 L%d–L%d"
+                % (t["target_id"], start, end, cut["start"], cut["end"])
+            )
+        cur_orig = "\n".join(scan["lines"][start - 1:end])
+        cur_sha = hashlib.sha256(cur_orig.encode("utf-8")).hexdigest()
+        if cur_sha != t["sha256"]:
+            raise PatchError(
+                "目标 %s (L%d–L%d) 原文哈希校验失败（版本已漂移，拒绝提交）"
+                % (t["target_id"], start, end)
+            )
+        replacement = item["replacement"].rstrip("\n")
+        if replacement == cur_orig:
+            raise PatchError("目标 %s 替换内容与原文完全相同，未做实质修改" % t["target_id"])
+        _check_control_chars("replacement", replacement, cur_orig, inline_only=False)
+        for rep_line in replacement.split("\n"):
+            if _LINENO_PREFIX.match(rep_line):
+                raise PatchError("目标 %s replacement 带了行号前缀" % t["target_id"])
+        for token in _FORBIDDEN:
+            if re.search(re.escape(token) + r"(?![A-Za-z])", replacement):
+                raise PatchError("目标 %s replacement 含越权标记 %s" % (t["target_id"], token))
+        if len(replacement) > MAX_GROWTH * len(cur_orig) + 500:
+            raise PatchError(
+                "目标 %s replacement 长度异常（%d 字符，原文 %d）"
+                % (t["target_id"], len(replacement), len(cur_orig))
+            )
+        # 禁止把只读上下文搬进替换内容
+        own = {_ws(x) for x in cur_orig.split("\n")}
+        ctx = {_ws(x["text"]) for x in (cand.get("context_before") or []) + (cand.get("context_after") or [])}
+        ctx = {x for x in (ctx - own) if x and not _is_trivial_ctx_line(x)}
+        for rep_line in replacement.split("\n"):
+            if _ws(rep_line) in ctx:
+                raise PatchError("目标 %s 抄进了只读上下文：%s" % (t["target_id"], _ws(rep_line)[:80]))
+        validated.append({
+            "start": start,
+            "end": end,
+            "quote": cur_orig,
+            "replacement": replacement,
+            "why": _ws(item.get("why"))[:400],
+            "errors": list(t["errors"]),
+            "kind": cand.get("kind") or "block",
+            "tier": tier,
+            "target_id": t["target_id"],
+            "target_sha256": cur_sha,
+            "tx_group": tx_group or ("%s:%d-%d" % (tier, cand["start"], cand["end"])),
+        })
+
+    # 原子拼接整篇文档校验：确保所有目标联合应用后整篇 LaTeX 括号与环境完全配平
+    validated.sort(key=lambda p: p["start"])
+    full_before = _balanced("\n".join(scan["lines"]))
+    patched_lines = list(scan["lines"])
+    for p in reversed(validated):
+        patched_lines[p["start"] - 1:p["end"]] = p["replacement"].split("\n")
+    full_after = _balanced("\n".join(patched_lines))
+    new_full_errs = [w for w in full_after if w not in set(full_before)]
+    if new_full_errs:
+        raise PatchError("分级补丁整篇数学环境/括号配平失败：%s" % new_full_errs[0])
+
+    return validated
 
 
 def dumps(obj) -> str:

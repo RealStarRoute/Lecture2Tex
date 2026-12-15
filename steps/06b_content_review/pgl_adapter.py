@@ -140,8 +140,14 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
         elif api_key and cur_thinking:
             # 显式保留思考能力；不强制覆盖模型默认推理档位以保持中转兼容
             pass
-        # JSON 模式：只在本条提示确实要求 JSON 时开，端点不认就记下来不再重试
-        want_json = (json_state["mode"] != "off"
+        # JSON 模式：只在本条提示确实要求 JSON 且非零转义定界块协议时开，端点不认就记下来不再重试
+        _is_delim_proto = any(
+            marker in str(m.get("content") or "")
+            for m in payload["messages"]
+            for marker in ("<<<QUOTE", "<<<REPLACE", "<<<TEX")
+        )
+        want_json = (not _is_delim_proto
+                     and json_state["mode"] != "off"
                      and any("json" in str(m.get("content") or "").lower()
                              for m in payload["messages"]))
         if want_json and json_state["mode"] != "unsupported":

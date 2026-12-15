@@ -799,6 +799,8 @@ def _needs_dual_re_review(focus_blocks: list[dict], applied_patches: list[dict],
     if repair_round_no >= 3:
         return True
     for p in (applied_patches or []):
+        if p.get("tier") in ("tier2_math_env", "tier3_atomic_joint"):
+            return True
         for idx in (p.get("errors") or []):
             if 0 <= idx < len(all_errors):
                 cat = str(all_errors[idx].get("category") or "")
@@ -1091,10 +1093,11 @@ def build_focus_blocks(scan: dict, regions: list[dict]) -> list[dict]:
 
 
 def _proposition_coverage(scan: dict, per_block: list[dict]) -> dict:
-    """按数学命题环境（定理/引理/命题/推论/例题/定义/证明）统计审稿覆盖率。"""
+    """按数学命题环境与中文命题标题统计审稿覆盖率（含 LaTeX 环境、\\paragraph/\\textbf 及行首中文命题标题，防止漏计分母）。"""
     prop_re = re.compile(
-        r"\\begin\{(?:theorem|lemma|proposition|corollary|example|definition|proof|remark)\b"
-        r"|\\textbf\{(?:定理|引理|命题|推论|例\s*\d*|定义|证明)\b"
+        r"\\begin\{(?:theorem|lemma|proposition|corollary|example|definition|proof|remark)\*?\}"
+        r"|\\(?:textbf|paragraph|subsubsection)\{(?:定理|引理|命题|推论|性质|例\s*\d*|定义|证明)\b"
+        r"|^\s*(?:\\tsmarkcopy\{[^}]*\}\{)?(?:定理|引理|命题|推论|定义|例)\s*[0-9一二三四五六七八九十]"
     )
     ok_spans = [
         (int(b["line_start"]), int(b["line_end"]))
@@ -1539,52 +1542,100 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
             safe_cands.append(cand)
     plan["candidates"] = safe_cands
 
-    def _patch_one(cand: dict) -> tuple[dict | None, dict | None]:
+    def _patch_one(cand: dict) -> tuple[list[dict] | None, dict | None]:
         ev = _patch_evidence_for_cand(cand, scan, index)
         ledger = build_symbol_ledger(scan, cand["start"])
-        builder = LPATCH.rewrite_messages if wide else LPATCH.build_messages
-        base_msgs = builder(cand, errors, evidence=ev, symbol_ledger=ledger)
-        if feedback:
-            base_msgs[-1]["content"] += "\n【上一轮驳回原因】" + feedback
-            if not wide:
-                base_msgs[-1]["content"] += (
-                    f"\n严格按以下格式输出，保留全部定界行，逐字引用原文：\nSTART_LINE: {cand['start']}"
-                    f"\nEND_LINE: {cand['end']}\nWHY: 纠正推导\n<<<QUOTE\n{cand['quote']}\n===\n修正后的完整内容\n>>>END")
+        is_remote = bool(getattr(complete, "is_remote_http", False))
+        tier = "tier1_local_quote"
+        targets: list[dict] = []
+        if not wide and is_remote:
+            tier, targets = LPATCH.extract_patch_targets(scan, cand, errors)
+        use_tiered = (not wide) and is_remote and tier in ("tier2_math_env", "tier3_atomic_joint")
+
+        if use_tiered:
+            base_msgs = LPATCH.build_tiered_messages(
+                cand, targets, errors, evidence=ev, symbol_ledger=ledger, tier=tier)
+            if feedback:
+                base_msgs[-1]["content"] += "\n\n【上一轮驳回原因】" + feedback
+        else:
+            builder = LPATCH.rewrite_messages if wide else LPATCH.build_messages
+            base_msgs = builder(cand, errors, evidence=ev, symbol_ledger=ledger)
+            if feedback:
+                base_msgs[-1]["content"] += "\n【上一轮驳回原因】" + feedback
+                if not wide:
+                    base_msgs[-1]["content"] += (
+                        f"\n严格按以下格式输出，保留全部定界行，逐字引用原文：\nSTART_LINE: {cand['start']}"
+                        f"\nEND_LINE: {cand['end']}\nWHY: 纠正推导\n<<<QUOTE\n{cand['quote']}\n===\n修正后的完整内容\n>>>END")
+
         msgs = base_msgs
-        patch = None
+        patches_out: list[dict] | None = None
         last_exc = None
-        for attempt in range(1 if repair_round_no else 2):
-            try:
-                raw = complete(msgs)
-                parsed = LPATCH.parse_rewrite(cand, raw) if wide else LPATCH.parse(raw)
-                patch = LPATCH.validate(scan, cand, parsed)
-                break
-            except LPATCH.PatchError as exc:
-                last_exc = exc
-                patch = None
-                if not repair_round_no and attempt == 0 and getattr(complete, "is_remote_http", False):
-                    # 角色重标定（Role-Relabeling）：不把失败输出放进 assistant 角色，
-                    # 改为以「外部提交的待修正草稿」放入 user 消息，打破模型自我锚定。
-                    retry_user = (
-                        base_msgs[-1]["content"]
-                        + "\n\n【待修正的外部草稿（未通过自动校验，请以独立第三方审校视角直接重写）】\n"
-                        + raw[:1200]
-                        + "\n\n【校验驳回原因】%s\n" % str(exc)[:300]
-                        + "【强制修正要求】请务必使用零转义定界块格式输出（不要使用 JSON，不要双写反斜杠），"
-                        + "令 START_LINE: %d、END_LINE: %d，并在 <<<QUOTE 与 === 之间逐字原样放入目标原文"
-                        + "（或在目标行内唯一出现的完整出错子句），在 === 与 >>>END 之间给出修正后文本：\n%s"
-                    ) % (cand["start"], cand["end"], cand["quote"])
-                    msgs = [base_msgs[0], {"role": "user", "content": retry_user}]
-                    continue
-                break
-            except (PGL.CallFailure, PGL.ModelFormatError, PGL.Unavailable) as exc:
-                last_exc = exc
-                break
-        if patch is None:
+        base_budget = int(getattr(complete, "max_tokens", 0) or 0)
+        widened_once = False
+        try:
+            for attempt in range(2):
+                try:
+                    raw = complete(msgs)
+                    if use_tiered:
+                        parsed_list = LPATCH.parse_targeted_patches(raw, targets)
+                        patches_out = LPATCH.validate_targeted_patches(
+                            scan, cand, targets, parsed_list,
+                            tier=tier, unreviewed_ranges=unreviewed_ranges,
+                            tx_group="%s:%d-%d" % (tier, cand["start"], cand["end"]),
+                        )
+                    else:
+                        parsed = LPATCH.parse_rewrite(cand, raw) if wide else LPATCH.parse(raw)
+                        one_p = LPATCH.validate(scan, cand, parsed)
+                        one_p["tier"] = "tier3_wide_rewrite" if wide else "tier1_local_quote"
+                        patches_out = [one_p]
+                    break
+                except PGL.OutputTruncated as exc:
+                    last_exc = exc
+                    patches_out = None
+                    widen_fn = getattr(complete, "widen_budget", None)
+                    if not widened_once and callable(widen_fn):
+                        before_b = int(getattr(complete, "max_tokens", 0) or 0)
+                        after_b = int(widen_fn() or 0)
+                        if after_b > before_b:
+                            widened_once = True
+                            continue
+                    break
+                except LPATCH.PatchError as exc:
+                    last_exc = exc
+                    patches_out = None
+                    if attempt == 0 and is_remote and (use_tiered or not repair_round_no):
+                        if use_tiered:
+                            retry_user = (
+                                base_msgs[-1]["content"]
+                                + "\n\n【校验驳回原因】%s\n" % str(exc)[:300]
+                                + "【强制修正要求】请严格使用 TARGET_ID / WHY / <<<REPLACE ... >>>END 格式输出，"
+                                + "不得遗漏定界行、不得截断数学环境、不得抄入只读上下文。"
+                            )
+                        else:
+                            retry_user = (
+                                base_msgs[-1]["content"]
+                                + "\n\n【待修正的外部草稿（未通过自动校验，请以独立第三方审校视角直接重写）】\n"
+                                + raw[:1200]
+                                + "\n\n【校验驳回原因】%s\n" % str(exc)[:300]
+                                + "【强制修正要求】请务必使用零转义定界块格式输出（不要使用 JSON，不要双写反斜杠），"
+                                + "令 START_LINE: %d、END_LINE: %d，并在 <<<QUOTE 与 === 之间逐字原样放入目标原文"
+                                + "（或在目标行内唯一出现的完整出错子句），在 === 与 >>>END 之间给出修正后文本：\n%s"
+                            ) % (cand["start"], cand["end"], cand["quote"])
+                        msgs = [base_msgs[0], {"role": "user", "content": retry_user}]
+                        continue
+                    break
+                except (PGL.CallFailure, PGL.ModelFormatError, PGL.Unavailable) as exc:
+                    last_exc = exc
+                    break
+        finally:
+            if base_budget:
+                complete.max_tokens = base_budget
+        if not patches_out:
             return None, {"range": [cand["start"], cand["end"]],
                           "error_lines": cand["error_lines"],
+                          "tier": tier,
                           "reason": _patch_failures(last_exc)}
-        return patch, None
+        return patches_out, None
 
     cands = plan["candidates"]
     workers = int(os.environ.get("CONTENT_REVIEW_WORKERS") or 4)
@@ -1595,11 +1646,12 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
     else:
         outcomes = [_patch_one(c) for c in cands]
 
-    for patch, err_item in outcomes:
-        if patch is not None:
-            applied.append(patch)
+    for patch_list, err_item in outcomes:
+        if patch_list:
+            applied.extend(patch_list)
         elif err_item is not None:
             refused.append(err_item)
+    applied.sort(key=lambda p: p["start"])
 
     base = {"scope": "local_patch", "candidates": len(plan["candidates"]),
             "errors": len(errors), "applied": applied, "refused": refused,
@@ -1671,10 +1723,28 @@ def _partition_clean_patches(prepared: dict, focus_blocks: list[dict],
                 "range": [ap["start"], ap["end"]],
                 "errors": list(ap.get("errors") or []),
                 "why": ap.get("why") or "",
+                "tx_group": ap.get("tx_group") or "",
                 "reason": "所在复查区域仍有未消除的确认错误，回滚此补丁",
             })
         else:
             clean.append(ap)
+    # Tier 3 原子事务语义：同一 tx_group 内任一目标复查失败，整组原子回滚
+    dirty_groups = {rb.get("tx_group") for rb in rolled_back if rb.get("tx_group")}
+    if dirty_groups:
+        still_clean: list[dict] = []
+        for ap in clean:
+            tg = ap.get("tx_group") or ""
+            if tg and tg in dirty_groups:
+                rolled_back.append({
+                    "range": [ap["start"], ap["end"]],
+                    "errors": list(ap.get("errors") or []),
+                    "why": ap.get("why") or "",
+                    "tx_group": tg,
+                    "reason": "同原子事务组（%s）内存在未通过独立数学复验的目标，整组回滚" % tg,
+                })
+            else:
+                still_clean.append(ap)
+        clean = still_clean
     return clean, rolled_back
 
 
@@ -2499,6 +2569,12 @@ def _patch_main(args, *, repair_round_no=0, feedback="", notes_path: Path, fuse_
         report["review_status"] = prev_review_status
         report["repair_status"] = "repaired_partial"
         report["compile_status"] = "blocked"
+        report["rewrite_allowed"] = bool(report.get("confirmed_errors")) and (prev_review_status == "ok")
+        report.setdefault("coverage", {}).setdefault("review", {})["status"] = prev_review_status
+        if prev_unreviewed_ranges:
+            report.setdefault("coverage", {}).setdefault("blocks", {})[
+                "unreviewed_ranges"
+            ] = prev_unreviewed_ranges
     else:
         report["review_status"] = prev_review_status
         report["repair_status"] = "repaired_all"
