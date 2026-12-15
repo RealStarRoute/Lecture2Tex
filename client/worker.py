@@ -91,6 +91,7 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
             )
             if cs["student"]:
                 ex.log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲，"
+                       f"补传 TeX {res.get('uploaded_tex', 0)} 份，待重试 {res.get('failed_tex', 0)} 份，"
                        f"候选版本 {res.get('candidate_lectures', 0)} 讲，版本冲突未发布 {res.get('conflicting_lectures', 0)} 讲")
             elif res.get("conflicting_lectures") or res.get("candidate_lectures"):
                 ex.log("本讲与云端 PDF 版本不同，未覆盖已发布版本")
@@ -176,6 +177,8 @@ class Execution:
         self.attempt = int(job["attempt"])
         self.current_stage: str | None = None
         self._max_progress: float = 0.0
+        self.capture_log = None
+        self.capture_since = time.time()
         # SQLite 连接不是线程安全的；心跳线程单独开一条连接，主线程与分块并发线程共用锁。
         self._db_lock = threading.Lock()
         self.hb_conn = store.connect(db_path)
@@ -185,6 +188,8 @@ class Execution:
 
     # ---- 回调，供 pipeline / transcribe / summarize 使用 -------------------
     def log(self, msg: str, type_: str = "log"):
+        if str(msg).lstrip().startswith("BOARD_PROGRESS "):
+            return  # 采集日志尾部的机器进度行不重复展示
         with self._db_lock:
             store.append_event(self.conn, self.jid, self.attempt, "log",
                                {"type": type_, "msg": str(msg)})
@@ -229,12 +234,35 @@ class Execution:
             raise Cancelled("执行已移交或被标记中断")
 
     # ---- 心跳线程 ----------------------------------------------------------
+    def capture_update(self):
+        """只读本次采集的日志尾部，避免重试时沿用旧进度。"""
+        if not self.capture_log or not (self.current_stage or "").startswith("1/7 整板采集"):
+            return {}
+        try:
+            with self.capture_log.open("rb") as stream:
+                stream.seek(max(0, stream.seek(0, 2) - 8192))
+                lines = stream.read().splitlines()
+            for line in reversed(lines):
+                if not line.startswith(b"BOARD_PROGRESS "):
+                    continue
+                stamp, points, label = json.loads(line.split(b" ", 1)[1])
+                if stamp < self.capture_since or not 0 <= points <= 30:
+                    return {}
+                prog = pipeline.stage_progress(1, within=points / 30)
+                self._max_progress = max(self._max_progress, prog)
+                return {"progress": self._max_progress,
+                        "pipeline_step": f"{self.current_stage} · {label}"}
+        except (OSError, ValueError, TypeError):
+            pass
+        return {}
+
     def start_heartbeat(self):
         def loop():
             while not self._stop.wait(store.LEASE_HEARTBEAT):
                 try:
-                    ok = store.heartbeat(self.hb_conn, self.jid, self.attempt,
-                                         self.worker_id)
+                    with self._db_lock:
+                        ok = store.heartbeat(self.hb_conn, self.jid, self.attempt,
+                                             self.worker_id, **self.capture_update())
                     if not ok:
                         self.dead.set()
                     if store.cancel_requested(self.hb_conn, self.jid,
@@ -300,6 +328,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
     work.mkdir(parents=True, exist_ok=True)
     backend = params.get("backend") or "local"
     audio_only = params.get("input_source") == "audio"
+    ex.capture_log = work / "logs" / "wholeboard_capture.log"
     ex.stage("pipeline", 0.0)
     ex.log(f"任务开始：{job['media_path']}（backend={backend}）")
 

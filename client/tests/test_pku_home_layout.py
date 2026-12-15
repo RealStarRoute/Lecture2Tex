@@ -71,6 +71,31 @@ class PkuHomeLayoutTest(unittest.TestCase):
             v3 = pku_sync.classify_home_courses(courses, force=True)
             self.assertEqual(v3["course_category"]["_2_1"], "双学位")
 
+    def test_public_courses_correct_old_cache_without_overriding_manual_moves(self):
+        names = ["形势与政策（上）", "国家安全学概论", "北京大学本科生军训视频课程",
+                 "军事理论", "大学生思想文化素养", "中国近现代史纲要", "马克思主义基本原理",
+                 "习概", "思想道德与法治", "毛泽东思想和中国特色社会主义理论体系概论"]
+        courses = [{"pku_course_id": str(i), "name": name} for i, name in enumerate(names)]
+        pku_sync.save_home_layout({"course_category": {"0": "专业课", "1": "通识课"},
+                                   "manual_overrides": ["1"]})
+        with mock.patch.object(summarize, "_chat") as chat:
+            view = pku_sync.classify_home_courses(courses)
+            chat.assert_not_called()
+        for i in range(len(names)):
+            self.assertEqual(view["course_category"][str(i)], "通识课" if i == 1 else "思政课")
+        self.assertFalse(pku_sync._public_politics("中国近现代史专题研究"))
+
+    def test_classification_keeps_replays_and_moves_made_during_request(self):
+        def reply(*args):
+            pku_sync.update_replay_status({"abc": {"video_count": 3}})
+            pku_sync.move_home_course("abc", "通识课")
+            return '{"abc":"专业课"}'
+        with mock.patch.object(summarize, "resolve_summary_llm", return_value={}), \
+                mock.patch.object(summarize, "_chat", side_effect=reply):
+            view = pku_sync.classify_home_courses([{"id": "abc", "name": "专题课程"}])
+        self.assertTrue(view["replay_status"]["abc"]["has_replay"])
+        self.assertEqual(view["course_category"]["abc"], "通识课")
+
     def test_rule_fallback_when_llm_unavailable(self):
         courses = [
             {"pku_course_id": "_10_1", "name": "马克思主义基本原理"},

@@ -354,17 +354,20 @@ def _download_hls_ffmpeg(
             raise RuntimeError(f"分片下载失败 ({s_url[:60]}): {last_err}")
 
         _update_task(key, status="downloading", progress=0.05, msg=f"开始并发下载 {total} 个视频分片…")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        from . import ondemand
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as tools, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            media = tools.submit(ondemand.ensure, "media")
             futs = [pool.submit(_fetch_seg, it) for it in segments]
             for fut in concurrent.futures.as_completed(futs):
                 fut.result()
+            if not media.done():
+                _update_task(key, phase="media", progress=0.93, msg="正在安装视频工具…")
+            media.result()
 
-        # 纯本地离线解密 + 无损转封装为 MP4（加串行锁避免多讲同时封装互抢磁盘/9P 带宽）
-        _update_task(key, status="downloading", progress=0.93, msg="分片下载完成，等待本地解密封装 MP4…")
+        _update_task(key, phase="remux", progress=0.94, msg="等待本地封装 MP4…")
         last_err_text = ""
         remux_ok = False
-        from . import ondemand
-        ondemand.ensure("media", lambda msg: _update_task(key, status="downloading", progress=0.94, msg=msg))
         with _REMUX_LOCK:
             _update_task(key, status="downloading", progress=0.95, msg="正在本地解密封装 MP4…")
             for use_bsf in (True, False):
@@ -487,6 +490,7 @@ def start_stream_download_and_enqueue(
     state = _update_task(
         key,
         status="downloading",
+        phase="transfer",
         progress=0.05,
         msg="准备下载教学网课堂实录…",
         vault_lecture_id=vault_lid,

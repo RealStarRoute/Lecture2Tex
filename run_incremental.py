@@ -220,7 +220,8 @@ def build_steps(
             sid="1", name=dag.stage_spec("capture").label + "（最慢）",
             code=dag.stage_code_files("capture"),
             inputs=[], from_steps=[],
-            params={"engine": "v2", "filter_screen": use_filter_screen},
+            params={"engine": "v2", "filter_screen": use_filter_screen,
+                    "mixed_capture": os.environ.get("MIXED_BOARD_CAPTURE", "1") != "0"},
             outputs=["boards.json", "boards"],
             slow=True,
             cmds=lambda c: [([c.py, "-u", str(S / "01_wholeboard_capture/boardscan.py"),
@@ -290,7 +291,8 @@ def build_steps(
             code=dag.stage_code_files("ocr_final"),
             inputs=["boards.json", "boards", "asr.json", "board_ocr_pass1"],
             from_steps=[board_dep, "2"],
-            params={**ocr_params, "asr_context": True, "arbitrate": True},
+            params={**ocr_params, "asr_context": True, "arbitrate": True,
+                    "math_review": os.environ.get("MATH_REVIEW_MODE", "smart")},
             outputs=["board_ocr", "ocr.json"], slow=True,
             cmds=final_cmds))
 
@@ -328,7 +330,8 @@ def build_steps(
         code=dag.stage_code_files("refine"),
         inputs=["asr.json"] if audio_only else ["asr.json", "boards.json", "board_ocr", "pictures.json"],
         from_steps=["2"] if audio_only else ["2", "3", "4"],
-        params={"profile": "stub", "audio_only": audio_only},
+        params={"profile": "stub", "audio_only": audio_only,
+                "math_review": os.environ.get("MATH_REVIEW_MODE", "smart")},
         outputs=["fuse.json", "fuse.audit.json", "tune.json"],
         cmds=lambda c: [
             ([c.py, "-u", str(S / "05_refine/tune_ocr_asr.py"),

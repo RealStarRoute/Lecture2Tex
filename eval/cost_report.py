@@ -53,6 +53,8 @@ def _step_ocr(lec: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     if bdir.is_dir():
         for jf in sorted(bdir.glob("*.board_ocr.json")):
             d = _load_json(jf)
+            if d.get("ocr_backend") == "local":
+                continue
             calls += 1
             u = d.get("usage") or {}
             p_tok += int(u.get("prompt_tokens") or 0)
@@ -197,6 +199,13 @@ def build_cost_report(lecture_dir: Path, cfg: dict[str, Any] | None = None) -> d
         _step_tex(lec, c),
         _step_review(lec, c),
     ]
+    review = _load_json(lec / "fuse.json").get("meta", {}).get("math_review", {})
+    if review:
+        steps.append(dict(step="math_review", label="数学公式专项复核", model="本地规则与已有 OCR",
+                          calls=review["extra_api_calls"], prompt_tokens=0, completion_tokens=0,
+                          estimated_tokens=False, cost_cny=review["extra_api_cny"],
+                          limit_cny=review["limit_cny"], local_reads=review.get("local_reads",0),
+                          elapsed_s=review.get("seconds",0)+review.get("vision_seconds",0)))
     tot_calls = sum(s["calls"] for s in steps)
     tot_p = sum(s["prompt_tokens"] for s in steps)
     tot_c = sum(s["completion_tokens"] for s in steps)

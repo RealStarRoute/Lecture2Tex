@@ -161,6 +161,18 @@ def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
     img = cv_image_io.imread(str(image))
     if img is None:
         return []
+    # 仅在已有仲裁请求上替换同尺寸视图。两轮原图均保留，既不新增请求也不改输出上限。
+    if re.fullmatch(r"delta_\d+", Path(image).stem):
+        from math_views import load, mode, variants
+        if mode() in ("smart", "full"):
+            manifest = load(Path(image).parent.parent / "boards.json")
+            if any(p.get("cause") == "mixed_delta" and p.get("image") == "boards/" + Path(image).name
+                   for p in manifest.get("boards", [])):
+                try:
+                    img = variants(img)["contrast"]
+                    final_doc["arbitration_view"] = "contrast"
+                except (ValueError, cv2.error):
+                    pass
     if upscale > 1.0:
         img = cv2.resize(img, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
     try:
@@ -250,7 +262,7 @@ def main(argv=None) -> int:
         pdoc = json.loads(p1.read_text(encoding="utf-8"))
         recs = arbitrate_board(client, img, pdoc, fdoc, args.upscale, max_tokens,
                                siblings=_siblings(fin.name))
-        if any(r.get("changed") for r in recs):
+        if any(r.get("changed") or ("line" in r and fdoc.get("arbitration_view")) for r in recs):
             fin.write_text(json.dumps(fdoc, ensure_ascii=False, indent=2), encoding="utf-8")
         return fin.name, recs
 

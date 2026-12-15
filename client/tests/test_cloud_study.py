@@ -3,6 +3,8 @@ import hashlib
 import os
 import tempfile
 import unittest
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +23,41 @@ class CloudStudyTest(unittest.TestCase):
                     patch.object(pku_downloader, "_TASKS", {})):
             ctx.start()
             self.addCleanup(ctx.stop)
+
+    def test_other_lecture_can_open_while_sync_waits(self):
+        cid = "course"
+        a = self.root / cid / "a"
+        b = self.root / cid / "b"
+        for folder in (a, b):
+            folder.mkdir(parents=True)
+            cloud_sync._atomic_write_json(folder / "pku_meta.json",
+                                          dict(pku_course_id=cid, video_id=folder.name))
+        (a / "notes.tex").touch()
+        (b / "notes.pdf").write_bytes(b"pdf")
+        source = self.root / "sample.pdf"
+        source.write_bytes(b"test")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        view = dict(cloud_note=dict(remote_course_id=cid), videos=[
+            dict(video_id=a.name, local_lecture=dict(id=cid+"__"+a.name),
+                 cloud_lecture=dict(sha256=digest, lecture_key="a")),
+            dict(video_id=b.name, local_lecture=dict(id=cid+"__"+b.name, has_pdf=True))])
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_pull(*args):
+            entered.set()
+            release.wait(5)
+            return {"path": source}
+
+        with patch.object(cloud_sync, "pull_lecture_pdf", slow_pull),                 patch.object(pku_sync, "build_course_view", return_value=view) as build,                 ThreadPoolExecutor(2) as pool:
+            bg = pool.submit(cloud_study.prepare, {}, cid, a.name, snapshot=view)
+            try:
+                self.assertTrue(entered.wait(2))
+                fg = pool.submit(cloud_study.prepare, {}, cid, b.name)
+                self.assertEqual(fg.result(timeout=2)["id"], cid+"__"+b.name)
+                build.assert_called_once_with(cid, cached_catalog=True)
+            finally:
+                release.set()
+            bg.result()
 
     def test_pdf_download_then_video_only_and_reuse(self):
         cid, vid = "_177_1", "vid1"

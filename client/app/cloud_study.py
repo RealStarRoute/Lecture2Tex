@@ -8,12 +8,15 @@ import re
 import shutil
 import tempfile
 import threading
+import weakref
 import urllib.request
 import urllib.error
 from pathlib import Path
 
 from . import cloud_sync, config, lecture_alerts, pku_sync, transcribe, vault
 
+_PDF_LOCKS = weakref.WeakValueDictionary()
+_PDF_GUARD = threading.Lock()
 _LOCKS = [threading.Lock() for _ in range(32)]
 _ASR = threading.Lock()
 
@@ -202,8 +205,13 @@ def _needs_download(video):
 
 def prepare(cfg, cid, vid, *, snapshot=None):
     from . import pku_downloader
+    # 点击时优先复用课程页已有的目录，只有无法定位讲义时才联网。
+    view = snapshot or pku_sync.build_course_view(cid, cached_catalog=True)
+    if not snapshot and not any(v["video_id"] == vid and (
+            v.get("cloud_lecture") or (v.get("local_lecture") or {}).get("has_pdf"))
+            for v in view["videos"]):
+        view = pku_sync.build_course_view(cid)
     with _LOCKS[hash(cid) % len(_LOCKS)]:
-        view = snapshot or pku_sync.build_course_view(cid)
         video = next((v for v in view["videos"] if v["video_id"] == vid), None)
         if not video:
             raise ValueError("实录已变化，请刷新课程")
@@ -232,6 +240,10 @@ def prepare(cfg, cid, vid, *, snapshot=None):
                                               {**meta, **match, "lecture_date": video["date"]})
             else:
                 pku_sync.persist_import(folder, match)
+    # 目录分配和绑定仍按课程串行，慢速 PDF 传输只锁定对应讲次。
+    with _PDF_GUARD:
+        pdf_lock = _PDF_LOCKS.setdefault(folder.resolve(), threading.Lock())
+    with pdf_lock:
         if cloud and (not local.get("has_pdf") or local.get("cloud_copy")):
             digest = cloud["sha256"]
             cached = folder / "cloud.pdf"

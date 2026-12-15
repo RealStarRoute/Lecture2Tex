@@ -89,6 +89,21 @@ class GatewaySecurityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             security.verify(security._sign(dict(kind='access', sid='x', exp=0)), 'access')
 
+    def test_verify_during_write_and_concurrent_quota(self):
+        from concurrent.futures import ThreadPoolExecutor
+        token = security._sign(dict(kind="access", sid="race", exp=time.time()+60))
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            with security.database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                check = pool.submit(security.verify, token, "access")
+                self.assertEqual(check.result(timeout=3)["sid"], "race")
+            def request(_):
+                security.verify(token, "access")
+                return security.consume("race", "test-daily", limit=23, period=86400)
+            self.assertEqual(sum(pool.map(request, range(96))), 23)
+        with security.database(readonly=True) as db:
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0], "ok")
+
     def test_persistent_budget_and_parallel_admission(self):
         self.assertTrue(security.consume('s', 'test', 2, 3))
         self.assertFalse(security.consume('s', 'test', 2, 3))

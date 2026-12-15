@@ -1,5 +1,6 @@
 """将离线包拆成单文件学生客户端和按需分发的资源。"""
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("offline", type=Path)
 parser.add_argument("out", type=Path)
 parser.add_argument("--app-only", action="store_true")
+parser.add_argument("--version", default="", help="写入 client.zip 的 app_version.txt（默认按当前时间 YYYY.MM.DD.HHMM）")
 args = parser.parse_args()
 out = args.out.resolve()
 out.mkdir(exist_ok=True, parents=True)
@@ -59,9 +61,15 @@ if not args.app_only:
         data[name] = dict(size=p.stat().st_size, unpack=size, sha256=digest.hexdigest())
     manifest.write_text(json.dumps(data, indent=2), encoding="ascii")
 
+app_version = args.version.strip() or datetime.datetime.now().strftime("%Y.%m.%d.%H%M")
 with zipfile.ZipFile(src/"app.zip") as z, zipfile.ZipFile(out/"client.zip","w",zipfile.ZIP_DEFLATED) as w:
     paths = set(z.namelist())
-    paths.update({"client/app/ondemand.py", "client/app/student_storage.py"})
+    paths.update({
+        "steps/06b_content_review/review_policy.py",
+        "client/app/ondemand.py",
+        "client/app/student_storage.py",
+        "client/app/updater.py",
+    })
     for n in sorted(paths):
         f = ROOT/n if n != "verify.py" else HERE/n
         if f.is_file():
@@ -72,9 +80,16 @@ with zipfile.ZipFile(src/"app.zip") as z, zipfile.ZipFile(out/"client.zip","w",z
             raise FileNotFoundError(f)
     w.write(manifest,"assets.json")
     w.write(HERE/"online_start.py","online_start.py")
+    w.writestr("app_version.txt", app_version + "\n")
+# 恢复程序必须独立于可热替换的 client.zip。
+with zipfile.ZipFile(out/"boot.zip", "w", zipfile.ZIP_DEFLATED) as boot:
+    boot.write(HERE/"update_boot.py", "update_boot.py")
+    boot.write(ROOT/"client/app/updater.py", "recovery.py")
+import runpy
+runpy.run_path(str(ROOT/"client/app/updater.py"))["_validate_zip"](out/"client.zip")
 csc = Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 subprocess.run([csc, "/nologo", "/target:winexe", "/platform:x64", "/codepage:65001",
                 "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
-                "/resource:desktop.zip,desktop", "/resource:client.zip,client",
+                "/resource:boot.zip,boot", "/resource:desktop.zip,desktop", "/resource:client.zip,client",
                 "/out:记学.exe", HERE/"Online.cs"], cwd=out, check=True)
 print(out/"记学.exe")

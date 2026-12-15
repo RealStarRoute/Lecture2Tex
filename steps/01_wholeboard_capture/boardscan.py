@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import threading
 import os
 import sys
 import time
@@ -85,6 +87,43 @@ from render import (  # noqa: E402, F401
 )
 
 
+class CaptureProgress:
+    """缓存和精修并行，按实际完成量合并。日志供客户端心跳读取。"""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cached = False
+        self.pages = 0
+        self.total = 0
+        self.last_scan = -float("inf")
+
+    def emit(self, points, label):
+        print("BOARD_PROGRESS " + json.dumps([time.time(), points, label]), flush=True)
+
+    def calibrating(self, done, total):
+        self.emit(0.5 + done / total, f"校准黑板区域 · 抽样 {done}/{total} 帧")
+
+    def scanning(self, done, total):
+        now = time.monotonic()
+        if now - self.last_scan >= 2 or done == total:
+            self.last_scan = now
+            self.emit(2 + 13 * done / max(total, 1), f"扫描视频 · 已处理 {done}/{total} 帧")
+
+    def refining(self, done=None, total=None):
+        with self.lock:
+            if done is None:
+                self.cached = True
+            else:
+                self.pages, self.total = done, total
+            label = "板书分页"
+            if self.total:
+                label = f"精修候选页 · 已处理 {self.pages}/{self.total} 页"
+                if self.pages == self.total:
+                    label = "板书去重与保存"
+            if not self.cached:
+                label += " · 正在写入缓存"
+            self.emit(15 + int(self.cached) + 13 * self.pages / max(self.total, 1), label)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("video")
@@ -101,15 +140,21 @@ def main(argv=None) -> int:
     filter_screen = False if args.no_filter_screen else None
     t0 = time.time()
     from detect_board import load_detector
+    progress = CaptureProgress()
+    progress.emit(0, "加载板书检测模型")
     det = load_detector(device=args.device)
     if args.reuse_scan and (out / "scan.npz").exists():
+        progress.cached = True
+        progress.emit(16, "读取已有扫描缓存")
         cal, sc = load_scan(out / "scan.npz")
         deliver(
-            args.video, cal, sc, out, det,
+            args.video, cal, sc, out, det, progress=progress.refining,
             filter_screen=filter_screen, screen_cls_model=args.screen_cls_model,
         )
+        progress.emit(30, "整板采集完成")
         return 0
-    cal = calibrate(args.video, det)
+    progress.emit(0.5, "校准黑板区域")
+    cal = calibrate(args.video, det, progress=progress.calibrating)
     if cal is None:
         write_board_manifest(out, args.video, [])
         print("[校准] 抽样帧未检出板面，交由流水线生成纯语音讲义", flush=True)
@@ -118,21 +163,24 @@ def main(argv=None) -> int:
     vtype = (f"ppt_{cal.get('ppt_layout')}" if cal.get("has_ppt") else "blackboard")
     pip_info = f"  PiP {cal.get('pip_box')}" if cal.get("pip_box") else ""
     print(f"[校准] {t1 - t0:.1f}s  类型={vtype}{pip_info}  ROI {cal['rois']}  Lab {np.round(cal['med'])}", flush=True)
-    sc = scan(args.video, cal, args.sample_s, args.workers, det)
+    sc = scan(args.video, cal, args.sample_s, args.workers, det, progress=progress.scanning)
+    progress.refining(0, 0)
     t2 = time.time()
     print(f"[粗扫] {t2 - t1:.1f}s  {len(sc['t'])} 帧", flush=True)
     # 粗扫结果在分页和压缩时均只读。等待两项完成，写盘错误仍向上抛出。
     def cache_scan():
         save_scan(out / "scan.npz", cal, sc)
+        progress.refining()
         print(f"[缓存] {time.time() - t2:.1f}s → {out / 'scan.npz'}", flush=True)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         cached = pool.submit(cache_scan)
         deliver(
-            args.video, cal, sc, out, det,
+            args.video, cal, sc, out, det, progress=progress.refining,
             filter_screen=filter_screen, screen_cls_model=args.screen_cls_model,
         )
         cached.result()
+    progress.emit(30, "整板采集完成")
     return 0
 
 

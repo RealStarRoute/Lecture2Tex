@@ -18,8 +18,8 @@ LLM 只负责写正文（定义/定理环境、公式整理、口语删减、层
 ============
 - ``--no-llm``：完全跳过 API，用 build_tex_boards.build_document_fuse()
   做确定性构建（同样带时间戳宏），适合离线验收 / 对照。
-- 单节 API 异常、超时或返回空：该节自动退回确定性构建，不静默缺节；
-  日志里会标出来，最终 notes.tex 始终完整。
+- 单节 API 异常、超时或返回空：保留成功章节供续写，停止发布。
+  网关鉴权失败后停止发起新的模型请求。
 - 公式漏写：默认从板书补录（``--no-repair-formulas`` 可关）。
 
 API
@@ -177,6 +177,26 @@ def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
 
     def _one_line(i: int, r: dict) -> str:
         body = r["text"] if r.get("is_latex") else ocrmix_to_tex(r["text"])
+        tags = []
+        for hint in (r.get("teaching") or {}).values():
+            if hint.get("mode") == "ppt":
+                tags.append("课件")
+                continue
+            tag = {"emphasis_candidate": "新增板书且有强调语，核实强调对象后再标重点",
+                   "spelling": "术语写法，融入讲解，不单列重点",
+                   "supplement": "补充板书，保留相关推导，不自动标重点",
+                   "question": "课堂提问，区分题设和答案，不能把待判断命题当作结论",
+                   "derivation": "教师补充推导，按原顺序保留可核实步骤",
+                   "referenced": "讲解提及，书写时间未确认",
+                   "unverified": "来源待核，可能是旧字，无关内容勿写入正文"}.get(hint.get("role"))
+            if tag:
+                if hint.get("slide"):
+                    tag += "，核对关联课件"
+                if hint.get("evidence") == "mixed_delta":
+                    tag += "，局部增量可能含旧字或残缺公式，结合口述核对"
+                tags.append(tag)
+        if tags:
+            body = "〔写稿提示，勿照抄：" + "；".join(dict.fromkeys(tags)) + "〕" + body
         env = _ENV_ZH.get(str(r.get("env") or ""))
         if not env:
             return "%d. %s" % (i, body)
@@ -1501,6 +1521,11 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
     for r in seg.get("lines", []):
         if not r.get("is_latex"):
             continue
+        hints = list((r.get("teaching") or {}).values())
+        # 不把模型已略过、开镜即在且无口述印证的旧公式强制补回。
+        if hints and all(h.get("writing") == "present_at_start" and
+                         h.get("role") == "unverified" for h in hints):
+            continue
         raw = str(r.get("text") or "").strip()
         if _is_prose_block(raw) or not _is_meaningful_formula(raw):
             continue
@@ -1674,11 +1699,17 @@ def load_segments_tier1(path_or_doc):
         lines: list[dict] = []
         speech: list[dict] = []
         figures: list[dict] = []
+        verified = {}
+        for b in sec.get("blocks") or []:
+            if isinstance(b, dict) and str(b.get("src")).startswith("math:"):
+                verified.setdefault(b.get("board"), []).append(b)
         for b in sec.get("blocks") or []:
             if not isinstance(b, dict):
                 continue
             kind = b.get("kind")
             text = str(b.get("text") or "")
+            if str(b.get("src")).startswith("math:"):
+                continue
             if kind == "figure" and b.get("image"):
                 # ⑥ 插进来的图：档2 不交给模型改写（改写只会丢图/改错路径），
                 # 由代码在节末原样排出来；派生字段由 steps/figure_schema.py 统一透传。
@@ -1694,6 +1725,8 @@ def load_segments_tier1(path_or_doc):
                     for _k in ("image_clean", "image_redraw", "image_redraw_score",
                                "image_vec", "tikz", "anchor_text"):
                         fig_item[_k] = b.get(_k)
+                if b["image"] in verified:
+                    fig_item["verified_blocks"] = verified.pop(b["image"])
                 figures.append(fig_item)
                 continue
             if kind == "speech":
@@ -1704,8 +1737,9 @@ def load_segments_tier1(path_or_doc):
                        "text": text, "src": b.get("src", "")}
                 speech.append(rec)
                 asr.append(rec)
-            elif text:
+            elif text and not b.get("reference_only"):
                 lines.append({"text": text, "is_latex": kind == "formula",
+                              "teaching": b.get("teaching"),
                               "id": b.get("src", ""), "t": b.get("t"),
                               "src": b.get("src", ""),
                               # 档1 已经从板书前缀认出「定义/定理/例…」，带上它
@@ -1927,6 +1961,26 @@ def main(argv=None) -> int:
 
     fuse_doc = None
     tier1_doc = None
+    import threading as _threading
+    auth_failed = _threading.Event()
+    pending = d / ".writing-incomplete"
+
+    def write_chat(*args, **kwargs):
+        if auth_failed.is_set():
+            raise RuntimeError("模型鉴权失败，停止后续请求")
+        try:
+            return chat(*args, **kwargs)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                auth_failed.set()
+            raise
+
+    def stop_for_auth():
+        reason = "模型鉴权失败（401/403），未发布。请检查网关连接并重试。"
+        pending.write_text(reason, encoding="utf8")
+        print(reason, file=sys.stderr, flush=True)
+        return 1
+
     _lecture_title = None          # 通读分节时模型从板书上认出的本讲标题
     if args.tier1:
         tier1_path = Path(args.tier1)
@@ -1948,12 +2002,14 @@ def main(argv=None) -> int:
                     plan_budget = 32768 if os.environ.get("TIER2_REASONING_EFFORT") else 8192
                     plan_budget = int(os.environ.get("TIER2_PLAN_MAX_TOKENS", plan_budget))
                     def plan_request():
-                        txt, _u = chat(args.api, _pm, system, user, max_tokens=plan_budget,
+                        txt, _u = write_chat(args.api, _pm, system, user, max_tokens=plan_budget,
                                        temperature=0.0, api_key=_api_key)
                         return txt, [], False
                     return _checkpoint(d / "llm_raw" / "plans",
                                        [args.api, _pm, system, user, plan_budget], plan_request)[0]
                 _new, _audit = replan_sections(fuse_doc, _plan_chat)
+                if auth_failed.is_set():
+                    return stop_for_auth()
                 (d / "plan.json").write_text(
                     json.dumps(_audit, ensure_ascii=False, indent=2), encoding="utf-8")
                 if _new is not fuse_doc:
@@ -2087,7 +2143,7 @@ def main(argv=None) -> int:
         if os.environ.get("TIER2_REASONING_EFFORT"):
             section_budget *= 2
         try:
-            txt, usage = chat(args.api, args.model, system, prompt,
+            txt, usage = write_chat(args.api, args.model, system, prompt,
                               max_tokens=section_budget,
                               temperature=args.temperature,
                               api_key=_api_key)
@@ -2150,7 +2206,7 @@ def main(argv=None) -> int:
                         "保持原内容与公式完整，直接输出修复后的本节 LaTeX 正文：\n\n"
                         + before_repair
                     )
-                    repaired_raw, _ = chat(
+                    repaired_raw, _ = write_chat(
                         args.api, args.model, fix_sys, fix_usr,
                         max_tokens=section_budget, temperature=0.0,
                         api_key=_api_key)
@@ -2180,7 +2236,6 @@ def main(argv=None) -> int:
     print("写稿   : %d 节，%d 路并发，模型 %s" % (len(segs), workers, args.model),
           flush=True)
     # 渐进式实时预览：写稿前先落盘大纲骨架，每写完一节原子更新 notes.preview.json 供 WebUI 边写边看
-    import threading as _threading
     _preview_lock = _threading.Lock()
     _audit_lock = _threading.Lock()
     _backfill_audit_records: list[dict] = []
@@ -2215,7 +2270,6 @@ def main(argv=None) -> int:
             pass
 
     _flush_preview()
-    pending = d / ".writing-incomplete"
     pending.write_text("写稿尚未完成", encoding="utf8")
 
     def _write_one_with_preview(pair: tuple[int, dict]) -> tuple[str, list[str], bool]:
@@ -2251,6 +2305,8 @@ def main(argv=None) -> int:
             empty_segs.append(seg["label"])
         bodies.append((seg, txt))
 
+    if auth_failed.is_set():
+        return stop_for_auth()
     if empty_segs:
         reason = "写稿或排版失败，未发布。请重试失败章节：" + ", ".join(map(str, empty_segs))
         pending.write_text(reason, encoding="utf8")

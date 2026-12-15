@@ -21,6 +21,11 @@
     .sec-card h2 { font-size:15px; font-weight:700; margin-bottom:10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; color:var(--fg); }
     .ts-chip { display:inline-block; background:var(--acc2-soft); color:var(--acc2); border:1px solid #c7e0f4; border-radius:6px; padding:1px 7px; font-size:12px; font-family:var(--mono); cursor:pointer; }
     .ts-chip:hover { background:var(--acc2); color:#fff; border-color:var(--acc2); }
+    .math-trace { margin:6px 0; border-left:3px solid var(--acc2); padding:5px 12px; }
+    .math-trace summary { cursor:pointer; color:var(--acc2); font-size:13px; }
+    .math-trace p { margin:6px 0; overflow-wrap:anywhere; }
+    .math-trace img { max-height:235px; object-fit:contain; }
+    .math-trace .ts-chip { margin-right:8px; }
     .blk { padding:7px 0; border-top:1px dashed var(--line); font-size:14px; line-height:1.75; color:var(--fg); }
     .blk.formula { background:var(--bg3); padding:8px 12px; border-radius:8px; border-top:none; margin:6px 0; }
     .blk img, .board-grid img { max-width:100%; border-radius:8px; margin-top:8px; border:1px solid var(--line); background:#fff; }
@@ -218,26 +223,81 @@
       }
     }
 
-    function renderNotes() {
+    function mathTrace(it, row) {
+      const data = it.math_review;
+      const labels = {high:"已互证", medium:"对照原图", low:"待复核", conflict:"证据冲突"};
+      if (!data || !Object.hasOwn(labels, data.grade)) return;
+      const details = document.createElement("details");
+      details.className = "math-trace";
+      const add = (tag, text) => {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        details.appendChild(el);
+        return el;
+      };
+      add("summary", labels[data.grade] + " · 查看板书和口述");
+      if (it.kind === "formula" && data.role !== "confirmation") {
+        const formula = row.querySelector("span:not(.ts-chip)");
+        if (formula) {
+          formula.textContent = "$" + it.text + "$";
+          formula.style.cursor = "pointer";
+          formula.addEventListener("click", () => { details.open = !details.open; });
+        }
+      }
+      if (Array.isArray(data.issues) && data.issues.length) add("p", data.issues.join(" · "));
+      if (data.quote) add("p", "课堂转写　" + data.quote);
+      if (DATA.media_url) {
+        for (const [text, t] of [["回听讲解", data.spoken_at ?? it.t], ["查看板书", data.visible_at ?? data.span?.[1]]]) {
+          if (!Number.isFinite(t)) continue;
+          const link = add("button", text + " " + fmt(t));
+          link.className = "ts-chip";
+          link.dataset.t = t;
+        }
+      }
+      for (const [label, path] of [["板书原图", data.image], ["关联课件", data.slide]]) {
+        if (!path || (it.image_url && path === data.image)) continue;
+        const board = DATA.boards.find(b => b.image === path);
+        if (!board?.image_url) continue;
+        add("p", label);
+        const img = add("img", "");
+        img.alt = label; img.loading = "lazy"; img.src = board.image_url;
+      }
+      row.appendChild(details);
+    }
+
+    function renderNotes(onlyReview = false) {
+      onlyReview = onlyReview === true;
       setActiveTab("tab-notes");
       content.innerHTML = "";
       if (!DATA || !DATA.sections.length) {
         content.innerHTML = '<div class="sec-card">暂无 fuse.json 结构化讲义数据（可切换到「成稿 PDF」或「板图墙」查看）。</div>';
         return;
       }
+      const needsReview = it => ["low", "conflict"].includes(it.math_review?.grade);
+      const pending = new Set(DATA.sections.flatMap(s => s.items.filter(needsReview).map(it => it.math_review.image)));
+      if (pending.size) {
+        const toggle = document.createElement("button");
+        toggle.className = "ts-chip";
+        toggle.textContent = onlyReview ? "返回全部讲义" : "只看待复核板书（" + pending.size + "）";
+        toggle.onclick = () => renderNotes(!onlyReview);
+        content.appendChild(toggle);
+      }
       for (const sec of DATA.sections) {
+        if (onlyReview && !sec.items.some(needsReview)) continue;
         const el = document.createElement("div");
         el.className = "sec-card";
         const spans = (sec.time_spans && sec.time_spans.length ? sec.time_spans : (sec.t_start != null ? [[sec.t_start, sec.t_end]] : []));
         const chips = spans.map(([a, b]) => `<span class="ts-chip" data-t="${a}">${fmt(a)}–${fmt(b)}</span>`).join(" ");
         el.innerHTML = `<h2><span>${sec.title}</span>${chips}</h2>`;
         for (const it of sec.items) {
+          if (onlyReview && !needsReview(it)) continue;
           const row = document.createElement("div");
           row.className = "blk " + (it.kind || "");
           const tchip = it.t != null ? `<span class="ts-chip" data-t="${it.t}">${fmt(it.t)}</span> ` : "";
           const img = it.image_url ? `<div><img src="${it.image_url}" loading="lazy" /></div>` : "";
           const safeTxt = (it.text || "").replace(/</g, "&lt;");
           row.innerHTML = `${tchip}<span>${safeTxt}</span>${img}`;
+          mathTrace(it, row);
           el.appendChild(row);
         }
         content.appendChild(el);
@@ -513,7 +573,7 @@
 
     content.addEventListener("click", (e) => {
       const chip = e.target.closest(".ts-chip");
-      if (chip) seek(Number(chip.dataset.t));
+      if (chip && chip.dataset.t != null) seek(Number(chip.dataset.t));
     });
     document.getElementById("tab-notes").onclick = renderNotes;
     tabPdf.onclick = renderPdf;

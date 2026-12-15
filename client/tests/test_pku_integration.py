@@ -96,6 +96,22 @@ class PkuIntegrationTest(unittest.TestCase):
             for key, period in [("a", "1-2"), ("b", "3-4")]]})
         return "高等代数-李老师"
 
+    def test_repair_needs_bidirectional_video_binding(self):
+        course = self._recordings()
+        folder = self.root / course / "2026-12-07"
+        (folder / "build").mkdir(parents=True)
+        (folder / "build/notes.pdf").write_bytes(b"%PDF-1.4")
+        (folder / "2026-12-07.ts").write_bytes(b"x" * 2048)
+        (folder / "pku_meta.json").write_text(json.dumps({
+            "pku_course_id": "classA", "video_id": "b"}))
+        with patch.object(pku_sync.cloud_sync, "cloud_settings", return_value={"enabled": False}):
+            def card():
+                return pku_sync.build_course_view("classA")["videos"][1]
+            self.assertTrue(card()["local_lecture"]["has_video"])
+            self.assertFalse(card()["reuse_video"])
+            pku_sync.bind_video_to_lecture("classA", "b", card()["local_lecture"]["id"])
+            self.assertTrue(card()["reuse_video"])
+
     def test_import_period_and_reuse(self):
         course = self._recordings()
         srv = Mock(cfgmod=cfgmod)

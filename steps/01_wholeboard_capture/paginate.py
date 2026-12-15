@@ -365,8 +365,11 @@ def board_pages(slot: dict, sc: dict) -> list[dict]:
 
     pages = []
 
+    # 混合课的小段仍要求连续 CONFIRM 帧确认墨迹，纯板书课阈值不变。
+    minimum = 10 if slot.get("mixed") else MIN_PAGE_CELLS
+
     def snap(j: int, i_from: int, cause: str) -> None:
-        if cur[j] >= MIN_PAGE_CELLS:
+        if cur[j] >= minimum:
             pages.append({"roi": slot["roi"], "band": slot["band"], "rect": slot["rect"],
                           "i0": slot["i0"] + i_from, "i1": slot["i0"] + j,
                           "t0": float(t[i_from]), "t1": float(t[j]),
@@ -410,7 +413,7 @@ def board_pages(slot: dict, sc: dict) -> list[dict]:
     if last < n - 1:
         j = last + int(np.argmax(cur[last:]))
         snap(j, last, "end")
-        if (j < n - 1 and cur[-1] >= MIN_PAGE_CELLS
+        if (j < n - 1 and cur[-1] >= minimum
                 and not np.array_equal(states[j], states[n - 1])):
             snap(n - 1, last, "end")                             # 结尾的状态和字最多时不同，也留一张
     return pages
@@ -685,7 +688,7 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
                 ink = float((dark_seg[p["i0"]:p["i1"], y0 // GRID:-(-y1 // GRID),
                                        x0 // GRID:-(-x1 // GRID)] >= INK_STRONG)
                             .mean(axis=0).sum())
-                if ink < MIN_PAGE_CELLS:
+                if ink < MIN_PAGE_CELLS and not (10 <= p.get("cells", 0) < MIN_PAGE_CELLS and box is not None):
                     box2 = slide_bbox(p, sc, cal)
                     if box2 is not None:
                         p["rect"] = box2
@@ -909,12 +912,12 @@ def paginate_pip_video(cal: dict, sc: dict) -> list[dict]:
                         pad = np.r_[exposed[0], exposed, exposed[-1]]
                         exposed = (pad[:-2].astype(np.int8) + pad[1:-1] + pad[2:]) >= 2
                 for a, b in _runs(exposed):
-                    if b - a < 2 or float(t[b - 1] - t[a]) < MIN_EPOCH_S:
+                    if b - a < 4 or float(t[b - 1] - t[a]) < 3.0:
                         continue
                     trimmed = _trim_bright_screen_edges([px0, py0, px1, py1], gray[a:b])
                     if trimmed is None:
                         continue
-                    bb_slot = {"roi": cur_roi, "band": 0, "i0": a, "i1": b, "rect": trimmed}
+                    bb_slot = {"mixed": True, "roi": cur_roi, "band": 0, "i0": a, "i1": b, "rect": trimmed}
                     for p in board_pages(bb_slot, sc):
                         p["mode"] = "classroom"
                         p["valid_range"] = [a, b]
@@ -936,7 +939,7 @@ def paginate(cal: dict, sc: dict) -> list[dict]:
         return pages
     pages = []
     for slot in slots_of(cal, sc):
-        pages += paginate_slot(slot, sc)
+        pages += paginate_slot(dict(slot, mixed=bool(cal.get("has_ppt"))), sc)
     pages = apply_layout_modes(cal, sc, pages)
     pages.sort(key=lambda p: (p["roi"], p["t1"], p["band"]))
     return pages

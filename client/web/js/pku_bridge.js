@@ -1220,6 +1220,7 @@
     }
 
     const preparing = new Map();
+    let generationReady = false;
 
     function renderGenCard(title, sub, lec, localCid, playUrl = '', video = null) {
       const remote = video?.cloud_lecture;
@@ -1257,11 +1258,11 @@
         </div>
         <div class="l2t-lec-btns">
           ${video && (remote?.needs_replacement || lec.writing_failed && !remote)
-            ? `<button type="button" class="l2t-btn primary" data-reuse-video="${lec.has_video ? '1' : '0'}"
+            ? `<button type="button" class="l2t-btn primary" data-reuse-video="${video.reuse_video ? '1' : '0'}"
                 data-gen-vid="${esc(video.video_id)}" data-gen-title="${esc(video.title)}"
                 data-gen-date="${esc(video.date)}" data-gen-teacher="${esc(video.teacher)}"
-                data-gen-play="${esc(video.play_url)}" ${status || repairBusy ? 'disabled' : ''}>
-                ${repairBusy ? '正在重新生成…' : '重新生成问题讲义'}</button>` : ''}
+                data-gen-play="${esc(video.play_url)}" ${!generationReady || status || repairBusy ? 'disabled' : ''}>
+                ${!generationReady ? '正在载入实录…' : repairBusy ? '正在重新生成…' : '重新生成问题讲义'}</button>` : ''}
           ${needsVideo || cloudOnly || status
             ? `<button type="button" class="l2t-btn ${needsVideo ? '' : 'primary'}" data-study-read ${status ? 'disabled' : ''}>${esc(readLabel)}</button>`
             : `<a class="l2t-btn primary" href="${esc(rUrl)}">📖 联动阅读</a>`}
@@ -1430,8 +1431,8 @@
 
       const hasActive = sync.running || panelState.capturingIds.size > 0 || vids.some(v => {
         if (v.download?.status === 'downloading') return !preparing.has(v.video_id);
-        if (v.local_lecture?.has_pdf) return false;
         if (v.job && ['queued', 'running'].includes(v.job.status)) return true;
+        if (v.local_lecture?.has_pdf) return false;
         if (v.download && v.download.status === 'enqueued' && (!v.job || !['done', 'succeeded', 'error', 'failed', 'cancelled'].includes(v.job.status))) return true;
         return false;
       });
@@ -1451,7 +1452,7 @@
 
     const api = await waitPyApi(20000);
     if (!api) {
-      if (!panelState.view) {
+      if (!panelState.view || panel.querySelector('[data-gen-vid]')) {
         panel.innerHTML = `<section class="l2t-card"><div class="l2t-head"><div><h2>${esc(rawName)}</h2><p class="l2t-sub">本地客户端桥接响应较慢，请刷新重试。</p></div><div class="l2t-actions"><button type="button" class="l2t-btn primary" onclick="location.reload()">↻ 刷新页面</button></div></div></section>`;
       }
       return;
@@ -1498,7 +1499,18 @@
       const vid = v.video_id;
       if (preparing.has(vid)) return;
       function progress(label) {
+        if (preparing.get(vid) === label) return;
+        const updating = preparing.has(vid);
         preparing.set(vid, label);
+        if (updating && action === 'read') {
+          const card = Array.from(panel.querySelectorAll('[data-study-vid]'))
+            .find(el => el.dataset.studyVid === vid);
+          const button = card?.querySelector('[data-study-read]');
+          if (button) {
+            button.textContent = label;
+            return;
+          }
+        }
         renderViewObject(panelState.view);
       }
       progress('正在准备讲义…');
@@ -1524,7 +1536,21 @@
             teacher: v.teacher, play_url: v.play_url, download_only: true,
           });
           if (!result?.ok) throw new Error(result?.error || '无法下载原视频');
+          let quick = typeof api.pku_download_status === 'function';
           while (panel.isConnected) {
+            if (quick) {
+              let state;
+              try { state = await api.pku_download_status(cid, vid); }
+              catch (_) { quick = false; }
+              if (state?.status === 'downloading') {
+                const pct = Math.round(100 * (state.progress || 0));
+                progress(state.phase === 'media' ? '正在安装视频工具…' :
+                  state.phase === 'remux' ? '正在封装视频…' : '下载视频 ' + pct + '%');
+                await new Promise(resolve => setTimeout(resolve, 750));
+                continue;
+              }
+            }
+            // 完成后再核实讲次与文件，旧客户端仍可使用完整视图。
             const view = await api.pku_get_course_view(cid);
             const current = view.videos?.find(row => row.video_id === vid);
             const task = current?.download;
@@ -1862,12 +1888,15 @@
       const gen = e.target.closest('[data-gen-vid]');
       if (gen) {
         const vid = gen.dataset.genVid;
+        if (!generationReady || gen.disabled || panelState.capturingIds.has(vid)) return;
         if (gen.dataset.confirmRecording && !window.confirm(
           `这条实录缺少唯一标识。请核对原视频，确认使用${gen.dataset.confirmRecording}「${gen.dataset.genTitle}」生成讲义？`
         )) return;
         const playUrl = gen.dataset.genPlay;
         panelState.capturingIds.add(vid);
-        refreshPanel();
+        gen.disabled = true;
+        const label = gen.textContent;
+        gen.textContent = gen.dataset.reuseVideo === '1' ? '正在提交…' : '正在解析视频…';
         try {
           // 直接把 playVideo.action 交给隐藏 WebView2 窗口（原生跟随 302 跳转并带完整登录态，不走易被 CORS 拦的 fetch）
           const res = await api.pku_capture_stream(playUrl, {
@@ -1879,18 +1908,24 @@
             teacher: gen.dataset.genTeacher || '',
             play_url: playUrl,
           });
-          panelState.capturingIds.delete(vid);
           if (res && res.ok) showToast(res.msg || '已开始后台下载并生成讲义 PDF');
           else showToast((res && res.error) || '请先点击一次「观看原视频」');
         } catch (err) {
+          showToast('提交生成任务失败：' + err.message);
+        } finally {
           panelState.capturingIds.delete(vid);
-          showToast('解析视频流失败：' + err.message);
+          try {
+            await refreshPanel();
+          } finally {
+            gen.disabled = false;
+            gen.textContent = label;
+          }
         }
-        refreshPanel();
       }
     });
 
     // 先秒渲染本地缓存视图，再后台同步最新实录；若本地尚无该课记录再等待首次同步
+    generationReady = true;
     await refreshPanel();
     const hadVideos = (panelState.view?.videos || []).length > 0;
     const stale = (Date.now() / 1000 - (panelState.view?.updated_at || 0)) > 600;
@@ -2065,6 +2100,8 @@
       confirmDelCat: '',
     };
 
+    const politics = initial?.politics_pattern && new RegExp(initial.politics_pattern);
+    const isPolitics = c => politics && politics.test(c.clean_name.replace(/\s+/g, ''));
     const renderBoard = () => {
       const cats = state.layout.categories || [];
       const defaults = new Set(state.layout.default_categories || ['专业课', '思政课', '通识课', '体育课', '外语课', '其他']);
@@ -2077,7 +2114,8 @@
       if (!buckets.has(fallbackCat)) buckets.set(fallbackCat, []);
 
       for (const c of courses) {
-        const assigned = cc[c.pku_course_id];
+        const assigned = isPolitics(c) && !state.layout.manual_overrides?.includes(c.pku_course_id)
+          ? '思政课' : cc[c.pku_course_id];
         const target = (assigned && buckets.has(assigned)) ? assigned : fallbackCat;
         buckets.get(target).push(c);
       }
@@ -2098,7 +2136,8 @@
         const canDel = !defaults.has(cat);
         const rowsHtml = list.length ? list.map(c => {
           const rp = replays[c.pku_course_id];
-          const hasReplay = Boolean(rp && rp.has_replay);
+          // 新用户也能直达实录。只有教学网明确提示无录像时才隐藏入口。
+          const hasReplay = rp?.has_replay || !rp?.confirmed_empty || (Date.now() / 1000 - (rp?.checked_at || 0)) > 21600;
           const vc = rp ? Number(rp.video_count || 0) : 0;
           const replayHref = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(c.pku_course_id)}&mode=view`;
           return `<li class="l2t-home-course" draggable="true" data-home-cid="${esc(c.pku_course_id)}">
@@ -2326,21 +2365,24 @@
         `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(cid)}&mode=view`,
         `${location.origin}/webapps/blackboard/content/launchLink.jsp?course_id=${encodeURIComponent(cid)}&tool_id=_1761_1&tool_type=TOOL&mode=view&mode=reset`,
       ];
+      let empty = false;
       for (const u of urls) {
         try {
           const got = await fetchDocFollow(u, 2);
           if (!got || !got.doc) continue;
+          const list = got.doc.querySelector('#listContainer_databody, table.inventory, #listContainer');
+          if (list && /暂无(?:课堂)?(?:实录|录像|视频|数据)|没有(?:可显示的)?(?:项目|记录|内容)|无可显示的项目/.test(list.textContent.trim())
+              && !list.querySelector('a[href*="playVideo"]')) {
+            empty = true;
+            continue;
+          }
           const vids = parseVideoListDoc(got.doc, got.finalUrl);
           if (vids.length > 0) return { has_replay: true, video_count: vids.length };
           const playLinks = got.doc.querySelectorAll('a[href*="playVideo.action"]').length;
           if (playLinks > 0) return { has_replay: true, video_count: playLinks };
-          // 如果页面明确渲染了实录列表容器且确实为空，无需再试备用地址
-          if (got.doc.querySelector('#listContainer_databody, table.inventory, #listContainer')) {
-            return { has_replay: false, video_count: 0 };
-          }
         } catch (_) {}
       }
-      return { has_replay: false, video_count: 0 };
+      return empty ? { has_replay: false, confirmed_empty: true, video_count: 0 } : null;
     };
 
     const probeAllReplays = async (force = false) => {
@@ -2350,7 +2392,7 @@
       const need = courses.filter(c => {
         if (force) return true;
         const r = existing[c.pku_course_id];
-        return !r || !r.checked_at || (nowSec - r.checked_at) > 21600;
+        return !r || (!r.has_replay && !r.confirmed_empty) || !r.checked_at || (nowSec - r.checked_at) > 21600;
       });
       if (!need.length) return;
       state.probingReplays = true;
@@ -2364,23 +2406,20 @@
           const cur = need[idx++];
           const res = await probeSingleCourseReplay(cur.pku_course_id);
           if (!board.isConnected) return;
+          if (!res) continue;
           updates[cur.pku_course_id] = res;
           state.layout.replay_status = {
             ...(state.layout.replay_status || {}),
             [cur.pku_course_id]: { ...res, checked_at: Date.now() / 1000 },
           };
-          // 每探测完一门课立即刷新并增量落盘，无需等全部 15 门完成即可秒亮「▶ 回放，启动！」
           renderBoard();
-          if (res.has_replay && typeof api.pku_update_home_replays === 'function') {
-            api.pku_update_home_replays({ [cur.pku_course_id]: res }).catch(() => {});
-          }
         }
       };
       await Promise.all(Array.from({ length: Math.min(concurrency, need.length) }, worker));
       state.probingReplays = false;
       if (Object.keys(updates).length && typeof api.pku_update_home_replays === 'function') {
         const res = await api.pku_update_home_replays(updates);
-        if (res && !res.error) state.layout = res;
+        if (res?.replay_status) state.layout.replay_status = res.replay_status;
       }
       renderBoard();
     };
@@ -2393,7 +2432,9 @@
 
     // 2. 若有新课程尚未分类，调用后端大模型自动分类并永久缓存
     const ccNow = state.layout.course_category || {};
-    const hasUnclassified = courses.some(c => !ccNow[c.pku_course_id]);
+    probeAllReplays(false).catch(err => console.warn('回放检测失败', err));
+    const hasUnclassified = courses.some(c => !ccNow[c.pku_course_id] ||
+      (isPolitics(c) && ccNow[c.pku_course_id] !== '思政课' && !initial.manual_overrides?.includes(c.pku_course_id)));
     if (hasUnclassified && typeof api.pku_classify_home_courses === 'function') {
       state.classifying = true;
       renderBoard();
@@ -2401,15 +2442,12 @@
         courses.map(c => ({ pku_course_id: c.pku_course_id, name: c.raw_name })),
         false,
       )).then(clsRes => {
-        if (clsRes && !clsRes.error) state.layout = clsRes;
+        if (clsRes && !clsRes.error) state.layout = { ...clsRes, replay_status: state.layout.replay_status };
       }).catch(err => console.warn('课程分类失败', err)).finally(() => {
         if (!board.isConnected) return;
         state.classifying = false;
         renderBoard();
-        probeAllReplays(false).catch(() => {});
       });
-    } else {
-      probeAllReplays(false).catch(() => {});
     }
     return { board, restore: () => hiddenOriginals.forEach(el => { el.style.display = ''; }) };
   }

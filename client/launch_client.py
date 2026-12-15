@@ -299,6 +299,10 @@ class DesktopActions:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def pku_download_status(self, cid, vid):
+        query = urllib.parse.urlencode({"cid": cid, "vid": vid})
+        return _get_local_json(self._base, "/api/pku/download-status?" + query, timeout=5)
+
     def pku_get_course_view(self, course_id):
         try:
             cid = urllib.parse.quote(str(course_id or ""), safe="")
@@ -380,11 +384,14 @@ class DesktopActions:
             return {"ok": False, "error": str(exc)}
 
     def pku_prepare_study(self, cid, vid):
+        started = time.monotonic()
         try:
             return _post_local_json(self._base, "/api/pku/prepare-study",
                                     {"pku_course_id": cid, "video_id": vid}, timeout=180)
         except Exception as exc:
             return {"error": str(exc)}
+        finally:
+            print(f"[L2T capture] prepare={time.monotonic()-started:.2f}s", file=sys.stderr, flush=True)
 
     def pku_distill_alerts(self, lecture_id, force=False):
         try:
@@ -580,7 +587,9 @@ class DesktopActions:
 
         import webview
 
+        started = time.monotonic()
         with self._cap_serial:
+            acquired = time.monotonic()
             ev = threading.Event()
             with self._cap_lock:
                 self._cap_event = ev
@@ -635,7 +644,8 @@ class DesktopActions:
                 else:
                     _attach_pku_injector(cap_win, self._base, include_art=False)
 
-                print(f"[L2T capture] reg_ok={reg_ok['done']} loading={str(player_url)[:120]}", file=sys.stderr, flush=True)
+                print(f"[L2T capture] reg_ok={reg_ok['done']} queue={acquired-started:.2f}s setup={time.monotonic()-acquired:.2f}s", file=sys.stderr, flush=True)
+                loading = time.monotonic()
                 cap_win.load_url(str(player_url))
                 got = ev.wait(timeout=25.0)
                 with self._cap_lock:
@@ -643,7 +653,7 @@ class DesktopActions:
                     self._cap_event = None
                     self._cap_result = None
                 n_keys = len(res.get("aes_keys") or {}) if isinstance(res, dict) else 0
-                print(f"[L2T capture] got={got} has_url={bool(res and res.get('stream_url'))} aes_keys={n_keys}", file=sys.stderr, flush=True)
+                print(f"[L2T capture] player={time.monotonic()-loading:.2f}s got={got} has_url={bool(res and res.get('stream_url'))} aes_keys={n_keys}", file=sys.stderr, flush=True)
             finally:
                 if cap_win is not None:
                     try:
@@ -791,6 +801,15 @@ def main(argv: list[str] | None = None) -> int:
                 actions._window.events.loaded += lambda: threading.Thread(target=_boot_to_pku, daemon=True).start()
             profile_dir = runtime / "webview_profile"
             profile_dir.mkdir(parents=True, exist_ok=True)
+            def confirm_boot(*_):
+                # 初始空白引导页加载不代表课程窗口已经可用。
+                if not use_classic and not (actions._window.get_current_url() or "").startswith("https://"):
+                    return
+                if server.poll() is None and worker.poll() is None:
+                    from app import updater
+                    updater.mark_boot_ok(REPO)
+
+            actions._window.events.loaded += confirm_boot
             webview.start(private_mode=False, storage_path=str(profile_dir))
             return 0
 

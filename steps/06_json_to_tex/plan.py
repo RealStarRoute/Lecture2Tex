@@ -106,6 +106,8 @@ def collect(fuse: dict) -> tuple[list[dict], list[dict], list[dict]]:
                 continue
             kind = str(b.get("kind") or "")
             src = str(b.get("src") or "")
+            if b.get("reference_only") or src.startswith("math:"):
+                continue
             if kind == "figure":
                 figures.append(b)
                 continue
@@ -134,6 +136,11 @@ def build_prompt(board: list[dict], speech: list[dict]) -> str:
         rows.append("板 %s%s" % (stem, span))
         for b in bl:
             text = re.sub(r"\s*\n\s*", " / ", str(b.get("text") or "").strip())
+            slides = {h["slide"] for h in (b.get("teaching") or {}).values() if h.get("slide")}
+            if slides:
+                text = "〔关联课件，优先与该页合讲：" + "、".join(sorted(slides)) + "〕" + text
+            elif any(h.get("mode") == "ppt" for h in (b.get("teaching") or {}).values()):
+                text = "〔课件 " + str(b.get("board") or "") + "〕" + text
             rows.append("  %s  %s" % (_line_id(str(b.get("src") or "")), text))
     sp = []
     for b in speech:
@@ -293,7 +300,7 @@ def validate(raw: Any, board: list[dict], speech: list[dict]
             continue
         fp = _fingerprint(board[i].get("text"))
         twin = next((j for f, j in kept_fp if _similar(fp, f)), None)
-        if twin is not None:
+        if twin is not None and not any(h.get("writing") == "new" for h in (board[i].get("teaching") or {}).values()):
             dropped.append({"line": board[i].get("src"), "twin": board[twin].get("src")})
         else:
             missing.append(i)
@@ -372,6 +379,19 @@ def apply(fuse: dict, plan: list[dict], board: list[dict], speech: list[dict],
                 if isinstance(s["t_start"], (int, float)) and s["t_start"] <= t:
                     idx = j
         out_secs[idx]["blocks"].append(g)
+    # 复核过的公式始终跟着原图，不进入模型的分节提示。
+    verified = {}
+    for sec in fuse["sections"]:
+        for b in sec.get("blocks", []):
+            if str(b.get("src")).startswith("math:"):
+                verified.setdefault(b.get("board"), []).append(b)
+    for sec in out_secs:
+        blocks = []
+        for b in sec["blocks"]:
+            if b.get("kind") == "figure":
+                blocks.extend(verified.pop(b.get("image"), []))
+            blocks.append(b)
+        sec["blocks"] = blocks
     doc = dict(fuse)
     doc["sections"] = out_secs
     meta = dict(fuse.get("meta") or {})

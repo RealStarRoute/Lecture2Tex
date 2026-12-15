@@ -112,7 +112,8 @@ class MockEndpoint:
     def judge_calls(self):
         with self._lock:
             calls = list(self.calls)
-        return [c for c in calls if "拆成" not in c["messages"][0]["content"]]
+        return [c for c in calls if "拆成" not in c["messages"][0]["content"]
+                and "课堂讲义辩护人" not in c["messages"][0]["content"]]
 
     #: 提示里证据行的格式：``- src 00:42 formula：原文``
     _EV_RE = re.compile(r"^- (\S+) (\d\d:\d\d) \w+：(.*)$")
@@ -236,7 +237,11 @@ class MockEndpoint:
                     return
                 system = body["messages"][0]["content"]
                 user_text = body["messages"][-1]["content"]
-                if "定点复核" in system:
+                if "课堂讲义辩护人" in system:
+                    content = json.dumps({"decision": "error", "proof": "L6 代入 a=b=1，原式左边为零，右边为四"})
+                elif "独立验收员" in system:
+                    content = json.dumps({"decision": "fixed", "proof": "L6 已改为平方差，代入 a=b=1 两边均为零"})
+                elif "定点复核" in system:
                     # 定点复核：必须逐条回答（新协议不允许空列表代表全部否定）
                     content = json.dumps(
                         outer._focus(user_text,
@@ -404,7 +409,7 @@ class WorkflowEndToEndTest(unittest.TestCase):
                 rc = run_cli(wd.path, "--workflow", "single", endpoint=ep)
                 self.assertEqual(rc, 0)
                 rep = wd.report
-                self.assertEqual(rep["status"], "pass")
+                self.assertEqual(rep["status"], "partial")
                 self.assertEqual(rep["confirmed_errors"], [])
                 self.assertTrue(rep["pending"])
                 # 单条评审线：没有任何独立票，只能是待复核
@@ -441,7 +446,7 @@ class WorkflowEndToEndTest(unittest.TestCase):
                              endpoint=ep)
                 self.assertEqual(rc, 0)
                 rep = wd.report
-                self.assertEqual(rep["status"], "pass")
+                self.assertEqual(rep["status"], "partial")
                 self.assertEqual(rep["confirmed_errors"], [])
                 self.assertTrue(rep["pending"])
                 self.assertFalse(rep["coverage"]["review"]["blind_judges"])
@@ -717,14 +722,14 @@ class RewriteAttemptTest(unittest.TestCase):
         finally:
             ep.close()
 
-    def test_attempt_one_resets_history(self):
+    def test_attempt_one_preserves_history(self):
         ep = MockEndpoint("good")
         try:
             with Workdir() as wd:
                 run_cli(wd.path, endpoint=ep)
                 run_cli(wd.path, "--attempt", "1", endpoint=ep)
                 rep = wd.report
-                self.assertEqual(rep["attempt_count"], 1)
+                self.assertEqual(rep["attempt_count"], 2)
                 self.assertFalse(rep["rewrite"]["performed"])
         finally:
             ep.close()

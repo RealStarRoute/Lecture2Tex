@@ -165,6 +165,8 @@ class OcrLine:
     # 只能停在 board_only（2026-10-18 实测 13/23）。
     match_text: str | None = None
 
+    teaching: dict = field(default_factory=dict)
+
     @property
     def is_formula(self) -> bool:
         # ``text`` 里可能只是混排（例如「例1 设 f(x)=x^2+1」），不能仅凭
@@ -194,8 +196,10 @@ class BoardInfo:
     #: 去重归并后的多时段列表 [[t0, t1], ...]；空时退回单一 [t_start, t_done]
     time_spans: list[tuple[float, float]] = field(default_factory=list)
 
+    mode: str | None = None
+
     def to_dict(self) -> dict:
-        d = {"key": self.key, "image": self.image,
+        d = {"key": self.key, "image": self.image, "mode": self.mode,
              "t_start": self.t_start, "t_done": self.t_done,
              "n_lines": len(self.lines), "raw_path": self.raw_path}
         if self.time_spans:
@@ -270,6 +274,11 @@ def normalize_asr(doc: Any) -> tuple[list[AsrItem], list[AsrUnit], str, float,
         compression_ratio 只有 0.43~0.57；真实讲课短句 cr 都 ≥0.78，
         所以三个条件同时成立才判可疑，不会误伤「你就说/然后呢」这类。
         """
+        # 片头字幕与引流语不能作为教师强调某个词的证据。
+        compact = re.sub(r"[\s，。！!、]", "", str(seg.get("text") or ""))
+        if (_as_float(seg.get("start")) or 0) < 120 and re.fullmatch(
+                r"字幕志愿者[\w·]{1,16}|谢谢观看|请不吝点赞订阅转发打赏支持.{1,24}", compact):
+            return True
         if seg.get("suspect"):
             return True
         if "avg_logprob" not in seg or "compression_ratio" not in seg:
@@ -475,6 +484,51 @@ def _split_ocr_region(text: str, latex: str | None,
     return out
 
 
+def _is_whole_board_region(region: dict, doc: dict) -> bool:
+    box = _bbox(_first(region, OCR_BBOX_KEYS))
+    size = doc.get("image_size") if isinstance(doc, dict) else None
+    if not box or not isinstance(size, (tuple, list)) or len(size) != 2:
+        return False
+    w, h = map(_as_float, size)
+    return bool(w and h and box[2]-box[0] >= .9*w and box[3]-box[1] >= .9*h)
+
+
+def _split_whole_board(text: str) -> list[str]:
+    """仅在顶层空行、显式换行或独立公式边界分段，环境内部原样保留。"""
+    if r"\begin{document}" in text and r"\end{document}" in text:
+        text = text.split(r"\begin{document}", 1)[1].split(r"\end{document}", 1)[0]
+    parts, buf = [], []
+    depth = 0
+    def flush():
+        value = "\n".join(buf).strip()
+        if value:
+            parts.append(value)
+        buf.clear()
+    for line in text.splitlines():
+        s = line.strip()
+        if depth == 0 and (not s or s.startswith((r"\begin{", r"\[", "$$"))):
+            flush()
+        if not s and not depth:
+            continue
+        depth += len(re.findall(r"\\begin(?=\{)|\\\[|\\\(|(?<!\\)\{", s))
+        depth -= len(re.findall(r"\\end(?=\{)|\\\]|\\\)|(?<!\\)\}", s))
+        if s.count("$$") % 2:
+            depth += -1 if depth else 1
+        if depth < 0:
+            return [text.strip()]
+        if not depth and s.endswith("\\\\"):
+            buf.append(line.rstrip()[:-2])
+            flush()
+        else:
+            buf.append(line)
+            if not depth and (s.endswith((r"\]", "$$")) or re.search(r"\\end\{[^}]+\}$", s)):
+                flush()
+    if depth:
+        return [text.strip()]
+    flush()
+    return parts
+
+
 def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
                   t_source: str, prefix: str) -> list[OcrLine]:
     regions = (doc.get("regions") or doc.get("lines") or []) if isinstance(doc, dict) else (
@@ -494,8 +548,11 @@ def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
         compact = re.sub(r"[\s\[\]【】()（）{}<>?？,，。.;；:：]", "", text)
         if not compact or (len(text) <= 12 and ("?" in text or "？" in text)):
             continue                         # [?] 是“整块看不清”占位，不是板书
-        for line_text, line_latex, line_kind in _split_ocr_region(
-                text, latex, r.get("kind")):
+        if board.mode == "classroom" and _is_whole_board_region(r, doc) and latex:
+            chunks = [(part, part, r.get("kind")) for part in _split_whole_board(text)]
+        else:
+            chunks = _split_ocr_region(text, latex, r.get("kind"))
+        for line_text, line_latex, line_kind in chunks:
             if not line_text.strip():
                 continue
             n += 1
@@ -555,7 +612,7 @@ def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
         board = BoardInfo(f"B{bi+1:03d}", image, t_start, t_done,
                           raw_path=str(workdir / "boards.json"),
                           panel=None if b.get("board_id") is None else str(b.get("board_id")),
-                          time_spans=spans)
+                          time_spans=spans, mode=b.get("mode"))
         oc = _find_board_ocr_file(workdir, image, board_ocr_dir)
         if oc is None:
             _warn(warnings, "board_ocr_missing", f"board {image} has no OCR result", board=image)
@@ -568,6 +625,14 @@ def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
             board.raw_path = str(oc)
             board.lines = _region_lines(doc, board, t_done, t_src, f"{board.key}L")
             lines.extend(board.lines)
+        if (not board.lines and b.get("cause") == "mixed_delta"
+                and re.fullmatch(r"boards/delta_[0-9]+[.]png", image)
+                and (workdir / image).is_file()):
+            # 图形可能完全没有文字。保留图片定位锚点，禁止把占位当成 OCR 内容。
+            anchor = OcrLine(f"{board.key}L000", "", None, t_done, t_src, image,
+                             board.key, None, "image_anchor", True, board.raw_path)
+            board.lines.append(anchor)
+            lines.append(anchor)
         if t_done is None:
             _warn(warnings, "board_time_unknown", f"board {image} has no t_done", board=image)
         boards.append(board)
@@ -600,18 +665,20 @@ def _drop_carried_lines(boards: list[BoardInfo]) -> list[OcrLine]:
     """
     from difflib import SequenceMatcher
 
-    seen: dict[str, list[str]] = {}
+    seen: dict[tuple[str | None, str], list[str]] = {}
     dropped: list[OcrLine] = []
     for b in boards:
         if b.panel is None:
             continue
-        prior = seen.setdefault(b.panel, [])
+        prior = seen.setdefault((b.mode, b.panel), [])
         kept: list[OcrLine] = []
         for ln in b.lines:
             fp = _fingerprint(ln.text)
             dup = len(fp) >= CARRY_MIN_CHARS and any(
                 SequenceMatcher(None, fp, old, autojunk=False).ratio() >= CARRY_SIMILARITY
                 for old in prior)
+            if ln.teaching.get("writing") == "new":
+                dup = False
             (dropped if dup else kept).append(ln)
         prior.extend(_fingerprint(ln.text) for ln in b.lines)
         b.lines = kept
@@ -853,6 +920,8 @@ def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
         raw_ocr = {"boards": raw_ocr.get("boards", []) if isinstance(raw_ocr, dict) else [],
                    "board_ocr": board_docs}
         boards, lines = _load_boards(wd, raw_ocr, bod, warnings)
+        from teaching import annotate
+        annotate(wd, boards, raw_ocr["boards"], units)
         carried = _drop_carried_lines(boards)
         if carried:
             gone = {id(x) for x in carried}

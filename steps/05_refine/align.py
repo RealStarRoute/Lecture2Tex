@@ -491,6 +491,8 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
             wide_toks = {u.id: tokens(u.match_text or u.text) for u in wide_units}
             reanchor_thresh = max(min_score + 0.14, 0.48)
             for a in aligned:
+                if a.line.teaching.get("evidence") == "mixed_delta":
+                    continue  # 已定位的局部变化不跨镜头另找同名术语
                 if a.time_quality not in ("board_only", "unknown"):
                     continue
                 lt = line_tokens.get(a.line.key) or set()

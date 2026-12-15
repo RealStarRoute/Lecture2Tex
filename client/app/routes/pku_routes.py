@@ -162,6 +162,11 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         handler._json(hit or {"matched": False, "course": "", "pku_course_id": "", "reason": ""})
         return True
 
+    if method == "GET" and path == "/api/pku/download-status":
+        task = dlmod.get_downloads_snapshot().get(f"{q.get('cid')}:{q.get('vid')}", {})
+        handler._json({k: task.get(k) for k in ("status", "progress", "phase")})
+        return True
+
     if method == "GET" and path.startswith("/api/pku/course/"):
         cid = urllib.parse.unquote(path[len("/api/pku/course/"):]).strip()
         if not cid:

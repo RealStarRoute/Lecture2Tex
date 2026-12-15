@@ -670,6 +670,7 @@ def deliver(
     out: Path,
     det=None,
     *,
+    progress=None,
     filter_screen: bool | None = None,
     screen_cls_model: str | None = None,
 ) -> list[dict]:
@@ -701,6 +702,9 @@ def deliver(
     seen_list: list[float] = []
     img_widths: list[int] = []
 
+    processed = 0
+    if progress:
+        progress(0, len(pages))
     for chunk_idxs in chunks:
         chunk_frame_ids = sorted({i for k in chunk_idxs for i in views[k]})
         frames = read_frames(video, cal, sc["t"], chunk_frame_ids)
@@ -728,8 +732,11 @@ def deliver(
 
         for k in chunk_idxs:
             p = pages[k]
+            processed += 1
             v = [i for i in views[k] if i in frames]
             if not v:
+                if progress:
+                    progress(processed, len(pages))
                 continue
             if p.get("mode") == "ppt":
                 f = frames[v[0]]
@@ -754,6 +761,8 @@ def deliver(
             png_bufs.append(_encode_png_fast(im))
             del im, valid
 
+            if progress:
+                progress(processed, len(pages))
         del frames, person
         gc.collect()
 
@@ -807,6 +816,15 @@ def deliver(
             rows = [rows[i] for i in keep_idx]
             kept_bufs = [kept_bufs[i] for i in keep_idx]
 
+    # 分开保留原始整板与同屏局部书写；增量图仍走既有的 OCR、插图和互证入口。
+    if os.getenv("MIXED_BOARD_CAPTURE", "1") != "0":
+        from mixed_capture import video_pages
+        extras = [(row, _encode_png_fast(img)) for row, img in
+                  video_pages(video, sc, cal, rows)]
+        if extras:
+            merged = sorted(list(zip(rows, kept_bufs)) + extras, key=lambda pair: pair[0]["t_done"])
+            rows, kept_bufs = map(list, zip(*merged))
+            print(f"[同屏] 新增 {len(extras)} 个板书局部或课件页面", flush=True)
     (out / "boards").mkdir(exist_ok=True)
     for old in (out / "boards").glob("*.png"):
         old.unlink()

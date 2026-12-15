@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from . import config
 
@@ -16,33 +16,52 @@ _LOCK = threading.Lock()
 _ACTIVE = {}
 
 
+_INIT_LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
+_ready_db = None
+
+
+def _initialize(db, path):
+    global _ready_db
+    # 只在首次打开或文件替换后初始化。只读验签不再争用写锁。
+    with _INIT_LOCK:
+        info = path.stat()
+        identity = (path, info.st_dev, info.st_ino)
+        if identity == _ready_db:
+            return
+        if os.name == "posix":
+            path.chmod(0o600)
+        db.execute("PRAGMA journal_mode=WAL").fetchone()
+        db.execute('CREATE TABLE IF NOT EXISTS secret (id INTEGER PRIMARY KEY, value BLOB)')
+        db.execute('INSERT OR IGNORE INTO secret VALUES (1, ?)', (secrets.token_bytes(32),))
+        db.execute('CREATE TABLE IF NOT EXISTS usage (subject TEXT, kind TEXT, bucket INTEGER, amount INTEGER, PRIMARY KEY(subject,kind,bucket))')
+        db.execute('CREATE INDEX IF NOT EXISTS usage_by_kind_bucket ON usage(kind,bucket)')
+        db.execute('CREATE TABLE IF NOT EXISTS spent (nonce TEXT PRIMARY KEY, expires INTEGER)')
+        db.execute('CREATE TABLE IF NOT EXISTS revoked (subject TEXT PRIMARY KEY)')
+        db.commit()
+        _ready_db = identity
+
+
 @contextmanager
-def database():
+def database(*, readonly=False):
     directory = config.db_dir()
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'gateway_security.sqlite3'
-    db = sqlite3.connect(path, timeout=10)
-    if os.name == "posix":
-        path.chmod(0o600)
-    db.execute('CREATE TABLE IF NOT EXISTS secret (id INTEGER PRIMARY KEY, value BLOB)')
-    db.execute('INSERT OR IGNORE INTO secret VALUES (1, ?)', (secrets.token_bytes(32),))
-    db.execute('CREATE TABLE IF NOT EXISTS usage (subject TEXT, kind TEXT, bucket INTEGER, amount INTEGER, PRIMARY KEY(subject,kind,bucket))')
-    db.execute('CREATE INDEX IF NOT EXISTS usage_by_kind_bucket ON usage(kind,bucket)')
-    db.execute('CREATE TABLE IF NOT EXISTS spent (nonce TEXT PRIMARY KEY, expires INTEGER)')
-    db.execute('CREATE TABLE IF NOT EXISTS revoked (subject TEXT PRIMARY KEY)')
-    db.commit()
+    db = sqlite3.connect(path, timeout=15)
     try:
-        yield db
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
+        _initialize(db, path)
+        if readonly:
+            db.execute("PRAGMA query_only=ON")
+        # 仅串行化短写事务。模型请求和网络传输始终在事务外执行。
+        with nullcontext() if readonly else _WRITE_LOCK:
+            with db:
+                yield db
     finally:
         db.close()
 
 
 def _sign(doc):
-    with database() as db:
+    with database(readonly=True) as db:
         key = db.execute('SELECT value FROM secret WHERE id=1').fetchone()[0]
     raw = base64.urlsafe_b64encode(json.dumps(doc, separators=(',', ':')).encode()).decode().rstrip('=')
     return raw + '.' + hmac.new(key, raw.encode(), hashlib.sha256).hexdigest()
@@ -58,7 +77,7 @@ def verify(token, kind):
             raise ValueError
         if doc['kind'] != kind or doc['exp'] < time.time():
             raise ValueError
-        with database() as db:
+        with database(readonly=True) as db:
             if db.execute('SELECT 1 FROM revoked WHERE subject=?', (doc.get('sid', ''),)).fetchone():
                 raise ValueError
         return doc

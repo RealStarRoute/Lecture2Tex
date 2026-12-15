@@ -23,13 +23,22 @@ def configure():
 if __name__ == "__main__":
     configure()
     try:
-        from app import student_storage
+        from app import student_storage, updater
         student_storage.configure()
+        if "--updated" not in sys.argv:
+            try:
+                upd = updater.run_mandatory_update_ui(ROOT)
+            except updater.LauncherUpgradeRequired as exc:
+                ctypes.windll.user32.MessageBoxW(0, str(exc), "请更新记学启动器", 48)
+                sys.exit(1)
+            if upd.get("updated"):
+                # 由独立引导器在当前进程退出后重启，避免同时加载两版模块。
+                sys.exit(42)
         from webview.platforms import winforms
         if winforms.renderer != "edgechromium":
             raise RuntimeError("请先安装 Microsoft Edge WebView2 Runtime")
         from client.launch_client import main
-        result = main()
+        result = main([])
         if result:
             raise RuntimeError("请检查本地服务启动日志和 WebView2 运行环境。")
     except Exception as exc:

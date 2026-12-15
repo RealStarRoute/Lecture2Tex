@@ -50,6 +50,8 @@ def build_reader_payload(work: Path, job_id: str) -> dict[str, Any]:
     for idx, sec in enumerate(fuse.get("sections") or [], 1):
         items: list[dict[str, Any]] = []
         for blk in sec.get("blocks") or sec.get("items") or []:
+            if blk.get("reference_only"):
+                continue
             kind = str(blk.get("kind") or blk.get("type") or "text")
             t = blk.get("t")
             if t is None and isinstance(blk.get("t_span"), list) and blk["t_span"]:
@@ -62,6 +64,10 @@ def build_reader_payload(work: Path, job_id: str) -> dict[str, Any]:
                 "text": str(blk.get("text") or blk.get("latex") or "").strip(),
                 "t": round(float(t), 2) if isinstance(t, (int, float)) else None,
             }
+            review = blk.get("math_review")
+            if isinstance(review, dict):
+                item["math_review"] = {k: review.get(k) for k in
+                    ("grade", "role", "quote", "issues", "span", "image", "slide", "spoken_at", "visible_at")}
             if img_rel and safe_asset_path(work, str(img_rel)):
                 item["image_url"] = f"/api/jobs/{job_id}/asset/{str(img_rel).lstrip('/')}"
             if item["text"] or item.get("image_url"):
@@ -94,6 +100,7 @@ def build_reader_payload(work: Path, job_id: str) -> dict[str, Any]:
         if rel and safe_asset_path(work, rel):
             boards_out.append({
                 "stem": b.get("stem") or Path(rel).stem,
+                "image": rel,
                 "mode": b.get("mode") or "",
                 "t_start": b.get("t_start"),
                 "t_done": b.get("t_done"),

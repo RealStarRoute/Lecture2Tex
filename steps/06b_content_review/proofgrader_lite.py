@@ -1397,6 +1397,7 @@ def _defend_focus_upheld(complete, block: dict, judgements: list[dict], *,
     user = "\n".join([
         "【片段位置】原文件第 %d–%d 行" % (block["lines"][0]["line"], block["lines"][-1]["line"]),
         "【就近标题】%s" % (block.get("title") or "（无）"),
+        _context_text(block).strip(),
         "",
         "【讲义原文】",
         rows,
@@ -1545,7 +1546,8 @@ def focus_review(complete, block, clues: list[dict], *,
 # ═══════════════════════════════════════════════════════════════════════
 def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
            runs: int | None = None, aggregate: str = DEFAULT_AGGREGATE,
-           reference=None, rubric=None, focus: bool = False) -> dict:
+           reference=None, rubric=None, focus: bool = False,
+           verify_upheld: bool | None = None) -> dict:
     """评审一个分块，返回可直接 JSON 序列化的结论。
 
     参数
@@ -1879,7 +1881,7 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                  if (c["tex_line"], _norm_ws(c["quote"])) not in done]
         focus_trace["candidates"] = len(clues)
         if clues:
-            res = focus_review(complete, blk, clues, evidence_text=ev_text)
+            res = focus_review(complete, blk, clues, evidence_text=ev_text, verify_upheld=verify_upheld)
             focus_trace["attempts"] = res.get("attempts", 1)
             focus_trace["summary"] = res.get("summary") or ""
             if res["status"] != "ok":

@@ -722,6 +722,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
                 self.close_connection = True
                 return self._json({"error": "请求长度无效"}, 400)
+        if hosted and method == "GET" and path.startswith("/api/v1/client/"):
+            from app.routes import cloud_routes
+            return cloud_routes.client_download(self, path, cfg)
         if hosted and path == "/healthz" and method == "GET":
             return self._json({"ok": True})
         local_client = (not hosted and os.environ.get("LECTURE_LOCAL_CLIENT") == "1"

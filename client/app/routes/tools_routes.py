@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -73,6 +74,10 @@ def _save_file_to_downloads(src: Path, filename: str) -> Path:
         except OSError:
             pass
     return target
+
+
+_sheet_progress = {}
+_sheet_guard = threading.Lock()
 
 
 def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
@@ -238,6 +243,12 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         return True
 
     # --- 4. 一页 A4 考前速查卡（Cheat Sheet PDF） ---
+    if method == "GET" and path == "/api/tools/cheatsheet-progress":
+        with _sheet_guard:
+            state = _sheet_progress.get((username, q.get("request_id")), {})
+        handler._json(state)
+        return True
+
     if method == "POST" and path == "/api/tools/cheatsheet":
         body = handler._body()
         course_id = str(body.get("course_id") or "").strip()
@@ -245,9 +256,17 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         if lecture_ids is not None and not isinstance(lecture_ids, list):
             handler._json({"error": "lecture_ids 必须是列表"}, 400)
             return True
+        request_id = str(body.get("request_id") or "")[:64]
+        key = (username, request_id)
+
+        def update(stage, done, total):
+            if request_id:
+                with _sheet_guard:
+                    _sheet_progress[key] = dict(stage=stage, done=done, total=total)
+
         try:
             res = csmod.generate_cheatsheet(
-                course_id,
+                course_id, progress=update,
                 lecture_ids=[str(x) for x in lecture_ids] if lecture_ids else None,
                 pages=body.get("pages", 1),
                 columns=int(body.get("columns") or 3),
@@ -259,6 +278,9 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             handler._json(res)
         except ValueError as exc:
             handler._json({"error": str(exc)}, 400)
+        finally:
+            with _sheet_guard:
+                _sheet_progress.pop(key, None)
         return True
 
     if method == "GET" and path.startswith("/api/tools/cheatsheet/"):

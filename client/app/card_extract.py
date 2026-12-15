@@ -58,11 +58,29 @@ def source(folder):
         return "\n".join(pages)
 
 
+class NoLessonContent(ValueError):
+    """正文明确标明仅有考务，没有课程知识点。"""
+
+
+def _exam_only(raw):
+    if len(raw) > 2000 or not re.search(r"签到|交卷|收卷", raw):
+        return False
+    if not re.search(r"无新的数学内容|未讲授数学内容|仅涉及课堂事务|仅有考务", raw):
+        return False
+    if re.search(r"\$|\\(?:\[|\(|begin\{(?:equation|align))", raw):
+        return False
+    headings = re.findall(r"\\(?:sub)*section\*?\{([^{}]+)\}", raw)
+    return bool(headings) and all(re.fullmatch(
+        r"本节内容|课堂事务安排|考试(?:收尾|结束|安排|签到)|签到|交卷", h.strip()) for h in headings)
+
+
 def extract(folder, count, formulas, pitfalls):
     # 同一讲次只提炼一次，选讲数量和页数只参与后续排版。
     for attempt in range(2):
         try:
             return _extract(folder, count, formulas, pitfalls)
+        except NoLessonContent:
+            raise
         except ValueError as exc:
             if attempt or not isinstance(exc.__cause__, (ValueError, KeyError, TypeError, IndexError)):
                 raise ValueError(f"{folder.name}：{exc}") from exc
@@ -70,6 +88,8 @@ def extract(folder, count, formulas, pitfalls):
 
 def _extract(folder, count, formulas, pitfalls):
     raw = source(folder)
+    if _exam_only(raw):
+        raise NoLessonContent("仅有考试或签到安排")
     if not raw.strip():
         return []
     if pitfalls:
