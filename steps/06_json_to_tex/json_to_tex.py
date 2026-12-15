@@ -1332,8 +1332,35 @@ def _formula_already_covered(raw: str, txt: str, canon_body: str) -> bool:
     return False
 
 
+_NO_AFTER_ENV_RE = re.compile(
+    r"\\end\{(?:proof|theorem|lemma|proposition|corollary|example|definition|remark)\*?\}\s*$"
+)
+_COMPLETE_SENTENCE_END_RE = re.compile(r"(?:[。！？.!?]|\\\]|\$\$|\\end\{[^}]+\})\s*$")
+_OCR_GARBAGE_FORMULA_RE = re.compile(
+    r"(?:\\Leftarrow\s*$|\\Rightarrow\s*$|\\checkmark\b|\\boxed\{x\}|"
+    r"\\begin\{pmatrix\}\s*(?:&\s*\\\\?\s*)+\\end\{pmatrix\})"
+)
+
+
+def _is_ocr_formula_garbage(raw: str) -> bool:
+    """识别明显属于 OCR 崩坏/残片的孤立板书公式（如裸箭头结尾、空矩阵、勾号）。"""
+    s = (raw or "").strip()
+    if not s:
+        return True
+    if _OCR_GARBAGE_FORMULA_RE.search(s):
+        return True
+    if s.count("(") != s.count(")") or s.count("[") != s.count("]"):
+        return True
+    return False
+
+
+def _formula_id_tokens(raw: str) -> set[str]:
+    ftoks = _formula_tokens(raw)
+    return {t for t in ftoks if re.search(r"[a-z0-9\u4e00-\u9fff]", t)}
+
+
 def _find_safe_insertion_slots(txt: str) -> list[tuple[int, str]]:
-    """找出正文中所有安全的段间插入点（不在环境/行间公式内部，且在「本节小结」之前）。"""
+    """找出正文中所有安全的段间插入点（避开环境内部、未完句中与证明/定理块紧邻末尾）。"""
     lines = txt.split("\n")
     in_disp = display_math_mask(lines)
     summary_idx = len(lines)
@@ -1355,23 +1382,21 @@ def _find_safe_insertion_slots(txt: str) -> list[tuple[int, str]]:
         if depth == 0 and not disp and (is_blank or is_last):
             para = "\n".join(buf).strip()
             if para and not re.fullmatch(r"\\section\*?\{[^}]*\}", para):
-                slots.append((idx, para))
+                last_nonempty = next((l.strip() for l in reversed(buf) if l.strip()), "")
+                if (not _NO_AFTER_ENV_RE.search(last_nonempty)
+                        and (_COMPLETE_SENTENCE_END_RE.search(last_nonempty) or len(lines) == 1)):
+                    slots.append((idx, para))
             buf = []
     return slots
 
 
-def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str]], seg: dict) -> str:
+def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str]], seg: dict) -> tuple[str, int]:
     """将确有遗漏的公式按「符号语义匹配 + 时间轴位置」精准插回对应段落，绝不在节末堆放。"""
     if not items:
-        return txt
+        return txt, 0
     slots = _find_safe_insertion_slots(txt)
     if not slots:
-        # 极端情况（正文没有普通段落）：插在「本节小结」之前
-        m = re.search(r"\n?\\paragraph\{本节小结\}", txt)
-        block = "\n\n".join(rend for _, _, rend in items)
-        if m:
-            return txt[:m.start()].rstrip() + "\n\n" + block + "\n\n" + txt[m.start():].lstrip("\n"), len(items)
-        return txt.rstrip() + "\n\n" + block + "\n", len(items)
+        return txt, 0
 
     t0 = float(seg.get("t_start") or 0.0)
     t1 = float(seg.get("t_end") or t0)
@@ -1383,11 +1408,13 @@ def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str
     insertions: dict[int, list[str]] = {}
     inserted_n = 0
     for raw, r_t, rendered in items:
+        if _is_ocr_formula_garbage(raw):
+            continue
         ftoks = _formula_tokens(raw)
-        # 仅保留字母/标识符类符号用于判断跨节残留（排除纯运算符如 =, +, -）
-        id_toks = {t for t in ftoks if re.search(r"[a-z0-9\u4e00-\u9fff]", t)}
-        # 短公式中若含整节正文从未出现过的带下标专用符号（如 `\mathbb{q}_0` / `q_0`），
-        # 多为相邻节残留在黑板上的旧记号，跳过不硬插。
+        id_toks = _formula_id_tokens(raw)
+        # 防止少于 2 个核心标识符的短残片（如 r<=n、q<=n、x=Cy）绕过相关性门槛被强插
+        if len(id_toks) < 2:
+            continue
         sub_toks = {t for t in id_toks if "_" in t}
         if n_slots >= 2 and len(ftoks) <= 5 and sub_toks and not (sub_toks & all_sec_toks):
             continue
@@ -1408,9 +1435,8 @@ def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str
                 best_pos = line_idx
                 best_id_hit = id_hit
                 best_overlap = overlap
-        # 跨节残留/弱相关防护：正文有 >=2 段时，要求至少命中 1 个核心标识符且符号重叠率 >= 0.25，
-        # 避免把黑板残留或无关草稿硬塞进不搭边的段落。
-        if n_slots >= 2 and len(id_toks) >= 2 and (best_id_hit == 0 or best_overlap < 0.25):
+        # 跨节残留/弱相关防护：多段正文时要求至少命中 1 个核心标识符且符号重叠率 >= 0.30
+        if n_slots >= 2 and (best_id_hit == 0 or best_overlap < 0.30):
             continue
         insertions.setdefault(best_pos, []).append(rendered)
         inserted_n += 1
@@ -1427,6 +1453,44 @@ def _insert_formulas_in_place(txt: str, items: list[tuple[str, float | None, str
                 out_lines.append(rend.strip())
                 out_lines.append("")
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip() + "\n", inserted_n
+
+
+def audit_missing_formulas(seg: dict, txt: str) -> list[dict]:
+    """档 2 审计模式：零侵入扫描疑似遗漏板书公式及跳过原因，绝不修改正文。"""
+    records: list[dict] = []
+    seen: set[str] = set()
+    body = _canon_tex(txt)
+    all_sec_toks = _formula_tokens(txt)
+    for r in seg.get("lines", []):
+        if not r.get("is_latex"):
+            continue
+        raw = str(r.get("text") or "").strip()
+        r_t = r.get("t_first") if r.get("t_first") is not None else r.get("t")
+        if _is_prose_block(raw) or not _is_meaningful_formula(raw):
+            continue
+        core = _canon_tex(_PREFIX_STRIP_RE.sub("", raw))
+        if not core or core in seen:
+            continue
+        seen.add(core)
+        if _formula_already_covered(raw, txt, body):
+            continue
+        id_toks = _formula_id_tokens(raw)
+        if _is_ocr_formula_garbage(raw):
+            status, reason = "filtered", "疑似 OCR 乱码或残缺公式"
+        elif len(id_toks) < 2:
+            status, reason = "filtered", "核心标识符少于 2 个的短残片，禁止孤立补录"
+        elif not (id_toks & all_sec_toks):
+            status, reason = "filtered", "与本节正文无核心符号重叠（疑似跨节残留）"
+        else:
+            status, reason = "skipped_audit_mode", "默认 audit 模式不执行实际插入（可用 --repair-formulas 显式开启）"
+        records.append({
+            "section": seg.get("label"),
+            "raw": raw[:300],
+            "t": r_t,
+            "status": status,
+            "skip_reason": reason,
+        })
+    return records
 
 
 def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
@@ -1807,8 +1871,13 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="只打印 prompt，不调模型")
     ap.add_argument("--compile", action="store_true",
                     help="已废弃：编译归 ⑧ tex_to_pdf（这里只提示）")
+    ap.add_argument("--formula-backfill-mode", choices=("off", "audit", "insert"),
+                    default=None,
+                    help="档 2 公式补录模式：off=关闭，audit=仅记录疑似遗漏到审计文件不插入（默认），insert=显式开启插入")
+    ap.add_argument("--repair-formulas", action="store_true",
+                    help="兼容开关：显式开启档 2 公式补录插入（等价于 --formula-backfill-mode insert）")
     ap.add_argument("--no-repair-formulas", action="store_true",
-                    help="不补录 LLM 漏写的板书公式（默认会补）")
+                    help="兼容开关：关闭档 2 公式补录（等价于 --formula-backfill-mode off）")
     ap.add_argument("--workers", type=int, default=0,
                     help="逐节写稿并发数（默认：云端 6、本地 1）")
     ap.add_argument("--no-plan", action="store_true",
@@ -1824,16 +1893,31 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     _api_key = (args.api_key or os.environ.get("TIER2_API_KEY")
                 or os.environ.get("OPENAI_API_KEY"))
+    backfill_mode = args.formula_backfill_mode
+    if backfill_mode is None:
+        if args.no_repair_formulas:
+            backfill_mode = "off"
+        elif args.repair_formulas:
+            backfill_mode = "insert"
+        else:
+            backfill_mode = "audit"
     if args.api == "shared":
         # 与 ③ OCR、⑤ 互证同一份配置；密钥不走命令行（ps 里看得见）
         sys.path.insert(0, str(ROOT / "steps" / "03_ocr"))
         from api_base import load_api_config
         _cfg = load_api_config()
-        if _cfg.get("repair_formulas") is False:
-            args.no_repair_formulas = True
+        if args.formula_backfill_mode is None and not args.repair_formulas and not args.no_repair_formulas:
+            if _cfg.get("formula_backfill_mode") in ("off", "audit", "insert"):
+                backfill_mode = str(_cfg["formula_backfill_mode"])
+            elif _cfg.get("repair_formulas") is True:
+                backfill_mode = "insert"
+            elif _cfg.get("repair_formulas") is False:
+                backfill_mode = "off"
         args.api = str(_cfg["base_url"])
         _api_key = args.api_key or str(_cfg.get("api_key") or "")
         args.model = args.model or str(_cfg.get("model") or "")
+    args.formula_backfill_mode = backfill_mode
+    args.no_repair_formulas = (backfill_mode != "insert")
     args.model = args.model or "qwen3-8b"
 
     d = Path(args.data_dir)
@@ -2032,12 +2116,18 @@ def main(argv=None) -> int:
                       ("   公式漏: " + ", ".join(cov["math_miss"][:6]))
                       if cov["math_miss"] else ""))
         before_repair = txt
-        if not args.no_repair_formulas:
+        if args.formula_backfill_mode == "insert":
             txt, n_rep = repair_missing_formulas(seg, txt)
             if n_rep:
-                log.append("     公式补录 %d 条（确定性，防止最终笔记丢公式）" % n_rep)
+                log.append("     公式补录 %d 条（显式 insert 模式）" % n_rep)
             # 补录插回的板书原文也可能有裸中文或裸 latex → 再过一遍守卫
             txt = fix_bare_latex(wrap_cjk_in_math(txt))
+        elif args.formula_backfill_mode == "audit":
+            audit_rows = audit_missing_formulas(seg, txt)
+            if audit_rows:
+                with _audit_lock:
+                    _backfill_audit_records.extend(audit_rows)
+                log.append("     公式补录审计 %d 条（默认 audit 模式，未插入正文）" % len(audit_rows))
         if check_tex(txt):
             log.append("      ⚠️ 公式补录结构不完整，保留已校验的模型正文")
             txt = before_repair
@@ -2092,6 +2182,8 @@ def main(argv=None) -> int:
     # 渐进式实时预览：写稿前先落盘大纲骨架，每写完一节原子更新 notes.preview.json 供 WebUI 边写边看
     import threading as _threading
     _preview_lock = _threading.Lock()
+    _audit_lock = _threading.Lock()
+    _backfill_audit_records: list[dict] = []
     _preview_path = d / "notes.preview.json"
     _preview_sections = [
         {
@@ -2129,8 +2221,8 @@ def main(argv=None) -> int:
     def _write_one_with_preview(pair: tuple[int, dict]) -> tuple[str, list[str], bool]:
         idx, seg = pair
         prompt = build_prompt(seg, asr["segments"], user_template)
-        key = ["validated-v1", system, prompt, seg, args.model, args.api, args.max_tokens,
-               args.temperature, args.mark_mode, args.no_repair_formulas,
+        key = ["validated-v2", system, prompt, seg, args.model, args.api, args.max_tokens,
+               args.temperature, args.mark_mode, args.formula_backfill_mode,
                os.environ.get("TIER2_REASONING_EFFORT")]
         txt_out, log_out, empty_out = _checkpoint(
             raw_dir / "validated", key, lambda: _write_one(seg))
@@ -2205,6 +2297,18 @@ def main(argv=None) -> int:
     # ⑥b 按原始字节定位补丁，Windows 下也须输出 LF。
     out.write_text(src, encoding="utf-8", newline="\n")
     pending.unlink(missing_ok=True)
+    if args.formula_backfill_mode == "audit":
+        audit_path = d / "formula_backfill_audit.json"
+        audit_payload = {
+            "mode": "audit",
+            "total": len(_backfill_audit_records),
+            "records": _backfill_audit_records,
+        }
+        audit_path.write_text(
+            json.dumps(audit_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            newline="\n",
+        )
 
     print()
     probs = check_tex(src)

@@ -508,19 +508,19 @@ class FailureModesTest(unittest.TestCase):
             ep.close()
 
     def test_forged_timestamp_cannot_stuff_votes(self):
-        """来源真实但时间编造：同样不算依据。"""
+        """约束 5：src 唯一定位但模型自报时间不符时，回填真实时间并记录异常标记，不再误杀真错。"""
         ep = MockEndpoint("forge_time")
         try:
             with Workdir() as wd:
                 rc = run_cli(wd.path, endpoint=ep)
-                self.assertEqual(rc, 0)
+                self.assertEqual(rc, 1)
                 rep = wd.report
-                self.assertEqual(rep["status"], "pass")
-                self.assertEqual(rep["confirmed_errors"], [])
-                invalid = [p for p in rep["pending"] if p.get("invalid")]
-                self.assertEqual(len(invalid), 2)
-                self.assertTrue(all("不符" in p["why_pending"] for p in invalid),
-                                invalid)
+                self.assertEqual(rep["status"], "errors")
+                self.assertEqual(len(rep["confirmed_errors"]), 1)
+                ev = rep["confirmed_errors"][0]["evidence"]
+                self.assertEqual(ev["t"], 42.0)
+                self.assertTrue(ev.get("time_corrected"))
+                self.assertIn("不符", ev.get("time_anomaly") or "")
         finally:
             ep.close()
 

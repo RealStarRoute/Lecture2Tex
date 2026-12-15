@@ -377,6 +377,69 @@ class InPlaceFormulaRepairAndWideMatrixTest(unittest.TestCase):
         src = r"$f\bigl(f(a,b), c\bigr) = f\bigl(a, f(b,c)\bigr)$ 且 $a+b \equiv c\pmod{p}$"
         self.assertEqual(J.sanitize_llm_commands(src), src)
 
+    def test_audit_missing_formulas_does_not_mutate_and_classifies_skip_reasons(self):
+        """约束 6：audit 模式零侵入，记录疑似遗漏与跳过原因；合法短公式在正文不受影响。"""
+        body = "设 $x^2+y^2=1$ 为单位圆方程。本节讨论矩阵 $A$ 与向量 $v$ 的乘法。\n"
+        seg = {
+            "label": 1,
+            "lines": [
+                {"text": "x^2+y^2=1", "is_latex": True, "t": 10.0},
+                {"text": r"r \le n", "is_latex": True, "t": 12.0},
+                {"text": r"g(x)=r(x) \Leftarrow", "is_latex": True, "t": 14.0},
+                {"text": r"Av = \lambda v", "is_latex": True, "t": 16.0},
+            ],
+        }
+        rows = J.audit_missing_formulas(seg, body)
+        statuses = {r["raw"]: (r["status"], r["skip_reason"]) for r in rows}
+        self.assertNotIn("x^2+y^2=1", statuses)  # 正文合法短公式已覆盖
+        self.assertEqual(statuses[r"r \le n"][0], "filtered")
+        self.assertEqual(statuses[r"g(x)=r(x) \Leftarrow"][0], "filtered")
+        self.assertEqual(statuses[r"Av = \lambda v"][0], "skipped_audit_mode")
+
+    def test_insert_mode_rejects_garbage_short_fragments_and_after_proof(self):
+        """约束 6 & 9：insert 模式拒绝 OCR 乱码、短残片，也不得在 proof 紧邻后硬插。"""
+        body = (
+            "\\begin{proof}\n"
+            "设 $x^2+y^2=1$，显然成立。\n"
+            "\\end{proof}\n"
+        )
+        seg = {
+            "label": 1,
+            "lines": [
+                {"text": r"r \le n", "is_latex": True, "t": 10.0},
+                {"text": r"f(x)=g(x) \Leftarrow", "is_latex": True, "t": 12.0},
+                {"text": r"Av = \lambda v", "is_latex": True, "t": 15.0},
+            ],
+        }
+        out, n = J.repair_missing_formulas(seg, body)
+        self.assertEqual(n, 0)
+        self.assertIn("$x^2+y^2=1$", out)
+
+    def test_figure_tex_normalizes_ppt_prefix(self):
+        from figure_render import figure_tex
+        with tempfile.TemporaryDirectory() as td:
+            tex = figure_tex({"image": "pictures/fig_1.png", "text": "PPT：有限域表格", "_n": 1}, Path(td))
+            self.assertIn("PPT：有限域表格", tex)
+            self.assertNotIn("$PPT$", tex)
+
+    def test_tsmarkcopy_balanced_braces_and_idempotent(self):
+        """约束 7：平衡括号解析避免在 \\textbf{...。} 内部截断，且多次调用严格幂等。"""
+        seg = {
+            "label": 1,
+            "speech": [
+                {"start": 10.0, "end": 15.0, "text": "第一步列元素在有限域中成立"},
+                {"start": 16.0, "end": 22.0, "text": "第二步构造不可约多项式"},
+            ],
+        }
+        src = "\\textbf{第一步：列元素。}在有限域中成立。\n第二步构造不可约多项式。\n"
+        once = J.add_sentence_marks(src, seg, clock=lambda t: f"00:{int(t):02d}", mode="copy")
+        # 绝不拆断 \textbf{...} 也不产生空 \tsmarkcopy{...}{}
+        self.assertNotIn("\\tsmarkcopy{", once.split("\\textbf{")[1].split("}")[0])
+        self.assertNotIn("}{}", once)
+        # 二次调用严格幂等
+        twice = J.add_sentence_marks(once, seg, clock=lambda t: f"00:{int(t):02d}", mode="copy")
+        self.assertEqual(once, twice)
+
 
 if __name__ == "__main__":
     unittest.main()

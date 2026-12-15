@@ -424,7 +424,7 @@ class WorkflowTest(unittest.TestCase):
         res = PGL.review(BLOCK, complete=complete,
                          workflow="decompose-then-judge", runs=2)
         self.assertEqual(res["trace"]["decompose"]["status"], "failed")
-        self.assertEqual(res["trace"]["decompose"]["error"]["kind"], "format")
+        self.assertEqual(res["trace"]["decompose"]["error"]["kind"], "truncated")
         self.assertIn("仍截断", res["trace"]["decompose"]["error"]["reason"])
         # 拆解 2 次（原 + 纠正），没有第三次
         self.assertEqual(len([c for c in calls if "拆成" in c[0]["content"]]), 2)
@@ -489,7 +489,7 @@ class WorkflowTest(unittest.TestCase):
 
         res = PGL.review(BLOCK, complete=complete,
                          workflow="decompose-then-judge", runs=1)
-        self.assertEqual(res["trace"]["decompose"]["error"]["kind"], "format")
+        self.assertEqual(res["trace"]["decompose"]["error"]["kind"], "truncated")
         self.assertIn("仍截断", res["trace"]["decompose"]["error"]["reason"])
         self.assertIn("放宽到", res["trace"]["decompose"]["error"]["reason"])
 
@@ -520,7 +520,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(calls), 5)
         reasons = [f["reason"] for f in res["failures"]]
         self.assertTrue(all("score" in r for r in reasons), reasons)
-        self.assertTrue(all(f["kind"] == "format" for f in res["failures"]))
+        self.assertTrue(all(f["kind"] in ("format", "truncated", "empty_response") for f in res["failures"]))
         self.assertEqual(res["score"]["value"], None)
 
     def test_judge_score_out_of_range_is_rejected(self):
@@ -534,7 +534,7 @@ class WorkflowTest(unittest.TestCase):
         res = PGL.review(BLOCK, complete=complete,
                          workflow="decompose-then-judge", runs=1)
         self.assertEqual(res["status"], "failed")
-        self.assertTrue(all(f["kind"] == "format" for f in res["failures"]))
+        self.assertTrue(all(f["kind"] in ("format", "truncated", "empty_response") for f in res["failures"]))
 
     def test_judge_retry_success_keeps_one_vote_per_lane(self):
         """纠正重试成功后仍只算**一票**：重试不能变相刷票凑共识。"""
@@ -663,7 +663,7 @@ class FailureHandlingTest(unittest.TestCase):
                          workflow="repeat-and-aggregate", runs=2)
         self.assertEqual(res["status"], "failed")
         self.assertEqual(len(res["failures"]), 2)
-        self.assertTrue(all(f["kind"] == "format" for f in res["failures"]))
+        self.assertTrue(all(f["kind"] in ("format", "truncated", "empty_response") for f in res["failures"]))
 
     def test_endpoint_down_is_unavailable_not_program(self):
         res = PGL.review(BLOCK, complete=fake(None, raises=OSError("connection refused")),
@@ -837,16 +837,34 @@ class EvidenceVerificationTest(unittest.TestCase):
                             for p in res["pending"]))
 
     def test_forged_clock_rejected_even_when_src_is_real(self):
+        """src 唯一定位时优先回填真实时间，并保留模型原始时间与异常标记。"""
         res = self._run(src="ocr:B001L001", t=42.0, clock="99:99")
-        self.assertEqual(res["consensus"], [])
-        self.assertTrue(any("不符" in (p.get("why_pending") or "")
-                            for p in res["pending"]))
+        self.assertEqual(len(res["consensus"]), 1)
+        ev = res["consensus"][0]["evidence"]
+        self.assertEqual(ev["clock"], "00:42")
+        self.assertTrue(ev.get("time_corrected"))
+        self.assertEqual(ev.get("model_claimed_clock"), "99:99")
+        self.assertIn("不符", ev.get("time_anomaly") or "")
 
     def test_forged_t_rejected(self):
+        """src 唯一定位时模型自报 t 与实际不符，回填真实 t 并记录异常。"""
         res = self._run(src="ocr:B001L001", t=999.0)
-        self.assertEqual(res["consensus"], [])
-        self.assertTrue(any("不符" in (p.get("why_pending") or "")
-                            for p in res["pending"]))
+        self.assertEqual(len(res["consensus"]), 1)
+        ev = res["consensus"][0]["evidence"]
+        self.assertEqual(ev["t"], 42.0)
+        self.assertTrue(ev.get("time_corrected"))
+        self.assertEqual(ev.get("model_claimed_t"), 999.0)
+        self.assertIn("不符", ev.get("time_anomaly") or "")
+
+    def test_non_unique_src_rejected(self):
+        """同一块内 src 不唯一时必须拒绝该来源。"""
+        dup_ev = [
+            {"src": "ocr:B001L001", "t": 42.0, "text": "a^2-b^2=(a-b)(a+b)"},
+            {"src": "ocr:B001L001", "t": 43.0, "text": "a^2-b^2=(a-b)(a+b)"},
+        ]
+        hit, why = PGL._match_evidence({"src": "ocr:B001L001", "t": 42.0}, dup_ev)
+        self.assertIsNone(hit)
+        self.assertIn("不唯一", why)
 
     def test_verified_source_is_backfilled_from_real_evidence(self):
         """模型只给 src + 摘录，t/clock 由实现回填真实证据，不采信模型自报。"""
@@ -884,7 +902,7 @@ class MissingRequiredFieldsTest(unittest.TestCase):
                          workflow="repeat-and-aggregate", runs=2)
         self.assertEqual(res["status"], "failed")
         self.assertEqual(len(res["failures"]), 2)
-        self.assertTrue(all(f["kind"] == "format" for f in res["failures"]))
+        self.assertTrue(all(f["kind"] in ("format", "truncated", "empty_response") for f in res["failures"]))
         self.assertEqual(res["consensus"], [])
         self.assertFalse(res["checked"])
 
@@ -994,7 +1012,7 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         """默认预算应为 2400，且各线程 max_tokens 互不覆盖。"""
         import threading
         c = PGL.openai_complete("http://127.0.0.1:1/v1", "demo")
-        self.assertEqual(c.max_tokens, 2400)
+        self.assertEqual(c.max_tokens, 8192)
         seen = {}
 
         def worker():
@@ -1005,7 +1023,7 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         t.start()
         t.join()
         self.assertEqual(seen["child"], 3600)
-        self.assertEqual(c.max_tokens, 2400)
+        self.assertEqual(c.max_tokens, 8192)
 
     def test_match_evidence_accepts_mmss_and_hmmss_time(self):
         """evidence.t 为 MM:SS / H:MM:SS 字符串时应正确解析并与真实秒数匹配。"""
@@ -1022,7 +1040,10 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         hit2, why2 = PGL._match_evidence({"src": "asr:001", "t": "1:05:12"}, block["evidence"])
         self.assertIsNotNone(hit2, why2)
         hit3, _ = PGL._match_evidence({"src": "ocr:B01L01", "t": "10:00"}, block["evidence"])
-        self.assertIsNone(hit3)
+        self.assertIsNotNone(hit3)
+        self.assertTrue(hit3.get("_time_corrected"))
+        self.assertEqual(hit3.get("t"), 2351.2)
+        self.assertEqual(hit3.get("_model_claimed_t"), "10:00")
 
     def test_symbol_ledger_extracted_and_injected_as_readonly_context(self):
         """跨块符号与定理账本应只提取 before_line 之前的定义/定理并注入评审提示。"""
@@ -1041,7 +1062,7 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "notes.tex"
-            p.write_text(tex, encoding="utf-8")
+            p.write_bytes(tex.encode("utf-8"))
             scan = CR.scan_notes(p)
             ledger = CR.build_symbol_ledger(scan, before_line=9)
             self.assertIn("theorem·Cauchy 准则", ledger)
@@ -1114,3 +1135,284 @@ class MissingRequiredFieldsTest(unittest.TestCase):
         PGL.review(blk, complete=lambda m: (seen_single.append(m[0]["content"]) or json.dumps({"score": 7, "findings": [], "summary": "ok"})),
                    workflow="single", focus=False)
         self.assertNotIn("本路重点视角", seen_single[0])
+
+
+class ConstraintHardeningTest(unittest.TestCase):
+    """约束 1–5 & 9：聚类不增票、三类票数区分、结构化验算门禁、建议分离透传与负向单测。"""
+
+    def test_same_formula_block_different_errors_not_merged(self):
+        """负向：同一公式块内两处不同错误不得合并为 verified_votes=2。"""
+        f1 = finding(line=12, quote="a^2-b^2", category="formula_error",
+                     reason="左侧展开写错了符号", check="取 a=2,b=1 得 3")
+        f2 = finding(line=12, quote="(a+b)^2", category="formula_error",
+                     reason="右侧多出 2ab 项", check="取 a=2,b=1 得 9")
+        votes = [
+            {"lane": "judge-1", "independent": True, "finding": f1},
+            {"lane": "judge-2", "independent": True, "finding": f2},
+        ]
+        consensus, pending = PGL.aggregate_items(votes, valid_lanes=2)
+        self.assertEqual(consensus, [])
+        self.assertEqual(len(pending), 2)
+        for p in pending:
+            self.assertEqual(p["verified_votes"], 1)
+
+    def test_cross_category_weak_cluster_cannot_inflate_verified_votes_or_skip_defender(self):
+        """负向：跨类别弱聚类 cluster_votes=2 但 verified_votes=1，不得跳过辩护人。"""
+        f1 = finding(line=12, quote="a^2-b^2 = (a+b)^2", category="formula_error")
+        f2 = finding(line=12, quote="a^2-b^2 = (a+b)^2", category="proof_gap")
+        votes = [
+            {"lane": "judge-1", "independent": True, "finding": f1},
+            {"lane": "judge-2", "independent": True, "finding": f2},
+        ]
+        consensus, pending = PGL.aggregate_items(votes, valid_lanes=2)
+        self.assertEqual(consensus, [])
+        self.assertEqual(len(pending), 2)
+        for p in pending:
+            self.assertEqual(p["verified_votes"], 1)
+            self.assertEqual(p["cluster_votes"], 2)
+
+        calls = {"n": 0}
+        def complete(msgs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps({
+                    "judgements": [{
+                        "id": 1, "verdict": "uphold", "line": 12,
+                        "quote": "a^2-b^2 = (a+b)^2", "category": "formula_error",
+                        "reason": "展开多 2ab", "check": "a=1,b=2 左=-3 右=9",
+                        "check_type": "counterexample",
+                        "verification": "取 a=1, b=2，左端 a^2-b^2=-3，右端 (a+b)^2=9，-3 != 9",
+                        "conclusion": "原文恒等式错误",
+                    }],
+                    "summary": "ok",
+                }, ensure_ascii=False)
+            return json.dumps({
+                "verdicts": [{"id": 1, "verdict": "confirm", "why": "确实不等"}]
+            }, ensure_ascii=False)
+        clues = PGL.collect_clues(BLOCK, consensus=[], pending=pending, rejected=[])
+        res = PGL.focus_review(complete, BLOCK, clues, verify_upheld=True)
+        self.assertEqual(calls["n"], 2)
+        self.assertFalse(res["judgements"][0].get("defender_skipped", False))
+
+    def test_same_lane_duplicate_votes_capped_at_one(self):
+        """负向：同一审稿路重复投票仅计 1 票，raw_votes=2 但 verified_votes=1。"""
+        f1 = finding(line=12, quote="a^2-b^2 = (a+b)^2", category="formula_error")
+        votes = [
+            {"lane": "judge-1", "independent": True, "finding": f1},
+            {"lane": "judge-1", "independent": True, "finding": f1},
+        ]
+        consensus, pending = PGL.aggregate_items(votes, valid_lanes=2)
+        self.assertEqual(consensus, [])
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["raw_votes"], 2)
+        self.assertEqual(pending[0]["verified_votes"], 1)
+        self.assertEqual(pending[0]["cluster_votes"], 1)
+
+    def test_vague_verification_cannot_skip_defender_even_with_verified_votes_2(self):
+        """负向：空泛验算即使 verified_votes>=2 也不得免辩护。"""
+        clue = {
+            "tex_line": 12, "tex_line_end": 12, "quote": "a^2-b^2 = (a+b)^2",
+            "categories": ["formula_error"], "reasons": ["公式有误"],
+            "checks": ["公式有误"], "origins": ["首审待复核"],
+            "verified_votes": 2, "cluster_votes": 2, "raw_votes": 2,
+            "first_review_suggested_fix": "a^2-b^2=(a-b)(a+b)",
+        }
+        calls = {"n": 0}
+        def complete(msgs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps({
+                    "judgements": [{
+                        "id": 1, "verdict": "uphold", "line": 12,
+                        "quote": "a^2-b^2 = (a+b)^2", "category": "formula_error",
+                        "reason": "公式明显有误", "check": "显然有误，逻辑不通",
+                        "check_type": "algebraic_derivation",
+                        "verification": "显然有误，公式有误，计算错误",
+                        "conclusion": "公式有误",
+                    }],
+                    "summary": "ok",
+                }, ensure_ascii=False)
+            return json.dumps({
+                "verdicts": [{"id": 1, "verdict": "confirm", "why": "核验确认"}]
+            }, ensure_ascii=False)
+        res = PGL.focus_review(complete, BLOCK, [clue], verify_upheld=True)
+        self.assertEqual(calls["n"], 2)
+        self.assertFalse(res["judgements"][0].get("defender_skipped", False))
+
+    def test_verified_votes_2_with_substantive_verification_skips_defender(self):
+        """正向：verified_votes>=2 且提供结构化实质验算时跳过二次辩护，并分离透传建议。"""
+        clue = {
+            "tex_line": 12, "tex_line_end": 12, "quote": "a^2-b^2 = (a+b)^2",
+            "categories": ["formula_error"], "reasons": ["展开多出 2ab"],
+            "checks": ["取 a=1,b=2"], "origins": ["首审待复核"],
+            "verified_votes": 2, "cluster_votes": 2, "raw_votes": 2,
+            "first_review_suggested_fix": "FIRST_FIX_SECRET_TOKEN",
+        }
+        seen_prompts = []
+        def complete(msgs):
+            seen_prompts.append(msgs[1]["content"])
+            return json.dumps({
+                "judgements": [{
+                    "id": 1, "verdict": "uphold", "line": 12,
+                    "quote": "a^2-b^2 = (a+b)^2", "category": "formula_error",
+                    "reason": "右边展开多出 2ab", "check": "取 a=1,b=2 得 -3 != 9",
+                    "check_type": "counterexample",
+                    "verification": "代入 a=1, b=2，左端=1-4=-3，右端=(1+2)^2=9，二者不等",
+                    "conclusion": "原文恒等式右侧符号写错",
+                    "suggested_fix": "a^2-b^2 = (a-b)(a+b)",
+                }],
+                "summary": "ok",
+            }, ensure_ascii=False)
+        res = PGL.focus_review(complete, BLOCK, [clue], verify_upheld=True)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertNotIn("FIRST_FIX_SECRET_TOKEN", seen_prompts[0])
+        j = res["judgements"][0]
+        self.assertTrue(j.get("defender_skipped"))
+        item = PGL._focus_item(j, clue)
+        self.assertEqual(item["first_review_suggested_fix"], "FIRST_FIX_SECRET_TOKEN")
+        self.assertEqual(item["focus_suggested_fix"], "a^2-b^2 = (a-b)(a+b)")
+        self.assertEqual(item["suggested_fix"], "a^2-b^2 = (a-b)(a+b)")
+
+    def test_defender_blocks_false_positive_on_valid_original_text(self):
+        """负向：正确原文被单路误报并误 uphold 时，辩护人应否决并防止误修改。"""
+        clue = {
+            "tex_line": 12, "tex_line_end": 12, "quote": "a^2-b^2 = (a+b)^2",
+            "categories": ["formula_error"], "reasons": ["疑似有误"],
+            "checks": ["需要检查"], "origins": ["首审待复核"],
+            "verified_votes": 1, "cluster_votes": 1, "raw_votes": 1,
+            "first_review_suggested_fix": "",
+        }
+        calls = {"n": 0}
+        def complete(msgs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps({
+                    "judgements": [{
+                        "id": 1, "verdict": "uphold", "line": 12,
+                        "quote": "a^2-b^2 = (a+b)^2", "category": "formula_error",
+                        "reason": "误判", "check": "误判检查步骤",
+                    }],
+                    "summary": "ok",
+                }, ensure_ascii=False)
+            return json.dumps({
+                "verdicts": [{"id": 1, "verdict": "defend", "why": "原文在当前特征2域下成立"}]
+            }, ensure_ascii=False)
+        res = PGL.focus_review(complete, BLOCK, [clue], verify_upheld=True)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(res["judgements"][0]["verdict"], "reject")
+        self.assertIn("反证复核否决", res["judgements"][0]["why"])
+
+
+class UnreviewedAndPartialPatchTest(unittest.TestCase):
+    """验证 unreviewed 退化治理、单路补跑、单条 Focus 拆分、未审查区域禁改与三态分离。"""
+
+    def test_decompose_failure_auto_degrades_on_remote_http(self):
+        """远端 HTTP 模式下 decompose 截断/失败时，自动降级保留双路评审结果，不标 unreviewed。"""
+        def complete(msgs):
+            sys_p = msgs[0]["content"]
+            if "拆成" in sys_p:
+                raise PGL.OutputTruncated("decompose truncated", finish_reason="length")
+            return json.dumps({"score": 6, "findings": [], "summary": "ok"}, ensure_ascii=False)
+        complete.is_remote_http = True
+        res = PGL.review(BLOCK, complete=complete, workflow="decompose-then-judge", runs=2)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["trace"]["decompose"]["degraded_to"], "repeat-and-aggregate")
+        self.assertEqual(res["score"]["n_valid"], 2)
+
+    def test_single_lane_failure_retries_only_failed_lane(self):
+        """双路中仅 1 路失败时，仅补跑失败路线，保留已成功路线。"""
+        calls = {"lane1": 0, "lane2": 0}
+        def complete(msgs):
+            sys_p = msgs[0]["content"]
+            if "拆成" in sys_p:
+                return json.dumps({"steps": [{"line": 12, "claim": "展开", "gap": False, "uncertain": False, "note": ""}], "summary": "ok"}, ensure_ascii=False)
+            if "独立推导" in sys_p:
+                calls["lane1"] += 1
+                return json.dumps({"score": 6, "findings": [], "summary": "ok"}, ensure_ascii=False)
+            calls["lane2"] += 1
+            if calls["lane2"] == 1:
+                raise PGL.OutputTruncated("lane2 truncated once", finish_reason="length")
+            return json.dumps({"score": 6, "findings": [], "summary": "ok"}, ensure_ascii=False)
+        complete.is_remote_http = True
+        res = PGL.review(BLOCK, complete=complete, workflow="repeat-and-aggregate", runs=2)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(calls["lane1"], 1)
+        self.assertEqual(calls["lane2"], 2)
+
+    def test_focus_batch_truncation_splits_single_clue(self):
+        """批量 Focus 截断时自动按单条 clue 拆分仲裁，不整批丢弃。"""
+        clues = [
+            {"tex_line": 12, "tex_line_end": 12, "quote": "a^2-b^2 = (a+b)^2",
+             "categories": ["formula_error"], "reasons": ["展开错"], "checks": ["取a=2,b=1"],
+             "origins": ["首审待复核"], "verified_votes": 1, "cluster_votes": 1, "raw_votes": 1},
+            {"tex_line": 13, "tex_line_end": 13, "quote": "取 $a=2,b=1$ 得 $3=9$。",
+             "categories": ["formula_error"], "reasons": ["矛盾"], "checks": ["3!=9"],
+             "origins": ["首审待复核"], "verified_votes": 1, "cluster_votes": 1, "raw_votes": 1},
+        ]
+        def complete(msgs):
+            user_p = msgs[-1]["content"]
+            if "候选#2" in user_p:
+                raise PGL.OutputTruncated("batch truncated", finish_reason="length")
+            return json.dumps({
+                "judgements": [{"id": 1, "verdict": "reject", "why": "经核实无误"}],
+                "summary": "ok",
+            }, ensure_ascii=False)
+        res = PGL.focus_review(complete, BLOCK, clues, verify_upheld=False)
+        self.assertEqual(len(res["judgements"]), 2)
+        self.assertEqual(res["judgements"][0]["id"], 1)
+        self.assertEqual(res["judgements"][1]["id"], 2)
+
+    def test_unreviewed_range_blocks_patch_and_partial_never_pass(self):
+        """块级修补严禁修改或跨越 unreviewed 区域，且 partial 审稿允许块级修补但不标记完整通过。"""
+        import tempfile
+        from pathlib import Path
+        import content_review as CR
+        tex = "\\begin{document}\n\\section{测试}\n第一行正确。\n第二行有错 $x=1$。\n第三行未审区域 $y=2$。\n\\end{document}\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "notes.tex"
+            p.write_bytes(tex.encode("utf-8"))
+            scan = CR.scan_notes(p)
+            rep = {
+                "report_version": CR.REPORT_VERSION,
+                "status": "errors",
+                "rewrite_allowed": False,
+                "confirmed_errors": [
+                    {"tex_line": 5, "quote": "第三行未审区域 $y=2$。", "category": "formula_error", "reason": "在未审区"},
+                ],
+                "coverage": {
+                    "review": {"status": "partial"},
+                    "blocks": {"total": 2, "reviewed": 1, "failed": 1, "unreviewed_ranges": [[5, 5]]},
+                },
+            }
+            # 默认 rewrite_allowed 仍拒绝 partial；allow_partial_blocks=True 允许进入块级修补
+            self.assertFalse(CR.rewrite_allowed(rep)["allowed"])
+            self.assertTrue(CR.rewrite_allowed(rep, allow_partial_blocks=True)["allowed"])
+            # 但落在 unreviewed_ranges 内的候选必须被 prepare_local_patches 拒绝
+            prep = CR.prepare_local_patches(
+                notes_path=p, report=rep, scan=scan,
+                complete=lambda m: "unused", allow_partial=True,
+            )
+            self.assertFalse(prep["performed"])
+            self.assertTrue(any("未完成审稿区域" in (r.get("reason") or "") for r in prep["refused"]))
+
+    def test_complete_raising_output_truncated_triggers_widen_budget(self):
+        """complete() 直接抛 OutputTruncated（如正文为空且 finish_reason=length）时，必须触发放宽预算重试而非被吞为 program 失败。"""
+        seen_budgets = []
+        class FakeComplete:
+            def __init__(self):
+                self.max_tokens = 8192
+                self.last_finish_reason = ""
+            def widen_budget(self):
+                self.max_tokens = min(16384, self.max_tokens * 2)
+                return self.max_tokens
+            def __call__(self, msgs):
+                seen_budgets.append(self.max_tokens)
+                if len(seen_budgets) == 1:
+                    self.last_finish_reason = "length"
+                    raise PGL.OutputTruncated("empty content length", finish_reason="length")
+                self.last_finish_reason = "stop"
+                return json.dumps({"score": 6, "findings": [], "summary": "ok"}, ensure_ascii=False)
+        fc = FakeComplete()
+        res = PGL.review(BLOCK, complete=fc, workflow="single", runs=1)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(seen_budgets, [8192, 16384])

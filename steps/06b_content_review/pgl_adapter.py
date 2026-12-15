@@ -59,11 +59,13 @@ def resolve_endpoint(api: str = "shared", model: str | None = None,
 
 
 def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
-                    timeout: float = 90.0, max_tokens: int = 2400,
+                    timeout: float = 120.0, max_tokens: int = 8192,
                     temperature: float = DEFAULT_TEMPERATURE,
                     stage: str = "6/7 内容校验",
                     retries: int = 3, retry_wait: float = 2.0,
-                    recorder=None, json_mode: str = "auto"):
+                    recorder=None, json_mode: str = "auto",
+                    enable_thinking: bool = True,
+                    budget_cap: int = 16384):
     """做一个 ``complete`` 回调：OpenAI 兼容 ``/chat/completions``。
 
     * 只用标准库 ``urllib``，不引第三方依赖；
@@ -104,6 +106,22 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
     json_state = {"mode": json_mode}
     _tls = threading.local()
     _base_max_tokens = int(max_tokens)
+    _stats_lock = threading.Lock()
+    _stats = {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reasoning_tokens": 0,
+        "truncations": 0,
+        "empty_responses": 0,
+        "api_errors": 0,
+        "elapsed_s": 0.0,
+    }
+
+    def _add_stat(**kw):
+        with _stats_lock:
+            for k, v in kw.items():
+                _stats[k] = _stats.get(k, 0) + v
 
     def complete(messages) -> str:
         if not isinstance(messages, (list, tuple)) or not messages:
@@ -115,10 +133,13 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
             "temperature": float(temperature),
             "stream": False,
         }
-        if api_key:
-            # 云端推理模型：关思考，否则 completion 预算会被思维链吃光
+        cur_thinking = bool(getattr(_tls, "thinking", enable_thinking))
+        if api_key and not cur_thinking:
             payload["thinking"] = {"type": "disabled"}
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif api_key and cur_thinking:
+            # 显式保留思考能力；不强制覆盖模型默认推理档位以保持中转兼容
+            pass
         # JSON 模式：只在本条提示确实要求 JSON 时开，端点不认就记下来不再重试
         want_json = (json_state["mode"] != "off"
                      and any("json" in str(m.get("content") or "").lower()
@@ -182,21 +203,40 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                 raise ModelFormatError("响应缺少 choices：%s" % raw[:200])
             message = choices[0].get("message") or {}
             text = message.get("content")
-            # 适配器如实报告结束原因：``length`` 就是被预算截断，内核据此纠正重试
-            _tls.last_finish_reason = str(
-                choices[0].get("finish_reason") or "")
-            if not isinstance(text, str) or not text.strip():
-                raise ModelFormatError("响应正文为空（finish_reason=%r）"
-                                       % (choices[0].get("finish_reason"),))
+            finish_reason = str(choices[0].get("finish_reason") or "")
+            _tls.last_finish_reason = finish_reason
             usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
+            ptok = int(usage.get("prompt_tokens") or 0)
+            ctok = int(usage.get("completion_tokens") or 0)
+            rtok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+            _add_stat(
+                calls=1,
+                prompt_tokens=ptok,
+                completion_tokens=ctok,
+                reasoning_tokens=rtok,
+                truncations=(1 if finish_reason == "length" else 0),
+                elapsed_s=latency / 1000.0,
+            )
             _record(usage, latency_ms=latency, status="ok",
                     http_status=200, error="")
+            if not isinstance(text, str) or not text.strip():
+                if finish_reason == "length":
+                    # 思维链耗尽预算导致正文为空：抛 OutputTruncated 触发扩容重试，而非普通格式错
+                    raise OutputTruncated(
+                        "响应正文为空且触发长度截断（finish_reason='length'，max_tokens=%d，reasoning_tokens=%d）"
+                        % (payload["max_tokens"], rtok),
+                        finish_reason="length",
+                    )
+                _add_stat(empty_responses=1)
+                raise ModelFormatError("响应正文为空（finish_reason=%r）"
+                                       % (finish_reason,))
             return text
+        _add_stat(api_errors=1)
         raise Unavailable("审阅端点重试 %d 次仍失败：%s" % (retries, last_error))
 
     # 内核做「有界纠正重试」时用这两个钩子：只在单次调用期间放宽预算，之后还原。
     # 用 thread-local 保存每线程的 max_tokens / last_finish_reason，避免并发块互相覆盖。
-    _budget_cap = max(_base_max_tokens * 3, 4096)
+    _budget_cap = max(int(budget_cap), _base_max_tokens * 2, 16384)
     _host = (urllib.parse.urlparse(url).hostname or "").lower()
     _is_remote = _host not in ("", "127.0.0.1", "localhost", "::1")
 
@@ -220,11 +260,25 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
         def last_finish_reason(self, val: str) -> None:
             _tls.last_finish_reason = str(val)
 
-        def widen_budget(self, factor: float = 1.8) -> int:
+        @property
+        def thinking(self) -> bool:
+            return bool(getattr(_tls, "thinking", enable_thinking))
+
+        @thinking.setter
+        def thinking(self, val: bool) -> None:
+            _tls.thinking = bool(val)
+
+        def widen_budget(self, factor: float = 2.0) -> int:
             cur = self.max_tokens
-            nxt = min(self.budget_cap, max(cur + 400, int(cur * factor)))
+            nxt = min(self.budget_cap, max(cur + 2048, int(cur * factor)))
             self.max_tokens = nxt
             return nxt
+
+        def get_stats(self) -> dict:
+            with _stats_lock:
+                out = dict(_stats)
+                out["elapsed_s"] = round(float(out.get("elapsed_s") or 0.0), 2)
+                return out
 
         def __call__(self, messages) -> str:
             return complete(messages)

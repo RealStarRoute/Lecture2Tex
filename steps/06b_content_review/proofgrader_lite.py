@@ -81,7 +81,7 @@ REWRITABLE_CATEGORIES = frozenset(
     {"formula_error", "proof_gap", "missing_condition"})
 
 WORKFLOWS = ("single", "decompose-then-judge", "repeat-and-aggregate",
-             "reflect-and-revise")
+             "reflect-and-revise", "hybrid")
 AGGREGATORS = ("mean", "middle", "min", "max", "consistency")
 DEFAULT_WORKFLOW = "decompose-then-judge"
 DEFAULT_RUNS = 2
@@ -93,7 +93,7 @@ DEFAULT_TEMPERATURE = 0.6
 
 #: 定点复核只在**多轮盲评**工作流里启用。``single`` / ``reflect-and-revise``
 #: 是诊断用单线评审（``reflect`` 的终审与初审同源），加复核会破坏其语义边界。
-FOCUS_WORKFLOWS = frozenset({"decompose-then-judge", "repeat-and-aggregate"})
+FOCUS_WORKFLOWS = frozenset({"decompose-then-judge", "repeat-and-aggregate", "hybrid"})
 
 #: 拆解/评审/质疑三段的输出上限（字符）。只用于报告里的截断说明，不做静默裁剪。
 _MAX_RAW_ECHO = 600
@@ -318,7 +318,7 @@ def parse_model_json(text, *, finish_reason: str = "") -> dict:
         obj = None
         depth, starts = _scan_braces(body)
         salvaged = _first_nested_object(body)
-        if depth != 0 or finish_reason == "length" or not starts:
+        if depth != 0 or finish_reason == "length":
             raise OutputTruncated(
                 "响应被截断（finish_reason=%r，结尾括号深度 %d）："
                 "顶层 JSON 不完整，不能当成结论%s"
@@ -412,19 +412,22 @@ def _valid_categories() -> str:
 
 
 def _match_evidence(ev: dict, evidence: list[dict]) -> tuple[dict | None, str]:
-    """核验条目声称的来源：必须**在本块证据里出现**，且 excerpt/t/clock 不得编造。
+    """核验条目声称的来源：``src`` 必须**在本块证据里唯一定位**，且 ``excerpt`` 不得编造。
 
-    返回 ``(命中的证据条目, "")`` 或 ``(None, 驳回原因)``。没给 ``src`` 也允许，
-    但那就没有来源依据（是否够格由 :func:`_basis_is_concrete` 只看 check 判）。
+    时间戳策略：优先以实际证据的 ``t``/``clock`` 回填，若模型自报时间与实际证据不符，
+    不再因格式/换算差异否决整条发现，而是保留原始自报值、修正记录与异常标记。
     """
     src = str(ev.get("src") or "").strip()
     if not src:
         return {}, ""
-    hit = next((e for e in evidence if str(e.get("src") or "") == src), None)
-    if hit is None:
+    hits = [e for e in evidence if str(e.get("src") or "") == src]
+    if not hits:
         if not evidence:
             return None, "声称的来源 %r 不在本块证据里（本块没有可用 fuse 证据）" % src
         return None, "声称的来源 %r 不在本块 fuse 证据里" % src
+    if len(hits) > 1:
+        return None, "声称的来源 %r 在本块证据中不唯一（命中 %d 条）" % (src, len(hits))
+    hit = dict(hits[0])
 
     excerpt = str(ev.get("excerpt") or "").strip()
     if excerpt:
@@ -435,16 +438,23 @@ def _match_evidence(ev: dict, evidence: list[dict]) -> tuple[dict | None, str]:
 
     claimed_t = ev.get("t")
     real_t = hit.get("t")
+    real_clock = hit.get("clock") or _fmt_clock(real_t)
+    anomalies: list[str] = []
     if claimed_t is not None:
         ct = _parse_time_sec(claimed_t)
         rt = _parse_time_sec(real_t)
         if ct is None or rt is None or abs(ct - rt) > 1:
-            return None, "声称的时间 t=%r 与证据 %s 的实际时间 %r 不符" % (
-                claimed_t, src, real_t)
+            anomalies.append("模型自报 t=%r 与证据 %s 实际时间 %r 不符，已按实际证据回填"
+                             % (claimed_t, src, real_t))
     claimed_clock = str(ev.get("clock") or "").strip()
-    if claimed_clock and claimed_clock != (hit.get("clock") or _fmt_clock(real_t)):
-        return None, "声称的时间 %r 与证据 %s 的实际时间 %r 不符" % (
-            claimed_clock, src, hit.get("clock") or _fmt_clock(real_t))
+    if claimed_clock and claimed_clock != real_clock:
+        anomalies.append("模型自报 clock=%r 与证据 %s 实际时间 %r 不符，已按实际证据回填"
+                         % (claimed_clock, src, real_clock))
+    if anomalies:
+        hit["_time_corrected"] = True
+        hit["_model_claimed_t"] = claimed_t
+        hit["_model_claimed_clock"] = claimed_clock
+        hit["_time_anomaly"] = "；".join(anomalies)
     return hit, ""
 
 
@@ -548,6 +558,12 @@ def validate_verdict(obj: dict, block: dict) -> dict:
                 "clock": hit.get("clock") or _fmt_clock(real_t),
                 "excerpt": str(ev.get("excerpt")
                                or hit.get("text") or "")[:240],
+                **({
+                    "time_corrected": True,
+                    "model_claimed_t": hit.get("_model_claimed_t"),
+                    "model_claimed_clock": hit.get("_model_claimed_clock") or "",
+                    "time_anomaly": hit.get("_time_anomaly") or "",
+                } if hit.get("_time_corrected") else {}),
             },
         }
         if suggested_fix:
@@ -627,18 +643,57 @@ def _finding_line(f: dict):
     return _as_int(f.get("tex_line", f.get("line")))
 
 
+def _quote_overlap(q1: str, q2: str) -> float:
+    """计算两段引文的词元/字符重叠度，仅用于候选聚类，不用于直接计共识票。"""
+    s1 = _norm_ws(q1)
+    s2 = _norm_ws(q2)
+    if not s1 or not s2:
+        return 0.0
+    if s1 == s2 or s1 in s2 or s2 in s1:
+        return 1.0
+    t1 = set(re.findall(r"\\[A-Za-z]+|[A-Za-z0-9_]+|[\u4e00-\u9fff]", s1))
+    t2 = set(re.findall(r"\\[A-Za-z]+|[A-Za-z0-9_]+|[\u4e00-\u9fff]", s2))
+    if not t1 or not t2:
+        return 0.0
+    return len(t1 & t2) / max(1, min(len(t1), len(t2)))
+
+
+def _attach_candidate_clusters(pending: list[dict]) -> None:
+    """对未达严格共识的 ``pending`` 做非链式候选聚类（只记 ``cluster_votes``，绝不增加 ``verified_votes``）。
+
+    仅以聚类锚点直接比较（±2 行且引文重叠 ≥0.5），禁止 A~B~C 链式扩张；
+    同一审稿路在一个聚类内最多贡献 1 票。
+    """
+    anchors: list[dict] = []
+    for item in pending:
+        line = _as_int(item.get("tex_line"))
+        quote = str(item.get("quote") or "")
+        matched = None
+        if line is not None:
+            for cl in anchors:
+                if (cl["line"] is not None and abs(line - cl["line"]) <= 2
+                        and _quote_overlap(quote, cl["quote"]) >= 0.5):
+                    matched = cl
+                    break
+        if matched is None:
+            matched = {"line": line, "quote": quote, "members": [], "lanes": set()}
+            anchors.append(matched)
+        matched["members"].append(item)
+        for ln in (item.get("independent_lanes") or item.get("lanes") or []):
+            matched["lanes"].add(ln)
+    for cl in anchors:
+        cv = len(cl["lanes"])
+        for m in cl["members"]:
+            m["cluster_votes"] = max(cv, int(m.get("verified_votes") or 0))
+
+
 def aggregate_items(votes: list[dict], *, valid_lanes: int) -> tuple[list, list]:
-    """项级判定：把各条评审结论按「行号 + 引文 + 类别」归并。
+    """项级判定：把各条评审结论按「行号 + 引文 + 类别」严格归并。
 
-    ``votes`` 每项形如 ``{"lane","independent","finding": {...}}``。返回
-    ``(consensus, pending)``：前者是共识通过的可重写问题，后者留待复核。
-
-    决议规则（宁可漏，不可错）：
-      * 每条评审线对同一 key 只算一票（重复输出刷不了票）；
-      * 需要 ≥2 条**独立**评审线同意，且同意票数严格过半；
-      * 每票都必须是 high 置信、且给出具体可复核依据；
-      * 类别必须属于「讲义自身可判死」的三类（来源冲突留待复核）；
-      * 任一条件不满足 → 待复核，并写清原因。
+    区分三类票数：
+      * ``raw_votes``：含同路重复在内的原始命中次数；
+      * ``verified_votes``：严格同对象、同类别、同方向且来自不同独立审稿路的票数（同路最多 1 票）；
+      * ``cluster_votes``：跨类别/邻近行/引文重叠的非链式候选聚类独立路数（只作线索，绝不增加 ``verified_votes``）。
     """
     groups: dict[tuple, dict] = {}
     for vote in votes:
@@ -675,11 +730,16 @@ def aggregate_items(votes: list[dict], *, valid_lanes: int) -> tuple[list, list]
         )
         if best_fix:
             item["suggested_fix"] = best_fix
+            item["first_review_suggested_fix"] = best_fix
         item["tex_line"] = key[0]
         item.update({
             "category_label": CATEGORY_LABELS.get(category, category),
             "votes": len(lanes),
+            "raw_votes": len(lanes) + dup,
+            "verified_votes": len(independent),
+            "cluster_votes": len(independent),
             "independent_votes": len(independent),
+            "independent_lanes": list(independent),
             "valid_lanes": valid_lanes,
             "lanes": lanes,
             "duplicates_ignored": dup,
@@ -715,6 +775,7 @@ def aggregate_items(votes: list[dict], *, valid_lanes: int) -> tuple[list, list]
             item["status"] = "consensus"
             item["confirmed"] = True
             consensus.append(item)
+    _attach_candidate_clusters(pending)
     return consensus, pending
 
 
@@ -764,6 +825,8 @@ def collect_clues(block: dict, *, consensus: list, pending: list,
             "tex_line": line, "tex_line_end": span[1], "quote": quote,
             "categories": [], "reasons": [], "checks": [],
             "origins": [], "located": True,
+            "verified_votes": 0, "cluster_votes": 0, "raw_votes": 0,
+            "first_review_suggested_fix": "",
         })
         if category and category not in item["categories"]:
             item["categories"].append(category)
@@ -777,6 +840,18 @@ def collect_clues(block: dict, *, consensus: list, pending: list,
             item["origins"].append(origin)
         if (raw.get("evidence") or {}).get("src"):
             item["had_unverified_evidence"] = True
+        vv = int(raw.get("verified_votes") or raw.get("independent_votes") or 0)
+        cv = int(raw.get("cluster_votes") or vv)
+        rv = int(raw.get("raw_votes") or raw.get("votes") or 0)
+        if vv > item["verified_votes"]:
+            item["verified_votes"] = vv
+        if cv > item["cluster_votes"]:
+            item["cluster_votes"] = cv
+        if rv > item["raw_votes"]:
+            item["raw_votes"] = rv
+        fr_fix = str(raw.get("first_review_suggested_fix") or raw.get("suggested_fix") or "").strip()[:320]
+        if len(fr_fix) > len(item["first_review_suggested_fix"]):
+            item["first_review_suggested_fix"] = fr_fix
 
     for it in pending:
         _add(it, origin="首审待复核")
@@ -979,6 +1054,11 @@ def validate_focus(obj: dict, block: dict, clues: list[dict]) -> dict:
             problems.append("候选#%d 两次 uphold 指向不同根因，互相矛盾" % cid)
             continue
 
+        check_type = str(it.get("check_type") or "").strip().lower()
+        verification = str(it.get("verification") or "").strip()[:600]
+        conclusion = str(it.get("conclusion") or "").strip()[:300]
+        focus_fix = str(it.get("suggested_fix") or "").strip()[:320]
+
         entry = {
             "id": cid, "verdict": "uphold",
             "tex_line": target, "tex_line_end": span[1],
@@ -989,6 +1069,14 @@ def validate_focus(obj: dict, block: dict, clues: list[dict]) -> dict:
             "clue_categories": list(clue["categories"]),
             "clue_origins": list(clue["origins"]),
         }
+        if check_type:
+            entry["check_type"] = check_type
+        if verification:
+            entry["verification"] = verification
+        if conclusion:
+            entry["conclusion"] = conclusion
+        if focus_fix:
+            entry["suggested_fix"] = focus_fix
         if root in root_seen and root_seen[root] != cid:
             entry["same_root_as"] = root_seen[root]
             entry["note"] = ("与候选#%d 归因到同一根因（第 %d 行），按重复合并"
@@ -1029,7 +1117,7 @@ def _call(complete, messages, *, stage: str) -> str:
     try:
         raw = complete(messages)
     except BaseException as exc:                        # noqa: BLE001
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, ModelFormatError)):
             raise
         raise CallFailure("%s 调用失败：%s: %s"
                           % (stage, type(exc).__name__, str(exc)[:300]),
@@ -1132,8 +1220,11 @@ def _widen_budget(complete):
 def _failure(lane: str, stage: str, exc: BaseException) -> dict:
     kind = "not_run" if isinstance(exc, CallFailure) and exc.kind == "not_run" else _classify(exc)
     reason = str(exc)[:400]
-    if isinstance(exc, ModelFormatError):
-        kind = "format"
+    if isinstance(exc, OutputTruncated):
+        kind = "truncated"
+        reason = str(exc)[:400]
+    elif isinstance(exc, ModelFormatError):
+        kind = "empty_response" if "响应正文为空" in reason else "format"
         reason = str(exc)[:400]
     return {"lane": lane, "stage": stage, "kind": kind, "reason": reason}
 
@@ -1156,18 +1247,64 @@ def _run_judge(complete, block, *, lane: str, system: str = JUDGE_SYSTEM,
     }
 
 
+_VALID_CHECK_TYPES = frozenset({
+    "counterexample",
+    "algebraic_derivation",
+    "definition_violation",
+    "logical_gap",
+})
+
+_VAGUE_VERIFICATION_PATTERNS = (
+    "显然有误", "明显错误", "逻辑不通", "推导有误", "公式有误",
+    "计算错误", "缺少推导", "不够严谨", "表述不清", "存在错误",
+    "无法推出", "缺少步骤", "符号有误",
+)
+
+_SUBSTANTIVE_MATH_RE = re.compile(
+    r"(=|!=|≠|\\neq|<|>|≤|≥|\\le|\\ge|\\mid|\\in|\\notin|\\subset|\\supset|"
+    r"[0-9]+|反例|代入|取\s*[A-Za-z\\]|左端|右端|分母|分子|矩阵|维度|阶为|乘积|展开)"
+)
+
+
+def _has_substantive_verification(judgement: dict) -> bool:
+    """判断 Focus Judge 是否给出了结构化且实质性的数学验算依据。
+
+    仅当同时满足：
+      1. ``check_type`` 在受控枚举内；
+      2. ``verification`` 非空、非空泛套话、长度 ≥12 且包含具体数学表达式/数值/反例/推导词；
+      3. ``conclusion`` 非空且长度 ≥6；
+    才返回 ``True``。空泛理由或仅有非结构化 ``check`` 一律返回 ``False``。
+    """
+    ctype = str(judgement.get("check_type") or "").strip().lower()
+    if ctype not in _VALID_CHECK_TYPES:
+        return False
+    ver = str(judgement.get("verification") or "").strip()
+    conc = str(judgement.get("conclusion") or "").strip()
+    ver_norm = _norm_ws(ver)
+    conc_norm = _norm_ws(conc)
+    if len(ver_norm) < 12 or len(conc_norm) < 6:
+        return False
+    stripped_vague = ver_norm
+    for pat in _VAGUE_VERIFICATION_PATTERNS:
+        stripped_vague = stripped_vague.replace(pat, "")
+    stripped_vague = re.sub(r"[，。；：、,.!！?？\s]", "", stripped_vague)
+    if len(stripped_vague) < 8:
+        return False
+    return bool(_SUBSTANTIVE_MATH_RE.search(ver))
+
+
 def _focus_item(judgement: dict, clue: dict) -> dict:
     """把一条**复核成立**的结论翻成共识条目。
 
     关键：**不伪装成两轮严格一致**。``votes=1``、``independent_votes=1``、
     ``agreement="focus"``、``provenance="focus_review"``，并保留首审线索出处
-    ``clue_origins``。读报告的人一眼能看出这条是从"待复核"提升上来的。
-
-    归因到邻近根因时（``attributed_to_root``），``tex_line``/``quote`` 用根因行，
-    另用 ``clue_tex_line`` 记录首审线索原本指的行——补丁要改的是根因行。
+    ``clue_origins``，分别保留首审建议（``first_review_suggested_fix``）与
+    仲裁建议（``focus_suggested_fix``）。
     """
     category = judgement.get("category") or (clue["categories"] or ["proof_gap"])[0]
-    return {
+    first_fix = str(clue.get("first_review_suggested_fix") or "").strip()
+    focus_fix = str(judgement.get("suggested_fix") or "").strip()
+    item = {
         "tex_line": judgement.get("tex_line") or clue["tex_line"],
         "tex_line_end": judgement.get("tex_line_end") or clue.get("tex_line_end"),
         "quote": judgement.get("quote") or clue["quote"],
@@ -1180,6 +1317,9 @@ def _focus_item(judgement: dict, clue: dict) -> dict:
         "uncertainty": "",
         "evidence": {"src": "", "t": None, "clock": "", "excerpt": ""},
         "votes": 1,
+        "raw_votes": int(clue.get("raw_votes") or 1),
+        "cluster_votes": int(clue.get("cluster_votes") or 1),
+        "verified_votes": int(clue.get("verified_votes") or 0),
         "independent_votes": 1,
         "valid_lanes": 1,
         "lanes": ["focus"],
@@ -1197,28 +1337,63 @@ def _focus_item(judgement: dict, clue: dict) -> dict:
                     % (judgement.get("tex_line"), clue["tex_line"])
                     if judgement.get("attributed_to_root") else "")),
     }
+    if judgement.get("check_type"):
+        item["check_type"] = judgement["check_type"]
+    if judgement.get("verification"):
+        item["verification"] = judgement["verification"]
+    if judgement.get("conclusion"):
+        item["conclusion"] = judgement["conclusion"]
+    if judgement.get("defender_skipped"):
+        item["defender_skipped"] = True
+    if first_fix:
+        item["first_review_suggested_fix"] = first_fix
+    if focus_fix:
+        item["focus_suggested_fix"] = focus_fix
+    if focus_fix or first_fix:
+        item["suggested_fix"] = focus_fix or first_fix
+    return item
 
 
 def _defend_focus_upheld(complete, block: dict, judgements: list[dict], *,
+                         clues_by_id: dict[int, dict] | None = None,
                          evidence_text: str = "", stage: str = "focus_defend") -> list[dict]:
     """对定点复核 `uphold` 的条目跑一轮反证复核（扮演作者辩护人），拦截「错改对」。
 
-    只审本块内被 `uphold` 的条目；若辩护人给出 `defend`，则把该条降级为 `reject`
-    （留回 pending 供人工确认，不自动改稿）。若本轮调用偶发失败，保守保留原判，
-    不让网络抖动导致整块失败。
+    仅当某条目同时满足 ``verified_votes >= 2``（弱聚类 ``cluster_votes`` 不算数）且
+    Focus Judge 给出了结构化实质验算（:func:`_has_substantive_verification` 为真）时，
+    允许跳过二次辩护；其余所有 ``uphold`` 条目均须经过独立辩护人核查。
     """
-    upheld = [j for j in judgements if j.get("verdict") == "uphold"]
-    if not upheld:
+    upheld_all = [j for j in judgements if j.get("verdict") == "uphold"]
+    if not upheld_all:
         return judgements
+
+    to_defend: list[dict] = []
+    skip_ids: set[int] = set()
+    for j in upheld_all:
+        clue = (clues_by_id or {}).get(j["id"]) or {}
+        if int(clue.get("verified_votes") or 0) >= 2 and _has_substantive_verification(j):
+            skip_ids.add(j["id"])
+        else:
+            to_defend.append(j)
+
+    if not to_defend:
+        return [
+            ({**j, "defender_skipped": True} if j.get("id") in skip_ids else j)
+            for j in judgements
+        ]
+
     rows = "\n".join("L%d| %s" % (x["line"], x["text"]) for x in block["lines"])
     claims = []
-    for j in upheld:
-        claims.append(
-            f"[指控#{j['id']}] 第 {j.get('tex_line')} 行 ({j.get('category')})\n"
-            f"  引文：{j.get('quote')}\n"
-            f"  复核员理由：{j.get('reason')}\n"
-            f"  复核员验算：{j.get('check')}"
-        )
+    for j in to_defend:
+        claim_lines = [
+            f"[指控#{j['id']}] 第 {j.get('tex_line')} 行 ({j.get('category')})",
+            f"  引文：{j.get('quote')}",
+            f"  复核员理由：{j.get('reason')}",
+            f"  复核员验算：{j.get('check')}",
+        ]
+        if j.get("verification"):
+            claim_lines.append(f"  结构化验算({j.get('check_type', '')})：{j.get('verification')}")
+        claims.append("\n".join(claim_lines))
     user = "\n".join([
         "【片段位置】原文件第 %d–%d 行" % (block["lines"][0]["line"], block["lines"][-1]["line"]),
         "【就近标题】%s" % (block.get("title") or "（无）"),
@@ -1232,7 +1407,7 @@ def _defend_focus_upheld(complete, block: dict, judgements: list[dict], *,
         "",
         "请按系统提示输出 JSON。",
     ])
-    want_ids = {j["id"] for j in upheld}
+    want_ids = {j["id"] for j in to_defend}
     parsed: dict[int, dict] = {}
 
     def _val(obj):
@@ -1255,10 +1430,27 @@ def _defend_focus_upheld(complete, block: dict, judgements: list[dict], *,
         _call_json(complete, _messages(FOCUS_DEFEND_SYSTEM, user),
                    stage=stage, validate=_val)
     except (CallFailure, ModelFormatError):
-        return judgements
+        # 批量辩护截断/失败且多于 1 条时，按单条分拆辩护，避免整批失败
+        if len(to_defend) > 1:
+            for single_j in to_defend:
+                sub = _defend_focus_upheld(
+                    complete, block, [single_j],
+                    clues_by_id=clues_by_id, evidence_text=evidence_text, stage=stage)
+                if sub and sub[0].get("verdict") == "reject":
+                    parsed[single_j["id"]] = {"verdict": "defend", "why": sub[0].get("why") or ""}
+                else:
+                    parsed[single_j["id"]] = {"verdict": "confirm", "why": ""}
+        else:
+            return [
+                ({**j, "defender_skipped": True} if j.get("id") in skip_ids else j)
+                for j in judgements
+            ]
 
     out = []
     for j in judgements:
+        if j.get("id") in skip_ids:
+            out.append({**j, "defender_skipped": True})
+            continue
         if j.get("verdict") == "uphold":
             d = parsed.get(j["id"])
             if d and d["verdict"] == "defend":
@@ -1300,6 +1492,37 @@ def focus_review(complete, block, clues: list[dict], *,
                                                   evidence_text=evidence_text),
                    stage=stage, validate=validate)
     except (CallFailure, ModelFormatError) as exc:
+        # 批量定点复核截断/失败且候选 > 1 时，按单条 clue 逐条分拆仲裁，保留成功结果
+        if len(clues) > 1:
+            merged_j: list[dict] = []
+            any_fail = None
+            tot_att = max(1, holder.get("attempts", 0))
+            for idx_c, one_clue in enumerate(clues, 1):
+                sub_res = focus_review(
+                    complete, block, [one_clue],
+                    evidence_text=evidence_text, stage=stage,
+                    verify_upheld=verify_upheld,
+                )
+                tot_att += int(sub_res.get("attempts") or 0)
+                if sub_res.get("status") == "ok" and sub_res.get("judgements"):
+                    sj = dict(sub_res["judgements"][0])
+                    sj["id"] = idx_c
+                    merged_j.append(sj)
+                else:
+                    any_fail = sub_res.get("failure") or _failure("focus", stage, exc)
+                    merged_j.append({
+                        "id": idx_c, "verdict": "reject",
+                        "tex_line": one_clue["tex_line"],
+                        "why": "单条定点复核未完成，保守保留待复核",
+                    })
+            return {
+                "status": "ok" if any_fail is None else "failed",
+                "judgements": merged_j,
+                "rejected": [],
+                "summary": "按单条候选分拆仲裁完成",
+                "failure": any_fail,
+                "attempts": tot_att,
+            }
         return {"status": "failed", "judgements": [], "rejected": [],
                 "summary": "", "failure": _failure("focus", stage, exc),
                 "attempts": max(1, holder.get("attempts", 0))}
@@ -1307,8 +1530,10 @@ def focus_review(complete, block, clues: list[dict], *,
     do_verify = (verify_upheld if verify_upheld is not None
                  else bool(getattr(complete, "is_remote_http", False)))
     if do_verify and any(j.get("verdict") == "uphold" for j in res["judgements"]):
+        clues_by_id = {i: c for i, c in enumerate(clues, 1)}
         res["judgements"] = _defend_focus_upheld(
-            complete, block, res["judgements"], evidence_text=evidence_text)
+            complete, block, res["judgements"],
+            clues_by_id=clues_by_id, evidence_text=evidence_text)
     res["status"] = "ok"
     res["failure"] = None
     res["attempts"] = max(1, holder.get("attempts", 1))
@@ -1416,7 +1641,7 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
             return err_lane, f
 
     def _run_judges_batch(specs: list[tuple]):
-        """远端 HTTP 多路 judge 并发执行（按原 lane 顺序写回）；本地/测试保持串行确定性。"""
+        """远端 HTTP 多路 judge 并发执行（按原 lane 顺序写回）；单路失败仅补跑失败路线，保留已成功结果。"""
         if getattr(complete, "is_remote_http", False) and len(specs) > 1:
             from concurrent.futures import ThreadPoolExecutor
             max_w = min(4, len(specs))
@@ -1424,6 +1649,15 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                 results = list(pool.map(_eval_judge_lane, specs))
         else:
             results = [_eval_judge_lane(sp) for sp in specs]
+        # 单路失败（且同批至少有一路成功）时，仅对失败路线做 1 次有界补跑，不丢弃已成功路线
+        if getattr(complete, "is_remote_http", False) and len(specs) > 1:
+            n_ok = sum(1 for _, fobj in results if fobj is None)
+            if 0 < n_ok < len(specs):
+                for idx_r, (lane_obj, fail_obj) in enumerate(results):
+                    if fail_obj is not None:
+                        retry_lane, retry_fail = _eval_judge_lane(specs[idx_r])
+                        if retry_fail is None:
+                            results[idx_r] = (retry_lane, None)
         for lane_obj, fail_obj in results:
             if fail_obj is not None:
                 failures.append(fail_obj)
@@ -1437,25 +1671,55 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                 stage="judge")
 
         elif workflow == "repeat-and-aggregate":
+            math_ev_text = "" if getattr(complete, "is_remote_http", False) else ev_text
             specs = [
                 ("judge-%d" % i, _lane_system(JUDGE_SYSTEM, i, runs),
                  _fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
-                       evidence=ev_text, reference=ref_text, steps=""),
+                       evidence=math_ev_text, reference=ref_text, steps=""),
                  True, "judge", True)
                 for i in range(1, runs + 1)
             ]
             _run_judges_batch(specs)
 
+        elif workflow == "hybrid":
+            # C 模式：默认双路差异化审稿；仅当复杂数学块（含 proof/theorem 且行数 >=20）两路有分歧/低分时定点补 decompose+复审
+            math_ev_text = "" if getattr(complete, "is_remote_http", False) else ev_text
+            specs = [
+                ("judge-%d" % i, _lane_system(JUDGE_SYSTEM, i, runs),
+                 _fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
+                       evidence=math_ev_text, reference=ref_text, steps=""),
+                 True, "judge", True)
+                for i in range(1, runs + 1)
+            ]
+            _run_judges_batch(specs)
+            is_complex = ("\\begin{proof}" in body or "\\begin{theorem}" in body) and len(blk["lines"]) >= 20
+            scores_now = [ln.get("score") for ln in lanes if ln.get("status") == "ok" and isinstance(ln.get("score"), int)]
+            has_findings = any(ln.get("findings") for ln in lanes if ln.get("status") == "ok")
+            if is_complex and (has_findings or (scores_now and min(scores_now) <= 5)):
+                try:
+                    def validate_steps_h(obj):
+                        if not isinstance(obj.get("steps"), list) or not obj["steps"]:
+                            raise ModelFormatError("拆解结果缺少非空 steps 列表")
+                    d_obj = _call_json(complete, _messages(
+                        DECOMPOSE_SYSTEM,
+                        _fill(DECOMPOSE_USER, where=where, title=title, body=body, evidence="")),
+                        stage="decompose", validate=validate_steps_h)
+                    steps_h = ("\n【推导步骤分解（只用于对照，原文才是判据）】\n"
+                               + json.dumps(d_obj["steps"], ensure_ascii=False, indent=1)[:4000])
+                    trace["decompose"] = {"status": "ok", "steps": len(d_obj["steps"]), "triggered_by": "hybrid"}
+                    _judge("judge-decompose", system=JUDGE_SYSTEM,
+                           user=_fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
+                                      evidence=math_ev_text, reference=ref_text, steps=steps_h),
+                           independent=True, stage="judge")
+                except (CallFailure, ModelFormatError) as exc:
+                    trace["decompose"] = {"status": "degraded", "error": _failure("decompose", "decompose", exc)}
+                    notes.append("hybrid 定点拆解失败：已自动降级保留双路评审结果")
+
         elif workflow == "decompose-then-judge":
             steps_text = ""
             try:
                 def validate_steps(obj):
-                    """拆解的结构校验：只认 ``steps`` 是非空列表。
-
-                    行号**不做硬校验**：拆解只用于给评审做对照（原文才是判据），
-                    行号偶尔写偏不影响判定；为它整块记失败，等于让一个辅助阶段
-                    卡住主流程。行号偏移改为下方 ``trace`` 里的提示。
-                    """
+                    """拆解的结构校验：只认 ``steps`` 是非空列表。"""
                     steps = obj.get("steps")
                     if not isinstance(steps, list):
                         raise ModelFormatError(
@@ -1467,7 +1731,7 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                 obj = _call_json(complete, _messages(
                     DECOMPOSE_SYSTEM,
                     _fill(DECOMPOSE_USER, where=where, title=title, body=body,
-                          evidence=ev_text)), stage="decompose",
+                          evidence="")), stage="decompose",
                     validate=validate_steps)
                 steps = obj["steps"]
                 steps_text = ("\n【推导步骤分解（只用于对照，不是判据；"
@@ -1484,13 +1748,18 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                                  % len(off))
             except (CallFailure, ModelFormatError) as exc:
                 f = _failure("decompose", "decompose", exc)
-                failures.append(f)
-                trace["decompose"] = {"status": "failed", "error": f}
-                notes.append("推导步骤分解失败：评审仍按原文进行，但少了一层对照")
+                # 远端 HTTP 模式下 decompose 失败自动降级为 repeat-and-aggregate，不污染块级失败状态
+                if not getattr(complete, "is_remote_http", False):
+                    failures.append(f)
+                trace["decompose"] = {"status": "failed", "degraded_to": "repeat-and-aggregate", "error": f}
+                notes.append("推导步骤分解失败：已自动降级为 repeat-and-aggregate，保留双路独立评审结果")
+            # P1 证据分离：远端双路数学评审聚焦纯数学正确性，不塞入冗长 ASR/OCR 杂讯；
+            # 来源核实与证据对齐仍保留在 blk["evidence"] 及 Focus 阶段。
+            math_ev_text = "" if getattr(complete, "is_remote_http", False) else ev_text
             specs = [
                 ("judge-%d" % i, _lane_system(JUDGE_SYSTEM, i, runs),
                  _fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
-                       evidence=ev_text, reference=ref_text, steps=steps_text),
+                       evidence=math_ev_text, reference=ref_text, steps=steps_text),
                  True, "judge", True)
                 for i in range(1, runs + 1)
             ]

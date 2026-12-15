@@ -91,7 +91,7 @@ REPORT_VERSION = "pgl-4"
 #: 分块预算：块太大容易超上下文，太小会把一段推导切碎。
 DEFAULT_BLOCK_LINES = 80
 DEFAULT_BLOCK_CHARS = 6000
-DEFAULT_REVIEW_MAX_TOKENS = 2400
+DEFAULT_REVIEW_MAX_TOKENS = 8192
 #: 每块最多附多少条 fuse 证据（防止一块吃掉整个上下文）。
 MAX_EVIDENCE = 12
 #: pending 上限：真出问题也是同一类，多了只是刷屏（截断条数如实进报告）。
@@ -264,17 +264,41 @@ def scan_notes(path: Path) -> dict:
             "section_at": section_at, "heading_at": heading_at}
 
 
+_SEMANTIC_HEAD_ENV_RE = re.compile(
+    r"\\begin\{(theorem|lemma|proposition|corollary|example|definition)\*?\}"
+)
+_SEMANTIC_BODY_ENV_RE = re.compile(r"\\begin\{(proof|solution)\*?\}")
+_SEMANTIC_END_ENV_RE = re.compile(
+    r"\\end\{(theorem|lemma|proposition|corollary|example|definition|proof|solution)\*?\}"
+)
+
+
 def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
                  max_chars: int = DEFAULT_BLOCK_CHARS) -> list[dict]:
-    """把正文切成「不切断行间公式、不跨主节」的块，保留真实行号与就近标题。"""
+    """数学语义切块：保持定理+证明、例题+解答的完整性，避免单块堆砌过多命题撑爆推理预算。
+
+    规则：
+    1. 保持 100% 行覆盖、0% 重复、不跨主节、不切断行间公式；
+    2. 遇到新的定理/引理/命题/推论/例题/定义时，若当前块已含实质数学环境或正文 >=12 行则切块；
+    3. 定理/例题后紧跟的 proof/solution 优先与其合并在同一语义块（超长证明按空行/段落边界拆分）；
+    4. 普通叙述段落照常合并至 max_lines/max_chars，不逐句拆块。
+    """
     lines = scan["lines"]
     heading_lines = {s["line"] for s in scan["sections"]}
     blocks: list[dict] = []
     cur: list[dict] = []
     n_chars = 0
+    cur_has_math_env = False
+    cur_awaiting_proof = False
+    in_env_depth = 0
+    # 含数学环境的语义块与普通块均控制单块行数，避免百行大块撑爆推理预算
+    sem_max_lines = min(max_lines, 50)
+    sem_max_chars = min(max_chars, 3800)
+    prose_max_lines = min(max_lines, 52)
+    prose_max_chars = min(max_chars, 4000)
 
     def flush():
-        nonlocal cur, n_chars
+        nonlocal cur, n_chars, cur_has_math_env, cur_awaiting_proof
         if not cur:
             return
         sec = scan["section_at"](cur[0]["line"])
@@ -288,19 +312,61 @@ def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
             "lines": cur,
         })
         cur, n_chars = [], 0
+        cur_has_math_env = False
+        cur_awaiting_proof = False
 
     for unit in scan["units"]:
         start, end = unit["start"], unit["end"]
         chunk = [{"line": n, "text": lines[n - 1]} for n in range(start, end + 1)]
+        chunk_text = "\n".join(x["text"] for x in chunk)
         add = sum(len(x["text"]) + 8 for x in chunk)
-        # 遇到新的主节就从这里断开：一块里混两节会让「就近标题」和证据配对都失准
+
+        starts_head_env = bool(_SEMANTIC_HEAD_ENV_RE.search(chunk_text))
+        starts_proof_env = bool(_SEMANTIC_BODY_ENV_RE.search(chunk_text))
+        ends_sem_env = bool(_SEMANTIC_END_ENV_RE.search(chunk_text))
+
+        # 遇到新的主节就从这里断开
         if cur and start in heading_lines:
             flush()
-        if cur and (len(cur) + len(chunk) > max_lines or n_chars + add > max_chars):
-            flush()
+            in_env_depth = 0
+
+        # 处于顶层（不在环境内部）遇到新的定理/例题/定义：若当前块已有数学环境或较长正文，独立成块
+        if cur and in_env_depth == 0 and starts_head_env:
+            if cur_has_math_env or len(cur) >= 12:
+                flush()
+
+        # 若当前块刚结束了一个定理/例题且紧跟 proof/solution：允许合并到同一语义块（放宽至 max_lines）
+        eff_max_lines = max_lines if (cur_awaiting_proof and starts_proof_env) else (
+            sem_max_lines if cur_has_math_env else prose_max_lines
+        )
+        eff_max_chars = max_chars if (cur_awaiting_proof and starts_proof_env) else (
+            sem_max_chars if cur_has_math_env else prose_max_chars
+        )
+
+        # 超长证明（in_env_depth > 0）只在空行边界且超出上限时才拆分
+        if cur and (len(cur) + len(chunk) > eff_max_lines or n_chars + add > eff_max_chars):
+            if in_env_depth == 0 or not chunk_text.strip():
+                flush()
+
         cur.extend(chunk)
         n_chars += add
-        if len(cur) >= max_lines or n_chars >= max_chars:
+
+        # 更新数学环境嵌套深度
+        for m in re.finditer(r"\\(begin|end)\{(theorem|lemma|proposition|corollary|example|definition|proof|solution)\*?\}", chunk_text):
+            if m.group(1) == "begin":
+                in_env_depth += 1
+                cur_has_math_env = True
+            else:
+                in_env_depth = max(0, in_env_depth - 1)
+
+        if starts_head_env and not starts_proof_env:
+            cur_awaiting_proof = True
+        elif starts_proof_env:
+            cur_awaiting_proof = False
+        elif in_env_depth == 0 and chunk_text.strip() and not ends_sem_env:
+            cur_awaiting_proof = False
+
+        if in_env_depth == 0 and (len(cur) >= eff_max_lines or n_chars >= eff_max_chars):
             flush()
     flush()
     return blocks
@@ -463,10 +529,23 @@ def _error_entry(item: dict, section: str, block: dict) -> dict:
             "t": ev.get("t"),
             "clock": ev.get("clock") or "",
             "excerpt": ev.get("excerpt") or "",
+            **({
+                "time_corrected": True,
+                "model_claimed_t": ev.get("model_claimed_t"),
+                "model_claimed_clock": ev.get("model_claimed_clock") or "",
+                "time_anomaly": ev.get("time_anomaly") or "",
+            } if ev.get("time_corrected") else {}),
         },
         "votes": item.get("votes"),
+        "raw_votes": item.get("raw_votes"),
+        "cluster_votes": item.get("cluster_votes"),
+        "verified_votes": item.get("verified_votes"),
         "independent_votes": item.get("independent_votes"),
         "lanes": item.get("lanes") or [],
+        **({k: item[k] for k in (
+            "check_type", "verification", "conclusion", "defender_skipped",
+            "first_review_suggested_fix", "focus_suggested_fix",
+        ) if item.get(k)}),
         # 来源：严格共识 vs 定点复核。**不能**把复核伪装成两轮严格一致，
         # 报告要能一眼分清这条是怎么进来的。
         "provenance": item.get("provenance") or "strict_consensus",
@@ -495,18 +574,32 @@ def _pending_entry(item: dict, section: str, block: dict) -> dict:
         "category_label": item.get("category_label") or "",
         "check": str(item.get("check") or ""),
         "votes": item.get("votes"),
+        "raw_votes": item.get("raw_votes"),
+        "cluster_votes": item.get("cluster_votes"),
+        "verified_votes": item.get("verified_votes"),
         "independent_votes": item.get("independent_votes"),
         "duplicates_ignored": item.get("duplicates_ignored") or 0,
         "lanes": item.get("lanes") or [],
         "confidence": item.get("confidence") or "low",
         "uncertainty": item.get("uncertainty") or "",
-        "evidence": {"src": ev.get("src") or "", "t": ev.get("t"),
-                     "clock": ev.get("clock") or "",
-                     "excerpt": ev.get("excerpt") or ""},
+        "evidence": {
+            "src": ev.get("src") or "",
+            "t": ev.get("t"),
+            "clock": ev.get("clock") or "",
+            "excerpt": ev.get("excerpt") or "",
+            **({
+                "time_corrected": True,
+                "model_claimed_t": ev.get("model_claimed_t"),
+                "model_claimed_clock": ev.get("model_claimed_clock") or "",
+                "time_anomaly": ev.get("time_anomaly") or "",
+            } if ev.get("time_corrected") else {}),
+        },
         "why_pending": item.get("why_pending") or "",
         "invalid": bool(item.get("invalid")),
         "block": {"line_start": block["lines"][0]["line"],
                   "line_end": block["lines"][-1]["line"]},
+        "focus_verdict": item.get("focus_verdict") or "",
+        "focus_why": item.get("focus_why") or "",
         "confirmed": False,
     }
 
@@ -772,15 +865,52 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                              aggregate=cfg["aggregate"],
                              reference=reference, rubric=rubric,
                              focus=cfg.get("focus_review", True))
-            # 远端单块偶发 JSON 截断/超时导致 partial 时，定点补评 1 次避免 1 块拖死全文补丁
+            # 远端单块截断/失败导致非 ok 时：_call_json 已做过单次扩容（8192→16384）重试，
+            # 若仍未完成且块行数 >= 20，直接拆分为两半重审；仍未完成则标记 unreviewed，绝不静默放行。
             if getattr(complete, "is_remote_http", False) and res.get("status") != "ok":
-                retry_res = PGL.review(payload, complete=complete,
-                                       workflow=cfg["workflow"], runs=cfg["runs"],
-                                       aggregate=cfg["aggregate"],
-                                       reference=reference, rubric=rubric,
-                                       focus=cfg.get("focus_review", True))
-                if retry_res.get("status") == "ok":
-                    res = retry_res
+                if len(block.get("lines") or []) >= 20:
+                    blines = block["lines"]
+                    mid = len(blines) // 2
+                    sub_ok = True
+                    merged_c, merged_p, merged_f, merged_s = [], [], [], []
+                    n_valid_tot, n_failed_tot = 0, 0
+                    for sub_lines in (blines[:mid], blines[mid:]):
+                        sub_blk = dict(block, lines=sub_lines)
+                        sub_ev = attach_evidence(sub_blk, index)
+                        sub_ctx = build_symbol_ledger(scan, sub_lines[0]["line"]) if sub_lines else ""
+                        sub_payload = {"title": sub_blk["title"], "lines": sub_lines,
+                                       "evidence": sub_ev, "context": sub_ctx}
+                        sr = PGL.review(sub_payload, complete=complete,
+                                        workflow=cfg["workflow"], runs=cfg["runs"],
+                                        aggregate=cfg["aggregate"],
+                                        reference=reference, rubric=rubric,
+                                        focus=cfg.get("focus_review", True))
+                        merged_c.extend(sr.get("consensus") or [])
+                        merged_p.extend(sr.get("pending") or [])
+                        merged_f.extend(sr.get("failures") or [])
+                        sc = sr.get("score") or {}
+                        if sc.get("value") is not None:
+                            merged_s.append(sc["value"])
+                        n_valid_tot += int(sc.get("n_valid") or 0)
+                        n_failed_tot += int(sc.get("n_failed") or 0)
+                        if sr.get("status") != "ok":
+                            sub_ok = False
+                    res = dict(res)
+                    res["consensus"] = merged_c
+                    res["pending"] = merged_p
+                    res["failures"] = merged_f
+                    res["status"] = "ok" if sub_ok else "unreviewed"
+                    res["score"] = {
+                        "aggregate": cfg["aggregate"],
+                        "value": (round(sum(merged_s) / len(merged_s), 2) if merged_s else None),
+                        "per_run": merged_s,
+                        "n_valid": n_valid_tot,
+                        "n_failed": n_failed_tot,
+                        "advisory": True,
+                    }
+                else:
+                    res = dict(res)
+                    res["status"] = "unreviewed"
             return i, block, evidence, res, None
         except Exception as exc:                       # noqa: BLE001
             return i, block, evidence, None, exc
@@ -853,11 +983,12 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     total_pending = len(pending)
     status, reason = _review_status(cfg, blocks, per_block, lanes_ok, failures)
 
+    telemetry = complete.get_stats() if callable(getattr(complete, "get_stats", None)) else {}
     return {
         "blocks": blocks, "per_block": per_block, "confirmed": confirmed,
         "pending": pending, "pending_truncated": max(0, total_pending - len(pending)),
         "failures": failures, "review_status": status, "review_status_reason": reason,
-        "n_lines": n_lines, "block_scores": scores,
+        "n_lines": n_lines, "block_scores": scores, "telemetry": telemetry,
     }
 
 
@@ -959,6 +1090,30 @@ def build_focus_blocks(scan: dict, regions: list[dict]) -> list[dict]:
     return blocks
 
 
+def _proposition_coverage(scan: dict, per_block: list[dict]) -> dict:
+    """按数学命题环境（定理/引理/命题/推论/例题/定义/证明）统计审稿覆盖率。"""
+    prop_re = re.compile(
+        r"\\begin\{(?:theorem|lemma|proposition|corollary|example|definition|proof|remark)\b"
+        r"|\\textbf\{(?:定理|引理|命题|推论|例\s*\d*|定义|证明)\b"
+    )
+    ok_spans = [
+        (int(b["line_start"]), int(b["line_end"]))
+        for b in per_block
+        if b.get("status") == "ok"
+    ]
+    total = 0
+    reviewed = 0
+    for idx, line in enumerate(scan.get("lines") or [], 1):
+        if idx < int(scan.get("body_start") or 1):
+            continue
+        if prop_re.search(line):
+            total += 1
+            if any(s <= idx <= e for s, e in ok_spans):
+                reviewed += 1
+    pct = round(100.0 * reviewed / total, 2) if total else 100.0
+    return {"total": total, "reviewed": reviewed, "unreviewed": total - reviewed, "coverage_pct": pct}
+
+
 def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
                  cfg: dict, result: dict, attempts: list[dict],
                  rewrite: dict, fuse_found: bool, fuse_sha: str,
@@ -971,6 +1126,23 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
         status = result["review_status"]
     blocks = result["blocks"]
     failed_blocks = sum(1 for b in result["per_block"] if b["status"] != "ok")
+    total_blocks = len(blocks)
+    reviewed_blocks = total_blocks - failed_blocks
+    unreviewed_ranges = [
+        [int(b["line_start"]), int(b["line_end"])]
+        for b in result["per_block"]
+        if b.get("status") != "ok"
+    ]
+    reviewed_lines = sum(
+        int(b.get("lines") or (int(b["line_end"]) - int(b["line_start"]) + 1))
+        for b in result["per_block"]
+        if b.get("status") == "ok"
+    )
+    total_body_lines = max(0, int(result.get("n_lines") or 0))
+    block_cov_pct = round(100.0 * reviewed_blocks / total_blocks, 2) if total_blocks else 100.0
+    unreviewed_block_pct = round(100.0 * failed_blocks / total_blocks, 2) if total_blocks else 0.0
+    line_cov_pct = round(100.0 * reviewed_lines / total_body_lines, 2) if total_body_lines else 100.0
+    prop_cov = _proposition_coverage(scan, result["per_block"])
     coverage = {
         "engine": PGL.SCHEMA,
         "report_version": REPORT_VERSION,
@@ -986,16 +1158,25 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
             "config_id": cfg["id"],
             "endpoint_error": cfg.get("endpoint_error") or "",
             "blind_judges": cfg["workflow"] in ("decompose-then-judge",
-                                                "repeat-and-aggregate")
+                                                "repeat-and-aggregate",
+                                                "hybrid")
             and cfg["runs"] >= 2,
             # 定点复核汇总：不开时 candidates=0；失败时 failed_blocks 会 >0
             "focus_review": _focus_coverage(result["per_block"]),
+            "telemetry": result.get("telemetry") or {},
         },
         "blocks": {
-            "total": len(blocks),
-            "reviewed": len(blocks) - failed_blocks,
+            "total": total_blocks,
+            "reviewed": reviewed_blocks,
             "failed": failed_blocks,
-            "lines": result["n_lines"],
+            "block_coverage_pct": block_cov_pct,
+            "unreviewed_block_pct": unreviewed_block_pct,
+            "unreviewed_ranges": unreviewed_ranges,
+            "lines": total_body_lines,
+            "reviewed_lines": reviewed_lines,
+            "line_coverage_pct": line_cov_pct,
+            "propositions": prop_cov,
+            "proposition_coverage_pct": prop_cov["coverage_pct"],
             "lecture_lines": scan["n_lines"],
             "chunking": {"max_lines": cfg["block_lines"],
                          "max_chars": cfg["block_chars"],
@@ -1040,6 +1221,12 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
         "fuse": {"path": str(fuse_path) if fuse_path else "", "found": fuse_found,
                  "sha256": fuse_sha},
         "status": status,
+        "review_status": result["review_status"],
+        "repair_status": "pending" if confirmed else "not_needed",
+        "compile_status": (
+            "allowed" if status == "pass"
+            else ("blocked" if status in ("errors", "partial") else "degraded")
+        ),
         "attempt_count": len(attempts),
         "rewrite": rewrite,
         "patch": patch or {"performed": False, "scope": "local_patch"},
@@ -1221,12 +1408,13 @@ def verdict(doc: dict, *, cfg: dict, notes_sha: str, fuse_sha: str,
 
 
 def rewrite_allowed(doc: dict, *, cfg: dict | None = None, notes_sha: str = "",
-                    fuse_sha: str = "", fuse_found: bool = True) -> dict:
+                    fuse_sha: str = "", fuse_found: bool = True,
+                    allow_partial_blocks: bool = False) -> dict:
     """是否允许按这份报告自动打**局部补丁**：有共识问题 **且** 评审完整跑完
     **且** 报告确实对得上**当前**这份讲义/证据/评审配置。
 
-    光看 ``status`` 不够：报告可能是上一版 notes.tex 的，也可能换了端点或模型。
-    那种情况下自动改稿等于按过期的结论改新稿，必须拒绝。
+    当 ``allow_partial_blocks=True`` 时，允许在 ``partial`` 审稿状态下
+    仅对已完整审查的块执行局部补丁（未审查区域由 ``prepare_local_patches`` 强制禁止修改或跨越）。
     """
     why: list[str] = []
     if not isinstance(doc, dict):
@@ -1247,12 +1435,19 @@ def rewrite_allowed(doc: dict, *, cfg: dict | None = None, notes_sha: str = "",
             why.append("报告依据的 fuse.json 已不存在")
     if not doc.get("confirmed_errors"):
         why.append("没有共识通过的可重写问题")
-    if doc.get("rewrite_allowed") is False:
-        why.append("报告标注 rewrite_allowed=false")
     rv = ((doc.get("coverage") or {}).get("review") or {})
-    if rv.get("status") != "ok":
+    rv_status = rv.get("status")
+    blocks_cov = (doc.get("coverage") or {}).get("blocks") or {}
+    partial_ok = (
+        allow_partial_blocks
+        and rv_status == "partial"
+        and int(blocks_cov.get("reviewed") or 0) > 0
+    )
+    if doc.get("rewrite_allowed") is False and not partial_ok:
+        why.append("报告标注 rewrite_allowed=false")
+    if rv_status != "ok" and not partial_ok:
         why.append("评审没有完整跑完（status=%r）：失败/不完整期间不得自动重写"
-                   % (rv.get("status"),))
+                   % (rv_status,))
     return {"allowed": not why, "reasons": why}
 
 
@@ -1315,6 +1510,34 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
     applied: list[dict] = []
     refused: list[dict] = list(plan["refused"])
     deferred: list[dict] = list(plan.get("deferred") or [])
+
+    # 块级修补硬约束：严禁修改或跨越任何 unreviewed 区域
+    blocks_cov = ((report.get("coverage") or {}).get("blocks") or {})
+    unreviewed_ranges: list[tuple[int, int]] = []
+    for rng in (blocks_cov.get("unreviewed_ranges") or []):
+        if isinstance(rng, (list, tuple)) and len(rng) == 2:
+            unreviewed_ranges.append((int(rng[0]), int(rng[1])))
+    if not unreviewed_ranges:
+        for b in (blocks_cov.get("by_section") or []):
+            if isinstance(b, dict) and b.get("status") not in (None, "ok"):
+                unreviewed_ranges.append((int(b["line_start"]), int(b["line_end"])))
+    safe_cands: list[dict] = []
+    for cand in plan["candidates"]:
+        hit_u = None
+        for u_start, u_end in unreviewed_ranges:
+            if cand["start"] <= u_end and cand["end"] >= u_start:
+                hit_u = (u_start, u_end)
+                break
+        if hit_u is not None:
+            refused.append({
+                "range": [cand["start"], cand["end"]],
+                "error_lines": cand.get("error_lines") or [],
+                "reason": "候选补丁触及或跨越未完成审稿区域（L%d–L%d），禁止修改"
+                          % (hit_u[0], hit_u[1]),
+            })
+        else:
+            safe_cands.append(cand)
+    plan["candidates"] = safe_cands
 
     def _patch_one(cand: dict) -> tuple[dict | None, dict | None]:
         ev = _patch_evidence_for_cand(cand, scan, index)
@@ -1897,7 +2120,7 @@ def _auto_repair(args, **kwargs):
     """两轮局部纠错，最后一轮重写完整单元。失败始终以正式稿的行号标注。"""
     out = kwargs["out_path"]
     original = _load_report(out)
-    if not rewrite_allowed(original, **{k: kwargs[k] for k in
+    if not rewrite_allowed(original, allow_partial_blocks=True, **{k: kwargs[k] for k in
                            ("cfg", "notes_sha", "fuse_sha", "fuse_found")})["allowed"]:
         return 5
     rounds = []
@@ -1951,8 +2174,18 @@ def _patch_main(args, *, repair_round_no=0, feedback="", notes_path: Path, fuse_
     6 复查没跑完（端点不可用/离线），无法确认改对了（原稿保留）。
     """
     doc = _load_report(out_path)
+    prev_review_status = (
+        ((doc.get("coverage") or {}).get("review") or {}).get("status")
+        or doc.get("review_status")
+        or "ok"
+    )
+    prev_unreviewed_ranges = (
+        ((doc.get("coverage") or {}).get("blocks") or {}).get("unreviewed_ranges")
+        or []
+    )
     checks = rewrite_allowed(doc, cfg=cfg, notes_sha=notes_sha,
-                             fuse_sha=fuse_sha, fuse_found=fuse_found)
+                             fuse_sha=fuse_sha, fuse_found=fuse_found,
+                             allow_partial_blocks=True)
     if not checks["allowed"]:
         for why in checks["reasons"]:
             print("  不打补丁：%s" % why, file=sys.stderr)
@@ -2255,11 +2488,33 @@ def _patch_main(args, *, repair_round_no=0, feedback="", notes_path: Path, fuse_
         if report["status"] == "pass":
             report["status"] = "errors"
         report["next_action"] = _next_action(report["status"])
+        report["review_status"] = prev_review_status
+        report["repair_status"] = "failed"
+        report["compile_status"] = "blocked"
     elif partial_commit:
         _discard_staged(notes_path)
         # 按区部分提交：仍有未通过复查的错误留在正式稿中，报告诚实保持 errors
         report["status"] = "errors"
         report["next_action"] = _next_action("errors")
+        report["review_status"] = prev_review_status
+        report["repair_status"] = "repaired_partial"
+        report["compile_status"] = "blocked"
+    else:
+        report["review_status"] = prev_review_status
+        report["repair_status"] = "repaired_all"
+        if prev_review_status == "partial":
+            # 严禁将部分审稿成功标记为完整通过
+            report["status"] = "partial"
+            report["compile_status"] = "partial_review_repaired"
+            report["next_action"] = (
+                "已完成已审块的局部修补，但仍有未完成审稿区域，不能标记为完整通过"
+            )
+            if prev_unreviewed_ranges:
+                report.setdefault("coverage", {}).setdefault("blocks", {})[
+                    "unreviewed_ranges"
+                ] = prev_unreviewed_ranges
+        else:
+            report["compile_status"] = "allowed"
     # 报告的 notes/fuse 永远指向磁盘上真实的那份，免得查指纹时被判成 stale
     report["notes"] = {"path": str(notes_path),
                        "sha256": _sha256(notes_path),

@@ -160,6 +160,25 @@ class AnnotateTexTest(unittest.TestCase):
         self.assertEqual(T2P.resolve_pdf_name(p_ann), T2P.resolve_pdf_name(p_notes))
         self.assertEqual(T2P.resolve_pdf_name(p_ann), "2026-12-10.pdf")
 
+    def test_convert_unicode_math_distinguishes_text_and_math_modes(self):
+        """约束 7：区分文本环境与数学环境，禁止重复包裹 $，正确处理带参数 √。"""
+        txt_out = ANN.convert_unicode_math("当 α ≠ β 时，√(x+1) ≤ √2 且 x ∈ ℝ")
+        self.assertIn(r"$\alpha$", txt_out)
+        self.assertIn(r"$\neq$", txt_out)
+        self.assertIn(r"$\sqrt{x+1}$", txt_out)
+        self.assertIn(r"$\sqrt{2}$", txt_out)
+        self.assertIn(r"$\mathbb{R}$", txt_out)
+
+        math_out = ANN.convert_unicode_math(r"公式 $α + √(x+1) ≤ β$ 与 \[γ ∈ ℂ\]")
+        self.assertEqual(math_out, r"公式 $\alpha + \sqrt{x+1} \le \beta$ 与 \[\gamma \in \mathbb{C}\]")
+        self.assertNotIn("$$", math_out)
+
+        esc_out = ANN._tex_escape("由于 α≠β，取 √(x+1)≥0")
+        self.assertIn(r"$\alpha$", esc_out)
+        self.assertIn(r"$\sqrt{x+1}$", esc_out)
+        self.assertNotIn("α", esc_out)
+        self.assertNotIn("√", esc_out)
+
 
 if __name__ == "__main__":
     unittest.main()

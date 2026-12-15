@@ -79,8 +79,151 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_UNICODE_MATH_MAP: dict[str, str] = {
+    # 小写希腊字母
+    "α": r"\alpha", "β": r"\beta", "γ": r"\gamma", "δ": r"\delta",
+    "ε": r"\varepsilon", "ϵ": r"\epsilon", "ζ": r"\zeta", "η": r"\eta",
+    "θ": r"\theta", "ϑ": r"\vartheta", "ι": r"\iota", "κ": r"\kappa",
+    "λ": r"\lambda", "μ": r"\mu", "ν": r"\nu", "ξ": r"\xi",
+    "π": r"\pi", "ϖ": r"\varpi", "ρ": r"\rho", "ϱ": r"\varrho",
+    "σ": r"\sigma", "ς": r"\varsigma", "τ": r"\tau", "υ": r"\upsilon",
+    "φ": r"\varphi", "ϕ": r"\phi", "χ": r"\chi", "ψ": r"\psi", "ω": r"\omega",
+    # 大写希腊字母
+    "Γ": r"\Gamma", "Δ": r"\Delta", "Θ": r"\Theta", "Λ": r"\Lambda",
+    "Ξ": r"\Xi", "Π": r"\Pi", "Σ": r"\Sigma", "Υ": r"\Upsilon",
+    "Φ": r"\Phi", "Ψ": r"\Psi", "Ω": r"\Omega",
+    # 黑板粗体
+    "ℝ": r"\mathbb{R}", "ℂ": r"\mathbb{C}", "ℚ": r"\mathbb{Q}",
+    "ℤ": r"\mathbb{Z}", "ℕ": r"\mathbb{N}", "𝔽": r"\mathbb{F}",
+    "ℍ": r"\mathbb{H}", "ℙ": r"\mathbb{P}",
+    # 关系与运算符
+    "≠": r"\neq", "≤": r"\le", "≥": r"\ge", "⩽": r"\leqslant", "⩾": r"\geqslant",
+    "≈": r"\approx", "≡": r"\equiv", "≢": r"\not\equiv", "∼": r"\sim", "≃": r"\simeq",
+    "≅": r"\cong", "∝": r"\propto", "±": r"\pm", "∓": r"\mp", "×": r"\times",
+    "÷": r"\div", "·": r"\cdot", "⋅": r"\cdot", "∘": r"\circ", "∗": r"\ast",
+    "⊕": r"\oplus", "⊗": r"\otimes", "∞": r"\infty", "∂": r"\partial", "∇": r"\nabla",
+    "∑": r"\sum", "∏": r"\prod", "∫": r"\int", "∮": r"\oint",
+    "∈": r"\in", "∉": r"\notin", "∋": r"\ni", "⊂": r"\subset", "⊃": r"\supset",
+    "⊆": r"\subseteq", "⊇": r"\supseteq", "⊊": r"\subsetneq", "⊋": r"\supsetneq",
+    "∪": r"\cup", "∩": r"\cap", "∅": r"\emptyset", "∖": r"\setminus",
+    "∀": r"\forall", "∃": r"\exists", "∄": r"\nexists", "¬": r"\neg",
+    "∧": r"\wedge", "∨": r"\vee", "⇒": r"\Rightarrow", "⇐": r"\Leftarrow",
+    "⇔": r"\Leftrightarrow", "→": r"\to", "←": r"\leftarrow", "↔": r"\leftrightarrow",
+    "↦": r"\mapsto", "↪": r"\hookrightarrow", "∣": r"\mid", "∤": r"\nmid",
+    "⊥": r"\perp", "∥": r"\parallel", "∠": r"\angle", "°": r"^{\circ}",
+    "−": "-", "∗": r"\ast", "ℓ": r"\ell",
+    # 常见上标
+    "⁰": r"^{0}", "¹": r"^{1}", "²": r"^{2}", "³": r"^{3}", "⁴": r"^{4}",
+    "⁵": r"^{5}", "⁶": r"^{6}", "⁷": r"^{7}", "⁸": r"^{8}", "⁹": r"^{9}",
+    "⁺": r"^{+}", "⁻": r"^{-}", "ⁿ": r"^{n}",
+}
+
+
+def _consume_sqrt(s: str, i: int) -> tuple[str, int]:
+    """解析根号 √ 及其紧随参数：√(x+1) / √{x+1} / √2 / √x → \\sqrt{...}。"""
+    n = len(s)
+    j = i + 1
+    if j < n and s[j] in "({":
+        open_ch = s[j]
+        close_ch = ")" if open_ch == "(" else "}"
+        depth = 0
+        k = j
+        while k < n:
+            if s[k] == open_ch:
+                depth += 1
+            elif s[k] == close_ch:
+                depth -= 1
+                if depth == 0:
+                    inner = convert_unicode_math(s[j + 1:k], in_math=True)
+                    return r"\sqrt{" + inner + "}", k + 1
+            k += 1
+    # 单个变量/数字/希腊字母（如 √2、√d_i、√α）
+    if j < n:
+        m = re.match(r"(?:[A-Za-z0-9]+(?:_[A-Za-z0-9{}]+)?|[" + "".join(re.escape(c) for c in _UNICODE_MATH_MAP) + r"])", s[j:])
+        if m:
+            inner = convert_unicode_math(m.group(0), in_math=True)
+            return r"\sqrt{" + inner + "}", j + len(m.group(0))
+    return r"\sqrt{}", j
+
+
+def convert_unicode_math(text: str, *, in_math: bool = False) -> str:
+    """上下文感知的 Unicode 数学符号转换：区分文本环境与数学环境。
+
+    - 在已有数学环境（``$...$``、``$$...$$``、``\\[...\\]``、``\\(...\\)``）内直接转为
+      LaTeX 命令，**绝不**重复包裹 ``$...$``；
+    - 在文本环境内按需包裹 ``$...$``；
+    - 正确处理带参数的 ``√``（如 ``√(x+1)`` → ``$\\sqrt{x+1}$``，数学环境内为 ``\\sqrt{x+1}``）。
+    """
+    if not text:
+        return ""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    math_delim: str | None = "$" if in_math else None
+
+    while i < n:
+        ch = text[i]
+        # 跳过已转义字符
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if not in_math:
+                if math_delim is None and nxt in "([":
+                    math_delim = r"\)" if nxt == "(" else r"\]"
+                    out.append(text[i:i + 2])
+                    i += 2
+                    continue
+                if math_delim in (r"\)", r"\]") and text[i:i + 2] == math_delim:
+                    math_delim = None
+                    out.append(text[i:i + 2])
+                    i += 2
+                    continue
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+
+        # 跟踪 $ / $$ 定界符（仅当未由调用方强制 in_math 时）
+        if not in_math and ch == "$":
+            if i + 1 < n and text[i + 1] == "$":
+                if math_delim is None:
+                    math_delim = "$$"
+                elif math_delim == "$$":
+                    math_delim = None
+                out.append("$$")
+                i += 2
+                continue
+            if math_delim is None:
+                math_delim = "$"
+            elif math_delim == "$":
+                math_delim = None
+            out.append("$")
+            i += 1
+            continue
+
+        cur_in_math = in_math or (math_delim is not None)
+        if ch == "√":
+            cmd, next_i = _consume_sqrt(text, i)
+            out.append(cmd if cur_in_math else f"${cmd}$")
+            i = next_i
+            continue
+
+        if ch in _UNICODE_MATH_MAP:
+            cmd = _UNICODE_MATH_MAP[ch]
+            if cur_in_math:
+                # 防止 \alpha 后紧跟字母粘连
+                need_space = cmd.startswith("\\") and (i + 1 < n) and text[i + 1].isalpha()
+                out.append(cmd + (" " if need_space else ""))
+            else:
+                out.append(f"${cmd}$")
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _tex_escape(s: str, *, max_len: int = 0) -> str:
-    """将任意文本安全转义为 LaTeX 正文，防止 LLM 评审文案触发编译语法错误。"""
+    """将任意文本安全转义为 LaTeX 正文，防止 LLM 评审文案触发编译语法错误或 Unicode 缺字。"""
     text = str(s or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
     if max_len > 0 and len(text) > max_len:
@@ -97,7 +240,9 @@ def _tex_escape(s: str, *, max_len: int = 0) -> str:
         "~": r"\textasciitilde{}",
         "^": r"\textasciicircum{}",
     }
-    return "".join(replacements.get(ch, ch) for ch in text)
+    escaped = "".join(replacements.get(ch, ch) for ch in text)
+    # 转义后所有原始 $ 已成 \$，此时按纯文本环境将裸 Unicode 数学/希腊符安全转为 $...$
+    return convert_unicode_math(escaped, in_math=False)
 
 
 def _strip_comment(line: str) -> str:

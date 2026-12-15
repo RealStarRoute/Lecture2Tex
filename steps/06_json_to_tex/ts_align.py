@@ -46,6 +46,111 @@ class AlignmentResult:
     asr_span: tuple[int, int] | None
 
 
+def _consume_balanced_group(text: str, pos: int) -> int:
+    """从 ``pos``（必须是 ``{``）开始匹配平衡花括号组，返回闭括号后的偏移；失败返回 -1。"""
+    n = len(text)
+    if pos >= n or text[pos] != "{":
+        return -1
+    depth = 0
+    i = pos
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _find_tsmark_spans(tex: str) -> list[tuple[int, int]]:
+    """用平衡括号解析找出正文里所有已存在的 ``\\tsmarkcopy{...}{...}`` / ``\\tsmark{...}{...}{...}`` 区间。"""
+    spans: list[tuple[int, int]] = []
+    n = len(tex)
+    i = 0
+    while i < n:
+        if tex.startswith("\\tsmarkcopy{", i):
+            p1 = _consume_balanced_group(tex, i + len("\\tsmarkcopy"))
+            p2 = _consume_balanced_group(tex, p1) if p1 > 0 else -1
+            if p2 > 0:
+                spans.append((i, p2))
+                i = p2
+                continue
+        elif tex.startswith("\\tsmark{", i):
+            p1 = _consume_balanced_group(tex, i + len("\\tsmark"))
+            p2 = _consume_balanced_group(tex, p1) if p1 > 0 else -1
+            p3 = _consume_balanced_group(tex, p2) if p2 > 0 else -1
+            if p3 > 0:
+                spans.append((i, p3))
+                i = p3
+                continue
+        i += 1
+    return spans
+
+
+def _overlaps_any(s0: int, s1: int, spans: Sequence[tuple[int, int]]) -> bool:
+    for a, b in spans:
+        if s0 < b and a < s1:
+            return True
+    return False
+
+
+def _split_line_sentences_balanced(
+    ln: str,
+    sent_split: re.Pattern[str],
+) -> list[tuple[int, int]]:
+    """在单行内按句末标点切分，但绝不在花括号 ``{...}`` 或行内数学 ``$...$`` 内部切开。"""
+    n = len(ln)
+    # 预计算每个字符处的 (brace_depth, in_math)
+    cut_points: list[int] = []
+    depth = 0
+    in_math = False
+    escaped = False
+    split_ends = {m.end() for m in sent_split.finditer(ln)}
+    for i, ch in enumerate(ln):
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "$":
+            in_math = not in_math
+        elif not in_math:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+        pos_after = i + 1
+        if pos_after in split_ends and depth == 0 and not in_math:
+            cut_points.append(pos_after)
+
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for cp in cut_points:
+        seg = ln[cursor:cp]
+        if seg.strip():
+            lpad = len(seg) - len(seg.lstrip())
+            rpad = len(seg) - len(seg.rstrip())
+            spans.append((cursor + lpad, cp - rpad))
+        cursor = cp
+    tail = ln[cursor:]
+    if tail.strip():
+        lpad = len(tail) - len(tail.lstrip())
+        rpad = len(tail) - len(tail.rstrip())
+        spans.append((cursor + lpad, n - rpad))
+    return spans
+
+
 def extract_align_units(
     tex: str,
     *,
@@ -56,6 +161,7 @@ def extract_align_units(
 ) -> list[AlignUnit]:
     """从单节 LaTeX 正文中提取完整对齐单元（带精确原始字节偏移，绝不改写原文）。"""
     units: list[AlignUnit] = []
+    existing_marks = _find_tsmark_spans(tex)
     lines = tex.split("\n")
     env_stack: list[str] = []
     pos = 0
@@ -73,29 +179,12 @@ def extract_align_units(
                 or st.startswith(line_skip) or looks_bare_latex(st)
             )
             if countable:
-                # 在原行内按 sent_split 切分，保留每句在 tex 中的精确 (start, end)
-                cursor = 0
-                for m in sent_split.finditer(ln):
-                    seg = ln[cursor:m.start()]
-                    if seg.strip():
-                        lpad = len(seg) - len(seg.lstrip())
-                        rpad = len(seg) - len(seg.rstrip())
-                        s0 = line_start + cursor + lpad
-                        s1 = line_start + m.start() - rpad
-                        units.append(AlignUnit(
-                            text=tex[s0:s1],
-                            kind="prose",
-                            source_offset=s0,
-                            source_end=s1,
-                            emit_timestamp=True,
-                        ))
-                    cursor = m.end()
-                tail = ln[cursor:]
-                if tail.strip():
-                    lpad = len(tail) - len(tail.lstrip())
-                    rpad = len(tail) - len(tail.rstrip())
-                    s0 = line_start + cursor + lpad
-                    s1 = line_start + len(ln) - rpad
+                # 平衡括号切句：绝不在 \textbf{...。} 等花括号或数学式内部切开，且跳过已有 \tsmarkcopy
+                for rel0, rel1 in _split_line_sentences_balanced(ln, sent_split):
+                    s0 = line_start + rel0
+                    s1 = line_start + rel1
+                    if s0 >= s1 or _overlaps_any(s0, s1, existing_marks):
+                        continue
                     units.append(AlignUnit(
                         text=tex[s0:s1],
                         kind="prose",
@@ -466,16 +555,23 @@ def inject_timestamps_back_to_front(
 ) -> str:
     """按原始字符偏移从后向前插入时间戳，确保不改动原始 LaTeX 的任意一个字节。"""
     mode = "copy" if str(mode).lower() == "copy" else "link"
+    existing_marks = _find_tsmark_spans(tex)
     edits = [
         (u.source_offset, u.source_end, res.t)
         for u, res in zip(units, results)
-        if u.emit_timestamp and 0 <= u.source_offset < u.source_end <= len(tex)
+        if (
+            u.emit_timestamp
+            and 0 <= u.source_offset < u.source_end <= len(tex)
+            and not _overlaps_any(u.source_offset, u.source_end, existing_marks)
+        )
     ]
     edits.sort(key=lambda x: x[0], reverse=True)
     out = tex
     for s0, s1, t_val in edits:
         label = clock(t_val) if clock else ("%.0f" % t_val)
         orig_slice = out[s0:s1]
+        if not orig_slice.strip():
+            continue
         if mode == "copy":
             wrapped = "\\tsmarkcopy{%s}{%s}" % (label, orig_slice)
         else:

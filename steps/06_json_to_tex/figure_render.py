@@ -32,6 +32,7 @@ def figure_tex(g: dict, base: Path) -> str:
         if rp.is_file():
             redraw_img = str(g["image_redraw"])
     cap = ocrmix_to_tex(g.get("text") or "")
+    cap = re.sub(r"(?:^|(?<=\s))\$PPT\$(?=[：:\s]|$)", "PPT", cap)
     t = g.get("t")
     if isinstance(t, (int, float)):
         cap = (cap + " " + tstamp(fmt_clock(t), "图 · %s · %s"
