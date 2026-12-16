@@ -251,6 +251,22 @@ def _subproc_kwargs() -> dict[str, Any]:
     return {}
 
 
+def _apply_node_tls_env(env: dict[str, str]) -> None:
+    """为 Node.js (DSH) 透传自定义 CA 证书并启用系统根证书库，避免自签名/代理证书报错。"""
+    if not env.get("NODE_EXTRA_CA_CERTS"):
+        for cand in (
+            env.get("SSL_CERT_FILE", "").strip(),
+            env.get("REQUESTS_CA_BUNDLE", "").strip(),
+            str(ROOT / "client/app/l2t-edge.pem"),
+        ):
+            if cand and pathlib.Path(cand).is_file():
+                env["NODE_EXTRA_CA_CERTS"] = cand
+                break
+    node_opts = env.get("NODE_OPTIONS", "").strip()
+    if "--use-system-ca" not in node_opts.split():
+        env["NODE_OPTIONS"] = f"{node_opts} --use-system-ca".strip()
+
+
 def run_dsh_writer(
     lecture_dir: pathlib.Path,
     out_tex: pathlib.Path,
@@ -277,6 +293,7 @@ def run_dsh_writer(
     extra_bins = [str(ROOT / "tools" / "bin"), str(pathlib.Path.home() / "bin")]
     old_path = env.get("PATH", "")
     env["PATH"] = os.pathsep.join([p for p in extra_bins if pathlib.Path(p).is_dir()] + ([old_path] if old_path else []))
+    _apply_node_tls_env(env)
 
     if dry_run:
         chk = subprocess.run(

@@ -91,6 +91,18 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
             self.assertEqual(st["status"], "completed")
             self.assertEqual(st["session_id"], "session-resume-99")
 
+    def test_apply_node_tls_env_forwards_ca_and_system_ca(self):
+        with tempfile.TemporaryDirectory() as td:
+            pem = pathlib.Path(td) / "ca.pem"
+            pem.write_text("dummy", encoding="utf-8")
+            env = {"SSL_CERT_FILE": str(pem)}
+            DW._apply_node_tls_env(env)
+            self.assertEqual(env["NODE_EXTRA_CA_CERTS"], str(pem))
+            self.assertIn("--use-system-ca", env["NODE_OPTIONS"])
+            # 幂等不重复追加
+            DW._apply_node_tls_env(env)
+            self.assertEqual(env["NODE_OPTIONS"].count("--use-system-ca"), 1)
+
     def test_real_dsh_patch_dump_config_if_installed(self):
         import shutil
         if not shutil.which("dsh"):
