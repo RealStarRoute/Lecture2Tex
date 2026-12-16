@@ -34,11 +34,14 @@ async function loadSys(){
     notice.hidden=false;
     return;
   }
+  const isDsh=(SYS.writer_backend||'dsh')==='dsh';
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
     `<span class="badge ${SYS.asr_available?'ok':'bad'}">ASR: ${SYS.asr_model||'-'}${SYS.asr_available===false?'（环境未就绪）':''}</span>`,
-    `<span class="badge">LLM: ${SYS.llm_model||'-'}${SYS.llm_provider_effective==='local'?'（本地）':'（云端）'}</span>`,
-    `<span class="badge ${SYS.notes_api?'ok':''}">讲义: ${SYS.notes_api?'云端 API':'本地模型'}</span>`,
+    isDsh
+      ? `<span class="badge ${SYS.dsh_available?'ok':'bad'}">🤖 DSH Agent${SYS.dsh_available?' 就绪':'（未检测到 dsh）'}</span>`
+      : `<span class="badge">LLM: ${SYS.llm_model||'-'}${SYS.llm_provider_effective==='local'?'（本地）':'（云端）'}</span>`,
+    `<span class="badge ${SYS.notes_api?'ok':''}">讲义: ${SYS.notes_api?(isDsh?'DSH + 云端 API':'云端 API'):'本地模型'}</span>`,
     SYS.managed ? '<span class="badge">团队模型</span>' : `<span class="badge ${SYS.has_key?'ok':'bad'}">${SYS.has_key?('🔑 '+SYS.key_masked):'⚠ 未配置 API Key'}</span>`,
   ].join('');
   $('sysline').innerHTML=badges;
@@ -49,16 +52,23 @@ function syncNotesBackend(chosen=false){
   if(chosen) notesBackendChosen=true;
   const isAudio=$('mode').value==='audio';
   const useApi=$('backend').value==='api';
+  const isDsh=(SYS?.writer_backend||'dsh')==='dsh';
   $('notesBackendInfo').hidden=false;
   const status=$('notesBackendStatus');
   if(!useApi){
     status.textContent=isAudio?'使用本地模型写稿。':'使用本地模型识别和写稿。';
+  }else if(isDsh && SYS && SYS.dsh_available===false){
+    status.textContent='未检测到本机 DSH（@deepseek-ai/dsh），请先安装并加入 PATH 后再启动讲义生成。';
   }else if(SYS?.managed){
-    status.textContent='本机生成讲义，文字和板书图片通过统一入口调用团队模型。';
+    status.textContent=isDsh
+      ? '本机使用 DSH 原生 Agent 写稿与编译（支持同一会话自动断点续写，跳过内容校验），通过统一入口调用团队模型。'
+      : '本机生成讲义，文字和板书图片通过统一入口调用团队模型。';
   }else if(SYS?.notes_api_source==='settings'){
-    status.textContent=isAudio?'自动使用已配置的 API 写稿。':'自动使用已配置的 API。板书识别需要模型支持图片输入。';
+    status.textContent=isDsh
+      ? (isAudio?'使用 DSH 原生 Agent 与已配置 API 写稿（支持断点续写，无 06b 校验）。':'使用 DSH 原生 Agent 与已配置 API 自主整理讲义并编译 PDF（支持同一会话断点续写，已跳过内容校验）。')
+      : (isAudio?'自动使用已配置的 API 写稿。':'自动使用已配置的 API。板书识别需要模型支持图片输入。');
   }else if(SYS?.notes_api_source==='pipeline'){
-    status.textContent='使用已配置的讲义 API。';
+    status.textContent=isDsh?'使用 DSH 原生 Agent 与已配置的讲义 API（已跳过内容校验）。':'使用已配置的讲义 API。';
   }else{
     status.textContent='讲义 API 尚未配置，请改用「本地模型」，或联系管理员。';
   }
@@ -736,6 +746,7 @@ function closeJobStream(){
 }
 function isReviewBlockedJob(j){
   if(!j || j.status!=='error') return false;
+  if(SYS && SYS.content_review_enabled===false) return false;
   const st=j.review?.state||'';
   if(['errors','errors_after_patch','patch_refused','errors_no_rewrite','partial_commit'].includes(st)) return true;
   return /内容校验未通过|仍有共识问题/.test(String(j.error||''));
@@ -868,13 +879,11 @@ function applyJobDetail(j, jobId){
         refreshReview=true;
       }
     }
-    // ⑥b 内容校验：只在讲义任务里显示；有报告就能看（成功/失败都一样），
-    // 但状态条一律按报告状态说明，绝不因为「有报告」就当成功
-    const showReview=isNotes&&!!(rv&&(rv.has_json||rv.has_markdown));
-    // 报告里的时间只到秒（且可能是别的时区写法），所以把本次开始时间也截到秒再比，
-    // 不设「宽容分钟」——宽容会让上一轮的报告看起来像本次的。
-    // rvPrev = 这份报告是上一轮留下的，四个状态都算（排队/运行中它就不是本次结论，
-    // 结束在 failed/cancelled 时更是）。
+    // ⑥b 内容校验：DSH 默认模式已跳过 06b，新任务不展示校验卡片/标签页；
+    // 仅当启用传统校验（content_review_enabled===true）或查看已有历史报告时才显示。
+    const reviewEnabled=SYS ? SYS.content_review_enabled!==false : false;
+    const hasReviewFiles=!!(rv&&(rv.has_json||rv.has_markdown));
+    const showReview=isNotes&&hasReviewFiles;
     const rvPrev=rvIsPrev(j, rv);
     const rtab=$('tab-content_review.md');
     if(rtab){
@@ -885,25 +894,19 @@ function applyJobDetail(j, jobId){
     const rbox=$('dReview');
     curJob=j;
     if(rbox){
-      // 讲义任务一律给卡片：没有报告也要如实说「未完成评审/待处理」，
-      // 否则新任务看起来像「已经检查过了」。
-      if(isNotes){
+      if(isNotes && (reviewEnabled || hasReviewFiles)){
         rbox.style.display='block';
         renderReviewCard(j, rv, rvPrev);
       }else{
         rbox.style.display='none';
       }
     }
-    // 校验卡住时默认把报告摊开：失败原因写在报告里，不该让人自己去翻标签页。
-    // 只对「本次的、非旧报告」自动打开一次，且必须确实是 ⑥b 挡住了
-    // （正在跑校验/补丁，或任务已失败并停在 ⑥b），免得轮询把人手动切走的视图
-    // 抢回来，也免得把上一轮的结论推到人眼前。
     const stepNow=String(j.pipeline_step||'');
-    const inReview=stepNow.startsWith('6b/7');
+    const inReview=reviewEnabled && stepNow.startsWith('6b/7');
     const errText=String(j.error||'');
-    const reviewErr=j.status==='error'&&(inReview||errText.includes('内容校验')||
+    const reviewErr=reviewEnabled && j.status==='error'&&(inReview||errText.includes('内容校验')||
       errText.includes('局部纠错'));
-    const reviewBlocked=!!(rv&&rv.blocking&&!rv.stale&&!rvPrev&&showReview&&rtab);
+    const reviewBlocked=!!(reviewEnabled&&rv&&rv.blocking&&!rv.stale&&!rvPrev&&showReview&&rtab);
     if(reviewBlocked&&(inReview||reviewErr)&&reviewAutoEpoch!==epoch){
       reviewAutoEpoch=epoch;
       if(!curRes||curRes==='content_review.md') showRes('content_review.md',rtab);

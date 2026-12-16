@@ -56,9 +56,20 @@ def _set_readonly_tree(path: pathlib.Path) -> None:
 
 def _resolve_api_config(api_arg: str, model_arg: str) -> tuple[str, str, str]:
     """按优先级解析 (base_url, model, api_key)，绝不打印任何凭据。"""
-    base_url = ("" if api_arg in ("", "shared") else api_arg) or os.environ.get("TIER2_API", "").strip()
-    model = model_arg or os.environ.get("TIER2_MODEL", "").strip()
-    api_key = os.environ.get("TIER2_API_KEY", "").strip()
+    base_url = (
+        ("" if api_arg in ("", "shared") else api_arg)
+        or os.environ.get("TIER2_API", "").strip()
+        or os.environ.get("DEEPSEEK_BASE_URL", "").strip()
+    )
+    model = (
+        model_arg
+        or os.environ.get("TIER2_MODEL", "").strip()
+        or os.environ.get("DEEPSEEK_MODEL", "").strip()
+    )
+    api_key = (
+        os.environ.get("TIER2_API_KEY", "").strip()
+        or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    )
 
     for cfg_path in (ROOT / "client/config.json", ROOT / "steps/03_ocr/api_config.json"):
         if base_url and model and api_key:

@@ -47,12 +47,20 @@ def api_system(cfg: dict) -> dict:
         gpu = f"CUDA x{ctranslate2.get_cuda_device_count()}" if ctranslate2.get_cuda_device_count() else "CPU"
     except Exception as e:
         gpu = f"未知({e})"
-    import sys
+    import os, shutil, sys
     notes_ok, notes_why = pipeline.available()
     notes_api_source = cfgmod.notes_api_source(cfg)
+    writer_backend = (os.environ.get("WRITER_BACKEND") or "dsh").strip().lower() or "dsh"
+    dsh_bin = (
+        (shutil.which("dsh.cmd") or shutil.which("dsh.exe") or shutil.which("dsh"))
+        if os.name == "nt" else shutil.which("dsh")
+    )
     return {
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
+        "writer_backend": writer_backend,
+        "dsh_available": bool(dsh_bin),
+        "content_review_enabled": writer_backend != "dsh",
         "python": sys.version.split()[0],
         "device": gpu,
         "asr_model": "Qwen3-ASR",
