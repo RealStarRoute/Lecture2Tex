@@ -607,7 +607,7 @@ WRITER_BACKEND="${WRITER_BACKEND:-dsh}"
 if ! skip 7; then
   if [[ "$WRITER_BACKEND" == "dsh" ]]; then
     say "6/7 DSH 原生 Agent 讲义生成（自动断点续写，跳过 06b）"
-    DSH_ARGS=(--out "$V/notes.tex" --pdf-dir "$V/build" --timeout "${DSH_TIMEOUT:-1800}")
+    DSH_ARGS=(--out "$V/notes.tex" --pdf-dir "$V/build" --mark-mode "${MARK_MODE:-copy}" --timeout "${DSH_TIMEOUT:-1800}")
     [[ -n "${TIER2_API:-}" ]] && DSH_ARGS+=(--api "$TIER2_API")
     [[ -n "${TIER2_MODEL:-}" ]] && DSH_ARGS+=(--model "$TIER2_MODEL")
     "$PY" -u "$S/06_dsh_writer/dsh_writer.py" "$V" "${DSH_ARGS[@]}" \

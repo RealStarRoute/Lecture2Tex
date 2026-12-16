@@ -27,6 +27,7 @@ from typing import Any
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "steps/06_json_to_tex"))
+import json_to_tex as J2T  # noqa: E402
 from tex_preamble import render_preamble  # noqa: E402
 
 DEFAULT_TIMEOUT_S = 1800
@@ -114,17 +115,92 @@ def prepare_dsh_workspace(lecture_dir: pathlib.Path, dsh_work: pathlib.Path) -> 
                 shutil.copytree(dp, src_out / dname)
         _set_readonly_tree(src_out)
 
-    # 始终更新模板与 AGENTS.md
+    # 始终更新模板与 AGENTS.md（含联动阅读时间戳宏 TS_MACROS）
     preamble = render_preamble(
         title=lecture_dir.name,
         author="",
         provenance="Lecture2Tex DSH Agent",
-        ts_macros="",
+        ts_macros=J2T.TS_MACROS,
         extra_lines=(r"\graphicspath{{../source/pictures/}{../source/}}",),
     )
     (tpl_out / "preamble.tex").write_text(preamble, encoding="utf-8")
     shutil.copy2(HERE / "AGENTS.md", dsh_work / "AGENTS.md")
     return dsh_work
+
+
+def _load_speech_rows(lecture_dir: pathlib.Path) -> list[dict[str, Any]]:
+    """从 fuse.json（或 asr.json）加载按时间排序的语音句子列表，供联动阅读时间戳对齐。"""
+    rows: list[dict[str, Any]] = []
+    fuse_p = lecture_dir / "fuse.json"
+    if fuse_p.is_file():
+        try:
+            doc = json.loads(fuse_p.read_text(encoding="utf-8"))
+            for sec in doc.get("sections") or []:
+                for b in sec.get("blocks") or []:
+                    if b.get("kind") != "speech":
+                        continue
+                    txt = str(b.get("text") or "").strip()
+                    t0 = b.get("t")
+                    if t0 is None and isinstance(b.get("t_span"), list) and b["t_span"]:
+                        t0 = b["t_span"][0]
+                    if txt and isinstance(t0, (int, float)):
+                        rows.append({"start": float(t0), "text": txt})
+        except Exception:
+            pass
+    if not rows and (lecture_dir / "asr.json").is_file():
+        try:
+            asr = json.loads((lecture_dir / "asr.json").read_text(encoding="utf-8"))
+            for s in asr.get("segments") or asr.get("units") or []:
+                txt = str(s.get("text") or "").strip()
+                t0 = s.get("start", s.get("t0"))
+                if txt and isinstance(t0, (int, float)):
+                    rows.append({"start": float(t0), "text": txt})
+        except Exception:
+            pass
+    rows.sort(key=lambda r: r["start"])
+    return rows
+
+
+def inject_linked_timestamps(tex: str, lecture_dir: pathlib.Path, *, mark_mode: str = "copy") -> tuple[str, int]:
+    """为 DSH 生成的完整 TeX 注入联动阅读时间戳宏（TS_MACROS）与句级 \\tsmarkcopy/\\tsmark。"""
+    if not tex:
+        return tex, 0
+    m_beg = re.search(r"\\begin\{document\}", tex)
+    m_end = re.search(r"\\end\{document\}", tex)
+    if not m_beg or not m_end or m_end.start() <= m_beg.end():
+        return tex, 0
+
+    preamble = tex[:m_beg.start()]
+    body = tex[m_beg.end():m_end.start()]
+    tail = tex[m_end.start():]
+
+    # 1. 确保导言区定义了 \tsmarkcopy / \tsmark 宏（避免 DSH 自写导言区遗漏）
+    if r"\tsmarkcopy" not in preamble and r"\tsmark" not in preamble:
+        preamble = preamble.rstrip() + "\n" + J2T.TS_MACROS + "\n"
+
+    # 2. 若正文已有时间戳标记则不重复注入
+    existing = len(re.findall(r"\\tsmark(?:copy)?\{", body))
+    if existing > 0:
+        return preamble + m_beg.group(0) + body + tail, existing
+
+    speech_rows = _load_speech_rows(lecture_dir)
+    if not speech_rows:
+        return preamble + m_beg.group(0) + body + tail, 0
+
+    def _fmt_clock(sec: float) -> str:
+        s = max(0, int(round(sec)))
+        h, rem = divmod(s, 3600)
+        m, ss = divmod(rem, 60)
+        return f"{h}:{m:02d}:{ss:02d}" if h else f"{m:02d}:{ss:02d}"
+
+    marked_body = J2T.add_sentence_marks(
+        body,
+        {"label": "dsh", "speech": speech_rows},
+        clock=_fmt_clock,
+        mode=mark_mode,
+    )
+    injected = len(re.findall(r"\\tsmark(?:copy)?\{", marked_body))
+    return preamble + m_beg.group(0) + marked_body + tail, injected
 
 
 def rewrite_tex_for_lecture_dir(tex: str) -> str:
@@ -274,6 +350,7 @@ def run_dsh_writer(
     pdf_dir: pathlib.Path | None = None,
     api_arg: str = "",
     model_arg: str = "",
+    mark_mode: str = "copy",
     timeout_s: int = DEFAULT_TIMEOUT_S,
     max_resumes: int = DEFAULT_MAX_RESUMES,
     dry_run: bool = False,
@@ -388,8 +465,10 @@ def run_dsh_writer(
         print(f"❌ DSH 未能产出有效的 output/notes.tex（attempts={attempts}, rc={last_rc}）", file=sys.stderr)
         return 1
 
-    # 原子写入目标 notes.tex（自动重写 ../source/ 相对路径）
+    # 原子写入目标 notes.tex（自动重写 ../source/ 相对路径 + 注入联动阅读时间戳）
     rewritten = rewrite_tex_for_lecture_dir(out_cand.read_text(encoding="utf-8"))
+    rewritten, ts_count = inject_linked_timestamps(rewritten, lecture_dir, mark_mode=mark_mode)
+    tele["linked_timestamps"] = ts_count
     tmp_tex = out_tex.with_suffix(".tex.tmp")
     out_tex.parent.mkdir(parents=True, exist_ok=True)
     tmp_tex.write_text(rewritten, encoding="utf-8")
@@ -413,7 +492,7 @@ def run_dsh_writer(
     (dsh_work / "dsh_telemetry.json").write_text(json.dumps(tele, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(
-        f"  ✅ DSH 写稿完成：{out_tex}（{len(rewritten)} 字，{elapsed}s，calls={tele['llm_calls']}，"
+        f"  ✅ DSH 写稿完成：{out_tex}（{len(rewritten)} 字，时间戳 {ts_count} 处，{elapsed}s，calls={tele['llm_calls']}，"
         f"compacts={tele['compaction_count']}，est_cost=¥{tele['estimated_cost_cny']:.4f}）",
         flush=True,
     )
@@ -427,6 +506,7 @@ def main() -> int:
     ap.add_argument("--pdf-dir", default="", help="PDF 输出目录（默认 <workdir>/build）")
     ap.add_argument("--api", default="", help="OpenAI 兼容 API base_url（或 shared）")
     ap.add_argument("--model", default="", help="模型 ID")
+    ap.add_argument("--mark-mode", default="copy", choices=("copy", "link"), help="句级联动时间戳模式")
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="单讲最长运行时间（秒，默认 1800）")
     ap.add_argument("--max-resumes", type=int, default=DEFAULT_MAX_RESUMES, help="同一会话自动断点续写最大次数")
     ap.add_argument("--dry-run", action="store_true", help="仅校验工作目录与 DSH 补丁配置，不发起模型调用")
@@ -441,6 +521,7 @@ def main() -> int:
         pdf_dir=pdf_dir,
         api_arg=args.api,
         model_arg=args.model,
+        mark_mode=args.mark_mode,
         timeout_s=args.timeout,
         max_resumes=args.max_resumes,
         dry_run=args.dry_run,

@@ -103,6 +103,33 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
             DW._apply_node_tls_env(env)
             self.assertEqual(env["NODE_OPTIONS"].count("--use-system-ca"), 1)
 
+    def test_inject_linked_timestamps_adds_macros_and_marks(self):
+        with tempfile.TemporaryDirectory() as td:
+            lec = pathlib.Path(td)
+            fuse = {
+                "sections": [{
+                    "blocks": [
+                        {"kind": "speech", "t": 65.0, "text": "我们先回顾第一换元法的基本思想，也就是凑微分法。"},
+                        {"kind": "speech", "t": 180.0, "text": "接下来看第二换元法，通过逆代换消除根号。"},
+                    ]
+                }]
+            }
+            (lec / "fuse.json").write_text(json.dumps(fuse, ensure_ascii=False), encoding="utf-8")
+            tex = (
+                "\\documentclass{ctexart}\n\\begin{document}\n"
+                "\\section{换元法}\n"
+                "我们先回顾第一换元法的基本思想，也就是凑微分法。\n\n"
+                "接下来看第二换元法，通过逆代换消除根号。\n"
+                "\\end{document}\n"
+            )
+            marked, cnt = DW.inject_linked_timestamps(tex, lec, mark_mode="copy")
+            self.assertIn(r"\tsmarkcopy", marked)
+            self.assertGreaterEqual(cnt, 1)
+            # 幂等：再次注入不重复翻倍
+            marked2, cnt2 = DW.inject_linked_timestamps(marked, lec, mark_mode="copy")
+            self.assertEqual(cnt2, cnt)
+            self.assertEqual(marked2, marked)
+
     def test_real_dsh_patch_dump_config_if_installed(self):
         import shutil
         if not shutil.which("dsh"):

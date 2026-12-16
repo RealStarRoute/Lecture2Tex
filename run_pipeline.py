@@ -661,6 +661,7 @@ def main(argv: list[str] | None = None) -> int:
             dsh_args = [
                 py, "-u", str(STEPS / "06_dsh_writer" / "dsh_writer.py"),
                 str(v), "--out", str(v / "notes.tex"), "--pdf-dir", str(v / "build"),
+                "--mark-mode", env.get("MARK_MODE", "copy"),
                 "--timeout", env.get("DSH_TIMEOUT", "1800"),
             ]
             if env.get("TIER2_API"):
