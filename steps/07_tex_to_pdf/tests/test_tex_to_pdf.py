@@ -75,9 +75,24 @@ class RescueDisplayTagsTest(unittest.TestCase):
         src = "$$x = y.$$\n正常文字 $$z$$ 行内不匹配"
         self.assertEqual(T._rescue_display_tags(src), src)
 
-    def test_multiline_tag_not_touched(self):
-        src = "$$a \\\\\n b \\tag{2}$$"
+    def test_multiline_tag_rescued_without_align_conflict(self):
+        src = "$$\nx^2 + y^2 = 1 \\tag{2}\n$$"
+        out = T._rescue_display_tags(src)
+        self.assertEqual(out, "\\begin{equation}\nx^2 + y^2 = 1 \\tag{2}\n\\end{equation}")
+
+    def test_multiline_align_tag_not_touched(self):
+        src = "$$\na \\\\\nb \\tag{2}\n$$"
         self.assertEqual(T._rescue_display_tags(src), src)
+
+
+class ResourceErrorClassificationTest(unittest.TestCase):
+    def test_missing_local_figure_is_not_tex_resource_error(self):
+        out = "! LaTeX Error: File `pictures/fig_0001_vec.pdf' not found."
+        self.assertFalse(T._is_tex_resource_error(out))
+
+    def test_missing_sty_or_font_is_tex_resource_error(self):
+        self.assertTrue(T._is_tex_resource_error("! LaTeX Error: File `extarrows.sty' not found."))
+        self.assertTrue(T._is_tex_resource_error("Font \\TU/lmr/m/n/10=lmroman10-regular not loadable"))
 
 
 class ResolvePdfNameTest(unittest.TestCase):

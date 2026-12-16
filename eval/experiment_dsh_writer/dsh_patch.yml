@@ -1,0 +1,41 @@
+# DSH headless 讲义生成实验配置补丁（通过 --patch 挂载）
+# 修复：显式配置 maxTokens=16384 与 compaction-basic 阈值（~104K 触发），彻底消除低水位 Compaction Storm
+
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      lecture-custom:
+        displayName: Lecture2Tex Custom OpenAI-Compatible
+        api: openai-completions
+        apiKeyEnv: TIER2_API_KEY
+        baseURL: !!js process.env.LECTURE_DSH_BASE_URL || 'https://api.qnaigc.com/v1'
+        models:
+          - id: !!js process.env.LECTURE_DSH_MODEL || 'deepseek-v4.1-flash-1017'
+            name: DeepSeek-V4.1-Flash
+            reasoning: true
+            contextWindow: 131072
+            maxTokens: 32768
+
+- id: compaction-basic
+  name: '@deepseek-ai/dsh-compaction-basic'
+  config:
+    thresholdRatio: 0.80
+    headroomTokens: 8192
+    retainRatio: 0.20
+    compactionRetries: 1
+    maxOverflowRetries: 1
+
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: lecture-custom
+    model: !!js process.env.LECTURE_DSH_MODEL || 'deepseek-v4.1-flash-1017'
+
+- id: tool-web
+  name: '@deepseek-ai/dsh-tool-web'
+  disabled: true
+
+- id: session-telemetry-otel
+  name: '@deepseek-ai/dsh-session-telemetry-otel'
+  disabled: true

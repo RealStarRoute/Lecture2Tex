@@ -282,10 +282,8 @@ def review_error_message(work: Path, state: str = "", rc: int | None = None) -> 
 
 
 def native_windows_python() -> Path | None:
-    """返回可用的 Windows 原生 scinote Python；显式 L2T_RUNTIME=wsl 或非 Windows 返回 None。"""
+    """返回可用的 Windows 原生 scinote Python；非 Windows 返回 None。"""
     if os.name != "nt":
-        return None
-    if os.environ.get("L2T_RUNTIME", "").strip().lower() == "wsl":
         return None
     if ondemand.enabled():
         engine = REPO / "python/python.exe"
@@ -322,7 +320,7 @@ def _native_tools_env(repo_root: Path) -> dict[str, str]:
 def build_tex_compile_cmd(
     script: Path, tex_path: Path, out_dir: Path, repo_root: Path,
 ) -> tuple[list[str] | None, dict[str, str], str]:
-    """构造本地 TeX→PDF 编译命令：Windows 优先走原生 Python + tectonic.exe，不可用时回退 WSL。"""
+    """构造本地 TeX→PDF 编译命令：Windows 仅使用原生 Python + tectonic.exe。"""
     ondemand.ensure("tex")
     env = _native_tools_env(repo_root)
     if os.name == "nt":
@@ -331,17 +329,7 @@ def build_tex_compile_cmd(
         has_tectonic = tec_bin.is_file() or bool(shutil.which("tectonic", path=env.get("PATH")))
         if native_py is not None and has_tectonic:
             return [str(native_py), "-u", str(script), str(tex_path), "--outdir", str(out_dir)], env, ""
-        prefix = _wsl_prefix(repo_root)
-        if not prefix or _wsl_unavailable(prefix):
-            return None, env, "未检测到原生 tectonic.exe 且 WSL 不可用，无法编译 PDF"
-        wsl_script = _wsl_path(script, prefix)
-        wsl_tex = _wsl_path(tex_path, prefix)
-        wsl_out = _wsl_path(out_dir, prefix)
-        py = "/home/" + (os.environ.get("WSL_USER") or "lenovo") + "/venvs/scinote/bin/python"
-        cmd = [*prefix, "bash", "-lc",
-               f'PY="{py}"; [ -x "$PY" ] || PY="$HOME/venvs/scinote/bin/python"; [ -x "$PY" ] || PY=python3; '
-               f'"$PY" "{wsl_script}" "{wsl_tex}" --outdir "{wsl_out}"']
-        return cmd, env, ""
+        return None, env, "未检测到原生 Windows Python（D:\\venvs\\scinote）或 tectonic.exe，无法编译 PDF"
     py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
     if not Path(py).is_file():
         py = shutil.which("python3") or "python3"
@@ -353,11 +341,9 @@ def available() -> tuple[bool, str]:
         native_py = native_windows_python()
         if native_py is not None and RUN_PY.is_file():
             return True, str(RUN_PY)
-        if not RUN_SH.is_file():
-            return False, f"找不到主流水线 {RUN_SH}，请从完整 Lecture2TeX 仓库启动客户端"
-        if not shutil.which("wsl.exe"):
-            return False, "完整讲义需要原生 Windows 环境（D:\\venvs\\scinote）或 WSL Linux 环境"
-        return True, str(RUN_SH)
+        if not RUN_PY.is_file():
+            return False, f"找不到原生主流水线 {RUN_PY}，请从完整 Lecture2TeX 仓库启动客户端"
+        return False, "完整讲义需要 Windows 原生 Python 环境（D:\\venvs\\scinote）"
     if not RUN_SH.is_file():
         return False, f"找不到主流水线 {RUN_SH}，请从完整 Lecture2TeX 仓库启动客户端"
     return True, str(RUN_SH)
@@ -768,23 +754,15 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         work_resolved = work.resolve()
         (work_resolved / "logs").mkdir(parents=True, exist_ok=True)
         usage_jsonl = work_resolved / "logs" / f".usage_{uuid.uuid4().hex[:8]}.jsonl"
-        if native_py is not None and RUN_PY.is_file():
-            use_win_native = True
-            env.update(_native_tools_env(REPO))
-            env.update(generation_env)
-            env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
-            env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
-            env.pop("LECTURE_USAGE_DB", None)
-            cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
-        else:
-            prefix = _wsl_prefix(REPO)
-            launcher = REPO / "client" / "scripts" / "run_notes_wsl.sh"
-            env["LECTURE_API_USAGE_LOG"] = _wsl_path(usage_jsonl, prefix)
-            env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
-            env.pop("LECTURE_USAGE_DB", None)
-            cmd = [*prefix, "setsid", "--wait", "bash", _wsl_path(launcher, prefix),
-                   _wsl_path(RUN_SH, prefix), _wsl_path(work_resolved, prefix),
-                   _wsl_path(media, prefix)]
+        if native_py is None or not RUN_PY.is_file():
+            raise PipelineError("未检测到 Windows 原生 Python（D:\\venvs\\scinote）或 run_pipeline.py，无法启动讲义流水线")
+        use_win_native = True
+        env.update(_native_tools_env(REPO))
+        env.update(generation_env)
+        env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
+        env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
+        env.pop("LECTURE_USAGE_DB", None)
+        cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
     else:
         name = _link_video(media, work)
         cmd = ["bash", str(RUN_SH), str(work), name]
@@ -797,19 +775,14 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             # 后面紧接着用本地模型做总结：别让 run.sh 关掉 ⑥ 的 llama-server，省一次
             # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
             env["KEEP_LLM"] = "1"
-    use_wsl = windows and not use_win_native
     if cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY:
         cert = str(cfgmod.GATEWAY_CERT)
-        if use_wsl:
-            cert = _wsl_path(cfgmod.GATEWAY_CERT, prefix)
         env["SSL_CERT_FILE"] = cert
         env["REQUESTS_CA_BUNDLE"] = cert
         env["NO_PROXY"] = ",".join(filter(None, [env.get("NO_PROXY"), "10.129.246.27"]))
     # 仅本次用户操作有效，不从启动环境继承放行。
     env["L2T_IGNORE_REVIEW"] = "1" if unblocked_review else "0"
-    if use_wsl:
-        _wsl_environment(env)
-    mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else ("通过 WSL 运行主流水线" if windows else "运行主流水线")
+    mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else "运行主流水线"
     on_log(mode_tag + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
            + " ".join(cmd[1:]))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -823,7 +796,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                                 creationflags=creationflags)
     except OSError as exc:
         raise PipelineError(f"无法启动讲义流水线：{exc}") from exc
-    wsl_pid = None
     usage_lock = threading.Lock()
     usage_state = {"offset": 0}
     default_job_label = env.get("LECTURE_API_JOB", "")
@@ -847,15 +819,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                     proc.terminate()
                 except Exception:
                     pass
-        elif windows:
-            if wsl_pid is None:
-                return
-            try:
-                subprocess.run([*prefix, "kill", f"-{int(sig)}", "--", f"-{wsl_pid}"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-            except (OSError, subprocess.TimeoutExpired):
-                on_log("无法向 WSL 流水线发送取消信号")
         else:
             try:
                 os.killpg(proc.pid, sig)
@@ -864,14 +827,11 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
 
     def watch():
         # 流水线一步可以几分钟不出声（日志写进 work/logs/），不能等下一行输出才看取消；
-        # 同时在 Windows 模式下每秒把 WSL 写出的 API 用量 JSONL 增量同步进宿主机看板库。
+        # 同时在 Windows 模式下每秒把子进程写出的 API 用量 JSONL 增量同步进宿主机看板库。
         while proc.poll() is None:
             if cancel.wait(1.0):
                 if proc.poll() is None:
                     on_log("取消：通知流水线退出（会关掉它拉起的 llama-server）…")
-                    if use_wsl and wsl_pid is None:
-                        time.sleep(0.1)
-                        continue
                     stop_group(signal.SIGINT)
                     try:
                         proc.wait(timeout=60)
@@ -883,20 +843,12 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     llm_pid = 0
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
-    wsl_connection_lost = False
     last_stage = ""
     review_state = ""
     try:
         for raw in proc.stdout:
-            # wsl.exe 的宿主错误可能使用 UTF-16，去掉空字符以识别错误码。
             line = _ANSI_RE.sub("", raw.replace("\0", "").rstrip("\n"))
-            if use_wsl and "Wsl/Service/" in line:
-                wsl_connection_lost = True
             if not line.strip():
-                continue
-            match = re.fullmatch(r"LECTURE_WSL_PID=(\d+)", line)
-            if windows and match:
-                wsl_pid = int(match.group(1))
                 continue
             m = _STAGE_RE.search(line)
             if m:
@@ -942,11 +894,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         raise PipelineError(f"讲义流水线被系统终止（SIGTERM），可从已完成阶段继续。日志：{work}/logs/")
     if rc in (-9, 137) or (windows and rc == 9):
         raise PipelineError(f"讲义流水线进程被强制停止（SIGKILL），请检查内存用量后重试。日志：{work}/logs/")
-    if use_wsl and rc and (wsl_connection_lost or (rc == 1 and _wsl_unavailable(prefix))):
-        stage = f"（{last_stage}）" if last_stage else ""
-        raise PipelineError(f"Windows 与 WSL 的连接中断{stage}。WSL 恢复后可重试原任务。")
-    if rc == 127 and use_wsl and wsl_pid is None:
-        raise PipelineError("WSL 无法启动讲义流水线，请确认发行版已安装 bash 和 util-linux，且能读取仓库、视频及输出目录")
     if rc != 0:
         pending = work / ".writing-incomplete"
         if pending.exists() and last_stage.startswith("6"):

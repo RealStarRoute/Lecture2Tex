@@ -61,7 +61,8 @@ hookrightarrow hookleftarrow
 uparrow downarrow updownarrow Uparrow Downarrow Updownarrow
 upuparrows downdownarrows
 nearrow searrow swarrow nwarrow
-xrightarrow xleftarrow xRightarrow xLeftarrow
+xrightarrow xleftarrow xRightarrow xLeftarrow xleftrightarrow
+xlongequal xLongleftarrow xLongrightarrow xLongleftrightarrow
 implies impliedby iff
 """.split())
 
@@ -95,7 +96,7 @@ bigsqcup biguplus bigcup bigcap bigvee bigwedge bigoplus bigotimes bigodot
 pm mp times div cap cup
 sum prod coprod int iint iiint iiiint oint smallint
 dagger ddagger dag ddag amalg uplus sqcap sqcup ltimes rtimes wr diamond
-star ast bullet circ cdot cdotp cdots ldots dots vdots ddots
+star ast bullet circ cdot cdotp cdots ldots dots vdots ddots iddots udots
 dotsb dotsc dotsm dotsi dotso dotplus
 triangleleft triangleright lhd rhd unlhd unrhd
 boxplus boxminus boxtimes boxdot divideontimes intercal smallsetminus setminus
@@ -131,6 +132,7 @@ det dim ker deg gcd hom Pr mod bmod pmod pod
 operatorname DeclareMathOperator
 limits nolimits displaystyle textstyle scriptscriptstyle
 frac dfrac tfrac cfrac binom dbinom tbinom sqrt
+bm cancel bcancel xcancel
 """.split())
 
 # ── 数学里的标点（`\colon` 是既有保留项，不能被收回）──────────────────

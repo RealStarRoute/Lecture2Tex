@@ -134,13 +134,13 @@ def _drop_empty_lists(src: str) -> str:
 
 
 def _rescue_display_tags(src: str) -> str:
-    r"""把单行 ``$$…\tag{…}$$`` 换成 equation 环境。
+    r"""把单行与多行 ``$$…\tag{…}$$`` 换成 equation 环境。
 
     amsmath 的 ``\tag`` 只在 equation/align 这类编号环境里合法，直接写在
     ``$$…$$``（plain TeX 显示数学）里报 Undefined control sequence——autoheal
     会把整条公式注释掉，一讲里 12 条推导公式就这样没了（data/3/7 实测，
     data/3/5 丢 2 条）。``\tag`` 在 equation 环境里是合法的，换个定界符就能
-    无损保住全部公式与编号；多行公式不在此列（罕见，交给 autoheal 兜底）。
+    无损保住全部公式与编号。
     """
     import re as _re
 
@@ -162,7 +162,17 @@ def _rescue_display_tags(src: str) -> str:
                            % (m2.group(1).strip(), m2.group(2).strip()))
                 continue
         out.append(ln)
-    return "\n".join(out)
+    text = "\n".join(out)
+    # 多行 $$\n...\tag{...}\n$$（且不含 \\ 多行对齐环境冲突）→ equation 环境
+    multi_pat = _re.compile(r"(?m)^\$\$\s*\n(.*?\\tag\{[^}]*\}.*?)\n\s*\$\$\s*$", _re.S)
+
+    def _sub_multi(m):
+        inner = m.group(1).strip()
+        if r"\begin{align" in inner or r"\begin{gather" in inner or r"\\" in inner:
+            return m.group(0)
+        return f"\\begin{{equation}}\n{inner}\n\\end{{equation}}"
+
+    return multi_pat.sub(_sub_multi, text)
 
 
 def _sanitize_known_latex(src: str) -> str:
@@ -236,17 +246,38 @@ def resolve_pdf_name(tex: Path, pdf_name: str | None = None) -> str:
     return f"{tex.stem}.pdf"
 
 
+_LOCAL_FIG_NOT_FOUND_RE = re.compile(
+    r"file\s+[`'\"]?(?:[^`'\"]*(?:pictures/|boards/)|\S+\.(?:png|jpg|jpeg|pdf|eps|svg))[`'\"]?\s+not\s+found",
+    re.I,
+)
+
+
+def _is_tex_resource_error(output: str) -> bool:
+    """判断报错是否属于缺 TeX 宏包/字体/网络资源（排除本地插图缺失，避免缺图触发联网重试）。"""
+    low = (output or "").lower()
+    if _LOCAL_FIG_NOT_FOUND_RE.search(output or ""):
+        # 若只是本地插图找不到，且没有真正的字体/宏包错误，不应联网重试
+        if not any(tok in low for tok in (
+            "not loadable", "tfm", "font not found", "failed to download",
+            "could not resolve", "network", ".sty' not found", ".clo' not found", ".cls' not found",
+        )):
+            return False
+    return any(token in low for token in (
+        "not loadable", "tfm", "font not found", "file not found",
+        "failed to download", "could not resolve", "network",
+        ".sty' not found", ".clo' not found", ".cls' not found",
+    ))
+
+
 def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 keep_logs: bool = True, timeout: int = 600,
                 autoheal: bool = True, max_heal: int = 25,
-                pdf_name: str | None = None) -> tuple[int, Path | None, str]:
+                pdf_name: str | None = None,
+                in_place: bool = False) -> tuple[int, Path | None, str]:
     r"""编译一个 .tex；返回 (退出码, pdf 路径, 引擎路径/错误说明)。
 
-    ``autoheal=True`` 时，编译失败会自动**注释掉报错行**并重试（最多
-    ``max_heal`` 轮）。为什么要这么做：⑥ 的正文由 LLM 生成，模型偶尔会写出
-    文本模式下的裸 latex（`\text{证：设 } \{a_n\}…`）——一处就能让整篇挂掉。
-    逐条去修提示词/后处理永远追不完，而「注释掉这一行再编译」能让成品**每天都
-    有 PDF**，且被注释的行在源码里清晰可见、可复查。
+    默认 ``in_place=False``：所有预检无损修复仅写入 ``outdir`` 下的临时编译副本
+    （工作目录仍为 ``tex.parent`` 以保持相对插图路径有效），**绝不原地改动源 ``notes.tex``**。
     """
     exe = find_tectonic(engine)
     if not exe:
@@ -262,7 +293,8 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 stale.unlink()
             except OSError:
                 pass
-    src = tex.read_text(encoding="utf-8")
+    orig_src = tex.read_text(encoding="utf-8")
+    src = orig_src
     # Repair repeated plain-table column mismatches without deleting any cells.
     import importlib.util
     helper = Path(__file__).resolve().parents[1] / "06_json_to_tex" / "table_safety.py"
@@ -272,7 +304,6 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
     repaired = module.repair_tabular_columns(src)
     if repaired != src:
         src = repaired
-        tex.write_text(src, encoding="utf-8")
     fig_helper = Path(__file__).resolve().parents[1] / "06_json_to_tex" / "figure_numbering.py"
     if fig_helper.is_file():
         fspec = importlib.util.spec_from_file_location("_figure_numbering", fig_helper)
@@ -281,79 +312,100 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         synced = fmod.renumber_and_sync_figures(src)
         if synced != src:
             src = synced
-            tex.write_text(src, encoding="utf-8")
             print("  🔧 插图全局顺排并同步紧邻图号引用")
     rescued = _rescue_display_tags(src)
     if rescued != src:
         src = rescued
-        tex.write_text(src, encoding="utf-8")
         print("  🔧 $$…\\tag{}$$ → equation 环境（无损保留公式与编号）")
     sanitized = _sanitize_known_latex(src)
     if sanitized != src:
         src = sanitized
-        tex.write_text(src, encoding="utf-8")
         print("  🔧 预检无损修复已知 LaTeX 命令/孤立环境")
+
+    compile_target = tex
+    temp_compile_copy: Path | None = None
+    if src != orig_src:
+        if in_place:
+            tex.write_text(src, encoding="utf-8")
+        else:
+            # 放在 tex.parent 下保证相对路径（pictures/... 与 \graphicspath{{../}}）完全一致，编译后清理
+            temp_compile_copy = tex.parent / f".compile_{os.getpid()}_{tex.name}"
+            temp_compile_copy.write_text(src, encoding="utf-8")
+            compile_target = temp_compile_copy
     healed: list[int] = []
     last_out = ""
     # 先只用本地宏包缓存编译：tectonic 默认每次都联网核对宏包索引，经代理时实测在
     # 一份 3 页讲义上卡了 ~3.5 分钟（本身编译 5 秒）。缓存缺东西才联网重试一次。
     online = False
-    for _round in range(max_heal + 2):
-        cmd = [exe, "-X", "compile", str(tex), "--outdir", str(outdir)]
-        if not online:
-            cmd.append("--only-cached")
-        if keep_logs:
-            cmd.append("--keep-logs")
-        try:
-            # cwd 必须是 tex 所在目录：正文里的 pictures/fig_xxx_vec.pdf 是相对
-            # teX 写的，继承调用方的 cwd（仓库根）会让所有图都找不到（data/3 实测）
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                               cwd=str(tex.parent))
-        except subprocess.TimeoutExpired:
-            return 1, None, "编译超时（%ss）" % timeout
-        except OSError as exc:
-            return 2, None, "启动失败：%s" % exc
-        last_out = ((r.stdout or "") + (r.stderr or "")).strip()
-        pdf = outdir / (tex.stem + ".pdf")
-        resource_error = any(token in last_out.lower() for token in (
-            "not loadable", "tfm", "font not found", "file not found",
-            "failed to download", "could not resolve", "network", ".sty' not found", ".clo' not found"))
-        if r.returncode != 0 and not online and (resource_error or not _bad_lines(last_out)):
-            online = True          # 缺字体也带源码行号；先补资源，不可注释正文
-            continue
-        if r.returncode != 0 and resource_error:
-            break                  # 资源仍不可用：失败退出，不删内容
-        if r.returncode == 0 and pdf.is_file():
-            if healed:
-                print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
-                      % (len(healed), ", ".join(map(str, healed[:10]))))
-            target_pdf = outdir / resolve_pdf_name(tex, pdf_name)
-            if target_pdf != pdf:
-                os.replace(pdf, target_pdf)
-                pdf = target_pdf
-            return 0, pdf, exe
-        if not autoheal:
-            break
-        lines = src.split("\n")
-        # 结构行（\begin/\end 环境、文档首尾）不能注释：注释掉一个 \end{example} 会让
-        # 后面每一行都报错，逐轮注释到 \end{document}，整篇彻底失败（data/5 实测）
-        # 导言区（\begin{document} 之前）一行都不能注释：注释掉
-        # \usepackage{hyperref} 会让 \href 未定义，接着每一行 \tsmarkcopy 都报
-        # Undefined control sequence，autoheal 一路注释到 100+ 行（data/3 实测：
-        # 真正的错误只是有一张图找不到）。
-        body_start = next((i for i, ln in enumerate(lines)
-                           if ln.lstrip().startswith("\\begin{document}")), 0) + 1
-        bad = [n for n in _bad_lines(last_out)
-               if n not in healed and n > body_start
-               and not (1 <= n <= len(lines) and _STRUCT_LINE.match(lines[n - 1]))]
-        if not bad:
-            break
-        for n in bad:
-            if 1 <= n <= len(lines) and not lines[n - 1].lstrip().startswith("%"):
-                lines[n - 1] = "% [autoheal] " + lines[n - 1]
-                healed.append(n)
-        src = _drop_empty_lists("\n".join(lines))
-        tex.write_text(src, encoding="utf-8")
+    try:
+        for _round in range(max_heal + 2):
+            cmd = [exe, "-X", "compile", str(compile_target), "--outdir", str(outdir)]
+            if not online:
+                cmd.append("--only-cached")
+            if keep_logs:
+                cmd.append("--keep-logs")
+            try:
+                # cwd 必须是 tex 所在目录：正文里的 pictures/fig_xxx_vec.pdf 是相对
+                # teX 写的，继承调用方的 cwd（仓库根）会让所有图都找不到（data/3 实测）
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                                   cwd=str(tex.parent))
+            except subprocess.TimeoutExpired:
+                return 1, None, "编译超时（%ss）" % timeout
+            except OSError as exc:
+                return 2, None, "启动失败：%s" % exc
+            last_out = ((r.stdout or "") + (r.stderr or "")).strip()
+            pdf = outdir / (compile_target.stem + ".pdf")
+            if compile_target != tex:
+                comp_log = outdir / (compile_target.stem + ".log")
+                std_log = outdir / (tex.stem + ".log")
+                if comp_log.is_file():
+                    try:
+                        os.replace(comp_log, std_log)
+                    except OSError:
+                        pass
+            resource_error = _is_tex_resource_error(last_out)
+            if r.returncode != 0 and not online and (resource_error or (not _bad_lines(last_out) and not _LOCAL_FIG_NOT_FOUND_RE.search(last_out))):
+                online = True          # 缺字体也带源码行号；先补资源，不可注释正文
+                continue
+            if r.returncode != 0 and resource_error:
+                break                  # 资源仍不可用：失败退出，不删内容
+            if r.returncode == 0 and pdf.is_file():
+                if healed:
+                    print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
+                          % (len(healed), ", ".join(map(str, healed[:10]))))
+                target_pdf = outdir / resolve_pdf_name(tex, pdf_name)
+                if target_pdf != pdf:
+                    os.replace(pdf, target_pdf)
+                    pdf = target_pdf
+                return 0, pdf, exe
+            if not autoheal:
+                break
+            lines = src.split("\n")
+            body_start = next((i for i, ln in enumerate(lines)
+                               if ln.lstrip().startswith("\\begin{document}")), 0) + 1
+            bad = [n for n in _bad_lines(last_out)
+                   if n not in healed and n > body_start
+                   and not (1 <= n <= len(lines) and _STRUCT_LINE.match(lines[n - 1]))]
+            if not bad:
+                break
+            for n in bad:
+                if 1 <= n <= len(lines) and not lines[n - 1].lstrip().startswith("%"):
+                    lines[n - 1] = "% [autoheal] " + lines[n - 1]
+                    healed.append(n)
+            src = _drop_empty_lists("\n".join(lines))
+            if in_place:
+                tex.write_text(src, encoding="utf-8")
+            else:
+                if temp_compile_copy is None:
+                    temp_compile_copy = tex.parent / f".compile_{os.getpid()}_{tex.name}"
+                temp_compile_copy.write_text(src, encoding="utf-8")
+                compile_target = temp_compile_copy
+    finally:
+        if temp_compile_copy is not None:
+            try:
+                temp_compile_copy.unlink(missing_ok=True)
+            except OSError:
+                pass
     tail = last_out.splitlines()[-8:]
     return 1, None, "\n".join(tail)
 
@@ -368,6 +420,8 @@ def main(argv=None) -> int:
     ap.add_argument("--engine", default=None, help="tectonic 可执行文件路径")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--no-logs", action="store_true", help="不保留 .log")
+    ap.add_argument("--autoheal", action="store_true", help="编译失败时允许注释报错行重试")
+    ap.add_argument("--in-place", action="store_true", help="允许预检修复写回原 .tex（默认只读，写到 outdir 副本）")
     args = ap.parse_args(argv)
 
     tex = pick_tex(Path(args.target))
@@ -379,8 +433,8 @@ def main(argv=None) -> int:
     print("  输出：%s" % outdir)
     rc, pdf, info = compile_tex(tex, outdir, args.engine,
                                 keep_logs=not args.no_logs,
-                                timeout=args.timeout, autoheal=False,
-                                pdf_name=args.pdf_name)
+                                timeout=args.timeout, autoheal=args.autoheal,
+                                pdf_name=args.pdf_name, in_place=args.in_place)
     if rc != 0:
         print("  ❌ 编译失败（退出码 %d）" % rc, file=sys.stderr)
         if info:

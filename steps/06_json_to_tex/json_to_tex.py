@@ -216,6 +216,37 @@ def build_prompt(seg: dict, asr: list[dict], template: str) -> str:
 # ═══════════════════════════════════════════════════════════════════════════
 # LLM 调用（只用标准库，服务是 OpenAI 兼容接口）
 # ═══════════════════════════════════════════════════════════════════════════
+_ANALYSIS_RULE_RE = re.compile(r"\\lim\b|极限|导数|微商|单调|凸函数|凹函数|积分|\\int\b|不等式")
+_ALGEBRA_RULE_RE = re.compile(r"多项式|整除|不可约|矩阵|行列式|二次型|合同|除环|有限域|特征|惯性指数")
+_ONEWAY_PROOF_RE = re.compile(r"先证|必要性|充分性|留作|下节课|大家补充|大家自己")
+
+
+def _domain_math_rules(seg: dict) -> str:
+    """按章节内容条件化注入高发数学风险规则（仅在相关章节生效，避免无差别膨胀 Prompt）。"""
+    txt = "\n".join(
+        [str(r.get("text") or "") for r in (seg.get("lines") or [])]
+        + [str(s.get("text") or "") for s in (seg.get("speech") or [])]
+    )
+    rules: list[str] = []
+    if _ANALYSIS_RULE_RE.search(txt):
+        rules.append(
+            "- 【分析与不等式核验】严格不等式 $a_n<b_n$ 取极限一般只能得 $\\lim a_n\\le\\lim b_n$，不得直接保留严格不等号；"
+            "若证明严格单调/严格凸需借助固定中间点 $x_*$ 的割线斜率建立严格间隔。同时核对极限/积分/求导交换条件、分母非零与对数/根式/反函数定义域。"
+        )
+    if _ALGEBRA_RULE_RE.search(txt):
+        rules.append(
+            "- 【代数术语与符号稳定】严格区分「次数」与「余数」、「阶」与「次数」、「余式」与「余数」、「维数」与「秩」、「正定」与「半正定」、「环/域/除环」；"
+            "同一推导内不得改变同一变量（如 $d_i$）的正负号约定，正负项重排后若写成 $-d_i$ 须明确另记正系数 $c_i=|d_i|>0$。"
+        )
+    if _ONEWAY_PROOF_RE.search(txt):
+        rules.append(
+            "- 【课堂证明边界】若老师本节仅证明了等价命题的一个方向（如先证必要性、充分性留作下节/习题），请如实写明本节证明范围，严禁擅自补造课堂未讲方向的证明。"
+        )
+    if not rules:
+        return ""
+    return "【本节专项数学核验】\n" + "\n".join(rules)
+
+
 def _context_block(seg: dict) -> str:
     """给模型补「它在整门课里的位置」——每节独立生成时最缺的东西。
 
@@ -259,8 +290,22 @@ def _context_block(seg: dict) -> str:
                      "（一般是它所配的那道例题/那句话之后）单独一行写下占位符，每个恰好一次；"
                      "正文请写「如下图所示」，不要自编「图 N」编号（程序会自动统一编号），"
                      "也不要自己写 \\includegraphics 或凭想象描述图里没说明的细节：\n%s" % (len(figs), "\n".join(rows)))
-    parts.append("【本节收尾】正文最后另起一段写 `\\paragraph{本节小结}` 加 2~3 句概括，"
-                 "讲清本节讲了什么、结论是什么，不要写废话。")
+    inv_block = seg.get("_inventory_block")
+    if inv_block:
+        parts.append(inv_block)
+    conventions_block = seg.get("_conventions_block")
+    if conventions_block:
+        parts.append(conventions_block)
+    if seg.get("_enable_domain_rules"):
+        domain_rules = seg.get("_domain_rules") or _domain_math_rules(seg)
+        if domain_rules:
+            parts.append(domain_rules)
+    if seg.get("_with_section_summary"):
+        parts.append("【本节收尾】正文最后另起一段写 `\\paragraph{本节小结}` 加 2~3 句概括，"
+                     "仅概括本节已得到的结论并保留适用条件，严禁引入新公式/新定理或删去前提。")
+    else:
+        parts.append("【避免重复】前节已完成的定义、定理与证明直接引用名称，不要重复抄写或另起「本节小结」复述结论；"
+                     "严禁为避免出错而删减本节正常的数学内容、例题、证明与有效板书。")
     feedback = seg.get("_feedback")
     if feedback:
         parts.append(feedback)
@@ -381,9 +426,21 @@ def _checkpoint(folder, inputs, compute):
     return text, log, failed
 
 
+def _extract_reasoning_tokens(usage_obj: dict) -> int:
+    if not isinstance(usage_obj, dict):
+        return 0
+    if isinstance(usage_obj.get("reasoning_tokens"), int):
+        return int(usage_obj["reasoning_tokens"])
+    details = usage_obj.get("completion_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
+        return int(details["reasoning_tokens"])
+    return 0
+
+
 def chat(api: str, model: str, system: str, user: str, *,
          max_tokens: int = 2048, temperature: float = 0.2,
-         timeout: int = 900, api_key: str | None = None) -> tuple[str, dict]:
+         timeout: int = 900, api_key: str | None = None,
+         reasoning_mode: str | None = None) -> tuple[str, dict]:
     _body = {
         "model": model,
         "messages": [{"role": "system", "content": system},
@@ -404,11 +461,31 @@ def chat(api: str, model: str, system: str, user: str, *,
     #      不带                 → 97s / reasoning 3164 / 正文被挤短甚至为空 ❌
     #    DeepSeek-V4.1-Flash 的同类参数是 chat_template_kwargs.enable_thinking，
     #    那个网关**不认**（reasoning 照样拉满），所以这里两个都给。
+    eff_mode = (reasoning_mode or os.environ.get("TIER2_REASONING_MODE") or "").strip().lower()
     reasoning_effort = os.environ.get("TIER2_REASONING_EFFORT")
-    if reasoning_effort:
+    if eff_mode in ("low", "medium", "high", "default"):
+        _body.pop("chat_template_kwargs", None)
+        _body.pop("thinking", None)
+        if eff_mode == "default":
+            _body["thinking"] = {"type": "enabled"}
+            _body["chat_template_kwargs"] = {"enable_thinking": True}
+        else:
+            _body["thinking"] = {"type": "enabled"}
+            _body["chat_template_kwargs"] = {"enable_thinking": True}
+            _body["reasoning_effort"] = eff_mode
+    elif reasoning_effort:
         _body.pop("chat_template_kwargs", None)
         _body.pop("thinking", None)
         _body["reasoning_effort"] = reasoning_effort
+    _req_meta = {
+        "model": model,
+        "api": api,
+        "thinking": _body.get("thinking"),
+        "chat_template_kwargs": _body.get("chat_template_kwargs"),
+        "reasoning_effort": _body.get("reasoning_effort"),
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
     body = json.dumps(_body).encode("utf-8")
     req = urllib.request.Request(
         api.rstrip("/") + "/chat/completions", data=body, headers=_headers)
@@ -442,18 +519,58 @@ def chat(api: str, model: str, system: str, user: str, *,
             with send(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode("utf-8"))
             latency_ms = int((time.monotonic() - t0) * 1000)
-            u = d.get("usage") if isinstance(d, dict) and isinstance(d.get("usage"), dict) else {}
+            u = dict(d.get("usage")) if isinstance(d, dict) and isinstance(d.get("usage"), dict) else {}
             try:
-                content = d["choices"][0]["message"]["content"]
+                choice0 = d["choices"][0]
+                msg0 = choice0["message"]
+                content = msg0["content"]
             except (KeyError, IndexError, TypeError) as exc:
                 _rec_tex_usage(u, latency_ms=latency_ms, status="error", http_status=200,
                                error=f"返回结构异常: {exc}"[:300])
                 raise
+            finish_reason = choice0.get("finish_reason") if isinstance(choice0, dict) else None
+            reasoning_content = (msg0.get("reasoning_content") or "") if isinstance(msg0, dict) else ""
+            reasoning_tokens = _extract_reasoning_tokens(u)
             if content is None:
                 _rec_tex_usage(u, latency_ms=latency_ms, status="error", http_status=200,
                                error="模型返回的 content 是 null")
                 raise RuntimeError("模型返回的 content 是 null")
             _rec_tex_usage(u, latency_ms=latency_ms, status="ok", http_status=200)
+            if eff_mode in ("low", "medium", "high", "default"):
+                if reasoning_tokens > 0 or len(reasoning_content) > 0:
+                    thinking_status = "confirmed_enabled"
+                elif gateway_for(api):
+                    thinking_status = "confirmed_disabled"
+                else:
+                    thinking_status = "unverified_by_gateway"
+            else:
+                thinking_status = "confirmed_disabled"
+            thinking_degraded = thinking_status != "confirmed_enabled" and eff_mode in ("low", "medium", "high", "default")
+            if thinking_status == "confirmed_disabled" and eff_mode in ("low", "medium", "high", "default"):
+                print(
+                    "      ⚠️ 已请求开启思考模式（%s），但目标网关 %s 确认禁用了 thinking（reasoning_tokens=0）"
+                    % (eff_mode, api),
+                    file=sys.stderr,
+                )
+            elif thinking_status == "unverified_by_gateway":
+                print(
+                    "      ⚠️ 已请求开启思考模式（%s），端点 %s 未返回 reasoning usage（状态：unverified_by_gateway，无法确认是否启用）"
+                    % (eff_mode, api),
+                    file=sys.stderr,
+                )
+            u["_meta"] = {
+                **_req_meta,
+                "prompt_tokens": u.get("prompt_tokens"),
+                "completion_tokens": u.get("completion_tokens"),
+                "reasoning_tokens": reasoning_tokens,
+                "reasoning_chars": len(reasoning_content),
+                "thinking_status": thinking_status,
+                "thinking_degraded": thinking_degraded,
+                "finish_reason": finish_reason,
+                "truncated": finish_reason == "length",
+                "retry_count": attempt - 1,
+                "latency_ms": latency_ms,
+            }
             return content, u
         except urllib.error.HTTPError as e:
             last = e
@@ -593,6 +710,7 @@ def _looks_bare_latex(line: str) -> bool:
     if "\\[" in st or "$$" in st or "\\]" in st:
         return False
     outside = re.sub(r"\$[^$]*\$", "", st)
+    outside = re.sub(r"\\\(.*?\\\)", "", outside)
     # 正文里的文本命令是合法的（「定义它的\\textbf{部分和}为…」被当碎片丢过）
     outside = re.sub(r"\\(?:textbf|emph|textit|underline|ref|eqref|cite)\{[^{}$\\]*\}",
                      "", outside)
@@ -919,7 +1037,7 @@ def wrap_cjk_in_math(t: str) -> str:
     导致整节排版验证失败退回冗长兜底。已有 ``\text{...}`` / ``\mbox{...}``
     包裹的中文原样不动。
     """
-    if not t or not _CJK_CHAR_RE.search(t):
+    if not t or not _CJK_RUN_CHAR_RE.search(t):
         return t
     out: list[str] = []
     # 栈元素：("text", None) | ("text_brace", brace_depth) | ("math", closer)
@@ -945,6 +1063,11 @@ def wrap_cjk_in_math(t: str) -> str:
                 if nxt == "[":
                     stack.append(["math", r"\]"])
                     out.append(r"\[")
+                    i += 2
+                    continue
+                if nxt == "(":
+                    stack.append(["math", r"\)"])
+                    out.append(r"\(")
                     i += 2
                     continue
                 if t.startswith("\\begin{", i):
@@ -1022,9 +1145,9 @@ def wrap_cjk_in_math(t: str) -> str:
             out.append(t[i:i + 2])
             i += 2
             continue
-        if _CJK_CHAR_RE.match(ch):
+        if _CJK_RUN_CHAR_RE.match(ch):
             j = i + 1
-            while j < n and (_CJK_RUN_CHAR_RE.match(t[j]) or (t[j] == " " and j + 1 < n and _CJK_CHAR_RE.match(t[j + 1]))):
+            while j < n and (_CJK_RUN_CHAR_RE.match(t[j]) or (t[j] == " " and j + 1 < n and _CJK_RUN_CHAR_RE.match(t[j + 1]))):
                 j += 1
             run = t[i:j]
             prev = out[-1][-1] if out and out[-1] else ""
@@ -1049,7 +1172,7 @@ def sanitize_section_titles(t: str) -> str:
     """
     def _fix(m: re.Match) -> str:
         cmd, star, body = m.group(1), m.group(2), m.group(3)
-        has_math = "$" in body
+        has_math = ("$" in body) or (r"\(" in body)
         body = (body.replace("\\#", "#").replace("\\%", "%")
                     .replace("\\&", "&"))
         body = body.replace("#", "\\#").replace("%", "\\%").replace("&", "\\&")
@@ -1103,38 +1226,52 @@ equation align aligned cases pmatrix bmatrix vmatrix Vmatrix matrix array
 documentclass usepackage geometry fancyhf fancyfoot newtheorem renewcommand
 color textcolor fcolorbox hline cline multicolumn
 mathbb mathbf mathrm mathsf mathit mathcal mathfrak mathscr mathop mathrel
-mathbin mathord text textbf textit textrm operatorname
+mathbin mathord text textbf textit textrm texttt emph boldsymbol operatorname
+nonumber notag tag substack overset underset stackrel boxed
+phantom hphantom vphantom mathclap
 left right big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr bigm Bigm biggm Biggm
 quad qquad hspace vspace angle triangle prime backslash square
 scriptstyle varlimsup varliminf
 """.split())
 
 #: 判据只问一件事：这个命令名在 TeX/amsmath 里**真实存在**吗？
-#: 存在 → 保留反斜杠；不存在（`ch`、`xto`）→ 是模型拼出来的伪命令，删。
+#: 存在 → 保留反斜杠；不存在（`ch`、`xto`）→ 文本模式下删反斜杠，数学模式下保守保留并记异常。
 _TEX_COMMANDS = _TEX_STRUCT_COMMANDS | TC.STANDARD_MATH_COMMANDS
 
+_INLINE_MATH_SPAN_RE = re.compile(
+    r"(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\\)\$(?!\$)[^$\n]+(?<!\\)\$)"
+)
 
-def sanitize_llm_commands(t: str) -> str:
+
+def sanitize_llm_commands(t: str, *, anomalies: list[str] | None = None) -> str:
     r"""Repair pseudo-commands the model splices into a word.
 
-    Local models occasionally turn "Cauchy" into ``Cau\ch{y}``; ``ch`` is
-    (unloaded) mhchem and kills the compile.  Only a backslash *inside a Latin
-    word* is a candidate, and a real command name is kept even there: math
-    frequently writes ``C\theta`` / ``k\varepsilon``, which the old generic
-    rule silently flattened to "Ctheta"/"kvarepsilon" in the PDF.  The name set
-    below is a validity check, not a formatting whitelist: unknown names are
-    dropped, known ones keep their backslash.
+    文本模式下保留已知命令、修复 `Cau\ch{y}` 这类模型拼出的伪命令；
+    数学模式内遇到无法识别的命令时**优先保留原文**并记录到 `anomalies`，
+    避免直接剥离反斜杠改变数学含义。
     """
 
-    def _fix(m: re.Match) -> str:
+    def _fix_text(m: re.Match) -> str:
         if m.group(1) is None:                 # 一个完整的命令名，原样保留
             return m.group(0)
         word, cmd = m.group(1), m.group(2)
         return word + (("\\" + cmd) if cmd in _TEX_COMMANDS else cmd)
 
-    # 先整段吃掉 \命令名：旧写法只看「反斜杠前是字母」，把 \subseteq\bigcup 里
-    # subseteq 的 q 当成普通单词，删成 \subseteqbigcup（data/2 整课实测，⑦ autoheal 掉一行公式）
-    return re.sub(r"\\[A-Za-z]+|([A-Za-z]+)\\([A-Za-z]+)", _fix, t)
+    def _scan_math(seg: str) -> str:
+        if anomalies is not None:
+            for m in re.finditer(r"([A-Za-z]+)\\([A-Za-z]+)", seg):
+                if m.group(2) not in _TEX_COMMANDS:
+                    anomalies.append(f"unknown_math_cmd_preserved: {m.group(0)}")
+        return seg
+
+    parts = _INLINE_MATH_SPAN_RE.split(t)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(_scan_math(part))
+        else:
+            out.append(re.sub(r"\\[A-Za-z]+|([A-Za-z]+)\\([A-Za-z]+)", _fix_text, part))
+    return "".join(out)
 
 
 _CANON_DROP = re.compile(
@@ -1594,7 +1731,7 @@ def repair_missing_formulas(seg: dict, txt: str) -> tuple[str, int]:
 
 # 插图排版与导言区模板已拆分至 figure_render.py / tex_preamble.py（原样重导出保持兼容）
 from figure_render import FIG_MARK, figure_tex, insert_figures  # noqa: E402
-from tex_preamble import PREAMBLE  # noqa: E402
+from tex_preamble import PREAMBLE, render_preamble  # noqa: E402
 
 def load_segments(data_dir, cuts=None, merge_gap: float = 60.0):
     """载入「档1 的产物」并切成片段，返回 (segs, asr)。
@@ -1797,20 +1934,17 @@ def section_compile_error(text: str, base: Path) -> str | None:
         sys.path.insert(0, compiler_dir)
     from tex_to_pdf import compile_tex
 
-    header = PREAMBLE % {
-        "title": "Section validation",
-        "author": "",
-        "provenance": "",
-        "ts_macros": TS_MACROS,
-    }
-    packages = r"\usepackage{mathdots}"
-    if r"\begin{tikzpicture}" in text:
-        packages += "\n" + r"\usepackage{tikz}"
-    header = header.replace(r"\begin{document}",
-                            packages + "\n" + r"\graphicspath{{../}}"
-                            + "\n" + r"\begin{document}", 1)
+    header = render_preamble(
+        title="Section validation",
+        author="",
+        provenance="",
+        ts_macros=TS_MACROS,
+        body=text,
+        extra_lines=(r"\graphicspath{{../}}",),
+    )
     text = normalize_dollar_displays(fix_glyphs(text))
     text = re.sub(r"(?:- *){100,}", " - - - ", text)
+    header_lines = len(header.splitlines()) + 1
     with tempfile.TemporaryDirectory(prefix=".tex-check-", dir=base) as temp:
         directory = Path(temp)
         target = directory / "section.tex"
@@ -1830,7 +1964,18 @@ def section_compile_error(text: str, base: Path) -> str | None:
             (diagnostics / (identifier + ".tex")).write_bytes(target.read_bytes())
             errs = [ln.strip() for ln in log.splitlines()
                     if ln.startswith("!") or "Missing character" in ln]
-            return "; ".join(errs[:3]) or (information or "tectonic compile failed")[:200]
+            msg = "; ".join(errs[:3]) or (information or "tectonic compile failed")[:200]
+            # 扣除导言区偏移，附上真实正文行号与 ±3 行上下文供定向自修精准定位
+            m_ln = re.search(r"(?:^l\.|section\.tex:)(\d+)", log, re.M)
+            if m_ln:
+                body_ln = int(m_ln.group(1)) - header_lines
+                body_lines = text.splitlines()
+                if 1 <= body_ln <= len(body_lines):
+                    lo = max(1, body_ln - 3)
+                    hi = min(len(body_lines), body_ln + 3)
+                    snippet = "\n".join(f"L{k}: {body_lines[k - 1]}" for k in range(lo, hi + 1))
+                    msg = f"{msg}\n出错位置约为正文第 {body_ln} 行：\n{snippet}"
+            return msg
         return None
 
 
@@ -1867,6 +2012,78 @@ def _engine_label(args) -> str:
     # 页脚原样进 TeX：只留不会触发 TeX 特殊含义的字符（_ # % & 都会炸）
     name = re.sub(r"[^A-Za-z0-9.:+-]", "-", str(args.model or "?"))
     return "LLM %s (%s)" % (name, where)
+
+
+_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
+    "fast": {"reasoning_mode": "off", "course_ledger": False, "section_summary": "never"},
+    "balanced": {"reasoning_mode": "default", "course_ledger": True, "section_summary": "adaptive"},
+    "quality": {"reasoning_mode": "high", "course_ledger": True, "section_summary": "adaptive"},
+}
+
+
+def resolve_generation_config(args, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """统一解析 Windows / WSL / CLI 的生成配置，返回实际生效配置字典。
+
+    优先级：显式 CLI 参数 > 环境变量 > TIER2_PROFILE 预设 > 向后兼容默认值。
+    """
+    e = env if env is not None else os.environ
+    profile = (getattr(args, "profile", None) or e.get("TIER2_PROFILE") or "").strip().lower()
+    preset = _PROFILE_PRESETS.get(profile, {})
+
+    rm = (
+        getattr(args, "reasoning_mode", None)
+        or e.get("TIER2_REASONING_MODE")
+        or preset.get("reasoning_mode")
+        or "off"
+    ).strip().lower()
+    if rm not in ("off", "low", "default", "high", "adaptive"):
+        rm = "off"
+
+    # course_ledger
+    if getattr(args, "no_course_ledger", False):
+        ledger_on = False
+    elif getattr(args, "course_ledger", False):
+        ledger_on = True
+    elif e.get("TIER2_COURSE_LEDGER") in ("0", "1"):
+        ledger_on = (e.get("TIER2_COURSE_LEDGER") == "1")
+    elif "course_ledger" in preset:
+        ledger_on = bool(preset["course_ledger"])
+    else:
+        ledger_on = None  # 沿用历史行为：仅在未传 --no-plan 时默认开启
+
+    # section_summary
+    ss_cli = getattr(args, "section_summary", None)
+    if ss_cli in ("always", "never", "adaptive"):
+        sec_summary = ss_cli
+    elif getattr(args, "with_section_summary", False):
+        sec_summary = "always"
+    elif (e.get("TIER2_SECTION_SUMMARY") or "").strip().lower() in ("always", "never", "adaptive"):
+        sec_summary = e["TIER2_SECTION_SUMMARY"].strip().lower()
+    elif "section_summary" in preset:
+        sec_summary = str(preset["section_summary"])
+    else:
+        sec_summary = "never"
+
+    return {
+        "profile": profile or "default",
+        "reasoning_mode": rm,
+        "course_ledger": ledger_on,
+        "section_summary": sec_summary,
+    }
+
+
+def _should_generate_summary(seg: dict, mode: str) -> bool:
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    # adaptive：仅在较长或包含多个核心数学结论/定理环境的章节生成小结
+    lines = seg.get("lines") or []
+    speech = seg.get("speech") or []
+    n_envs = sum(1 for r in lines if r.get("env") in ("theorem", "lemma", "proposition", "corollary", "definition"))
+    board_chars = sum(len(str(r.get("text") or "")) for r in lines)
+    speech_chars = sum(len(str(s.get("text") or "")) for s in speech)
+    return n_envs >= 2 or (board_chars + speech_chars) >= 2200
 
 
 def main(argv=None) -> int:
@@ -1910,6 +2127,29 @@ def main(argv=None) -> int:
                     help="档 2 公式补录模式：off=关闭，audit=仅记录疑似遗漏到审计文件不插入（默认），insert=显式开启插入")
     ap.add_argument("--repair-formulas", action="store_true",
                     help="兼容开关：显式开启档 2 公式补录插入（等价于 --formula-backfill-mode insert）")
+    ap.add_argument("--profile", choices=("fast", "balanced", "quality"),
+                    default=None,
+                    help="统一生成档位预设（可被具体参数或环境变量覆盖）：fast/balanced/quality")
+    ap.add_argument("--reasoning-mode", choices=("off", "low", "default", "high", "adaptive"),
+                    default=None,
+                    help="写稿模型推理模式：off/low/default/high/adaptive（默认读 TIER2_REASONING_MODE）")
+    ap.add_argument("--no-course-ledger", action="store_true",
+                    help="关闭 Phase 3 全讲数学约定抽取与按相关性注入（用于消融对照）")
+    ap.add_argument("--course-ledger", action="store_true",
+                    help="显式开启 Phase 3 全讲数学约定抽取（即使同时传入 --no-plan）")
+    ap.add_argument("--section-summary", choices=("always", "never", "adaptive"),
+                    default=None,
+                    help="每节小结策略：always/never/adaptive（默认 never）")
+    ap.add_argument("--with-section-summary", action="store_true",
+                    help="兼容开关：等价于 --section-summary always")
+    ap.add_argument("--content-inventory", action="store_true",
+                    help="开启确定性紧凑数学内容清单注入（实验组 L/Q）")
+    ap.add_argument("--formula-protect", action="store_true",
+                    help="开启实验性 \\LectureFormula{M...} 强保护公式占位符解析（实验组 M）")
+    ap.add_argument("--legacy-plan-dedup", action="store_true",
+                    help="使用原版 plan.py 去重逻辑（仅用于消融基线 A 对照）")
+    ap.add_argument("--frozen-plan", default=None,
+                    help="复用已冻结的 plan.json（不再调用规划模型，严格控制分节与输入变量）")
     ap.add_argument("--no-repair-formulas", action="store_true",
                     help="兼容开关：关闭档 2 公式补录（等价于 --formula-backfill-mode off）")
     ap.add_argument("--workers", type=int, default=0,
@@ -1993,7 +2233,36 @@ def main(argv=None) -> int:
             segs, asr, tier1_doc, fuse_doc = load_segments_fuse(fuse_path)
             print("输入   : %s（⑤ 互证成品）" % fuse_path)
             # 先通读全课、按教学逻辑重新分节（plan.py）；失败则沿用 ⑤ 的分节
-            if not (args.no_llm or args.no_plan or args.show_prompt or args.dry_run):
+            _frozen_plan_sha = ""
+            if args.frozen_plan and Path(args.frozen_plan).is_file():
+                import hashlib as _hl
+                from plan import apply as _plan_apply, collect as _plan_collect, parse_json as _plan_parse, validate as _plan_validate, _drop_ocr_counting_loops as _plan_drop_loops
+                fp_path = Path(args.frozen_plan)
+                _frozen_plan_sha = _hl.sha256(fp_path.read_bytes()).hexdigest()
+                fp_doc = json.loads(fp_path.read_text(encoding="utf-8"))
+                board_f, speech_f, figs_f = _plan_collect(fuse_doc)
+                dropped_loops_f = 0
+                if not args.legacy_plan_dedup:
+                    board_f, dropped_loops_f = _plan_drop_loops(board_f)
+                raw_fp = _plan_parse(fp_doc.get("response") or "")
+                plan_f, warns_f = _plan_validate(raw_fp, board_f, speech_f, legacy_dedup=bool(args.legacy_plan_dedup))
+                if plan_f is not None:
+                    _new = _plan_apply(fuse_doc, plan_f, board_f, speech_f, figs_f)
+                    lt_f = re.sub(r"\s+", " ", str((raw_fp or {}).get("lecture_title") or "")).strip()[:30] if isinstance(raw_fp, dict) else ""
+                    if lt_f:
+                        _new["meta"]["lecture_title"] = lt_f
+                    segs, asr, tier1_doc, _ = load_segments_fuse(_new)
+                    _lecture_title = (_new.get("meta") or {}).get("lecture_title")
+                    _audit = {
+                        **fp_doc,
+                        "frozen_plan_source": str(fp_path),
+                        "frozen_plan_sha256": _frozen_plan_sha,
+                        "dropped_counting_loop": dropped_loops_f,
+                        "warnings": warns_f,
+                    }
+                    (d / "plan.json").write_text(json.dumps(_audit, ensure_ascii=False, indent=2), encoding="utf-8")
+                    print("分节   : 复用冻结 plan.json（%d 节，sha256=%s）" % (len(segs), _frozen_plan_sha[:12]))
+            elif not (args.no_llm or args.no_plan or args.show_prompt or args.dry_run):
                 print("分节   : 通读全课，按教学逻辑重新分节（%s）…"
                       % (args.plan_model or args.model))
                 _pm = args.plan_model or args.model
@@ -2007,7 +2276,9 @@ def main(argv=None) -> int:
                         return txt, [], False
                     return _checkpoint(d / "llm_raw" / "plans",
                                        [args.api, _pm, system, user, plan_budget], plan_request)[0]
-                _new, _audit = replan_sections(fuse_doc, _plan_chat)
+                _new, _audit = replan_sections(
+                    fuse_doc, _plan_chat, legacy_dedup=bool(args.legacy_plan_dedup)
+                )
                 if auth_failed.is_set():
                     return stop_for_auth()
                 (d / "plan.json").write_text(
@@ -2071,6 +2342,114 @@ def main(argv=None) -> int:
     print("=" * 70)
     raw_dir = d / "llm_raw"
     raw_dir.mkdir(exist_ok=True)
+    stages_dir = raw_dir / "stages"
+    stages_dir.mkdir(exist_ok=True)
+    _telemetry_lock = _threading.Lock()
+    _telemetry_calls: list[dict] = []
+
+    def _record_call_meta(stage: str, label: int | str, usage_obj: dict | None,
+                          *, extra: dict | None = None) -> dict:
+        meta = dict((usage_obj or {}).get("_meta") or {})
+        entry = {
+            "stage": stage,
+            "label": label,
+            **meta,
+            **(extra or {}),
+        }
+        with _telemetry_lock:
+            _telemetry_calls.append(entry)
+        return entry
+
+    import hashlib as _hl_cfg
+    _prompt_sha256 = _hl_cfg.sha256((system + "\n" + user_template).encode("utf-8")).hexdigest()
+    _gen_cfg = resolve_generation_config(args)
+    eff_reasoning_mode = "" if _gen_cfg["reasoning_mode"] == "off" else _gen_cfg["reasoning_mode"]
+    _section_summary_mode = _gen_cfg["section_summary"]
+
+    if eff_reasoning_mode and gateway_for(args.api):
+        print(
+            "  ⚠️ 警告：已请求开启思考模式（--reasoning-mode %s），但目标网关 %s 在服务端强制关闭 thinking；"
+            "如需真实思考请使用直连端点（如 client/config.json 的 api.qnaigc.com）！" % (eff_reasoning_mode, args.api),
+            file=sys.stderr,
+        )
+
+    # Phase 3: 全讲数学约定抽取（并发写稿前单次抽取，按相关性与全局/局部范围注入每节）
+    _course_ledger: dict = {"conventions": []}
+    _ledger_pref = _gen_cfg["course_ledger"]
+    _enable_ledger = (
+        not args.no_llm
+        and not args.show_prompt
+        and not args.dry_run
+        and len(segs) >= 2
+        and (
+            _ledger_pref is True
+            or (_ledger_pref is None and not args.no_plan)
+        )
+    )
+    if _enable_ledger:
+        from course_ledger import (
+            extract_course_ledger,
+            format_conventions_block,
+            select_conventions_for_section,
+        )
+
+        def _ledger_chat(sys_p: str, usr_p: str) -> str:
+            # 结构化抽取用 low 推理（避免 default/high 思考吃光 16384 预算截断 JSON）
+            l_mode = "low" if eff_reasoning_mode else None
+            l_budget = 16384
+            def _req():
+                txt, u = write_chat(
+                    args.api, args.model, sys_p, usr_p,
+                    max_tokens=l_budget, temperature=0.0,
+                    api_key=_api_key, reasoning_mode=l_mode,
+                )
+                _record_call_meta("course_ledger", "all", u)
+                if (u.get("_meta") or {}).get("truncated"):
+                    txt2, u2 = write_chat(
+                        args.api, args.model, sys_p, usr_p,
+                        max_tokens=l_budget, temperature=0.0,
+                        api_key=_api_key, reasoning_mode="off",
+                    )
+                    _record_call_meta("course_ledger_fallback", "all", u2)
+                    return txt2, [], False
+                return txt, [], False
+            return _checkpoint(
+                raw_dir / "ledger",
+                ["ledger-v2", args.api, args.model, l_mode, sys_p, usr_p, l_budget],
+                _req,
+            )[0]
+
+        _course_ledger = extract_course_ledger(segs, _ledger_chat)
+        if auth_failed.is_set():
+            return stop_for_auth()
+        (raw_dir / "course_conventions.json").write_text(
+            json.dumps(_course_ledger, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        n_conv = len(_course_ledger.get("conventions") or [])
+        if n_conv:
+            print("约定   : 已抽取全讲数学约定 %d 条（按全局/局部范围与相关性注入各节）" % n_conv)
+        for seg in segs:
+            sel = select_conventions_for_section(_course_ledger, seg)
+            seg["_conventions_block"] = format_conventions_block(sel)
+
+    # Stage 2: 确定性紧凑数学内容清单（0 LLM 调用）
+    _full_inventory: list[dict] = []
+    if args.content_inventory or args.formula_protect:
+        from content_inventory import build_section_inventory, format_compact_inventory
+        _inv_idx = 1
+        for seg in segs:
+            sec_inv, _inv_idx = build_section_inventory(seg, start_idx=_inv_idx)
+            seg["_inventory_items"] = sec_inv
+            seg["_inventory_block"] = format_compact_inventory(
+                sec_inv, enable_formula_macro=bool(args.formula_protect)
+            )
+            _full_inventory.extend({"section": seg.get("label"), **it} for it in sec_inv)
+        (raw_dir / "content_inventory.json").write_text(
+            json.dumps(_full_inventory, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    for seg in segs:
+        seg["_with_section_summary"] = _should_generate_summary(seg, _section_summary_mode)
 
     if args.show_prompt:
         seg = segs[0]
@@ -2111,19 +2490,57 @@ def main(argv=None) -> int:
                       % (len(prompt), raw_dir / ("seg_%02d.prompt.txt" % seg["label"])))
         return 0
 
+    _stage_diff_lock = _threading.Lock()
+    _stage_diff_records: dict[str, list[dict]] = {}
+
     def _postprocess_section(raw_txt: str, seg: dict) -> tuple[str, int]:
-        """对 LLM 产出的单节文本执行统一清理与防溢出排版。"""
-        s = strip_fences(raw_txt)
-        s = sanitize_llm_commands(s)
-        s = strip_emphasis_underlines(s)
-        s = sanitize_section_titles(s)
+        """对 LLM 产出的单节文本执行无损清理与防溢出排版，并记录逐阶段差异账本。"""
+        from stage_guard import guard_step
         from table_safety import repair_tabular_columns
-        s = repair_tabular_columns(s)
-        s = balance_statement_environments(s)
-        s = wrap_bare_math_environments(normalize_dollar_displays(s))
-        # 字形替换 → 数学模式裸中文包 \text{} → 转义游离 & → 删口头禅尾巴 → 裸 latex 行收成公式块
-        s = fix_bare_latex(strip_fillers(
-            sanitize_stray_ampersands(wrap_cjk_in_math(fix_glyphs(split_glued_inline_math(s))))))
+
+        sec_key = "seg_%02d" % int(seg.get("label") or 0)
+        sec_ledger: list[dict] = []
+        cmd_anomalies: list[str] = []
+
+        s = strip_fences(raw_txt)
+        if args.formula_protect and seg.get("_inventory_items"):
+            from content_inventory import resolve_formula_macros
+            s2, _frep = resolve_formula_macros(s, seg["_inventory_items"])
+            s, _ = guard_step(s, s2, stage="resolve_formula_macros", ledger=sec_ledger, rollback_on_critical=False)
+            if _frep.get("unknown_ids") or _frep.get("unresolved_macros"):
+                sec_ledger.append({"stage": "resolve_formula_macros", "severity": "high_risk", "alerts": [str(_frep)]})
+        s2 = sanitize_llm_commands(s, anomalies=cmd_anomalies)
+        s, _ = guard_step(s, s2, stage="sanitize_llm_commands", ledger=sec_ledger)
+        if cmd_anomalies:
+            sec_ledger.append({"stage": "sanitize_llm_commands", "severity": "warn", "alerts": cmd_anomalies[:10]})
+
+        s2 = strip_emphasis_underlines(s)
+        s, _ = guard_step(s, s2, stage="strip_emphasis_underlines", ledger=sec_ledger)
+
+        s2 = sanitize_section_titles(s)
+        s, _ = guard_step(s, s2, stage="sanitize_section_titles", ledger=sec_ledger)
+
+        s2 = repair_tabular_columns(s)
+        s, _ = guard_step(s, s2, stage="repair_tabular_columns", ledger=sec_ledger)
+
+        s2 = balance_statement_environments(s)
+        s, _ = guard_step(s, s2, stage="balance_statement_environments", ledger=sec_ledger)
+
+        s2 = wrap_bare_math_environments(normalize_dollar_displays(s))
+        s, _ = guard_step(s, s2, stage="math_env_normalize", ledger=sec_ledger)
+
+        s2 = sanitize_stray_ampersands(wrap_cjk_in_math(fix_glyphs(split_glued_inline_math(s))))
+        s, _ = guard_step(s, s2, stage="math_cjk_and_glyphs", ledger=sec_ledger)
+
+        s2 = strip_fillers(s)
+        s, _ = guard_step(s, s2, stage="strip_fillers", ledger=sec_ledger)
+
+        s2 = fix_bare_latex(s)
+        s, _ = guard_step(s, s2, stage="fix_bare_latex", ledger=sec_ledger, rollback_on_critical=True)
+
+        with _stage_diff_lock:
+            _stage_diff_records[sec_key] = sec_ledger
+
         if not s.strip() or not re.search(r"\w", s) or check_tex(s):
             return "", 0
         s = fit_width(s)
@@ -2139,21 +2556,71 @@ def main(argv=None) -> int:
         t0 = time.time()
         log.append("\n片段 %d  t=%.0f--%.0fs  (%d 行板书)"
                    % (seg["label"], seg["t0"], seg["t1"], len(seg["lines"])))
+        # 支持 adaptive 四维动态推理路由（0 LLM 调用）
+        sec_reasoning_mode = eff_reasoning_mode
         section_budget = args.max_tokens
-        if os.environ.get("TIER2_REASONING_EFFORT"):
+        complexity_info = None
+        if eff_reasoning_mode == "adaptive":
+            from section_complexity import score_section_complexity
+            n_conv_sec = len((seg.get("_conventions_block") or "").splitlines())
+            complexity_info = score_section_complexity(seg, n_conventions=n_conv_sec)
+            sec_reasoning_mode = complexity_info["recommended_mode"]
+            section_budget = max(section_budget, int(complexity_info["recommended_budget"]))
+        elif sec_reasoning_mode == "low":
+            section_budget = max(section_budget, 16384)
+        elif sec_reasoning_mode == "default":
+            section_budget = max(section_budget, 24576)
+        elif sec_reasoning_mode == "high":
+            section_budget = max(section_budget, 32768)
+        elif os.environ.get("TIER2_REASONING_EFFORT"):
             section_budget *= 2
         try:
             txt, usage = write_chat(args.api, args.model, system, prompt,
                               max_tokens=section_budget,
                               temperature=args.temperature,
-                              api_key=_api_key)
+                              api_key=_api_key,
+                              reasoning_mode=sec_reasoning_mode or None)
         except Exception as exc:                       # noqa: BLE001
             log.append("      ❌ API 失败：%s；请重试本节" % exc)
             return "", log, True
+        # 若因输出预算不足被截断且预算仍有抬升空间，自动抬升预算重试一次
+        if (usage.get("_meta") or {}).get("truncated") and section_budget < 32768:
+            retry_budget = min(section_budget * 2, 32768)
+            log.append("      ⚠️ 首次输出触发 length 截断（budget=%d），抬升至 %d 重试" % (section_budget, retry_budget))
+            try:
+                txt_r, usage_r = write_chat(
+                    args.api, args.model, system, prompt,
+                    max_tokens=retry_budget, temperature=args.temperature,
+                    api_key=_api_key, reasoning_mode=sec_reasoning_mode or None,
+                )
+                if txt_r.strip():
+                    txt, usage = txt_r, usage_r
+                    section_budget = retry_budget
+                    if isinstance(usage.get("_meta"), dict):
+                        usage["_meta"]["retried_for_truncation"] = True
+            except Exception:
+                pass
         # 模型裸输出另存一份：seg_XX.tex 是后处理之后的，守卫删错东西时没法对照
         (raw_dir / ("seg_%02d.raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
+        (stages_dir / ("seg_%02d.01_raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
+        seg_meta = _record_call_meta(
+            "section_write", seg["label"], usage,
+            extra={
+                "n_board_lines": len(seg.get("lines") or []),
+                "n_speech": len(seg.get("speech") or []),
+                "prompt_chars": len(prompt),
+                "raw_chars": len(txt),
+            },
+        )
+        if seg_meta.get("truncated"):
+            log.append("      ⚠️ 检测到模型输出被截断（finish_reason=length，completion=%s / max_tokens=%s）"
+                       % (usage.get("completion_tokens"), section_budget))
         txt, n_fig = _postprocess_section(txt, seg)
+        (stages_dir / ("seg_%02d.02_sanitize.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         if not txt:
+            seg_meta["fallback_used"] = True
+            (raw_dir / ("seg_%02d.meta.json" % seg["label"])).write_text(
+                json.dumps(seg_meta, ensure_ascii=False, indent=2), encoding="utf-8")
             log.append("      ❌ 片段 %d 输出为空或结构不完整，"
                        "请重试本节" % seg["label"])
             return "", log, True
@@ -2163,9 +2630,10 @@ def main(argv=None) -> int:
         (raw_dir / ("seg_%02d.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         dt = time.time() - t0
         cov = coverage(seg, txt)
-        log.append("  ✅ %.1fs  输出 %d 字  (prompt %s tok / completion %s tok)"
+        log.append("  ✅ %.1fs  输出 %d 字  (prompt %s tok / completion %s tok / reasoning %s tok / finish=%s)"
                    % (dt, len(txt), usage.get("prompt_tokens"),
-                      usage.get("completion_tokens")))
+                      usage.get("completion_tokens"), seg_meta.get("reasoning_tokens", 0),
+                      seg_meta.get("finish_reason")))
         gp = cov["gram_hit"] / cov["gram_tot"] * 100 if cov["gram_tot"] else 100.0
         log.append("     公式 %d/%d   中文2-gram %.0f%%%s"
                    % (cov["math_hit"], cov["math_tot"], gp,
@@ -2187,14 +2655,21 @@ def main(argv=None) -> int:
         if check_tex(txt):
             log.append("      ⚠️ 公式补录结构不完整，保留已校验的模型正文")
             txt = before_repair
+        (stages_dir / ("seg_%02d.03_formula_repair.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         # 一句一个时间戳（默认内部超链接；MARK_MODE=copy 则复制到剪贴板）
         txt = add_sentence_marks(txt, seg, fmt_clock, args.mark_mode)
+        (stages_dir / ("seg_%02d.04_timestamp.tex" % seg["label"])).write_text(txt, encoding="utf-8")
+        seg_meta["first_compile_ok"] = True
         err_msg = section_compile_error(txt, d)
         if err_msg is not None:
+            seg_meta["first_compile_ok"] = False
+            seg_meta["first_compile_error"] = err_msg[:300]
             original = add_sentence_marks(before_repair, seg, fmt_clock, args.mark_mode)
             err_orig = section_compile_error(original, d)
             if err_orig is None:
                 log.append("      ⚠️ 公式补录未通过排版验证，保留模型正文")
+                (raw_dir / ("seg_%02d.meta.json" % seg["label"])).write_text(
+                    json.dumps(seg_meta, ensure_ascii=False, indent=2), encoding="utf-8")
                 return original, log, False
             # 1 次定向 LaTeX 语法自修，避免因单处矩阵/符号小错就整节退回冗长口语稿
             if args.api:
@@ -2206,20 +2681,31 @@ def main(argv=None) -> int:
                         "保持原内容与公式完整，直接输出修复后的本节 LaTeX 正文：\n\n"
                         + before_repair
                     )
-                    repaired_raw, _ = write_chat(
+                    repaired_raw, rep_usage = write_chat(
                         args.api, args.model, fix_sys, fix_usr,
                         max_tokens=section_budget, temperature=0.0,
                         api_key=_api_key)
+                    _record_call_meta("section_compile_fix", seg["label"], rep_usage)
                     repaired, _ = _postprocess_section(repaired_raw, seg)
                     if repaired:
                         repaired_marked = add_sentence_marks(repaired, seg, fmt_clock, args.mark_mode)
                         if section_compile_error(repaired_marked, d) is None:
+                            seg_meta["compile_repaired"] = True
+                            (stages_dir / ("seg_%02d.04_timestamp.tex" % seg["label"])).write_text(
+                                repaired_marked, encoding="utf-8")
+                            (raw_dir / ("seg_%02d.meta.json" % seg["label"])).write_text(
+                                json.dumps(seg_meta, ensure_ascii=False, indent=2), encoding="utf-8")
                             log.append("      ✅ 本节首次排版报错已自动修复（%s）" % err_orig[:80])
                             return repaired_marked, log, False
                 except Exception as exc:               # noqa: BLE001
                     log.append("      ⚠️ 自动修复调用异常：%s" % exc)
+            seg_meta["fallback_used"] = True
+            (raw_dir / ("seg_%02d.meta.json" % seg["label"])).write_text(
+                json.dumps(seg_meta, ensure_ascii=False, indent=2), encoding="utf-8")
             log.append("      ⚠️ 本节排版验证失败（%s），请重试本节" % err_orig[:80])
             return "", log, True
+        (raw_dir / ("seg_%02d.meta.json" % seg["label"])).write_text(
+            json.dumps(seg_meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return txt, log, False
 
     # 云端各节并发写（data/1 实测串行 8 节 ~4 分钟）；本地 llama-server 单槽位、
@@ -2275,8 +2761,10 @@ def main(argv=None) -> int:
     def _write_one_with_preview(pair: tuple[int, dict]) -> tuple[str, list[str], bool]:
         idx, seg = pair
         prompt = build_prompt(seg, asr["segments"], user_template)
-        key = ["validated-v2", system, prompt, seg, args.model, args.api, args.max_tokens,
+        key = ["validated-v4", _prompt_sha256, system, prompt, seg, args.model, args.api, args.max_tokens,
                args.temperature, args.mark_mode, args.formula_backfill_mode,
+               eff_reasoning_mode, _section_summary_mode, bool(_enable_ledger),
+               bool(args.content_inventory), bool(args.formula_protect),
                os.environ.get("TIER2_REASONING_EFFORT")]
         txt_out, log_out, empty_out = _checkpoint(
             raw_dir / "validated", key, lambda: _write_one(seg))
@@ -2316,17 +2804,14 @@ def main(argv=None) -> int:
     if args.dry_run:
         return 0
 
-    L = [PREAMBLE % {"title": title,
-                     "author": "(7) JSON to TeX：%s 生成" % args.model,   # 圈号字体里无字形
-                     "provenance": provenance_line(args.provenance, _engine_label(args)),
-                     "ts_macros": TS_MACROS}]
-    if any("\\begin{tikzpicture}" in b for _, b in bodies):
-        L[0] = L[0].replace("\\usepackage{graphicx}", "\\usepackage{graphicx}\n\\usepackage{tikz}", 1)
-    if any(r"\iddots" in body for _, body in bodies):
-        L[0] = L[0].replace(
-            r"\usepackage{graphicx}",
-            r"\usepackage{graphicx}" + "\n" + r"\usepackage{mathdots}", 1
-        )
+    full_body_for_preamble = "\n".join(b for _, b in bodies)
+    L = [render_preamble(
+        title=title,
+        author="(7) JSON to TeX：%s 生成" % args.model,   # 圈号字体里无字形
+        provenance=provenance_line(args.provenance, _engine_label(args)),
+        ts_macros=TS_MACROS,
+        body=full_body_for_preamble,
+    )]
     # 分节按教学逻辑重排后，节标题本身就是一份提纲：放个目录
     if len(bodies) >= 3:
         L.append(r"{\small\tableofcontents}\medskip")
@@ -2351,7 +2836,72 @@ def main(argv=None) -> int:
     from figure_numbering import renumber_and_sync_figures
     src = renumber_and_sync_figures(src)
     # ⑥b 按原始字节定位补丁，Windows 下也须输出 LF。
+    (stages_dir / "assembly.05_final.tex").write_text(src, encoding="utf-8", newline="\n")
     out.write_text(src, encoding="utf-8", newline="\n")
+    if _full_inventory:
+        try:
+            from content_inventory import score_inventory_coverage
+            per_sec_cov = {}
+            all_items_flat = []
+            for seg, body in bodies:
+                items_s = seg.get("_inventory_items") or []
+                all_items_flat.extend(items_s)
+                per_sec_cov["seg_%02d" % int(seg.get("label") or 0)] = score_inventory_coverage(body, items_s)
+            overall_cov = score_inventory_coverage(src, all_items_flat)
+            (raw_dir / "inventory_coverage.json").write_text(
+                json.dumps({"overall": overall_cov, "sections": per_sec_cov}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+                newline="\n",
+            )
+        except OSError:
+            pass
+    try:
+        (stages_dir / "stage_diff_report.json").write_text(
+            json.dumps({
+                "sections": _stage_diff_records,
+                "summary": {
+                    "sections_recorded": len(_stage_diff_records),
+                    "high_risk_alerts": sum(
+                        1 for recs in _stage_diff_records.values() for r in recs if r.get("severity") == "high_risk"
+                    ),
+                    "critical_rollbacks": sum(
+                        1 for recs in _stage_diff_records.values() for r in recs if r.get("rolled_back")
+                    ),
+                },
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            newline="\n",
+        )
+    except OSError:
+        pass
+    try:
+        _ts_counts: dict[str, int] = {}
+        for _c in _telemetry_calls:
+            _st = str(_c.get("thinking_status") or "unknown")
+            _ts_counts[_st] = _ts_counts.get(_st, 0) + 1
+        (raw_dir / "run_telemetry.json").write_text(
+            json.dumps({
+                "model": args.model,
+                "prompt_sha256": _prompt_sha256,
+                "effective_config": _gen_cfg,
+                "ledger_count": len(_course_ledger.get("conventions") or []),
+                "n_sections": len(segs),
+                "thinking_status_counts": _ts_counts,
+                "calls": _telemetry_calls,
+                "totals": {
+                    "prompt_tokens": sum(int(c.get("prompt_tokens") or 0) for c in _telemetry_calls),
+                    "completion_tokens": sum(int(c.get("completion_tokens") or 0) for c in _telemetry_calls),
+                    "reasoning_tokens": sum(int(c.get("reasoning_tokens") or 0) for c in _telemetry_calls),
+                    "truncated_calls": sum(1 for c in _telemetry_calls if c.get("truncated")),
+                    "first_compile_ok": sum(1 for c in _telemetry_calls if c.get("stage") == "section_write" and c.get("first_compile_ok")),
+                    "section_writes": sum(1 for c in _telemetry_calls if c.get("stage") == "section_write"),
+                },
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            newline="\n",
+        )
+    except OSError:
+        pass
     pending.unlink(missing_ok=True)
     if args.formula_backfill_mode == "audit":
         audit_path = d / "formula_backfill_audit.json"

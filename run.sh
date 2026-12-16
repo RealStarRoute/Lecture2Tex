@@ -598,29 +598,49 @@ if [[ "$TEX_BACKEND" == "api" ]]; then
     [[ -n "${TIER2_API_KEY:-}" ]] && TEX_ARGS+=(--api-key "$TIER2_API_KEY")
   fi
 fi
+[[ -n "${TIER2_PROFILE:-}" ]] && TEX_ARGS+=(--profile "$TIER2_PROFILE")
+[[ -n "${TIER2_REASONING_MODE:-}" ]] && TEX_ARGS+=(--reasoning-mode "$TIER2_REASONING_MODE")
+[[ "${TIER2_COURSE_LEDGER:-}" == "0" ]] && TEX_ARGS+=(--no-course-ledger)
+[[ "${TIER2_COURSE_LEDGER:-}" == "1" ]] && TEX_ARGS+=(--course-ledger)
+[[ -n "${TIER2_SECTION_SUMMARY:-}" ]] && TEX_ARGS+=(--section-summary "$TIER2_SECTION_SUMMARY")
+WRITER_BACKEND="${WRITER_BACKEND:-dsh}"
 if ! skip 7; then
-  say "6/7 JSON to TeX（$TEX_BACKEND：通读分节 → 逐节写稿）"
-  if [[ "$TEX_BACKEND" == "api" ]]; then
-    if [[ -z "${TIER2_API:-}" ]]; then
-      echo "  ⑥ 走云端：共用 api_config.json${TIER2_MODEL:+ / $TIER2_MODEL}"
-    else
-      echo "  ⑥ 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
-    fi
+  if [[ "$WRITER_BACKEND" == "dsh" ]]; then
+    say "6/7 DSH 原生 Agent 讲义生成（自动断点续写，跳过 06b）"
+    DSH_ARGS=(--out "$V/notes.tex" --pdf-dir "$V/build" --timeout "${DSH_TIMEOUT:-1800}")
+    [[ -n "${TIER2_API:-}" ]] && DSH_ARGS+=(--api "$TIER2_API")
+    [[ -n "${TIER2_MODEL:-}" ]] && DSH_ARGS+=(--model "$TIER2_MODEL")
+    "$PY" -u "$S/06_dsh_writer/dsh_writer.py" "$V" "${DSH_ARGS[@]}" \
+        > "$V/logs/dsh_writer.log" 2>&1 || {
+          echo "⚠️ DSH 讲义生成失败；详见 $V/logs/dsh_writer.log" >&2
+          tail -n 12 "$V/logs/dsh_writer.log" >&2
+          exit 1
+        }
+    tail -6 "$V/logs/dsh_writer.log"
   else
-    START_LLM=${START_LLM:-1}
-    _ensure_llm || echo "  ⚠️ 本地 llama-server 没起来：检查 ~/llm 与 START_LLM=0 时 8080 是否有服务" >&2
+    say "6/7 JSON to TeX（$TEX_BACKEND：通读分节 → 逐节写稿）"
+    if [[ "$TEX_BACKEND" == "api" ]]; then
+      if [[ -z "${TIER2_API:-}" ]]; then
+        echo "  ⑥ 走云端：共用 api_config.json${TIER2_MODEL:+ / $TIER2_MODEL}"
+      else
+        echo "  ⑥ 走云端：$TIER2_API / ${TIER2_MODEL:-GLM-4.6}"
+      fi
+    else
+      START_LLM=${START_LLM:-1}
+      _ensure_llm || echo "  ⚠️ 本地 llama-server 没起来：检查 ~/llm 与 START_LLM=0 时 8080 是否有服务" >&2
+    fi
+    # 句级时间戳形态：link=内部超链接（默认，任何阅读器可点）；
+    # copy=PDF JavaScript 复制到剪贴板（Acrobat/PDF-XChange 才有效）
+    "$PY" -u "$S/06_json_to_tex/json_to_tex.py" "$V" \
+        --mark-mode "${MARK_MODE:-copy}" \
+        --out "$V/notes.tex" "${TEX_ARGS[@]}" \
+        > "$V/logs/json_to_tex.log" 2>&1 || {
+          echo "⚠️ JSON to TeX 失败；详见 $V/logs/json_to_tex.log" >&2
+          tail -n 12 "$V/logs/json_to_tex.log" >&2
+          exit 1
+        }
+    tail -6 "$V/logs/json_to_tex.log"
   fi
-  # 句级时间戳形态：link=内部超链接（默认，任何阅读器可点）；
-  # copy=PDF JavaScript 复制到剪贴板（Acrobat/PDF-XChange 才有效）
-  "$PY" -u "$S/06_json_to_tex/json_to_tex.py" "$V" \
-      --mark-mode "${MARK_MODE:-copy}" \
-      --out "$V/notes.tex" "${TEX_ARGS[@]}" \
-      > "$V/logs/json_to_tex.log" 2>&1 || {
-        echo "⚠️ JSON to TeX 失败；详见 $V/logs/json_to_tex.log" >&2
-        tail -n 12 "$V/logs/json_to_tex.log" >&2
-        exit 1
-      }
-  tail -6 "$V/logs/json_to_tex.log"
 fi
 
 # ── ⑥b 内容校验（写稿之后、编译之前）──────────────────────────────────
@@ -709,7 +729,7 @@ if [[ "${L2T_IGNORE_REVIEW:-0}" == "1" ]]; then
   "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --out "$TEX_TO_COMPILE" --state manual || exit 1
   [[ -f "$TEX_TO_COMPILE" ]] || exit 1
   echo "  内容校验状态：annotated（用户选择保留标红疑点）"
-elif ! skip 9; then
+elif [[ "$WRITER_BACKEND" != "dsh" ]] && ! skip 9; then
   if [[ ! -f "$V/notes.tex" ]]; then
     if ! skip 7; then
       echo "  ⚠️ 没有 notes.tex（⑥ 被跳过？）：校验无输入，已跳过" >&2

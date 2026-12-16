@@ -642,21 +642,51 @@ def main(argv: list[str] | None = None) -> int:
                          "--max-tokens", env.get("TIER2_MAX_TOKENS", "8192")]
             if env.get("TIER2_API_KEY"):
                 tex_args += ["--api-key", env["TIER2_API_KEY"]]
+    if env.get("TIER2_PROFILE"):
+        tex_args += ["--profile", env["TIER2_PROFILE"]]
+    if env.get("TIER2_REASONING_MODE"):
+        tex_args += ["--reasoning-mode", env["TIER2_REASONING_MODE"]]
+    if env.get("TIER2_COURSE_LEDGER") == "0":
+        tex_args.append("--no-course-ledger")
+    elif env.get("TIER2_COURSE_LEDGER") == "1":
+        tex_args.append("--course-ledger")
+    if env.get("TIER2_SECTION_SUMMARY"):
+        tex_args += ["--section-summary", env["TIER2_SECTION_SUMMARY"]]
 
+    writer_backend = (env.get("WRITER_BACKEND") or "dsh").strip().lower()
     if not skip(7):
-        say(f"6/7 JSON to TeX（{tex_backend}：通读分节 → 逐节写稿）")
-        j2t_log = logs / "json_to_tex.log"
-        rc = _run_to_log(
-            [py, "-u", str(STEPS / "06_json_to_tex" / "json_to_tex.py"),
-             str(v), "--mark-mode", env.get("MARK_MODE", "copy"),
-             "--out", str(v / "notes.tex"), *tex_args],
-            j2t_log, stage_env(),
-        )
-        if rc != 0:
-            print(f"⚠️ JSON to TeX 失败；详见 {j2t_log}", file=sys.stderr, flush=True)
-            _print_tail(j2t_log, 12, stream=sys.stderr)
-            return 1
-        _print_tail(j2t_log, 6)
+        if writer_backend == "dsh":
+            say("6/7 DSH 原生 Agent 讲义生成（自动断点续写，跳过 06b）")
+            dsh_log = logs / "dsh_writer.log"
+            dsh_args = [
+                py, "-u", str(STEPS / "06_dsh_writer" / "dsh_writer.py"),
+                str(v), "--out", str(v / "notes.tex"), "--pdf-dir", str(v / "build"),
+                "--timeout", env.get("DSH_TIMEOUT", "1800"),
+            ]
+            if env.get("TIER2_API"):
+                dsh_args += ["--api", env["TIER2_API"]]
+            if env.get("TIER2_MODEL"):
+                dsh_args += ["--model", env["TIER2_MODEL"]]
+            rc = _run_to_log(dsh_args, dsh_log, stage_env())
+            if rc != 0:
+                print(f"⚠️ DSH 讲义生成失败；详见 {dsh_log}", file=sys.stderr, flush=True)
+                _print_tail(dsh_log, 12, stream=sys.stderr)
+                return 1
+            _print_tail(dsh_log, 6)
+        else:
+            say(f"6/7 JSON to TeX（{tex_backend}：通读分节 → 逐节写稿）")
+            j2t_log = logs / "json_to_tex.log"
+            rc = _run_to_log(
+                [py, "-u", str(STEPS / "06_json_to_tex" / "json_to_tex.py"),
+                 str(v), "--mark-mode", env.get("MARK_MODE", "copy"),
+                 "--out", str(v / "notes.tex"), *tex_args],
+                j2t_log, stage_env(),
+            )
+            if rc != 0:
+                print(f"⚠️ JSON to TeX 失败；详见 {j2t_log}", file=sys.stderr, flush=True)
+                _print_tail(j2t_log, 12, stream=sys.stderr)
+                return 1
+            _print_tail(j2t_log, 6)
 
     # ── ⑥b 内容校验与局部纠错 ────────────────────────────────────────────
     def review_common_args() -> list[str]:
@@ -705,7 +735,7 @@ def main(argv: list[str] | None = None) -> int:
             print("标红失败，已停止编译，请重新校验", file=sys.stderr)
             return 1
         print("  内容校验状态：annotated（用户选择保留标红疑点）", flush=True)
-    elif not skip(9):
+    elif writer_backend != "dsh" and not skip(9):
         review_state = "failed"
         if not (v / "notes.tex").is_file():
             if not skip(7):

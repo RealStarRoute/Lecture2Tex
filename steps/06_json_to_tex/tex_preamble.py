@@ -6,6 +6,11 @@ from __future__ import annotations
 # ═══════════════════════════════════════════════════════════════════════════
 PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{extarrows}
+\usepackage{mathdots}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{cancel}
 \setcounter{MaxMatrixCols}{32}
 \DeclareMathOperator{\rank}{rank}
 \usepackage{geometry}
@@ -38,5 +43,36 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \begin{document}
 \maketitle
 """
+
+
+def render_preamble(
+    *,
+    title: str,
+    author: str,
+    provenance: str,
+    ts_macros: str,
+    body: str = "",
+    extra_lines: tuple[str, ...] = (),
+) -> str:
+    """统一渲染导言区（单节试编译与整篇组装共用，彻底消除导言区漂移）。"""
+    header = PREAMBLE % {
+        "title": title,
+        "author": author,
+        "provenance": provenance,
+        "ts_macros": ts_macros,
+    }
+    inject: list[str] = []
+    if r"\begin{tikzpicture}" in (body or ""):
+        inject.append(r"\usepackage{tikz}")
+    for ln in extra_lines:
+        if ln and ln not in inject:
+            inject.append(ln)
+    if inject:
+        header = header.replace(
+            r"\begin{document}",
+            "\n".join(inject) + "\n" + r"\begin{document}",
+            1,
+        )
+    return header
 
 

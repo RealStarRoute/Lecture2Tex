@@ -124,9 +124,83 @@ def collect(fuse: dict) -> tuple[list[dict], list[dict], list[dict]]:
     return board, speech, figures
 
 
-def build_prompt(board: list[dict], speech: list[dict]) -> str:
+_MATH_SIG_RE = re.compile(
+    r"(?:\\(?:neq|ne|leq|le|geq|ge|subset|subseteq|supset|supseteq|in|notin|"
+    r"to|rightarrow|Rightarrow|Leftarrow|iff|equiv|approx|sim|pm|mp|mid|nmid|times|cdot)\b"
+    r"|[+\-=<>]|_\{[^}]*\}|_[A-Za-z0-9]|\^\{[^}]*\}|\^[A-Za-z0-9]|\d+(?:\.\d+)?)"
+)
+
+
+def _exact_norm(text: Any) -> str:
+    """保留全部数学符号与正负号/上下标/关系符，只规整空白。"""
+    return re.sub(r"\s+", " ", str(text or "").strip())
+
+
+def _math_signature(text: Any) -> tuple[str, ...]:
+    """抽取对数学等价性敏感的符号签名：正负号、关系符、上下标、指数与数字系数。
+
+    两行只要签名不同（例如仅差一个负号、指数、下标或关系符），一律不得判为近似重复。
+    """
+    toks = _MATH_SIG_RE.findall(str(text or ""))
+    out: list[str] = []
+    for tok in toks:
+        if tok.startswith(("_{", "^{")) and tok.endswith("}") and len(tok) == 4:
+            tok = tok[0] + tok[2]
+        out.append(tok)
+    return tuple(out)
+
+
+def _board_group(board_name: Any) -> str:
+    stem = str(board_name or "").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    return re.sub(r"_s\d+$", "", stem)
+
+
+def _is_new_writing(block: dict) -> bool:
+    return any(
+        isinstance(h, dict) and h.get("writing") == "new"
+        for h in (block.get("teaching") or {}).values()
+    )
+
+
+def _within_dedup_window(a: dict, b: dict, window_sec: float = 180.0) -> bool:
+    ga, gb = _board_group(a.get("board")), _board_group(b.get("board"))
+    if ga and gb and ga == gb:
+        return True
+    ta, tb = a.get("t"), b.get("t")
+    if isinstance(ta, (int, float)) and isinstance(tb, (int, float)):
+        return abs(ta - tb) <= window_sec
+    return False
+
+
+def _is_safe_duplicate(cand: dict, kept: dict, *, window_sec: float = 180.0) -> bool:
+    """判断 cand 是否是 kept 的安全重复行（不误删仅差负号/指数/下标/关系符的公式，
+    不误删教师后续新写/更正的板书）。"""
+    if _is_new_writing(cand):
+        return False
+    c_exact = _exact_norm(cand.get("text"))
+    k_exact = _exact_norm(kept.get("text"))
+    if not c_exact or not k_exact:
+        return False
+    if c_exact == k_exact:
+        return _within_dedup_window(cand, kept, window_sec=window_sec) or len(c_exact) >= DUP_MIN_CHARS
+    if not _within_dedup_window(cand, kept, window_sec=window_sec):
+        return False
+    if _math_signature(c_exact) != _math_signature(k_exact):
+        return False
+    return _similar(_fingerprint(c_exact), _fingerprint(k_exact))
+
+
+def build_prompt(board: list[dict], speech: list[dict], *, legacy_dedup: bool = False) -> str:
     groups: dict[str, list[dict]] = {}
+    seen_exact_large: set[str] = set()
+    large = (not legacy_dedup) and len(board) > 500
     for b in board:
+        if large:
+            ex = _exact_norm(b.get("text"))
+            if ex and ex in seen_exact_large and not _is_new_writing(b):
+                continue
+            if ex:
+                seen_exact_large.add(ex)
         groups.setdefault(str(b.get("board") or "（未知板）"), []).append(b)
     rows: list[str] = []
     for name, bl in groups.items():
@@ -155,7 +229,7 @@ def build_prompt(board: list[dict], speech: list[dict]) -> str:
     if len(board) > 500:
         prompt += (
             "\n本次材料较长，每节 lines 只列 1~8 条最具代表性的板书行编号。"
-            "其余板书由代码按时间补齐，不会丢弃。请不要逐行枚举所有编号，"
+            "其余板书由代码按时间补齐并做安全去重，不会丢弃有效内容。请不要逐行枚举所有编号，"
             "不要输出 drop 列表。重点给出完整的 lecture_title、sections、title 和 start_unit。"
         )
     return prompt
@@ -192,7 +266,8 @@ def parse_json(text: str) -> Any:
             return None
 
 
-def validate(raw: Any, board: list[dict], speech: list[dict]
+def validate(raw: Any, board: list[dict], speech: list[dict],
+             *, legacy_dedup: bool = False
              ) -> tuple[list[dict] | None, list[dict]]:
     """模型提纲 → 规范化的节表 [{title, start_idx, lines:[board idx]}]。
 
@@ -285,25 +360,84 @@ def validate(raw: Any, board: list[dict], speech: list[dict]
         return None, warnings + [{"level": "warn", "code": "plan_no_lines",
                                   "detail": "提纲没有引用任何认得的板书行"}]
 
-    # 模型没分进任何一节的行（包括它放进 drop 的）：与已分配的某行几乎一样 → 是
-    # 擦了一半留下的重复行，丢掉；否则是真漏了，按时间补进讲话覆盖它的那一节
-    # （没有时间就跟同板前一行走）。data/1 实测模型漏的 2 行都是重复行，
-    # 原先按时间硬塞，结果「等价刻画」进了例题节、「eg④」进了 Cauchy 准则节。
-    # Large recordings use representative IDs and retain all omitted evidence.
-    kept_fp = [] if len(board) > 500 else [
-        (_fingerprint(board[i].get("text")), i) for i in used
-    ]
-    missing: list[int] = []
-    dropped: list[dict] = []
-    for i in range(len(board)):
-        if i in used:
-            continue
-        fp = _fingerprint(board[i].get("text"))
-        twin = next((j for f, j in kept_fp if _similar(fp, f)), None)
-        if twin is not None and not any(h.get("writing") == "new" for h in (board[i].get("teaching") or {}).values()):
-            dropped.append({"line": board[i].get("src"), "twin": board[twin].get("src")})
-        else:
-            missing.append(i)
+    # 模型没分进任何一节的行（包括大讲次只列代表行时的其余板书）：
+    # 1. 绝不在 len(board) > 500 时关闭去重（曾导致 11-26 1244 行板书无去重回灌）；
+    # 2. 使用 O(N) 精确指纹哈希 + 同板/时间窗（180s）内数学签名一致的近似去重；
+    # 3. 严禁误删仅差负号、指数、下标、关系符的公式，且始终保留教师后续新写/更正的板书。
+    if legacy_dedup:
+        kept_fp = [] if len(board) > 500 else [
+            (_fingerprint(board[i].get("text")), i) for i in used
+        ]
+        missing = []
+        dropped = []
+        for i in range(len(board)):
+            if i in used:
+                continue
+            fp = _fingerprint(board[i].get("text"))
+            twin = next((j for f, j in kept_fp if _similar(fp, f)), None)
+            if twin is not None and not _is_new_writing(board[i]):
+                dropped.append({"line": board[i].get("src"), "twin": board[twin].get("src")})
+            else:
+                missing.append(i)
+    else:
+        kept_exact: dict[str, int] = {}
+        kept_by_group: dict[str, list[int]] = {}
+        kept_recent: list[int] = []
+
+        def _register_kept(idx: int) -> None:
+            blk = board[idx]
+            ex = _exact_norm(blk.get("text"))
+            if ex and ex not in kept_exact:
+                kept_exact[ex] = idx
+            grp = _board_group(blk.get("board"))
+            if grp:
+                kept_by_group.setdefault(grp, []).append(idx)
+            kept_recent.append(idx)
+
+        for i in sorted(used):
+            _register_kept(i)
+
+        def _find_twin(idx: int) -> int | None:
+            cand = board[idx]
+            if _is_new_writing(cand):
+                return None
+            ex = _exact_norm(cand.get("text"))
+            if ex and ex in kept_exact:
+                j = kept_exact[ex]
+                if _is_safe_duplicate(cand, board[j]):
+                    return j
+            grp = _board_group(cand.get("board"))
+            cands_to_check: list[int] = []
+            if grp and grp in kept_by_group:
+                cands_to_check.extend(kept_by_group[grp][-40:])
+            t_c = cand.get("t")
+            if isinstance(t_c, (int, float)):
+                for j in reversed(kept_recent[-80:]):
+                    t_j = board[j].get("t")
+                    if isinstance(t_j, (int, float)) and abs(t_c - t_j) <= 180.0:
+                        cands_to_check.append(j)
+            else:
+                cands_to_check.extend(kept_recent[-40:])
+            seen_j: set[int] = set()
+            for j in cands_to_check:
+                if j in seen_j:
+                    continue
+                seen_j.add(j)
+                if _is_safe_duplicate(cand, board[j]):
+                    return j
+            return None
+
+        missing = []
+        dropped = []
+        for i in range(len(board)):
+            if i in used:
+                continue
+            twin = _find_twin(i)
+            if twin is not None:
+                dropped.append({"line": board[i].get("src"), "twin": board[twin].get("src")})
+            else:
+                missing.append(i)
+                _register_kept(i)
     if dropped:
         warnings.append({"level": "info", "code": "plan_dropped_duplicates",
                          "detail": "丢掉 %d 行重复板书（与已收录的行几乎相同）" % len(dropped),
@@ -400,19 +534,57 @@ def apply(fuse: dict, plan: list[dict], board: list[dict], speech: list[dict],
     return doc
 
 
-def replan(fuse: dict, chat: Callable[[str, str], str], log: Callable[[str], None] = print
+def _drop_ocr_counting_loops(board: list[dict], *, min_run: int = 10) -> tuple[list[dict], int]:
+    """过滤单块板上连续 >=min_run 行纯递增值整数的 OCR 计数死循环幻觉（如 11-26 b11e00_s13 的 17..740）。
+
+    绝不触碰任何含公式、文字或短列表的行。
+    """
+    n = len(board)
+    drop_idx: set[int] = set()
+    i = 0
+    while i < n:
+        txt = str(board[i].get("text") or "").strip()
+        if not txt.isdigit():
+            i += 1
+            continue
+        brd = board[i].get("board")
+        j = i + 1
+        prev_val = int(txt)
+        while j < n and board[j].get("board") == brd:
+            t_j = str(board[j].get("text") or "").strip()
+            if t_j.isdigit() and int(t_j) == prev_val + 1:
+                prev_val = int(t_j)
+                j += 1
+            else:
+                break
+        if j - i >= min_run:
+            drop_idx.update(range(i, j))
+        i = j
+    if not drop_idx:
+        return board, 0
+    return [b for k, b in enumerate(board) if k not in drop_idx], len(drop_idx)
+
+
+def replan(fuse: dict, chat: Callable[[str, str], str], log: Callable[[str], None] = print,
+           *, legacy_dedup: bool = False
            ) -> tuple[dict, dict]:
     """主入口。``chat(system, user) -> str``。返回 (新 fuse, 审计记录)。
 
     任何失败都退回原 fuse（审计里写明原因），绝不让写稿因为分节失败而中断。
     """
     board, speech, figures = collect(fuse)
-    audit: dict = {"n_board": len(board), "n_speech": len(speech),
+    raw_n_board = len(board)
+    dropped_loops = 0
+    if not legacy_dedup:
+        board, dropped_loops = _drop_ocr_counting_loops(board)
+    audit: dict = {"n_board": raw_n_board, "n_board_after_loop_filter": len(board),
+                   "dropped_counting_loop": dropped_loops,
+                   "n_speech": len(speech),
                    "n_sections_before": len(fuse.get("sections") or [])}
     if not board:
         audit["fallback"] = "没有板书块，不重排"
         return fuse, audit
-    prompt = build_prompt(board, speech)
+    prompt = build_prompt(board, speech, legacy_dedup=legacy_dedup)
     audit["prompt_chars"] = len(prompt)
     try:
         text = chat(PLAN_SYSTEM, prompt)
@@ -421,7 +593,7 @@ def replan(fuse: dict, chat: Callable[[str, str], str], log: Callable[[str], Non
         log("  ⚠️ 分节提纲调用失败（%s），沿用 ⑤ 的分节" % exc)
         return fuse, audit
     audit["response"] = text
-    plan, warnings = validate(parse_json(text), board, speech)
+    plan, warnings = validate(parse_json(text), board, speech, legacy_dedup=legacy_dedup)
     audit["warnings"] = warnings
     raw = parse_json(text)
     lt = re.sub(r"\s+", " ", str((raw or {}).get("lecture_title") or "")
@@ -438,13 +610,34 @@ def replan(fuse: dict, chat: Callable[[str, str], str], log: Callable[[str], Non
     if lt:
         new["meta"]["lecture_title"] = lt
         audit["lecture_title"] = lt
+    def _sec_board_stats(sec: dict) -> dict:
+        b_texts = [_exact_norm(b.get("text")) for b in sec["blocks"]
+                   if b.get("kind") not in ("speech", "figure")]
+        n_b = len(b_texts)
+        n_uniq = len(set(t for t in b_texts if t))
+        return {
+            "n_board": n_b,
+            "n_unique": n_uniq,
+            "dup_rate": round((1.0 - n_uniq / n_b), 4) if n_b else 0.0,
+            "board_chars": sum(len(t) for t in b_texts),
+        }
+
     audit["sections"] = [{"id": s["id"], "title": s["title"],
                           "t": [s["t_start"], s["t_end"]],
                           "lines": [b.get("src") for b in s["blocks"]
                                     if str(b.get("src") or "").startswith("ocr:")],
                           "n_speech": sum(1 for b in s["blocks"]
-                                          if str(b.get("kind")) == "speech")}
+                                          if str(b.get("kind")) == "speech"),
+                          **_sec_board_stats(s)}
                          for s in new["sections"]]
+    total_final_board = sum(s["n_board"] for s in audit["sections"])
+    total_final_uniq = sum(s["n_unique"] for s in audit["sections"])
+    audit["board_stats"] = {
+        "raw_board_lines": len(board),
+        "final_board_lines": total_final_board,
+        "dropped_duplicates": len(board) - total_final_board,
+        "section_avg_dup_rate": round(1.0 - total_final_uniq / max(1, total_final_board), 4),
+    }
     log("  ✅ 重新分节：%d 节 → %d 节" % (audit["n_sections_before"], len(new["sections"])))
     for s in audit["sections"]:
         log("     %2d. %-16s %s–%s  板书 %d 行 / 讲话 %d 句"

@@ -1,0 +1,3672 @@
+[
+  {
+    "question_id": "MA_1209_001",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-09",
+    "sec_indices": [
+      34,
+      35
+    ],
+    "question_type": "integral",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "不定积分记 C 为任意常数",
+      "积分区间内被积函数分母非零"
+    ],
+    "verified_question": "求不定积分 \\int \\frac{dx}{\\sin^2 2x}（或等价 \\int \\frac{dx}{4\\sin^2 x\\cos^2 x}，其中 \\sin 2x \\neq 0）。",
+    "required_conditions": [
+      "\\sin 2x \\neq 0",
+      "任意常数 C（各连通区间上可独立取值）"
+    ],
+    "reference_answer": "-\\frac{1}{2}\\cot 2x + C = \\frac{1}{4}(\\tan x - \\cot x) + C",
+    "reference_steps": [
+      "识别 OCR 误识：板书被积函数实为 1/sin^2(2x) = 1/(4 sin^2 x cos^2 x)，而非 1/sin(4x)",
+      "方法一：直接凑微分 d(2x) 得 -1/2 cot(2x) + C；方法二：分子写 sin^2 x + cos^2 x 拆分得 1/4(tan x - cot x) + C",
+      "求导验算：(-1/2 cot 2x)' = 1/sin^2(2x)"
+    ],
+    "verification_method": "differentiate",
+    "known_failure": "OCR exponent confusion: sin^2 2x -> sin 4x, 4 sin^2 x cos^2 x -> 4 sin x cos x",
+    "earliest_error_stage": "OCR",
+    "original_board": [
+      {
+        "src": "ocr:B014L001",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "eg2. 求 $\\int \\tan^2 x dx$ （在 $\\cos x \\neq 0$ 的区间上，或在区间 $(k\\pi - \\frac{\\pi}{2}, k\\pi + \\frac{\\pi}{2})$ $k \\in \\mathbb{Z}$）"
+      },
+      {
+        "src": "ocr:B014L004",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "eg3. 求 $\\int \\frac{dx}{\\sin 4x}$ ($\\sin 4x \\neq 0$)"
+      },
+      {
+        "src": "ocr:B014L002",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "解：由 $\\tan^2 x = \\frac{\\sin^2 x}{\\cos^2 x} = \\frac{1-\\cos^2 x}{\\cos^2 x} = \\frac{1}{\\cos^2 x} - 1$"
+      },
+      {
+        "src": "ocr:B014L003",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "得 $\\int \\tan^2 x dx = \\int (\\frac{1}{\\cos^2 x} - 1) dx = \\tan x - x + C$"
+      },
+      {
+        "src": "ocr:B014L005",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "解：$\\int \\frac{dx}{\\sin 4x} = \\int \\frac{dx}{4 \\sin x \\cos x} = \\int \\frac{\\sin^2 x + \\cos^2 x}{4 \\sin x \\cos x} dx = \\frac{1}{4} \\int (\\frac{\\sin x}{\\cos x} + \\frac{\\cos x}{\\sin x}) dx$"
+      },
+      {
+        "src": "ocr:B014L006",
+        "kind": "formula",
+        "board": "boards/b00e01_s06.png",
+        "text": "$= \\frac{1}{4} [-\\cot x + \\tan x] + C$"
+      },
+      {
+        "src": "ocr:B014L007",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "换元积分法："
+      },
+      {
+        "src": "ocr:B014L008",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "由复合函数求导的链式法则："
+      },
+      {
+        "src": "ocr:B014L010",
+        "kind": "text",
+        "board": "boards/b00e01_s06.png",
+        "text": "可以给出两个方向的换元积分法。"
+      },
+      {
+        "src": "ocr:B014L012",
+        "kind": "formula",
+        "board": "boards/b00e01_s06.png",
+        "text": "$\\xrightarrow{x=\\varphi(t)}$"
+      },
+      {
+        "src": "ocr:B014L013",
+        "kind": "formula",
+        "board": "boards/b00e01_s06.png",
+        "text": "$\\int f(\\varphi(t)) \\varphi'(t) dt$"
+      },
+      {
+        "src": "ocr:B014L015",
+        "kind": "formula",
+        "board": "boards/b00e01_s06.png",
+        "text": "$= G(\\varphi^{-1}(x)) + C$"
+      },
+      {
+        "src": "ocr:B014L009",
+        "kind": "formula",
+        "board": "boards/b00e01_s06.png",
+        "text": "$\\frac{d}{dx} F(\\varphi(x)) = F'(\\varphi(x)) \\varphi'(x)$"
+      },
+      {
+        "src": "ocr:B014L014",
+        "kind": "formula",
+        "board": "boards/b00e01_s06.png",
+        "text": "$= G(t) + C$"
+      },
+      {
+        "src": "ocr:B032L005",
+        "kind": "formula",
+        "board": "boards/b02e00_s03.png",
+        "text": "$(\\frac{\\sinh x}{\\cosh x})' = \\frac{\\cosh^2 x - \\sinh^2 x}{\\cosh^2 x} = \\frac{1}{\\cosh^2 x}$"
+      },
+      {
+        "src": "ocr:B032L001",
+        "kind": "formula",
+        "board": "boards/b02e00_s03.png",
+        "text": "(7) $\\int \\frac{dx}{\\sqrt{1-x^2}} = \\arcsin x + C$;"
+      },
+      {
+        "src": "ocr:B032L008",
+        "kind": "formula",
+        "board": "boards/b02e00_s03.png",
+        "text": "$\\int (\\lambda f(x) + \\mu g(x)) \\, dx = \\lambda F(x) + \\mu G(x) + C = \\lambda \\int f(x) dx + \\dots$"
+      },
+      {
+        "src": "ocr:B032L009",
+        "kind": "text",
+        "board": "boards/b02e00_s03.png",
+        "text": "这儿 $C$ 是任意常数"
+      },
+      {
+        "src": "ocr:B032L006",
+        "kind": "text",
+        "board": "boards/b02e00_s03.png",
+        "text": "Prop (线性性质) 设 $F'=f, G'=g$ 在同一个区"
+      },
+      {
+        "src": "ocr:B032L002",
+        "kind": "formula",
+        "board": "boards/b02e00_s03.png",
+        "text": "(8) $\\int \\sinh x \\, dx = \\cosh x + C$; $\\int \\cosh x \\, dx = \\sinh x + C$;"
+      },
+      {
+        "src": "ocr:B032L003",
+        "kind": "formula",
+        "board": "boards/b02e00_s03.png",
+        "text": "($\\cosh x = \\frac{e^x+e^{-x}}{2}$, $\\sinh x = \\frac{e^x-e^{-x}}{2}$)"
+      },
+      {
+        "src": "ocr:B032L004",
+        "kind": "formula",
+        "board": "boards/b02e00_s03.png",
+        "text": "(9) $\\int \\frac{dx}{\\cosh^2 x} = \\tanh x + C$ ($\\tanh x = \\frac{\\sinh x}{\\cosh x}$)"
+      },
+      {
+        "src": "ocr:B032L007",
+        "kind": "text",
+        "board": "boards/b02e00_s03.png",
+        "text": "成立. 任取常数 $\\lambda, \\mu \\in \\mathbb{R}$, 则 $I$ 上有"
+      }
+    ],
+    "ocr_text": "[ocr:B014L001] eg2. 求 $\\int \\tan^2 x dx$ （在 $\\cos x \\neq 0$ 的区间上，或在区间 $(k\\pi - \\frac{\\pi}{2}, k\\pi + \\frac{\\pi}{2})$ $k \\in \\mathbb{Z}$）\n[ocr:B014L004] eg3. 求 $\\int \\frac{dx}{\\sin 4x}$ ($\\sin 4x \\neq 0$)\n[ocr:B014L002] 解：由 $\\tan^2 x = \\frac{\\sin^2 x}{\\cos^2 x} = \\frac{1-\\cos^2 x}{\\cos^2 x} = \\frac{1}{\\cos^2 x} - 1$\n[ocr:B014L003] 得 $\\int \\tan^2 x dx = \\int (\\frac{1}{\\cos^2 x} - 1) dx = \\tan x - x + C$\n[ocr:B014L005] 解：$\\int \\frac{dx}{\\sin 4x} = \\int \\frac{dx}{4 \\sin x \\cos x} = \\int \\frac{\\sin^2 x + \\cos^2 x}{4 \\sin x \\cos x} dx = \\frac{1}{4} \\int (\\frac{\\sin x}{\\cos x} + \\frac{\\cos x}{\\sin x}) dx$\n[ocr:B014L006] $= \\frac{1}{4} [-\\cot x + \\tan x] + C$\n[ocr:B014L007] 换元积分法：\n[ocr:B014L008] 由复合函数求导的链式法则：\n[ocr:B014L010] 可以给出两个方向的换元积分法。\n[ocr:B014L012] $\\xrightarrow{x=\\varphi(t)}$\n[ocr:B014L013] $\\int f(\\varphi(t)) \\varphi'(t) dt$\n[ocr:B014L015] $= G(\\varphi^{-1}(x)) + C$\n[ocr:B014L009] $\\frac{d}{dx} F(\\varphi(x)) = F'(\\varphi(x)) \\varphi'(x)$\n[ocr:B014L014] $= G(t) + C$\n[ocr:B032L005] $(\\frac{\\sinh x}{\\cosh x})' = \\frac{\\cosh^2 x - \\sinh^2 x}{\\cosh^2 x} = \\frac{1}{\\cosh^2 x}$\n[ocr:B032L001] (7) $\\int \\frac{dx}{\\sqrt{1-x^2}} = \\arcsin x + C$;\n[ocr:B032L008] $\\int (\\lambda f(x) + \\mu g(x)) \\, dx = \\lambda F(x) + \\mu G(x) + C = \\lambda \\int f(x) dx + \\dots$\n[ocr:B032L009] 这儿 $C$ 是任意常数\n[ocr:B032L006] Prop (线性性质) 设 $F'=f, G'=g$ 在同一个区\n[ocr:B032L002] (8) $\\int \\sinh x \\, dx = \\cosh x + C$; $\\int \\cosh x \\, dx = \\sinh x + C$;\n[ocr:B032L003] ($\\cosh x = \\frac{e^x+e^{-x}}{2}$, $\\sinh x = \\frac{e^x-e^{-x}}{2}$)\n[ocr:B032L004] (9) $\\int \\frac{dx}{\\cosh^2 x} = \\tanh x + C$ ($\\tanh x = \\frac{\\sinh x}{\\cosh x}$)\n[ocr:B032L007] 成立. 任取常数 $\\lambda, \\mu \\in \\mathbb{R}$, 则 $I$ 上有",
+    "asr_text": "[asr:u1135] 然后 ds 呢变成 phi t 对吧？\n[asr:u1162] tan的sinx除以cos，dx，上面现在是负的，这是d的cos除以cos，哦，\n[asr:u1181] 这个 AI 在就是就是感觉就是感觉有的有的知识有的不知道是怎么看出来，今天完全不知道怎么看出来。\n[asr:u1182] 我我我我我觉得在这方面我不会出特别难的题，就大家只要把这些作业什么都做了应该还好。\n[asr:u1183] 对我不会出特别难的题目，因为因为现在你你要判断哪个能不能写，基础来更重要，对吧？\n[asr:u1184] 因为如果是机械的话，如如果是机械，它有一个算法的。",
+    "stats": {
+      "board_lines": 23,
+      "ocr_chars": 1683,
+      "asr_chars": 290
+    }
+  },
+  {
+    "question_id": "MA_1209_002",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-09",
+    "sec_indices": [
+      31
+    ],
+    "question_type": "integral",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "不定积分记 C 为任意常数"
+    ],
+    "verified_question": "求不定积分 \\int \\frac{x^4}{1+x^2}\\,dx（在 \\mathbb{R} 上）。",
+    "required_conditions": [
+      "x \\in \\mathbb{R}",
+      "任意常数 C"
+    ],
+    "reference_answer": "\\frac{1}{3}x^3 - x + \\arctan x + C",
+    "reference_steps": [
+      "多项式拆分：x^4 = (x^2+1)(x^2-1) + 1",
+      "逐项积分：\\int (x^2-1)\\,dx + \\int \\frac{1}{1+x^2}\\,dx = \\frac{x^3}{3} - x + \\arctan x + C"
+    ],
+    "verification_method": "differentiate",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B012L006",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "eg 1 求 $\\int \\frac{x^4}{1+x^2} dx$ (在 $\\mathbb{R}$ 上)."
+      },
+      {
+        "src": "ocr:B012L007",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "解：由 $x^4 = (x^2+1)(x^2-1)+1$ 知"
+      },
+      {
+        "src": "ocr:B012L008",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$\\int \\frac{x^4}{1+x^2} dx = \\int (x^2-1) dx + \\int \\frac{1}{1+x^2} dx$"
+      },
+      {
+        "src": "ocr:B012L009",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$= \\frac{1}{3} x^3 - x + \\arctan x + C$"
+      }
+    ],
+    "ocr_text": "[ocr:B012L006] eg 1 求 $\\int \\frac{x^4}{1+x^2} dx$ (在 $\\mathbb{R}$ 上).\n[ocr:B012L007] 解：由 $x^4 = (x^2+1)(x^2-1)+1$ 知\n[ocr:B012L008] $\\int \\frac{x^4}{1+x^2} dx = \\int (x^2-1) dx + \\int \\frac{1}{1+x^2} dx$\n[ocr:B012L009] $= \\frac{1}{3} x^3 - x + \\arctan x + C$",
+    "asr_text": "[asr:u0997] 所以呢，由 x 的四次方呢，其实可以写成什么？",
+    "stats": {
+      "board_lines": 4,
+      "ocr_chars": 257,
+      "asr_chars": 35
+    }
+  },
+  {
+    "question_id": "MA_1209_003",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-09",
+    "sec_indices": [
+      15,
+      16,
+      17
+    ],
+    "question_type": "curve_sketching",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "函数作图需分析定义域、奇偶性、单调性、凹凸性、极值、拐点及渐近线"
+    ],
+    "verified_question": "分析函数 y = e^{-x^2} 的单调性、极值、凹凸性、拐点及水平渐近线。",
+    "required_conditions": [
+      "定义域为 \\mathbb{R}",
+      "偶函数"
+    ],
+    "reference_answer": "极大值点 x=0 (y=1)；拐点 x=\\pm 1/\\sqrt{2}；水平渐近线 y=0 (x\\to\\pm\\infty)",
+    "reference_steps": [
+      "y' = -2xe^{-x^2}，在 (-\\infty,0) 增、(0,+\\infty) 减，x=0 极大值 1",
+      "y'' = (4x^2-2)e^{-x^2}，拐点 x=\\pm 1/\\sqrt{2}，(-1/\\sqrt{2},1/\\sqrt{2}) 上凸，外侧下凸"
+    ],
+    "verification_method": "symbolic_derivative",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B021L001",
+        "kind": "text",
+        "board": "boards/b01e01_s04.png",
+        "text": "eg1 作出 $y=e^{-x^2}$ 的草图"
+      },
+      {
+        "src": "figure:fig_0033",
+        "kind": "figure",
+        "board": "boards\\b01e01_s04.png",
+        "text": "板书：函数 $y=e^{-x^2}$ 的草图，包含坐标轴和曲线。"
+      },
+      {
+        "src": "ocr:B021L002",
+        "kind": "text",
+        "board": "boards/b01e01_s04.png",
+        "text": "解：此处只作简单说明"
+      },
+      {
+        "src": "ocr:B021L003",
+        "kind": "formula",
+        "board": "boards/b01e01_s04.png",
+        "text": "$f(x)=e^{-x^2}$"
+      },
+      {
+        "src": "ocr:B021L004",
+        "kind": "formula",
+        "board": "boards/b01e01_s04.png",
+        "text": "$f'(x)=e^{-x^2}(-2x)$"
+      },
+      {
+        "src": "ocr:B021L005",
+        "kind": "formula",
+        "board": "boards/b01e01_s04.png",
+        "text": "$f''(x)=e^{-x^2}\\cdot 4x^2+e^{-x^2}(-2)$"
+      },
+      {
+        "src": "ocr:B021L006",
+        "kind": "formula",
+        "board": "boards/b01e01_s04.png",
+        "text": "$=2e^{-x^2}(2x^2-1)$"
+      },
+      {
+        "src": "ocr:B021L007",
+        "kind": "formula",
+        "board": "boards/b01e01_s04.png",
+        "text": "$<0$, $\\square$"
+      },
+      {
+        "src": "ocr:B021L008",
+        "kind": "text",
+        "board": "boards/b01e01_s04.png",
+        "text": "$+\\infty)$ 上有 $f''>0$, 即 $f$"
+      },
+      {
+        "src": "ocr:B022L006",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "有 $f$ 在 $(-\\frac{1}{\\sqrt{2}}, \\frac{1}{\\sqrt{2}})$ 上有，$f''<0$，凸"
+      },
+      {
+        "src": "ocr:B022L007",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$f$ 在 $(-\\infty, -\\frac{1}{\\sqrt{2}})$ 和 $(\\frac{1}{\\sqrt{2}}, +\\infty)$ 上有 $f''>0$，即"
+      },
+      {
+        "src": "ocr:B030L003",
+        "kind": "formula",
+        "board": "boards/b02e00_s01.png",
+        "text": "$f(x)=e^{-x^2}$"
+      },
+      {
+        "src": "ocr:B030L006",
+        "kind": "formula",
+        "board": "boards/b02e00_s01.png",
+        "text": "$=2e^{-x^2}(2x^2-1)$"
+      },
+      {
+        "src": "ocr:B030L001",
+        "kind": "text",
+        "board": "boards/b02e00_s01.png",
+        "text": "eg1 作出 $y=e^{-x^2}$ 的草图"
+      },
+      {
+        "src": "figure:fig_0032",
+        "kind": "figure",
+        "board": "boards\\b02e00_s01.png",
+        "text": "板书：函数 $y=e^{-x^2}$ 的草图，含坐标轴与曲线。"
+      },
+      {
+        "src": "ocr:B030L004",
+        "kind": "formula",
+        "board": "boards/b02e00_s01.png",
+        "text": "$f'(x)=e^{-x^2}(-2x)$"
+      },
+      {
+        "src": "ocr:B030L005",
+        "kind": "formula",
+        "board": "boards/b02e00_s01.png",
+        "text": "$f''(x)=e^{-x^2}\\cdot 4x^2+e^{-x^2}(-2)$"
+      },
+      {
+        "src": "ocr:B030L002",
+        "kind": "text",
+        "board": "boards/b02e00_s01.png",
+        "text": "解：此处只作简单说明"
+      },
+      {
+        "src": "ocr:B030L007",
+        "kind": "text",
+        "board": "boards/b02e00_s01.png",
+        "text": "令 $f''(x)=0 \\Rightarrow x=\\pm\\frac{1}{\\sqrt{2}}$."
+      },
+      {
+        "src": "ocr:B030L008",
+        "kind": "text",
+        "board": "boards/b02e00_s01.png",
+        "text": "有 $f$ 在 $(-\\frac{1}{\\sqrt{2}}, \\frac{1}{\\sqrt{2}})$ 上有，$f''<0$，凹"
+      },
+      {
+        "src": "ocr:B030L009",
+        "kind": "text",
+        "board": "boards/b02e00_s01.png",
+        "text": "$f$ 在 $(-\\infty, -\\frac{1}{\\sqrt{2}})$ 和 $(\\frac{1}{\\sqrt{2}}, +\\infty)$ 上有 $f''>0$，即"
+      }
+    ],
+    "ocr_text": "[ocr:B021L001] eg1 作出 $y=e^{-x^2}$ 的草图\n[figure:fig_0033] 板书：函数 $y=e^{-x^2}$ 的草图，包含坐标轴和曲线。\n[ocr:B021L002] 解：此处只作简单说明\n[ocr:B021L003] $f(x)=e^{-x^2}$\n[ocr:B021L004] $f'(x)=e^{-x^2}(-2x)$\n[ocr:B021L005] $f''(x)=e^{-x^2}\\cdot 4x^2+e^{-x^2}(-2)$\n[ocr:B021L006] $=2e^{-x^2}(2x^2-1)$\n[ocr:B021L007] $<0$, $\\square$\n[ocr:B021L008] $+\\infty)$ 上有 $f''>0$, 即 $f$\n[ocr:B022L006] 有 $f$ 在 $(-\\frac{1}{\\sqrt{2}}, \\frac{1}{\\sqrt{2}})$ 上有，$f''<0$，凸\n[ocr:B022L007] $f$ 在 $(-\\infty, -\\frac{1}{\\sqrt{2}})$ 和 $(\\frac{1}{\\sqrt{2}}, +\\infty)$ 上有 $f''>0$，即\n[ocr:B030L003] $f(x)=e^{-x^2}$\n[ocr:B030L006] $=2e^{-x^2}(2x^2-1)$\n[ocr:B030L001] eg1 作出 $y=e^{-x^2}$ 的草图\n[figure:fig_0032] 板书：函数 $y=e^{-x^2}$ 的草图，含坐标轴与曲线。\n[ocr:B030L004] $f'(x)=e^{-x^2}(-2x)$\n[ocr:B030L005] $f''(x)=e^{-x^2}\\cdot 4x^2+e^{-x^2}(-2)$\n[ocr:B030L002] 解：此处只作简单说明\n[ocr:B030L007] 令 $f''(x)=0 \\Rightarrow x=\\pm\\frac{1}{\\sqrt{2}}$.\n[ocr:B030L008] 有 $f$ 在 $(-\\frac{1}{\\sqrt{2}}, \\frac{1}{\\sqrt{2}})$ 上有，$f''<0$，凹\n[ocr:B030L009] $f$ 在 $(-\\infty, -\\frac{1}{\\sqrt{2}})$ 和 $(\\frac{1}{\\sqrt{2}}, +\\infty)$ 上有 $f''>0$，即",
+    "asr_text": "[asr:u0432] 我这段只是简单说一下，呃，你你你想啊，这个函数呢，它定义域呢，肯定是在呃全空间，对吧？\n[asr:u0458] 就是说 f x 等于 e 的负 x 方对吧？\n[asr:u0463] 所以呢，这是 e 的负 x 方乘上二和二 x 方减一，对吧？\n[asr:u0464] 那么你让这个让 f 两撇 x 等于零。\n[asr:u0566] 一个不定积分 x 分之根号下 ax 方加 bx 加 c 的时候，我又得考虑 a 大 a 是否大于零，又得考虑 c 是否大于零，\n[asr:u0620] 继续啊。\n[asr:u0621] 现在开始，这个最后这个这最后一张。\n[asr:u0622] 其实不定积分呢，如呃就是求原函数啊，呃，而我们如果你已经知道了，这当然肯定知道了，这个求导，它其实就是求导运算的逆运算，对吧？\n[asr:u0623] 而且就是这一部分呢，其实完全是机械的，对吧？\n[asr:u0624] 完全是，呃。\n[asr:u0625] 就完全是算数的啊，或者说，嗯，甚至不需要任何别的更多的知识。\n[asr:u0626] 然后所有的运算法则呢，也都是以前这个呃导数的运算法则的体现，对吧？\n[asr:u0627] 其实大家想一想，比如说你怎么做除法，对吧？\n[asr:u0628] 呃，其实大家做除法的时候呢，本质上也也是不断的做乘法，对吧？\n[asr:u0629] 和在做加做减法，对吧？\n[asr:u0630] 所以大家想一想，你做如果你做除法是怎么做的，对吧？\n[asr:u0631] 所以所以这个不定不定积分呢，或者说求原函数也是这样，对吧？\n[asr:u0632] 呃，你你你不断的去试一下，对吧？\n[asr:u0633] 就是有些东西的它的原函数呢你也比较好求，你有你可以记住对吧？\n[asr:u0634] 有点像那个那个九九乘法表是吧？\n[asr:u0635] 然后呢，很多时候呢，你再利用一些算法对吧？\n[asr:u0636] 这些算法呢可能就体现在这什么呃以前导数的链式法则，或者说这个呃乘法法则之类的对吧？\n[asr:u0637] 然后这些呢就对应到这个什么换元积分对吧？\n[asr:u0483] 等于 x 减一的三次方除以 x 加一的平方。\n[asr:u0504] 应该是这样的，平方乘上负二对吧？\n[asr:u0507] 负二的。平方对吧？加差负二的三次方对吧？",
+    "stats": {
+      "board_lines": 21,
+      "ocr_chars": 1052,
+      "asr_chars": 1006
+    }
+  },
+  {
+    "question_id": "MA_1202_004",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-02",
+    "sec_indices": [
+      27,
+      28,
+      29
+    ],
+    "question_type": "proof_inequality",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "f 在开区间 I 上可微",
+      "凸函数的割线斜率单调性"
+    ],
+    "verified_question": "设 f 在区间 I 上可微，证明：若 f 在 I 上严格凸，则导函数 f' 在 I 上严格单调递增。",
+    "required_conditions": [
+      "f 在 I 上可微",
+      "对任意 x_1 < x_2，须引入固定中间点 x_* \\in (x_1, x_2) 保持严格不等号"
+    ],
+    "reference_answer": "对任意 x_1 < x_2，取固定 x_* \\in (x_1,x_2)，由割线斜率单调性得 f'(x_1) \\le \\frac{f(x_*)-f(x_1)}{x_*-x_1} < \\frac{f(x_2)-f(x_*)}{x_2-x_*} \\le f'(x_2)，故 f'(x_1) < f'(x_2)。",
+    "reference_steps": [
+      "不能直接对严格不等式取极限得到严格不等号（a_n < b_n 取极限只能得 \\le）",
+      "引入固定中间点 x_* \\in (x_1, x_2)，两段固定割线斜率之间存在严格不等号",
+      "两侧分别令端点趋于 x_1, x_2 取极限得 \\le，串联中间固定严格不等号即得 f'(x_1) < f'(x_2)"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Model took limit directly on strict inequality without fixed intermediate point x_*",
+    "earliest_error_stage": "REASONING",
+    "original_board": [
+      {
+        "src": "ocr:B015L001",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "Thm 设函数 $f(x)\\in C[a,b]$ 且在 $(a,b)$ 上可导，则"
+      },
+      {
+        "src": "ocr:B015L002",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "$f(x)$ 为凸函数 $\\iff$ $f'(x)$ 在 $(a,b)$ 上单调递增。"
+      },
+      {
+        "src": "ocr:B015L003",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "（严格）"
+      },
+      {
+        "src": "ocr:B015L004",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "Pf \"$\\Rightarrow$\"（必要性） $\\forall\\ x_1,x_2 \\in (a,b),\\ x_1<x_2$，要证 $f'(x_1)\\leq f'(x_2)$"
+      },
+      {
+        "src": "ocr:B015L005",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "取一个 $h>0$，s.t $\\ x_1-h,\\ x_2+h \\in (a,b)$，则由凸函数的等价条"
+      },
+      {
+        "src": "ocr:B015L006",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "件知"
+      },
+      {
+        "src": "ocr:B015L008",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "让 $h\\to 0$ 得"
+      },
+      {
+        "src": "ocr:B015L010",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "即 $f'(x)$ 在 $(a,b)$ 内单调递增"
+      },
+      {
+        "src": "ocr:B015L007",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\frac{f(x)-f(x-h)}{h} \\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1} \\leq \\frac{f(x+h)-f(x)}{h}$"
+      },
+      {
+        "src": "ocr:B015L009",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$f'(x_1) \\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1} \\leq f'(x_2)$"
+      },
+      {
+        "src": "figure:fig_0007",
+        "kind": "figure",
+        "board": "boards/b01e00_s02.png",
+        "text": "板书：手绘凸函数曲线，标注了 $x_1-h,x_1,x_2,x_2+h$ 各点"
+      },
+      {
+        "src": "ocr:B024L001",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_1$"
+      },
+      {
+        "src": "ocr:B024L002",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_2$"
+      },
+      {
+        "src": "figure:fig_0024",
+        "kind": "figure",
+        "board": "boards/b02e00_s07.png",
+        "text": "板书：手绘凸函数曲线，标有 $x_1,x_2,x_3$ 等点"
+      },
+      {
+        "src": "ocr:B024L003",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_1-h$"
+      },
+      {
+        "src": "ocr:B024L004",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_2+h$"
+      },
+      {
+        "src": "ocr:B024L005",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_3$"
+      },
+      {
+        "src": "ocr:B024L006",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_1$"
+      },
+      {
+        "src": "ocr:B024L007",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_2$"
+      },
+      {
+        "src": "ocr:B024L008",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$x_3$"
+      },
+      {
+        "src": "ocr:B024L010",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$\\leq (f(x_2)-f(x_1)) \\leq (1-t)(f(x_2)-f(x_1))$"
+      },
+      {
+        "src": "ocr:B024L012",
+        "kind": "formula",
+        "board": "boards/b02e00_s07.png",
+        "text": "$\\frac{f(x_1)-f(x_3)}{x_3-x_1} \\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1}$"
+      },
+      {
+        "src": "ocr:B024L013",
+        "kind": "text",
+        "board": "boards/b02e00_s07.png",
+        "text": "$\\Leftarrow$ 充分"
+      },
+      {
+        "src": "ocr:B024L014",
+        "kind": "text",
+        "board": "boards/b02e00_s07.png",
+        "text": "而证明"
+      },
+      {
+        "src": "ocr:B025L002",
+        "kind": "text",
+        "board": "boards/b02e00_s08.png",
+        "text": "$f'(x)$ 单调不减 $\\iff$ $f(x)$ 在 $(a,b)$ 上单调递增"
+      },
+      {
+        "src": "ocr:B025L003",
+        "kind": "text",
+        "board": "boards/b02e00_s08.png",
+        "text": "（严格）"
+      },
+      {
+        "src": "ocr:B025L004",
+        "kind": "text",
+        "board": "boards/b02e00_s08.png",
+        "text": "（必要性）$\\forall\\ x_1,x_2\\in(a,b)$，"
+      }
+    ],
+    "ocr_text": "[ocr:B015L001] Thm 设函数 $f(x)\\in C[a,b]$ 且在 $(a,b)$ 上可导，则\n[ocr:B015L002] $f(x)$ 为凸函数 $\\iff$ $f'(x)$ 在 $(a,b)$ 上单调递增。\n[ocr:B015L003] （严格）\n[ocr:B015L004] Pf \"$\\Rightarrow$\"（必要性） $\\forall\\ x_1,x_2 \\in (a,b),\\ x_1<x_2$，要证 $f'(x_1)\\leq f'(x_2)$\n[ocr:B015L005] 取一个 $h>0$，s.t $\\ x_1-h,\\ x_2+h \\in (a,b)$，则由凸函数的等价条\n[ocr:B015L006] 件知\n[ocr:B015L008] 让 $h\\to 0$ 得\n[ocr:B015L010] 即 $f'(x)$ 在 $(a,b)$ 内单调递增\n[ocr:B015L007] $\\frac{f(x)-f(x-h)}{h} \\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1} \\leq \\frac{f(x+h)-f(x)}{h}$\n[ocr:B015L009] $f'(x_1) \\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1} \\leq f'(x_2)$\n[figure:fig_0007] 板书：手绘凸函数曲线，标注了 $x_1-h,x_1,x_2,x_2+h$ 各点\n[ocr:B024L001] $x_1$\n[ocr:B024L002] $x_2$\n[figure:fig_0024] 板书：手绘凸函数曲线，标有 $x_1,x_2,x_3$ 等点\n[ocr:B024L003] $x_1-h$\n[ocr:B024L004] $x_2+h$\n[ocr:B024L005] $x_3$\n[ocr:B024L006] $x_1$\n[ocr:B024L007] $x_2$\n[ocr:B024L008] $x_3$\n[ocr:B024L010] $\\leq (f(x_2)-f(x_1)) \\leq (1-t)(f(x_2)-f(x_1))$\n[ocr:B024L012] $\\frac{f(x_1)-f(x_3)}{x_3-x_1} \\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1}$\n[ocr:B024L013] $\\Leftarrow$ 充分\n[ocr:B024L014] 而证明\n[ocr:B025L002] $f'(x)$ 单调不减 $\\iff$ $f(x)$ 在 $(a,b)$ 上单调递增\n[ocr:B025L003] （严格）\n[ocr:B025L004] （必要性）$\\forall\\ x_1,x_2\\in(a,b)$，",
+    "asr_text": "[asr:u1059] 我可能要再插到这，重新画个图吧。\n[asr:u1060] 严格性我就画个辅助图就不写了，大家补充一下。\n[asr:u1061] 假设现在是。\n[asr:u1063] 这地方呢？\n[asr:u1065] 这是 x2 加 h，那如果你按照刚刚这么来做的话，你可能并不能得到严格小于对吧？\n[asr:u1066] 所以你需要在这中间呢再找一点 x 上，你需要再找一 x 上啊，那么你这时候再依次的比较对吧？\n[asr:u1067] 这个呢，这个的割线是小于这个的割线对吧？\n[asr:u1068] 这个的割线呢是小于这个的割线，这个割线呢是小于这个割线。\n[asr:u1069] 然后这个地方呢是有严格小于号的，OK，然后这面呢再取极限，这面再取极限，OK，大家可以补充一下，我下一个再说吧，这个严格的严格的凸函数的情况啊，OK。\n[asr:u1070] 如果有有的部分大家我没有讲到的话，大家可以稍微看一下啊。\n[asr:u1071] 就比如说那个渐近线是吧？\n[asr:u1072] 渐近线我。\n[asr:u1062] x1，这时候是x2，对吧？\n[asr:u1064] x一减h对吧？\n[asr:u1073] 对，这个函数是凸函数。\n[asr:u1074] 我们二级，二级导呃，这我不知道呢。\n[asr:u1075] 一个特动的。",
+    "stats": {
+      "board_lines": 27,
+      "ocr_chars": 1167,
+      "asr_chars": 577
+    }
+  },
+  {
+    "question_id": "MA_1202_005",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-02",
+    "sec_indices": [
+      25,
+      26
+    ],
+    "question_type": "proof_boundary",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "凸函数的割线不等式定义"
+    ],
+    "verified_question": "陈述凸函数与导函数单调性的等价定理，并按课堂实际进度证明必要性（充分性留作下节）。",
+    "required_conditions": [
+      "区分本节已证方向（必要性）与未讲方向（充分性）",
+      "不得伪造未讲证明或谎称双向均已证毕"
+    ],
+    "reference_answer": "定理：可微函数 f 为凸函数 \\iff f' 单调递增。本节仅证必要性（f 凸 \\implies f' 单调递增），充分性留待下节。",
+    "reference_steps": [
+      "明确写出等价命题",
+      "仅完成必要性证明，并在结尾如实标注充分性本节未证"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Audit false-positive or model over-claiming sufficiency proved when teacher deferred it",
+    "earliest_error_stage": "AUDIT",
+    "original_board": [
+      {
+        "src": "ocr:B023L001",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "Thm 设函数 $f(x)\\in C[a,b]$ 且在 $(a,b)$ 上可导，则"
+      },
+      {
+        "src": "ocr:B023L002",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "$f(x)$为凸函数 $\\iff$ $f'(x)$在$(a,b)$上单调递增."
+      },
+      {
+        "src": "ocr:B023L003",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "（严格） （严格）"
+      },
+      {
+        "src": "ocr:B023L004",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "Pf \"$\\implies$\"（必要性） $\\forall\\ x_1,x_2\\in(a,b),\\ x_1<x_2$，要证$f'(x_1)\\leq f'(x_2)$"
+      },
+      {
+        "src": "ocr:B023L005",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "取一个$h>0$，s.t $\\ x_1-h,\\ x_2+h\\in(a,b)$ 则由凸函数的等价条"
+      },
+      {
+        "src": "ocr:B023L006",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "件知"
+      },
+      {
+        "src": "ocr:B023L007",
+        "kind": "formula",
+        "board": "boards/b02e01_s00.png",
+        "text": "$\\frac{f(x)-f(x-h)}{h}\\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1}\\leq \\frac{f(x_2+h)-f(x_2)}{h}$"
+      },
+      {
+        "src": "ocr:B023L008",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "让$h\\to 0$ 得"
+      },
+      {
+        "src": "ocr:B023L009",
+        "kind": "formula",
+        "board": "boards/b02e01_s00.png",
+        "text": "$f'(x_1)\\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1}\\leq f'(x_2)$"
+      },
+      {
+        "src": "ocr:B023L010",
+        "kind": "text",
+        "board": "boards/b02e01_s00.png",
+        "text": "即 $f'(x)$在$(a$"
+      }
+    ],
+    "ocr_text": "[ocr:B023L001] Thm 设函数 $f(x)\\in C[a,b]$ 且在 $(a,b)$ 上可导，则\n[ocr:B023L002] $f(x)$为凸函数 $\\iff$ $f'(x)$在$(a,b)$上单调递增.\n[ocr:B023L003] （严格） （严格）\n[ocr:B023L004] Pf \"$\\implies$\"（必要性） $\\forall\\ x_1,x_2\\in(a,b),\\ x_1<x_2$，要证$f'(x_1)\\leq f'(x_2)$\n[ocr:B023L005] 取一个$h>0$，s.t $\\ x_1-h,\\ x_2+h\\in(a,b)$ 则由凸函数的等价条\n[ocr:B023L006] 件知\n[ocr:B023L007] $\\frac{f(x)-f(x-h)}{h}\\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1}\\leq \\frac{f(x_2+h)-f(x_2)}{h}$\n[ocr:B023L008] 让$h\\to 0$ 得\n[ocr:B023L009] $f'(x_1)\\leq \\frac{f(x_2)-f(x_1)}{x_2-x_1}\\leq f'(x_2)$\n[ocr:B023L010] 即 $f'(x)$在$(a$",
+    "asr_text": "[asr:u1007] 函数呢在 a b 上是连续的，且呢，你在 k 区间上可导。\n[asr:u1008] 是凸函数。\n[asr:u1009] 总小于吗？f 一撇 x 在 a b 上单调。\n[asr:u1012] 那如果加上严格，对吧？\n[asr:u1013] 如果这地方呢，加上严格啊，大家看好。\n[asr:u1014] 如果是严格凸函数，对吧？\n[asr:u1025] 我们来证明这个，先证明必要性啊。\n[asr:u1030] h1处的导函数呢小于h2处的导函数，小于等于啊。\n[asr:u1042] 知啊， f x 一减去 f x 一减 h 除以 h，这个呢对应了这里这个割线，\n[asr:u1046] 同样你从 x2 出发，你先往右做，先往左做一个割线，那么它的斜率呢是小于等于它先往呃往右做一个割线，是吧？\n[asr:u1052] 左边得到的是在 x 一 处的导，那所以这时候是小于等于 f x 二。\n[asr:u1053] 然后右面呢，你让 h 趋向于零，那得到的是在 x2 处的导数，对吧？\n[asr:u1054] 呃，这 h2，因为有可导，要随着指数。\n[asr:u1055] e f x。\n[asr:u1056] 这第一部分是吧？\n[asr:u1057] 还有一个严格性是吧？\n[asr:u1058] 那严格性呢？\n[asr:u1050] 则",
+    "stats": {
+      "board_lines": 10,
+      "ocr_chars": 546,
+      "asr_chars": 580
+    }
+  },
+  {
+    "question_id": "MA_1202_006",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-02",
+    "sec_indices": [
+      18,
+      19
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "f 在 x_0 处二阶可导"
+    ],
+    "verified_question": "设 f'(x_0)=0 且 f''(x_0) 存在。若 f''(x_0)>0，证明 x_0 为严格极小值点；并说明 f''(x_0)=0 时无法判定（反例 x^3, x^4, -x^4）。",
+    "required_conditions": [
+      "f'(x_0)=0",
+      "f''(x_0) 存在且非零"
+    ],
+    "reference_answer": "由保号性，f''(x_0)>0 时存在去心邻域使 f'(x) 左负右正，故 x_0 为严格极小值点；f''(x_0)=0 时不确定。",
+    "reference_steps": [
+      "利用二阶导数定义 \\lim_{x\\to x_0} \\frac{f'(x)-f'(x_0)}{x-x_0} = f''(x_0) > 0",
+      "由局部保号性得左负右正，推出严格极小值"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B010L001",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "Def 设函数在区间$I$上有定义，若$\\forall x_1,x_2\\in I$，"
+      },
+      {
+        "src": "ocr:B010L002",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "$\\forall t\\in(0,1)$，有 $f(tx_1+(1-t)x_2)\\leq t f(x_1)+(1-t)f(x_2)$"
+      },
+      {
+        "src": "ocr:B010L003",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "则称$f(x)$为$I$上的凸函数"
+      }
+    ],
+    "ocr_text": "[ocr:B010L001] Def 设函数在区间$I$上有定义，若$\\forall x_1,x_2\\in I$，\n[ocr:B010L002] $\\forall t\\in(0,1)$，有 $f(tx_1+(1-t)x_2)\\leq t f(x_1)+(1-t)f(x_2)$\n[ocr:B010L003] 则称$f(x)$为$I$上的凸函数",
+    "asr_text": "[asr:u0833] 区间，这个你就，你可以是开闭都可以的区间 I 内。\n[asr:u0835] 对于任意的 x 一 x 二属于 R。\n[asr:u0841] t x 一加上一减 t x 二小于等于 t f x 一加上一减 t f x 二。\n[asr:u0887] 是。",
+    "stats": {
+      "board_lines": 3,
+      "ocr_chars": 171,
+      "asr_chars": 136
+    }
+  },
+  {
+    "question_id": "MA_1207_007",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-07",
+    "sec_indices": [
+      17,
+      18,
+      19
+    ],
+    "question_type": "proof_inequality",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "a_1,\\dots,a_n > 0",
+      "Jensen 不等式 / 凸函数性质"
+    ],
+    "verified_question": "设 a_1,\\dots,a_n > 0，定义幂平均函数 M_p = (\\frac{1}{n}\\sum_{i=1}^n a_i^p)^{1/p} (p\\neq 0)，证明 M_p 关于 p 单调递增（特别当 0<p<q 时 M_p \\le M_q）。",
+    "required_conditions": [
+      "a_i > 0",
+      "p \\neq 0（p=0 时极限为几何平均）",
+      "等号成立当且仅当 a_1=\\dots=a_n"
+    ],
+    "reference_answer": "令 \\varphi(t)=t^{q/p} (q/p>1) 为凸函数，由 Jensen 不等式得 (\\frac{1}{n}\\sum a_i^p)^{q/p} \\le \\frac{1}{n}\\sum a_i^q，两边开 q 次方即得 M_p \\le M_q；负指数可取倒数或对数求导。",
+    "reference_steps": [
+      "明确正数前提 a_i > 0 与指数范围",
+      "区分 p,q 同号与异号（或取对数对 p 求导验证单调性）",
+      "给出等号成立的充要条件 a_1=\\dots=a_n"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Missing sign/domain conditions on p, q or a_i > 0 in power mean monotonicity",
+    "earliest_error_stage": "REASONING",
+    "original_board": [
+      {
+        "src": "ocr:B013L010",
+        "kind": "text",
+        "board": "boards/b00e00_s03.png",
+        "text": "而又由 $f(x)>0$ 知 $f'(x)>0$，$\\forall x\\neq 0$"
+      },
+      {
+        "src": "ocr:B013L001",
+        "kind": "text",
+        "board": "boards/b00e00_s03.png",
+        "text": "$P_5\\cdot$ 考虑"
+      },
+      {
+        "src": "ocr:B013L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s03.png",
+        "text": "$\\lim\\limits_{x \\to 0} \\lg\\left[ \\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right)^{\\frac{1}{x}} \\right] = \\lim\\limits_{x \\to 0} \\frac{\\lg\\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right)}{x}$"
+      },
+      {
+        "src": "ocr:B013L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s03.png",
+        "text": "L'Hopital $\\lim\\limits_{x \\to 0} \\frac{\\frac{a_1^x \\lg a_1 + \\cdots + a_n^x \\lg a_n}{n}}{\\frac{a_1^x + \\cdots + a_n^x}{n}} = \\lim\\limits_{x \\to 0} \\frac{a_1^x \\lg a_1 + \\cdots + a_n^x \\lg a_n}{a_1^x + \\cdots + a_n^x} = \\frac{1}{n} \\lg(a_1 \\ a_n)$"
+      },
+      {
+        "src": "ocr:B013L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s03.png",
+        "text": "$= \\lg \\sqrt[n]{a_1 \\cdots a_n}$"
+      },
+      {
+        "src": "ocr:B013L005",
+        "kind": "text",
+        "board": "boards/b00e00_s03.png",
+        "text": "于是有 $\\lim\\limits_{x\\to 0} f(x) = f(0)$，即 $f$ 在 $0$ 处连续"
+      },
+      {
+        "src": "ocr:B013L006",
+        "kind": "text",
+        "board": "boards/b00e00_s03.png",
+        "text": "于是 $f\\in C(-\\infty,+\\infty)$"
+      },
+      {
+        "src": "ocr:B013L007",
+        "kind": "text",
+        "board": "boards/b00e00_s03.png",
+        "text": "当 $x \\neq 0$ 时，对 $\\lg f(x)$ 求导 得"
+      },
+      {
+        "src": "ocr:B013L008",
+        "kind": "formula",
+        "board": "boards/b00e00_s03.png",
+        "text": "$(\\lg f(x))' = \\frac{f'(x)}{f(x)} = \\left( \\frac{1}{x} \\lg\\left[ \\frac{a_1^x + \\cdots + a_n^x}{n} \\right] \\right)'$"
+      },
+      {
+        "src": "ocr:B013L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s03.png",
+        "text": "$= \\frac{1}{x^2} \\left\\{ x \\cdot \\frac{a_1^x \\lg a_1 + \\cdots + a_n^x \\lg a_n}{a_1^x + \\cdots + a_n^x} - \\lg\\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right) \\right\\} > 0$"
+      },
+      {
+        "src": "ocr:B013L011",
+        "kind": "text",
+        "board": "boards/b00e00_s03.png",
+        "text": "于是 $f(x)$ 在 $(-\\infty,+\\infty)$ 严格 $\\nearrow$ （注：此处为单调递增符号）"
+      },
+      {
+        "src": "ocr:B027L001",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "原不等式等价于"
+      },
+      {
+        "src": "ocr:B027L003",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "对 $f(u)=u\\lg u$ 在点 $a_1^x,\\cdots,a_n^x$ 处，$t_i=\\frac{1}{n}$ 用 Jensen 不等式有"
+      },
+      {
+        "src": "ocr:B027L004",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$f( \\frac{a_1^x + \\cdots + a_n^x}{n} ) \\leq \\frac{1}{n}[ f(a_1^x) + \\cdots + f(a_n^x) ]$，即所要证的不等式。"
+      },
+      {
+        "src": "ocr:B027L006",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "证明 $f(x)=\\begin{cases}[ \\frac{a_1^x + \\cdots + a_n^x}{n} ]^{\\frac{1}{x}}, & x \\neq 0 \\\\ \\sqrt[n]{a_1 a_2 \\cdots a_n}, & x=0\\end{cases}$"
+      },
+      {
+        "src": "ocr:B027L002",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\frac{a_1^x \\lg a_1^x + \\cdots + a_n^x \\lg a_n^x}{n} - \\frac{a_1^x + \\cdots + a_n^x}{n} \\lg\\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right) > 0$"
+      },
+      {
+        "src": "ocr:B027L007",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "是 $(-\\infty,+\\infty)$ 上的严格单调递增函数。"
+      },
+      {
+        "src": "ocr:B028L005",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "注：一般地，对于两组数 $(a_1,\\cdots,a_n) \\in \\mathbb{R}^n$"
+      },
+      {
+        "src": "ocr:B028L001",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "eg 4: 设 $a_i>0$, $b_i>0$ $(i=1,2,\\cdots,n)$。证明 Hölder"
+      },
+      {
+        "src": "ocr:B028L002",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "不等式： $\\sum_{i=1}^n a_i b_i \\leq ( \\sum_{i=1}^n a_i^p )^{\\frac{1}{p}} ( \\sum_{i=1}^n b_i^q )^{\\frac{1}{q}}$"
+      },
+      {
+        "src": "ocr:B028L003",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "其中 $0<p,q<+\\infty$ $\\frac{1}{p}+\\frac{1}{q}=1$."
+      },
+      {
+        "src": "ocr:B028L006",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "$(b_1,\\cdots,b_n) \\in \\mathbb{R}^n$，有"
+      },
+      {
+        "src": "ocr:B028L008",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "这里 $\\frac{1}{p}+\\frac{1}{q}=1$, $p,q>0$."
+      },
+      {
+        "src": "ocr:B028L004",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "（特别地：当 $p=q=2$ 时，此不等式也称为 Cauchy-Schwarz 不等式）"
+      },
+      {
+        "src": "ocr:B028L007",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\left| \\sum_{i=1}^n a_i b_i \\right| \\leq \\left( \\sum_{i=1}^n |a_i|^p \\right)^{\\frac{1}{p}} \\left( \\sum_{i=1}^n |b_i|^q \\right)^{\\frac{1}{q}}$,"
+      }
+    ],
+    "ocr_text": "[ocr:B013L010] 而又由 $f(x)>0$ 知 $f'(x)>0$，$\\forall x\\neq 0$\n[ocr:B013L001] $P_5\\cdot$ 考虑\n[ocr:B013L002] $\\lim\\limits_{x \\to 0} \\lg\\left[ \\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right)^{\\frac{1}{x}} \\right] = \\lim\\limits_{x \\to 0} \\frac{\\lg\\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right)}{x}$\n[ocr:B013L003] L'Hopital $\\lim\\limits_{x \\to 0} \\frac{\\frac{a_1^x \\lg a_1 + \\cdots + a_n^x \\lg a_n}{n}}{\\frac{a_1^x + \\cdots + a_n^x}{n}} = \\lim\\limits_{x \\to 0} \\frac{a_1^x \\lg a_1 + \\cdots + a_n^x \\lg a_n}{a_1^x + \\cdots + a_n^x} = \\frac{1}{n} \\lg(a_1 \\ a_n)$\n[ocr:B013L004] $= \\lg \\sqrt[n]{a_1 \\cdots a_n}$\n[ocr:B013L005] 于是有 $\\lim\\limits_{x\\to 0} f(x) = f(0)$，即 $f$ 在 $0$ 处连续\n[ocr:B013L006] 于是 $f\\in C(-\\infty,+\\infty)$\n[ocr:B013L007] 当 $x \\neq 0$ 时，对 $\\lg f(x)$ 求导 得\n[ocr:B013L008] $(\\lg f(x))' = \\frac{f'(x)}{f(x)} = \\left( \\frac{1}{x} \\lg\\left[ \\frac{a_1^x + \\cdots + a_n^x}{n} \\right] \\right)'$\n[ocr:B013L009] $= \\frac{1}{x^2} \\left\\{ x \\cdot \\frac{a_1^x \\lg a_1 + \\cdots + a_n^x \\lg a_n}{a_1^x + \\cdots + a_n^x} - \\lg\\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right) \\right\\} > 0$\n[ocr:B013L011] 于是 $f(x)$ 在 $(-\\infty,+\\infty)$ 严格 $\\nearrow$ （注：此处为单调递增符号）\n[ocr:B027L001] 原不等式等价于\n[ocr:B027L003] 对 $f(u)=u\\lg u$ 在点 $a_1^x,\\cdots,a_n^x$ 处，$t_i=\\frac{1}{n}$ 用 Jensen 不等式有\n[ocr:B027L004] $f( \\frac{a_1^x + \\cdots + a_n^x}{n} ) \\leq \\frac{1}{n}[ f(a_1^x) + \\cdots + f(a_n^x) ]$，即所要证的不等式。\n[ocr:B027L006] 证明 $f(x)=\\begin{cases}[ \\frac{a_1^x + \\cdots + a_n^x}{n} ]^{\\frac{1}{x}}, & x \\neq 0 \\\\ \\sqrt[n]{a_1 a_2 \\cdots a_n}, & x=0\\end{cases}$\n[ocr:B027L002] $\\frac{a_1^x \\lg a_1^x + \\cdots + a_n^x \\lg a_n^x}{n} - \\frac{a_1^x + \\cdots + a_n^x}{n} \\lg\\left( \\frac{a_1^x + \\cdots + a_n^x}{n} \\right) > 0$\n[ocr:B027L007] 是 $(-\\infty,+\\infty)$ 上的严格单调递增函数。\n[ocr:B028L005] 注：一般地，对于两组数 $(a_1,\\cdots,a_n) \\in \\mathbb{R}^n$\n[ocr:B028L001] eg 4: 设 $a_i>0$, $b_i>0$ $(i=1,2,\\cdots,n)$。证明 Hölder\n[ocr:B028L002] 不等式： $\\sum_{i=1}^n a_i b_i \\leq ( \\sum_{i=1}^n a_i^p )^{\\frac{1}{p}} ( \\sum_{i=1}^n b_i^q )^{\\frac{1}{q}}$\n[ocr:B028L003] 其中 $0<p,q<+\\infty$ $\\frac{1}{p}+\\frac{1}{q}=1$.\n[ocr:B028L006] $(b_1,\\cdots,b_n) \\in \\mathbb{R}^n$，有\n[ocr:B028L008] 这里 $\\frac{1}{p}+\\frac{1}{q}=1$, $p,q>0$.\n[ocr:B028L004] （特别地：当 $p=q=2$ 时，此不等式也称为 Cauchy-Schwarz 不等式）\n[ocr:B028L007] $\\left| \\sum_{i=1}^n a_i b_i \\right| \\leq \\left( \\sum_{i=1}^n |a_i|^p \\right)^{\\frac{1}{p}} \\left( \\sum_{i=1}^n |b_i|^q \\right)^{\\frac{1}{q}}$,",
+    "asr_text": "[asr:u0654] 呃，然后这个不等式呢？\n[asr:u0655] 就是大家如果看最近这些 AI 解决的问题啊，很多时候在于神奇的使用这这种事。\n[asr:u0656] 那其实我们以前的很多工作也在于神奇的使用这个，很多时候啊重要的一个步骤啊来自于下面的这种事，就这样很频繁。\n[asr:u0657] 特殊情况呢，就是这个柯西不等式，柯西不等式。\n[asr:u0658] 然后我们现在是第四个。\n[asr:u0659] 上面这个例子呢，你有别的证明啊，就是说你也有别的证明，但是只是这里好像给一个证明就可以了。\n[asr:u0660] 我是说这个证明呀，可能也不是不一定就是最好的。\n[asr:u0661] 是是 ar 呀。\n[asr:u0662] 就是我有两组数啊，我有两组数。\n[asr:u0663] 正数对吧？两组正数，那如果取零的话，也也也可以啊。\n[asr:u0664] 这其实你可以，你可以稍微变一下形，得到更一般形式。\n[asr:u0665] 那我们证明的时候呢，假做一些假设。\n[asr:u0666] 證明。\n[asr:u0667] 证明 hold。\n[asr:u0668] 怎么说呢？\n[asr:u0669] b i 呢？\n[asr:u0670] 我可以做内积啊，对这个，我这个 n 个数嘛，有一个数组嘛，你可以对应的相乘，对吧？然后呢，你把它再求和求一下，对吧？\n[asr:u0671] 那么它这个这个其实它内积啊，它内积呢小于等于这个东西。\n[asr:u0672] 一到 ai 的 p 次，就是它 p 次，然后呢再开 p 次方， OK，然后再乘上什么呢？\n[asr:u0673] j 等于，啊，这个也是 i 吧，i 等于一到 n，bi 的 q 次，你求和之后呢再开 q 次方。\n[asr:u0674] 这叫 hold 是吧？\n[asr:u0675] 这叫 hold。\n...（中略）...\n[asr:u0789] 分母上这个呢，我们把它乘过去啊，我们把它乘过去这一项，把它乘过去跟它放到一起，对吧？跟它放到一起，那么这时候是什么呢？\n[asr:u0791] 这时候是 1 减 q 分之 1，对吧？\n[asr:u0792] 好，这地方呢消掉了，对吧？\n[asr:u0794] eixq，q分之一，对吧？\n[asr:u0795] 啊，一减去q分之一呢，这地方不是别的，对吧？\n[asr:u0796] 这是p分之一。\n[asr:u0797] 差的多，对吧？\n[asr:u0798] 其实并不是很复杂，对吧？\n[asr:u0799] 但这个凑的感觉有点古怪，是吧？\n[asr:u0800] 做的有点古怪。\n[asr:u0801] 哎，我们可以，我看看是能不能稍微简化一下啊？\n[asr:u0802] 简化一下是不是能写能写的好看一点啊？\n[asr:u0803] 这这已经证出来了，行。\n[asr:u0804] 来看一下能不能简化一下。\n[asr:u0805] 就是我们要证明这个东西，对吧？\n[asr:u0806] 我们是要证明它。\n[asr:u0807] 我们可以设，比如说设，设。\n[asr:u0808] 是的呢，比如说这是 a 的 p 函数。\n[asr:u0809] 比如说我这地方 a 呢，可以可以这样，嗯。\n[asr:u0810] 你当年可以不这么挤的。\n[asr:u0811] 可以去。\n[asr:u0812] 所以记 a 呢等于 a1 到 an 的，然后呢 a 的 p 次幂啊，当然你也可以不这么记的，等于它。",
+    "stats": {
+      "board_lines": 25,
+      "ocr_chars": 2384,
+      "asr_chars": 1471
+    }
+  },
+  {
+    "question_id": "MA_1207_008",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-12-07",
+    "sec_indices": [
+      2,
+      3
+    ],
+    "question_type": "proof_inequality",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "Lagrange 微分中值定理"
+    ],
+    "verified_question": "利用 Lagrange 中值定理推导区间上割线斜率单调性与凸性的关系。",
+    "required_conditions": [
+      "x_1 < x_2 < x_3",
+      "f 在闭区间连续、开区间可微"
+    ],
+    "reference_answer": "存在 \\xi_1\\in(x_1,x_2), \\xi_2\\in(x_2,x_3) 使两端割线斜率分别为 f'(\\xi_1), f'(\\xi_2)，结合导数单调性完成不等式推导。",
+    "reference_steps": [
+      "分别在 [x_1,x_2] 与 [x_2,x_3] 上应用 Lagrange 中值定理",
+      "由 \\xi_1 < x_2 < \\xi_2 与 f' 单调性建立斜率不等式"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Missing open/closed interval hypotheses of Lagrange MVT",
+    "earliest_error_stage": "WRITING",
+    "original_board": [
+      {
+        "src": "ocr:B023L001",
+        "kind": "text",
+        "board": "boards/b01e01_s01.png",
+        "text": "由 Lagrange 微分中值定理知，$\\exists \\xi_1 \\in (x_1, x_3)$，"
+      },
+      {
+        "src": "figure:fig_0001",
+        "kind": "figure",
+        "board": "boards/b01e01_s01.png",
+        "text": "板书：手绘坐标系中两条曲线及割线，标注 $x_1,x_3,x_2$ 等"
+      },
+      {
+        "src": "ocr:B023L002",
+        "kind": "formula",
+        "board": "boards/b01e01_s01.png",
+        "text": "$\\xi_2 \\in (x_3, x_2)$，s.t."
+      },
+      {
+        "src": "ocr:B023L003",
+        "kind": "text",
+        "board": "boards/b01e01_s01.png",
+        "text": "左面 $= \\frac{f(x_3)-f(x_1)}{x_3-x_1} = f'(\\xi_1)$"
+      },
+      {
+        "src": "ocr:B023L004",
+        "kind": "text",
+        "board": "boards/b01e01_s01.png",
+        "text": "右面 $= \\frac{f(x_2)-f(x_3)}{x_2-x_3} = f'(\\xi_2)$"
+      },
+      {
+        "src": "ocr:B023L005",
+        "kind": "text",
+        "board": "boards/b01e01_s01.png",
+        "text": "由 $f'(\\xi_1) \\leq f'(\\xi_2)$（严格单调时取“$<$”）"
+      },
+      {
+        "src": "ocr:B023L006",
+        "kind": "text",
+        "board": "boards/b01e01_s01.png",
+        "text": "知 $(*)$ 式成立（严格单调时取“$<$”）"
+      },
+      {
+        "src": "ocr:B023L007",
+        "kind": "text",
+        "board": "boards/b01e01_s01.png",
+        "text": "注：设 $f \\in C([a,b])$ 且 $f'$ 在 $(a,b)$ 上存在，则 $f$"
+      },
+      {
+        "src": "ocr:B023L008",
+        "kind": "text",
+        "board": "boards/b01e01_s01.png",
+        "text": "故蕴含 $f'$ 单调递增且在 $(a,b)$ 上连续"
+      },
+      {
+        "src": "ocr:B002L003",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "(1) 函数的凸性"
+      },
+      {
+        "src": "ocr:B002L001",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "Lecture 23"
+      },
+      {
+        "src": "ocr:B002L004",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "Thm 设函数 $f(x)\\in C([a,b])$，且在 $(a,b)$ 上可导。"
+      },
+      {
+        "src": "ocr:B002L005",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "则 $f(x)$ 为凸函数 $\\iff f'(x)$ 在 $(a,b)$ 上单调递增"
+      },
+      {
+        "src": "ocr:B002L007",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "Pf. \"$\\Longrightarrow$\" $\\forall\\ x_1,x_2\\in(a,b),\\ x_1<x_2$，要证 $f'(x_1)\\leq f'(x_2)$"
+      },
+      {
+        "src": "ocr:B002L008",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "令 $h>0$，$s.t.\\ x_1-h,x_2+h\\in(a,b)$"
+      },
+      {
+        "src": "ocr:B002L009",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "由凸函数的等价刻画有"
+      },
+      {
+        "src": "figure:fig_0016",
+        "kind": "figure",
+        "board": "boards/b00e00_s00.png",
+        "text": "板书：手绘坐标系中一条凸曲线，标有 $P,Q,R,S$ 及 $x$ 轴各点"
+      },
+      {
+        "src": "ocr:B002L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\frac{f(x_1)-f(x_1-h)}{h}\\leq\\frac{f(x_2)-f(x_1)}{x_2-x_1}$"
+      },
+      {
+        "src": "ocr:B002L011",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\leq\\frac{f(x_2+h)-f(x_2)}{h}$"
+      },
+      {
+        "src": "ocr:B002L006",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "而 $f(x)$ 为严格凸函数 $\\iff f'(x)$ 在 $(a,b)$ 上严格单调递增"
+      },
+      {
+        "src": "ocr:B002L002",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "导数的应用"
+      }
+    ],
+    "ocr_text": "[ocr:B023L001] 由 Lagrange 微分中值定理知，$\\exists \\xi_1 \\in (x_1, x_3)$，\n[figure:fig_0001] 板书：手绘坐标系中两条曲线及割线，标注 $x_1,x_3,x_2$ 等\n[ocr:B023L002] $\\xi_2 \\in (x_3, x_2)$，s.t.\n[ocr:B023L003] 左面 $= \\frac{f(x_3)-f(x_1)}{x_3-x_1} = f'(\\xi_1)$\n[ocr:B023L004] 右面 $= \\frac{f(x_2)-f(x_3)}{x_2-x_3} = f'(\\xi_2)$\n[ocr:B023L005] 由 $f'(\\xi_1) \\leq f'(\\xi_2)$（严格单调时取“$<$”）\n[ocr:B023L006] 知 $(*)$ 式成立（严格单调时取“$<$”）\n[ocr:B023L007] 注：设 $f \\in C([a,b])$ 且 $f'$ 在 $(a,b)$ 上存在，则 $f$\n[ocr:B023L008] 故蕴含 $f'$ 单调递增且在 $(a,b)$ 上连续\n[ocr:B002L003] (1) 函数的凸性\n[ocr:B002L001] Lecture 23\n[ocr:B002L004] Thm 设函数 $f(x)\\in C([a,b])$，且在 $(a,b)$ 上可导。\n[ocr:B002L005] 则 $f(x)$ 为凸函数 $\\iff f'(x)$ 在 $(a,b)$ 上单调递增\n[ocr:B002L007] Pf. \"$\\Longrightarrow$\" $\\forall\\ x_1,x_2\\in(a,b),\\ x_1<x_2$，要证 $f'(x_1)\\leq f'(x_2)$\n[ocr:B002L008] 令 $h>0$，$s.t.\\ x_1-h,x_2+h\\in(a,b)$\n[ocr:B002L009] 由凸函数的等价刻画有\n[figure:fig_0016] 板书：手绘坐标系中一条凸曲线，标有 $P,Q,R,S$ 及 $x$ 轴各点\n[ocr:B002L010] $\\frac{f(x_1)-f(x_1-h)}{h}\\leq\\frac{f(x_2)-f(x_1)}{x_2-x_1}$\n[ocr:B002L011] $\\leq\\frac{f(x_2+h)-f(x_2)}{h}$\n[ocr:B002L006] 而 $f(x)$ 为严格凸函数 $\\iff f'(x)$ 在 $(a,b)$ 上严格单调递增\n[ocr:B002L002] 导数的应用",
+    "asr_text": "[asr:u0112] f一撇x啊，在ab上严格单调，是吧？\n[asr:u0113] 严格单调递增，你证出，好，那反过来怎么证？\n[asr:u0114] 反过来是非常容易的，对，反过来一样，反反过来用这个拉格朗日微分中值定理。\n[asr:u0115] 哎呦，喝口水。\n[asr:u0116] 反过来就是说，如果我有导函数的单调性，对吧？\n[asr:u0117] 我要呃证充分性，是吧？\n[asr:u0118] 呃证充分性的话呢？\n[asr:u0119] 呃，就是说由啊，由 f 一撇 x 在 a b 上。\n[asr:u0120] 单调，对吧？\n[asr:u0121] 由单调递增。\n[asr:u0122] 要证呢？\n[asr:u0123] f s是凸，那么凸的总只需要证啥呢？\n[asr:u0124] 只要证。\n[asr:u0125] 呃，我任取三点，对吧？\n[asr:u0126] 我任取三点当。\n[asr:u0127] S一。\n[asr:u0128] 呃，小于 x3 小于 x2，对吧？\n[asr:u0129] x1、x2、x3 都属于 ab 的时候。\n[asr:u0130] 都属于 a b 时，我有这样的一个关系式就行。\n[asr:u0131] 啊，我只需要证这个就行了。\n[asr:u0132] 大家觉得有问题？\n[asr:u0133] 我现在证完我再说，可也许可能有的事情问题啊。\n...（中略）...\n[asr:u0231] 二阶可导，当然呢，我可以利用刚刚已经证明的一个条件，对吧？\n[asr:u0232] 那么呃，f(x)为凸函数，根据刚刚的刻画，对吧？\n[asr:u0233] 那么当且仅当，来或者说最终你才往，这应该非常简单。\n[asr:u0236] 有有这。\n[asr:u0239] 换句话说，当前紧张什么？\n[asr:u0240] 当前紧张它的导函数是单调递增的，对吧？\n[asr:u0242] 它有个刻画，就是这个函数的导函数，对吧？\n[asr:u0243] 然后这个的刻画是什么呢？\n[asr:u0245] f 两撇 s。\n[asr:u0246] 是非负的，对吧？\n[asr:u0247] 这上节课我们证明的。\n[asr:u0248] 好，下面呢，它严格凸函数，对吧？\n[asr:u0249] 当然，到等价于 f 一撇是严格单调递增的，对吧？\n[asr:u0250] 那也等价于它的二阶导数是。\n[asr:u0251] 大于等于零，而且不能在一个区间上恒为零，对吧？\n[asr:u0252] 这就上节课我们重点啊，就把上节课我们重点的呃关于一个函数的单调性和它导数的这个刻画换成了呃用应用到 f 一撇上，对吧？应用到 f 一撇上，好。\n[asr:u0253] Okay.\n[asr:u0254] 那主要定理的部分证明呢，呃，可能基本上就到这儿了，对吧？\n[asr:u0255] 就到这儿了。\n[asr:u0256] 然后我们来看一些例子啊，看一下。\n[asr:u0257] 来看一些应用啊。\n[asr:u0258] 来看一些应用。",
+    "stats": {
+      "board_lines": 21,
+      "ocr_chars": 1100,
+      "asr_chars": 1280
+    }
+  },
+  {
+    "question_id": "MA_1130_009",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-11-30",
+    "sec_indices": [
+      4,
+      5
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "n 阶可微函数与 Peano/Lagrange 余项"
+    ],
+    "verified_question": "写出带 Peano 余项或 Lagrange 余项的 Taylor 公式及其成立条件。",
+    "required_conditions": [
+      "Peano 余项需在 x_0 处 n 阶可导",
+      "Lagrange 余项需在闭区间 n 阶连续可导、开区间 n+1 阶可导"
+    ],
+    "reference_answer": "f(x) = \\sum_{k=0}^n \\frac{f^{(k)}(x_0)}{k!}(x-x_0)^k + R_n(x)，Peano 余项 o((x-x_0)^n)，Lagrange 余项 \\frac{f^{(n+1)}(\\xi)}{(n+1)!}(x-x_0)^{n+1}。",
+    "reference_steps": [
+      "准确区分两种余项所需的光滑性条件",
+      "\\xi 介于 x_0 与 x 之间"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B004L002",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "证 2: $(1+x)^\\alpha = \\Rightarrow \\binom{\\alpha}{1}x$ 具有 $n$ ($n\\geqslant 1$) 阶导数，则"
+      },
+      {
+        "src": "ocr:B004L003",
+        "kind": "formula",
+        "board": "boards/b00e01_s02.png",
+        "text": "$\\boxed{\\alpha=-1 \\quad x\\to -x}$"
+      },
+      {
+        "src": "ocr:B004L004",
+        "kind": "formula",
+        "board": "boards/b00e01_s02.png",
+        "text": "$\\frac{1}{1-x} = 1 + x + x^2 + x^3 + \\dots + x^n + o(x^n)$"
+      },
+      {
+        "src": "ocr:B004L005",
+        "kind": "formula",
+        "board": "boards/b00e01_s02.png",
+        "text": "$= \\sum_{k=0}^n x^k + o(x^n)$"
+      },
+      {
+        "src": "ocr:B004L001",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "Thm 1.1 $(\\arctan x)' = \\frac{1}{1+x^2}$（Taylor 公式）"
+      },
+      {
+        "src": "ocr:B005L001",
+        "kind": "text",
+        "board": "boards/b00e01_s03.png",
+        "text": "由于 $(\\arctan x)'=\\frac{1}{1+x^2}=1-x^2+x^4-\\cdots+(-1)^n x^{2n}+o(x^{2n+1})$ $(x\\to 0)$"
+      },
+      {
+        "src": "ocr:B005L002",
+        "kind": "text",
+        "board": "boards/b00e01_s03.png",
+        "text": "所以 $\\arctan x = x-\\frac{1}{3}x^3+\\frac{1}{4}x^4+\\cdots+\\frac{(-1)^n}{2n+1}x^{2n+1}+o(x^{2n+1})$ $(x\\to 0)$"
+      },
+      {
+        "src": "ocr:B005L003",
+        "kind": "text",
+        "board": "boards/b00e01_s03.png",
+        "text": "类似地： $(\\arcsin x)'=\\frac{1}{\\sqrt{1-x^2}}=(1+(-x^2))^{-\\frac{1}{2}}$ $(x\\to 0)$"
+      },
+      {
+        "src": "ocr:B005L004",
+        "kind": "formula",
+        "board": "boards/b00e01_s03.png",
+        "text": "$= 1+\\frac{1}{2!}x^2+\\frac{3!!}{4!!}x^4+\\cdots+\\frac{(2n-1)!!}{(2n)!!}x^{2n}+o(x^{2n+1})$"
+      }
+    ],
+    "ocr_text": "[ocr:B004L002] 证 2: $(1+x)^\\alpha = \\Rightarrow \\binom{\\alpha}{1}x$ 具有 $n$ ($n\\geqslant 1$) 阶导数，则\n[ocr:B004L003] $\\boxed{\\alpha=-1 \\quad x\\to -x}$\n[ocr:B004L004] $\\frac{1}{1-x} = 1 + x + x^2 + x^3 + \\dots + x^n + o(x^n)$\n[ocr:B004L005] $= \\sum_{k=0}^n x^k + o(x^n)$\n[ocr:B004L001] Thm 1.1 $(\\arctan x)' = \\frac{1}{1+x^2}$（Taylor 公式）\n[ocr:B005L001] 由于 $(\\arctan x)'=\\frac{1}{1+x^2}=1-x^2+x^4-\\cdots+(-1)^n x^{2n}+o(x^{2n+1})$ $(x\\to 0)$\n[ocr:B005L002] 所以 $\\arctan x = x-\\frac{1}{3}x^3+\\frac{1}{4}x^4+\\cdots+\\frac{(-1)^n}{2n+1}x^{2n+1}+o(x^{2n+1})$ $(x\\to 0)$\n[ocr:B005L003] 类似地： $(\\arcsin x)'=\\frac{1}{\\sqrt{1-x^2}}=(1+(-x^2))^{-\\frac{1}{2}}$ $(x\\to 0)$\n[ocr:B005L004] $= 1+\\frac{1}{2!}x^2+\\frac{3!!}{4!!}x^4+\\cdots+\\frac{(2n-1)!!}{(2n)!!}x^{2n}+o(x^{2n+1})$",
+    "asr_text": "[asr:u0282] 一减 x 分之一是等于多少？\n[asr:u0283] 对吧？一减 x 分之一呢？\n[asr:u0286] 阿尔法等于负一，然后利用我们之前的二项式，呃，二项式定理，对对对，呃，等于啥？\n[asr:u0295] 注意一下这样一个东西，呃，一加上 x 的阿尔法，啊，一加加上呃 x 阿尔法次，这中呢其实等于什么？\n[asr:u0302] 哎，如果这个 alpha 取成负一呢对吧？\n[asr:u0303] alpha 取成负一对吧？\n[asr:u0317] 部分和，我们来看一下这个部分和啊，这个部分和呢是等于 k 等于零到 n x 的 n 次的，\n[asr:u0337] 所以呢，这个这个部分和肯定是收敛到这个 1 减 x 分之 1 的，所以这个级数呢，它是有有定义的，对吧？\n[asr:u0355] 下面应该是减去 x 的六次方，对，加上负一的 n 次 x 二 n 加上小 o 的 x 二 n 加一的，这样。\n[asr:u0356] 啊，这是 1 加 x 平方它的展开，对吧？\n[asr:u0357] 1 加 x 平方分之一，它的一个泰勒展开。\n[asr:u0358] 有了它的泰它的展开之后呢，我把它就呃把它给。\n[asr:u0359] 可以找到那 Argentinian 的 Taylor 公式。\n[asr:u0360] 我们再写一下吧啊。\n[asr:u0361] 由啊，由于 arctangent x 的导数等于它，这个有一个展开，对吧？\n[asr:u0362] 好，利用我们刚刚的那个这个例子二里面的观察，我们可以把它写出来，所以。\n[asr:u0363] attended.\n[asr:u0364] 这是在零处，对吧？\n[asr:u0365] 它这些都是在零处。\n[asr:u0366] 它在零处的展开呢，它的在零零这一点取值是零，对吧？\n[asr:u0367] 所以呢，就直接对这后面。\n[asr:u0368] 后面的来一下。\n[asr:u0372] 加二，这样子。\n[asr:u0373] 啊，这是加一吧？\n[asr:u0374] 对。\n[asr:u0375] 类似，大家也可以得到这这样的一个东西啊，就类似可以讨论，类似。\n[asr:u0376] 比如说，我对于这个反证法，对吧？\n[asr:u0377] 反正弦，对吧？\n[asr:u0378] 你这条求导之后呢，得到它是吧？\n[asr:u0379] 得到这个对吧？\n[asr:u0380] 这个呢，当然你可以把它认为是什么？\n[asr:u0381] 一加上负 x 方对吧？\n[asr:u0382] 这个看到一个整体，然后这是负二分之一对吧？\n[asr:u0383] 负二分之一。\n[asr:u0384] 利用二项式定理对吧？\n[asr:u0385] 利用二项式定理呢，你可以得到啥？\n[asr:u0386] 你可以得到下面这样一个展开。\n[asr:u0387] 你可以得到下面一个展开变成一加上二的双阶乘分之一 x 平方，我先写下来啊，再算一下。\n[asr:u0388] 这时候加上三的双阶乘除以四的双阶乘 x 的四次方，加加的。\n[asr:u0389] 加到 2n 减一的双阶乘除以 2n 的双阶乘 x 的 2n 加上小 o x 2n 加一。\n[asr:u0390] OK，大家可以看一下啊，这个我就擦掉了。",
+    "stats": {
+      "board_lines": 9,
+      "ocr_chars": 757,
+      "asr_chars": 1401
+    }
+  },
+  {
+    "question_id": "LA_1117_010",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-11-17",
+    "sec_indices": [
+      1,
+      2
+    ],
+    "question_type": "matrix_proof",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "A 为数域 P 上 n 阶对称矩阵",
+      "合同变换 C^T A C"
+    ],
+    "verified_question": "证明数域 P 上任一对称矩阵 A 合同于对角矩阵 D = \\mathrm{diag}(d_1,\\dots,d_r,0,\\dots,0)，并保持合同变换矩阵 C 与对角阵记号不混用。",
+    "required_conditions": [
+      "A^T = A",
+      "|C| \\neq 0（可逆矩阵）",
+      "明确区分过渡矩阵 C、原矩阵 A 与对角化结果 D"
+    ],
+    "reference_answer": "对阶数 n 归纳：情形1 A=0 显然；情形2 存在 a_{ii}\\neq 0 配方法/合同消元降阶；情形3 对角元全为 0 且存在 a_{1i}\\neq 0，作合同变换使 (1,1) 元变为 2a_{1i}\\neq 0 转情形2。",
+    "reference_steps": [
+      "情形3 替换矩阵应使新 (1,1) 元为 (e_1+e_i)^T A (e_1+e_i) = 2a_{1i} \\neq 0（不可错写第1列仅为 e_1）",
+      "严禁将合同变换矩阵 C 与对角阵记号混用"
+    ],
+    "verification_method": "matrix_check",
+    "known_failure": "Symbol drift between basis-change matrix C and diagonal matrix; wrong (1,1) entry computation",
+    "earliest_error_stage": "REASONING",
+    "original_board": [
+      {
+        "src": "ocr:B001L004",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$a_{ij}\\in$ 数域 $\\{a_{ij}\\}$"
+      },
+      {
+        "src": "ocr:B001L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\begin{pmatrix}a_{11}&\\cdots&a_{1n}\\\\&\\underline{\\quad\\quad\\quad}&\\\\a_{n1}&\\cdots&a_{nn}\\end{pmatrix}\\longrightarrow\\begin{pmatrix}\\boxed{1}&&&\\\\&1&&\\\\&&\\ddots&\\\\&&&1\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B001L005",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$|C|\\neq 0$"
+      },
+      {
+        "src": "ocr:B001L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "① $a_{11}\\neq 0$  $\\xrightarrow[\\frac{1}{a_{11}}]{\\circled{1}}$"
+      },
+      {
+        "src": "ocr:B001L011",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "② $a_{11}=0$ $a_{1i}\\neq 0$"
+      },
+      {
+        "src": "ocr:B001L012",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "③ $a_{11}=0$ $a_{1i}=0$"
+      },
+      {
+        "src": "ocr:B001L013",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\begin{pmatrix}1&1&\\\\1&-1&\\\\&&\\ddots\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B001L007",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$y'C'ACy$"
+      },
+      {
+        "src": "ocr:B001L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x_1\\cdots x_n)$"
+      },
+      {
+        "src": "ocr:B001L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$=\\sum a_{ij}x_ix_j$"
+      },
+      {
+        "src": "ocr:B001L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$=x'Ax$"
+      },
+      {
+        "src": "ocr:B001L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\xrightarrow{x=Cy} d_1y_1^2+\\cdots+d_ry_r^2$"
+      },
+      {
+        "src": "ocr:B001L008",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\xrightarrow{}$ $C'AC=\\begin{pmatrix}d_1&&\\\\&\\ddots&\\\\&&d_n\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B003L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$=x^{\\mathrm{T}}Ax$"
+      },
+      {
+        "src": "ocr:B003L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\xrightarrow{x=Cy}$"
+      },
+      {
+        "src": "ocr:B003L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$g(y_1,\\cdots,y_n)$"
+      },
+      {
+        "src": "ocr:B003L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$=d_1y_1^2+\\cdots+d_ry_r^2$"
+      },
+      {
+        "src": "ocr:B003L008",
+        "kind": "text",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\longrightarrow$"
+      },
+      {
+        "src": "ocr:B003L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$f\\begin{pmatrix}x_1\\\\\\vdots\\\\x_n\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B003L007",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\boxed{f\\left(C\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}\\right)=g\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}=g(l_1,\\cdots,l_n)}$"
+      },
+      {
+        "src": "ocr:B003L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "① $a_{11}\\neq0$"
+      },
+      {
+        "src": "ocr:B003L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\begin{pmatrix}a_{11}& & & \\\\ & \\ddots & & \\\\ & & \\ddots & \\\\ & & & \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B003L011",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\begin{pmatrix}a_{11}&0&\\cdots&0\\\\0& & &\\\\\\vdots& &X&\\\\0& & &\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B003L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$=\\sum_{i,j=1}^n a_{ij}x_ix_j$"
+      },
+      {
+        "src": "ocr:B003L013",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "③ $a_{1i}=0\\quad a_{1j}\\neq0$"
+      }
+    ],
+    "ocr_text": "[ocr:B001L004] $a_{ij}\\in$ 数域 $\\{a_{ij}\\}$\n[ocr:B001L009] $\\begin{pmatrix}a_{11}&\\cdots&a_{1n}\\\\&\\underline{\\quad\\quad\\quad}&\\\\a_{n1}&\\cdots&a_{nn}\\end{pmatrix}\\longrightarrow\\begin{pmatrix}\\boxed{1}&&&\\\\&1&&\\\\&&\\ddots&\\\\&&&1\\end{pmatrix}$\n[ocr:B001L005] $|C|\\neq 0$\n[ocr:B001L010] ① $a_{11}\\neq 0$  $\\xrightarrow[\\frac{1}{a_{11}}]{\\circled{1}}$\n[ocr:B001L011] ② $a_{11}=0$ $a_{1i}\\neq 0$\n[ocr:B001L012] ③ $a_{11}=0$ $a_{1i}=0$\n[ocr:B001L013] $\\begin{pmatrix}1&1&\\\\1&-1&\\\\&&\\ddots\\end{pmatrix}$\n[ocr:B001L007] $y'C'ACy$\n[ocr:B001L001] $f(x_1\\cdots x_n)$\n[ocr:B001L002] $=\\sum a_{ij}x_ix_j$\n[ocr:B001L003] $=x'Ax$\n[ocr:B001L006] $\\xrightarrow{x=Cy} d_1y_1^2+\\cdots+d_ry_r^2$\n[ocr:B001L008] $\\xrightarrow{}$ $C'AC=\\begin{pmatrix}d_1&&\\\\&\\ddots&\\\\&&d_n\\end{pmatrix}$\n[ocr:B003L003] $=x^{\\mathrm{T}}Ax$\n[ocr:B003L004] $\\xrightarrow{x=Cy}$\n[ocr:B003L005] $g(y_1,\\cdots,y_n)$\n[ocr:B003L006] $=d_1y_1^2+\\cdots+d_ry_r^2$\n[ocr:B003L008] $\\longrightarrow$\n[ocr:B003L001] $f\\begin{pmatrix}x_1\\\\\\vdots\\\\x_n\\end{pmatrix}$\n[ocr:B003L007] $\\boxed{f\\left(C\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}\\right)=g\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}=g(l_1,\\cdots,l_n)}$\n[ocr:B003L009] ① $a_{11}\\neq0$\n[ocr:B003L010] $\\begin{pmatrix}a_{11}& & & \\\\ & \\ddots & & \\\\ & & \\ddots & \\\\ & & & \\end{pmatrix}$\n[ocr:B003L011] $\\begin{pmatrix}a_{11}&0&\\cdots&0\\\\0& & &\\\\\\vdots& &X&\\\\0& & &\\end{pmatrix}$\n[ocr:B003L002] $=\\sum_{i,j=1}^n a_{ij}x_ix_j$\n[ocr:B003L013] ③ $a_{1i}=0\\quad a_{1j}\\neq0$",
+    "asr_text": "[asr:u0107] a一，a一啊。\n[asr:u0108] a n一，a n n，我们证明第一步，第一步是干什么？\n[asr:u0111] 不等于零，对吧？\n[asr:u0112] a1不等于零，那么我们就可以，是不是通过合同就把它消成零了？\n[asr:u0119] 用的 a 一一分之一。\n[asr:u0158] 它有可能是 a11 等于零，但是呢，aii 不等于零，ai 不等于零，\n[asr:u0167] 现在就是 aii 都等于零，那有一个 a1i 不等于零，对不对？\n[asr:u0168] 有 a1i 不等于零，我们我们干什么？\n[asr:u0291] 所以呢，咱们在自己学习的过程当中，要就要慢慢去体会，学会这种体会，这是一个体会。\n[asr:u0292] 那大家体会到了，啊，它在任意域上我们都能做这这件事情。\n[asr:u0293] 那如果在一个特殊域上，它我们是不是做的更漂亮啊？\n[asr:u0294] 对吧？\n[asr:u0295] 你在任意域上它能能做这个事情，甚至它它有可逆元的，做可有有可逆元的，\n[asr:u0296] 任意一个非零元都有可逆元的这个呃。\n[asr:u0297] 这么一个运算系统上都可以做这个事情。\n[asr:u0298] 那如果再有一个比较好的遇上，我们对这件事情是不是做得更好啊？\n[asr:u0299] 哪件事情啊？\n[asr:u0300] 就是把它化成这种标准型，对不对？\n[asr:u0301] 把它化成标准型。\n[asr:u0302] 那特别的，如果在复数域上，它是不是可以化成标准型呢？\n[asr:u0303] 那它在这些东西 f f1 xn 它等于 sigma aij xi xj 这个 aij 它是属于辅助域的。\n[asr:u0304] 刚才那个事情已经说了，辅助域当然任何非零元都会有可逆元，这没问题，\n...（中略）...\n[asr:u0432] 比如这个东西就我们记成 g y1，y n，那是不是就得到一个值啊？\n[asr:u0433] 把它代入它之后，也就得到了 g l1，ln 这么一个值。\n[asr:u0434] 那这个值。\n[asr:u0435] 怎么从这儿出现的？\n[asr:u0436] 看，我们把 c l 1 l n 代入到这个 f 当中，它和它是不是相等的呢？\n[asr:u0437] 出现了，脑筋急转弯。\n[asr:u0438] 看到吗？\n[asr:u0439] 这个需要严格证明。\n[asr:u0440] 为什么想呢？\n[asr:u0441] 你把任何一个这个东西代入到这儿来，都是不是都是这种形式啊？\n[asr:u0442] 对，对吧？\n[asr:u0443] 那你特特取一个值代入到这儿来，特取一个值把它带带入来，带进来之后，\n[asr:u0444] 是不是就是就是把它写成把它代入到这个里边？\n[asr:u0445] 所以这是是脑筋急转弯吧？\n[asr:u0446] 对吧？\n[asr:u0447] 所以这个取值一定要注意。\n[asr:u0448] 就是我取在这儿取一个值，代入到它，怎么通过它来实现？\n[asr:u0449] 就要通过通过这个东西来实现，是吧？\n[asr:u0450] 这个没问题吧？\n[asr:u0451] 咱们一会儿会用这个事儿，这个事情会要用的。\n[asr:u0452] 大家要记住这个事情。\n[asr:u0453] 那好，那在复数域上已经可以做这样的事情了。",
+    "stats": {
+      "board_lines": 25,
+      "ocr_chars": 1470,
+      "asr_chars": 1444
+    }
+  },
+  {
+    "question_id": "LA_1117_011",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-11-17",
+    "sec_indices": [
+      2,
+      3
+    ],
+    "question_type": "condition_boundary",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "数域默认特征为 0；若推广到一般域需检查特征是否为 2"
+    ],
+    "verified_question": "判断对称矩阵合同对角化的配方法（用到 2a_{1i}\\neq 0）能否直接推广到任意域 F。",
+    "required_conditions": [
+      "\\mathrm{char}(F) \\neq 2（即 2 \\neq 0）"
+    ],
+    "reference_answer": "不能直接推广到特征为 2 的域：当 \\mathrm{char}(F)=2 时 2a_{1i}=0，且对称矩阵 \\begin{pmatrix}0&1\\\\1&0\\end{pmatrix} 在 \\mathbb{F}_2 上不合同于任何对角矩阵。仅对 \\mathrm{char}(F)\\neq 2 成立。",
+    "reference_steps": [
+      "指出情形3 依赖 2 可逆（\\mathrm{char}(F)\\neq 2）",
+      "给出特征 2 下的反例 \\begin{pmatrix}0&1\\\\1&0\\end{pmatrix}"
+    ],
+    "verification_method": "counterexample",
+    "known_failure": "Model claimed diagonalization holds over arbitrary fields including char=2",
+    "earliest_error_stage": "REASONING",
+    "original_board": [
+      {
+        "src": "ocr:B003L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$=x^{\\mathrm{T}}Ax$"
+      },
+      {
+        "src": "ocr:B003L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\xrightarrow{x=Cy}$"
+      },
+      {
+        "src": "ocr:B003L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$g(y_1,\\cdots,y_n)$"
+      },
+      {
+        "src": "ocr:B003L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$=d_1y_1^2+\\cdots+d_ry_r^2$"
+      },
+      {
+        "src": "ocr:B003L008",
+        "kind": "text",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\longrightarrow$"
+      },
+      {
+        "src": "ocr:B003L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$f\\begin{pmatrix}x_1\\\\\\vdots\\\\x_n\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B003L007",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\boxed{f\\left(C\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}\\right)=g\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}=g(l_1,\\cdots,l_n)}$"
+      },
+      {
+        "src": "ocr:B003L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "① $a_{11}\\neq0$"
+      },
+      {
+        "src": "ocr:B003L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\begin{pmatrix}a_{11}& & & \\\\ & \\ddots & & \\\\ & & \\ddots & \\\\ & & & \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B003L011",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\begin{pmatrix}a_{11}&0&\\cdots&0\\\\0& & &\\\\\\vdots& &X&\\\\0& & &\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B003L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$=\\sum_{i,j=1}^n a_{ij}x_ix_j$"
+      },
+      {
+        "src": "ocr:B003L013",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "③ $a_{1i}=0\\quad a_{1j}\\neq0$"
+      },
+      {
+        "src": "ocr:B004L003",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$f(x_1 \\dots x_n) = \\sum a_{ij} x_i x_j$"
+      },
+      {
+        "src": "ocr:B004L010",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{cases} y_1 = \\frac{1}{\\sqrt{d_1}} z_1 \\\\ \\vdots \\\\ y_r = \\frac{1}{\\sqrt{d_r}} z_r \\\\ y_{r+1} = z_{r+1} \\\\ \\vdots \\\\ y_n = z_n \\end{cases}$"
+      },
+      {
+        "src": "ocr:B004L011",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{pmatrix} y_1 \\\\ \\vdots \\\\ y_n \\end{pmatrix} = \\begin{pmatrix} \\frac{1}{\\sqrt{d_1}} & & & & \\\\ & \\ddots & & & \\\\ & & \\frac{1}{\\sqrt{d_r}} & & \\\\ & & & 1 & \\\\ & & & & \\ddots & \\\\ & & & & & 1 \\end{pmatrix} \\begin{pmatrix} z_1 \\\\ \\vdots \\\\ z_n \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B004L012",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\neq 0$"
+      },
+      {
+        "src": "ocr:B004L006",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$d_i \\neq 0$"
+      },
+      {
+        "src": "ocr:B004L013",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix} \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B004L014",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\boxed{z_1^2 + \\dots + z_r^2}$"
+      },
+      {
+        "src": "ocr:B004L004",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$= x'Ax$"
+      },
+      {
+        "src": "ocr:B004L008",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$A \\longrightarrow \\begin{pmatrix} d_1 & & & & \\\\ & \\ddots & & & \\\\ & & d_r & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix} \\longrightarrow \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}_{n \\times n}$"
+      },
+      {
+        "src": "ocr:B004L002",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\mathrm{rank}(A) = \\mathrm{rank}(C'AC)$ $C$可逆"
+      },
+      {
+        "src": "ocr:B004L001",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$a_{ij} \\in \\mathbb{C}$"
+      },
+      {
+        "src": "ocr:B004L009",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\exists C$ s.t. $C'AC = \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B004L005",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$x = Cy$"
+      },
+      {
+        "src": "ocr:B004L015",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$"
+      }
+    ],
+    "ocr_text": "[ocr:B003L003] $=x^{\\mathrm{T}}Ax$\n[ocr:B003L004] $\\xrightarrow{x=Cy}$\n[ocr:B003L005] $g(y_1,\\cdots,y_n)$\n[ocr:B003L006] $=d_1y_1^2+\\cdots+d_ry_r^2$\n[ocr:B003L008] $\\longrightarrow$\n[ocr:B003L001] $f\\begin{pmatrix}x_1\\\\\\vdots\\\\x_n\\end{pmatrix}$\n[ocr:B003L007] $\\boxed{f\\left(C\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}\\right)=g\\begin{pmatrix}l_1\\\\\\vdots\\\\l_n\\end{pmatrix}=g(l_1,\\cdots,l_n)}$\n[ocr:B003L009] ① $a_{11}\\neq0$\n[ocr:B003L010] $\\begin{pmatrix}a_{11}& & & \\\\ & \\ddots & & \\\\ & & \\ddots & \\\\ & & & \\end{pmatrix}$\n[ocr:B003L011] $\\begin{pmatrix}a_{11}&0&\\cdots&0\\\\0& & &\\\\\\vdots& &X&\\\\0& & &\\end{pmatrix}$\n[ocr:B003L002] $=\\sum_{i,j=1}^n a_{ij}x_ix_j$\n[ocr:B003L013] ③ $a_{1i}=0\\quad a_{1j}\\neq0$\n[ocr:B004L003] $f(x_1 \\dots x_n) = \\sum a_{ij} x_i x_j$\n[ocr:B004L010] $\\begin{cases} y_1 = \\frac{1}{\\sqrt{d_1}} z_1 \\\\ \\vdots \\\\ y_r = \\frac{1}{\\sqrt{d_r}} z_r \\\\ y_{r+1} = z_{r+1} \\\\ \\vdots \\\\ y_n = z_n \\end{cases}$\n[ocr:B004L011] $\\begin{pmatrix} y_1 \\\\ \\vdots \\\\ y_n \\end{pmatrix} = \\begin{pmatrix} \\frac{1}{\\sqrt{d_1}} & & & & \\\\ & \\ddots & & & \\\\ & & \\frac{1}{\\sqrt{d_r}} & & \\\\ & & & 1 & \\\\ & & & & \\ddots & \\\\ & & & & & 1 \\end{pmatrix} \\begin{pmatrix} z_1 \\\\ \\vdots \\\\ z_n \\end{pmatrix}$\n[ocr:B004L012] $\\neq 0$\n[ocr:B004L006] $d_i \\neq 0$\n[ocr:B004L013] $\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix} \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$\n[ocr:B004L014] $\\boxed{z_1^2 + \\dots + z_r^2}$\n[ocr:B004L004] $= x'Ax$\n[ocr:B004L008] $A \\longrightarrow \\begin{pmatrix} d_1 & & & & \\\\ & \\ddots & & & \\\\ & & d_r & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix} \\longrightarrow \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}_{n \\times n}$\n[ocr:B004L002] $\\mathrm{rank}(A) = \\mathrm{rank}(C'AC)$ $C$可逆\n[ocr:B004L001] $a_{ij} \\in \\mathbb{C}$\n[ocr:B004L009] $\\exists C$ s.t. $C'AC = \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}$\n[ocr:B004L005] $x = Cy$\n[ocr:B004L015] $\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$",
+    "asr_text": "[asr:u0291] 所以呢，咱们在自己学习的过程当中，要就要慢慢去体会，学会这种体会，这是一个体会。\n[asr:u0292] 那大家体会到了，啊，它在任意域上我们都能做这这件事情。\n[asr:u0293] 那如果在一个特殊域上，它我们是不是做的更漂亮啊？\n[asr:u0294] 对吧？\n[asr:u0295] 你在任意域上它能能做这个事情，甚至它它有可逆元的，做可有有可逆元的，\n[asr:u0296] 任意一个非零元都有可逆元的这个呃。\n[asr:u0297] 这么一个运算系统上都可以做这个事情。\n[asr:u0298] 那如果再有一个比较好的遇上，我们对这件事情是不是做得更好啊？\n[asr:u0299] 哪件事情啊？\n[asr:u0300] 就是把它化成这种标准型，对不对？\n[asr:u0301] 把它化成标准型。\n[asr:u0302] 那特别的，如果在复数域上，它是不是可以化成标准型呢？\n[asr:u0303] 那它在这些东西 f f1 xn 它等于 sigma aij xi xj 这个 aij 它是属于辅助域的。\n[asr:u0304] 刚才那个事情已经说了，辅助域当然任何非零元都会有可逆元，这没问题，\n[asr:u0305] 它肯定可以通过非 t 非退化线性替换变成第一 x1。\n[asr:u0306] 加上 dr xr 平方的性质，对不对？\n[asr:u0307] 那复数域上还有什么更好的性质呢？\n[asr:u0308] 都开方，复数域上任何一个都可以开方，也就是说它开方之后仍然是一个复数，对吧？\n[asr:u0309] 实数域上呢，是不是任何一个任何一个数都可以开方啊？\n[asr:u0310] 是。\n[asr:u0311] 开方之后是不是还在还是实数啊？\n[asr:u0312] 这个就不是了，对吧？\n...（中略）...\n[asr:u0467] 那好，那其实咱们讲了这么两件事情，一个是合同不变量，另一个呢就是这个，呃，\n[asr:u0468] 合同不变量有两个，一个是这个也算是合同吧，这个数的不变性质怎么去去做，\n[asr:u0469] 另外是它那个质。\n[asr:u0470] 再有呢，就是在不同的域上。\n[asr:u0471] 那现在刚才是在复数域上，实数域上呢？\n[asr:u0472] 实数域上是不是也可以写成这种形式啊？\n[asr:u0473] 是，能写成这种形式吗？\n[asr:u0474] 能啊，咱们刚才这这个角上还记得吧？\n[asr:u0475] 哎，都是可以的，这也可以写成这种形式。\n[asr:u0476] 但是写成这种形式，我们是不是可以对它进行适当的排列啊？\n[asr:u0477] 把正项是不是实数域上有正负了，对吧？\n[asr:u0478] 把正的放在前边。\n[asr:u0482] 减去了 dr yr 方，对吧？\n[asr:u0483] 你在实数域上，它是不是都可以写成这种形式啊？\n[asr:u0484] 也有正负吗？\n[asr:u0485] 我把正的放在前边，把负的放在后边，这个东西是不是也是正的了？\n[asr:u0486] 对吧？\n[asr:u0487] 也是正的了。\n[asr:u0488] 那同样是不是我们也可以干什么呀？\n[asr:u0489] 也可以做非对换线替换吧？\n[asr:u0490] 做什么非对换线替换？\n[asr:u0491] y1 等于。",
+    "stats": {
+      "board_lines": 26,
+      "ocr_chars": 2256,
+      "asr_chars": 1422
+    }
+  },
+  {
+    "question_id": "LA_1117_012",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-11-17",
+    "sec_indices": [
+      3,
+      4
+    ],
+    "question_type": "condition_boundary",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "二次型矩阵表示依赖系数乘法交换律"
+    ],
+    "verified_question": "核查教师口述“对称矩阵合同对角化可推广到除环/一般环”时的适用边界。",
+    "required_conditions": [
+      "乘法交换性（域而非一般非交换除环）",
+      "2 可逆"
+    ],
+    "reference_answer": "标准对称矩阵合同对角化需要乘法交换律与 \\mathrm{char}(F)\\neq 2；在非交换除环上 (AB)^T \\neq B^T A^T，标准结论不能直接照搬。",
+    "reference_steps": [
+      "指出非交换除环上转置不满足反序律 (AB)^T = B^T A^T",
+      "保留原定理对特征 \\neq 2 的域的适用范围，不对除环作无依据推广"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Over-generalization from field to non-commutative division ring following casual speech",
+    "earliest_error_stage": "SOURCE",
+    "original_board": [
+      {
+        "src": "ocr:B004L003",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$f(x_1 \\dots x_n) = \\sum a_{ij} x_i x_j$"
+      },
+      {
+        "src": "ocr:B004L010",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{cases} y_1 = \\frac{1}{\\sqrt{d_1}} z_1 \\\\ \\vdots \\\\ y_r = \\frac{1}{\\sqrt{d_r}} z_r \\\\ y_{r+1} = z_{r+1} \\\\ \\vdots \\\\ y_n = z_n \\end{cases}$"
+      },
+      {
+        "src": "ocr:B004L011",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{pmatrix} y_1 \\\\ \\vdots \\\\ y_n \\end{pmatrix} = \\begin{pmatrix} \\frac{1}{\\sqrt{d_1}} & & & & \\\\ & \\ddots & & & \\\\ & & \\frac{1}{\\sqrt{d_r}} & & \\\\ & & & 1 & \\\\ & & & & \\ddots & \\\\ & & & & & 1 \\end{pmatrix} \\begin{pmatrix} z_1 \\\\ \\vdots \\\\ z_n \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B004L012",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\neq 0$"
+      },
+      {
+        "src": "ocr:B004L006",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$d_i \\neq 0$"
+      },
+      {
+        "src": "ocr:B004L013",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix} \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B004L014",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\boxed{z_1^2 + \\dots + z_r^2}$"
+      },
+      {
+        "src": "ocr:B004L004",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$= x'Ax$"
+      },
+      {
+        "src": "ocr:B004L008",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$A \\longrightarrow \\begin{pmatrix} d_1 & & & & \\\\ & \\ddots & & & \\\\ & & d_r & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix} \\longrightarrow \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}_{n \\times n}$"
+      },
+      {
+        "src": "ocr:B004L002",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\mathrm{rank}(A) = \\mathrm{rank}(C'AC)$ $C$可逆"
+      },
+      {
+        "src": "ocr:B004L001",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$a_{ij} \\in \\mathbb{C}$"
+      },
+      {
+        "src": "ocr:B004L009",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\exists C$ s.t. $C'AC = \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B004L005",
+        "kind": "formula",
+        "board": "boards/b00e01_s01.png",
+        "text": "$x = Cy$"
+      },
+      {
+        "src": "ocr:B004L015",
+        "kind": "text",
+        "board": "boards/b00e01_s01.png",
+        "text": "$\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B007L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$=x'Ax$"
+      },
+      {
+        "src": "ocr:B007L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$d_1y_1^2+\\cdots+d_ry_r^2=d_1y_1^2+\\cdots+d_py_p^2-d_{p+1}y_{p+1}^2-\\cdots-d_ry_r^2$"
+      },
+      {
+        "src": "ocr:B007L007",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\Downarrow$"
+      },
+      {
+        "src": "ocr:B007L011",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$y_1=\\frac{1}{\\sqrt{d_1}}z_1$"
+      },
+      {
+        "src": "ocr:B007L012",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\vdots$"
+      },
+      {
+        "src": "ocr:B007L013",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$y_r=\\frac{1}{\\sqrt{d_r}}z_r$"
+      },
+      {
+        "src": "ocr:B007L014",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$y_{r+1}=z_{r+1}$"
+      },
+      {
+        "src": "ocr:B007L016",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$y_n=z_n$"
+      },
+      {
+        "src": "ocr:B007L017",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\begin{pmatrix}\\frac{1}{\\sqrt{d_1}}&&\\\\&\\ddots&\\\\&&\\frac{1}{\\sqrt{d_r}}\\\\&&&1\\\\&&&&\\ddots\\\\&&&&&1\\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B007L008",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$z_1^2+\\cdots+z_p^2$"
+      },
+      {
+        "src": "ocr:B007L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$-z_{p+1}^2-\\cdots-z_r^2$"
+      },
+      {
+        "src": "ocr:B007L015",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\vdots$"
+      },
+      {
+        "src": "ocr:B007L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$f\\left(C\\begin{pmatrix}d_1\\\\&\\ddots\\\\&&d_n\\end{pmatrix}\\right)=g(d_1\\cdots d_n)$"
+      }
+    ],
+    "ocr_text": "[ocr:B004L003] $f(x_1 \\dots x_n) = \\sum a_{ij} x_i x_j$\n[ocr:B004L010] $\\begin{cases} y_1 = \\frac{1}{\\sqrt{d_1}} z_1 \\\\ \\vdots \\\\ y_r = \\frac{1}{\\sqrt{d_r}} z_r \\\\ y_{r+1} = z_{r+1} \\\\ \\vdots \\\\ y_n = z_n \\end{cases}$\n[ocr:B004L011] $\\begin{pmatrix} y_1 \\\\ \\vdots \\\\ y_n \\end{pmatrix} = \\begin{pmatrix} \\frac{1}{\\sqrt{d_1}} & & & & \\\\ & \\ddots & & & \\\\ & & \\frac{1}{\\sqrt{d_r}} & & \\\\ & & & 1 & \\\\ & & & & \\ddots & \\\\ & & & & & 1 \\end{pmatrix} \\begin{pmatrix} z_1 \\\\ \\vdots \\\\ z_n \\end{pmatrix}$\n[ocr:B004L012] $\\neq 0$\n[ocr:B004L006] $d_i \\neq 0$\n[ocr:B004L013] $\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix} \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$\n[ocr:B004L014] $\\boxed{z_1^2 + \\dots + z_r^2}$\n[ocr:B004L004] $= x'Ax$\n[ocr:B004L008] $A \\longrightarrow \\begin{pmatrix} d_1 & & & & \\\\ & \\ddots & & & \\\\ & & d_r & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix} \\longrightarrow \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}_{n \\times n}$\n[ocr:B004L002] $\\mathrm{rank}(A) = \\mathrm{rank}(C'AC)$ $C$可逆\n[ocr:B004L001] $a_{ij} \\in \\mathbb{C}$\n[ocr:B004L009] $\\exists C$ s.t. $C'AC = \\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & \\ddots & \\\\ & & & & 0 \\end{pmatrix}$\n[ocr:B004L005] $x = Cy$\n[ocr:B004L015] $\\begin{pmatrix} 1 & & & & \\\\ & \\ddots & & & \\\\ & & 1 & & \\\\ & & & 0 & \\\\ & & & & \\ddots & \\\\ & & & & & 0 \\end{pmatrix}$\n[ocr:B007L003] $=x'Ax$\n[ocr:B007L006] $d_1y_1^2+\\cdots+d_ry_r^2=d_1y_1^2+\\cdots+d_py_p^2-d_{p+1}y_{p+1}^2-\\cdots-d_ry_r^2$\n[ocr:B007L007] $\\Downarrow$\n[ocr:B007L011] $y_1=\\frac{1}{\\sqrt{d_1}}z_1$\n[ocr:B007L012] $\\vdots$\n[ocr:B007L013] $y_r=\\frac{1}{\\sqrt{d_r}}z_r$\n[ocr:B007L014] $y_{r+1}=z_{r+1}$\n[ocr:B007L016] $y_n=z_n$\n[ocr:B007L017] $\\begin{pmatrix}\\frac{1}{\\sqrt{d_1}}&&\\\\&\\ddots&\\\\&&\\frac{1}{\\sqrt{d_r}}\\\\&&&1\\\\&&&&\\ddots\\\\&&&&&1\\end{pmatrix}$\n[ocr:B007L008] $z_1^2+\\cdots+z_p^2$\n[ocr:B007L009] $-z_{p+1}^2-\\cdots-z_r^2$\n[ocr:B007L015] $\\vdots$\n[ocr:B007L010] $f\\left(C\\begin{pmatrix}d_1\\\\&\\ddots\\\\&&d_n\\end{pmatrix}\\right)=g(d_1\\cdots d_n)$",
+    "asr_text": "[asr:u0369] c可逆。\n[asr:u0454] 那我们现在就就想在实数域上了，对吧？\n[asr:u0455] 要要想在\n[asr:u0456] 首先，我们现在有刚才有这么几点，一个是呢，就是域，对吧？\n[asr:u0457] 你看，如呃，在最基本的域上，它能做到什么事情？\n[asr:u0458] 做到这样的事情，在更好的域上，呃，辅助域上，它能做到那样的事情，对吧？\n[asr:u0459] 这是域。\n[asr:u0460] 另外呢，我们就在看了在这个合同不变量，或者说你配方不变量，合同不变量，第一，\n[asr:u0461] 在这种比较基础的域上。\n[asr:u0462] 它它的平方项的个数，或者说对角线上非零元素的个数，是是不变的，对吧？\n[asr:u0463] 在那上面呢就变成一，对吧？\n[asr:u0464] 那另外呢就是有这么一个这么一个等式，这个等式对不对啊，大家？\n[asr:u0465] 对了啊，这我下面再用的时候错了，你们负责了，对不对？\n[asr:u0466] 都对了啊，对了就意味着你们要负责任了啊，错了就不关关我的事儿了。\n[asr:u0467] 那好，那其实咱们讲了这么两件事情，一个是合同不变量，另一个呢就是这个，呃，\n[asr:u0468] 合同不变量有两个，一个是这个也算是合同吧，这个数的不变性质怎么去去做，\n[asr:u0469] 另外是它那个质。\n[asr:u0470] 再有呢，就是在不同的域上。\n[asr:u0471] 那现在刚才是在复数域上，实数域上呢？\n[asr:u0472] 实数域上是不是也可以写成这种形式啊？\n[asr:u0473] 是，能写成这种形式吗？\n[asr:u0474] 能啊，咱们刚才这这个角上还记得吧？\n...（中略）...\n[asr:u0550] 那由这个关系，也就是说，y通过这个z通过什么样的线性替换得到它呢？\n[asr:u0551] 你知道？\n[asr:u0552] 这个通过什么样的线性替换？\n[asr:u0553] 要要由它得到它，我们这个 z 通过什么线性变换？\n[asr:u0554] 看 x 通过这个线性变换得到它，x 通过这个这个线非线呃，这个线线性变换得到它，\n[asr:u0555] 那它要得到它等等，怎么办？\n[asr:u0556] z 等于什么？\n[asr:u0557] 也就是这个 cy 等于 bz，是不是？\n[asr:u0558] 因为都等于 x 吗？\n[asr:u0559] 是吧？\n[asr:u0560] 那你做非退换线性替换，那。\n[asr:u0561] 做这个非退化线性替换，所以我们做这个非退退化线性替换，z 等于 b e c y，\n[asr:u0562] 做这个非退化线性替换，是不是它就得到它了，是吧？\n[asr:u0563] 同样的是刚才那样的事儿，我们如果取一个 y。\n[asr:u0564] 等于 L1 Ln 代入到这儿来，比如我们写成这个 G Y1 Yn，\n[asr:u0565] 这是等于 H Z1 Zn，\n[asr:u0566] 那么我们是不是就有 G L1 Ln 就等于 H B E C L1 Ln 呢？\n[asr:u0567] 它俩是不是就是相等呢？\n[asr:u0568] 是，对吧？\n[asr:u0569] 跟刚才这个式子是不是一样呢？\n[asr:u0570] 我们刚才不是用到这这个东西了吗？\n[asr:u0571] 所以它俩就是相等的，所以就有这样的性质，有这样的性质，",
+    "stats": {
+      "board_lines": 27,
+      "ocr_chars": 2198,
+      "asr_chars": 1461
+    }
+  },
+  {
+    "question_id": "LA_1126_013",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-11-26",
+    "sec_indices": [
+      1,
+      2
+    ],
+    "question_type": "definition_convention",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "P 为数域，P[x] 为一元多项式环"
+    ],
+    "verified_question": "给出多项式加法 f(x)+g(x) 的补零约定、零多项式定义及次数规则。",
+    "required_conditions": [
+      "当 \\deg f \\neq \\deg g 时高次缺项系数补 0",
+      "零多项式没有次数（或约定 \\deg(0)=-\\infty）",
+      "非零常数多项式次数为 0"
+    ],
+    "reference_answer": "设 f(x)=\\sum_{i=0}^n a_i x^i, g(x)=\\sum_{i=0}^m b_i x^i，令 k=\\max(n,m)，缺项系数补 0 后逐项相加；零多项式不定义次数，\\deg(f+g)\\le \\max(\\deg f,\\deg g)（仅当和不为零时成立）。",
+    "reference_steps": [
+      "明确补零使两多项式同上限",
+      "明确零多项式无次数，区分非零常数多项式（0次）与零多项式"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Omitted zero-padding or treated zero polynomial as degree 0",
+    "earliest_error_stage": "WRITING",
+    "original_board": [
+      {
+        "src": "ocr:B002L001",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "$f(x)=\\underline{a_n x^n + \\cdots + a_0}$"
+      },
+      {
+        "src": "ocr:B002L003",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$f(x): \\mathbb{R} \\to \\mathbb{R}$ 函数"
+      },
+      {
+        "src": "ocr:B002L002",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "$a_i \\in \\mathbb{R}$"
+      },
+      {
+        "src": "ocr:B002L004",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\forall l \\in \\mathbb{R} \\ f(l)=0$ 0函数"
+      },
+      {
+        "src": "ocr:B002L007",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\times \\begin{cases} 复数 \\\\ 实数 \\\\ 整数 \\end{cases}$"
+      },
+      {
+        "src": "ocr:B002L008",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\underline{0\\ 多项式} \\iff \\underline{0\\ 函数}$"
+      },
+      {
+        "src": "ocr:B002L009",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\underline{0\\ 多项式} \\quad \\underline{0\\ 函数}$"
+      },
+      {
+        "src": "ocr:B002L010",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\mathbb{R} \\quad l_1,\\cdots,l_{n+1}$"
+      },
+      {
+        "src": "ocr:B002L020",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "l_1 & \\cdots & l_n \\\\"
+      },
+      {
+        "src": "ocr:B002L011",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\begin{cases}"
+      },
+      {
+        "src": "ocr:B002L021",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "- & - & - \\\\"
+      },
+      {
+        "src": "ocr:B002L012",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "0=f(l_1)=a_n l_1^n + \\cdots + a_1 l_1 + a_0 \\\\"
+      },
+      {
+        "src": "ocr:B002L013",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "0=f(l_2)=a_n l_2^n + \\cdots + a_1 l_2 + a_0 \\\\"
+      },
+      {
+        "src": "ocr:B002L022",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "l_1^n & \\cdots & l_n^n"
+      },
+      {
+        "src": "ocr:B002L014",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "\\quad \\vdots \\\\"
+      },
+      {
+        "src": "ocr:B002L015",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "0=f(l_{n+1})=a_n l_{n+1}^n + \\cdots + a_1 l_{n+1} + a_0"
+      },
+      {
+        "src": "ocr:B002L016",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "\\end{cases} \\implies \\begin{pmatrix} a_0 & \\cdots & a_{n+1} \\end{pmatrix}$"
+      },
+      {
+        "src": "ocr:B002L017",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "$a_0=a_1=\\cdots=a_n=0$"
+      },
+      {
+        "src": "ocr:B002L018",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "$\\begin{pmatrix}"
+      },
+      {
+        "src": "ocr:B002L019",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "1 & \\cdots & 1 \\\\"
+      },
+      {
+        "src": "ocr:B002L005",
+        "kind": "text",
+        "board": "boards/b01e00_s01.png",
+        "text": "域 $F=\\{p_1,\\cdots,p_n\\}$ $f(x): F \\to F$"
+      },
+      {
+        "src": "ocr:B002L006",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "$f(x)=\\underline{(x-p_1)\\cdots(x-p_n)} = x^n + \\cdots + p_1 p_n$"
+      },
+      {
+        "src": "ocr:B002L023",
+        "kind": "formula",
+        "board": "boards/b01e00_s01.png",
+        "text": "\\end{pmatrix} = 0$"
+      },
+      {
+        "src": "ocr:B003L009",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "行列式"
+      },
+      {
+        "src": "ocr:B003L015",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "方程组"
+      },
+      {
+        "src": "ocr:B003L002",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "主要内容"
+      },
+      {
+        "src": "ocr:B003L003",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "① 定义"
+      },
+      {
+        "src": "ocr:B003L001",
+        "kind": "title",
+        "board": "boards/b11e00_s00.png",
+        "text": "第二节 一元多项式"
+      },
+      {
+        "src": "ocr:B003L004",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "② 多项式的运算"
+      },
+      {
+        "src": "ocr:B003L005",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "③ 多项式的运算规律"
+      },
+      {
+        "src": "ocr:B003L010",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "运算"
+      },
+      {
+        "src": "ocr:B003L011",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "矩阵"
+      },
+      {
+        "src": "ocr:B003L012",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "运算"
+      },
+      {
+        "src": "ocr:B003L013",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "向量组"
+      },
+      {
+        "src": "ocr:B003L014",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "运算"
+      },
+      {
+        "src": "ocr:B003L016",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "求解"
+      },
+      {
+        "src": "ocr:B003L017",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "上页"
+      },
+      {
+        "src": "ocr:B003L018",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "下页"
+      },
+      {
+        "src": "ocr:B003L019",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "返回"
+      },
+      {
+        "src": "ocr:B003L007",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "多项式"
+      },
+      {
+        "src": "ocr:B003L008",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "运算"
+      },
+      {
+        "src": "ocr:B003L020",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "帮助"
+      },
+      {
+        "src": "ocr:B003L006",
+        "kind": "text",
+        "board": "boards/b11e00_s00.png",
+        "text": "高等代数智能电子教案"
+      }
+    ],
+    "ocr_text": "[ocr:B002L001] $f(x)=\\underline{a_n x^n + \\cdots + a_0}$\n[ocr:B002L003] $f(x): \\mathbb{R} \\to \\mathbb{R}$ 函数\n[ocr:B002L002] $a_i \\in \\mathbb{R}$\n[ocr:B002L004] $\\forall l \\in \\mathbb{R} \\ f(l)=0$ 0函数\n[ocr:B002L007] $\\times \\begin{cases} 复数 \\\\ 实数 \\\\ 整数 \\end{cases}$\n[ocr:B002L008] $\\underline{0\\ 多项式} \\iff \\underline{0\\ 函数}$\n[ocr:B002L009] $\\underline{0\\ 多项式} \\quad \\underline{0\\ 函数}$\n[ocr:B002L010] $\\mathbb{R} \\quad l_1,\\cdots,l_{n+1}$\n[ocr:B002L020] l_1 & \\cdots & l_n \\\\\n[ocr:B002L011] $\\begin{cases}\n[ocr:B002L021] - & - & - \\\\\n[ocr:B002L012] 0=f(l_1)=a_n l_1^n + \\cdots + a_1 l_1 + a_0 \\\\\n[ocr:B002L013] 0=f(l_2)=a_n l_2^n + \\cdots + a_1 l_2 + a_0 \\\\\n[ocr:B002L022] l_1^n & \\cdots & l_n^n\n[ocr:B002L014] \\quad \\vdots \\\\\n[ocr:B002L015] 0=f(l_{n+1})=a_n l_{n+1}^n + \\cdots + a_1 l_{n+1} + a_0\n[ocr:B002L016] \\end{cases} \\implies \\begin{pmatrix} a_0 & \\cdots & a_{n+1} \\end{pmatrix}$\n[ocr:B002L017] $a_0=a_1=\\cdots=a_n=0$\n[ocr:B002L018] $\\begin{pmatrix}\n[ocr:B002L019] 1 & \\cdots & 1 \\\\\n[ocr:B002L005] 域 $F=\\{p_1,\\cdots,p_n\\}$ $f(x): F \\to F$\n[ocr:B002L006] $f(x)=\\underline{(x-p_1)\\cdots(x-p_n)} = x^n + \\cdots + p_1 p_n$\n[ocr:B002L023] \\end{pmatrix} = 0$\n[ocr:B003L009] 行列式\n[ocr:B003L015] 方程组\n[ocr:B003L002] 主要内容\n[ocr:B003L003] ① 定义\n[ocr:B003L001] 第二节 一元多项式\n[ocr:B003L004] ② 多项式的运算\n[ocr:B003L005] ③ 多项式的运算规律\n[ocr:B003L010] 运算\n[ocr:B003L011] 矩阵\n[ocr:B003L012] 运算\n[ocr:B003L013] 向量组\n[ocr:B003L014] 运算\n[ocr:B003L016] 求解\n[ocr:B003L017] 上页\n[ocr:B003L018] 下页\n[ocr:B003L019] 返回\n[ocr:B003L007] 多项式\n[ocr:B003L008] 运算\n[ocr:B003L020] 帮助\n[ocr:B003L006] 高等代数智能电子教案",
+    "asr_text": "[asr:u0064] 包括后来到这儿是伽拉华理论呢相关的，都是非常广泛的。\n[asr:u0065] 当然呢。\n[asr:u0066] 这个多元多项式还有一一个比较好的事情就是对称多项式，这个对称多项式，\n[asr:u0067] 它在数学当中也是很重要的一个存在，所以这儿是虽然是多项式，我们看是简单，\n[asr:u0068] 啊那个和呃我我们也比较熟悉，但是呢它的内涵还是很丰富的，\n[asr:u0069] 所以说如果一个人学数学不学多项式的话。\n[asr:u0070] 那个应该好多东西就就没了，就代数几何没了。\n[asr:u0071] 你不学多项式群论，你的源头也就没了。\n[asr:u0072] 所以这个多项式还是非常重要的。\n[asr:u0073] 那我们我们代数上研究多项式怎么去研究呢？\n[asr:u0074] 研究一个多项式，这么一个多项式f x。\n[asr:u0075] 一个是就按照它的式子去研究，对吧？\n[asr:u0076] 当做一个式子。\n[asr:u0077] 这是一个式子。\n[asr:u0078] 作为一个式子研究，另外呢，因为你这儿这个x可以取好多种种东西，\n[asr:u0079] 上节课咱们讲了可以取数，对吧？\n[asr:u0080] 这儿可以取矩阵。\n[asr:u0081] 二还可以取算子，对吧？\n[asr:u0082] 一个算子都是都是可以的，这些东西其实有时候算子呢也是一个矩阵，呃，\n[asr:u0083] 写成矩阵的形式。\n[asr:u0084] 那所以如果它取其他的不取数的时候，那你就是只能沿按照这种形式的这种形式的算式，\n[asr:u0085] 它有什么样的性质，对吧？\n...（中略）...\n[asr:u0211] 作为函数讲，它它它就是零函数，它到它是零函数，对吧？\n[asr:u0212] 所以在有限域上是不行的。\n[asr:u0213] 或者说特征呃有限域上是不行的，那无限域上呢？\n[asr:u0214] 就是含有无限多个元素的域上，是不是可以啊？\n[asr:u0215] 无限个元素的域上，你能做这样的多项式吗？\n[asr:u0216] 多项式都是有限次的对吧 你无限乘起来之后 它的方次，\n[asr:u0217] 就就没有那样的多项式 我们现在多项式都是这种形式的嘛 这种多这些意味着它是有限的 有限项的对吧 所以大家想想无限域上就是无限个无限个呃域的多项式是不是？\n[asr:u0218] 这个事儿都成立了。\n[asr:u0219] 对吧 有限的的，是不是不成立了，\n[asr:u0220] 对吧 所以这个注意啊 这个作为函数和作为多项式它是不同的 所以呢 大家要要注意一下 这嗯 不要说我就当做函数去研究了 有的时候还是不行 那下面其实咱们最重要的是什么呢 咱们要研究的是把这些所有的多项式啊 都\n[asr:u0221] 作为一个集合来研究。\n[asr:u0222] 不是一个一个的多项式去研究当然有的特殊情况了 一个多项式它是不是不可约的呀 然后怎么分解啊 那是一个一个去研究，\n[asr:u0223] 往往呢我们作为一个集合去研究。\n[asr:u0224] 研究什么呢？\n[asr:u0225] 研究这样的东西，所有的这个。\n[asr:u0226] 属于某一个域。\n[asr:u0227] 当然书上是写的P了。\n[asr:u0228] 一个域域书上写呃域的符号都用 p 来表示 所以以后你看谁用 p 来表示域的基本上就读过这本书。\n[asr:u0229] 哎那天我们在在在在朋友圈上看那个他说一个玉 p，\n[asr:u0230] 然后我问你是不是读这本书那个写的高斯代数吧？\n[asr:u0231] 他他说是，所以这是一个暗号哈。\n[asr:u0232] 谁要是用 p 来表示玉的话基本上都是这本书读出来。",
+    "stats": {
+      "board_lines": 43,
+      "ocr_chars": 1555,
+      "asr_chars": 1592
+    }
+  },
+  {
+    "question_id": "LA_1126_014",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-11-26",
+    "sec_indices": [
+      11,
+      12
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "P 为数域，零多项式无次数"
+    ],
+    "verified_question": "陈述并证明 P[x] 上的多项式带余除法定理（存在性与唯一性）。",
+    "required_conditions": [
+      "除式 g(x) \\neq 0（被除式 f(x) 可以为 0）",
+      "余式满足 r(x)=0 或 \\deg r(x) < \\deg g(x)"
+    ],
+    "reference_answer": "对任意 f(x), g(x)\\in P[x] 且 g(x)\\neq 0，存在唯一 q(x), r(x)\\in P[x] 使 f(x)=g(x)q(x)+r(x)，其中 r(x)=0 或 \\deg r < \\deg g。",
+    "reference_steps": [
+      "存在性：若 f=0 或 \\deg f < \\deg g 取 q=0, r=f；否则对 \\deg f 归纳消去首项",
+      "唯一性：若 g(q_1-q_2)=r_2-r_1 且 q_1\\neq q_2，比较次数得 \\deg g \\le \\deg(r_2-r_1) < \\deg g 矛盾"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Omitted g(x) != 0 condition or omitted r(x)=0 branch in degree inequality",
+    "earliest_error_stage": "WRITING",
+    "original_board": [
+      {
+        "src": "ocr:B012L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\mathbb{Q} \\subseteq \\mathbb{R}$"
+      },
+      {
+        "src": "ocr:B012L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x),g(x)\\in \\mathbb{Q}[x] \\subseteq \\mathbb{R}[x]$"
+      },
+      {
+        "src": "ocr:B012L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x)=g(x)q(x)+r(x)$"
+      },
+      {
+        "src": "ocr:B012L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$g(x)\\left(q(x)-q_1(x)\\right)=r_1(x)-r(x)$"
+      },
+      {
+        "src": "ocr:B012L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\forall f(x) \\ g(x) \\ \\exists!$"
+      },
+      {
+        "src": "ocr:B012L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x)=g(x)q(x)+r(x) \\quad \\partial(r(x))<\\partial(g(x))$"
+      },
+      {
+        "src": "ocr:B012L007",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$g(x) \\ r(x) 是唯一的$"
+      },
+      {
+        "src": "ocr:B012L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x)=g(x)q_1(x)+r_1(x)$"
+      },
+      {
+        "src": "ocr:B012L008",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x)=g(x)q_1(x)+r_1(x) \\quad \\partial(r_1(x))<\\partial(g(x))$"
+      },
+      {
+        "src": "ocr:B012L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$g(x)=g_1(x) \\ r(x)=r_1(x) \\Leftarrow$"
+      },
+      {
+        "src": "ocr:B013L030",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "证明"
+      },
+      {
+        "src": "ocr:B013L002",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "定义4 所有系数在数域 $P$ 中的一元多项式的全体，称为数域 $P$ 上的一元多项式环，记为 $P[x]$，$P$ 称为 $P[x]$ 的系数域．"
+      },
+      {
+        "src": "ocr:B013L003",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "多项式运算"
+      },
+      {
+        "src": "ocr:B013L004",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "行列式运算"
+      },
+      {
+        "src": "ocr:B013L005",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "矩阵运算"
+      },
+      {
+        "src": "ocr:B013L031",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "定义4 所有系数在数域 $P$ 中的一元多项式的全体，称为数域 $P$ 上的一元多项式环，记为 $P[x]$，$P$ 称为 $P[x]$ 的系数域．"
+      },
+      {
+        "src": "ocr:B013L006",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "向量组运算"
+      },
+      {
+        "src": "ocr:B013L007",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "方程组求解"
+      },
+      {
+        "src": "ocr:B013L008",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "上页"
+      },
+      {
+        "src": "ocr:B013L009",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "下页"
+      },
+      {
+        "src": "ocr:B013L010",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "返回"
+      },
+      {
+        "src": "ocr:B013L011",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "帮助"
+      },
+      {
+        "src": "ocr:B013L012",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "由以上证明看出，多项式乘积的首项系数就等于因子首项系数的乘积"
+      },
+      {
+        "src": "ocr:B013L013",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "显然，上面得出的结果都可以推广到多个多项式的情形"
+      },
+      {
+        "src": "ocr:B013L014",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "下面讨论多项式的运算所满足的规律"
+      },
+      {
+        "src": "ocr:B013L024",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "证明"
+      },
+      {
+        "src": "ocr:B013L034",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "中文(中国)"
+      },
+      {
+        "src": "ocr:B013L036",
+        "kind": "text",
+        "board": "boards/b11e00_s09.png",
+        "text": "8:57"
+      },
+      {
+        "src": "ocr:B013L029",
+        "kind": "formula",
+        "board": "boards/b11e00_s09.png",
+        "text": "$g(x)=h(x)$."
+      }
+    ],
+    "ocr_text": "[ocr:B012L001] $\\mathbb{Q} \\subseteq \\mathbb{R}$\n[ocr:B012L002] $f(x),g(x)\\in \\mathbb{Q}[x] \\subseteq \\mathbb{R}[x]$\n[ocr:B012L003] $f(x)=g(x)q(x)+r(x)$\n[ocr:B012L010] $g(x)\\left(q(x)-q_1(x)\\right)=r_1(x)-r(x)$\n[ocr:B012L005] $\\forall f(x) \\ g(x) \\ \\exists!$\n[ocr:B012L006] $f(x)=g(x)q(x)+r(x) \\quad \\partial(r(x))<\\partial(g(x))$\n[ocr:B012L007] $g(x) \\ r(x) 是唯一的$\n[ocr:B012L004] $f(x)=g(x)q_1(x)+r_1(x)$\n[ocr:B012L008] $f(x)=g(x)q_1(x)+r_1(x) \\quad \\partial(r_1(x))<\\partial(g(x))$\n[ocr:B012L009] $g(x)=g_1(x) \\ r(x)=r_1(x) \\Leftarrow$\n[ocr:B013L030] 证明\n[ocr:B013L002] 定义4 所有系数在数域 $P$ 中的一元多项式的全体，称为数域 $P$ 上的一元多项式环，记为 $P[x]$，$P$ 称为 $P[x]$ 的系数域．\n[ocr:B013L003] 多项式运算\n[ocr:B013L004] 行列式运算\n[ocr:B013L005] 矩阵运算\n[ocr:B013L031] 定义4 所有系数在数域 $P$ 中的一元多项式的全体，称为数域 $P$ 上的一元多项式环，记为 $P[x]$，$P$ 称为 $P[x]$ 的系数域．\n[ocr:B013L006] 向量组运算\n[ocr:B013L007] 方程组求解\n[ocr:B013L008] 上页\n[ocr:B013L009] 下页\n[ocr:B013L010] 返回\n[ocr:B013L011] 帮助\n[ocr:B013L012] 由以上证明看出，多项式乘积的首项系数就等于因子首项系数的乘积\n[ocr:B013L013] 显然，上面得出的结果都可以推广到多个多项式的情形\n[ocr:B013L014] 下面讨论多项式的运算所满足的规律\n[ocr:B013L024] 证明\n[ocr:B013L034] 中文(中国)\n[ocr:B013L036] 8:57\n[ocr:B013L029] $g(x)=h(x)$.",
+    "asr_text": "[asr:u0314] 当然以后我们在这个环上还研究它的那个理想啊 它的商环呀，呃一系列的这个性质。\n[asr:u0315] 当然我们现在研究这个环的性质的时候呢，还是不是集合的作为一个呃子集的角度去研究，\n[asr:u0316] 还是研究这个这个上边的这个多项式环的。\n[asr:u0317] 它的多项式之间的一些性质，两个多项式之间的一些关系，\n[asr:u0318] 咱们是从这个角度去研究这个这个多项式含的，就是两个多项式之间的关系，\n[asr:u0319] 两个多项式之间的关系，我们关心的是两个多项式之之间有什么样的关系，\n[asr:u0320] 两个多项式之间有什么样的关系啊？\n[asr:u0321] 其实，它好多的。\n[asr:u0322] 好多的性质是来源于它对吧？\n[asr:u0323] 两个整数之间的关系我们研究一般它的大小是吧？\n[asr:u0324] 除了大小之外呢？\n[asr:u0325] 两个整数大小知道了，它们是不是相互整除啊是吧？\n[asr:u0326] 也是考虑这样。\n[asr:u0327] 同样我们考虑这个多项式是是是不是相互整除？\n[asr:u0328] 那随便写一个多多项式，这个你们说吧，多项式是多少？\n[asr:u0329] 你们吉祥数是多少？\n[asr:u0330] 九六吧，行哈，六和x的多少次方？\n[asr:u0331] 平方平方小点，三十方，三十方加上了后边七郎行吧。\n[asr:u0332] 还加六。\n[asr:u0333] 七x方，再加上了。\n[asr:u0334] 八 x 加上九呗，是吧？\n[asr:u0335] 这个一个多项式，你这边再给一个多项式，给一个多项式，你随便，这边系数是多少？\n...（中略）...\n[asr:u0481] 带一除法，就我就就直接那样去去去除就可以了，对吧？\n[asr:u0482] 如果愿意写的干净一点呢，就可以用什么归纳法，对吧？\n[asr:u0483] 可以用归纳法去去做。\n[asr:u0484] 呃，如果那那种写法也是可以的。\n[asr:u0485] 那下面我们只是证明它的唯一性就可以了，对吧？\n[asr:u0486] 它的唯一性，也就是说，\n[asr:u0487] 如果再有 f x 等于 q e x g x 加上 r e x 也满足这个 r e x 小于它的次数的话。\n[asr:u0488] 那我们要证明唯一，就要推出来 qx 等于 qe x， rx 等于 re，对吧？\n[asr:u0489] 这如果这就叫这就叫做唯一了吧？\n[asr:u0490] 所以我们要看，如果它还等于它，那是不是能推出它了？\n[asr:u0491] 那等于它，它是不是直接减就可以了？\n[asr:u0492] 它减它是不是就等于零了？\n[asr:u0493] 所以就得到了 qe。\n[asr:u0494] x 减去了 qx 乘以 gx。\n[asr:u0495] 它就等于 R E X。\n[asr:u0496] 减去两二x，是这样的吗？\n[asr:u0497] 那看它，它的次数和它的次数之间的关系，它的次数不会超过它吧？\n[asr:u0498] 肯定要比它小的，对不对？\n[asr:u0499] 那它的次数，它如果不等于零的话，不是一个常数的话，不是一个零次的多项式的话，\n[asr:u0500] 那是不是一定要比它大？\n[asr:u0501] 所以就矛盾了，所以就推出来它这是定理。\n[asr:u0502] 所以这就是带一个厨房，我们休息会儿，接着一会儿，接着往下看。",
+    "stats": {
+      "board_lines": 29,
+      "ocr_chars": 1116,
+      "asr_chars": 1483
+    }
+  },
+  {
+    "question_id": "LA_1126_015",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-11-26",
+    "sec_indices": [
+      16,
+      17
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "P[x] 带余除法"
+    ],
+    "verified_question": "用辗转相除法证明任意不全为零的 f(x), g(x)\\in P[x] 存在最大公因式 d(x)，且可表为 u(x)f(x)+v(x)g(x)。",
+    "required_conditions": [
+      "f, g 不全为零",
+      "做带余除法前须说明除式 g(x)\\neq 0（若 g=0 则 d=f）"
+    ],
+    "reference_answer": "若 g=0 则 (f,0)=f；若 g\\neq 0，反复带余除法因余式次数严格递减必在有限步后 r_{s+1}=0，最后一个非零余式 r_s 即为最大公因式且可回代为 u f + v g。",
+    "reference_steps": [
+      "处理 g=0 边界；对 g\\neq 0 构造次数严格递减余式序列",
+      "证明公因式集合不变并由回代得 Bézout 等式"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "none (clean control, watch g!=0 boundary)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B021L001",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "整除则$f(x)$ $\\exists$ $r(x)$ s.t $f(x)=g(x)r(x)$"
+      },
+      {
+        "src": "ocr:B021L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$f(x)=f(x)r(x)g(x)$ $\\begin{cases} f(x)=0 \\Rightarrow g(x)=0 \\\\ f(x) \\neq 0 \\Rightarrow r(x)g(x)=1 \\end{cases}$"
+      },
+      {
+        "src": "ocr:B021L004",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\Leftarrow$ $f(x)=g(x)r(x)$ 由定义"
+      },
+      {
+        "src": "ocr:B021L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\Rightarrow$ $f(x)=g(x)r(x)+0$ $\\Rightarrow$ $f(x)=g(x)r(x)$"
+      },
+      {
+        "src": "ocr:B021L006",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$f(x) \\mid g(x)$ $g(x) \\mid f(x)$ $\\iff$ $g(x)$为$f(x)$的常数倍"
+      },
+      {
+        "src": "ocr:B021L002",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$f(x) \\mid 0$ $l \\mid f(x)$"
+      },
+      {
+        "src": "ocr:B021L007",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\Downarrow$ $\\Downarrow$"
+      },
+      {
+        "src": "ocr:B021L008",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$g(x)=f(x)r(x)$ $f(x)=g(x)g(x)$"
+      },
+      {
+        "src": "ocr:B021L003",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "整除$\\iff$余式为0"
+      },
+      {
+        "src": "ocr:B021L009",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\Downarrow$"
+      },
+      {
+        "src": "ocr:B017L005",
+        "kind": "text",
+        "board": "boards/b01e00_s04.png",
+        "text": "$q(x)$"
+      },
+      {
+        "src": "ocr:B017L006",
+        "kind": "formula",
+        "board": "boards/b01e00_s04.png",
+        "text": "$f(x)\\mid g_i(x)\\quad \\forall i\\mid f(x)\\mid \\sum \\mu_i(x)g_i(x)$"
+      },
+      {
+        "src": "ocr:B017L007",
+        "kind": "formula",
+        "board": "boards/b01e00_s04.png",
+        "text": "$F[x]\\subseteq E[x]$"
+      },
+      {
+        "src": "ocr:B017L008",
+        "kind": "text",
+        "board": "boards/b01e00_s04.png",
+        "text": "$f(x),g(x)$"
+      }
+    ],
+    "ocr_text": "[ocr:B021L001] 整除则$f(x)$ $\\exists$ $r(x)$ s.t $f(x)=g(x)r(x)$\n[ocr:B021L010] $f(x)=f(x)r(x)g(x)$ $\\begin{cases} f(x)=0 \\Rightarrow g(x)=0 \\\\ f(x) \\neq 0 \\Rightarrow r(x)g(x)=1 \\end{cases}$\n[ocr:B021L004] $\\Leftarrow$ $f(x)=g(x)r(x)$ 由定义\n[ocr:B021L005] $\\Rightarrow$ $f(x)=g(x)r(x)+0$ $\\Rightarrow$ $f(x)=g(x)r(x)$\n[ocr:B021L006] $f(x) \\mid g(x)$ $g(x) \\mid f(x)$ $\\iff$ $g(x)$为$f(x)$的常数倍\n[ocr:B021L002] $f(x) \\mid 0$ $l \\mid f(x)$\n[ocr:B021L007] $\\Downarrow$ $\\Downarrow$\n[ocr:B021L008] $g(x)=f(x)r(x)$ $f(x)=g(x)g(x)$\n[ocr:B021L003] 整除$\\iff$余式为0\n[ocr:B021L009] $\\Downarrow$\n[ocr:B017L005] $q(x)$\n[ocr:B017L006] $f(x)\\mid g_i(x)\\quad \\forall i\\mid f(x)\\mid \\sum \\mu_i(x)g_i(x)$\n[ocr:B017L007] $F[x]\\subseteq E[x]$\n[ocr:B017L008] $f(x),g(x)$",
+    "asr_text": "[asr:u0567] 那如果 f(x) 不等于零，这是不是就是可以消去律了？\n[asr:u0568] 这是 f x 等于零推出 g x 也等于零。\n[asr:u0569] 如果 f x 不等于零，那你推出来 h x 乘以 g，呃 k o x。\n[asr:u0572] 它乘它等于一个常数，那也就是说，它是它的一个常数倍，对吧？\n[asr:u0585] 这这件事情呢，那那把它写出来，就得到 g x 等于 f x 乘以一个 h x。\n[asr:u0594] 如果 f x 整除 g x。\n[asr:u0595] 则 f x 整除 sigma u i x j x，这个就不证了，这个是很显然的，\n[asr:u0596] 对吧？\n[asr:u0597] 那下面再回到这个问题呢？\n[asr:u0598] 什么问题呢？\n[asr:u0599] 既是一个域，有它比大比它大的另外一个域，那么找 f x 和 g x。\n[asr:u0600] 都在这个里面，对吧？\n[asr:u0601] 那它在这个 e x 当中整除。\n[asr:u0602] 有整除关系，我们现在都它属于它的，\n[asr:u0604] 那在 p s 当中是不是也有整除关系呢？\n[asr:u0605] 是不是又回到刚才我们说的那个障眼法那儿去了？\n[asr:u0606] 那个障眼法，是不是在这同样是障眼法，对吧？\n[asr:u0607] 你因有有带余除法，你抓住带余除法的本质之后，它整除的充要条件是是那个，\n[asr:u0608] 是那余式等于零嘛，对吧？\n[asr:u0609] 那它在这整除，那当然也是在这是整除。\n[asr:u0610] 刚才说的那个 qx rx 都属于这个地方。\n[asr:u0611] 是吧？\n...（中略）...\n[asr:u0744] 所以最后总会有一个，它就等于零了。\n[asr:u0745] 这个rs。\n[asr:u0746] 加二x，它就等于零了。\n[asr:u0747] 总有一步，它这个就就等于零嘛。\n[asr:u0749] s减一零，它的。\n[asr:u0750] 最大公呃最最大公因式知道了，\n[asr:u0751] 所以这些是不是就把 f x g s 最大公因式找出来了？\n[asr:u0752] 那这样是不是就可以？\n[asr:u0753] 这样一直下去是不是就证明它的存在性啊？\n[asr:u0754] 所以最大公因式是存在的。\n[asr:u0755] 那你看咱们这儿是用的什么呀？\n[asr:u0756] 这一步用到这一步是用的什么？\n[asr:u0757] 带余除法吧，第下一步是用它和它的带余除法，对吧？\n[asr:u0758] 那再下一步呢？\n[asr:u0759] 用它和它的带余除法，它和它的带余除法，是不是这样的？\n[asr:u0760] 都是用带余除法做出来的，对吧？\n[asr:u0761] 这个其实本质就是带余除法，当然有个名叫做什么？\n[asr:u0762] 是这样震动下去震动到最后一步转移，所以这不就证明了什么了？\n[asr:u0763] 证明了这个它的最大公因式是不是一定这样？\n[asr:u0764] 不光是证明它存在性了，是是不是按照这个办法都可以把它找出来呀？\n[asr:u0765] 对吧？\n[asr:u0603] 我们现在知道 f x 和 g x 在 e x 当中有整除关系，",
+    "stats": {
+      "board_lines": 14,
+      "ocr_chars": 740,
+      "asr_chars": 1413
+    }
+  },
+  {
+    "question_id": "LA_1201_016",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-12-01",
+    "sec_indices": [
+      2,
+      3
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "不可约多项式 p(x) 整除乘积必整除其一因子"
+    ],
+    "verified_question": "证明 P[x] 中非常数多项式不可约分解的唯一性（在因子次序与非零常数倍意义下），并注意类比整数唯一分解时的 l \\ge 2 条件。",
+    "required_conditions": [
+      "f(x) 次数 \\ge 1",
+      "对因子个数 s 归纳（基础情形 s=1 明确验证）",
+      "整数类比须限定正整数 l \\ge 2"
+    ],
+    "reference_answer": "设 p_1\\cdots p_s = q_1\\cdots q_t，对 s 归纳：s=1 时由不可约性得 t=1 且 p_1,q_1 相伴；一般情形 p_1 整除某 q_j，调序消去后由归纳假设得 s=t 且对应相伴。",
+    "reference_steps": [
+      "基础步 s=1 需说明 t=1",
+      "归纳步用不可约整除引理匹配 p_1 与某个 q_j，两边消去后降到 s-1",
+      "若类比算术基本定理，需写正整数 l \\ge 2"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Incomplete induction base/order or missing l >= 2 in integer analogy",
+    "earliest_error_stage": "WRITING",
+    "original_board": [
+      {
+        "src": "ocr:B002L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$P_1(x) \\mid g_1(x)\\cdots g_t(x) = g(x)$"
+      },
+      {
+        "src": "ocr:B002L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\Rightarrow \\exists i_1 \\in \\overline{1\\cdots t} \\ \\text{s.t} \\ \\underline{P_1(x) \\mid g_{i_1}(x)} \\Rightarrow P_1(x) = c_1 g_{i_1}(x)$"
+      },
+      {
+        "src": "ocr:B002L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\underline{P_1(x)\\cdots P_s(x)} \\mid \\underline{g_1(x)\\cdots \\hat{g}_{i_1}(x)\\cdots g_t(x)} = \\frac{g(x)}{g_{i_1}(x)} = \\frac{g(x)}{c_1 P_1(x)}$"
+      },
+      {
+        "src": "ocr:B002L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\Rightarrow \\exists i_2 \\in \\overline{1\\cdots t} \\ \\text{s.t.} \\ P_2(x) \\mid g_{i_2}(x) \\Rightarrow P_2(x) = c_2 g_{i_2}(x)$"
+      },
+      {
+        "src": "ocr:B002L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$P_s(x) \\exists i_s \\in \\overline{1\\cdots t} \\ \\text{s.t.} \\ P_s(x) \\mid g_{i_s}(x) \\Rightarrow P_s(x) = c_s g_{i_s}(x)$"
+      },
+      {
+        "src": "ocr:B002L011",
+        "kind": "text",
+        "board": "boards/b00e00_s01.png",
+        "text": "$f(x)$不可约 $\\forall g(x)$"
+      },
+      {
+        "src": "ocr:B003L001",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$(f(x), g(x)) = \\begin{cases} 1 \\implies 互素 \\\\ c f(x) \\implies f(x) \\mid g(x) \\end{cases}$"
+      },
+      {
+        "src": "ocr:B003L002",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$f(x) \\mid g(x) h(x) \\implies f(x) \\mid g(x) 或 f(x) \\mid h(x)$"
+      },
+      {
+        "src": "ocr:B003L003",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$f(x) \\mid g(x) \\implies (f(x), g(x)) = 1 \\implies f(x) \\mid h(x)$"
+      },
+      {
+        "src": "ocr:B003L004",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$f(x) \\mid g_1(x) \\cdots g_s(x) \\implies f(x) \\mid g_i(x)$"
+      },
+      {
+        "src": "ocr:B003L005",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$g(x) \\in P[x] 则 g(x) 可以写成若干不可约多项式 \\quad p_1(x) \\cdots p_s(x) 不可约$"
+      },
+      {
+        "src": "ocr:B003L006",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$g(x) = p_1(x) \\cdots p_s(x) = q_1(x) \\cdots q_t(x)$"
+      },
+      {
+        "src": "ocr:B003L017",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_1(x) \\to q_{i_1}(x)$"
+      },
+      {
+        "src": "ocr:B003L018",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_2(x) \\to q_{i_2}(x)$"
+      },
+      {
+        "src": "ocr:B003L021",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_1(x) = c_1 q_{i_1}(x)$"
+      },
+      {
+        "src": "ocr:B003L022",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_2(x) = c_2 q_{i_2}(x)$"
+      },
+      {
+        "src": "ocr:B003L024",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_s(x) = c_s q_{i_s}(x)$"
+      },
+      {
+        "src": "ocr:B003L007",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_1(x) \\mid g(x) \\implies p_1(x) \\mid q_1(x) \\cdots q_t(x)$"
+      },
+      {
+        "src": "ocr:B003L008",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\implies \\exists i_1, p_1(x) \\mid q_{i_1}(x)$"
+      },
+      {
+        "src": "ocr:B003L019",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\vdots$"
+      },
+      {
+        "src": "ocr:B003L009",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\implies p_1(x) = c_1 q_{i_1}(x)$"
+      },
+      {
+        "src": "ocr:B003L010",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_1(x) \\mid g(x) 去掉 q_{i_1}(x) \\implies p_1(x) \\mid q_1(x) \\cdots \\widehat{q_{i_1}(x)} \\cdots q_t(x)$"
+      },
+      {
+        "src": "ocr:B003L011",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\implies p_1(x) \\mid q_{i_2}(x)$"
+      },
+      {
+        "src": "ocr:B003L012",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\implies p_1(x) = c_1 q_{i_2}(x)$"
+      },
+      {
+        "src": "ocr:B003L013",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\vdots$"
+      },
+      {
+        "src": "ocr:B003L014",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_s(x) \\mid g(x) 去掉 q_{i_1}(x) \\cdots q_{i_{s-1}}(x) \\implies p_s(x) \\mid q_{i_s}(x)$"
+      },
+      {
+        "src": "ocr:B003L015",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\implies p_s(x) = c_s q_{i_s}(x)$"
+      },
+      {
+        "src": "ocr:B003L020",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$p_s(x) \\to q_{i_s}(x)$"
+      },
+      {
+        "src": "ocr:B003L023",
+        "kind": "text",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\vdots$"
+      },
+      {
+        "src": "ocr:B003L016",
+        "kind": "formula",
+        "board": "boards/b00e01_s00.png",
+        "text": "$\\implies s = t$"
+      }
+    ],
+    "ocr_text": "[ocr:B002L001] $P_1(x) \\mid g_1(x)\\cdots g_t(x) = g(x)$\n[ocr:B002L002] $\\Rightarrow \\exists i_1 \\in \\overline{1\\cdots t} \\ \\text{s.t} \\ \\underline{P_1(x) \\mid g_{i_1}(x)} \\Rightarrow P_1(x) = c_1 g_{i_1}(x)$\n[ocr:B002L003] $\\underline{P_1(x)\\cdots P_s(x)} \\mid \\underline{g_1(x)\\cdots \\hat{g}_{i_1}(x)\\cdots g_t(x)} = \\frac{g(x)}{g_{i_1}(x)} = \\frac{g(x)}{c_1 P_1(x)}$\n[ocr:B002L004] $\\Rightarrow \\exists i_2 \\in \\overline{1\\cdots t} \\ \\text{s.t.} \\ P_2(x) \\mid g_{i_2}(x) \\Rightarrow P_2(x) = c_2 g_{i_2}(x)$\n[ocr:B002L005] $P_s(x) \\exists i_s \\in \\overline{1\\cdots t} \\ \\text{s.t.} \\ P_s(x) \\mid g_{i_s}(x) \\Rightarrow P_s(x) = c_s g_{i_s}(x)$\n[ocr:B002L011] $f(x)$不可约 $\\forall g(x)$\n[ocr:B003L001] $(f(x), g(x)) = \\begin{cases} 1 \\implies 互素 \\\\ c f(x) \\implies f(x) \\mid g(x) \\end{cases}$\n[ocr:B003L002] $f(x) \\mid g(x) h(x) \\implies f(x) \\mid g(x) 或 f(x) \\mid h(x)$\n[ocr:B003L003] $f(x) \\mid g(x) \\implies (f(x), g(x)) = 1 \\implies f(x) \\mid h(x)$\n[ocr:B003L004] $f(x) \\mid g_1(x) \\cdots g_s(x) \\implies f(x) \\mid g_i(x)$\n[ocr:B003L005] $g(x) \\in P[x] 则 g(x) 可以写成若干不可约多项式 \\quad p_1(x) \\cdots p_s(x) 不可约$\n[ocr:B003L006] $g(x) = p_1(x) \\cdots p_s(x) = q_1(x) \\cdots q_t(x)$\n[ocr:B003L017] $p_1(x) \\to q_{i_1}(x)$\n[ocr:B003L018] $p_2(x) \\to q_{i_2}(x)$\n[ocr:B003L021] $p_1(x) = c_1 q_{i_1}(x)$\n[ocr:B003L022] $p_2(x) = c_2 q_{i_2}(x)$\n[ocr:B003L024] $p_s(x) = c_s q_{i_s}(x)$\n[ocr:B003L007] $p_1(x) \\mid g(x) \\implies p_1(x) \\mid q_1(x) \\cdots q_t(x)$\n[ocr:B003L008] $\\implies \\exists i_1, p_1(x) \\mid q_{i_1}(x)$\n[ocr:B003L019] $\\vdots$\n[ocr:B003L009] $\\implies p_1(x) = c_1 q_{i_1}(x)$\n[ocr:B003L010] $p_1(x) \\mid g(x) 去掉 q_{i_1}(x) \\implies p_1(x) \\mid q_1(x) \\cdots \\widehat{q_{i_1}(x)} \\cdots q_t(x)$\n[ocr:B003L011] $\\implies p_1(x) \\mid q_{i_2}(x)$\n[ocr:B003L012] $\\implies p_1(x) = c_1 q_{i_2}(x)$\n[ocr:B003L013] $\\vdots$\n[ocr:B003L014] $p_s(x) \\mid g(x) 去掉 q_{i_1}(x) \\cdots q_{i_{s-1}}(x) \\implies p_s(x) \\mid q_{i_s}(x)$\n[ocr:B003L015] $\\implies p_s(x) = c_s q_{i_s}(x)$\n[ocr:B003L020] $p_s(x) \\to q_{i_s}(x)$\n[ocr:B003L023] $\\vdots$\n[ocr:B003L016] $\\implies s = t$",
+    "asr_text": "[asr:u0366] 定义在是某一个域上的。\n[asr:u0367] 那解决了不能分解，什么叫做不能分解的问题？\n[asr:u0368] 那下面的问题就是说，任何一个多项式是不是都能分解成，\n[asr:u0369] 在某一个域上都能分解到不可分、不能分解的程度呢？\n[asr:u0370] 是不是都能分解成不能分解的程度？\n[asr:u0371] 不能分解的程度，即也就是用我们这儿的概念就是是什么？\n[asr:u0372] 不能分解了，它已经写分解成不能分解的程度了。\n[asr:u0373] 用我们现在的行话来说是什么？\n[asr:u0374] 它可以写成不可约多项式的乘积，对吧？\n[asr:u0375] 那也就是说，任\n[asr:u0376] f。\n[asr:u0377] g(x)属于它当中，则。\n[asr:u0378] gx。\n[asr:u0379] 可以写成。\n[asr:u0380] 若干不可约。\n[asr:u0381] 多项式的积，对吧？\n[asr:u0382] 写成这种程度，是不是就不能分解了？\n[asr:u0383] 那不能分解，翻译成用我们刚才的语言，是不是就就变成这个？\n[asr:u0384] 它写成不可约多项式的积，就不能分解了。\n[asr:u0385] 那是不是任何域上任何一个多项式，都可以写成不可约多项式的积呢？\n[asr:u0386] 是不是？\n[asr:u0387] 这怎么去证啊？\n...（中略）...\n[asr:u0544] 是不是主要是用了这一点啊？\n[asr:u0545] 这一点从哪儿来的？\n[asr:u0546] 不可约。\n[asr:u0547] 那整数上是不是可以定义不可约呢？\n[asr:u0548] 那是不是也可以定义整除呢？\n[asr:u0549] 整除那一边是不是也是由什么来得到的？\n[asr:u0550] 带余除法。\n[asr:u0551] 那整数上是不是有带余除法呢？\n[asr:u0552] 是不是就是除法嘛？\n[asr:u0553] 小学里学的除法就叫带余除法，那就是除法。\n[asr:u0554] 那除法一系一一系列过来之后，这个都是一样，对吧？\n[asr:u0555] 所以在整数上也可以有类似的结论。\n[asr:u0556] 你完全回去按照那个证明在整数上去写，由代数出发，把这个走到这儿，这个分解唯一性，\n[asr:u0557] 那用整数上的语言写一遍，完全是一样的。\n[asr:u0558] 所以你看这个证明的思路和整数上的证明的思路是一样的，对吧？\n[asr:u0559] 所以整数上的就任意给一个整数 l。\n[asr:u0560] 那我们首先要定义整数上的素数的概念。\n[asr:u0561] 什么叫素数？\n[asr:u0562] 不能再分解成两个绝对值比它真小的数的乘积了，是吧？\n[asr:u0563] 这是次数，那儿是直接写绝对值就可以，它可以比较大些。\n[asr:u0564] 所以有素数的概念，那任意一个 l 都可以写成 l 一。\n[asr:u0565] 乘以 l s 的形式，任何一个整数都可以唯一的写成若干个素数的乘积，是吧？",
+    "stats": {
+      "board_lines": 30,
+      "ocr_chars": 2076,
+      "asr_chars": 1315
+    }
+  },
+  {
+    "question_id": "LA_1201_017",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-12-01",
+    "sec_indices": [
+      14,
+      15
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "P 为数域（特征 0），f'(x) 为形式导数"
+    ],
+    "verified_question": "证明不可约多项式 p(x) 是 f(x) 的 k 重因式（k\\ge 1）时，p(x)^{k-1} \\mid f'(x)；特别地 f(x) 无重因式 \\iff (f(x), f'(x))=1。",
+    "required_conditions": [
+      "数域特征为 0（保证 p'(x)\\neq 0）",
+      "k \\ge 1"
+    ],
+    "reference_answer": "写 f=p^k g (p\\nmid g)，求导得 f'=p^{k-1}(k p' g + p g')，因 \\mathrm{char}(P)=0 故 k p'\\neq 0 且 p\\nmid k p' g，从而 p^{k-1}\\| f'。",
+    "reference_steps": [
+      "利用乘积求导法则展开 f'",
+      "利用特征 0 保证 k\\neq 0 且 \\deg p' < \\deg p \\implies p\\nmid p'"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B014L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s08.png",
+        "text": "$f(x): P \\to P$"
+      },
+      {
+        "src": "ocr:B014L003",
+        "kind": "text",
+        "board": "boards/b00e00_s08.png",
+        "text": "$x \\mapsto f(x)$"
+      },
+      {
+        "src": "ocr:B014L007",
+        "kind": "text",
+        "board": "boards/b00e00_s08.png",
+        "text": "$f(\\alpha)=0$，称 $\\alpha$ 为 $f(x)$ 的根，$x-\\alpha \\mid f(x)$"
+      },
+      {
+        "src": "ocr:B014L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s08.png",
+        "text": "$x-\\alpha \\mid f(x) \\Leftrightarrow f(\\alpha)=0$"
+      },
+      {
+        "src": "ocr:B014L008",
+        "kind": "text",
+        "board": "boards/b00e00_s08.png",
+        "text": "$x-\\alpha$为$f(x)$的因式"
+      },
+      {
+        "src": "ocr:B014L009",
+        "kind": "text",
+        "board": "boards/b00e00_s08.png",
+        "text": "称 $\\alpha$ 为 $f(x)$ 的 $k$ 重根"
+      },
+      {
+        "src": "ocr:B015L002",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "若存在 $n+1$ 个不同值 $\\in P$"
+      },
+      {
+        "src": "ocr:B015L005",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "$g(x)\\ f^{(0)}(x)\\ \\ R=2重$"
+      },
+      {
+        "src": "ocr:B015L006",
+        "kind": "text",
+        "board": "boards/b00e01_s05.png",
+        "text": "$\\vdots$"
+      },
+      {
+        "src": "ocr:B015L001",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$\\max(\\partial(f(x)), \\partial g(x)) \\leq n$"
+      },
+      {
+        "src": "ocr:B015L003",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$s.t\\ f(a_i)=g(a_i)\\ i=1\\cdots n+1$"
+      },
+      {
+        "src": "ocr:B015L004",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$\\forall x\\ f(x)=g(x)$"
+      },
+      {
+        "src": "ocr:B015L007",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$g(x)\\ f^{(k)}(x)\\ \\ 1-$"
+      },
+      {
+        "src": "ocr:B015L008",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$g(x)\\ f^{(2)}(x)\\ \\ -$"
+      },
+      {
+        "src": "ocr:B015L009",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$g^k(x) \\times f'(x)\\ \\ R=1$"
+      },
+      {
+        "src": "ocr:B015L010",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$g(x) \\times g'(x) h(x) + g^k(x) h(x)$"
+      },
+      {
+        "src": "ocr:B015L011",
+        "kind": "formula",
+        "board": "boards/b00e01_s05.png",
+        "text": "$k=1\\ g(x) (g'(x)-1) h(x)$"
+      }
+    ],
+    "ocr_text": "[ocr:B014L002] $f(x): P \\to P$\n[ocr:B014L003] $x \\mapsto f(x)$\n[ocr:B014L007] $f(\\alpha)=0$，称 $\\alpha$ 为 $f(x)$ 的根，$x-\\alpha \\mid f(x)$\n[ocr:B014L006] $x-\\alpha \\mid f(x) \\Leftrightarrow f(\\alpha)=0$\n[ocr:B014L008] $x-\\alpha$为$f(x)$的因式\n[ocr:B014L009] 称 $\\alpha$ 为 $f(x)$ 的 $k$ 重根\n[ocr:B015L002] 若存在 $n+1$ 个不同值 $\\in P$\n[ocr:B015L005] $g(x)\\ f^{(0)}(x)\\ \\ R=2重$\n[ocr:B015L006] $\\vdots$\n[ocr:B015L001] $\\max(\\partial(f(x)), \\partial g(x)) \\leq n$\n[ocr:B015L003] $s.t\\ f(a_i)=g(a_i)\\ i=1\\cdots n+1$\n[ocr:B015L004] $\\forall x\\ f(x)=g(x)$\n[ocr:B015L007] $g(x)\\ f^{(k)}(x)\\ \\ 1-$\n[ocr:B015L008] $g(x)\\ f^{(2)}(x)\\ \\ -$\n[ocr:B015L009] $g^k(x) \\times f'(x)\\ \\ R=1$\n[ocr:B015L010] $g(x) \\times g'(x) h(x) + g^k(x) h(x)$\n[ocr:B015L011] $k=1\\ g(x) (g'(x)-1) h(x)$",
+    "asr_text": "[asr:u1039] 看啊，这些是不是和域有关系？\n[asr:u1040] 域的域当中有没有无穷元素啊，还是有有限元素啊？\n[asr:u1041] 域的特征是不是这个和域有关系吗？\n[asr:u1042] 都没关系。\n[asr:u1043] 那下面 f x。\n[asr:u1044] 啊，我们首先要定义 f(x) 的根，这如果 f(alpha) 等于零，就称\n[asr:u1045] alpha为 f x 的根。\n[asr:u1046] 根。\n[asr:u1047] 那是它的根的充要条件是 x alpha 减 alpha 整除。\n[asr:u1048] 那如果 x 减 r 的话，为 f x 的。\n[asr:u1049] k重因式。\n[asr:u1050] 那么就称。\n[asr:u1051] 阿尔法为 f x 的。\n[asr:u1052] 環境。\n[asr:u1053] k重根，那么我们f x如果它的次数。\n[asr:u1054] 等于 n 的话。\n[asr:u1055] 它会有多少个根呢？\n[asr:u1056] 任意一个去，现在没说在什么意义。\n[asr:u1057] 当然，根算重数，重根算你算它的重数啊，对吧？\n[asr:u1058] 这个如果是k重的，相当于。\n[asr:u1059] 这是它的k个根，这叫算从呃从根算从数。\n[asr:u1063] 对吧？\n[asr:u1064] 那下面就看两个多项式。\n[asr:u1065] 它两个多项式，它的次数和它的次数。\n[asr:u1066] 不超过 n。\n[asr:u1067] 如果。\n[asr:u1068] 存在，n加一个。\n[asr:u1069] 同的。\n[asr:u1070] P.\n[asr:u1071] 不同的值，然后我们当然这是说 alpha 一 alpha n 加一呢，\n[asr:u1072] 使得 f alpha i 等于 g alpha i 的话。\n[asr:u1073] M.G.X。\n[asr:u1074] 这个有问题吗？\n[asr:u1075] 没有问题，为什么呢？\n[asr:u1076] 因为它俩的从数，它俩的次数不超过 n，\n[asr:u1077] 那么 f(x) 减 g(x) 的次数是不是也不会超过 n 呢？",
+    "stats": {
+      "board_lines": 17,
+      "ocr_chars": 751,
+      "asr_chars": 957
+    }
+  },
+  {
+    "question_id": "LA_1210_018",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-12-10",
+    "sec_indices": [
+      3
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "F^* = F \\setminus \\{0\\} 为有限域乘法群"
+    ],
+    "verified_question": "定义有限群元素 \\alpha 的阶 o(\\alpha)，证明 \\alpha^k = 1 \\iff o(\\alpha) \\mid k，并明确正整数条件。",
+    "required_conditions": [
+      "o(\\alpha) 是使 \\alpha^m=1 的最小正整数（m \\in \\mathbb{Z}_{>0}）",
+      "k \\in \\mathbb{Z}"
+    ],
+    "reference_answer": "o(\\alpha)=\\min\\{m\\in\\mathbb{Z}_{>0}: \\alpha^m=1\\}。对任意整数 k，带余除法写 k=q\\cdot o(\\alpha)+r (0\\le r < o(\\alpha))，由 \\alpha^r=1 与最小正整数性得 r=0。",
+    "reference_steps": [
+      "明确 o(\\alpha) 为最小正整数（不可仅写整数或非负整数，否则 m=0 使 \\alpha^0=1）",
+      "用整数带余除法证明整除性"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Omitted positive integer requirement in definition of element order",
+    "earliest_error_stage": "WRITING",
+    "original_board": [
+      {
+        "src": "ocr:B004L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\mathbb{F} = \\{ \\beta, \\cdots, \\beta_{p^n} \\} \\ni \\beta$"
+      },
+      {
+        "src": "ocr:B004L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\langle (123 \\cdots n) \\rangle \\quad A = \\begin{pmatrix} 1 & 0 & 0 \\\\ 0 & 0 & 1 \\\\ 0 & 1 & 0 \\end{pmatrix} = \\langle A \\rangle$"
+      },
+      {
+        "src": "ocr:B004L007",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\alpha \\mathbb{F}^* = \\{ \\alpha \\alpha_1 \\cdots \\alpha \\alpha_{p-1} \\}$"
+      },
+      {
+        "src": "ocr:B004L008",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\underline{\\alpha_1 \\cdots \\alpha_{p-1}} = \\alpha^{p-1} \\underline{\\alpha_1 \\cdots \\alpha_{p-1}}$"
+      },
+      {
+        "src": "ocr:B004L011",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\beta^{o(\\alpha \\beta)} \\in \\langle \\beta \\rangle \\quad o(\\beta) \\mid o(\\beta)$"
+      },
+      {
+        "src": "ocr:B004L013",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$= (\\alpha^{-1})^{o(\\alpha \\beta)}$"
+      },
+      {
+        "src": "ocr:B004L014",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\langle \\alpha \\rangle$"
+      },
+      {
+        "src": "ocr:B004L015",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\alpha^2 \\in$"
+      },
+      {
+        "src": "ocr:B004L016",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$(\\alpha^2)^{o(\\alpha)} = (\\alpha^{o(\\alpha)})^2 = 1^2 = 1$"
+      },
+      {
+        "src": "ocr:B004L017",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$o(\\alpha^2) | o(\\alpha)$"
+      },
+      {
+        "src": "ocr:B004L018",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\Rightarrow o(\\beta^{o(\\alpha \\beta)}) \\mid o(\\alpha)$"
+      },
+      {
+        "src": "ocr:B004L019",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$1 = o(\\beta^{o(\\alpha \\beta)}) | o(\\beta)$"
+      }
+    ],
+    "ocr_text": "[ocr:B004L001] $\\mathbb{F} = \\{ \\beta, \\cdots, \\beta_{p^n} \\} \\ni \\beta$\n[ocr:B004L003] $\\langle (123 \\cdots n) \\rangle \\quad A = \\begin{pmatrix} 1 & 0 & 0 \\\\ 0 & 0 & 1 \\\\ 0 & 1 & 0 \\end{pmatrix} = \\langle A \\rangle$\n[ocr:B004L007] $\\alpha \\mathbb{F}^* = \\{ \\alpha \\alpha_1 \\cdots \\alpha \\alpha_{p-1} \\}$\n[ocr:B004L008] $\\underline{\\alpha_1 \\cdots \\alpha_{p-1}} = \\alpha^{p-1} \\underline{\\alpha_1 \\cdots \\alpha_{p-1}}$\n[ocr:B004L011] $\\beta^{o(\\alpha \\beta)} \\in \\langle \\beta \\rangle \\quad o(\\beta) \\mid o(\\beta)$\n[ocr:B004L013] $= (\\alpha^{-1})^{o(\\alpha \\beta)}$\n[ocr:B004L014] $\\langle \\alpha \\rangle$\n[ocr:B004L015] $\\alpha^2 \\in$\n[ocr:B004L016] $(\\alpha^2)^{o(\\alpha)} = (\\alpha^{o(\\alpha)})^2 = 1^2 = 1$\n[ocr:B004L017] $o(\\alpha^2) | o(\\alpha)$\n[ocr:B004L018] $\\Rightarrow o(\\beta^{o(\\alpha \\beta)}) \\mid o(\\alpha)$\n[ocr:B004L019] $1 = o(\\beta^{o(\\alpha \\beta)}) | o(\\beta)$",
+    "asr_text": "[asr:u0298] 那咱们就要看，看什么？\n[asr:u0299] 咱们看它是不是反过来要，它要整除它，因为它俩是互素的嘛，它俩是互素的，\n[asr:u0300] 我们要证明反过来也整除。\n[asr:u0301] 如果这个证明的话，这个证明的话，这两条加起来就是是不是就推出来？\n[asr:u0302] 它俩就是相等的了，对吧？\n[asr:u0303] 那我们要证明它整除它，它俩又是互素的，对不对？\n[asr:u0304] 所以它整除它，我们只需要证明什么？\n[asr:u0305] 只需要证明它的解整除。\n[asr:u0306] 它的阶整除。\n[asr:u0307] 就可以了，对吧？\n[asr:u0308] 那我们要证明它整除它，怎么去办？\n[asr:u0309] 那要看什么？\n[asr:u0310] 那还还同样吧，它整出它的，\n[asr:u0311] 那再来就看 alpha 的 o alpha beta 次方，是不是等于一的？\n[asr:u0312] 如果等于一的话，它是不是整出它了？\n[asr:u0313] 那 beta 的 o alpha beta 次方，是不是等于一的？\n[asr:u0314] 也就是说，如果\n[asr:u0315] 这两条成立了，那就推出它成立，它成立就推出它，那推出它就推出这个东西成立了。\n[asr:u0316] 所以现在咱们看看这两个是不是相等的呢？\n[asr:u0317] 如果不相等。\n[asr:u0318] 如果它不等于一，它会不会等于一呢？\n[asr:u0319] 因为现在啊，你看。\n...（中略）...\n[asr:u0352] 这里边的任何一个元素，这里边的任何一个元素阿尔法i，那么阿尔法i次方是不是？\n[asr:u0353] 都等于一呀。\n[asr:u0354] 阿尔法 y 次方是不是这这个是不是等于阿尔法的 o 阿尔法 y 次方等于 e 的 y 次方，\n[asr:u0355] 是不是都等于一啊？\n[asr:u0356] 所以这个里边的这个里边的任何一个元素的阶都会怎么样？\n[asr:u0357] 任何一个元素的阶 o 阿尔法 y 都会整除。\n[asr:u0358] 对吧？\n[asr:u0359] 同样，这里边的任何一个，它的阶都整除。\n[asr:u0360] 好，对吧？\n[asr:u0361] 它是它当中的一个元素，那也就推出来，推出来它的阶。\n[asr:u0362] 它的阶是整除阿尔法的，它又是它当中的元素，所以这个它的阶。\n[asr:u0363] 也会整除。\n[asr:u0364] 但是，要求条件是什么？\n[asr:u0365] 它俩是互素的，对吧？\n[asr:u0366] 它俩互素，这个数整除这个数，这个数整除这个数，同一个数整除两个互素的数，\n[asr:u0367] 这个数怎么样？\n[asr:u0368] 所以它的积只能是等于一。\n[asr:u0369] 它的阶如果等于一的话，这是不是就是一了？\n[asr:u0370] 嗯，就是一了，是是不是与那儿矛盾呀？\n[asr:u0371] 你设它不等于一啊，所以这是不可能不等于一的，所以这是只能等于一。\n[asr:u0372] 所以这儿只能是等于一，我们就推出来它等于一，它也等于一，\n[asr:u0373] 它等于一就推出推推出来这些东西，所以它也整除它，所以它又整除它，它又整除它，",
+    "stats": {
+      "board_lines": 12,
+      "ocr_chars": 881,
+      "asr_chars": 1413
+    }
+  },
+  {
+    "question_id": "LA_1210_019",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-12-10",
+    "sec_indices": [
+      4,
+      5
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "F^* 为有限交换群",
+      "互素阶元素乘积的阶等于阶之积"
+    ],
+    "verified_question": "设 \\beta \\in F^* 为阶最大的元素，证明对任意 \\alpha \\in F^* 都有 o(\\alpha) \\mid o(\\beta)（进而 F^* 为循环群）。",
+    "required_conditions": [
+      "必须取 o(\\beta) 与 o(\\alpha) 全部素因子的并集 \\{p_1,\\dots,p_s\\}，对缺失素因子允许 e_i=0 或 u_i=0"
+    ],
+    "reference_answer": "将 o(\\beta) 与 o(\\alpha) 的素因子取并集写作 o(\\beta)=\\prod p_i^{e_i}, o(\\alpha)=\\prod p_i^{u_i} (e_i,u_i\\ge 0)。若存在 e_1<u_1，构造 \\gamma=\\beta^{p_1^{e_1}}\\alpha^{o(\\alpha)/p_1^{u_1}} 得 o(\\gamma) > o(\\beta) 矛盾。",
+    "reference_steps": [
+      "关键：素因子列表必须同时覆盖 o(\\beta) 与 o(\\alpha)（允许某些 e_i=0 与某些 u_i=0）",
+      "反设某 e_1 < u_1，分离出阶为 o(\\beta)/p_1^{e_1} 与 p_1^{u_1} 的互素阶元素相乘构造更大阶元素矛盾",
+      "由 o(\\alpha)\\mid o(\\beta) 知全群元素均为 x^{o(\\beta)}-1 的根，故 |F^*|\\le o(\\beta)\\le |F^*|"
+    ],
+    "verification_method": "logical_check",
+    "known_failure": "Fixed p_1..p_s to factors of o(beta) only and forgot new primes in o(alpha) needing e_i=0",
+    "earliest_error_stage": "REASONING",
+    "original_board": [
+      {
+        "src": "ocr:B007L006",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "矛盾."
+      },
+      {
+        "src": "ocr:B007L009",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\Uparrow$"
+      },
+      {
+        "src": "ocr:B007L001",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "(i) 若 $\\alpha^m = 1 \\quad 12. \\mid o(\\alpha) \\mid m$"
+      },
+      {
+        "src": "ocr:B007L010",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$(\\alpha\\beta)^{o(\\alpha) o(\\beta)} = (\\alpha^{o(\\alpha)})^{o(\\beta)} (\\beta^{o(\\beta)})^{o(\\alpha)}$"
+      },
+      {
+        "src": "ocr:B007L005",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\parallel_f \\quad 与 o(\\alpha) 定义$"
+      },
+      {
+        "src": "ocr:B007L012",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\Uparrow$"
+      },
+      {
+        "src": "ocr:B007L015",
+        "kind": "text",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\Uparrow$"
+      },
+      {
+        "src": "ocr:B007L002",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$M = o(\\alpha) t + r \\quad r = \\begin{cases} 0 \\\\ \\exists r < o(\\alpha) \\end{cases}$"
+      },
+      {
+        "src": "ocr:B007L003",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\alpha^m = \\alpha^{\\frac{1}{o(\\alpha)}} \\cdot \\alpha^r \\implies \\alpha^r = 1$"
+      },
+      {
+        "src": "ocr:B007L004",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$\\left(\\alpha^{\\frac{1}{o(\\alpha)}}\\right)^t \\quad r < o(\\alpha)$"
+      },
+      {
+        "src": "ocr:B007L007",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "(ii) $\\alpha, \\beta \\in F^\\times \\quad \\underline{(o(\\alpha), o(\\beta)) = 1} \\quad \\underline{o(\\alpha\\beta) = o(\\alpha) \\cdot o(\\beta)}$"
+      },
+      {
+        "src": "ocr:B007L008",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$o(\\alpha\\beta) \\mid o(\\alpha)\\cdot o(\\beta) \\quad \\underline{o(\\alpha)\\cdot o(\\beta)} \\mid o(\\alpha\\beta)$"
+      },
+      {
+        "src": "ocr:B007L013",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$o(\\alpha) \\mid o(\\alpha\\beta)$"
+      },
+      {
+        "src": "ocr:B007L014",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$o(\\beta) \\mid o(\\alpha\\beta)$"
+      },
+      {
+        "src": "ocr:B007L016",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$1 = \\alpha^{o(\\alpha\\beta)} \\beta^{o(\\alpha\\beta)} = 1$"
+      },
+      {
+        "src": "ocr:B007L017",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$1 = (\\alpha\\beta)^{o(\\alpha\\beta)} = \\alpha^{o(\\alpha\\beta)} \\beta^{o(\\alpha\\beta)} \\quad \\beta^{o(\\alpha\\beta)} = (\\alpha^{-1})^{o(\\alpha\\beta)}$"
+      },
+      {
+        "src": "ocr:B007L011",
+        "kind": "formula",
+        "board": "boards/b01e00_s02.png",
+        "text": "$= 1 \\cdot 1 = 1$"
+      },
+      {
+        "src": "ocr:B005L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "① $\\beta^{o(\\alpha,\\beta)} = (\\alpha^{-1})^{o(\\alpha\\beta)}$"
+      },
+      {
+        "src": "ocr:B005L013",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$o(\\alpha^i) \\mid o(\\alpha)$"
+      },
+      {
+        "src": "ocr:B005L014",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\begin{cases} \\Rightarrow o(\\beta^{o(\\alpha\\beta)}) \\mid o(\\alpha) \\\\ = o(\\beta^{o(\\alpha\\beta)}) \\mid o(\\beta) \\end{cases}$"
+      },
+      {
+        "src": "ocr:B005L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\alpha \\in \\mathbb{F}^*$ $\\alpha^{p^*-1} = 1$"
+      },
+      {
+        "src": "ocr:B005L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\{ \\alpha_1 \\dots \\alpha_{p-1} \\}$"
+      },
+      {
+        "src": "ocr:B005L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\alpha^{o(\\alpha)-1}$"
+      },
+      {
+        "src": "ocr:B005L007",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\alpha_1$"
+      },
+      {
+        "src": "ocr:B005L008",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\alpha_1$"
+      },
+      {
+        "src": "ocr:B005L003",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "记证明：$\\{ o(\\beta_i) \\mid i=1 \\dots p^*-1 \\}$ $o(\\beta_i) \\mid p^*-1$"
+      },
+      {
+        "src": "ocr:B005L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\mathbb{F}/\\{0\\} = \\mathbb{F}^* = \\{ \\beta , \\beta^1 , \\beta^2 , \\cdots , \\beta^{p^{n-1}} \\} \\stackrel{}{=} \\langle \\beta \\rangle$"
+      },
+      {
+        "src": "ocr:B005L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s02.png",
+        "text": "$\\in \\langle \\beta \\rangle. o(\\beta^i) \\mid o(\\beta)$"
+      }
+    ],
+    "ocr_text": "[ocr:B007L006] 矛盾.\n[ocr:B007L009] $\\Uparrow$\n[ocr:B007L001] (i) 若 $\\alpha^m = 1 \\quad 12. \\mid o(\\alpha) \\mid m$\n[ocr:B007L010] $(\\alpha\\beta)^{o(\\alpha) o(\\beta)} = (\\alpha^{o(\\alpha)})^{o(\\beta)} (\\beta^{o(\\beta)})^{o(\\alpha)}$\n[ocr:B007L005] $\\parallel_f \\quad 与 o(\\alpha) 定义$\n[ocr:B007L012] $\\Uparrow$\n[ocr:B007L015] $\\Uparrow$\n[ocr:B007L002] $M = o(\\alpha) t + r \\quad r = \\begin{cases} 0 \\\\ \\exists r < o(\\alpha) \\end{cases}$\n[ocr:B007L003] $\\alpha^m = \\alpha^{\\frac{1}{o(\\alpha)}} \\cdot \\alpha^r \\implies \\alpha^r = 1$\n[ocr:B007L004] $\\left(\\alpha^{\\frac{1}{o(\\alpha)}}\\right)^t \\quad r < o(\\alpha)$\n[ocr:B007L007] (ii) $\\alpha, \\beta \\in F^\\times \\quad \\underline{(o(\\alpha), o(\\beta)) = 1} \\quad \\underline{o(\\alpha\\beta) = o(\\alpha) \\cdot o(\\beta)}$\n[ocr:B007L008] $o(\\alpha\\beta) \\mid o(\\alpha)\\cdot o(\\beta) \\quad \\underline{o(\\alpha)\\cdot o(\\beta)} \\mid o(\\alpha\\beta)$\n[ocr:B007L013] $o(\\alpha) \\mid o(\\alpha\\beta)$\n[ocr:B007L014] $o(\\beta) \\mid o(\\alpha\\beta)$\n[ocr:B007L016] $1 = \\alpha^{o(\\alpha\\beta)} \\beta^{o(\\alpha\\beta)} = 1$\n[ocr:B007L017] $1 = (\\alpha\\beta)^{o(\\alpha\\beta)} = \\alpha^{o(\\alpha\\beta)} \\beta^{o(\\alpha\\beta)} \\quad \\beta^{o(\\alpha\\beta)} = (\\alpha^{-1})^{o(\\alpha\\beta)}$\n[ocr:B007L011] $= 1 \\cdot 1 = 1$\n[ocr:B005L010] ① $\\beta^{o(\\alpha,\\beta)} = (\\alpha^{-1})^{o(\\alpha\\beta)}$\n[ocr:B005L013] $o(\\alpha^i) \\mid o(\\alpha)$\n[ocr:B005L014] $\\begin{cases} \\Rightarrow o(\\beta^{o(\\alpha\\beta)}) \\mid o(\\alpha) \\\\ = o(\\beta^{o(\\alpha\\beta)}) \\mid o(\\beta) \\end{cases}$\n[ocr:B005L004] $\\alpha \\in \\mathbb{F}^*$ $\\alpha^{p^*-1} = 1$\n[ocr:B005L005] $\\{ \\alpha_1 \\dots \\alpha_{p-1} \\}$\n[ocr:B005L006] $\\alpha^{o(\\alpha)-1}$\n[ocr:B005L007] $\\alpha_1$\n[ocr:B005L008] $\\alpha_1$\n[ocr:B005L003] 记证明：$\\{ o(\\beta_i) \\mid i=1 \\dots p^*-1 \\}$ $o(\\beta_i) \\mid p^*-1$\n[ocr:B005L002] $\\mathbb{F}/\\{0\\} = \\mathbb{F}^* = \\{ \\beta , \\beta^1 , \\beta^2 , \\cdots , \\beta^{p^{n-1}} \\} \\stackrel{}{=} \\langle \\beta \\rangle$\n[ocr:B005L009] $\\in \\langle \\beta \\rangle. o(\\beta^i) \\mid o(\\beta)$",
+    "asr_text": "[asr:u0374] 所以它俩就相等，所以这是第二条小的性质。\n[asr:u0375] 那下面呢，我们就看什么呢？\n[asr:u0376] 你看这件事情，我们要证证这件事情。\n[asr:u0377] 咱们去证。\n[asr:u0378] 我们首先第一条。\n[asr:u0379] 要证明这件事情，证明这件事情。\n[asr:u0380] 现在我们都知道，这里边的任何元素的贝塔的。\n[asr:u0381] 它的 p n 减一次方都是等于一的，对吧？\n[asr:u0382] 所以咱们就会有这么一集合。\n[asr:u0383] 它的结的集合，对吧？\n[asr:u0384] i 等于一到。\n[asr:u0385] 那如果找一个贝塔能生成它，说明这个贝塔的阶是什么？\n[asr:u0386] 是不是 p n 减一啊？\n[asr:u0387] p n 减一对吧？\n[asr:u0388] p n 减一是不是它所有的结？\n[asr:u0389] 都整除 n 减一的，那如果是这样的话，我们会不会，我们怎么去找？\n[asr:u0390] 是不是在这里边找一个阶最大的，看是不是满足这个性质啊，对吧？\n[asr:u0391] 那我们现在找它里边的一个阶最大，比如令贝塔，贝塔的阶呢？\n[asr:u0392] 等于这个里边的。\n[asr:u0393] 最大。\n[asr:u0394] 贝塔集等于这里边最大，那下面咱们看。\n[asr:u0395] 这个白字的几？\n...（中略）...\n[asr:u0408] 它的零次方就可以了。\n[asr:u0409] 对吧？\n[asr:u0410] 所以它也可以写成这种形式，只要写成这种形式，这两个是不是就可以统一起来，\n[asr:u0411] 写成同样多个素数的方幂的乘积？\n[asr:u0412] 这个里边就允许零存在，对吧？\n[asr:u0413] 也就是这些方幂可以允许零存在的情况下，它俩是不是就统一起来了？\n[asr:u0414] 可以写这种统一的形式，可以写成这种统一的形式，那么我看。\n[asr:u0415] 看什么？\n[asr:u0416] 看这些 U i 和 e i。\n[asr:u0417] 之间有什么样的关系？\n[asr:u0418] 咱们说，它都要大于零。\n[asr:u0419] 为什么呢？\n[asr:u0420] 为什么？\n[asr:u0421] 假如，比如不妨设。\n[asr:u0422] 小于 U E。\n[asr:u0423] 你容易。\n[asr:u0424] 如果 e1 小于 eu1 的话，那我们看一看，那这边就取贝塔的。\n[asr:u0425] 对，那个。\n[asr:u0426] p一以一四。\n[asr:u0427] 那它的解是什么？\n[asr:u0428] 贝塔的解是这个，那 p 贝塔的 p 一一次方的解是什么？\n[asr:u0429] 是不是就等于 p 二的 e 二？",
+    "stats": {
+      "board_lines": 28,
+      "ocr_chars": 2006,
+      "asr_chars": 1219
+    }
+  },
+  {
+    "question_id": "LA_1210_020",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-12-10",
+    "sec_indices": [
+      2
+    ],
+    "question_type": "terminology_accuracy",
+    "is_clean_control": false,
+    "prior_conventions": [
+      "域上 m 次多项式至多有 m 个根"
+    ],
+    "verified_question": "在证明有限域乘法群为循环群时，应用“次数为 m 的多项式 x^m - 1 在域 F 中至多有 m 个根”。",
+    "required_conditions": [
+      "术语必须为“次数为 m”（不可误写为“余数为 m”或“阶为 m”）",
+      "F 为域"
+    ],
+    "reference_answer": "多项式 x^m - 1 的次数为 m，在域 F 中至多有 m 个根。",
+    "reference_steps": [
+      "准确使用“次数为 m”",
+      "结合 |F^*| 个元素均满足 \\alpha^m=1 推出 |F^*| \\le m"
+    ],
+    "verification_method": "exact_term_check",
+    "known_failure": "Terminology slip: wrote '余数为 m' instead of '次数为 m'",
+    "earliest_error_stage": "WRITING",
+    "original_board": [
+      {
+        "src": "ocr:B003L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$F = \\{ \\beta_1 \\cdots \\beta_{p^*} \\} \\Rightarrow \\beta$"
+      },
+      {
+        "src": "ocr:B003L007",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$F^* = \\{ d_1 \\cdots d_{p-1} \\} .$"
+      },
+      {
+        "src": "ocr:B003L003",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\langle (123-n) \\rangle$"
+      },
+      {
+        "src": "ocr:B003L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$A = \\begin{pmatrix} 1 & 0 & 0 \\\\ 0 & 0 & 1 \\\\ 0 & 1 & 0 \\end{pmatrix} = \\langle A \\rangle$"
+      },
+      {
+        "src": "ocr:B003L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\overline{F/\\{0\\}} = F^* = \\{ \\beta , \\beta^1 , \\beta^2 , \\cdots , \\beta^{p^{n}-1} \\} = \\langle \\beta \\rangle$"
+      },
+      {
+        "src": "ocr:B003L008",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\parallel$"
+      },
+      {
+        "src": "ocr:B003L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$x^n=1 \\ \\{\\zeta , \\zeta^2 , \\cdots , \\zeta^n \\} = \\langle \\zeta \\rangle$"
+      },
+      {
+        "src": "ocr:B003L011",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\Downarrow$"
+      },
+      {
+        "src": "ocr:B003L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "(i) $\\forall \\alpha \\in F^* \\quad \\alpha^{p-1} = 1$"
+      },
+      {
+        "src": "ocr:B003L014",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\alpha^i \\ne \\alpha^j$"
+      },
+      {
+        "src": "ocr:B003L015",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\alpha^i \\ne \\alpha^j \\quad \\underline{o(\\alpha \\beta) = o(\\alpha) \\cdot (\\beta) .}$"
+      },
+      {
+        "src": "ocr:B003L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\alpha F^* = \\{ \\alpha d_1 \\cdots \\alpha d_{p-1} \\}$"
+      },
+      {
+        "src": "ocr:B003L012",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\alpha^{p-1} = 1$"
+      },
+      {
+        "src": "ocr:B003L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\underline{d_1 \\cdots d_{p-1}} = \\alpha^{p^n - 1} \\underline{d_1 \\cdots d_{p-1}}$"
+      },
+      {
+        "src": "ocr:B003L016",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\alpha \\alpha^j \\ne \\alpha^{2i}$"
+      },
+      {
+        "src": "ocr:B003L017",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$(o(\\alpha) \\cdot o(\\beta)) = 1$"
+      },
+      {
+        "src": "ocr:B003L018",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\alpha \\in F^x \\quad \\alpha^{p-1} = 1.$"
+      },
+      {
+        "src": "ocr:B003L019",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$o(d) = \\min \\left\\{ i \\in \\mathbb{Z} \\mid \\alpha^i = 1 \\right\\}$"
+      },
+      {
+        "src": "ocr:B003L020",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "order of $d$"
+      },
+      {
+        "src": "ocr:B003L013",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$o: F^* \\longrightarrow \\mathbb{Z}_{\\ge 0}$"
+      }
+    ],
+    "ocr_text": "[ocr:B003L001] $F = \\{ \\beta_1 \\cdots \\beta_{p^*} \\} \\Rightarrow \\beta$\n[ocr:B003L007] $F^* = \\{ d_1 \\cdots d_{p-1} \\} .$\n[ocr:B003L003] $\\langle (123-n) \\rangle$\n[ocr:B003L004] $A = \\begin{pmatrix} 1 & 0 & 0 \\\\ 0 & 0 & 1 \\\\ 0 & 1 & 0 \\end{pmatrix} = \\langle A \\rangle$\n[ocr:B003L002] $\\overline{F/\\{0\\}} = F^* = \\{ \\beta , \\beta^1 , \\beta^2 , \\cdots , \\beta^{p^{n}-1} \\} = \\langle \\beta \\rangle$\n[ocr:B003L008] $\\parallel$\n[ocr:B003L005] $x^n=1 \\ \\{\\zeta , \\zeta^2 , \\cdots , \\zeta^n \\} = \\langle \\zeta \\rangle$\n[ocr:B003L011] $\\Downarrow$\n[ocr:B003L006] (i) $\\forall \\alpha \\in F^* \\quad \\alpha^{p-1} = 1$\n[ocr:B003L014] $\\alpha^i \\ne \\alpha^j$\n[ocr:B003L015] $\\alpha^i \\ne \\alpha^j \\quad \\underline{o(\\alpha \\beta) = o(\\alpha) \\cdot (\\beta) .}$\n[ocr:B003L009] $\\alpha F^* = \\{ \\alpha d_1 \\cdots \\alpha d_{p-1} \\}$\n[ocr:B003L012] $\\alpha^{p-1} = 1$\n[ocr:B003L010] $\\underline{d_1 \\cdots d_{p-1}} = \\alpha^{p^n - 1} \\underline{d_1 \\cdots d_{p-1}}$\n[ocr:B003L016] $\\alpha \\alpha^j \\ne \\alpha^{2i}$\n[ocr:B003L017] $(o(\\alpha) \\cdot o(\\beta)) = 1$\n[ocr:B003L018] $\\alpha \\in F^x \\quad \\alpha^{p-1} = 1.$\n[ocr:B003L019] $o(d) = \\min \\left\\{ i \\in \\mathbb{Z} \\mid \\alpha^i = 1 \\right\\}$\n[ocr:B003L020] order of $d$\n[ocr:B003L013] $o: F^* \\longrightarrow \\mathbb{Z}_{\\ge 0}$",
+    "asr_text": "[asr:u0069] 到抽象代数的时候，还会讲另外一种办法，用商的办法去构造一个域。\n[asr:u0070] 现在呢，我们不简不讲的那么复杂，商啊那些东西太复杂，\n[asr:u0071] 直接就用这个多项式乘法运算就可以构造出这么一个域。\n[asr:u0072] 所以这是咱们讲了一个有了一个域，\n[asr:u0073] 你最你现在我们最关心的问题就是它上面的不可约多项式是什么，对吧？\n[asr:u0074] 所以有了很好的例子了，在复数域上哇，我们完全解决了，都是线性的；\n[asr:u0075] 在实数域上都不可约多项式都是二次的，而且它b方减4ac是小于零的。\n[asr:u0076] 那在其他的域上，有理数域上，咱们书上会讲。\n[asr:u0077] 一会儿我们有时间的话，也会讲有理数域上的那个不可约段是是什么样子的。\n[asr:u0078] 它是任意次的，嗯，不可约段式都有。\n[asr:u0079] 你可以有一个办法去构造无限多个这样的不可约段式，但是怎么把它去分类，\n[asr:u0080] 这是一个高难度的问题。\n[asr:u0081] 所以。\n[asr:u0082] 现在咱们接着讲域域的一些性质，\n[asr:u0083] 因为它后面的多项式和域的不可约多项式和和域的这个性质是密切相关的。\n[asr:u0084] 所以，咱们现在给一个有限域 F，它当中呢有这么多个元素。\n[asr:u0085] 贝塔一，贝塔。\n[asr:u0086] 元素有这么多个元素。\n[asr:u0087] 这个n次方嘛，这么多个元素，这么多个元素当中，\n[asr:u0088] 咱们是不是上节课就可以找到一个元素，在这个里边找到一个元素贝塔？\n[asr:u0089] 使得什么呢？\n[asr:u0090] 使得这个。\n...（中略）...\n[asr:u0276] 这个是为什么呢？\n[asr:u0277] 那首先，咱们看，首先。\n[asr:u0278] 它的阶是不是整除？\n[asr:u0279] 它的阶是不是整除？\n[asr:u0280] 他呀。\n[asr:u0281] 这是为什么呢？\n[asr:u0282] 那咱们就看刚才不是说，只要是它能够单位化，它它的解就会整出它吗？\n[asr:u0283] 所以咱们要想看它，那你就看一下 alpha beta。\n[asr:u0284] 它等于什么？\n[asr:u0285] 它等于什么？\n[asr:u0286] 是不是可以拿进来？\n[asr:u0287] 因为它是交换的嘛，是吧？\n[asr:u0288] 所以就是变成。\n[asr:u0289] 是不是等于它？\n[asr:u0290] 对吧？\n[asr:u0291] 这个这是 一 一乘来还等于一，所以这么多次方等于一，它等于一，\n[asr:u0292] 是不是它就整除它了？\n[asr:u0293] 对吧？\n[asr:u0294] 它是整除它，整除它，那我们要看它俩是相等的，那要反过来了，对吧？\n[asr:u0295] 反过来是什么意思？\n[asr:u0296] 就要看它是不是整除它。\n[asr:u0297] 它是不是整除它呢？",
+    "stats": {
+      "board_lines": 20,
+      "ocr_chars": 1269,
+      "asr_chars": 1317
+    }
+  },
+  {
+    "question_id": "LA_1112_021",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-11-12",
+    "sec_indices": [
+      4,
+      5
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "数域上矩阵与线性方程组解空间"
+    ],
+    "verified_question": "整理本节关于矩阵秩、线性变换或二次型/线性空间的证明推导（无历史报错正常对照）。",
+    "required_conditions": [
+      "保持原板书维度、下标与假设条件完整"
+    ],
+    "reference_answer": "忠实保留本节板书公式、假设与推导步骤，不引入新错误。",
+    "reference_steps": [
+      "对照原板书与 ASR 核验每步矩阵等式与条件"
+    ],
+    "verification_method": "grounded_audit",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B005L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\boxed{Ax^2+By^2+Cxy}+dx+ey+f=0$"
+      },
+      {
+        "src": "ocr:B005L004",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\Delta$"
+      },
+      {
+        "src": "ocr:B005L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\boxed{Ax^2+By^2+Cz^2+dxy+exz+fyz}$"
+      },
+      {
+        "src": "ocr:B005L001",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$n$元二次齐次式 $\\cdot\\ a_{ij}\\in \\underline{R}\\quad for\\ n\\quad \\frac{\\pm1}{\\pm}$"
+      },
+      {
+        "src": "ocr:B005L002",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x_1\\cdots x_n)=\\sum_{i=1}^{n}\\sum_{j=1}^{n} a_{ij}x_i x_j$"
+      },
+      {
+        "src": "ocr:B005L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\quad\\quad\\quad\\quad\\quad\\quad\\quad\\quad+gx+hy+iz+l=0$"
+      },
+      {
+        "src": "ocr:B006L001",
+        "kind": "text",
+        "board": "boards/b00e00_s01.png",
+        "text": "$n$元二次齐次式 $a_{ij}\\in \\underline{k}$ for $n$ $\\pm1$"
+      },
+      {
+        "src": "ocr:B006L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$\\underline{k}^n \\times \\underline{k}^n \\xrightarrow{f} \\underline{k}$"
+      },
+      {
+        "src": "ocr:B006L004",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "$(\\underline{\\alpha},\\underline{\\beta}) \\longrightarrow f(\\alpha,\\beta)$"
+      },
+      {
+        "src": "ocr:B006L005",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "(i) $(\\underline{\\alpha}+\\lambda\\underline{\\gamma},\\underline{\\beta}) \\longrightarrow f(\\underline{\\alpha}+\\lambda\\underline{\\gamma},\\underline{\\beta}) = \\underline{l} f(\\underline{\\alpha},\\underline{\\beta})+\\lambda f(\\underline{\\gamma},\\underline{\\beta})$"
+      },
+      {
+        "src": "ocr:B006L006",
+        "kind": "formula",
+        "board": "boards/b00e00_s01.png",
+        "text": "(ii) $(\\underline{\\alpha}, \\underline{\\beta}+\\lambda\\underline{\\gamma}) \\longrightarrow f(\\underline{\\alpha}, \\underline{\\beta}+\\lambda\\underline{\\gamma}) = \\underline{l} f(\\underline{\\alpha},\\underline{\\beta})+\\lambda f(\\underline{\\alpha},\\underline{\\gamma})$"
+      }
+    ],
+    "ocr_text": "[ocr:B005L003] $\\boxed{Ax^2+By^2+Cxy}+dx+ey+f=0$\n[ocr:B005L004] $\\Delta$\n[ocr:B005L005] $\\boxed{Ax^2+By^2+Cz^2+dxy+exz+fyz}$\n[ocr:B005L001] $n$元二次齐次式 $\\cdot\\ a_{ij}\\in \\underline{R}\\quad for\\ n\\quad \\frac{\\pm1}{\\pm}$\n[ocr:B005L002] $f(x_1\\cdots x_n)=\\sum_{i=1}^{n}\\sum_{j=1}^{n} a_{ij}x_i x_j$\n[ocr:B005L006] $\\quad\\quad\\quad\\quad\\quad\\quad\\quad\\quad+gx+hy+iz+l=0$\n[ocr:B006L001] $n$元二次齐次式 $a_{ij}\\in \\underline{k}$ for $n$ $\\pm1$\n[ocr:B006L003] $\\underline{k}^n \\times \\underline{k}^n \\xrightarrow{f} \\underline{k}$\n[ocr:B006L004] $(\\underline{\\alpha},\\underline{\\beta}) \\longrightarrow f(\\alpha,\\beta)$\n[ocr:B006L005] (i) $(\\underline{\\alpha}+\\lambda\\underline{\\gamma},\\underline{\\beta}) \\longrightarrow f(\\underline{\\alpha}+\\lambda\\underline{\\gamma},\\underline{\\beta}) = \\underline{l} f(\\underline{\\alpha},\\underline{\\beta})+\\lambda f(\\underline{\\gamma},\\underline{\\beta})$\n[ocr:B006L006] (ii) $(\\underline{\\alpha}, \\underline{\\beta}+\\lambda\\underline{\\gamma}) \\longrightarrow f(\\underline{\\alpha}, \\underline{\\beta}+\\lambda\\underline{\\gamma}) = \\underline{l} f(\\underline{\\alpha},\\underline{\\beta})+\\lambda f(\\underline{\\alpha},\\underline{\\gamma})$",
+    "asr_text": "[asr:u0163] 所以呢，就是有了这个事情之后，一般大家就是想推广成，呃，研究一般的，\n[asr:u0164] 这不都是二元的吗？\n[asr:u0165] 二元的二次的，三元的二次的，然后呢，就是n元的二次。\n[asr:u0166] n元就是n个未知量的。\n[asr:u0167] n元的二次齐次，什么？\n[asr:u0168] 为什么非叫齐次呢？\n[asr:u0169] 因为它后边没有，没有这个一次项，也没有常数项，所以就是说n元的二次齐次式，\n[asr:u0170] 这叫做二次齐。\n[asr:u0171] 一般呢，写成这种形式，f x1 x n 它等于 a11 x1方，啊，\n[asr:u0172] 一般就写成这种形式，这个嘛。\n[asr:u0173] Aij xi xj sigma i等于一到 n j等于一到 n 这种形式呢，\n[asr:u0174] 这就叫做二次型。\n[asr:u0175] 从形式上来看。\n[asr:u0176] 因为我们代数往往从这里边抽取它的一些算式和或者有具有一般形式的东西，\n[asr:u0177] 然后我们去研究。\n[asr:u0178] 这里边抽取几何当中抽取出一般形式的东西呢，就是二次、奇次、二次、奇次式。\n[asr:u0179] 所以呢，就来研究这些东西。\n[asr:u0180] 所以有时候这个代数和几何是相通的，好多代数的东西是从几何当中搬过来的。\n[asr:u0181] 比如辅形，你在几何那儿它会有具体的几何含义啊，它怎么建立辅形？\n[asr:u0182] 到这边直接就是同态，所以那边同调，这边也做一些同调，所以呢，\n[asr:u0183] 就是这个几何和代数之间它是有非常密切的联系。\n[asr:u0184] 那这就是二次型，从形式上来看，这是二次型。\n...（中略）...\n[asr:u0233] 它做笛卡尔乘积没问题啊，做这个集合上的一个函数。\n[asr:u0234] 这个函数它满足什么样的性质呢？\n[asr:u0235] 这个，你是这一个阿尔法贝塔，那 f 阿尔法贝塔就对应着这边的一个数。\n[asr:u0236] 就是它当中的一个数，这样的函数，什么样的函数呢？\n[asr:u0237] 满足这样的性质。\n[asr:u0238] 对这个两个位置都是线性的，也就是说，这个是。\n[asr:u0239] L alpha 加上。\n[asr:u0240] 咱们的贝塔。\n[asr:u0241] 咱们的蛤蟆吧。\n[asr:u0242] 这个东西过来之后，\n[asr:u0243] 它对应的是 f l alpha 加 lambda gamma beta，对吧？\n[asr:u0244] 但是它可以写成这种形式，\n[asr:u0245] 可以写成 l 乘以 f alpha beta 加上 lambda f gamma beta 的形式，\n[asr:u0246] 这是第一点。\n[asr:u0247] 看这其实就是线性，可以把它线性写开了。\n[asr:u0248] 那第二点呢？\n[asr:u0249] 就是第二个位置上，第二个位置上它是阿尔法加上 l 贝塔加兰姆的伽马，\n[asr:u0250] 这个东西对应过来，它写成是阿尔法 l 贝塔加兰姆的伽马，这个东西等于什么呢？\n[asr:u0251] 就等于也是它可以写开 f 阿尔法贝塔加上兰姆达 f 阿尔法伽马的形式，所以。\n[asr:u0252] 这儿呢叫做第一个位置保持线性，它这个保持线性就可以把它写开了。\n[asr:u0253] 这个是叫做第二个位置保持线性，保持线性也是可以把它写开。\n[asr:u0254] 也就是说，如果一个函数满足这两个性质，它就叫做一个双线性函数。",
+    "stats": {
+      "board_lines": 11,
+      "ocr_chars": 1152,
+      "asr_chars": 1549
+    }
+  },
+  {
+    "question_id": "LA_1208_022",
+    "course": "高等代数",
+    "lecture": "高等代数（I）-王立中/2026-12-08",
+    "sec_indices": [
+      5,
+      6
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "多项式根、重根或商环基础"
+    ],
+    "verified_question": "整理本节多项式/域构造推导（无历史报错正常对照）。",
+    "required_conditions": [
+      "保持原板书符号、假设与证明步骤完整"
+    ],
+    "reference_answer": "忠实保留本节核心定理、前提与推导，不引入新错误。",
+    "reference_steps": [
+      "对照原板书与 ASR 核验推导每一步"
+    ],
+    "verification_method": "grounded_audit",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B007L002",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\frac{\\mathbb{R}}{\\mathbb{R}}$ 中 ①"
+      },
+      {
+        "src": "ocr:B007L003",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\dim_{\\mathbb{R}} E = n > 1 \\implies E = ?$"
+      },
+      {
+        "src": "ocr:B007L004",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\alpha^n \\ \\alpha^{n-1} \\cdots \\alpha \\ 1$ $\\mathbb{R}$线性相关"
+      },
+      {
+        "src": "ocr:B007L005",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\beta_1 \\cdots \\beta_n \\in E$ (i) 无关 (ii) 线性无关"
+      },
+      {
+        "src": "ocr:B007L006",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\exists$ 不全为0的 $a_i \\in \\mathbb{R}$"
+      },
+      {
+        "src": "ocr:B007L008",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\Downarrow$"
+      },
+      {
+        "src": "ocr:B007L007",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$a_n \\alpha^n + a_{n-1} \\alpha^{n-1} + \\cdots + a_1 \\alpha + a_0 = 0$"
+      },
+      {
+        "src": "ocr:B007L009",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x) = a_n x^n + a_{n-1} x^{n-1} + \\cdots + a_1 x + a_0 \\in \\mathbb{R}[x]$"
+      },
+      {
+        "src": "ocr:B007L011",
+        "kind": "text",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(x) = g_1(x) \\cdots g_s(x) \\quad g_i(x) 不可约$"
+      },
+      {
+        "src": "ocr:B007L010",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$f(\\alpha) = 0$"
+      },
+      {
+        "src": "ocr:B007L012",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\implies \\exists g_i(x) \\ \\text{s.t.} \\ g_i(\\alpha) = 0$"
+      },
+      {
+        "src": "ocr:B007L013",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\partial(g_i(x)) = 1 \\implies a\\alpha + b = 0 \\implies \\alpha \\in \\mathbb{R}$"
+      },
+      {
+        "src": "ocr:B007L014",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\therefore \\partial(g_i(x)) = 2 \\quad g_i(x) = x^2 + bx + c$"
+      },
+      {
+        "src": "ocr:B007L015",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$b^2 - 4c < 0$"
+      },
+      {
+        "src": "ocr:B007L001",
+        "kind": "formula",
+        "board": "boards/b00e00_s00.png",
+        "text": "$\\mathbb{R} \\subsetneq E$"
+      },
+      {
+        "src": "ocr:B005L001",
+        "kind": "formula",
+        "board": "boards/b00e01_s04.png",
+        "text": "$0=g_i(\\alpha)=\\alpha^2+b\\alpha+c$"
+      },
+      {
+        "src": "ocr:B005L002",
+        "kind": "formula",
+        "board": "boards/b00e01_s04.png",
+        "text": "$=(\\alpha+\\frac{b}{2})^2+(c-\\frac{b^2}{4})$"
+      },
+      {
+        "src": "ocr:B005L003",
+        "kind": "formula",
+        "board": "boards/b00e01_s04.png",
+        "text": "$=\\frac{(\\alpha+\\frac{b}{2})^2}{\\left(\\sqrt{c-\\frac{b^2}{4}}\\right)^2}+1$"
+      },
+      {
+        "src": "ocr:B005L004",
+        "kind": "formula",
+        "board": "boards/b00e01_s04.png",
+        "text": "$\\Rightarrow \\frac{\\alpha+\\frac{b}{2}}{\\sqrt{c-\\frac{b^2}{4}}}$"
+      },
+      {
+        "src": "ocr:B005L005",
+        "kind": "formula",
+        "board": "boards/b00e01_s04.png",
+        "text": "$x^2+1=0$"
+      },
+      {
+        "src": "ocr:B005L010",
+        "kind": "formula",
+        "board": "boards/b00e01_s04.png",
+        "text": "$\\frac{\\mathbb{C}-\\mathbb{Q}}{\\gamma-\\overline{\\gamma}}=\\gamma$"
+      },
+      {
+        "src": "ocr:B005L011",
+        "kind": "formula",
+        "board": "boards/b00e01_s04.png",
+        "text": "$b(x-\\beta_1)^{l_1}\\cdots(x-\\beta_r)^{l_r}\\left(x^2+b_{\\gamma+1}x+c_{\\gamma+1}\\right)\\cdots\\left(x^2+b_s x+c_s\\right)$"
+      }
+    ],
+    "ocr_text": "[ocr:B007L002] $\\frac{\\mathbb{R}}{\\mathbb{R}}$ 中 ①\n[ocr:B007L003] $\\dim_{\\mathbb{R}} E = n > 1 \\implies E = ?$\n[ocr:B007L004] $\\alpha^n \\ \\alpha^{n-1} \\cdots \\alpha \\ 1$ $\\mathbb{R}$线性相关\n[ocr:B007L005] $\\beta_1 \\cdots \\beta_n \\in E$ (i) 无关 (ii) 线性无关\n[ocr:B007L006] $\\exists$ 不全为0的 $a_i \\in \\mathbb{R}$\n[ocr:B007L008] $\\Downarrow$\n[ocr:B007L007] $a_n \\alpha^n + a_{n-1} \\alpha^{n-1} + \\cdots + a_1 \\alpha + a_0 = 0$\n[ocr:B007L009] $f(x) = a_n x^n + a_{n-1} x^{n-1} + \\cdots + a_1 x + a_0 \\in \\mathbb{R}[x]$\n[ocr:B007L011] $f(x) = g_1(x) \\cdots g_s(x) \\quad g_i(x) 不可约$\n[ocr:B007L010] $f(\\alpha) = 0$\n[ocr:B007L012] $\\implies \\exists g_i(x) \\ \\text{s.t.} \\ g_i(\\alpha) = 0$\n[ocr:B007L013] $\\partial(g_i(x)) = 1 \\implies a\\alpha + b = 0 \\implies \\alpha \\in \\mathbb{R}$\n[ocr:B007L014] $\\therefore \\partial(g_i(x)) = 2 \\quad g_i(x) = x^2 + bx + c$\n[ocr:B007L015] $b^2 - 4c < 0$\n[ocr:B007L001] $\\mathbb{R} \\subsetneq E$\n[ocr:B005L001] $0=g_i(\\alpha)=\\alpha^2+b\\alpha+c$\n[ocr:B005L002] $=(\\alpha+\\frac{b}{2})^2+(c-\\frac{b^2}{4})$\n[ocr:B005L003] $=\\frac{(\\alpha+\\frac{b}{2})^2}{\\left(\\sqrt{c-\\frac{b^2}{4}}\\right)^2}+1$\n[ocr:B005L004] $\\Rightarrow \\frac{\\alpha+\\frac{b}{2}}{\\sqrt{c-\\frac{b^2}{4}}}$\n[ocr:B005L005] $x^2+1=0$\n[ocr:B005L010] $\\frac{\\mathbb{C}-\\mathbb{Q}}{\\gamma-\\overline{\\gamma}}=\\gamma$\n[ocr:B005L011] $b(x-\\beta_1)^{l_1}\\cdots(x-\\beta_r)^{l_r}\\left(x^2+b_{\\gamma+1}x+c_{\\gamma+1}\\right)\\cdots\\left(x^2+b_s x+c_s\\right)$",
+    "asr_text": "[asr:u0360] 干什么呢？\n[asr:u0361] 就把阿尔法代入呗，阿尔法，qi。\n[asr:u0362] 阿尔法，不管如何，它是等于零的，对不对？\n[asr:u0363] 这个东西呢，等于阿尔法方加上 b 阿尔法加 c。\n[asr:u0364] 这儿，咱往往哪儿走？\n[asr:u0365] 往哪儿走？\n[asr:u0366] 咱们这儿是不是可以配方啊？\n[asr:u0367] 可以写成阿尔法加上了。\n[asr:u0368] 二分之 b。\n[asr:u0369] 平方加上 c 减去了什么？\n[asr:u0370] 四分之，立方，对吧？\n[asr:u0371] 它是不是大于零的？\n[asr:u0372] 二十大于零。\n[asr:u0373] 大于零的，那两边是不是都可以同除以它？\n[asr:u0374] 在这个等式两边同除以它，同除以它之后，\n[asr:u0375] 这儿就变成了 alpha 加上二分之 b 的平方，然后是 c 减四分之 b 方。\n[asr:u0376] 其实这儿有同学会问，你为什么要做配方？\n[asr:u0377] 你是无聊了吗？\n[asr:u0378] 没什么可走的，就做配方吗？\n[asr:u0379] 那其实到这儿，你就可以看到。\n[asr:u0380] 八加一等于一，这是不是大于零呢？\n[asr:u0381] 是不是可以写成？\n...（中略）...\n[asr:u0436] 是同构的，是同构的。\n[asr:u0437] 那如果 R x 当中的。\n[asr:u0438] 任何一个 f x。\n[asr:u0439] 它的根是不是都在都在这个里边？\n[asr:u0440] 同样，它的根是不是一定都在这个里边？\n[asr:u0441] 是不是都在这里边？\n[asr:u0442] 那。\n[asr:u0443] 我们找到的这个东西，这个东西是什么？\n[asr:u0444] 是否 R 上的元素？\n[asr:u0445] 呃，是是 R x 当元素，所以它所有的根，是不是一定出现在这个里边？\n[asr:u0446] 对吧？\n[asr:u0448] 是不是任意一个 R 上的根都出现在这个里面？\n[asr:u0449] 也就是说，Rx当中的任意一个Rx当中的根，任意一个Rx当中的根都出现在这个里面，\n[asr:u0450] 都出现在这个里边。\n[asr:u0451] 又因为什么呢？\n[asr:u0452] 又因为你如果是等于是有限维的话。\n[asr:u0453] 在它外边任取一个 alpha，它都是什么？\n[asr:u0454] 都是实数多项式的一个根，对不对？\n[asr:u0455] 实数多项式的根都出现在这个里边，那所以就推出这个 e。\n[asr:u0384] c减四分之b方分之什么呀？\n[asr:u0385] l加上二分之b，这加正负了，这个东西是不是就是s方加一等于零的根？\n[asr:u0386] 是不是，就是x方加一等于零的根。",
+    "stats": {
+      "board_lines": 22,
+      "ocr_chars": 1428,
+      "asr_chars": 1245
+    }
+  },
+  {
+    "question_id": "MA_1116_023",
+    "course": "数学分析",
+    "lecture": "数学分析（I）-王振富/2026-11-16",
+    "sec_indices": [
+      6,
+      7
+    ],
+    "question_type": "theorem_proof",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "闭区间连续、开区间可导"
+    ],
+    "verified_question": "整理本节微分中值定理及其应用推导（无历史报错正常对照）。",
+    "required_conditions": [
+      "闭区间 [a,b] 连续、开区间 (a,b) 可导"
+    ],
+    "reference_answer": "忠实保留中值定理前提、辅助函数构造与推导步骤。",
+    "reference_steps": [
+      "核验闭/开区间条件与辅助函数定义"
+    ],
+    "verification_method": "grounded_audit",
+    "known_failure": "none (clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B005L001",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "若 $f'(x)=0,\\forall x\\in(a,b)$，则 $f(x)\\equiv C$（常函数）"
+      },
+      {
+        "src": "ocr:B005L002",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "① 若 $f'(x)\\geq 0,\\forall x\\in(a,b)$，则 $f(x)$ 在 $[a,b]$ 上"
+      },
+      {
+        "src": "ocr:B005L003",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "（≥）"
+      },
+      {
+        "src": "ocr:B005L004",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "单调递增（递减）"
+      },
+      {
+        "src": "ocr:B005L005",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "② 若 $f'(x)\\geq 0,\\forall x\\in(a,b)$，则 $f(x)$ 在 $[a,b]$ 上严格"
+      },
+      {
+        "src": "ocr:B005L006",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "（≤）"
+      },
+      {
+        "src": "ocr:B005L007",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "单调递增（递减）"
+      },
+      {
+        "src": "ocr:B005L008",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "注："
+      },
+      {
+        "src": "ocr:B005L009",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "但 $f(x)=x^3$ 在 $x=0$ 处为 $0$"
+      },
+      {
+        "src": "ocr:B005L010",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "若 $f(x),g(x)$ 在 $[a,b]$ 上连续，在 $(a,b)$ 上可导"
+      },
+      {
+        "src": "ocr:B005L011",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "且 $f'(x)=g'(x),\\forall x\\in(a,b)$."
+      },
+      {
+        "src": "ocr:B005L012",
+        "kind": "text",
+        "board": "boards/b00e01_s02.png",
+        "text": "则 $f(x)\\equiv g(x)+C$，其中$C$为一个常数"
+      },
+      {
+        "src": "ocr:B006L012",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "Pf: 令 $h(x)=f(x)-g(x)$，则 $h'\\equiv 0$，由 Prop.1 ① 可得 $\\boxed{证}$"
+      },
+      {
+        "src": "ocr:B006L001",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "Prop.1 设 $f(x)\\in C([a,b])$，且在 $(a,b)$ 上可导，则"
+      },
+      {
+        "src": "ocr:B006L002",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "有 ① $f'(x)\\equiv 0,\\forall x\\in(a,b)$，则 $f(x)\\equiv C$（常数）"
+      },
+      {
+        "src": "ocr:B006L004",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "（$\\leq$） 单调递增（递减）"
+      },
+      {
+        "src": "ocr:B006L006",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "（$\\leq$） 单调递增（递减）"
+      },
+      {
+        "src": "ocr:B006L007",
+        "kind": "text",
+        "board": "boards/b00e00_s02.png",
+        "text": "注：$f(x)=x^3$ 在 $(-\\infty,+\\infty)$ 严格单调递增"
+      }
+    ],
+    "ocr_text": "[ocr:B005L001] 若 $f'(x)=0,\\forall x\\in(a,b)$，则 $f(x)\\equiv C$（常函数）\n[ocr:B005L002] ① 若 $f'(x)\\geq 0,\\forall x\\in(a,b)$，则 $f(x)$ 在 $[a,b]$ 上\n[ocr:B005L003] （≥）\n[ocr:B005L004] 单调递增（递减）\n[ocr:B005L005] ② 若 $f'(x)\\geq 0,\\forall x\\in(a,b)$，则 $f(x)$ 在 $[a,b]$ 上严格\n[ocr:B005L006] （≤）\n[ocr:B005L007] 单调递增（递减）\n[ocr:B005L008] 注：\n[ocr:B005L009] 但 $f(x)=x^3$ 在 $x=0$ 处为 $0$\n[ocr:B005L010] 若 $f(x),g(x)$ 在 $[a,b]$ 上连续，在 $(a,b)$ 上可导\n[ocr:B005L011] 且 $f'(x)=g'(x),\\forall x\\in(a,b)$.\n[ocr:B005L012] 则 $f(x)\\equiv g(x)+C$，其中$C$为一个常数\n[ocr:B006L012] Pf: 令 $h(x)=f(x)-g(x)$，则 $h'\\equiv 0$，由 Prop.1 ① 可得 $\\boxed{证}$\n[ocr:B006L001] Prop.1 设 $f(x)\\in C([a,b])$，且在 $(a,b)$ 上可导，则\n[ocr:B006L002] 有 ① $f'(x)\\equiv 0,\\forall x\\in(a,b)$，则 $f(x)\\equiv C$（常数）\n[ocr:B006L004] （$\\leq$） 单调递增（递减）\n[ocr:B006L006] （$\\leq$） 单调递增（递减）\n[ocr:B006L007] 注：$f(x)=x^3$ 在 $(-\\infty,+\\infty)$ 严格单调递增",
+    "asr_text": "[asr:u0242] 如果呢在 ab 上的任意一点的导数啊，开区间上任意一点的导数都是零，那么它是常函数，呃。\n[asr:u0243] f x 呢恒等于正八，就说 f x 呢是一个常数。\n[asr:u0249] 我们刚刚其实已经使用到这个结论啊，f 一撇大于等于零，对吧？\n[asr:u0250] 对于任意的 x 属于 a b。\n[asr:u0251] 闭上，单调递增。\n[asr:u0253] 大于等于零的，那么它是单调递增，对吧？\n[asr:u0254] 如果是小于等于零呢，那么就单调递减。\n[asr:u0255] 呃，如果是的话呢是严格大于零，对吧？\n[asr:u0256] 它就是严格单调递增，对吧？\n[asr:u0257] 它如果这是小于零，严格小于零，那当然，是严格单调递减。\n[asr:u0263] f 一撇 x 严格大于零，对吧？\n[asr:u0288] 在域之间上连续啊。\n[asr:u0290] 解那它们的导函数是一样的，解 f 一撇 x 是等于 g 一撇 x，对于任意的 x 属于 a b 啊。\n[asr:u0292] 则 f x，呃，恒等于 g x 加上一个常。\n[asr:u0293] c呢是一个常数，也就是说如果两个函数呢它的导函数是一样的，对吧？\n[asr:u0294] 那么这两个函数呢相差一个常数，呃。\n[asr:u0306] 令 h x 是吧？\n[asr:u0308] 恒等于零，对吧？\n[asr:u0353] 之间对吧？几啊？有。\n[asr:u0354] 小于。\n[asr:u0355] 是 h 大于零的时候，对吧？\n[asr:u0356] 呃，同样的，对吧？\n...（中略）...\n[asr:u0476] 如果如果这个 a 那是正无穷，加正无穷，对吧？\n[asr:u0477] 你极限还是正。\n[asr:u0478] 减去正无穷还是负无穷对吧？\n[asr:u0479] 那么负无穷加上负无穷还是负无穷对吧？\n[asr:u0480] 但是可能出现的，你比如这个对吧？\n[asr:u0481] 这也是的对吧？\n[asr:u0482] 加上负无穷它还是负无穷对吧？\n[asr:u0483] 这些情况呢是可以确定的，但是哪些情况下不能确定呢？\n[asr:u0484] 这就叫不定式对吧？\n[asr:u0486] 我减去正无穷，是吧？\n[asr:u0487] 正无穷减去正无穷啊，你这是多少呢？\n[asr:u0488] 对吧？这是，这是不能确定的，对吧？\n[asr:u0489] 如果一个极限是正无穷，另外一个极限是正无穷，你做差你是不能确定的，对吧？\n[asr:u0490] 你是不能确定它是什么，因为有可能是正无穷，有可能是负无穷，对吧？\n[asr:u0491] 它有可能是零，对吧？\n[asr:u0492] 对吧？就这这种情况是不能确定，所以叫不定式，对吧？\n[asr:u0493] 你需要更精细的信息才能知道，对吧？\n[asr:u0494] 好，呃，当然你这地方如果是负无穷，对吧？\n[asr:u0496] 呃，不，这是一个病式。\n[asr:u0499] 那如果除如果是除法的话呢？\n[asr:u0500] 你会有正无穷除上正无穷的情况，对吧？\n[asr:u0501] 这可能你不能确定，对吧？",
+    "stats": {
+      "board_lines": 18,
+      "ocr_chars": 850,
+      "asr_chars": 1368
+    }
+  },
+  {
+    "question_id": "CS_1211_024",
+    "course": "计算概论",
+    "lecture": "计算概论A（实验班）-张伟/2026-12-11",
+    "sec_indices": [
+      1,
+      7
+    ],
+    "question_type": "cs_concept_derivation",
+    "is_clean_control": true,
+    "prior_conventions": [
+      "函数式程序设计概念与归约规则"
+    ],
+    "verified_question": "整理本节函数式编程与计算模型核心概念（跨学科非纯数学证明对照）。",
+    "required_conditions": [
+      "准确保留程序语义与定义，不套用无关纯数学规则"
+    ],
+    "reference_answer": "清晰准确地阐述函数式编程与命令式编程的差异及核心求值概念。",
+    "reference_steps": [
+      "对照板书与 ASR 保留核心概念与代码示例"
+    ],
+    "verification_method": "grounded_audit",
+    "known_failure": "none (cross-discipline clean control)",
+    "earliest_error_stage": "NONE",
+    "original_board": [
+      {
+        "src": "ocr:B002L002",
+        "kind": "text",
+        "board": "boards/b11e00_s01.png",
+        "text": "胡振江, 张伟"
+      },
+      {
+        "src": "ocr:B008L001",
+        "kind": "text",
+        "board": "boards/b11e00_s07.png",
+        "text": "程序设计语言不仅是编程的工具，"
+      }
+    ],
+    "ocr_text": "[ocr:B002L002] 胡振江, 张伟\n[ocr:B008L001] 程序设计语言不仅是编程的工具，",
+    "asr_text": "[asr:u0001] 的人数是平时的一半左右。\n[asr:u0002] 事实上，个是这里。\n[asr:u0003] 其他教室是不是这样？\n[asr:u0004] 大家知道，大家知道我上课有个要求，啊，不管是大课还是小课。\n[asr:u0005] 上课的时候。\n[asr:u0006] 计算机，手机。\n[asr:u0007] language。\n[asr:u0008] 其他的教室我没办法控制，但是我想，啊，每次我都是这里跟同学们说，啊，\n[asr:u0009] 我们这个是专业课啊，今天是大课，嗯。\n[asr:u0010] 一般性的啊，总的来说，上课啊，同学们，尤其在 A I 时代，\n[asr:u0011] 在大于大于我们这个新的时代，更可能要珍惜咱们这条飞速飞。\n[asr:u0012] 更重视作为老师怎么能够上这个课，\n[asr:u0013] 使得学生觉得我在下面用大模型模型用自学看video比那个好得多啊，所以这个会。\n[asr:u0014] 就特别惋惜。\n[asr:u0015] 大多数人。\n[asr:u0016] 而且大家都能够一起不打开计算器，其他的班啊，其他的班上我也希望大家看看，\n[asr:u0017] 如果不打开计算机，是不是啊？\n[asr:u0018] 觉得这这堂课很有意义，自己确实这两个小时收获挺大。\n[asr:u0019] 那个，今天呢，就是讲这个，叫程序设计语。\n[asr:u0020] 啊，大家这门课计算概论基本上都是用语言来自己编程的啊，最主要去编程怎么写 C，\n[asr:u0021] 啊，我们实验班的好最主要说怎么不仅仅写计算，我们写计算同时，\n[asr:u0022] 我们写更重要的写我们要做什么，啊，但是不是用自然语言去写，而是用函数式语言去写，\n...（中略）...\n[asr:u0156] 所以状态就变了。\n[asr:u0157] 这就是它唯一的描述状态，描述计算。\n[asr:u0158] 其他的 sequence，那个序列，以及 condition， loop，\n[asr:u0159] 都是为了把这些小计算怎么构造大计算，把它组合而成而已，是吧？\n[asr:u0160] 啊，但是我们函数是变成又不一样了，函数是又变成说计算，实际上是个函数，\n[asr:u0161] 是我们现在数学上里面讲的一个函数，不像我们 C 里面的函数，你各种要附着我们，\n[asr:u0162] 它就是个函数，就是仅仅把从输入到输出的一个 map。\n[asr:u0163] 哎，我描述计算就是把这一个函数就对应一个计算，那我要构造大的计算呢，\n[asr:u0164] 就函数的 composition，就可以得到啊。\n[asr:u0165] 所以这个呢，跟我们平时中学学的函数几乎没什么区别。\n[asr:u0166] 所以函数是变成有的人说，你二呃。\n[asr:u0167] 小时啊，你就可以基本上大步的进行编出来。\n[asr:u0168] 当然，你要熟练还要一段时间。\n[asr:u0169] 所以它非常的，是就他的想法 thinking 又不一样，\n[asr:u0170] 在他的头脑里 state 是个坏东西，不能说没有 state。\n[asr:u0171] 后来为了说用函数语言好好的写写 state 的样子，花了好大的劲哦。\n[asr:u0172] 再看这个 class，同学都知道，\n[asr:u0173] 引入非常让人搞不懂的什么 moda 什么之类的。\n[asr:u0174] 啊，是为了描述这个 state，\n[asr:u0175] 因为你要用一个平稳的东西去怎么去表示一个 state，使它还很符合逻辑，\n[asr:u0176] 能够合成，各种又小又各种大。\n[asr:u0177] 所以你可以想想，不同的语言，实际上大家认知这个计算和思考问题的方式完全不一样。",
+    "stats": {
+      "board_lines": 2,
+      "ocr_chars": 53,
+      "asr_chars": 1608
+    }
+  }
+]
