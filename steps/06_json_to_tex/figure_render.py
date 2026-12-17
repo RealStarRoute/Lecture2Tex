@@ -14,11 +14,21 @@ from build_tex_boards import _fuse_block_tex, fmt_clock, fmt_span, tstamp
 FIG_MARK = re.compile(r"%%FIG(\d+)%%")
 
 
+def _pick_existing_image(g: dict, base: Path) -> str:
+    """按原有优先级 image_vec > image_clean > image 选择第一个物理存在的图片文件；
+    若均不存在（如纯离线单测夹具），保留原有回退顺序。"""
+    for key in ("image_vec", "image_clean", "image"):
+        val = str(g.get(key) or "").strip()
+        if val and (base / val).is_file():
+            return val
+    return str(g.get("image_vec") or g.get("image_clean") or g.get("image") or "")
+
+
 def figure_tex(g: dict, base: Path) -> str:
     """一幅板书手绘图 → TeX。优先用 ④c 的矢量重描图（剔掉了正文、统一笔宽），
     其次 ④b 的白底纸面图，最后原裁片；有过了复核的 TikZ 重绘时与原图并排
     （重绘只作参考，永远不替代原图）。"""
-    img = g.get("image_vec") or g.get("image_clean") or g["image"]
+    img = _pick_existing_image(g, base)
     tikz = ""
     if g.get("tikz"):
         p = base / str(g["tikz"])
@@ -90,30 +100,64 @@ def figure_tex(g: dict, base: Path) -> str:
     return "\n".join(out)
 
 
-def insert_figures(txt: str, figs: list[dict], base: Path) -> tuple[str, int]:
+def insert_figures(
+    txt: str,
+    figs: list[dict],
+    base: Path,
+    *,
+    append_unused: bool = True,
+    report: dict | None = None,
+) -> tuple[str, int]:
     """把正文里的 %%FIGk%% 换成图；返回 (正文, 按占位放进去的图数)。
 
-    没留占位（或编号写错）的图补在「本节小结」之前；同一编号写了两次只认第一次。
+    - append_unused=True（原流程默认）：没留占位的图补在「本节小结」之前；
+    - append_unused=False（DSH 流程）：绝不自动补图，只渲染正文明确放置的合法占位符；
+    - 同一编号写了两次只认第一次；未知/越界占位符写入 report['unknown_placeholders']。
     """
-    if not figs:
-        return FIG_MARK.sub("", txt), 0
+    unknown: list[int] = []
+    duplicates: list[int] = []
     used: set[int] = set()
+
+    if not figs:
+        for m in FIG_MARK.finditer(txt):
+            unknown.append(int(m.group(1)))
+        if report is not None:
+            report.update({
+                "rendered_indices": [],
+                "unused_indices": [],
+                "unknown_placeholders": unknown,
+                "duplicate_placeholders": duplicates,
+            })
+        return FIG_MARK.sub("", txt), 0
 
     def _sub(m):
         k = int(m.group(1))
-        if 1 <= k <= len(figs) and k not in used:
+        if 1 <= k <= len(figs):
+            if k in used:
+                duplicates.append(k)
+                return ""
             used.add(k)
             return figure_tex(figs[k - 1], base)
+        unknown.append(k)
         return ""
 
     txt = FIG_MARK.sub(_sub, txt)
-    rest = [figure_tex(g, base) for k, g in enumerate(figs, 1) if k not in used]
-    if rest:
+    unused = [k for k in range(1, len(figs) + 1) if k not in used]
+    if append_unused and unused:
+        rest = [figure_tex(figs[k - 1], base) for k in unused]
         tail = ""
         m = re.search(r"\n?\\paragraph\{本节小结\}", txt)
         if m:
             txt, tail = txt[:m.start()], txt[m.start():]
         txt = txt.rstrip() + "\n" + "\n".join(rest) + ("\n" + tail.lstrip("\n") if tail else "")
+
+    if report is not None:
+        report.update({
+            "rendered_indices": sorted(used),
+            "unused_indices": unused,
+            "unknown_placeholders": unknown,
+            "duplicate_placeholders": duplicates,
+        })
     return txt, len(used)
 
 

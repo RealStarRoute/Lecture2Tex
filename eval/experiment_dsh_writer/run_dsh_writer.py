@@ -197,6 +197,22 @@ def main() -> int:
     tele["elapsed_s"] = elapsed
     tele["notes_tex_exists"] = (work_dir / "output/notes.tex").is_file()
     tele["pdf_exists"] = any((work_dir / "output").glob("*.pdf")) or any(work_dir.glob("*.pdf"))
+    # 若生成了 output/notes.tex，使用生产后处理管线生成最终渲染后的 final_notes.tex（不覆盖原 raw）
+    raw_tex_p = work_dir / "output/notes.tex"
+    if raw_tex_p.is_file():
+        try:
+            sys.path.insert(0, str(ROOT / "steps/06_dsh_writer"))
+            import dsh_writer as DW  # noqa: E402, PLC0415
+            final_tex, post_rep = DW.finalize_dsh_tex(
+                raw_tex_p.read_text(encoding="utf-8"),
+                pathlib.Path(args.lecture).resolve(),
+                work_dir,
+            )
+            (work_dir / "output/final_notes.tex").write_text(final_tex, encoding="utf-8")
+            tele["figure_report"] = post_rep["figure_report"]
+            tele["linked_timestamps"] = post_rep["linked_timestamps"]
+        except Exception as exc:
+            tele["finalize_error"] = str(exc)
     (work_dir / "dsh_telemetry.json").write_text(json.dumps(tele, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(tele, ensure_ascii=False, indent=2))
     return proc.returncode

@@ -9,9 +9,16 @@ import tempfile
 import unittest
 from unittest import mock
 
+import os
+import shutil
+import subprocess
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "steps/06_dsh_writer"))
+sys.path.insert(0, str(ROOT / "steps/06_json_to_tex"))
 import dsh_writer as DW  # noqa: E402
+import figure_render as FR  # noqa: E402
+import figure_selection as FS  # noqa: E402
 
 
 class DshWriterConfigAndUtilsTest(unittest.TestCase):
@@ -164,6 +171,386 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
             (lec / "fuse.json").write_text('{"sections": []}', encoding="utf-8")
             rc = DW.run_dsh_writer(lec, lec / "notes.tex", dry_run=True)
             self.assertEqual(rc, 0)
+
+
+class DshFigureSelectionAndNoSummaryTest(unittest.TestCase):
+    """覆盖全部 18 项选图复用、版本优选、排版兼容与取消小结自动化测试场景。"""
+
+    def _make_sample_lecture(self, root: pathlib.Path) -> pathlib.Path:
+        lec = root / "lec"
+        (lec / "pictures").mkdir(parents=True)
+        (lec / "boards").mkdir(parents=True)
+        # 创建占位图片文件（用于存在性回退测试）
+        for name in (
+            "fig_0001.png",
+            "fig_0001_clean.png",
+            "fig_0001_vec.pdf",
+            "fig_0002.png",
+            "fig_0002_clean.png",
+            "fig_0003.png",
+            "fig_0003_redraw.png",
+        ):
+            (lec / "pictures" / name).write_bytes(b"PNGDATA")
+        (lec / "pictures/fig_0003.tikz").write_text(
+            r"\begin{tikzpicture}\draw (0,0) -- (1,1);\end{tikzpicture}",
+            encoding="utf-8",
+        )
+        (lec / "boards/delta_0001.png").write_bytes(b"DELTA")
+        (lec / "boards/b00001_s01.png").write_bytes(b"BOARD")
+
+        fuse = {
+            "sections": [
+                {
+                    "title": "凸函数与几何意义",
+                    "blocks": [
+                        {"kind": "speech", "t": 120.0, "text": "如图 9 所示，严格凸函数的割线斜率单调递增。"},
+                        {
+                            "kind": "figure",
+                            "src": "figure:fig_0001",
+                            "image": "pictures/fig_0001.png",
+                            "image_clean": "pictures/fig_0001_clean.png",
+                            "image_vec": "pictures/fig_0001_vec.pdf",
+                            "text": "严格凸函数割线斜率示意",
+                            "t": 125.0,
+                        },
+                        {
+                            "kind": "figure",
+                            "src": "figure:fig_0002",
+                            "image": "pictures/fig_0002.png",
+                            "image_clean": "pictures/fig_0002_clean.png",
+                            "image_vec": "pictures/fig_0002_missing_vec.pdf",
+                            "text": "导数切线示意",
+                            "t": 210.0,
+                        },
+                        {
+                            "kind": "figure",
+                            "src": "figure:fig_0003",
+                            "image": "pictures/fig_0003.png",
+                            "image_redraw": "pictures/fig_0003_redraw.png",
+                            "image_redraw_score": 0.95,
+                            "text": "区间划分示意",
+                            "t": 310.0,
+                        },
+                        {
+                            "kind": "figure",
+                            "src": "figure:delta_0001",
+                            "image": "boards/delta_0001.png",
+                            "text": "补充板书",
+                            "t": 320.0,
+                            "reference_only": True,
+                        },
+                        {
+                            "kind": "figure",
+                            "src": "board:b00001_s01",
+                            "image": "boards/b00001_s01.png",
+                            "text": "整板黑板",
+                            "t": 330.0,
+                        },
+                    ],
+                }
+            ]
+        }
+        (lec / "fuse.json").write_text(json.dumps(fuse, ensure_ascii=False), encoding="utf-8")
+        return lec
+
+    def test_01_to_04_candidate_vs_reference_separation(self):
+        """场景 1-4：正式图进 candidate_figures，delta_* 与 boards/b*.png 进 reference_crops 供查错。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            cands, refs = FS.collect_candidate_figures(lec)
+            self.assertEqual([c["id"] for c in cands], ["FIG001", "FIG002", "FIG003"])
+            self.assertEqual([c["placeholder"] for c in cands], ["%%FIG1%%", "%%FIG2%%", "%%FIG3%%"])
+            ref_imgs = {r["image"] for r in refs}
+            self.assertIn("boards/delta_0001.png", ref_imgs)
+            self.assertIn("boards/b00001_s01.png", ref_imgs)
+            for c in cands:
+                self.assertFalse(c["image"].startswith("boards/"))
+                self.assertNotIn("delta_", c["image"])
+
+            # prepare_dsh_workspace 同步写出 candidate_figures.json 与 reference_crops.json
+            ws = DW.prepare_dsh_workspace(lec, lec / "dsh_work")
+            cand_doc = json.loads((ws / "workspace/candidate_figures.json").read_text(encoding="utf-8"))
+            ref_doc = json.loads((ws / "workspace/reference_crops.json").read_text(encoding="utf-8"))
+            self.assertEqual(cand_doc["total"], 3)
+            self.assertEqual(cand_doc["inspection_strategy"], "individual")
+            self.assertGreaterEqual(ref_doc["total"], 2)
+
+    def test_05_reject_all_candidates_yields_zero_figures(self):
+        """场景 5：DSH 全部拒绝候选图时，最终讲义输出 0 张插图。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            cands, _ = FS.collect_candidate_figures(lec)
+            sel_p = lec / "selected_figures.json"
+            sel_p.write_text(
+                json.dumps({"figures": [{"id": c["id"], "selected": False, "reason": "纯公式"} for c in cands]}),
+                encoding="utf-8",
+            )
+            tex = "\\documentclass{ctexart}\n\\begin{document}\n\\section{测试}\n正文公式 $a^2+b^2=c^2$。\n%%FIG1%%\n\\end{document}\n"
+            out, rep = FS.render_dsh_figures_in_tex(tex, cands, sel_p, lec)
+            self.assertEqual(rep["placed_count"], 0)
+            self.assertEqual(rep["rejected_placeholders_ignored"], [1])
+            self.assertNotIn(r"\includegraphics", out)
+            self.assertNotIn("%%FIG1%%", out)
+
+    def test_06_partial_selection_never_appends_unused_figures(self):
+        """场景 6：部分选中时绝不把未选中或未放占位符的图自动补到末尾（append_unused=False）。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            cands, _ = FS.collect_candidate_figures(lec)
+            sel_p = lec / "selected_figures.json"
+            sel_p.write_text(
+                json.dumps({
+                    "figures": [
+                        {"id": "FIG001", "selected": True, "reason": "几何图", "caption": "严格凸函数割线"},
+                        {"id": "FIG002", "selected": True, "reason": "忘记放占位符"},
+                        {"id": "FIG003", "selected": False, "reason": "排除"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            tex = "\\documentclass{ctexart}\n\\begin{document}\n前文。\n\n%%FIG1%%\n\n后文。\n\\end{document}\n"
+            out, rep = FS.render_dsh_figures_in_tex(tex, cands, sel_p, lec)
+            self.assertEqual(rep["placed_count"], 1)
+            self.assertEqual(rep["selected_but_unplaced"], ["FIG002"])
+            self.assertIn("fig_0001_vec.pdf", out)
+            self.assertNotIn("fig_0002", out)
+            self.assertNotIn("fig_0003", out)
+
+    def test_07_and_08_image_version_priority_and_missing_fallback(self):
+        """场景 7-8：遵循 image_vec > image_clean > image；高优先级文件缺失时安全回退。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            cands, _ = FS.collect_candidate_figures(lec)
+            sel_p = lec / "selected_figures.json"
+            sel_p.write_text(
+                json.dumps({
+                    "figures": [
+                        {"id": "FIG001", "selected": True},
+                        {"id": "FIG002", "selected": True},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            tex = "\\documentclass{ctexart}\n\\begin{document}\n%%FIG1%%\n\n%%FIG2%%\n\\end{document}\n"
+            out, rep = FS.render_dsh_figures_in_tex(tex, cands, sel_p, lec)
+            self.assertEqual(rep["placed_count"], 2)
+            # FIG001 的 vec 存在 -> 用 vec
+            self.assertIn("pictures/fig_0001_vec.pdf", out)
+            # FIG002 的 vec 不存在 -> 安全回退到存在的 clean
+            self.assertNotIn("fig_0002_missing_vec.pdf", out)
+            self.assertIn("pictures/fig_0002_clean.png", out)
+
+    def test_09_tikz_and_redraw_display_rendering(self):
+        """场景 9：复用 figure_render.py 的 TIKZ_DISPLAY / REDRAW_DISPLAY 逻辑并自动注入 tikz 宏包。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            ws = DW.prepare_dsh_workspace(lec, lec / "dsh_work")
+            (ws / "workspace/selected_figures.json").write_text(
+                json.dumps({"figures": [{"id": "FIG003", "selected": True, "caption": "区间划分"}]}),
+                encoding="utf-8",
+            )
+            raw_tex = "\\documentclass{ctexart}\n\\begin{document}\n正文。\n\n%%FIG3%%\n\\end{document}\n"
+            # 1) REDRAW_DISPLAY=auto + score=0.95 -> 自动使用出版级重绘图
+            with mock.patch.dict(os.environ, {"TIKZ_DISPLAY": "0", "REDRAW_DISPLAY": "auto"}, clear=False):
+                out_redraw, rep_redraw = DW.finalize_dsh_tex(raw_tex, lec, ws)
+            self.assertEqual(rep_redraw["figure_report"]["placed_count"], 1)
+            self.assertIn("pictures/fig_0003_redraw.png", out_redraw)
+
+            # 2) 当候选图带有真实 tikz 文件且 TIKZ_DISPLAY=replace -> 渲染 tikzpicture 并自动补齐 \usepackage{tikz}
+            fuse_doc = json.loads((lec / "fuse.json").read_text(encoding="utf-8"))
+            fuse_doc["sections"][0]["blocks"][3]["tikz"] = "pictures/fig_0003.tikz"
+            (lec / "fuse.json").write_text(json.dumps(fuse_doc, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TIKZ_DISPLAY": "replace", "REDRAW_DISPLAY": "0"}, clear=False):
+                out_tikz, rep_tikz = DW.finalize_dsh_tex(raw_tex, lec, ws)
+            self.assertIn(r"\begin{tikzpicture}", out_tikz)
+            self.assertTrue(rep_tikz["tikz_package_injected"])
+            self.assertIn(r"\usepackage{tikz}", out_tikz)
+
+    def test_10_and_11_duplicate_and_unknown_placeholders(self):
+        """场景 10-11：重复占位符仅渲染一次；未知占位符不静默放行并记录告警。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            cands, _ = FS.collect_candidate_figures(lec)
+            sel_p = lec / "selected_figures.json"
+            sel_p.write_text(json.dumps({"figures": [{"id": "FIG001", "selected": True}]}), encoding="utf-8")
+            tex = "\\documentclass{ctexart}\n\\begin{document}\n%%FIG1%%\n\n%%FIG1%%\n\n%%FIG99%%\n\\end{document}\n"
+            out, rep = FS.render_dsh_figures_in_tex(tex, cands, sel_p, lec)
+            self.assertEqual(rep["placed_count"], 1)
+            self.assertEqual(rep["duplicate_placeholders_ignored"], [1])
+            self.assertEqual(rep["unknown_placeholders"], [99])
+            self.assertEqual(out.count("fig_0001_vec.pdf"), 1)
+            self.assertNotIn("%%FIG99%%", out)
+
+    def test_12_and_18_figure_numbering_sync_and_timestamps_preserved(self):
+        """场景 12 & 18：复用 figure_numbering 同步图号与 \\label{fig:K}，同时完整保留数学正文与联动时间戳。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            ws = DW.prepare_dsh_workspace(lec, lec / "dsh_work")
+            (ws / "workspace/selected_figures.json").write_text(
+                json.dumps({"figures": [{"id": "FIG001", "selected": True, "caption": "严格凸函数割线斜率"}]}),
+                encoding="utf-8",
+            )
+            raw_tex = (
+                "\\documentclass{ctexart}\n\\begin{document}\n"
+                "\\section{凸函数与几何意义}\n"
+                "如图 9 所示，严格凸函数的割线斜率单调递增，满足 $f'(x_1) \\le \\frac{f(x_*)-f(x_1)}{x_*-x_1}$。\n\n"
+                "%%FIG1%%\n\n"
+                "\\end{document}\n"
+            )
+            final_tex, post_rep = DW.finalize_dsh_tex(raw_tex, lec, ws, mark_mode="copy")
+            # 图 9 自动同步为 图 1，图块内有 \label{fig:1} 和 图 1
+            self.assertIn(r"\label{fig:1}", final_tex)
+            self.assertIn(r"\textbf{图 1}", final_tex)
+            self.assertIn("如图 1", final_tex)
+            self.assertNotIn("如图 9", final_tex)
+            # 数学公式和联动时间戳均完整保留
+            self.assertIn(r"f'(x_1) \le \frac{f(x_*)-f(x_1)}{x_*-x_1}", final_tex)
+            self.assertGreaterEqual(post_rep["linked_timestamps"], 1)
+            self.assertIn(r"\tsmarkcopy", final_tex)
+
+    def test_13_zero_figure_lecture_compiles_with_tectonic(self):
+        """场景 13：零插图讲义经 finalize_dsh_tex 后可被本地 tectonic 干净编译为 PDF。"""
+        tectonic = shutil.which("tectonic") or str(pathlib.Path.home() / "bin/tectonic")
+        if not pathlib.Path(tectonic).is_file():
+            self.skipTest("tectonic not installed")
+        with tempfile.TemporaryDirectory() as td:
+            lec = pathlib.Path(td) / "lec0"
+            lec.mkdir()
+            (lec / "fuse.json").write_text('{"sections": []}', encoding="utf-8")
+            ws = DW.prepare_dsh_workspace(lec, lec / "dsh_work")
+            (ws / "workspace/selected_figures.json").write_text('{"figures": []}', encoding="utf-8")
+            preamble = (ws / "template/preamble.tex").read_text(encoding="utf-8")
+            raw_tex = (
+                preamble
+                + "\n\\section{零插图测试}\n"
+                + "\\begin{theorem}[带余除法]\n设 $F$ 为域，$f, g \\in F[x]$ 且 $g \\neq 0$，则存在唯一的 $q, r \\in F[x]$ 使得 $f = qg + r$。\n\\end{theorem}\n"
+                + "\\end{document}\n"
+            )
+            final_tex, rep = DW.finalize_dsh_tex(raw_tex, lec, ws)
+            self.assertEqual(rep["figure_report"]["placed_count"], 0)
+            tex_p = lec / "notes.tex"
+            tex_p.write_text(final_tex, encoding="utf-8")
+            out_dir = lec / "build"
+            out_dir.mkdir()
+            proc = subprocess.run([tectonic, "-o", str(out_dir), str(tex_p)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr[-600:])
+            self.assertTrue((out_dir / "notes.pdf").is_file())
+
+    def test_14_and_15_no_summary_instructions_and_no_regex_body_stripping(self):
+        """场景 14-15：取消小结仅通过指令层约束，不粗暴正则删正文；全部入口指令同步一致。"""
+        for label, txt in (
+            ("INITIAL_TASK", DW.INITIAL_TASK),
+            ("RESUME_TASK", DW.RESUME_TASK),
+            ("prod AGENTS.md", (ROOT / "steps/06_dsh_writer/AGENTS.md").read_text(encoding="utf-8")),
+            ("eval AGENTS.md", (ROOT / "eval/experiment_dsh_writer/AGENTS.md").read_text(encoding="utf-8")),
+        ):
+            self.assertNotIn("插图全量保留", txt, msg=f"{label} still has old all-figures rule")
+            self.assertIn("selected_figures.json", txt, msg=f"{label} missing selected_figures.json")
+            self.assertIn("%%FIGk%%", txt, msg=f"{label} missing %%FIGk%% placeholder rule")
+            self.assertIn("分节小结", txt, msg=f"{label} missing no-summary rule")
+
+        # 确认 finalize_dsh_tex 不删减正常定理/证明/注记正文
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            ws = DW.prepare_dsh_workspace(lec, lec / "dsh_work")
+            body_text = "本定理在后续小结性质的讨论中也会用到，注记：此处要求 $g \\neq 0$。"
+            raw_tex = f"\\documentclass{{ctexart}}\n\\begin{{document}}\n{body_text}\n\\end{{document}}\n"
+            out, _ = DW.finalize_dsh_tex(raw_tex, lec, ws)
+            self.assertIn(body_text, out)
+
+    def test_16_legacy_insert_figures_append_unused_true_no_regression(self):
+        """场景 16：原有非 DSH 流程 insert_figures(..., append_unused=True) 保持自动补图行为零回归。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            figs = [{"image": "pictures/fig_0001.png", "text": "测试图", "_n": 1}]
+            out_legacy, placed = FR.insert_figures("纯正文无占位符。", figs, lec, append_unused=True)
+            # 原 insert_figures 返回按占位符放进去的图数（0），但 append_unused=True 会自动补图到正文末尾
+            self.assertEqual(placed, 0)
+            self.assertIn("pictures/fig_0001.png", out_legacy)
+
+            out_dsh, placed_dsh = FR.insert_figures("纯正文无占位符。", figs, lec, append_unused=False)
+            self.assertEqual(placed_dsh, 0)
+            self.assertNotIn("pictures/fig_0001.png", out_dsh)
+
+    def test_17_final_tex_ignores_stale_dsh_internal_pdf(self):
+        """场景 17：最终 notes.tex 为统一后处理产物，遥测明确标记不复用 DSH 内部试编译 PDF。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            out_tex = lec / "notes.tex"
+
+            def fake_run(cmd, stdout=None, stderr=None, cwd=None, env=None, timeout=None):
+                dsh_work = pathlib.Path(cwd)
+                stdout.write('{"type":"session","sessionId":"sid-17"}\n')
+                stdout.write('{"type":"final","sessionId":"sid-17","reason":{"kind":"completed"}}\n')
+                (dsh_work / "workspace/selected_figures.json").write_text(
+                    json.dumps({"figures": [{"id": "FIG001", "selected": True}]}),
+                    encoding="utf-8",
+                )
+                (dsh_work / "output/notes.tex").write_text(
+                    "\\documentclass{ctexart}\n\\begin{document}\n" + "正文" * 120 + "\n\n%%FIG1%%\n\\end{document}\n",
+                    encoding="utf-8",
+                )
+                # 模拟 DSH 内部提前试编译的旧 PDF
+                (dsh_work / "output/notes.pdf").write_bytes(b"%PDF-stale")
+                return mock.Mock(returncode=0)
+
+            with mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/dsh" if x == "dsh" else None), \
+                 mock.patch.object(DW, "_resolve_api_config", return_value=("https://api.example/v1", "deepseek", "sk-test")), \
+                 mock.patch("subprocess.run", side_effect=fake_run):
+                rc = DW.run_dsh_writer(lec, out_tex, pdf_dir=lec / "build", timeout_s=600, max_resumes=0)
+
+            self.assertEqual(rc, 0)
+            final_txt = out_tex.read_text(encoding="utf-8")
+            self.assertIn("pictures/fig_0001_vec.pdf", final_txt)
+            self.assertNotIn("%%FIG1%%", final_txt)
+            # build/notes.pdf 绝不应直接拷贝 DSH 内部旧 PDF
+            self.assertFalse((lec / "build/notes.pdf").exists())
+            tele = json.loads((lec / "dsh_work/dsh_telemetry.json").read_text(encoding="utf-8"))
+            self.assertTrue(tele["dsh_internal_pdf_ignored"])
+            self.assertEqual(tele["figure_report"]["placed_count"], 1)
+
+    def test_19_timestamps_never_wrap_maketitle_toc_headings_or_figures(self):
+        """回归测试：\\maketitle / \\tableofcontents / 章节标题 / 插图环境绝不被 \\tsmarkcopy 包裹，正文联动正常。"""
+        with tempfile.TemporaryDirectory() as td:
+            lec = self._make_sample_lecture(pathlib.Path(td))
+            tex = (
+                "\\documentclass{ctexart}\n\\title{测试讲义}\n\\begin{document}\n"
+                "\\maketitle\n"
+                "\\tableofcontents\n"
+                "\\newpage\n"
+                "\\section{凸函数与几何意义}\n"
+                "\\subsection{割线斜率}\n"
+                "\\subsubsection{基本性质}\n"
+                "如图 1 所示，严格凸函数的割线斜率单调递增。\n\n"
+                "\\begin{figure}[htbp]\n\\centering\n"
+                "\\includegraphics[width=0.6\\linewidth]{pictures/fig_0001.png}\n"
+                "\\end{figure}\n"
+                "\\end{document}\n"
+            )
+            marked, cnt = DW.inject_linked_timestamps(tex, lec, mark_mode="copy")
+            self.assertGreaterEqual(cnt, 1)
+            self.assertIn("\n\\maketitle\n", marked)
+            self.assertIn("\n\\tableofcontents\n", marked)
+            self.assertIn("\n\\newpage\n", marked)
+            self.assertNotRegex(marked, r"\\tsmark(?:copy)?\{[^}]*\}\{\\maketitle\}")
+            self.assertNotRegex(marked, r"\\tsmark(?:copy)?\{[^}]*\}\{\\tableofcontents\}")
+            self.assertNotRegex(marked, r"\\tsmark(?:copy)?\{[^}]*\}\{\\(?:sub)*section")
+            self.assertNotRegex(marked, r"\\tsmark(?:copy)?\{[^}]*\}\{\\includegraphics")
+            self.assertIn(r"\tsmarkcopy{", marked)
+
+    def test_20_anti_over_inspection_instructions_and_preserved_budget(self):
+        """P1 回归：正式/实验指令均禁止 pdftotext/pdfinfo 逐页查版面与普通 Overfull 反复改稿，且未缩减上下文预算。"""
+        for label, txt in (
+            ("INITIAL_TASK", DW.INITIAL_TASK),
+            ("RESUME_TASK", DW.RESUME_TASK),
+            ("prod AGENTS.md", (ROOT / "steps/06_dsh_writer/AGENTS.md").read_text(encoding="utf-8")),
+            ("eval AGENTS.md", (ROOT / "eval/experiment_dsh_writer/AGENTS.md").read_text(encoding="utf-8")),
+        ):
+            self.assertIn("pdftotext", txt, msg=f"{label} missing pdftotext restriction")
+            self.assertIn("Overfull", txt, msg=f"{label} missing Overfull restriction")
+        patch_txt = (ROOT / "steps/06_dsh_writer/dsh_patch.yml").read_text(encoding="utf-8")
+        self.assertIn("contextWindow: 131072", patch_txt)
+        self.assertIn("maxTokens: 32768", patch_txt)
 
 
 if __name__ == "__main__":

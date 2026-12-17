@@ -28,21 +28,37 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "steps/06_json_to_tex"))
 import json_to_tex as J2T  # noqa: E402
+from table_safety import repair_tabular_columns  # noqa: E402
 from tex_preamble import render_preamble  # noqa: E402
+
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import figure_selection as FS  # noqa: E402
 
 DEFAULT_TIMEOUT_S = 1800
 DEFAULT_MAX_RESUMES = 3
 
 INITIAL_TASK = (
     "请遵循当前目录中的 AGENTS.md 指令，阅读 source/ 中的完整课堂材料，"
-    "在 workspace/ 中维护大纲、数学约定与分节进度，必要时调用 Python/SymPy 验算关键公式或用 read_image 核实板书原图，"
-    "确保嵌入 source/fuse.json 中的全部有效课堂插图，最终组装完整的 output/notes.tex 并调用本地 tectonic 编译验证 output/notes.pdf 生成成功。"
+    "专注于数学内容生成、证据查阅、插图判断和 TeX 写作，在 workspace/ 中维护大纲、数学约定与分节进度，"
+    "保留必要的数学推理、Python/SymPy 公式核实和原始板书查看。"
+    "关于插图：必须先查看 workspace/candidate_figures.json，并用 read_image 查看候选图片的真实视觉内容"
+    "（候选图 >= 5 张时先看 workspace/thumbnails/ 中的缩略图集，不确定时再看原图），"
+    "将全部候选图的取舍决策写入 workspace/selected_figures.json，正文中仅用 %%FIGk%% 占位符插入选中图片，"
+    "严禁自行编写 \\includegraphics、\\begin{figure} 或 \\begin{minipage}；"
+    "workspace/reference_crops.json 仅供 read_image 核对板书与公式，严禁作为插图嵌入，但不得丢弃其中的重要数学内容。"
+    "关于结构：严禁生成任何分节小结、章节总结、全讲小结、课程总结、知识点汇总、核心结论回顾或重复性概括段落，"
+    "完成每节最后一个定义、定理、证明、例题或教师讲授内容后自然结束。"
+    "关于收尾：组装完整的 output/notes.tex 并确认 TeX 完整后及时结束；严禁反复调用 pdftotext/pdfinfo 逐页检查版面，"
+    "严禁为消除普通 Overfull/Underfull 警告反复修改讲义，仅在遇到真正编译错误时定向修复（正式 PDF 编译与基础排版检查由后续程序统一执行）。"
 )
 
 RESUME_TASK = (
-    "请从当前断点继续完成剩余讲义生成任务：先检查 workspace/outline.md、workspace/progress.json 与 workspace/sections/，"
-    "不要重复生成已完成章节，每次写 1~2 节到 workspace/sections/，确保嵌入 source/fuse.json 中的全部有效课堂插图，"
-    "全部完成后组装完整的 output/notes.tex 并用 tectonic 编译为 output/notes.pdf。"
+    "请从当前断点继续完成剩余讲义生成任务：先检查 workspace/outline.md、workspace/progress.json、workspace/selected_figures.json 与 workspace/sections/，"
+    "不要重复生成已完成章节，每次写 1~2 节到 workspace/sections/，保留必要的数学推理与公式核实。"
+    "继续严格遵守：必须用 read_image 查看候选图并在 workspace/selected_figures.json 记录全部候选图去向，正文中仅用 %%FIGk%% 占位符（严禁手写 \\includegraphics/\\begin{figure}/\\begin{minipage}）；"
+    "严禁生成任何分节小结、全讲小结、知识点汇总或重复性概括段落。"
+    "全部完成后组装完整的 output/notes.tex 并确认完整后及时结束；严禁反复调用 pdftotext/pdfinfo 逐页检查版面或为普通 Overfull/Underfull 警告反复改稿。"
 )
 
 
@@ -150,6 +166,28 @@ def prepare_dsh_workspace(lecture_dir: pathlib.Path, dsh_work: pathlib.Path) -> 
     )
     (tpl_out / "preamble.tex").write_text(preamble, encoding="utf-8")
     shutil.copy2(HERE / "AGENTS.md", dsh_work / "AGENTS.md")
+
+    # 复用④⑤阶段结果分离「正式候选教学插图」与「辅助板书证据」，并按数量自动生成缩略图集
+    candidates, ref_crops = FS.collect_candidate_figures(lecture_dir)
+    thumb_sheets = FS.build_thumbnail_sheets(candidates, lecture_dir, ws_out / "thumbnails")
+    cand_doc = {
+        "total": len(candidates),
+        "inspection_strategy": (
+            "skip" if len(candidates) == 0
+            else "individual" if len(candidates) <= 4
+            else "thumbnail_sheets_then_zoom"
+        ),
+        "thumbnail_sheets": [f"workspace/thumbnails/{s}" for s in thumb_sheets],
+        "figures": candidates,
+    }
+    (ws_out / "candidate_figures.json").write_text(
+        json.dumps(cand_doc, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (ws_out / "reference_crops.json").write_text(
+        json.dumps({"total": len(ref_crops), "note": "仅供 read_image 核对公式/板书，严禁嵌入讲义正文", "crops": ref_crops}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     return dsh_work
 
 
@@ -218,12 +256,23 @@ def inject_linked_timestamps(tex: str, lecture_dir: pathlib.Path, *, mark_mode: 
         m, ss = divmod(rem, 60)
         return f"{h}:{m:02d}:{ss:02d}" if h else f"{m:02d}:{ss:02d}"
 
-    marked_body = J2T.add_sentence_marks(
-        body,
+    # 跳过文档开头前置结构块（\maketitle / \tableofcontents / \thispagestyle / \newpage 等），
+    # 确保时间戳严格从首个教学章节或实际正文开始注入，绝不误包裹文档结构命令。
+    m_first_sec = re.search(r"(?m)^\s*\\(?:part|chapter|section|subsection)\*?\{", body)
+    if m_first_sec:
+        front_matter = body[:m_first_sec.start()]
+        teaching_body = body[m_first_sec.start():]
+    else:
+        front_matter = ""
+        teaching_body = body
+
+    marked_teaching = J2T.add_sentence_marks(
+        teaching_body,
         {"label": "dsh", "speech": speech_rows},
         clock=_fmt_clock,
         mode=mark_mode,
     )
+    marked_body = front_matter + marked_teaching
     injected = len(re.findall(r"\\tsmark(?:copy)?\{", marked_body))
     return preamble + m_beg.group(0) + marked_body + tail, injected
 
@@ -237,6 +286,49 @@ def rewrite_tex_for_lecture_dir(tex: str) -> str:
     )
     out = out.replace("../source/pictures/", "pictures/").replace("../source/", "")
     return out
+
+
+def _ensure_tikz_package(tex: str) -> tuple[str, bool]:
+    """若渲染后的正文包含 tikzpicture 且导言区尚未加载 tikz，则自动补入 \\usepackage{tikz}。"""
+    if r"\begin{tikzpicture}" not in tex:
+        return tex, False
+    m_beg = re.search(r"\\begin\{document\}", tex)
+    if not m_beg:
+        return tex, False
+    preamble = tex[:m_beg.start()]
+    if re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\btikz\b", preamble):
+        return tex, False
+    return preamble.rstrip() + "\n\\usepackage{tikz}\n" + tex[m_beg.start():], True
+
+
+def finalize_dsh_tex(
+    raw_tex: str,
+    lecture_dir: pathlib.Path,
+    dsh_work: pathlib.Path,
+    *,
+    mark_mode: str = "copy",
+) -> tuple[str, dict[str, Any]]:
+    """统一执行 DSH 成稿的无损后处理与原有⑥阶段排版复用：
+
+    顺序：路径重写 → table_safety → figure_selection/figure_render(append_unused=False) + figure_numbering
+         → tikz 宏包补齐 → 联动阅读时间戳注入。
+    """
+    tex = rewrite_tex_for_lecture_dir(raw_tex)
+    tex = repair_tabular_columns(tex)
+
+    candidates, _ = FS.collect_candidate_figures(lecture_dir)
+    selected_path = dsh_work / "workspace/selected_figures.json"
+    tex, fig_report = FS.render_dsh_figures_in_tex(tex, candidates, selected_path, lecture_dir)
+
+    tex, tikz_injected = _ensure_tikz_package(tex)
+    tex, ts_count = inject_linked_timestamps(tex, lecture_dir, mark_mode=mark_mode)
+
+    report = {
+        "figure_report": fig_report,
+        "tikz_package_injected": tikz_injected,
+        "linked_timestamps": ts_count,
+    }
+    return tex, report
 
 
 def extract_session_id_and_reason(events_path: pathlib.Path) -> tuple[str | None, str | None]:
@@ -430,11 +522,13 @@ def run_dsh_writer(
     last_rc = 1
     attempts = 0
     max_attempts = 1 + max(0, max_resumes)
+    feedback_note = ""
 
     while attempts < max_attempts:
         attempts += 1
         remaining = max(60, int(timeout_s - (time.monotonic() - t_start)))
-        task_text = RESUME_TASK if session_id else INITIAL_TASK
+        task_text = (RESUME_TASK + feedback_note) if session_id else INITIAL_TASK
+        feedback_note = ""
         cmd = build_dsh_command(dsh_bin, patch_file, task_text, session_id=session_id)
         ev_file = dsh_work / f"dsh_events_attempt{attempts}.ndjson"
         err_file = dsh_work / f"dsh_stderr_attempt{attempts}.log"
@@ -466,6 +560,29 @@ def run_dsh_writer(
 
         out_cand = dsh_work / "output/notes.tex"
         if last_rc == 0 and out_cand.is_file() and out_cand.stat().st_size > 200:
+            # 组装前检查：若存在已选中但正文中遗漏占位符、或引用了未知占位符，在还有续写额度时反馈给 DSH 修正
+            if attempts < max_attempts and session_id:
+                try:
+                    _, chk_rep = finalize_dsh_tex(
+                        out_cand.read_text(encoding="utf-8"),
+                        lecture_dir,
+                        dsh_work,
+                        mark_mode=mark_mode,
+                    )
+                    fg_chk = chk_rep["figure_report"]
+                    missing_sel = fg_chk.get("selected_but_unplaced") or []
+                    unk_ph = fg_chk.get("unknown_placeholders") or []
+                    if missing_sel or unk_ph:
+                        parts = []
+                        if missing_sel:
+                            parts.append(f"你在 workspace/selected_figures.json 中选中了 {missing_sel}，但 output/notes.tex 中缺少对应的 %%FIGk%% 占位符；请补齐占位符或将其 selected 改为 false")
+                        if unk_ph:
+                            parts.append(f"output/notes.tex 中出现了不存在的占位符编号 {unk_ph}，请修正或删除")
+                        feedback_note = "\n\n【组装阶段占位符校验反馈】" + "；".join(parts) + "。"
+                        print(f"  🔄 占位符校验发现待修正项，反馈给 DSH 同一会话处理：{parts}", flush=True)
+                        continue
+                except Exception:
+                    pass
             break
         if time.monotonic() - t_start >= timeout_s:
             print("  ⚠️ 已达到整讲总超时上限，停止续写", file=sys.stderr, flush=True)
@@ -497,19 +614,32 @@ def run_dsh_writer(
         print(f"❌ DSH 未能产出有效的 output/notes.tex（attempts={attempts}, rc={last_rc}）", file=sys.stderr)
         return 1
 
-    # 原子写入目标 notes.tex（自动重写 ../source/ 相对路径 + 注入联动阅读时间戳）
-    rewritten = rewrite_tex_for_lecture_dir(out_cand.read_text(encoding="utf-8"))
-    rewritten, ts_count = inject_linked_timestamps(rewritten, lecture_dir, mark_mode=mark_mode)
+    # 原子写入目标 notes.tex（路径重写 + table_safety + 原有插图渲染与图号同步 + 联动阅读时间戳）
+    rewritten, post_rep = finalize_dsh_tex(
+        out_cand.read_text(encoding="utf-8"),
+        lecture_dir,
+        dsh_work,
+        mark_mode=mark_mode,
+    )
+    ts_count = int(post_rep["linked_timestamps"])
+    fig_rep = post_rep["figure_report"]
     tele["linked_timestamps"] = ts_count
+    tele["figure_report"] = fig_rep
+    if fig_rep.get("unknown_placeholders"):
+        print(f"  ⚠️ 检测到未知图片占位符：{fig_rep['unknown_placeholders']}", file=sys.stderr, flush=True)
+    if fig_rep.get("selected_but_unplaced"):
+        print(f"  ⚠️ 以下已选中图片未在正文放置占位符（未自动追加）：{fig_rep['selected_but_unplaced']}", file=sys.stderr, flush=True)
+
     tmp_tex = out_tex.with_suffix(".tex.tmp")
     out_tex.parent.mkdir(parents=True, exist_ok=True)
     tmp_tex.write_text(rewritten, encoding="utf-8")
     tmp_tex.replace(out_tex)
 
-    # 若 DSH 已产出 PDF 且指定了 pdf_dir，保留一份备份记录
+    # 正式 PDF 必须由后续第⑦步基于最终 notes.tex 编译，绝不复用 DSH 内部试编译的旧 PDF
     dsh_pdf = dsh_work / "output/notes.pdf"
     tele["dsh_pdf_exists"] = dsh_pdf.is_file()
-    if pdf_dir and dsh_pdf.is_file():
+    tele["dsh_internal_pdf_ignored"] = True
+    if pdf_dir:
         pdf_dir.mkdir(parents=True, exist_ok=True)
 
     state_doc = {
@@ -524,7 +654,8 @@ def run_dsh_writer(
     (dsh_work / "dsh_telemetry.json").write_text(json.dumps(tele, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(
-        f"  ✅ DSH 写稿完成：{out_tex}（{len(rewritten)} 字，时间戳 {ts_count} 处，{elapsed}s，calls={tele['llm_calls']}，"
+        f"  ✅ DSH 写稿完成：{out_tex}（{len(rewritten)} 字，插图 {fig_rep.get('placed_count', 0)}/{fig_rep.get('total_candidates', 0)}，"
+        f"时间戳 {ts_count} 处，{elapsed}s，calls={tele['llm_calls']}，"
         f"compacts={tele['compaction_count']}，est_cost=¥{tele['estimated_cost_cny']:.4f}）",
         flush=True,
     )

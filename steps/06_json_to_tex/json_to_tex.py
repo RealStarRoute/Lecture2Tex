@@ -727,9 +727,19 @@ _FILLER_WORDS = ("这个这个", "就是说", "我们来看", "我们先看", "�
 _BARE_LATEX_HINT = re.compile(
     r"\\(text|textbf|quad|cdots|varepsilon|forall|exists|leq|geq|frac|dfrac|"
     r"lim|sup|inf|sum|prod|int|infty|mathbb|left|right|to)\b")
-_LINE_SKIP = ("\\section", "\\subsection", "\\paragraph", "\\begin{", "\\end{",
-              "%", "\\tstamp", "\\includegraphics", "\\item", "\\adjustbox",
-              "\\includegraphics", "\\[", "\\]")
+_LINE_SKIP = (
+    "\\maketitle", "\\tableofcontents", "\\listoffigures", "\\listoftables",
+    "\\part", "\\chapter", "\\section", "\\subsection", "\\subsubsection",
+    "\\paragraph", "\\subparagraph",
+    "\\begin{", "\\end{", "%", "\\tstamp", "\\includegraphics", "\\item", "\\adjustbox",
+    "\\[", "\\]",
+    "\\newpage", "\\clearpage", "\\cleardoublepage", "\\pagebreak", "\\nopagebreak",
+    "\\label", "\\thispagestyle", "\\pagestyle", "\\setcounter", "\\addtocontents",
+    "\\phantomsection", "\\vspace", "\\hspace", "\\medskip", "\\bigskip", "\\smallskip",
+    "\\hrule", "\\rule", "\\centering", "\\raggedright", "\\raggedleft",
+    "\\title", "\\author", "\\date", "\\appendix", "\\bibliography", "\\bibliographystyle",
+    "\\printindex", "\\frontmatter", "\\mainmatter", "\\backmatter",
+)
 
 
 _MATHY = re.compile(r"[|_^=<>]")

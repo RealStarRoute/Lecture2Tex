@@ -26,6 +26,20 @@ from text_match import ASRWindowIndex, is_chitchat  # noqa: E402
 
 _ENV_TOKEN_RE = re.compile(r"\\(begin|end)\{([^}]+)\}")
 _SKIP_ENVS_FOR_ALIGN = frozenset({"figure", "table", "tabular", "tikzpicture", "center"})
+# 纯 LaTeX 结构/版面命令（例如 \maketitle、\tableofcontents、\vspace{1em}、\label{...}），严禁包裹时间戳
+_PURE_CMD_LINE_RE = re.compile(
+    r"^(?:\\[A-Za-z@]+\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})*\s*)+$"
+)
+_CJK_OR_WORD_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_pure_structure_command_line(st: str) -> bool:
+    """判断整行是否为纯 LaTeX 结构/排版控制命令（不含任何中文散文正文）。"""
+    if not st or not st.startswith("\\"):
+        return False
+    if _CJK_OR_WORD_RE.search(st):
+        return False
+    return bool(_PURE_CMD_LINE_RE.match(st))
 
 
 @dataclass
@@ -177,6 +191,7 @@ def extract_align_units(
             countable = not (
                 disp or not st or st.startswith("$$")
                 or st.startswith(line_skip) or looks_bare_latex(st)
+                or _is_pure_structure_command_line(st)
             )
             if countable:
                 # 平衡括号切句：绝不在 \textbf{...。} 等花括号或数学式内部切开，且跳过已有 \tsmarkcopy

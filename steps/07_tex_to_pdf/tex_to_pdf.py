@@ -445,6 +445,27 @@ def main(argv=None) -> int:
         return 1 if rc != 2 else 2
     print("  引擎：%s" % info)
     print("  ✅ %s (%.1f KB)" % (pdf, pdf.stat().st_size / 1024))
+    # 编译后轻量确定性质量检查（零模型调用，写入 <outdir>/pdf_check.json）
+    try:
+        _here = str(Path(__file__).resolve().parent)
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        import pdf_check as _PC  # noqa: PLC0415
+        chk = _PC.check_compiled_pdf(
+            tex,
+            pdf,
+            log_path=outdir / (tex.stem + ".log"),
+        )
+        _PC.write_check_report(chk, outdir)
+        if chk["ok"]:
+            print("  🔎 PDF 质检通过（%d 页，插图 %d 幅，无空白页/占位符/结构误包）"
+                  % (chk["page_count"], chk["figure_count"]))
+        else:
+            print("  ⚠️ PDF 质检发现 %d 项提示（详见 %s）：" % (len(chk["warnings"]), outdir / "pdf_check.json"))
+            for w in chk["warnings"]:
+                print("     - %s" % w)
+    except Exception as exc:
+        print("  ⚠️ PDF 质检跳过：%s" % exc, file=sys.stderr)
     return 0
 
 

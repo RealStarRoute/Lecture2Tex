@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import shutil
@@ -11,19 +12,26 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "steps/06_json_to_tex"))
+sys.path.insert(0, str(ROOT / "steps/06_dsh_writer"))
+import figure_selection as FS  # noqa: E402
 from tex_preamble import render_preamble  # noqa: E402
 
 C_GROUP_TASK = (
     "请阅读当前工作目录中的完整课堂材料，自主规划并生成一份高质量大学课程 LaTeX 讲义。"
-    "保留教师的原始教学逻辑、公式、例题、证明及插图。遇到识别错误或数学冲突时，"
-    "主动查阅相关材料并进行必要计算。你可以自行使用工作目录中的文件管理进度。"
-    "最终生成完整的 output/notes.tex，并确保能够编译为 PDF。"
+    "保留教师的原始教学逻辑、公式、例题、证明；使用 read_image 查看 workspace/candidate_figures.json 中的候选图片"
+    "并写入 workspace/selected_figures.json，正文中仅用 %%FIGk%% 占位符插入选中图片（严禁手写 \\includegraphics/\\begin{figure}）。"
+    "严禁生成任何分节小结、全讲小结、知识点汇总或重复性概括段落。"
+    "遇到识别错误或数学冲突时，主动查阅相关材料并进行必要计算。最终生成完整的 output/notes.tex 并及时结束，"
+    "严禁反复调用 pdftotext/pdfinfo 逐页检查版面或为普通 Overfull/Underfull 警告反复改稿。"
 )
 
 D_GROUP_TASK = (
     "请遵循当前目录中的 AGENTS.md 指令，阅读 source/ 中的完整课堂材料，"
-    "在 workspace/ 中维护大纲、数学约定与分节进度，必要时使用 Python/SymPy 验算关键公式，"
-    "最终组装完整的 output/notes.tex 并使用本地 tectonic 编译验证 PDF 生成成功。"
+    "专注于数学内容生成、证据查阅、插图判断和 TeX 写作，在 workspace/ 中维护大纲、数学约定与分节进度，保留必要的数学推理与 Python/SymPy 验算。"
+    "必须用 read_image 查看 workspace/candidate_figures.json（候选 >= 5 张时先看 workspace/thumbnails/ 缩略图集），"
+    "将全部候选图去向写入 workspace/selected_figures.json，正文中仅用 %%FIGk%% 占位符插入选中图片（严禁手写 \\includegraphics/\\begin{figure}/\\begin{minipage}）；"
+    "严禁生成任何分节小结、全讲小结、知识点汇总或重复性概括段落。"
+    "组装完整的 output/notes.tex 并确认完整后及时结束，严禁反复调用 pdftotext/pdfinfo 逐页检查版面或为普通 Overfull/Underfull 警告反复改稿。"
 )
 
 
@@ -88,6 +96,26 @@ def prepare(lecture_dir: pathlib.Path, work_dir: pathlib.Path, group: str = "D")
     # D/E/F 组注入讲义专用 AGENTS.md；C 组保持原生无专用指令
     if group.upper() in ("D", "E", "F"):
         shutil.copy2(pathlib.Path(__file__).resolve().parent / "AGENTS.md", work_dir / "AGENTS.md")
+
+    # 同步生成候选插图清单、缩略图集与辅助板书清单
+    candidates, ref_crops = FS.collect_candidate_figures(lecture_dir)
+    thumb_sheets = FS.build_thumbnail_sheets(candidates, lecture_dir, ws_out / "thumbnails")
+    (ws_out / "candidate_figures.json").write_text(
+        json.dumps(
+            {
+                "total": len(candidates),
+                "thumbnail_sheets": [f"workspace/thumbnails/{s}" for s in thumb_sheets],
+                "figures": candidates,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (ws_out / "reference_crops.json").write_text(
+        json.dumps({"total": len(ref_crops), "crops": ref_crops}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     return work_dir
 

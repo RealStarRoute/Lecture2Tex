@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""pdf_check.py —— 编译后轻量确定性 PDF & TeX 质量检查（零模型调用）。
+
+检查项：
+1. 首页及中间异常空白页（识别仅含页码/页脚而无实质正文与图片的页面）；
+2. 插图缺失、重复嵌入、图号乱序或紧邻引用不匹配；
+3. 未解析占位符（%%FIGk%% / \\LectureFormula{...}）；
+4. 时间戳（\\tsmarkcopy / \\tsmark）错误包裹文档结构命令（\\maketitle / \\tableofcontents / \\section 等）；
+5. 意外生成的小结标题或段落；
+6. 编译日志中的严重排版越界（Overfull \\hbox >= 30pt）。
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_ROOT = Path(__file__).resolve().parents[2]
+_S06_DIR = str(_ROOT / "steps/06_json_to_tex")
+if _S06_DIR not in sys.path:
+    sys.path.insert(0, _S06_DIR)
+
+try:
+    import figure_numbering as _FN
+except Exception:  # pragma: no cover
+    _FN = None
+
+_INC_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}")
+_PLACEHOLDER_RE = re.compile(r"%%FIG\d+%%|\\LectureFormula\{[^}]*\}")
+_TSMARK_STRUCT_RE = re.compile(
+    r"\\tsmark(?:copy)?\{[^}]*\}(?:\{[^}]*\})?\{\s*(\\"
+    r"(?:maketitle|tableofcontents|listoffigures|listoftables|part|chapter|"
+    r"section|subsection|subsubsection|paragraph|subparagraph|begin|end|"
+    r"includegraphics|newpage|clearpage|cleardoublepage)\b[^}]*)\}"
+)
+_SUMMARY_RE = re.compile(
+    r"(?:\\(?:sub)*section\*?\{|\\paragraph\{|\*\*|【)?\s*"
+    r"(?:本节小结|第.{1,4}节小结|全讲小结|本讲小结|课程总结|本节总结|章节总结|知识点汇总|核心结论回顾)"
+)
+_OVERFULL_RE = re.compile(r"Overfull \\hbox \((\d+(?:\.\d+)?)pt too wide\).*?(?:lines?\s+(\d+(?:--\d+)?))?")
+
+
+def _extract_pdf_pages(pdf_path: Path) -> list[dict[str, Any]]:
+    """提取 PDF 每页文本与图片计数（优先 fitz/pypdf，退回 pdftotext）。"""
+    if not pdf_path.is_file():
+        return []
+
+    # 1) PyMuPDF (fitz)
+    try:
+        import fitz  # noqa: PLC0415
+        pages: list[dict[str, Any]] = []
+        with fitz.open(str(pdf_path)) as doc:
+            for idx, page in enumerate(doc, 1):
+                pages.append({
+                    "page": idx,
+                    "text": page.get_text("text") or "",
+                    "images": len(page.get_images(full=False)),
+                })
+        return pages
+    except Exception:
+        pass
+
+    # 2) pypdf / PyPDF2
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(str(pdf_path))
+            pages = []
+            for idx, page in enumerate(reader.pages, 1):
+                txt = page.extract_text() or ""
+                try:
+                    n_img = len(getattr(page, "images", []))
+                except Exception:
+                    n_img = 0
+                pages.append({"page": idx, "text": txt, "images": n_img})
+            return pages
+        except Exception:
+            continue
+
+    # 3) pdftotext CLI 兜底（按换页符 \x0c 分页）
+    if shutil.which("pdftotext"):
+        try:
+            raw = subprocess.check_output(
+                ["pdftotext", str(pdf_path), "-"],
+                text=True,
+                errors="ignore",
+                timeout=30,
+            )
+            chunks = raw.split("\x0c")
+            if chunks and not chunks[-1].strip():
+                chunks = chunks[:-1]
+            return [{"page": idx, "text": ch, "images": 0} for idx, ch in enumerate(chunks, 1)]
+        except Exception:
+            pass
+
+    return []
+
+
+def _strip_header_footer_noise(page_text: str) -> str:
+    """剔除纯页码与常见单行页脚（如 Lecture2Tex / 日期 / 页码），判断页面是否实质空白。"""
+    kept: list[str] = []
+    for ln in (page_text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if re.fullmatch(r"\d{1,4}", s):
+            continue
+        if re.fullmatch(r"(?:Lecture2Tex.*|第\s*\d+\s*页.*|\d{4}-\d{2}-\d{2})", s, re.I):
+            continue
+        kept.append(s)
+    return "".join(kept)
+
+
+def check_compiled_pdf(
+    tex_path: Path,
+    pdf_path: Path,
+    *,
+    log_path: Path | None = None,
+    compiler_output: str = "",
+    severe_overfull_pt: float = 30.0,
+) -> dict[str, Any]:
+    """执行编译后轻量确定性质量检查并返回结构化报告。"""
+    tex_text = tex_path.read_text(encoding="utf-8", errors="ignore") if tex_path.is_file() else ""
+    tex_dir = tex_path.parent
+
+    # 1. 空白页检查
+    pages = _extract_pdf_pages(pdf_path)
+    blank_pages: list[int] = []
+    for p in pages:
+        cleaned = _strip_header_footer_noise(p["text"])
+        if len(cleaned) < 15 and int(p.get("images", 0)) == 0:
+            blank_pages.append(int(p["page"]))
+    first_page_blank = 1 in blank_pages
+
+    # 2. 插图缺失、重复、引用异常
+    incs = [m.group(1).strip() for m in _INC_RE.finditer(tex_text)]
+    missing_figures: list[str] = []
+    seen_imgs: set[str] = set()
+    duplicate_figures: list[str] = []
+    for img in incs:
+        if img in seen_imgs and img not in duplicate_figures:
+            duplicate_figures.append(img)
+        seen_imgs.add(img)
+        cand = tex_dir / img
+        if not cand.is_file() and not (tex_dir / "pictures" / img).is_file():
+            missing_figures.append(img)
+    numbering_audit = _FN.audit_figures(tex_text) if _FN else {"count": len(incs), "order_broken": False, "adjacent_mismatches": []}
+
+    # 3. 未解析占位符
+    unresolved_placeholders = _PLACEHOLDER_RE.findall(tex_text)
+
+    # 4. 时间戳错误包裹结构命令
+    wrapped_structure_commands = [m.group(1).strip()[:60] for m in _TSMARK_STRUCT_RE.finditer(tex_text)]
+
+    # 5. 意外生成的小结
+    unexpected_summaries = [m.group(0).strip() for m in _SUMMARY_RE.finditer(tex_text)]
+
+    # 6. 严重排版越界（Overfull \hbox >= severe_overfull_pt）
+    log_blob = compiler_output or ""
+    if log_path and log_path.is_file():
+        log_blob += "\n" + log_path.read_text(encoding="utf-8", errors="ignore")
+    severe_overfulls: list[dict[str, Any]] = []
+    seen_ov: set[tuple[str, str]] = set()
+    for m in _OVERFULL_RE.finditer(log_blob):
+        pt = float(m.group(1))
+        if pt >= severe_overfull_pt:
+            key = (m.group(1), m.group(2) or "")
+            if key not in seen_ov:
+                seen_ov.add(key)
+                severe_overfulls.append({"pt": pt, "lines": m.group(2) or ""})
+
+    warnings: list[str] = []
+    if first_page_blank:
+        warnings.append("首页异常空白（第 1 页无实质正文/图片）")
+    if [p for p in blank_pages if p != 1]:
+        warnings.append(f"中间存在异常空白页：{[p for p in blank_pages if p != 1]}")
+    if missing_figures:
+        warnings.append(f"缺失插图文件 {len(missing_figures)} 处：{missing_figures[:5]}")
+    if duplicate_figures:
+        warnings.append(f"重复嵌入插图 {len(duplicate_figures)} 处：{duplicate_figures[:5]}")
+    if numbering_audit.get("order_broken") or numbering_audit.get("adjacent_mismatches"):
+        warnings.append(f"插图编号或紧邻引用异常：{numbering_audit}")
+    if unresolved_placeholders:
+        warnings.append(f"存在未解析占位符：{unresolved_placeholders[:5]}")
+    if wrapped_structure_commands:
+        warnings.append(f"时间戳错误包裹文档结构命令：{wrapped_structure_commands[:5]}")
+    if unexpected_summaries:
+        warnings.append(f"检测到意外小结：{unexpected_summaries[:5]}")
+    if severe_overfulls:
+        warnings.append(f"存在严重横向越界（>={severe_overfull_pt:.0f}pt）{len(severe_overfulls)} 处")
+
+    return {
+        "ok": len(warnings) == 0,
+        "page_count": len(pages),
+        "first_page_blank": first_page_blank,
+        "blank_pages": blank_pages,
+        "figure_count": len(incs),
+        "missing_figures": missing_figures,
+        "duplicate_figures": duplicate_figures,
+        "numbering_audit": numbering_audit,
+        "unresolved_placeholders": unresolved_placeholders,
+        "wrapped_structure_commands": wrapped_structure_commands,
+        "unexpected_summaries": unexpected_summaries,
+        "severe_overfull_hboxes": severe_overfulls,
+        "warnings": warnings,
+    }
+
+
+def write_check_report(report: dict[str, Any], outdir: Path) -> Path:
+    p = outdir / "pdf_check.json"
+    p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return p

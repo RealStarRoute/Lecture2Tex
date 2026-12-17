@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""pdf_check.py 确定性 PDF 质量检查单元测试。"""
+from __future__ import annotations
+
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "steps/07_tex_to_pdf"))
+import pdf_check as PC  # noqa: E402
+
+
+class PdfCheckTest(unittest.TestCase):
+    def test_detects_all_six_issue_categories(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            tex = d / "notes.tex"
+            pdf = d / "notes.pdf"
+            log = d / "notes.log"
+            (d / "pictures").mkdir()
+            (d / "pictures/ok.png").write_bytes(b"PNG")
+            pdf.write_bytes(b"%PDF-dummy")
+
+            tex.write_text(
+                "\\documentclass{ctexart}\n\\begin{document}\n"
+                "\\tsmarkcopy{04:37}{\\maketitle}\n"
+                "\\section{测试}\n"
+                "\\includegraphics{pictures/ok.png}\n"
+                "\\includegraphics{pictures/ok.png}\n"
+                "\\includegraphics{pictures/missing.png}\n"
+                "%%FIG9%%\n"
+                "\\paragraph{本节小结}\n总结内容。\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            log.write_text(
+                "Overfull \\hbox (42.5pt too wide) in paragraph at lines 10--12\n"
+                "Overfull \\hbox (8.2pt too wide) in paragraph at lines 20--21\n",
+                encoding="utf-8",
+            )
+            fake_pages = [
+                {"page": 1, "text": "1\nLecture2Tex DSH Agent\n", "images": 0},
+                {"page": 2, "text": "这是一页正常的数学讲义正文，包含定理与完整证明过程。", "images": 1},
+                {"page": 3, "text": "3\n", "images": 0},
+            ]
+            with mock.patch.object(PC, "_extract_pdf_pages", return_value=fake_pages):
+                rep = PC.check_compiled_pdf(tex, pdf, log_path=log)
+
+            self.assertFalse(rep["ok"])
+            self.assertTrue(rep["first_page_blank"])
+            self.assertEqual(rep["blank_pages"], [1, 3])
+            self.assertEqual(rep["missing_figures"], ["pictures/missing.png"])
+            self.assertEqual(rep["duplicate_figures"], ["pictures/ok.png"])
+            self.assertEqual(rep["unresolved_placeholders"], ["%%FIG9%%"])
+            self.assertEqual(rep["wrapped_structure_commands"], ["\\maketitle"])
+            self.assertGreaterEqual(len(rep["unexpected_summaries"]), 1)
+            self.assertEqual(len(rep["severe_overfull_hboxes"]), 1)
+            self.assertEqual(rep["severe_overfull_hboxes"][0]["pt"], 42.5)
+
+    def test_clean_document_passes(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            tex = d / "notes.tex"
+            pdf = d / "notes.pdf"
+            (d / "pictures").mkdir()
+            (d / "pictures/a.png").write_bytes(b"PNG")
+            pdf.write_bytes(b"%PDF-dummy")
+            tex.write_text(
+                "\\documentclass{ctexart}\n\\begin{document}\n"
+                "\\maketitle\n"
+                "\\section{多元多项式}\n"
+                "\\tsmarkcopy{05:00}{设 $f \\in F[x_1,\\dots,x_n]$ 为多元多项式。}\n"
+                "\\begin{center}\n"
+                "\\includegraphics{pictures/a.png}\n"
+                "\\\\[2pt]{\\small\\textbf{图 1}\\quad 示意图}\\label{fig:1}\n"
+                "\\end{center}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            fake_pages = [
+                {"page": 1, "text": "高代讲义标题\n第一节 多元多项式\n设 f 为多元多项式。", "images": 1},
+            ]
+            with mock.patch.object(PC, "_extract_pdf_pages", return_value=fake_pages):
+                rep = PC.check_compiled_pdf(tex, pdf)
+
+            self.assertTrue(rep["ok"], msg=rep["warnings"])
+            self.assertFalse(rep["first_page_blank"])
+            self.assertEqual(rep["blank_pages"], [])
+            self.assertEqual(rep["wrapped_structure_commands"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
