@@ -66,7 +66,18 @@ with zipfile.ZipFile(src/"app.zip") as z, zipfile.ZipFile(out/"client.zip","w",z
     paths = set(z.namelist())
     paths.update({
         "steps/06b_content_review/review_policy.py",
+        "steps/06_dsh_writer/remote_dsh_client.py",
+        "steps/06_dsh_writer/dsh_writer.py",
+        "steps/06_dsh_writer/AGENTS.md",
+        "steps/06_dsh_writer/dsh_patch.yml",
+        "steps/06_json_to_tex/content_inventory.py",
+        "steps/06_json_to_tex/course_ledger.py",
+        "steps/06_json_to_tex/section_complexity.py",
+        "steps/06_json_to_tex/stage_guard.py",
+        "steps/06_json_to_tex/structured_writer.py",
         "client/app/ondemand.py",
+        "client/app/generation_lease.py",
+        "client/app/lecture_publish.py",
         "client/app/student_storage.py",
         "client/app/updater.py",
     })

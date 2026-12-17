@@ -25,7 +25,7 @@ DEFAULTS: dict[str, Any] = {
     "schema_version": 1,
     "models": {
         "athlete": "DeepSeek-V4.1-Flash",
-        "judge": "Qwen3.8-Max",
+        "judge": "qwen/qwen3.5-plus",
         "vision": "GLM-4.6V",
         "vision_fallback": "GLM-4V",
     },
@@ -48,6 +48,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "pricing_cny": {
         "DeepSeek-V4.1-Flash": {"prompt_per_1m": 2.0, "completion_per_1m": 8.0},
+        "qwen/qwen3.5-plus": {"prompt_per_1m": 0.8, "completion_per_1m": 4.8},
         "Qwen3.8-Max": {"prompt_per_1m": 6.0, "completion_per_1m": 18.0},
         "GLM-4.6V": {"prompt_per_1m": 4.0, "completion_per_1m": 12.0},
         "_default_text": {"prompt_per_1m": 2.0, "completion_per_1m": 8.0},

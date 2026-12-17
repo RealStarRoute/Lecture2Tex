@@ -16,6 +16,23 @@ import refine_figures as R  # noqa: E402
 
 
 class RedrawOptimizationTest(unittest.TestCase):
+    def test_cross_lecture_exact_cache(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            a = np.full((120, 120, 3), 150, np.uint8)
+            def key(lec):
+                return R.redraw_cache_path(Path(tmp)/lec, a, None, "hybrid")
+            path = key("1")
+            sample = SimpleNamespace(accepted=False, backend="image", image_bgr=a)
+            R.cached_redraw(path, lambda:sample)
+            self.assertFalse(path.exists())
+            sample.accepted = True
+            R.cached_redraw(path, lambda:sample)
+            img, _ = R.cached_redraw(key("2"), lambda:self.fail("重复生图"))
+            np.testing.assert_array_equal(img, a)
+            a[0,0,0] += 1
+            self.assertNotEqual(path, key("2"))
+
     def test_select_redraw_targets_picks_sharpest_duplicate_on_same_board_group(self):
         with tempfile.TemporaryDirectory() as td:
             v = Path(td)

@@ -52,6 +52,8 @@ def resolve_endpoint(api: str = "shared", model: str | None = None,
         key = os.environ.get("TIER2_API_KEY") or ""
     if not base:
         raise Unavailable("没有可用的审阅端点（--api shared 无配置且未显式指定）")
+    if gateway_for(str(base).rstrip("/") + "/chat/completions"):
+        mdl = "qwen/qwen3.5-plus"
     if not mdl:
         raise Unavailable("没有可用的审阅模型（--model 未指定，共享配置里也没有）")
     return {"base_url": str(base).rstrip("/"), "model": str(mdl),
@@ -133,6 +135,8 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
             "temperature": float(temperature),
             "stream": False,
         }
+        if gateway_for(url):
+            payload["purpose"] = "content_review"
         cur_thinking = bool(getattr(_tls, "thinking", enable_thinking))
         if api_key and not cur_thinking:
             payload["thinking"] = {"type": "disabled"}

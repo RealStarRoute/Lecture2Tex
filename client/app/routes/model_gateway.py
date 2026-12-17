@@ -34,6 +34,27 @@ def reserve_request(limit, *, images=False):
         db.close()
 
 
+# 已分发的旧版没有 purpose，只匹配其内置评审系统提示的开头。
+_LEGACY_REVIEW = (
+    "你评审课堂讲义。", "你负责把一段数学讲义拆成", "你是审稿流程里的质疑者。",
+    "你是一位严谨的数学讲义审稿人", "你是一位严谨的理工科课程讲义作者辩护人",
+    "你是课堂讲义辩护人。", "你是独立数学仲裁员。", "你是独立验收员。",
+    "你是 TeX 讲义的局部纠错器。", "你是数学讲义校订者。",
+)
+
+
+def select_model(body, vision):
+    if vision:
+        return os.environ.get("L2T_VISION_MODEL", "").strip()
+    first = body["messages"][0]
+    legacy = ("purpose" not in body and first["role"] == "system"
+              and isinstance(first["content"], str)
+              and first["content"].startswith(_LEGACY_REVIEW))
+    if body.get("purpose") == "content_review" or legacy:
+        return os.environ.get("L2T_JUDGE_MODEL", "qwen/qwen3.5-plus").strip()
+    return os.environ.get("L2T_TEXT_MODEL", "").strip()
+
+
 def complete(handler):
     handler.close_connection = True
     endpoint = os.environ.get("L2T_MODEL_BASE_URL", "").strip().rstrip("/")
@@ -68,7 +89,7 @@ def complete(handler):
         budget = min(16384, max(1, int(body.get("max_tokens", 8192))))
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return handler._json({"error": "模型请求格式无效"}, 400)
-    model = os.environ.get("L2T_VISION_MODEL" if vision else "L2T_TEXT_MODEL", "").strip()
+    model = select_model(body, vision)
     if not model:
         return handler._json({"error": "对应模型尚未配置"}, 503)
     payload = {}
@@ -118,7 +139,7 @@ def complete(handler):
             raise ValueError
     except (OSError, ValueError, TypeError, IndexError, KeyError):
         return handler._json({"error": "团队模型暂时无法响应"}, 502)
-    handler._json({"choices": [{"message": {"role": "assistant", "content": content},
+    handler._json({"model": model, "choices": [{"message": {"role": "assistant", "content": content},
                                 "finish_reason": "length" if choice.get("finish_reason") == "length" else "stop"}],
                    "usage": counts})
 

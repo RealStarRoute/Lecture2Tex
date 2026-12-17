@@ -317,6 +317,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 title = Path(media).stem
             params = {
                 "mode": mode,
+                "offpeak_batch": body.get("offpeak_batch") is True,
                 "backend": backend,
                 "summarize": bool(body.get("summarize")),
                 "language": body.get("language") or "auto",

@@ -111,6 +111,8 @@ DEFAULT_PRICES: dict[str, dict[str, dict[str, float]]] = {
 DEFAULT_ALIASES: dict[str, str] = {
     "deepseek-flash": "DeepSeek-V4.1-Flash",
     "deepseek-v4.1-flash": "DeepSeek-V4.1-Flash",
+    "deepseek-v4.1-flash-1214": "DeepSeek-V4.1-Flash",
+    "deepseek/deepseek-v4.1-flash-1214": "DeepSeek-V4.1-Flash",
     "deepseek-v4.1-flash-1017": "DeepSeek-V4.1-Flash",
     "deepseek-v4-flash": "DeepSeek-V4.1-Flash",
     "deepseek-v4-flash-vision-exp": "DeepSeek-V4.1-Flash",
@@ -380,7 +382,7 @@ def gateway_estimate(model, usage, ts=None):
         return 0.20  # 当前重绘接口固定一张图生图
     if not (prompt or completion):
         return None
-    if model == "deepseek/deepseek-v4.1-flash-1017":
+    if model in ("deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214"):
         rates = DEFAULT_PRICES["DeepSeek-V4.1-Flash"]["peak" if is_peak(ts) else "offpeak"]
     elif model == "qwen/qwen3.5-plus":
         p, c, o = ((0.8, 0.16, 4.8) if prompt <= 128000 else
@@ -398,9 +400,9 @@ def _historical_gateway_costs(conn):
         dict(prompt_tokens=p, completion_tokens=c, prompt_cache_hit_tokens=h), ts))
     conn.execute("""
         CREATE TEMP VIEW api_usage AS
-        WITH raw AS (SELECT *, cost_cny IS NULL AND model='lecture'
+        WITH raw AS (SELECT *, cost_cny IS NULL AND (model IN ('deepseek/deepseek-v4.1-flash-1214','deepseek-v4.1-flash-1214') OR (model='lecture'
             AND base_url LIKE '%/api/model/v1%' AND (prompt_tokens>0 OR completion_tokens>0)
-            AND stage IN ('真题热力图','真题考点统计','考前速查卡','纯语音总结') AS legacy
+            AND stage IN ('真题热力图','真题考点统计','考前速查卡','纯语音总结'))) AND status='ok' AND (prompt_tokens>0 OR completion_tokens>0) AS legacy
             FROM main.api_usage)
         SELECT id, created_at, base_url, model, tier, job, stage, prompt_tokens, completion_tokens,
             cached_tokens, latency_ms, status, http_status, error,

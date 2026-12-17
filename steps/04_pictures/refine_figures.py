@@ -161,6 +161,7 @@ REFINE_PROMPT = """第一张图是一整块黑板，红框标出了程序找到�
 4. "figure_source"：判断红框里图形的主体来源，填 "ppt" 或 "hand_drawn"：
    - 主体是电脑排版的电子图/PPT插图/印刷图/照片（即使老师在上面手写圈画了几笔注释）→ "ppt"；
    - 主体是人手绘制的图形（黑板粉笔、白板/平板白底手绘、纸面手绘）→ "hand_drawn"。
+5. "redraw_need"：仅当简单几何/坐标示意图线条清晰、文字可读且无需重建时填 "clear_simple"；复杂图、模糊图及不确定时填 "review"。
 {tikz_rule}
 只输出 JSON，不要解释。"""
 
@@ -376,6 +377,48 @@ def ask(client, prompt: str, images: list[np.ndarray], max_tokens: int) -> dict 
     return v
 
 
+def redraw_cache_path(folder, raw, client, mode):
+    import hashlib
+    key = hashlib.sha256(repr(("accepted-v1", raw.shape, raw.dtype.str,
+                              getattr(client, "model", ""), getattr(client, "size", ""),
+                              mode)).encode())
+    key.update(raw.tobytes())
+    return folder.parent / ".redraw-cache" / (key.hexdigest() + ".png")
+
+
+def cached_redraw(path, compute):
+    """同课程精确像素匹配，仅保存复核通过的生图。跨进程锁由系统在退出时释放。"""
+    import contextlib
+    with contextlib.ExitStack() as stack:
+        try:
+            path.parent.mkdir(exist_ok=True, parents=True)
+            lock = stack.enter_context(path.with_suffix(".lock").open("a+b"))
+            lock.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            if path.is_file():
+                decoded = cv_image_io.imread(str(path))
+                if decoded is not None and decoded.size:
+                    return decoded, None
+        except OSError:
+            return None, compute()
+        result = compute()
+        if result.accepted and result.backend == "image" and result.image_bgr is not None:
+            try:
+                ok, data = cv2.imencode(".png", result.image_bgr)
+                if ok:
+                    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                        tmp.write(data.tobytes())
+                    Path(tmp.name).replace(path)
+            except (cv2.error, OSError):
+                pass
+        return None, result
+
+
 def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                max_tokens: int, tikz_k: int = 2, tikz_rounds: int = 2,
                tikz_mode: str = "critic", image_redraw: bool = False,
@@ -440,7 +483,9 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
 
     # 根据视觉判别结果确定 figure_source（不再盲信上游 board_mode）
     ans_src = str((ans or {}).get("figure_source") or "").strip().lower()
-    if ans_src in ("ppt", "hand_drawn"):
+    if is_ppt:
+        figure_source = "ppt"
+    elif ans_src in ("ppt", "hand_drawn"):
         figure_source = ans_src
     else:
         figure_source = "ppt" if is_ppt else "hand_drawn"
@@ -450,7 +495,7 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     if figure_source == "ppt":
         # PPT 截图绝不做手绘重建；开启 image_redraw/ppt 清理时，按方案 C 仅抹除边缘多余文字
         out["figure_mode"] = "ppt-direct"
-        if image_redraw and out.get("figure") is not False:
+        if image_redraw and os.environ.get("L2T_PPT_CLEAN") == "1" and out.get("figure") is not False:
             import ppt_cleaner
 
             ppt_crop = board[ob[1]:ob[3], ob[0]:ob[2]]
@@ -480,6 +525,13 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     cv_image_io.imwrite(str(v / clean_rel), paper)
     out["image_clean"] = clean_rel
 
+    if (image_redraw and (ans or {}).get("redraw_need") == "clear_simple"
+            and ans.get("is_figure") is True and min(raw_gray.shape) >= 100
+            and cv2.Laplacian(raw_gray, cv2.CV_64F).var() >= 50):
+        audit["tikz"] = "清晰简单图，保留清洁原图"
+        out["refine"] = audit
+        return out
+
     if image_redraw and out.get("figure") is not False:
         import diagram_redraw
         import tikz_critic
@@ -489,7 +541,8 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             pic.get("t_start") if pic.get("t_start") is not None else pic.get("t_first"),
             pic.get("t_done") if pic.get("t_done") is not None else pic.get("t_picked"),
         )
-        res = diagram_redraw.redraw_diagram(
+        path = redraw_cache_path(v, raw_tight, img_client, redraw_mode)
+        cached, res = cached_redraw(path, lambda: diagram_redraw.redraw_diagram(
             client,
             paper,
             raw_tight,
@@ -507,7 +560,12 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             tikz_rounds=tikz_rounds,
             image_rounds=image_rounds,
             max_tokens=max_tokens,
-        )
+        ))
+        if cached is not None:
+            out["image_redraw"] = save_compressed_redraw(v, stem, cached)
+            audit["tikz"] = "复用已通过复核的相同图片"
+            out["refine"] = audit
+            return out
         audit["diagram_redraw"] = res.to_audit()
         if res.diagram_type and res.diagram_type != "unknown":
             out["diagram_type"] = res.diagram_type
@@ -664,29 +722,13 @@ def main(argv=None) -> int:
         cfg["extra_body"] = {**(cfg.get("extra_body") or {}),
                              "thinking": {"type": "disabled"}, "enable_thinking": False}
     client = APIClient(cfg)
-    tectonic = find_tectonic() if (args.tikz or args.image_redraw) else None
+    tectonic = find_tectonic() if args.tikz else None
     img_client = None
     fallback_img_client = None
     critic_vlm_client = None
-    if args.image_redraw and args.redraw_mode != "tikz":
-        from image_api import (
-            ImageAPIClient,
-            ImageAPIConfigError,
-            build_critic_vlm_client,
-            build_fallback_client,
-            describe_image_config,
-            load_image_api_config,
-        )
-        try:
-            img_cfg = load_image_api_config(args.image_api_config)
-        except ImageAPIConfigError as exc:
-            print(f"⚠️ ④b 未配置独立生图 API（{exc}），自动关闭生图重绘，继续执行 VLM 复核与图注精修")
-            args.image_redraw = False
-        else:
-            print("④b 独立生图 API：%s" % describe_image_config(img_cfg))
-            img_client = ImageAPIClient(img_cfg)
-            fallback_img_client = build_fallback_client(img_cfg)
-            critic_vlm_client = build_critic_vlm_client(img_cfg)
+    if args.image_redraw:
+        print("④b 生图重绘已从流水线移除，自动关闭生图重绘，仅执行 VLM 复核与图注精修")
+        args.image_redraw = False
     max_tokens = 12000 if args.think else 4096
 
     redraw_targets = (

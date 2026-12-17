@@ -649,7 +649,7 @@ def _wsl_environment(env: dict[str, str]) -> None:
              "LECTURE_API_JOB", "LECTURE_USAGE_DB",
              "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL",
-             "IMAGE_API_KEY", "IMAGE_API_BASE_URL", "IMAGE_API_MODEL", "L2T_GATEWAY_URL")
+             "L2T_GATEWAY_URL")
     entries = [entry for entry in env.get("WSLENV", "").split(":")
                if entry and entry.split("/")[0] not in names]
     entries.extend(name + "/u" for name in names if name in env)
@@ -740,13 +740,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             env.update(DEEPSEEK_API_KEY=llm["api_key"].strip(),
                        DEEPSEEK_BASE_URL=llm["base_url"].strip(),
                        DEEPSEEK_MODEL=llm["model"].strip())
-    img_cfg = cfg.get("image_api") or {}
-    if str(img_cfg.get("api_key") or "").strip():
-        env["IMAGE_API_KEY"] = str(img_cfg["api_key"]).strip()
-    if str(img_cfg.get("base_url") or "").strip():
-        env["IMAGE_API_BASE_URL"] = str(img_cfg["base_url"]).strip()
-    if str(img_cfg.get("model") or "").strip():
-        env["IMAGE_API_MODEL"] = str(img_cfg["model"]).strip()
     usage_jsonl: Path | None = None
     use_win_native = False
     if windows:

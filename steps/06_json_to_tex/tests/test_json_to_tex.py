@@ -45,6 +45,67 @@ def _fuse() -> dict:
     }
 
 
+class ReturnSectionTest(unittest.TestCase):
+    def test_rewrite_only_rejected(self):
+        calls = []
+        def write(n, reason):
+            calls.append(reason)
+            if n == 1:
+                raise J.IncompleteSection("截断")
+            if n == 2:
+                return "", ["结构不完整"], True
+            return "完整", ["完成"], False
+        text, _, failed = J.write_with_returns(write)
+        self.assertEqual(calls, ["", "截断", "结构不完整"])
+        self.assertFalse(failed)
+        self.assertEqual(text, "完整")
+
+    def test_stop_and_keep_success(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            calls = []
+            def fail(n, reason):
+                calls.append(n)
+                return "", ["结构不完整"], True
+            def run():
+                return J.write_with_returns(fail)
+            cache = Path(folder)
+            J._checkpoint(cache, ["A"], lambda: ("正常", [], False))
+            self.assertTrue(J._checkpoint(cache, ["B"], run)[2])
+            self.assertEqual(calls, [1, 2, 3])
+            self.assertEqual(len(list(cache.glob("*.json"))), 1)
+            self.assertEqual(J._checkpoint(cache, ["A"], run)[0], "正常")
+            self.assertEqual(J._checkpoint(cache, ["A"], lambda: ("重写", [], False),
+                                           validate=lambda t: False)[0], "重写")
+
+    def test_bad_content(self):
+        src = {"lines":[{"text":"第一定律角动量守恒转动惯量刚体质心参考系" + str(i)} for i in range(40)]}
+        for t in [r"\section{定义}", "这是未完待续", "公式成立。", "反复输出同一段话"*80]:
+            self.assertTrue(J.section_rejection(src, t))
+        self.assertFalse(J.section_rejection({"lines":[]}, r"$a^0=1$"))
+
+    def test_vector_failure_retries_same_png(self):
+        import tempfile
+        from unittest.mock import patch
+        text = r"\includegraphics[width=1cm]{pictures/fig_0014_vec.pdf}"
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name)
+            (base / "pictures").mkdir()
+            (base / "pictures/fig_0014_vec.png").touch()
+            with patch.object(J, "section_compile_error", side_effect=["xdvipdfmx error", None]):
+                self.assertEqual(J.validate_section(text, base), (text.replace(".pdf", ".png"), None))
+            with patch.object(J, "section_compile_error", return_value="invalid math"):
+                self.assertEqual(J.validate_section(text, base), (text, "invalid math"))
+
+    def test_network_not_multiplied(self):
+        calls = []
+        def fail(n, reason):
+            calls.append(n)
+            return "", ["API 失败"], True
+        self.assertTrue(J.write_with_returns(fail)[2])
+        self.assertEqual(calls, [1])
+
+
 class FuseInputTest(unittest.TestCase):
     def test_gateway_rejection_stops_plan_and_writing(self):
         for options in ([], ["--no-plan"]):

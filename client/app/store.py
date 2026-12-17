@@ -249,12 +249,14 @@ def claim_next(conn, worker_id: str, lease: float = LEASE_SECONDS) -> dict | Non
 
     多个 Worker 并发领取时，SQLite 写锁保证只有一个领到。
     """
+    from .usage import is_peak
     cur = conn.execute(
         "UPDATE jobs SET status='running', stage='running', worker_id=?, lease_until=?,"
         " started_at=COALESCE(started_at, ?), attempt=attempt"
         " WHERE id = (SELECT id FROM jobs WHERE status='queued'"
+        " AND (?=0 OR COALESCE(json_extract(params_json,'$.offpeak_batch'),0)=0)"
         "            ORDER BY created_at, id LIMIT 1)"
-        " RETURNING *", (worker_id, now() + lease, now()))
+        " RETURNING *", (worker_id, now() + lease, now(), int(is_peak(now()))))
     row = cur.fetchone()
     if row is None:
         conn.commit()

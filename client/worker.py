@@ -298,7 +298,16 @@ def execute(conn, job: dict, worker_id: str | None = None,
     params = store.params_of(job)
     hb = ex.start_heartbeat()
     try:
-        status, err = _exec_notes(ex, job, params, gpu_gate=gpu_gate)
+        from app.generation_lease import coordinate
+        with coordinate(ex, params) as reused:
+            if ex.cancel_event.is_set():
+                raise Cancelled("已取消")
+            if reused:
+                ex.log("已下载并校验本讲共享 PDF，跳过重复生成")
+                ex.beat(stage="done", progress=1.0)
+                status, err = "succeeded", ""
+            else:
+                status, err = _exec_notes(ex, job, params, gpu_gate=gpu_gate)
         return status, err
     except Cancelled:
         if ex.dead.is_set():

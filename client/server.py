@@ -55,12 +55,13 @@ def api_system(cfg: dict) -> dict:
         (shutil.which("dsh.cmd") or shutil.which("dsh.exe") or shutil.which("dsh"))
         if os.name == "nt" else shutil.which("dsh")
     )
+    dsh_remote_ready = bool(os.environ.get("DSH_REMOTE_URL", "").strip()) or notes_api_source == "team"
     return {
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
         "writer_backend": writer_backend,
-        "dsh_available": bool(dsh_bin),
-        "content_review_enabled": writer_backend != "dsh",
+        "dsh_available": bool(dsh_bin) or dsh_remote_ready,
+        "content_review_enabled": writer_backend not in ("dsh", "dsh_remote", "dsh_local"),
         "python": sys.version.split()[0],
         "device": gpu,
         "asr_model": "Qwen3-ASR",
@@ -236,6 +237,10 @@ def _queue_view(row: dict, full: bool = False) -> dict:
     labels = {"queued": "排队中", "pipeline": "生成讲义", "extracting": "抽取音频",
               "transcribing": "本地转写", "summarizing": "大模型总结",
               "done": "完成", "error": "出错", "cancelled": "已取消"}
+    if stage == "queued" and params.get("offpeak_batch"):
+        from app.usage import is_peak
+        if is_peak():
+            labels["queued"] = "等待闲时启动（北京时间 12:00 或 18:00）"
     if row.get("status") == "interrupted" and str(row.get("error", "")).startswith("内容校验暂停"):
         labels["error"] = "待处理：内容校验暂停"
     out, work = _job_dirs(cfg, row["id"], params)
@@ -300,6 +305,8 @@ def _queue_result_paths(out: Path, work: Path, params: dict) -> dict[str, Path]:
               "transcript.txt", "transcript.srt", "transcript.json")}
     if params.get("mode") == "notes":
         files.update({name: pipeline.resolve_result_file(work, name) for name in pipeline.RESULT_FILES})
+        if not files["notes.pdf"].is_file() and (work / "cloud.pdf").is_file():
+            files["notes.pdf"] = work / "cloud.pdf"
     return files
 
 
@@ -681,6 +688,7 @@ class Handler(BaseHTTPRequestHandler):
         ctype = (self.headers.get("Content-Type") or "").lower()
         return ((p == "/api/upload" and "multipart/form-data" in ctype)
                 or (p == "/api/upload/chunk" and "application/octet-stream" in ctype)
+                or (p == "/api/dsh/jobs" and ctype.split(";", 1)[0].strip() == "application/zip")
                 or (p == "/api/tools/exam-map/upload"
                     and ctype.split(";", 1)[0].strip() in ("application/octet-stream", "application/pdf", "text/markdown"))
                 or (p == "/api/exam-points/import"
@@ -739,6 +747,13 @@ class Handler(BaseHTTPRequestHandler):
                         and self.client_address[0] in ("127.0.0.1", "::1")
                         and self.server.server_address[0] in ("127.0.0.1", "::1"))
         token = auth.token_from(self.headers.get("Cookie"))
+        if hosted and method == "POST" and path == "/api/model/v1/lecture-lease":
+            from app import generation_lease
+            from app.gateway_security import admission
+            with admission(self, "model") as accepted:
+                if accepted:
+                    return generation_lease.handle(self)
+            return
         if hosted and method == "POST" and path == "/api/model/v1/chat/completions":
             from app.routes import model_gateway
             from app.gateway_security import admission
@@ -752,6 +767,34 @@ class Handler(BaseHTTPRequestHandler):
             with admission(self, "image") as accepted:
                 if accepted:
                     return model_gateway.redraw(self)
+            return
+        if hosted and method == "POST" and path == "/api/dsh/jobs":
+            from app.routes import dsh_gateway
+            from app.gateway_security import admission
+            with admission(self, "dsh") as accepted:
+                if accepted:
+                    return dsh_gateway.submit(self)
+            return
+        if hosted and method == "GET" and (dm := re.fullmatch(r"/api/dsh/jobs/([0-9a-f]{24,32})/result", path)):
+            from app.routes import dsh_gateway
+            from app.gateway_security import admission
+            with admission(self, "dsh_poll") as accepted:
+                if accepted:
+                    return dsh_gateway.result(self, dm[1])
+            return
+        if hosted and method == "GET" and (dm := re.fullmatch(r"/api/dsh/jobs/([0-9a-f]{24,32})", path)):
+            from app.routes import dsh_gateway
+            from app.gateway_security import admission
+            with admission(self, "dsh_poll") as accepted:
+                if accepted:
+                    return dsh_gateway.status(self, dm[1])
+            return
+        if hosted and method == "DELETE" and (dm := re.fullmatch(r"/api/dsh/jobs/([0-9a-f]{24,32})", path)):
+            from app.routes import dsh_gateway
+            from app.gateway_security import admission
+            with admission(self, "dsh_poll") as accepted:
+                if accepted:
+                    return dsh_gateway.delete(self, dm[1])
             return
         if hosted and method == "PUT" and (study := re.fullmatch(r"/api/cloud/study/([0-9a-f]{64})", path)):
             from app import cloud_study

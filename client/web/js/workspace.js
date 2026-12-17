@@ -512,9 +512,9 @@ function chooseRecording(choices, path){
     dialog.showModal();
   });
 }
-async function createJobForPath(p, course){
+async function createJobForPath(p, course, offpeak=false){
   const audio=$('mode').value==='audio';
-  const payload={path:p,mode:'notes',backend:$('backend').value,
+  const payload={path:p,offpeak_batch:offpeak,mode:'notes',backend:$('backend').value,
                          input_source:audio?'audio':undefined,
                          course:course||selectedCourseName(),
                          summarize:!audio&&$('alsoSum').checked,
@@ -545,6 +545,8 @@ async function uploadFiles(fileList){
   if(bad.length) toast(`已跳过 ${bad.length} 个不支持的文件`,false);
   if(!valid.length) return;
 
+  const offpeak=valid.length>1 && $('mode').value!=='audio' &&
+    window.confirm('批量生成要优先用闲时价格吗？\n确定：避开北京时间工作日 09–12 点、14–18 点启动新任务。请保持客户端运行。\n取消：立即排队。已开始的任务不会暂停。');
   upBatchRunning=true;
   upBatchAborted=false;
   let queued=0, failed=0, firstJobId=null;
@@ -566,7 +568,7 @@ async function uploadFiles(fileList){
         const finalCourse=r.course||fileCourse;
         touchedCourses.add(finalCourse);
         $('upText').textContent=`${prefix}上传完成，正在加入队列：${f.name} → ${finalCourse}`;
-        const jr=await createJobForPath(r.path, finalCourse);
+        const jr=await createJobForPath(r.path, finalCourse, offpeak);
         queued++;
         if(!firstJobId && jr && jr.job && jr.job.id) firstJobId=jr.job.id;
         loadCourseDirs();
@@ -585,8 +587,8 @@ async function uploadFiles(fileList){
       $('upBar').style.width='100%';
       const courseSummary=touchedCourses.size>1?`（自动归入 ${touchedCourses.size} 门课：${Array.from(touchedCourses).join('、')}）`:'';
       const msg=failed
-        ?`批量完成：已入队 ${queued}/${valid.length} 个任务（失败 ${failed} 个）${courseSummary}`
-        :`批量完成：已顺序上传并入队 ${queued} 个任务${courseSummary}`;
+        ?`批量完成${offpeak?"（闲时启动）":""}：已入队 ${queued}/${valid.length} 个任务（失败 ${failed} 个）${courseSummary}`
+        :`批量完成${offpeak?"（闲时启动）":""}：已顺序上传并入队 ${queued} 个任务${courseSummary}`;
       $('upText').textContent=msg;
       toast(msg, failed===0);
       if(firstJobId && !CUR) selectJob(firstJobId);

@@ -37,6 +37,16 @@ class QueueStoreTest(unittest.TestCase):
         self.conn.close()
         self.td.cleanup()
 
+    def test_peak_bypasses_batch(self):
+        from unittest.mock import patch
+        deferred, _ = store.create_job(self.conn, "alice", "/tmp/b.mp4", {"offpeak_batch":True})
+        urgent, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
+        with patch("app.usage.is_peak", return_value=True):
+            self.assertEqual(store.claim_next(self.conn, "w1")["id"], urgent)
+            self.assertIsNone(store.claim_next(self.conn, "w1"))
+        with patch("app.usage.is_peak", return_value=False):
+            self.assertEqual(store.claim_next(self.conn, "w1")["id"], deferred)
+
     def test_cancel_queued_job_is_terminal(self):
         jid, _ = store.create_job(self.conn, "alice", "/tmp/a.mp4", {})
         self.assertTrue(store.request_cancel(self.conn, "alice", jid))

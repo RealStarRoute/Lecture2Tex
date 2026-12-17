@@ -20,10 +20,10 @@ class ConfigCenterTest(unittest.TestCase):
     def test_default_repo_config_loads_heterogeneous_athlete_and_judge(self):
         cfg = CC.load_config()
         self.assertEqual(cfg["models"]["athlete"], "DeepSeek-V4.1-Flash")
-        self.assertEqual(cfg["models"]["judge"], "Qwen3.8-Max")
+        self.assertEqual(cfg["models"]["judge"], "qwen/qwen3.5-plus")
         self.assertEqual(cfg["figures"]["redraw_display"], "auto")
         sh = CC.export_shell_defaults(cfg)
-        self.assertIn('CONTENT_REVIEW_MODEL:=Qwen3.8-Max', sh)
+        self.assertIn('CONTENT_REVIEW_MODEL:=qwen/qwen3.5-plus', sh)
         self.assertIn('TIER2_MODEL:=DeepSeek-V4.1-Flash', sh)
         self.assertIn('REDRAW_DISPLAY:=auto', sh)
 

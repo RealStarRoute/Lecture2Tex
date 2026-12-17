@@ -332,12 +332,7 @@ _run_pictures() {
       >> "$V/logs/pictures.log" 2>&1 || return $?
   if [[ "$OCR_BACKEND" == "api" && "${FIG_REFINE:-1}" == "1" ]]; then
     local fig_args=()
-    if [[ "${FIG_IMAGE_REDRAW:-0}" == "1" ]]; then
-      fig_args=(--image-redraw --redraw-mode "${FIG_REDRAW_MODE:-hybrid}"
-                --image-rounds "${FIG_IMAGE_ROUNDS:-2}"
-                --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}")
-      [[ "${FIG_TIKZ:-0}" == "1" ]] && fig_args+=(--tikz)
-    elif [[ "${FIG_TIKZ:-0}" == "1" ]]; then
+    if [[ "${FIG_TIKZ:-0}" == "1" ]]; then
       fig_args=(--tikz --tikz-k "${FIG_TIKZ_K:-2}" --tikz-rounds "${FIG_TIKZ_ROUNDS:-2}"
                 --tikz-mode "${FIG_TIKZ_MODE:-critic}")
     fi

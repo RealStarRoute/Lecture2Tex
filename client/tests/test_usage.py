@@ -114,6 +114,11 @@ class AggregationTest(unittest.TestCase):
         self.patcher.stop()
         self.tmp.cleanup()
 
+    def test_price_1214(self):
+        m = "deepseek/deepseek-v4.1-flash-1214"
+        for hour, cost in [(2, 2), (13, 1)]:
+            self.assertEqual(usage.gateway_estimate(m, {"prompt_tokens":1000000}, _mktime(2026,12,14,hour)), cost)
+
     def test_gateway_usage_and_read_only_legacy_pricing(self):
         ts = _mktime(2026, 12, 13, 2)
         url = "https://test.invalid/api/model/v1"

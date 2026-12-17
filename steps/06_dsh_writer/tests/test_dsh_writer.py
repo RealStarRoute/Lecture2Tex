@@ -60,7 +60,7 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
             out_tex = lec / "notes.tex"
             calls: list[list[str]] = []
 
-            def fake_run(cmd, stdout=None, stderr=None, cwd=None, env=None, timeout=None):
+            def fake_run(cmd, stdout=None, stderr=None, cwd=None, env=None, timeout=None, **_kwargs):
                 calls.append(cmd)
                 dsh_work = pathlib.Path(cwd)
                 if len(calls) == 1:

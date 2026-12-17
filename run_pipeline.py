@@ -371,17 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             return rc
         if ocr_backend == "api" and env.get("FIG_REFINE", "1") == "1":
             fig_args: list[str] = []
-            if env.get("FIG_IMAGE_REDRAW", "0") == "1":
-                fig_args = [
-                    "--image-redraw",
-                    "--redraw-mode", env.get("FIG_REDRAW_MODE", "hybrid"),
-                    "--image-rounds", env.get("FIG_IMAGE_ROUNDS", "2"),
-                    "--tikz-k", env.get("FIG_TIKZ_K", "2"),
-                    "--tikz-rounds", env.get("FIG_TIKZ_ROUNDS", "2"),
-                ]
-                if env.get("FIG_TIKZ", "0") == "1":
-                    fig_args.append("--tikz")
-            elif env.get("FIG_TIKZ", "0") == "1":
+            if env.get("FIG_TIKZ", "0") == "1":
                 fig_args = [
                     "--tikz",
                     "--tikz-k", env.get("FIG_TIKZ_K", "2"),
@@ -654,26 +644,48 @@ def main(argv: list[str] | None = None) -> int:
         tex_args += ["--section-summary", env["TIER2_SECTION_SUMMARY"]]
 
     writer_backend = (env.get("WRITER_BACKEND") or "dsh").strip().lower()
+    use_dsh_family = writer_backend in ("dsh", "dsh_remote", "dsh_local")
     if not skip(7):
-        if writer_backend == "dsh":
-            say("6/7 DSH 原生 Agent 讲义生成（自动断点续写，跳过 06b）")
-            dsh_log = logs / "dsh_writer.log"
-            dsh_args = [
-                py, "-u", str(STEPS / "06_dsh_writer" / "dsh_writer.py"),
-                str(v), "--out", str(v / "notes.tex"), "--pdf-dir", str(v / "build"),
-                "--mark-mode", env.get("MARK_MODE", "copy"),
-                "--timeout", env.get("DSH_TIMEOUT", "1800"),
-            ]
-            if env.get("TIER2_API"):
-                dsh_args += ["--api", env["TIER2_API"]]
-            if env.get("TIER2_MODEL"):
-                dsh_args += ["--model", env["TIER2_MODEL"]]
-            rc = _run_to_log(dsh_args, dsh_log, stage_env())
-            if rc != 0:
-                print(f"⚠️ DSH 讲义生成失败；详见 {dsh_log}", file=sys.stderr, flush=True)
-                _print_tail(dsh_log, 12, stream=sys.stderr)
-                return 1
-            _print_tail(dsh_log, 6)
+        if use_dsh_family:
+            force_remote = writer_backend == "dsh_remote" or env.get("DSH_FORCE_REMOTE") == "1"
+            has_local_dsh = bool(shutil.which("dsh") or shutil.which("dsh.cmd"))
+            use_remote = force_remote or (writer_backend == "dsh" and not has_local_dsh)
+            if use_remote:
+                say("6/7 DSH 云端 Agent 讲义生成（自动断点续写，跳过 06b）")
+                dsh_log = logs / "dsh_writer.log"
+                remote_args = [
+                    py, "-u", str(STEPS / "06_dsh_writer" / "remote_dsh_client.py"),
+                    str(v), "--out", str(v / "notes.tex"),
+                    "--mark-mode", env.get("MARK_MODE", "copy"),
+                    "--timeout", env.get("DSH_TIMEOUT", "1800"),
+                ]
+                if env.get("DSH_REMOTE_URL"):
+                    remote_args += ["--remote-url", env["DSH_REMOTE_URL"]]
+                rc = _run_to_log(remote_args, dsh_log, stage_env())
+                if rc != 0:
+                    print(f"⚠️ 云端 DSH 讲义生成失败；详见 {dsh_log}", file=sys.stderr, flush=True)
+                    _print_tail(dsh_log, 12, stream=sys.stderr)
+                    return 1
+                _print_tail(dsh_log, 6)
+            else:
+                say("6/7 DSH 原生 Agent 讲义生成（自动断点续写，跳过 06b）")
+                dsh_log = logs / "dsh_writer.log"
+                dsh_args = [
+                    py, "-u", str(STEPS / "06_dsh_writer" / "dsh_writer.py"),
+                    str(v), "--out", str(v / "notes.tex"), "--pdf-dir", str(v / "build"),
+                    "--mark-mode", env.get("MARK_MODE", "copy"),
+                    "--timeout", env.get("DSH_TIMEOUT", "1800"),
+                ]
+                if env.get("TIER2_API"):
+                    dsh_args += ["--api", env["TIER2_API"]]
+                if env.get("TIER2_MODEL"):
+                    dsh_args += ["--model", env["TIER2_MODEL"]]
+                rc = _run_to_log(dsh_args, dsh_log, stage_env())
+                if rc != 0:
+                    print(f"⚠️ DSH 讲义生成失败；详见 {dsh_log}", file=sys.stderr, flush=True)
+                    _print_tail(dsh_log, 12, stream=sys.stderr)
+                    return 1
+                _print_tail(dsh_log, 6)
         else:
             say(f"6/7 JSON to TeX（{tex_backend}：通读分节 → 逐节写稿）")
             j2t_log = logs / "json_to_tex.log"
@@ -736,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
             print("标红失败，已停止编译，请重新校验", file=sys.stderr)
             return 1
         print("  内容校验状态：annotated（用户选择保留标红疑点）", flush=True)
-    elif writer_backend != "dsh" and not skip(9):
+    elif not use_dsh_family and not skip(9):
         review_state = "failed"
         if not (v / "notes.tex").is_file():
             if not skip(7):

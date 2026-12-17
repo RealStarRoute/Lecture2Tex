@@ -403,7 +403,50 @@ def load_feedback(path) -> dict:
             "titles": list((doc.get("notes") or {}).get("sections") or []),
             "notes_sha256": str((doc.get("notes") or {}).get("sha256") or "")}
 
-def _checkpoint(folder, inputs, compute):
+class IncompleteSection(ValueError):
+    """内容被截断或丢失，需要针对当前节重新写稿。"""
+
+
+def section_rejection(seg, text):
+    """编译可通过的灾难性缺失。单纯的改写、公式等价变形不作退稿依据。"""
+    body = re.sub(r"\\(?:section|subsection|paragraph)\*?\{[^{}]*\}", "", text)
+    compact = re.sub(r"\s+", "", body)
+    if not re.search(r"\w", compact):
+        return "只有标题或空白，缺少正文"
+    if re.search(r"(?:此处省略|以下省略|其余略去|未完待续|待补充正文|输出长度限制|无法继续生成)", compact):
+        return "正文含未完成占位或中断声明"
+    # 连续重复的大段文本；不惩罚分散出现的同一公式。
+    if re.search(r"(.{48,400}?)\1{3}", compact):
+        return "正文出现连续四次重复的大段内容"
+    source = {re.sub(r"\s+", "", row["text"]) for row in seg["lines"]}
+    size = sum(map(len, source))
+    if size >= 400 and len(compact) < min(240, size * .12):
+        cov = coverage(seg, body)
+        total = cov["math_tot"] + cov["gram_tot"]
+        if total >= 12 and (cov["math_hit"] + cov["gram_hit"]) * 5 < total:
+            return "相对板书正文过短且主要公式或文字大面积缺失"
+    return ""
+
+
+def write_with_returns(write):
+    """仅重写不合格的节。网络错误已在 chat 内重试，不再叠加。"""
+    log, reason = [], ""
+    for attempt in range(1, 4):
+        try:
+            text, lines, failed = write(attempt, reason)
+        except IncompleteSection as exc:
+            text, lines, failed = "", [str(exc)], True
+        log.extend(lines)
+        if not failed:
+            return text, log, False
+        reason = lines[-1].strip()[:240]
+        if "API 失败" in reason:
+            break
+        log.append(f"      第 {attempt}/3 次打回：{reason}")
+    return "", log, True
+
+
+def _checkpoint(folder, inputs, compute, validate=None):
     """只复用输入完全相同且已校验成功的片段。缓存不含请求头、密钥或提示词。"""
     import hashlib
     import tempfile
@@ -414,7 +457,8 @@ def _checkpoint(folder, inputs, compute):
     try:
         row = json.loads(path.read_text("utf8"))
         text = row["text"]
-        if text.strip() and hashlib.sha256(text.encode()).hexdigest() == row["sha256"]:
+        if (text.strip() and hashlib.sha256(text.encode()).hexdigest() == row["sha256"]
+                and (validate is None or validate(text))):
             return text, ["复用已完成片段 " + key[:8]], False
     except (OSError, KeyError, ValueError, AttributeError, TypeError):
         pass
@@ -534,7 +578,7 @@ def chat(api: str, model: str, system: str, user: str, *,
             if content is None:
                 _rec_tex_usage(u, latency_ms=latency_ms, status="error", http_status=200,
                                error="模型返回的 content 是 null")
-                raise RuntimeError("模型返回的 content 是 null")
+                raise IncompleteSection("模型返回的 content 是 null")
             _rec_tex_usage(u, latency_ms=latency_ms, status="ok", http_status=200)
             if eff_mode in ("low", "medium", "high", "default"):
                 if reasoning_tokens > 0 or len(reasoning_content) > 0:
@@ -571,6 +615,10 @@ def chat(api: str, model: str, system: str, user: str, *,
                 "retry_count": attempt - 1,
                 "latency_ms": latency_ms,
             }
+            if not isinstance(content, str) or not content.strip():
+                raise IncompleteSection("返回空正文")
+            if finish_reason == "length":
+                raise IncompleteSection("达到输出上限，结尾被截断")
             return content, u
         except urllib.error.HTTPError as e:
             last = e
@@ -1963,7 +2011,10 @@ def section_compile_error(text: str, base: Path) -> str | None:
             (diagnostics / (identifier + ".log")).write_text(log, encoding="utf-8")
             (diagnostics / (identifier + ".tex")).write_bytes(target.read_bytes())
             errs = [ln.strip() for ln in log.splitlines()
-                    if ln.startswith("!") or "Missing character" in ln]
+                    if ln.startswith("!") or "Missing character" in ln or "error:" in ln.lower()]
+            if not errs:
+                errs = [line.strip() for line in (information or "").splitlines()
+                        if line.startswith(("error:", "caused by:"))]
             msg = "; ".join(errs[:3]) or (information or "tectonic compile failed")[:200]
             # 扣除导言区偏移，附上真实正文行号与 ±3 行上下文供定向自修精准定位
             m_ln = re.search(r"(?:^l\.|section\.tex:)(\d+)", log, re.M)
@@ -1977,6 +2028,23 @@ def section_compile_error(text: str, base: Path) -> str | None:
                     msg = f"{msg}\n出错位置约为正文第 {body_ln} 行：\n{snippet}"
             return msg
         return None
+
+
+def validate_section(text, base):
+    """Only fall back to matching local raster copies on PDF backend failure."""
+    error = section_compile_error(text, base)
+    if not error or "xdvipdfmx" not in error.lower():
+        return text, error
+    def substitute(match):
+        png = match[2] + ".png"
+        if (base / png).is_file():
+            return match[1] + png + "}"
+        return match[0]
+    alternate = re.sub(r"(\\includegraphics(?:\[[^\]]*\])?\{)(pictures/[\w-]+_vec)\.pdf\}",
+                       substitute, text)
+    if alternate != text:
+        return alternate, section_compile_error(alternate, base)
+    return text, error
 
 
 def section_compiles(text: str, base: Path) -> bool:
@@ -2547,10 +2615,14 @@ def main(argv=None) -> int:
         s, n_fig = insert_figures(s, seg.get("figures") or [], d)
         return s, n_fig
 
-    def _write_one(seg: dict) -> tuple[str, list[str], bool]:
+    def _write_one(seg: dict, attempt: int, reason: str) -> tuple[str, list[str], bool]:
         """写一节：返回 (正文, 日志行, 是否空输出)。日志攒起来按节序打印。"""
         log: list[str] = []
         prompt = build_prompt(seg, asr["segments"], user_template)
+        if reason:
+            prompt += ("\n上次写稿未通过检查：" + reason +
+                       "\n请从原始材料重新写出本节完整正文，保留关键公式和推导，"
+                       "压缩重复叙述，闭合所有环境，不要解释打回过程。")
         (raw_dir / ("seg_%02d.prompt.txt" % seg["label"])).write_text(
             prompt, encoding="utf-8")
         t0 = time.time()
@@ -2580,6 +2652,8 @@ def main(argv=None) -> int:
                               temperature=args.temperature,
                               api_key=_api_key,
                               reasoning_mode=sec_reasoning_mode or None)
+        except IncompleteSection:
+            raise
         except Exception as exc:                       # noqa: BLE001
             log.append("      ❌ API 失败：%s；请重试本节" % exc)
             return "", log, True
@@ -2603,6 +2677,9 @@ def main(argv=None) -> int:
         # 模型裸输出另存一份：seg_XX.tex 是后处理之后的，守卫删错东西时没法对照
         (raw_dir / ("seg_%02d.raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         (stages_dir / ("seg_%02d.01_raw.tex" % seg["label"])).write_text(txt, encoding="utf-8")
+        if attempt > 1:
+            (raw_dir / ("seg_%02d.retry%d.raw.tex" % (seg["label"], attempt))).write_text(txt, encoding="utf8")
+        original_raw = txt
         seg_meta = _record_call_meta(
             "section_write", seg["label"], usage,
             extra={
@@ -2615,6 +2692,9 @@ def main(argv=None) -> int:
         if seg_meta.get("truncated"):
             log.append("      ⚠️ 检测到模型输出被截断（finish_reason=length，completion=%s / max_tokens=%s）"
                        % (usage.get("completion_tokens"), section_budget))
+        rejection = section_rejection(seg, txt)
+        if rejection:
+            return "", log + [rejection], True
         txt, n_fig = _postprocess_section(txt, seg)
         (stages_dir / ("seg_%02d.02_sanitize.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         if not txt:
@@ -2660,12 +2740,15 @@ def main(argv=None) -> int:
         txt = add_sentence_marks(txt, seg, fmt_clock, args.mark_mode)
         (stages_dir / ("seg_%02d.04_timestamp.tex" % seg["label"])).write_text(txt, encoding="utf-8")
         seg_meta["first_compile_ok"] = True
-        err_msg = section_compile_error(txt, d)
+        checked, err_msg = validate_section(txt, d)
+        if checked != txt:
+            log.append("      PDF 插图编译失败，改用对应 PNG 原图重验")
+        txt = checked
         if err_msg is not None:
             seg_meta["first_compile_ok"] = False
             seg_meta["first_compile_error"] = err_msg[:300]
             original = add_sentence_marks(before_repair, seg, fmt_clock, args.mark_mode)
-            err_orig = section_compile_error(original, d)
+            original, err_orig = validate_section(original, d)
             if err_orig is None:
                 log.append("      ⚠️ 公式补录未通过排版验证，保留模型正文")
                 (raw_dir / ("seg_%02d.meta.json" % seg["label"])).write_text(
@@ -2679,7 +2762,7 @@ def main(argv=None) -> int:
                         f"下面这一节 XeLaTeX 正文编译报错：\n{err_orig}\n\n"
                         "请仅修复导致报错的 LaTeX 语法/环境/字符问题（如数学模式中的中文用 \\text{} 包裹、配平括号与环境），"
                         "保持原内容与公式完整，直接输出修复后的本节 LaTeX 正文：\n\n"
-                        + before_repair
+                        + original_raw
                     )
                     repaired_raw, rep_usage = write_chat(
                         args.api, args.model, fix_sys, fix_usr,
@@ -2687,9 +2770,11 @@ def main(argv=None) -> int:
                         api_key=_api_key)
                     _record_call_meta("section_compile_fix", seg["label"], rep_usage)
                     repaired, _ = _postprocess_section(repaired_raw, seg)
-                    if repaired:
+                    if (repaired and len(repaired) >= .65 * len(before_repair)
+                            and not section_rejection(seg, repaired)):
                         repaired_marked = add_sentence_marks(repaired, seg, fmt_clock, args.mark_mode)
-                        if section_compile_error(repaired_marked, d) is None:
+                        repaired_marked, repair_error = validate_section(repaired_marked, d)
+                        if repair_error is None:
                             seg_meta["compile_repaired"] = True
                             (stages_dir / ("seg_%02d.04_timestamp.tex" % seg["label"])).write_text(
                                 repaired_marked, encoding="utf-8")
@@ -2767,7 +2852,9 @@ def main(argv=None) -> int:
                bool(args.content_inventory), bool(args.formula_protect),
                os.environ.get("TIER2_REASONING_EFFORT")]
         txt_out, log_out, empty_out = _checkpoint(
-            raw_dir / "validated", key, lambda: _write_one(seg))
+            raw_dir / "validated", key,
+            lambda: write_with_returns(lambda attempt, reason: _write_one(seg, attempt, reason)),
+            validate=lambda text: not section_rejection(seg, text))
         with _preview_lock:
             _preview_sections[idx]["status"] = "failed" if empty_out else "done"
             _preview_sections[idx]["tex"] = txt_out

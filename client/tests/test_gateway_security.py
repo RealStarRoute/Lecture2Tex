@@ -135,6 +135,7 @@ class GatewaySecurityTest(unittest.TestCase):
                 mapped = urllib.request.Request(req.full_url.replace(base, local), data=req.data,
                            headers=dict(req.header_items()), method=req.get_method())
                 return real.open(mapped, timeout=timeout)
+        expected_text = "allowed"
         def upstream(req, timeout):
             if req.full_url.endswith("/images/generations"):
                 return io.BytesIO(b'{"task_id":"image-test"}')
@@ -143,7 +144,7 @@ class GatewaySecurityTest(unittest.TestCase):
             if req.full_url.endswith("/test.png"):
                 return io.BytesIO(b"\x89PNG\r\n\x1a\nimage-test")
             self.assertEqual(req.get_header('Authorization'), 'Bearer test-only-key')
-            self.assertEqual(json.loads(req.data)['model'], 'vision' if b'image_url' in req.data else 'allowed')
+            self.assertEqual(json.loads(req.data)['model'], 'vision' if b'image_url' in req.data else expected_text)
             return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
         with patch.dict(os.environ, L2T_GATEWAY_URL=base), patch.object(gateway_access, '_opener', return_value=Transport()), \
              patch.object(model_gateway, 'upstream_open', side_effect=upstream):
@@ -174,6 +175,7 @@ class GatewaySecurityTest(unittest.TestCase):
                 client = refine.LlmClient(refine.LlmConfig(base_url=base+"/api/model/v1", api_key="no-key"))
                 self.assertEqual(client.chat("system", "hello"), "ok")
             pgl = load("security_pgl", "steps/06b_content_review/pgl_adapter.py")
+            expected_text = "qwen/qwen3.5-plus"
             callback = pgl.openai_complete(base+"/api/model/v1", "lecture", api_key="no-key", recorder=lambda **k:None)
             self.assertEqual(callback([{"role":"user","content":"hello"}]), "ok")
             image = load("security_image", "steps/04_pictures/image_api.py")
@@ -205,6 +207,60 @@ class GatewaySecurityTest(unittest.TestCase):
             self.assertEqual(upstream.call_count, 1)
         saved = json.loads(cloud_study._file(digest, 'alerts').read_text())
         self.assertEqual(saved['source'], 'server-model')
+
+    def test_acquire_then_check_cloud_before_generation(self):
+        from app import generation_lease as leases
+        from unittest.mock import Mock
+        work = self.root / "student"
+        work.mkdir()
+        (work / "pku_meta.json").write_text(json.dumps({"pku_course_id":"c1","video_id":"v1"}))
+        ex = Mock()
+        ex.cancel_event.wait.return_value = False
+        with patch.object(config, "gateway_url", return_value="https://local.invalid"), \
+             patch.object(leases, "request", side_effect=[False, True, True]) as request, \
+             patch.object(leases, "reuse", return_value=True):
+            with leases.coordinate(ex, {"mode":"notes","work_dir":str(work)}) as reused:
+                self.assertTrue(reused)
+            self.assertEqual([c.args[-1] for c in request.call_args_list], ["acquire","acquire","release"])
+
+    def test_lease_endpoint(self):
+        path = "/api/model/v1/lecture-lease"
+        body = dict(key="a"*64, owner="b"*32, action="acquire")
+        self.assertEqual(self.request("POST", path, body)[0], 401)
+        for user, action, expected in [("a","acquire",True),("b","acquire",False),
+                ("a","renew",True),("b","release",False),("a","release",True),("b","acquire",True)]:
+            body["action"] = action
+            code, data = self.request("POST", path, body, self.token(user))
+            self.assertEqual(code, 200)
+            self.assertEqual(data["ok"], expected)
+
+    def test_generation_lease(self):
+        from app import generation_lease as leases
+        from concurrent.futures import ThreadPoolExecutor
+        key = "a"*64
+        def take(n):
+            return leases.transition(str(n), key, str(n)*32, "acquire")
+        with ThreadPoolExecutor(6) as pool:
+            winners = list(pool.map(take, range(6)))
+        self.assertEqual(sum(winners), 1)
+        n = str(winners.index(True))
+        self.assertFalse(leases.transition("other", key, n*32, "release"))
+        self.assertTrue(leases.transition(n, key, n*32, "renew"))
+        with patch.object(leases.time, "time", return_value=2200000000):
+            self.assertTrue(leases.transition("other", key, "b"*32, "acquire"))
+            self.assertFalse(leases.transition(n, key, n*32, "release"))
+            self.assertTrue(leases.transition("other", key, "b"*32, "release"))
+
+    def test_judge_routing(self):
+        body = {"model": "arbitrary", "messages": [{"role":"user","content":"你评审课堂讲义。"}]}
+        with patch.dict(os.environ, L2T_JUDGE_MODEL="judge"):
+            self.assertEqual(model_gateway.select_model(body, False), "allowed")
+            body["messages"][0]["role"] = "system"
+            self.assertEqual(model_gateway.select_model(body, False), "judge")
+            body["messages"][0]["content"] = "custom"
+            body["purpose"] = "content_review"
+            self.assertEqual(model_gateway.select_model(body, False), "judge")
+            self.assertEqual(model_gateway.select_model(body, True), "vision")
 
     def test_one_device_cannot_spend_entire_team_budget(self):
         path = "/api/model/v1/chat/completions"
