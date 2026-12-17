@@ -18,7 +18,7 @@
 4. **数学独立核验**：对关键积分、求导、矩阵运算、极限不等式或反例，**主动调用 Python / SymPy 进行独立验算**，确保题目、中间推导与最终答案严格一致。
 5. **及时落盘与断点恢复**：每完成一个逻辑单元即保存至 `workspace/sections/` 并更新 `workspace/progress.json`；若发生上下文压缩或会话续写，优先读取 `workspace/outline.md`、`workspace/conventions.md` 与 `workspace/progress.json` 恢复工作状态，切勿重复生成已完成章节。
 6. **插图全量保留**：组装前必须核对 `source/fuse.json` 中所有 `kind=="figure"` 的课堂插图（及 `source/pictures/` 中对应图片文件），使用相对路径 `../source/pictures/<filename>`（或 `../source/<path>`）将每一幅有效课堂插图均嵌入 `output/notes.tex` 的对应正文位置并配准确图注，切勿无故漏图。
-7. **最终组装与编译验证**：结合 `template/preamble.tex` 将所有章节组装为 `output/notes.tex`，运行本地 `tectonic` 编译生成 `output/notes.pdf`；若编译报错，读取编译日志定向修复源码直至编译通过。
+7. **最终组装与编译验证**：结合 `template/preamble.tex` 将所有章节组装为 `output/notes.tex`，运行本地 `tectonic` 编译生成 `output/notes.pdf`；若编译报错，读取编译日志定向修复源码直至编译通过。若当前环境 shell 沙箱受限导致命令无法执行，请勿反复重试 shell，仔细核查 `output/notes.tex` 的 LaTeX 环境配对与公式语法后直接完成输出，由后续第⑦步统一编译。
 
 ## 数学正确性硬性纪律
 - **不机械相信 OCR，也不机械相信 ASR**：综合板书、教师口述、后续推导和数学事实进行交叉核验。
