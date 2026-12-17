@@ -55,22 +55,40 @@ def _set_readonly_tree(path: pathlib.Path) -> None:
                 pass
 
 
+def _is_l2t_gateway_url(url: str) -> bool:
+    """判断是否为需要私有 X-L2T-Session 签名头且禁思考的共享学生网关。"""
+    u = (url or "").strip().lower()
+    if not u:
+        return False
+    gw = os.environ.get("L2T_GATEWAY_URL", "").strip().lower().rstrip("/")
+    if gw and u.startswith(gw):
+        return True
+    return "/api/model/v1" in u
+
+
 def _resolve_api_config(api_arg: str, model_arg: str) -> tuple[str, str, str]:
-    """按优先级解析 (base_url, model, api_key)，绝不打印任何凭据。"""
-    base_url = (
+    """按优先级解析 (base_url, model, api_key)，自动避开不支持 DSH 的私有签名网关，绝不打印凭据。"""
+    env_url = (
         ("" if api_arg in ("", "shared") else api_arg)
         or os.environ.get("TIER2_API", "").strip()
         or os.environ.get("DEEPSEEK_BASE_URL", "").strip()
     )
-    model = (
+    env_model = (
         model_arg
         or os.environ.get("TIER2_MODEL", "").strip()
         or os.environ.get("DEEPSEEK_MODEL", "").strip()
     )
-    api_key = (
+    env_key = (
         os.environ.get("TIER2_API_KEY", "").strip()
         or os.environ.get("DEEPSEEK_API_KEY", "").strip()
     )
+
+    # 若环境变量指向需要私有 X-L2T-Session 头的学生网关，DSH 无法携带私有头且网关禁思考，
+    # 自动忽略网关 URL/token，回退到本机直连配置（client/config.json 或 api_config.json）。
+    if _is_l2t_gateway_url(env_url):
+        base_url, model, api_key = "", "", ""
+    else:
+        base_url, model, api_key = env_url, env_model, env_key
 
     for cfg_path in (ROOT / "client/config.json", ROOT / "steps/03_ocr/api_config.json"):
         if base_url and model and api_key:
@@ -83,9 +101,16 @@ def _resolve_api_config(api_arg: str, model_arg: str) -> tuple[str, str, str]:
             continue
         llm = doc.get("llm") if isinstance(doc.get("llm"), dict) else doc
         if isinstance(llm, dict):
-            base_url = base_url or str(llm.get("base_url") or llm.get("api") or "").strip()
-            model = model or str(llm.get("model") or "").strip()
-            api_key = api_key or str(llm.get("api_key") or "").strip()
+            c_url = str(llm.get("base_url") or llm.get("api") or "").strip()
+            c_model = str(llm.get("model") or "").strip()
+            c_key = str(llm.get("api_key") or "").strip()
+            if _is_l2t_gateway_url(c_url):
+                continue
+            base_url = base_url or c_url
+            # 防止传入旧展示名 DeepSeek-V4.1-Flash 覆盖配置文件中的精确模型 ID
+            if not model or (c_model and model.lower() == "deepseek-v4.1-flash" and c_model.lower().startswith("deepseek-v4.1-flash")):
+                model = c_model or model
+            api_key = api_key or c_key
 
     return base_url, model, api_key
 
@@ -445,6 +470,13 @@ def run_dsh_writer(
         if time.monotonic() - t_start >= timeout_s:
             print("  ⚠️ 已达到整讲总超时上限，停止续写", file=sys.stderr, flush=True)
             break
+        if last_rc != 0 and err_file.is_file():
+            err_preview = err_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if err_preview:
+                print(f"  ⚠️ DSH stderr：{err_preview[:240]}", file=sys.stderr, flush=True)
+            if any(tok in err_preview for tok in ("dsh: AUTH:", "dsh: INVALID_REQUEST:")):
+                print("  ❌ 检测到鉴权或参数错误，停止无意义续写", file=sys.stderr, flush=True)
+                break
         if not session_id:
             print("  ⚠️ 未获取到可恢复的 session_id，无法断点续写", file=sys.stderr, flush=True)
             break

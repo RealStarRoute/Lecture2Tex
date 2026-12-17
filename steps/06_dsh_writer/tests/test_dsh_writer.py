@@ -130,6 +130,30 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
             self.assertEqual(cnt2, cnt)
             self.assertEqual(marked2, marked)
 
+    def test_resolve_api_config_skips_l2t_student_gateway(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = pathlib.Path(td)
+            (fake_root / "client").mkdir()
+            (fake_root / "client/config.json").write_text(
+                json.dumps({"llm": {
+                    "base_url": "https://api.qnaigc.com/v1",
+                    "model": "deepseek-v4.1-flash-1017",
+                    "api_key": "sk-direct-ok",
+                }}),
+                encoding="utf-8",
+            )
+            fake_env = {
+                "L2T_GATEWAY_URL": "https://10.129.246.27",
+                "DEEPSEEK_BASE_URL": "https://10.129.246.27/api/model/v1",
+                "DEEPSEEK_MODEL": "DeepSeek-V4.1-Flash",
+                "DEEPSEEK_API_KEY": "gw-token-ignored",
+            }
+            with mock.patch.object(DW, "ROOT", fake_root), mock.patch.dict("os.environ", fake_env, clear=True):
+                url, mdl, key = DW._resolve_api_config("", "")
+            self.assertEqual(url, "https://api.qnaigc.com/v1")
+            self.assertEqual(mdl, "deepseek-v4.1-flash-1017")
+            self.assertEqual(key, "sk-direct-ok")
+
     def test_real_dsh_patch_dump_config_if_installed(self):
         import shutil
         if not shutil.which("dsh"):
