@@ -287,9 +287,7 @@ def calibrate(video: str, det, k: int = 16, *, progress=None) -> dict | None:
     pix = bb_pix if use_pure_bb else all_pix
 
     if not pix:
-        if not votes.any():
-            return None
-        raise SystemExit("校准失败：检出板面但没有可用的颜色样本")
+        return None
     P = np.concatenate(pix).astype(np.float32)
     med = np.median(P, 0)
     mad = np.median(np.abs(P - med), 0) * 1.4826

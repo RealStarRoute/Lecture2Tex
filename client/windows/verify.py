@@ -32,10 +32,15 @@ import cv2
 from ultralytics.nn.text_model import build_text_model
 from qwen_asr import Qwen3ASRModel
 
-if not torch.cuda.is_available():
-    raise RuntimeError("无法使用 CUDA，请更新 NVIDIA 驱动后重试")
-assert torch.ones(8, device="cuda").sum().item() == 8
-print(torch.cuda.get_device_name(), torch.__version__, flush=True)
+if os.environ.get("L2T_CPU_ONLY") == "1":
+    assert torch.ones(8).sum().item() == 8
+    assert (root / "steps/02_asr/asr_api.py").is_file()
+    print("CPU + 云端语音模式", torch.__version__, flush=True)
+else:
+    if not torch.cuda.is_available():
+        raise RuntimeError("无法使用 CUDA，请更新 NVIDIA 驱动后重试")
+    assert torch.ones(8, device="cuda").sum().item() == 8
+    print(torch.cuda.get_device_name(), torch.__version__, flush=True)
 setup_client.models(True)
 setup_client.vision(True)
 setup_client.tools(True)

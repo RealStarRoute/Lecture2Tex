@@ -838,11 +838,15 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     watcher.start()
     last_stage = ""
     review_state = ""
+    recent_lines: list[str] = []
     try:
         for raw in proc.stdout:
             line = _ANSI_RE.sub("", raw.replace("\0", "").rstrip("\n"))
             if not line.strip():
                 continue
+            recent_lines.append(line.strip())
+            if len(recent_lines) > 12:
+                recent_lines.pop(0)
             m = _STAGE_RE.search(line)
             if m:
                 last_stage = f"{m.group(1)}/7 {m.group(2)}"
@@ -907,7 +911,12 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         if last_step < 7 and (review_state in REVIEW_BLOCKING
                               or (not review_state and failed_in_review)):
             raise PipelineError(review_error_message(work, review_state, rc))
-        raise PipelineError(f"主流水线退出码 {rc}{stage}，日志目录：{work}/logs/")
+        detail = ""
+        for ln in reversed(recent_lines):
+            if any(k in ln for k in ("Error", "Exception", "失败", "❌", "校准失败", "找不到", "Traceback")):
+                detail = f"（{ln[:160]}）"
+                break
+        raise PipelineError(f"主流水线退出码 {rc}{stage}{detail}，日志目录：{work}/logs/")
     if not pdf.exists():
         raise PipelineError(f"流水线跑完但没有生成 PDF，详见 {work}/logs/tex_to_pdf.log")
     (work / ".publication-pending").unlink(missing_ok=True)

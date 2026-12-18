@@ -185,11 +185,19 @@ def ensure(name, log=lambda s: None, cancel=None):
     full = name == "generate"
     env = {}
     if full:
-        index, gpu, mb, batch = detect()
-        log(f"本地生成 · {gpu} · {mb} MiB · ASR 批量 {batch}")
         py = str(ROOT/"python/python.exe")
-        env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES=index,
-                   ASR_BATCH=str(batch), HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
+        try:
+            index, gpu, mb, batch = detect()
+            log(f"本地生成 · {gpu} · {mb} MiB · 批量 {batch}")
+            env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES=index,
+                       ASR_BATCH=str(batch), HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
+            gpu_tag = gpu
+        except RuntimeError:
+            log("未检测到满足本地加速条件的独立显卡，自动切换云端语音转写模式")
+            env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES="",
+                       ASR_BACKEND="api", L2T_CPU_ONLY="1", ASR_BATCH="4",
+                       HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
+            gpu_tag = "cpu-cloud-asr"
     specs = json.loads((ROOT/"assets.json").read_text("ascii"))
     names = ["runtime", "models"] if full else [name]
     if not full and _ready(name, specs[name]):
@@ -214,9 +222,9 @@ def ensure(name, log=lambda s: None, cancel=None):
                 if not _ready(tool, specs[tool]):
                     _install(tool, specs[tool], log, cancel)
             stamp = CACHE/"verified"
-            key = specs["runtime"]["sha256"]+specs["models"]["sha256"]+gpu
+            key = specs["runtime"]["sha256"]+specs["models"]["sha256"]+gpu_tag
             if missing or not stamp.is_file() or stamp.read_text("utf8") != key:
-                log("正在验证 CUDA、语音模型和中文排版，首次验证需要几分钟")
+                log("正在验证运行环境和中文排版，首次验证需要几分钟")
                 with (CACHE/"verify.log").open("wb") as output:
                     result = subprocess.run([py, "-Es", "-X", "utf8", "verify.py"], cwd=ROOT,
                         env={**os.environ, **env, "L2T_ON_DEMAND": "0"}, stdout=output,
