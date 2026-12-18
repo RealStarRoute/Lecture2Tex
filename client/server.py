@@ -64,8 +64,9 @@ def api_system(cfg: dict) -> dict:
         "content_review_enabled": writer_backend not in ("dsh", "dsh_remote", "dsh_local"),
         "python": sys.version.split()[0],
         "device": gpu,
-        "asr_model": "Qwen3-ASR",
-        "asr_available": transcribemod.qwen_asr_available(),
+        "asr_model": "Qwen3-ASR (云端)" if transcribemod.should_use_cloud_asr() else "Qwen3-ASR",
+        "asr_backend": "api" if transcribemod.should_use_cloud_asr() else "local",
+        "asr_available": transcribemod.qwen_asr_available() or transcribemod.ASR_API_SCRIPT.is_file(),
         "llm_provider": cfg["llm"].get("provider", "auto"),
         "llm_provider_effective": cfgmod.effective_provider(cfg),
         "notes_api": notes_api_source is not None,
@@ -767,6 +768,13 @@ class Handler(BaseHTTPRequestHandler):
             with admission(self, "image") as accepted:
                 if accepted:
                     return model_gateway.redraw(self)
+            return
+        if hosted and method == "POST" and path == "/api/asr/v1/chat/completions":
+            from app.routes import asr_gateway
+            from app.gateway_security import admission
+            with admission(self, "asr") as accepted:
+                if accepted:
+                    return asr_gateway.transcribe_chunk(self)
             return
         if hosted and method == "POST" and path == "/api/dsh/jobs":
             from app.routes import dsh_gateway

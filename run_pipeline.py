@@ -339,13 +339,26 @@ def main(argv: list[str] | None = None) -> int:
         if not ocr_ctx:
             terms_arg = ["--hotwords-file", str(STEPS / "02_asr" / "hotwords-default.txt")]
         srt_out = v / f"{vid.stem}.srt"
-        cmd = [
-            asr_py, "-u", str(STEPS / "02_asr" / "asr_qwen.py"),
-            str(vid), *ocr_ctx, *terms_arg,
-            "--batch-size", env.get("ASR_BATCH", "8"),
-            "--json", str(v / "asr.json"),
-            "--srt", str(srt_out),
-        ]
+        asr_backend = (env.get("ASR_BACKEND") or "auto").strip().lower()
+        use_api_asr = asr_backend == "api" or (asr_backend == "auto" and _vram_mb() == 0)
+        if use_api_asr:
+            reason = "ASR_BACKEND=api" if asr_backend == "api" else "未检测到独立显卡，自动开启云端 ASR 模式"
+            print(f"  ☁️ {reason}", flush=True)
+            cmd = [
+                py, "-u", str(STEPS / "02_asr" / "asr_api.py"),
+                str(vid), *ocr_ctx, *terms_arg,
+                "--workers", env.get("ASR_API_WORKERS", "4"),
+                "--json", str(v / "asr.json"),
+                "--srt", str(srt_out),
+            ]
+        else:
+            cmd = [
+                asr_py, "-u", str(STEPS / "02_asr" / "asr_qwen.py"),
+                str(vid), *ocr_ctx, *terms_arg,
+                "--batch-size", env.get("ASR_BATCH", "8"),
+                "--json", str(v / "asr.json"),
+                "--srt", str(srt_out),
+            ]
         return _run_to_log(cmd, logs / "asr.log", stage_env())
 
     def run_pictures(lines_arg: str = "ocr.json") -> int:

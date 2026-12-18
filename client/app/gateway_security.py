@@ -153,7 +153,8 @@ def admission(handler, kind):
         return
     limits = {'model': (240, 6000, 12, 48), 'image': (30, 400, 3, 12),
               'upload': (60, 300, 2, 4), 'finish': (30, 300, 1, 2), 'study': (30, 300, 2, 8),
-              'dsh': (12, 60, 2, 8), 'dsh_poll': (60, 6000, 4, 32)}
+              'dsh': (12, 60, 2, 8), 'dsh_poll': (60, 6000, 4, 32),
+              'asr': (120, 6000, 6, 32)}
     minute, daily, device_parallel, total_parallel = limits[kind]
     if not consume(sid, kind+'-minute', limit=minute) or not consume(sid, kind+'-daily', limit=daily, period=86400):
         handler._json({'error': '请求较多，请稍后重试'}, 429)

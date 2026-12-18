@@ -20,7 +20,36 @@ from .config import ROOT, project_path
 
 REPO_ROOT = ROOT.parent
 ASR_QWEN_SCRIPT = REPO_ROOT / "steps" / "02_asr" / "asr_qwen.py"
+ASR_API_SCRIPT = REPO_ROOT / "steps" / "02_asr" / "asr_api.py"
 ASR_HOTWORDS = REPO_ROOT / "steps" / "02_asr" / "hotwords-default.txt"
+
+
+def has_cuda_gpu() -> bool:
+    """检测本机是否存在可用的 NVIDIA 独立显卡（显存 > 0 MB）。"""
+    try:
+        kw: dict = {"capture_output": True, "text": True, "timeout": 5}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            **kw,
+        )
+        if r.returncode == 0 and r.stdout:
+            digits = "".join(ch for ch in r.stdout.splitlines()[0] if ch.isdigit())
+            return bool(digits and int(digits) > 0)
+    except Exception:
+        pass
+    return False
+
+
+def should_use_cloud_asr() -> bool:
+    """无独立显卡（或显式设 ASR_BACKEND=api）时自动启用云端 ASR。"""
+    mode = (os.environ.get("ASR_BACKEND") or "auto").strip().lower()
+    if mode == "api":
+        return True
+    if mode == "local":
+        return False
+    return not has_cuda_gpu()
 
 _QWEN_LANG_MAP = {
     "zh": "Chinese",
@@ -390,6 +419,106 @@ def transcribe_qwen(
     return {"language": lang_out, "duration": dur, "segments": segments}
 
 
+def transcribe_cloud(
+    wav_path: Path,
+    language: str,
+    cancel: threading.Event | None = None,
+    on_log: Callable[[str], None] = lambda m: None,
+    on_live: Callable[[dict], None] | None = None,
+    context: str = "",
+) -> dict:
+    """无显卡自动云端 ASR：调用 steps/02_asr/asr_api.py（走托管网关 qwen3-asr-flash）。"""
+    import sys as _sys
+
+    if not ASR_API_SCRIPT.is_file():
+        raise FileNotFoundError(f"找不到云端 ASR 脚本：{ASR_API_SCRIPT}")
+    wav_abs = Path(wav_path).resolve()
+    t0 = time.time()
+    q_lang = _QWEN_LANG_MAP.get((language or "auto").strip().lower(), "auto")
+    on_log("未检测到独立显卡，自动使用云端 ASR（qwen3-asr-flash）转写…")
+
+    tail_lines: list[str] = []
+    with TemporaryDirectory(prefix="l2t_asr_api_") as tmp:
+        out_json = Path(tmp) / "asr.json"
+        cmd = [
+            _sys.executable, "-u", str(ASR_API_SCRIPT), str(wav_abs),
+            "--language", q_lang,
+            "--workers", os.environ.get("ASR_API_WORKERS", "4"),
+            "--json", str(out_json),
+        ]
+        if ASR_HOTWORDS.is_file():
+            cmd += ["--hotwords-file", str(ASR_HOTWORDS)]
+        if context.strip():
+            cmd += ["--context", context.strip()]
+
+        pop_kw: dict = dict(
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            env=_clean_subproc_env(),
+        )
+        if os.name == "nt":
+            pop_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            pop_kw["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **pop_kw)
+        prog_re = re.compile(r"(\d+)\s*/\s*(\d+)")
+
+        def _reader():
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                tail_lines.append(line)
+                if len(tail_lines) > 30:
+                    tail_lines.pop(0)
+                if "[Cloud-ASR]" in line or line.startswith("💾"):
+                    on_log(line)
+                    m = prog_re.search(line)
+                    if m and on_live:
+                        cur, tot = int(m.group(1)), int(m.group(2))
+                        if tot > 0 and cur <= tot:
+                            on_live({"pct": min(99, int(cur * 100 / tot)), "speed": 1.0, "remain": 0, "text": line})
+
+        rt = threading.Thread(target=_reader, daemon=True)
+        rt.start()
+        try:
+            while proc.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    raise CancelledError("已取消")
+                time.sleep(0.2)
+        finally:
+            rt.join(timeout=5)
+
+        if proc.returncode != 0:
+            raise RuntimeError("云端 ASR 转写失败：\n" + "\n".join(tail_lines[-8:]))
+        if not out_json.is_file():
+            raise RuntimeError("云端 ASR 未生成转写结果文件")
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+
+    raw_segs = data.get("segments") or []
+    segments = [
+        {"start": round(float(s.get("start") or 0.0), 3),
+         "end": round(float(s.get("end") or 0.0), 3),
+         "text": (s.get("text") or "").strip()}
+        for s in raw_segs if (s.get("text") or "").strip()
+    ]
+    if not segments:
+        raise RuntimeError("未识别到任何语音内容（音轨可能是静音或纯音乐）")
+    dur = float(data.get("duration") or 0.0) or (probe_duration(str(wav_abs)) or segments[-1]["end"])
+    lang_out = data.get("language") or q_lang
+    on_log(f"转写完成（云端 ASR）：{len(segments)} 段，语言 {lang_out}，耗时 {time.time() - t0:.0f}s")
+    if on_live:
+        on_live({"pct": 100, "speed": round(dur / max(time.time() - t0, 1e-6), 1),
+                 "remain": 0, "text": segments[-1]["text"]})
+    return {"language": lang_out, "duration": dur, "segments": segments}
+
+
 def transcribe(
     wav_path: Path,
     asr_cfg: dict,
@@ -398,9 +527,10 @@ def transcribe(
     on_log: Callable[[str], None] = lambda m: None,
     on_live: Callable[[dict], None] | None = None,
 ) -> dict:
-    """使用 Qwen3-ASR 返回含时间戳的转写段。"""
-    if not qwen_asr_available():
-        raise FileNotFoundError("Qwen3-ASR 环境不可用，请按 steps/02_asr/README.md 配置 ~/venvs/asr。")
+    """有独立显卡时用本地 Qwen3-ASR，无显卡时自动切换云端 ASR。"""
     context = str((asr_cfg or {}).get("initial_prompt") or "").strip()
+    if should_use_cloud_asr() or not qwen_asr_available():
+        return transcribe_cloud(wav_path, language, cancel=cancel, on_log=on_log,
+                                on_live=on_live, context=context)
     return transcribe_qwen(wav_path, language, cancel=cancel, on_log=on_log,
                            on_live=on_live, context=context)
