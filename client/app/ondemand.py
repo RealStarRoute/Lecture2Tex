@@ -16,8 +16,9 @@ from .config import GATEWAY_CERT, STUDENT_GATEWAY
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / ".packages"
-LABELS = {"vision": "视觉模型", "media": "视频工具", "tex": "PDF 排版工具", "runtime": "CUDA 运行库", "models": "语音与视觉模型"}
+LABELS = {"cpu": "CPU 运行库", "vision": "视觉模型", "media": "视频工具", "tex": "PDF 排版工具", "runtime": "CUDA 运行库", "models": "语音与视觉模型"}
 REQUIRED = {
+    "cpu": ["python/python.exe", "python/Lib/site-packages/torch", "python/Lib/site-packages/torchvision"],
     "vision": ["yoloe-26s-seg.pt", "mobileclip2_b.ts", "models/diagram_cls_v2.pt", "models/diagram_pages_yolo11s.pt", "models/diagram_ppt_yolo11s.pt", "models/diagram_v7_yolo11s.pt"],
     "media": ["tools/bin/ffmpeg.exe", "tools/bin/ffprobe.exe"],
     "tex": ["tools/bin/tectonic.exe", "tex-cache/bundles"],
@@ -34,9 +35,9 @@ def gpu_profile(output):
     choices = []
     for line in output.splitlines():
         try:
-            i, name, mb, driver, cap = map(str.strip, line.split(","))
+            i, name, mb, driver, cap, *free = map(str.strip, line.split(","))
             if int(driver.split(".")[0]) >= 570 and float(cap) >= 8 and i.isdigit():
-                choices.append((int(mb), i, name))
+                choices.append((min(int(mb), int(free[0])+512) if free else int(mb), i, name))
         except ValueError:
             continue
     if not choices:
@@ -55,7 +56,7 @@ def detect():
         exe = Path(os.environ["ProgramFiles"]) / "NVIDIA Corporation/NVSMI/nvidia-smi.exe"
     try:
         result = subprocess.check_output(
-            [str(exe), "--query-gpu=index,name,memory.total,driver_version,compute_cap",
+            [str(exe), "--query-gpu=index,name,memory.total,driver_version,compute_cap,memory.free",
              "--format=csv,noheader,nounits"], timeout=15, text=True, errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -170,7 +171,7 @@ def _install(name, spec, log, cancel):
     path = _download(name, spec, log, cancel)
     log("正在解压"+LABELS[name])
     bundled = {}
-    if name == "runtime":
+    if name in ("cpu", "runtime"):
         specs = json.loads((ROOT/"assets.json").read_text("ascii"))
         bundled = {n: specs[n] for n in ("media", "tex") if not _ready(n, specs[n])}
     with tempfile.TemporaryDirectory(dir=CACHE) as tmp, path.open("rb") as stream, zipfile.ZipFile(
@@ -182,7 +183,7 @@ def _install(name, spec, log, cancel):
             _check(cancel)
             if name == "vision" and entry.filename.startswith("hf/"):
                 continue
-            if name == "runtime" and entry.filename.startswith(("tools/", "tex-cache/")):
+            if name in ("cpu", "runtime") and entry.filename.startswith(("tools/", "tex-cache/")):
                 if ("media" if entry.filename.startswith("tools/bin/ff") else "tex") not in bundled:
                     continue
             archive.extract(entry, stage)
@@ -200,6 +201,8 @@ def _install(name, spec, log, cancel):
                 pending.extend(f.iterdir())
             else:
                 f.replace(dst)
+        if name in ("cpu", "runtime"):
+            (CACHE/("cpu.ready" if name == "runtime" else "runtime.ready")).unlink(missing_ok=True)
         for part, meta in {name: spec, **bundled}.items():
             (CACHE/(part+".ready")).write_text(meta["sha256"], "ascii")
     path.unlink()
@@ -214,21 +217,27 @@ def ensure(name, log=lambda s: None, cancel=None):
         py = str(ROOT/"python/python.exe")
         try:
             index, gpu, mb, batch = detect()
-            log(f"本地生成 · {gpu} · {mb} MiB · 批量 {batch}")
+            batch = 12 if mb >= 12000 else 8 if mb >= 7600 else batch
+            log(f"本地生成 · {gpu} · 显存预算 {mb} MiB · 批量 {batch}")
             env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES=index,
                        ASR_BATCH=str(batch), ASR_BACKEND="local", HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
+            env.update(BOARDSCAN_NVDEC="1", BOARDSCAN_BATCH_SIZE="16" if mb >= 7500 else "8")
             gpu_tag = gpu
         except RuntimeError:
             log("未检测到满足本地加速条件的独立显卡，自动切换云端语音转写模式")
             env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES="-1",
                        ASR_BACKEND="api", ASR_MODE="filetrans", L2T_CPU_ONLY="1", ASR_BATCH="4",
                        HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
+            env.update(OMP_NUM_THREADS=str(min(6, max(1, (os.cpu_count() or 4)//2))))
             gpu_tag = "cpu-cloud-asr"
     specs = json.loads((ROOT/"assets.json").read_text("ascii"))
     model_asset = "models"
     if full and env.get("L2T_CPU_ONLY") and not _ready("models", specs["models"]):
         model_asset = "vision"
-    names = ["runtime", model_asset] if full else [name]
+    runtime = "runtime"
+    if full and env.get("L2T_CPU_ONLY") and "cpu" in specs and not _ready("runtime", specs["runtime"]):
+        runtime = "cpu"
+    names = [runtime, model_asset] if full else [name]
     if not full and _ready(name, specs[name]):
         return {}
     with _lock(cancel):
@@ -251,7 +260,7 @@ def ensure(name, log=lambda s: None, cancel=None):
                 if not _ready(tool, specs[tool]):
                     _install(tool, specs[tool], log, cancel)
             stamp = CACHE/"verified"
-            key = specs["runtime"]["sha256"]+specs[model_asset]["sha256"]+gpu_tag+(ROOT/"app_version.txt").read_text("ascii")
+            key = specs[runtime]["sha256"]+specs[model_asset]["sha256"]+gpu_tag+(ROOT/"app_version.txt").read_text("ascii")
             if missing or not stamp.is_file() or stamp.read_text("utf8") != key:
                 log("正在验证运行环境和中文排版，首次验证需要几分钟")
                 with (CACHE/"verify.log").open("wb") as output:

@@ -22,6 +22,34 @@ from app import cloud_study, cloud_sync, config, gateway_security as security
 from app.routes import model_gateway
 
 
+class SharedBudgetTest(unittest.TestCase):
+    def test_parallel_reservations_and_rollover(self):
+        import sqlite3
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                config, "db_dir", return_value=Path(tmp)), patch.object(model_gateway, "time") as clock:
+            clock.time.return_value = 86400
+            self.assertTrue(model_gateway.reserve_request(2000))
+            reserve = model_gateway._reserve_model
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                tickets = list(pool.map(lambda i: reserve(10000, 10_000_000, 16384)[0], range(12)))
+            a, b = [t for t in tickets if t]
+            model_gateway._settle_model(a, 0.25)
+            c, error = reserve(10000, 10_000_000, 8192)
+            self.assertIsNone(error)
+            self.assertIn("次数", reserve(4, 10_000_000, 8192)[1])
+            clock.time.return_value = 172800
+            model_gateway._settle_model(b, None)
+            model_gateway._settle_model(c, 0.50)
+            self.assertTrue(reserve(1, 10_000_000, 8192)[0])
+            db = sqlite3.connect(Path(tmp) / "model_budget.sqlite3")
+            try:
+                self.assertEqual(db.execute("SELECT spent,held,settled FROM model_spend WHERE day=1").fetchone(),
+                                 (750000 + b[1], 0, 3))
+            finally:
+                db.close()
+
+
 class GatewaySecurityTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

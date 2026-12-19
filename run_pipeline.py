@@ -488,7 +488,8 @@ def main(argv: list[str] | None = None) -> int:
             tmp.replace(bj)
         print("  仅语音讲义：按 0 板处理", flush=True)
     elif not skip(1):
-        can_par_12 = parallel_pipeline and (not skip(2)) and (ocr_backend != "api" or skip(3))
+        filetrans = env.get("ASR_BACKEND") == "api" and env.get("ASR_MODE") == "filetrans"
+        can_par_12 = parallel_pipeline and not skip(2) and (filetrans or ocr_backend != "api" or skip(3))
         say("1/7 整板采集 ‖ 2/7 ASR 转写（并行）" if can_par_12 else "1/7 整板采集")
         cap_cmd = [
             py, "-u", str(STEPS / "01_wholeboard_capture" / "boardscan.py"),

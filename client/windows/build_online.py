@@ -76,6 +76,15 @@ with zipfile.ZipFile(src/"models.zip") as z:
     total = data["models"]["size"]
     data["vision"] = dict(size=total-start, unpack=sum(f.file_size for f in visual),
                           sha256=digest.hexdigest(), offset=start, total=total)
+if (out/"cpu.zip").exists():
+    cpu = out/"cpu.zip"
+    with zipfile.ZipFile(cpu) as z:
+        unpack = sum(f.file_size for f in z.infolist())
+    with cpu.open("rb") as f:
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(4 << 20), b""):
+            digest.update(block)
+    data["cpu"] = dict(size=cpu.stat().st_size, unpack=unpack, sha256=digest.hexdigest())
 manifest.write_text(json.dumps(data, indent=2), encoding="ascii")
 
 app_version = args.version.strip() or datetime.datetime.now().strftime("%Y.%m.%d.%H%M")

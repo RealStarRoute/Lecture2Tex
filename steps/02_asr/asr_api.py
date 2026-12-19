@@ -384,6 +384,10 @@ def transcribe_file(
             start, end = row["begin_time"]/1000, row["end_time"]/1000
             if start == end and row["text"].strip(" 。！？,.!?") in ("", "嗯", "啊", "呃"):
                 continue
+            if start == end and 0 <= start < duration and 0 < len(row["text"].strip()) <= 6:
+                # 短应答有时只给时间点。保留原始记录，字幕使用最小毫秒刻度。
+                end = start + 0.001
+                print(f"Filetrans 短应答时间点 {start:.3f}s，按 1ms 标记")
             if not (0 <= start < end <= duration+1) or (segments and start < segments[-1].start):
                 raise ValueError("Filetrans 时间戳异常")
             if row["text"].strip():

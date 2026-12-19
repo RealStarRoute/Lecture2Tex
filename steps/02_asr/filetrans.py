@@ -21,14 +21,24 @@ def upload(p, audio):
     if urlsplit(p["upload_host"]).scheme != "https":
         raise RuntimeError("expected HTTPS upload")
     r = http.post(p["upload_host"], data=fields, files={"file": (name, audio)},
-                      timeout=180, allow_redirects=False)
+                      timeout=(420, 90), allow_redirects=False)
     if r.status_code != 200:
         raise RuntimeError(("upload", r.status_code))
     return key
 
 
 def recognize(audio, invoke):
-    key = upload(invoke("policy", ""), audio)
+    # Only retry temporary storage uploads. A paid transcription job is submitted once.
+    for attempt in range(3):
+        policy = invoke("policy", "")
+        try:
+            key = upload(policy, audio)
+            break
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == 2:
+                raise
+            print("音轨上传中断，正在重新上传", flush=True)
+            time.sleep(2 ** attempt)
     task = invoke("submit", key)
     if "task" in task:
         for _ in range(360):

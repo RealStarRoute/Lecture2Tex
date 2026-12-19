@@ -34,6 +34,47 @@ def reserve_request(limit, *, images=False):
         db.close()
 
 
+def _reserve_model(limit, cap, budget):
+    """Reserve request and estimated maximum cost atomically. Unit: one millionth CNY."""
+    day = int(time.time() // 86400)
+    # Current routes: up to 1 Mi input tokens, highest configured rates 4/24.
+    hold = 4 * (1 << 20) + 24 * budget
+    directory = config.db_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(directory / "model_budget.sqlite3", timeout=15)
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS usage (day INTEGER PRIMARY KEY, count INTEGER)")
+            db.execute("CREATE TABLE IF NOT EXISTS model_spend (day INTEGER PRIMARY KEY, "
+                       "spent INTEGER, held INTEGER, settled INTEGER)")
+            db.execute("INSERT OR IGNORE INTO usage VALUES (?,0)", (day,))
+            db.execute("INSERT OR IGNORE INTO model_spend VALUES (?,0,0,0)", (day,))
+            if db.execute("SELECT count FROM usage WHERE day=?", (day,)).fetchone()[0] >= limit:
+                return None, "今日团队模型调用次数已用完"
+            changed = db.execute("UPDATE model_spend SET held=held+? WHERE day=? AND spent+held+?<=?",
+                                 (hold, day, hold, cap))
+            if not changed.rowcount:
+                return None, "今日团队模型预算不足（含进行中的请求预留金额）"
+            db.execute("UPDATE usage SET count=count+1 WHERE day=?", (day,))
+            return (day, hold), None
+    finally:
+        db.close()
+
+
+def _settle_model(ticket, cost):
+    day, hold = ticket
+    # Missing usage, transport failure or interrupted process retains the reservation.
+    amount = math.ceil(cost * 1_000_000) if cost is not None and math.isfinite(cost) and cost >= 0 else hold
+    db = sqlite3.connect(config.db_dir() / "model_budget.sqlite3", timeout=15)
+    try:
+        with db:
+            db.execute("UPDATE model_spend SET held=held-?,spent=spent+?,settled=settled+1 WHERE day=?",
+                       (hold, amount, day))
+    finally:
+        db.close()
+
+
 # 已分发的旧版没有 purpose，只匹配其内置评审系统提示的开头。
 _LEGACY_REVIEW = (
     "你评审课堂讲义。", "你负责把一段数学讲义拆成", "你是审稿流程里的质疑者。",
@@ -109,13 +150,22 @@ def complete(handler):
         return handler._json({"error": "本设备今日生成量较多，已为其他同学保留额度"}, 429)
     if not gateway_security.consume(sid, "model-tokens", budget, 24000000, 86400):
         return handler._json({"error": "本设备今日生成量较多，请稍后重试"}, 429)
-    if not reserve_request(limit):
+    ticket = None
+    raw_cap = os.environ.get("L2T_MODEL_DAILY_CNY")
+    if raw_cap is not None:
+        if not raw_cap.isascii() or not raw_cap.isdigit() or not 0 < int(raw_cap) <= 1000000:
+            return handler._json({"error": "模型预算配置无效"}, 503)
+        ticket, reason = _reserve_model(limit, int(raw_cap) * 1_000_000, budget)
+        if not ticket:
+            return handler._json({"error": reason}, 429)
+    elif not reserve_request(limit):
         return handler._json({"error": "今日团队模型调用次数已用完"}, 429)
     payload.update(model=model, messages=messages, max_tokens=budget, stream=False,
                    thinking={"type": "disabled"}, chat_template_kwargs={"enable_thinking": False})
     request = urllib.request.Request(endpoint + "/chat/completions", data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
     request.add_unredirected_header("Authorization", "Bearer " + key)
+    cost = None
     try:
         with upstream_open(request, timeout=150) as response:
             raw = response.read(16*1024*1024+1)
@@ -129,16 +179,20 @@ def complete(handler):
         from app import usage as billing
         counts["prompt_cache_hit_tokens"] = billing.tokens_of(usage)[2]
         actual = billing._opt_float(usage.get("cost_cny"))
-        if actual is not None and actual >= 0:
+        if actual is not None and math.isfinite(actual) and actual >= 0:
             counts["cost_cny"] = actual
         else:
             estimate = billing.gateway_estimate(model, counts)
             if estimate is not None:
                 counts["estimated_cost_cny"] = estimate
+        cost = counts.get("cost_cny", counts.get("estimated_cost_cny"))
         if not isinstance(content, str) or key in content or endpoint in content:
             raise ValueError
     except (OSError, ValueError, TypeError, IndexError, KeyError):
         return handler._json({"error": "团队模型暂时无法响应"}, 502)
+    finally:
+        if ticket:
+            _settle_model(ticket, cost)
     handler._json({"model": model, "choices": [{"message": {"role": "assistant", "content": content},
                                 "finish_reason": "length" if choice.get("finish_reason") == "length" else "stop"}],
                    "usage": counts})

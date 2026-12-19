@@ -60,3 +60,25 @@ class CloudAsrTest(unittest.TestCase):
             result["sentences"][1]["end_time"] = 120
             with self.assertRaises(ValueError):
                 api.transcribe_file(Path("test.mp3"))
+
+    def test_filetrans_point_reply(self):
+        result = dict(usage=dict(seconds=1), sentences=[
+            dict(begin_time=321, end_time=321, text="是吧？")])
+        with patch.dict(os.environ, ASR_MODE="filetrans"), patch.object(
+                api, "decode_audio_16k", return_value=np.ones(api.SR)), patch.object(
+                api.subprocess, "check_output", return_value=b"mp3"), patch(
+                "filetrans.recognize", return_value=result):
+            seg = api.transcribe_file(Path("test.mp3")).segments[0]
+            self.assertEqual((seg.start, seg.end, seg.text), (0.321, 0.322, "是吧？"))
+
+    def test_upload_retry_submits_only_once(self):
+        import filetrans
+        events = []
+        def invoke(mode, key):
+            events.append(mode)
+            return {} if mode == "policy" else {"url": "https://example.invalid"}
+        with patch.object(filetrans, "upload", side_effect=[filetrans.requests.Timeout(), "key"]), patch.object(
+                filetrans.time, "sleep"), patch.object(filetrans.http, "get") as fetch:
+            fetch.return_value.json.return_value = {"transcripts": [{"sentences": []}]}
+            filetrans.recognize(b"audio", invoke)
+        self.assertEqual(events, ["policy", "policy", "submit"])

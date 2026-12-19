@@ -211,6 +211,7 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
     thr = int(thr_env) if (thr_env.isdigit() and int(thr_env) > 0) else 2
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
+        *(["-hwaccel", "cuda"] if os.environ.get("BOARDSCAN_NVDEC") == "1" else []),
         "-threads", str(thr),
         "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(video),
         "-vf", f"fps={fps_expr},scale={w}:{h}",

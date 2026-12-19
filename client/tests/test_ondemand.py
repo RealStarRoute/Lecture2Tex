@@ -18,6 +18,9 @@ class OnDemandTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 od.gpu_profile(text)
 
+    def test_busy_device(self):
+        self.assertEqual(od.gpu_profile("0, A, 16000, 616.56, 8.6, 1024\n1, B, 8192, 616.56, 8.6, 7900")[0], "1")
+
     def test_no_gpu_uses_only_visual_weights(self):
         import json
         with tempfile.TemporaryDirectory() as tmp, patch.object(od, "ROOT", Path(tmp)), \
@@ -31,6 +34,8 @@ class OnDemandTest(unittest.TestCase):
             env = od.ensure("generate")
             self.assertEqual(env["ASR_BACKEND"], "api")
             names = [c.args[0] for c in install.call_args_list]
+            self.assertIn("cpu", names)
+            self.assertNotIn("runtime", names)
             self.assertIn("vision", names)
             self.assertNotIn("models", names)
 
