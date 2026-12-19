@@ -330,6 +330,8 @@ class APIClient:
             else urllib.request.urlopen
         )
         for attempt in range(n_retry + 1):
+            if getattr(self, "daily_limit", ""):
+                raise APIError(self.daily_limit, status=429, body=self.daily_limit)
             try:
                 req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
                 request_open = gateway_open if gateway_for(url) else opener
@@ -337,6 +339,9 @@ class APIClient:
                     return resp.getcode(), resp.read()
             except urllib.error.HTTPError as exc:
                 detail = exc.read()[:2000].decode("utf-8", "replace")
+                if exc.code == 429 and ("本设备今日生成量较多" in detail or "今日团队模型调用次数已用完" in detail):
+                    self.daily_limit = "今日模型额度已达上限，已停止识别，请待额度恢复后重试"
+                    raise APIError(self.daily_limit, status=429, body=detail) from exc
                 # 限流/网关抖动才重试；400/401/404 这类是确定性失败
                 if exc.code in (429, 500, 502, 503, 504) and attempt < n_retry:
                     wait = float(exc.headers.get("Retry-After") or 0) or float(

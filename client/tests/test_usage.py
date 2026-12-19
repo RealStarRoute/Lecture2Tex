@@ -114,6 +114,18 @@ class AggregationTest(unittest.TestCase):
         self.patcher.stop()
         self.tmp.cleanup()
 
+    def test_dsh_aggregate_round_trip(self):
+        from app import pipeline
+        log = self.db.with_suffix(".jsonl")
+        log.write_text(json.dumps(dict(source="dsh_remote", model="deepseek-dsh",
+            ts=1766700000, calls=3, prompt_tokens=1000, completion_tokens=200,
+            cached_tokens=53, cost_cny=0.15)) + "\n")
+        pipeline._drain_usage_log(log)
+        stats = usage.overview()
+        self.assertEqual(stats["totals"], dict(requests=3, ok=3, errors=0, unpriced_ok=0,
+            prompt_tokens=1000, completion_tokens=200, cached_tokens=53, cost_cny=0.15))
+        self.assertEqual(stats["by_day"][0]["requests"], 3)
+
     def test_price_1214(self):
         m = "deepseek/deepseek-v4.1-flash-1214"
         for hour, cost in [(2, 2), (13, 1)]:

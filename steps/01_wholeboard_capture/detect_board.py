@@ -244,6 +244,8 @@ class BoardDetector:
         else:
             self.model = YOLOE(str(weights))  # 让 ultralytics 自己下载
 
+        if os.environ.get("L2T_CPU_ONLY") == "1":
+            device = "cpu"
         if device:
             self.model.to(device)
         else:

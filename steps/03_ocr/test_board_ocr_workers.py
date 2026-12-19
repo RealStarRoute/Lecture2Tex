@@ -93,6 +93,22 @@ class WorkersTest(unittest.TestCase):
             res[s] = "".join(str(r.get("text", "")) for r in doc["regions"])
         return res
 
+    def test_daily_limit_stops_queue_without_empty_cache(self):
+        requests = []
+        def reject(handler):
+            requests.append(1)
+            handler.send_response(429)
+            handler.end_headers()
+            handler.wfile.write("本设备今日生成量较多".encode())
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(_Echo, "do_POST", reject):
+            for n in range(3):
+                cv2.imwrite(str(Path(td)/f"b00e00_s0{n}.png"), np.full((120, 300, 3), 40, np.uint8))
+            rc = board_ocr.main([td, "--mode", "whole", "--task", "board", "--ocr-backend", "api",
+                                 "--workers", "1", "--outdir", str(Path(td)/"out")])
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(requests), 1)
+            self.assertFalse(list(Path(td).rglob("*.board_ocr.json")))
+
     def test_parallel_matches_serial_and_contexts_stay_per_image(self):
         with tempfile.TemporaryDirectory() as td:
             _STATE["peak"] = 0

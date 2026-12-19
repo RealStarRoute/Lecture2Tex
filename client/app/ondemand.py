@@ -16,8 +16,9 @@ from .config import GATEWAY_CERT, STUDENT_GATEWAY
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / ".packages"
-LABELS = {"media": "视频工具", "tex": "PDF 排版工具", "runtime": "CUDA 运行库", "models": "语音与视觉模型"}
+LABELS = {"vision": "视觉模型", "media": "视频工具", "tex": "PDF 排版工具", "runtime": "CUDA 运行库", "models": "语音与视觉模型"}
 REQUIRED = {
+    "vision": ["yoloe-26s-seg.pt", "mobileclip2_b.ts", "models/diagram_cls_v2.pt", "models/diagram_pages_yolo11s.pt", "models/diagram_ppt_yolo11s.pt", "models/diagram_v7_yolo11s.pt"],
     "media": ["tools/bin/ffmpeg.exe", "tools/bin/ffprobe.exe"],
     "tex": ["tools/bin/tectonic.exe", "tex-cache/bundles"],
     "runtime": ["python/python.exe", "python/Lib/site-packages/torch", "python/Lib/site-packages/qwen_asr"],
@@ -47,6 +48,8 @@ def gpu_profile(output):
 
 
 def detect():
+    if os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1"):
+        raise RuntimeError("CUDA 不可用")
     exe = Path(os.environ["SystemRoot"]) / "System32/nvidia-smi.exe"
     if not exe.exists():
         exe = Path(os.environ["ProgramFiles"]) / "NVIDIA Corporation/NVSMI/nvidia-smi.exe"
@@ -89,7 +92,9 @@ def _download(name, spec, log, cancel):
     import requests
     size = spec["size"]
     path = CACHE / (spec["sha256"]+".part")
-    url = STUDENT_GATEWAY+"/jixue-assets/v1/"+name+".zip"
+    source = "models" if name == "vision" else name
+    base, total = spec.get("offset", 0), spec.get("total", size)
+    url = STUDENT_GATEWAY+"/jixue-assets/v1/"+source+".zip"
     path.touch()
     if path.stat().st_size > size:
         path.unlink()
@@ -102,10 +107,10 @@ def _download(name, spec, log, cancel):
             end = min(offset + (128 << 20), size) - 1
             try:
                 with session.get(url, stream=True, timeout=(10, 45), allow_redirects=False,
-                                 verify=str(GATEWAY_CERT), headers={"Range": f"bytes={offset}-{end}",
+                                 verify=str(GATEWAY_CERT), headers={"Range": f"bytes={base+offset}-{base+end}",
                                  "Accept-Encoding": "identity"}) as r:
                     r.raise_for_status()
-                    if r.status_code != 206 or r.headers.get("Content-Range") != f"bytes {offset}-{end}/{size}":
+                    if r.status_code != 206 or r.headers.get("Content-Range") != f"bytes {base+offset}-{base+end}/{total}":
                         raise RuntimeError("下载服务返回的分片不匹配，请更新客户端")
                     with path.open("ab") as f:
                         for chunk in r.iter_content(1 << 20):
@@ -143,6 +148,24 @@ def _ready(name, spec):
             and all((ROOT/x).exists() for x in REQUIRED[name]))
 
 
+class _ZipSlice:
+    """把已验签的 ZIP 尾部分片映射到原始偏移，兼容 ZIP64 目录定位。"""
+    def __init__(self, stream, start):
+        self.stream, self.start = stream, start
+
+    def seek(self, pos, whence=0):
+        return self.stream.seek(pos - self.start if whence == 0 else pos, whence) + self.start
+
+    def tell(self):
+        return self.stream.tell() + self.start
+
+    def read(self, size=-1):
+        return self.stream.read(size)
+
+    def seekable(self):
+        return True
+
+
 def _install(name, spec, log, cancel):
     path = _download(name, spec, log, cancel)
     log("正在解压"+LABELS[name])
@@ -150,12 +173,15 @@ def _install(name, spec, log, cancel):
     if name == "runtime":
         specs = json.loads((ROOT/"assets.json").read_text("ascii"))
         bundled = {n: specs[n] for n in ("media", "tex") if not _ready(n, specs[n])}
-    with tempfile.TemporaryDirectory(dir=CACHE) as tmp, zipfile.ZipFile(path) as archive:
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmp, path.open("rb") as stream, zipfile.ZipFile(
+            _ZipSlice(stream, spec["offset"]) if name == "vision" else stream) as archive:
         stage = Path(tmp)
         last = -1
         extracted = 0
         for entry in archive.infolist():
             _check(cancel)
+            if name == "vision" and entry.filename.startswith("hf/"):
+                continue
             if name == "runtime" and entry.filename.startswith(("tools/", "tex-cache/")):
                 if ("media" if entry.filename.startswith("tools/bin/ff") else "tex") not in bundled:
                     continue
@@ -190,16 +216,19 @@ def ensure(name, log=lambda s: None, cancel=None):
             index, gpu, mb, batch = detect()
             log(f"本地生成 · {gpu} · {mb} MiB · 批量 {batch}")
             env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES=index,
-                       ASR_BATCH=str(batch), HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
+                       ASR_BATCH=str(batch), ASR_BACKEND="local", HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
             gpu_tag = gpu
         except RuntimeError:
             log("未检测到满足本地加速条件的独立显卡，自动切换云端语音转写模式")
-            env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES="",
-                       ASR_BACKEND="api", L2T_CPU_ONLY="1", ASR_BATCH="4",
+            env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES="-1",
+                       ASR_BACKEND="api", ASR_MODE="filetrans", L2T_CPU_ONLY="1", ASR_BATCH="4",
                        HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))
             gpu_tag = "cpu-cloud-asr"
     specs = json.loads((ROOT/"assets.json").read_text("ascii"))
-    names = ["runtime", "models"] if full else [name]
+    model_asset = "models"
+    if full and env.get("L2T_CPU_ONLY") and not _ready("models", specs["models"]):
+        model_asset = "vision"
+    names = ["runtime", model_asset] if full else [name]
     if not full and _ready(name, specs[name]):
         return {}
     with _lock(cancel):
@@ -222,7 +251,7 @@ def ensure(name, log=lambda s: None, cancel=None):
                 if not _ready(tool, specs[tool]):
                     _install(tool, specs[tool], log, cancel)
             stamp = CACHE/"verified"
-            key = specs["runtime"]["sha256"]+specs["models"]["sha256"]+gpu_tag
+            key = specs["runtime"]["sha256"]+specs[model_asset]["sha256"]+gpu_tag+(ROOT/"app_version.txt").read_text("ascii")
             if missing or not stamp.is_file() or stamp.read_text("utf8") != key:
                 log("正在验证运行环境和中文排版，首次验证需要几分钟")
                 with (CACHE/"verify.log").open("wb") as output:

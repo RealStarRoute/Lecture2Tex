@@ -208,6 +208,9 @@ class ReuseSkipTest(unittest.TestCase):
             self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1")
             # ASR 跑完后进入 3/7 终稿：才推进到 2
             (work / "asr.json").write_text('{"segments":[]}', encoding="utf-8")
+            worker.pipeline.record_stage(work, media, params, 2)
+            self.assertNotIn("2", worker.pipeline.reuse_skip(work, media, params) or "")
+            (work / "asr.json").write_text('{"segments":[{"text":"课堂"}]}', encoding="utf-8")
             done3 = worker.pipeline.completed_before_stage(3, "板级 OCR · 终稿（讲话上下文）", work)
             self.assertEqual(done3, 2)
             worker.pipeline.record_stage(work, media, params, done3)
@@ -733,7 +736,7 @@ class PipelineOverlapTest(unittest.TestCase):
             params = {"mode": "notes", "backend": "api"}
             for name, content in (
                 ("boards.json", '{"boards":[{"id":1}]}'),
-                ("asr.json", '{"segments":[]}'),
+                ("asr.json", '{"segments":[{"text":"课堂"}]}'),
                 ("ocr.json", '{}'),
                 ("pictures.json", '[]'),
                 ("fuse.json", '{}'),

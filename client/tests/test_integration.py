@@ -362,11 +362,13 @@ class PureAudioSummaryFallbackTest(unittest.TestCase):
         self.assertEqual(got, expected)
         self.assertEqual(qwen.call_args.kwargs["context"], "同构")
 
-    def test_transcribe_requires_qwen_runtime(self):
+    def test_transcribe_without_qwen_uses_cloud(self):
         with patch.object(transcribe, "qwen_asr_available", return_value=False), \
                 patch.object(transcribe, "transcribe_qwen") as qwen:
-            with self.assertRaisesRegex(FileNotFoundError, "Qwen3-ASR 环境不可用"):
-                transcribe.transcribe(Path("/tmp/a.wav"), {}, "zh")
+            with patch.object(transcribe, "transcribe_cloud") as cloud:
+                result = transcribe.transcribe(Path("/tmp/a.wav"), {}, "zh")
+                cloud.assert_called_once()
+                self.assertIs(result, cloud.return_value)
         qwen.assert_not_called()
 
     def test_wsl_qwen_keeps_prompt_in_a_positional_argument(self):

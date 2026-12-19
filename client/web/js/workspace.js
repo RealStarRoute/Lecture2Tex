@@ -34,7 +34,7 @@ async function loadSys(){
     notice.hidden=false;
     return;
   }
-  const isDsh=(SYS.writer_backend||'dsh')==='dsh';
+  const isDsh=(SYS.writer_backend||'local').startsWith('dsh');
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
     `<span class="badge ${SYS.asr_available?'ok':'bad'}">ASR: ${SYS.asr_model||'-'}${SYS.asr_available===false?'（环境未就绪）':''}</span>`,
@@ -52,7 +52,7 @@ function syncNotesBackend(chosen=false){
   if(chosen) notesBackendChosen=true;
   const isAudio=$('mode').value==='audio';
   const useApi=$('backend').value==='api';
-  const isDsh=(SYS?.writer_backend||'dsh')==='dsh';
+  const isDsh=(SYS?.writer_backend||'local').startsWith('dsh');
   $('notesBackendInfo').hidden=false;
   const status=$('notesBackendStatus');
   if(!useApi){

@@ -894,6 +894,9 @@ def build_focus_messages(block: dict, clues: list[dict], *,
         "",
         "请按系统提示的 JSON 格式作答。",
     ])
+    user += ("\n输出 judgements 必须一一对应编号 1 到 %d。若归因行与候选一致，省略 quote 和 line，"
+             "程序将沿用已定位的原始引文。uphold 必须给出 category、reason 和含运算或反例的 check，"
+             "reject 必须给出具体 why。不要在 JSON 字符串里使用未转义的反斜杠。" % len(clues))
     return _messages(FOCUS_SYSTEM, user)
 
 

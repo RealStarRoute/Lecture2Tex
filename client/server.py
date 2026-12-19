@@ -50,7 +50,7 @@ def api_system(cfg: dict) -> dict:
     import os, shutil, sys
     notes_ok, notes_why = pipeline.available()
     notes_api_source = cfgmod.notes_api_source(cfg)
-    writer_backend = (os.environ.get("WRITER_BACKEND") or "dsh").strip().lower() or "dsh"
+    writer_backend = (os.environ.get("WRITER_BACKEND") or "dsh_remote").strip().lower() or "local"
     dsh_bin = (
         (shutil.which("dsh.cmd") or shutil.which("dsh.exe") or shutil.which("dsh"))
         if os.name == "nt" else shutil.which("dsh")
@@ -60,8 +60,8 @@ def api_system(cfg: dict) -> dict:
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
         "writer_backend": writer_backend,
-        "dsh_available": bool(dsh_bin) or dsh_remote_ready,
-        "content_review_enabled": writer_backend not in ("dsh", "dsh_remote", "dsh_local"),
+        "dsh_available": dsh_remote_ready if writer_backend == "dsh_remote" else bool(dsh_bin),
+        "content_review_enabled": True,
         "python": sys.version.split()[0],
         "device": gpu,
         "asr_model": "Qwen3-ASR (云端)" if transcribemod.should_use_cloud_asr() else "Qwen3-ASR",
@@ -768,6 +768,13 @@ class Handler(BaseHTTPRequestHandler):
             with admission(self, "image") as accepted:
                 if accepted:
                     return model_gateway.redraw(self)
+            return
+        if hosted and method == "POST" and path == "/api/asr/v1/filetrans":
+            from app.routes import filetrans_api
+            from app.gateway_security import admission
+            with admission(self, "asr") as accepted:
+                if accepted:
+                    return filetrans_api.handle(self)
             return
         if hosted and method == "POST" and path == "/api/asr/v1/chat/completions":
             from app.routes import asr_gateway

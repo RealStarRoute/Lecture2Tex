@@ -14,6 +14,26 @@ import pdf_check as PC  # noqa: E402
 
 
 class PdfCheckTest(unittest.TestCase):
+    def test_rejected_pdf_preserves_last_good_copy(self):
+        import tex_to_pdf as cli
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tex = root / "notes.tex"
+            tex.write_text("%%FIG123%%")
+            accepted = root / "notes.pdf"
+            accepted.write_bytes(b"previous")
+            stage = root / "draft"
+            stage.mkdir()
+            candidate = stage / accepted.name
+            candidate.write_bytes(b"candidate")
+            args = mock.Mock(no_logs=True)
+            with mock.patch.object(cli, "compile_tex", return_value=(0, candidate, "test")), \
+                    mock.patch.object(PC, "_extract_pdf_pages", return_value=[
+                        dict(page=1, text="paragraph of reasonable length", images=0)]):
+                self.assertEqual(cli._compile_checked(tex, root, stage, args), 1)
+            self.assertEqual(accepted.read_bytes(), b"previous")
+            self.assertTrue((root/".quality-failed").is_file())
+
     def test_detects_all_six_issue_categories(self):
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)

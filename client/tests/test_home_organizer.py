@@ -11,7 +11,8 @@ class HomeOrganizerTest(unittest.TestCase):
     def test_async_course_list(self):
         browser = os.getenv("CHROME_BIN") or shutil.which("chromium") or shutil.which("msedge")
         browser = browser or r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-        if not Path(browser).is_file():
+        desktop = os.getenv("JIXUE_DESKTOP_PYTHON")
+        if not desktop and not Path(browser).is_file():
             self.skipTest("需要 Chromium 或 Edge")
         src = (Path(__file__).resolve().parents[1] / "web/js/pku_bridge.js").read_text("utf8")
         organizer = src[src.index("function cleanHomeCourseName"):src.index("// ======================== 8.")]
@@ -59,9 +60,36 @@ class HomeOrganizerTest(unittest.TestCase):
             page = Path(tmp) / "test.html"
             page.write_text(html, encoding="utf8")
             for mode in ("ready", "late"):
-                run = subprocess.run([browser, "--headless", "--disable-gpu", "--no-first-run",
-                                  "--disable-background-networking", f"--user-data-dir={tmp}/profile",
-                                  "--virtual-time-budget=19000", "--dump-dom", page.as_uri()+"#"+mode],
-                                 capture_output=True, timeout=40, encoding="utf8", errors="replace")
+                url = page.as_uri()+"#"+mode
+                if desktop:
+                    # 学生版实际使用的 WebView2。独立进程和临时页面，避免依赖 Edge 的 stdout。
+                    command = [desktop, "-Es", "-X", "utf8", "-c", _WEBVIEW_TEST, url]
+                else:
+                    command = [browser, "--headless=new", "--disable-gpu", "--no-first-run",
+                               "--disable-background-networking", f"--user-data-dir={tmp}/profile-{mode}",
+                               "--virtual-time-budget=19000", "--dump-dom", url]
+                run = subprocess.run(command, capture_output=True, timeout=45, encoding="utf8", errors="replace")
                 with self.subTest(mode=mode):
-                    self.assertTrue("<title>PASS</title>" in run.stdout, run.stdout[:165] or run.stderr[-300:])
+                    self.assertEqual(run.returncode, 0, run.stderr[-500:])
+                    self.assertIn("<title>PASS</title>", run.stdout, run.stdout[:200] or run.stderr[-300:])
+
+
+_WEBVIEW_TEST = """
+import os, sys, time
+os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+    "--disable-background-timer-throttling --disable-renderer-backgrounding "
+    "--disable-backgrounding-occluded-windows")
+import webview
+window = webview.create_window("首页测试", sys.argv[1], hidden=True)
+def check():
+    try:
+        for _ in range(140):
+            title = window.evaluate_js("document.title")
+            if title:
+                print("<title>" + title + "</title>", flush=True)
+                break
+            time.sleep(.2)
+    finally:
+        window.destroy()
+webview.start(check, gui="edgechromium")
+"""

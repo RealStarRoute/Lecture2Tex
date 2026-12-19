@@ -631,7 +631,11 @@ def parse_rewrite(cand, raw):
             ordered.append(token)
         return ordered
     if anchors(cand["quote"]) != anchors(replacement):
-        raise PatchError("重写改变了时间戳、引用、图片或例题边界")
+        before, after = anchors(cand["quote"]), anchors(replacement)
+        pos = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b),
+                   min(len(before), len(after)))
+        raise PatchError("重写改变了时间戳、引用、图片或例题边界。第 %d 个标记应为 %s，实际为 %s" %
+                         (pos + 1, (before + ["结束"])[pos], (after + ["缺失"])[pos]))
     if _ws(replacement) == _ws(cand["quote"]) or len(replacement) < len(cand["quote"]) // 3:
         raise PatchError("重写未修改原文或丢失过多正文")
     return dict(start_line=cand["start"], end_line=cand["end"], quote=cand["quote"],
@@ -1117,6 +1121,8 @@ def build_tiered_messages(cand: dict, targets: list[dict], errors: list[dict], *
     """为 Tier 2（完整数学环境）与 Tier 3（多目标原子联合补丁）构造提示词。"""
     parts: list[str] = []
     mode_label = "Tier 2（完整数学环境目标替换）" if tier == "tier2_math_env" else "Tier 3（多目标原子联合修补）"
+    if tier == "tier1_locked":
+        mode_label = "单段定位，按原顺序逐个保留所有时间戳、插图和引用，只修正错误语句"
     parts.append("【修补模式】%s" % mode_label)
     if symbol_ledger:
         parts.append("【前文符号与定理账本（只读，用于保持记号一致）】\n%s" % symbol_ledger)

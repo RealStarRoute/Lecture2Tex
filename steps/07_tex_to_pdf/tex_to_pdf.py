@@ -431,10 +431,19 @@ def main(argv=None) -> int:
     print("⑧ TeX to PDF")
     print("  输入：%s" % tex)
     print("  输出：%s" % outdir)
-    rc, pdf, info = compile_tex(tex, outdir, args.engine,
+    import tempfile
+    outdir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=outdir) as tmp:
+        return _compile_checked(tex, outdir, Path(tmp), args)
+
+
+def _compile_checked(tex, outdir, stage, args):
+    rc, pdf, info = compile_tex(tex, stage, args.engine,
                                 keep_logs=not args.no_logs,
                                 timeout=args.timeout, autoheal=args.autoheal,
                                 pdf_name=args.pdf_name, in_place=args.in_place)
+    for logfile in stage.glob("*.log"):
+        logfile.replace(outdir / logfile.name)
     if rc != 0:
         print("  ❌ 编译失败（退出码 %d）" % rc, file=sys.stderr)
         if info:
@@ -454,8 +463,12 @@ def main(argv=None) -> int:
         chk = _PC.check_compiled_pdf(
             tex,
             pdf,
-            log_path=outdir / (tex.stem + ".log"),
+            log_path=None if args.no_logs else outdir / (tex.stem + ".log"),
         )
+        blocked = (not chk["page_count"] or chk["missing_figures"] or chk["unresolved_placeholders"]
+                   or chk["wrapped_structure_commands"] or chk["severe_overfull_hboxes"]
+                   or chk["blank_pages"])
+        chk["blocked"] = bool(blocked)
         _PC.write_check_report(chk, outdir)
         if chk["ok"]:
             print("  🔎 PDF 质检通过（%d 页，插图 %d 幅，无空白页/占位符/结构误包）"
@@ -464,8 +477,14 @@ def main(argv=None) -> int:
             print("  ⚠️ PDF 质检发现 %d 项提示（详见 %s）：" % (len(chk["warnings"]), outdir / "pdf_check.json"))
             for w in chk["warnings"]:
                 print("     - %s" % w)
+        if blocked:
+            raise RuntimeError("存在严重排版问题或无法读取 PDF，详见 pdf_check.json")
+        pdf.replace(outdir / pdf.name)
+        (outdir / ".quality-failed").unlink(missing_ok=True)
     except Exception as exc:
-        print("  ⚠️ PDF 质检跳过：%s" % exc, file=sys.stderr)
+        (outdir / ".quality-failed").write_text(str(exc), encoding="utf8")
+        print("  PDF 质检未通过：%s" % exc, file=sys.stderr)
+        return 1
     return 0
 
 

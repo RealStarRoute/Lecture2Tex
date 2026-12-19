@@ -280,7 +280,7 @@ class RunShBase(unittest.TestCase):
                   "CONTENT_REVIEW_BLOCK_LINES", "CONTENT_REVIEW_BLOCK_CHARS",
                   "CONTENT_REVIEW_TEMPERATURE"):
             env.pop(k, None)
-        env.update({"PY": PY, "TIER2_API": self.api, "TIER2_MODEL": "mock",
+        env.update({"PY": PY, "WRITER_BACKEND": "local", "TIER2_API": self.api, "TIER2_MODEL": "mock",
                     "TIER2_MAX_TOKENS": "2048", "START_LLM": "0",
                     "LECTURE_USAGE_SKIP_SQLITE": "1"})
         if self.cache:

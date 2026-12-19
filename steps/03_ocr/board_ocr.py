@@ -456,7 +456,12 @@ def main(argv: list[str] | None = None) -> int:
         args.task = "ocr"
     speech = _board_speech(args.asr, args.boards_json) if args.asr else {}
 
+    def quota_error():
+        return getattr(base_model._client, "daily_limit", "") if isinstance(base_model, APIBoardModel) else ""
+
     def process(index: int, path: Path) -> bool:
+        if quota_error():
+            return False
         image = cv_image_io.imread(str(path), cv2.IMREAD_COLOR)
         if image is None:
             print(f"[{index}/{len(paths)}] {path.name}: cannot read")
@@ -532,6 +537,14 @@ def main(argv: list[str] | None = None) -> int:
         }
         if spotting_raw is not None:
             payload["spotting_raw"] = spotting_raw
+        if quota_error():
+            return False
+        if args.ocr_backend == "api" and not args.dry_run and not args.detect_only:
+            for row in rows:
+                candidates = row.get("candidates") or []
+                if candidates and all(c.get("error") for c in candidates):
+                    print(f"{path.name} 区域识别请求全部失败，未写入板书缓存")
+                    return False
         output = outdir / f"{path.stem}.board_ocr.json"
         output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print(
@@ -575,6 +588,9 @@ def main(argv: list[str] | None = None) -> int:
         if model is not None:
             model.unload()
     print(f"done: {len(paths)} images in {time.time() - started:.1f}s")
+    if quota_error():
+        print(quota_error(), flush=True)
+        return 1
     return 0 if all_ok else 1
 
 

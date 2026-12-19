@@ -478,7 +478,7 @@ class DshFigureSelectionAndNoSummaryTest(unittest.TestCase):
             lec = self._make_sample_lecture(pathlib.Path(td))
             out_tex = lec / "notes.tex"
 
-            def fake_run(cmd, stdout=None, stderr=None, cwd=None, env=None, timeout=None):
+            def fake_run(cmd, stdout=None, stderr=None, cwd=None, env=None, timeout=None, **kwargs):
                 dsh_work = pathlib.Path(cwd)
                 stdout.write('{"type":"session","sessionId":"sid-17"}\n')
                 stdout.write('{"type":"final","sessionId":"sid-17","reason":{"kind":"completed"}}\n')

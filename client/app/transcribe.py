@@ -433,15 +433,22 @@ def transcribe_cloud(
     if not ASR_API_SCRIPT.is_file():
         raise FileNotFoundError(f"找不到云端 ASR 脚本：{ASR_API_SCRIPT}")
     wav_abs = Path(wav_path).resolve()
+    api_python = _sys.executable
+    if ondemand.enabled():
+        import importlib.util
+        ondemand.ensure("media", on_log, cancel)
+        if not all(importlib.util.find_spec(n) for n in ("numpy", "onnxruntime")):
+            ondemand.ensure("runtime", on_log, cancel)
+            api_python = str(ondemand.ROOT / "python/python.exe")
     t0 = time.time()
     q_lang = _QWEN_LANG_MAP.get((language or "auto").strip().lower(), "auto")
-    on_log("未检测到独立显卡，自动使用云端 ASR（qwen3-asr-flash）转写…")
+    on_log("未检测到独立显卡，自动使用云端 ASR（Filetrans）转写…")
 
     tail_lines: list[str] = []
     with TemporaryDirectory(prefix="l2t_asr_api_") as tmp:
         out_json = Path(tmp) / "asr.json"
         cmd = [
-            _sys.executable, "-u", str(ASR_API_SCRIPT), str(wav_abs),
+            api_python, "-u", str(ASR_API_SCRIPT), str(wav_abs),
             "--language", q_lang,
             "--workers", os.environ.get("ASR_API_WORKERS", "4"),
             "--json", str(out_json),

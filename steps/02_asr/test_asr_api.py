@@ -1,0 +1,62 @@
+"""云端转写回归，使用合成语音块，不访问模型服务。"""
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import asr_api as api
+
+
+class CloudAsrTest(unittest.TestCase):
+    def test_empty_choices_retry_and_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "calls.jsonl"
+            responses = [io.BytesIO(b'{"choices":[]}'),
+                         io.BytesIO(b'{"choices":[{"message":{"content":"test"}}],"usage":{"prompt_tokens":8}}')]
+            with patch.dict(os.environ, LECTURE_API_USAGE_LOG=str(log)), \
+                    patch.object(api.gateway_access, "open_request", side_effect=responses) as call, \
+                    patch.object(api.time, "sleep"):
+                text, usage = api._call_asr_chunk(b"audio", url="https://example.invalid",
+                                                  model="mock", api_key="", context="")
+            self.assertEqual((text, usage["prompt_tokens"], call.call_count), ("test", 8, 2))
+            self.assertEqual(len(log.read_text().splitlines()), 2)
+
+    def test_empty_chunk_never_replaces_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "asr.json"
+            target.write_bytes(b"previous")
+            with patch.object(api, "decode_audio_16k", return_value=np.ones(16000)), \
+                    patch.object(api, "build_speech_chunks", return_value=[(0, 16000)]), \
+                    patch.object(api, "_call_asr_chunk", return_value=("", {})), \
+                    self.assertRaises(ValueError):
+                api.transcribe_file(Path("test.wav"), json_out=target)
+            self.assertEqual(target.read_bytes(), b"previous")
+
+    def test_sentence_boundary_tracks_real_pause(self):
+        audio = np.repeat([0.1, 0.0, 0.0, 0.1, 0.1, 0.1], api.SR)
+        a, b = api._chunk_to_segments("第一句。第二句。", 10, 16, audio)
+        self.assertAlmostEqual(a.end, 12.0, places=1)
+        self.assertEqual(a.end, b.start)
+        self.assertEqual(b.end, 16)
+
+    def test_pause_is_not_counted_as_speech(self):
+        spans = [dict(start=0, end=16000), dict(start=64000, end=80000)]
+        with patch.object(api, "_bundled_speech_timestamps", return_value=spans):
+            self.assertEqual(api.build_speech_chunks(np.ones(80000)), [(0, 16000), (64000, 80000)])
+
+    def test_filetrans_uses_real_timestamps(self):
+        result = dict(usage=dict(seconds=1), sentences=[
+            dict(begin_time=0, end_time=0, text="嗯。"),
+            dict(begin_time=130, end_time=914, text="测试。")])
+        with patch.dict(os.environ, ASR_MODE="filetrans"), \
+                patch.object(api, "decode_audio_16k", return_value=np.ones(api.SR)), \
+                patch.object(api.subprocess, "check_output", return_value=b"mp3"), \
+                patch("filetrans.recognize", return_value=result):
+            tr = api.transcribe_file(Path("test.mp3"))
+            self.assertEqual([(s.start, s.end) for s in tr.segments], [(0.13, 0.914)])
+            result["sentences"][1]["end_time"] = 120
+            with self.assertRaises(ValueError):
+                api.transcribe_file(Path("test.mp3"))

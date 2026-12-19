@@ -23,7 +23,7 @@ src = args.offline.resolve()
 manifest = out / "assets.json"
 packages = set("""webview pythonnet clr_loader clr.py _cffi_backend cffi pycparser
 proxy_tools bottle.py typing_extensions.py requests idna certifi urllib3 charset_normalizer
-pymupdf fitz pywebview""".split())
+numpy numpy.libs onnxruntime packaging flatbuffers google sympy mpmath coloredlogs humanfriendly pymupdf fitz pywebview""".split())
 
 
 def light(n):
@@ -61,11 +61,36 @@ if not args.app_only:
         data[name] = dict(size=p.stat().st_size, unpack=size, sha256=digest.hexdigest())
     manifest.write_text(json.dumps(data, indent=2), encoding="ascii")
 
+# 模型包最后一段含全部视觉权重及 ZIP 中央目录。CPU 只下载这个带独立校验的区间。
+data = json.loads(manifest.read_text("ascii"))
+with zipfile.ZipFile(src/"models.zip") as z:
+    visual = [f for f in z.infolist() if not f.filename.startswith("hf/")]
+    start = min(f.header_offset for f in visual)
+    if any(f.header_offset >= start and f.filename.startswith("hf/") for f in z.infolist()):
+        raise ValueError("模型包顺序不支持视觉分片，请将视觉权重排在末尾")
+    digest = hashlib.sha256()
+    with (src/"models.zip").open("rb") as f:
+        f.seek(start)
+        for chunk in iter(lambda: f.read(4 << 20), b""):
+            digest.update(chunk)
+    total = data["models"]["size"]
+    data["vision"] = dict(size=total-start, unpack=sum(f.file_size for f in visual),
+                          sha256=digest.hexdigest(), offset=start, total=total)
+manifest.write_text(json.dumps(data, indent=2), encoding="ascii")
+
 app_version = args.version.strip() or datetime.datetime.now().strftime("%Y.%m.%d.%H%M")
 with zipfile.ZipFile(src/"app.zip") as z, zipfile.ZipFile(out/"client.zip","w",zipfile.ZIP_DEFLATED) as w:
     paths = set(z.namelist())
+    # 旧包只用于补齐静态资源，新增的业务模块必须自动随包发布。
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "-z", "steps", "client/app", "client/web"], cwd=ROOT
+    ).decode("utf8").split("\0")
+    paths.update(n for n in tracked if n.endswith((".py", ".html", ".js", ".css"))
+                 and not any(part.startswith("test") for part in Path(n).parts)
+                 and not n.endswith(("/dsh_worker_server.py", "/asr_gateway.py", "/filetrans_api.py", "/dsh_gateway.py")))
     paths.update({
         "steps/02_asr/asr_api.py",
+        "steps/02_asr/filetrans.py",
         "steps/06b_content_review/review_policy.py",
         "steps/06_dsh_writer/remote_dsh_client.py",
         "steps/06_dsh_writer/dsh_writer.py",

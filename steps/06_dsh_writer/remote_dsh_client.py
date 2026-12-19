@@ -48,6 +48,8 @@ def pack_lecture_inputs(lecture_dir: Path) -> bytes:
             p = lecture_dir / name
             if p.is_file():
                 zf.write(p, name)
+        references = "\n".join((lecture_dir / n).read_text("utf8").replace("\\\\", "/")
+                               for n in _INPUT_FILES if (lecture_dir / n).is_file())
         for dname in _INPUT_DIRS:
             dp = lecture_dir / dname
             if not dp.is_dir():
@@ -58,6 +60,8 @@ def pack_lecture_inputs(lecture_dir: Path) -> bytes:
                 if fp.suffix.lower() in _SKIP_SUFFIXES:
                     continue
                 rel = fp.relative_to(lecture_dir).as_posix()
+                if rel not in references and fp.name not in references:
+                    continue
                 zf.write(fp, rel)
     return buf.getvalue()
 
@@ -170,6 +174,9 @@ def run_remote_dsh(
     api_prefix, worker_token = _resolve_endpoint(remote_url)
     print(f"  📦 打包第⑥步最小输入（{lecture_dir.name}）…", flush=True)
     payload = pack_lecture_inputs(lecture_dir)
+    if len(payload) > 95 * 1024 * 1024:
+        print("引用素材超过云端 95 MiB 限制，请改用本地写稿", file=sys.stderr)
+        return 1
     mb = len(payload) / (1024 * 1024)
     print(f"  ☁️  提交至云端 DSH 计算节点（{mb:.2f} MB → {api_prefix}/jobs）…", flush=True)
 
@@ -205,7 +212,8 @@ def run_remote_dsh(
     print(f"  ⏳ 云端任务已入队：job_id={job_id}", flush=True)
 
     # 轮询任务状态
-    deadline = t0 + timeout_s + 180
+    deadline = time.monotonic() + 3600  # 排队与生成使用独立时限
+    started = False
     last_report = ""
     consecutive_errors = 0
     final_status: dict[str, Any] = {}
@@ -228,6 +236,9 @@ def run_remote_dsh(
             continue
 
         state = st.get("status", "")
+        if state == "running" and not started:
+            started = True
+            deadline = time.monotonic() + timeout_s + 180
         report = f"status={state}, sections={st.get('sections_done', 0)}, elapsed={st.get('elapsed_s', 0)}s"
         if report != last_report:
             print(f"  [DSH云端] {report}", flush=True)
@@ -240,7 +251,7 @@ def run_remote_dsh(
             print(f"❌ 云端 DSH 生成失败：{st.get('error') or st.get('log_tail')}", file=sys.stderr, flush=True)
             return 1
     else:
-        print(f"❌ 等待云端 DSH 超时（>{timeout_s + 180}s）", file=sys.stderr, flush=True)
+        print(f"❌ 云端 DSH {'生成' if started else '排队'}超时", file=sys.stderr, flush=True)
         return 1
 
     # 下载结果包

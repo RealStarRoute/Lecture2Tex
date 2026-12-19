@@ -6,11 +6,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import cloud_sync, pku_downloader, pku_sync, transcribe, vault
 
 
 class ArchiveTest(unittest.TestCase):
     def setUp(self):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -35,10 +40,10 @@ class ArchiveTest(unittest.TestCase):
             (cloud_sync, "cloud_settings", dict(enabled=True, student=True,
                                                 base_url="https://invalid.test", timeout=5)),
         ):
-            self.enterContext(patch.object(obj, name, return_value=value))
-        self.enterContext(patch.object(cloud_sync, "_http_open"))
-        self.enterContext(patch.object(cloud_sync, "_publish_sources", side_effect=AssertionError("禁止上传 TeX")))
-        self.put = self.enterContext(patch.object(cloud_sync, "_put_pdf_file"))
+            stack.enter_context(patch.object(obj, name, return_value=value))
+        stack.enter_context(patch.object(cloud_sync, "_http_open"))
+        stack.enter_context(patch.object(cloud_sync, "_publish_sources", side_effect=AssertionError("禁止上传 TeX")))
+        self.put = stack.enter_context(patch.object(cloud_sync, "_put_pdf_file"))
 
     def publish(self):
         cloud_sync._atomic_write_json(self.folder / "pku_meta.json", self.match)

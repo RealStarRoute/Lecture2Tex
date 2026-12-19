@@ -18,12 +18,21 @@ class OnDemandTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 od.gpu_profile(text)
 
-    def test_no_gpu_no_download(self):
-        with patch.object(od, "enabled", return_value=True), patch.object(od, "detect", side_effect=RuntimeError), \
-                patch.object(od, "_download") as download:
-            with self.assertRaises(RuntimeError):
-                od.ensure("generate")
-            download.assert_not_called()
+    def test_no_gpu_uses_only_visual_weights(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp, patch.object(od, "ROOT", Path(tmp)), \
+                patch.object(od, "CACHE", Path(tmp)), patch.object(od, "enabled", return_value=True), \
+                patch.object(od, "detect", side_effect=RuntimeError), \
+                patch.object(od, "_install") as install, patch.object(od, "_lock", return_value=MagicMock()), \
+                patch.object(od.subprocess, "run", return_value=MagicMock(returncode=0)):
+            specs = {n: dict(size=1, unpack=1, sha256=n) for n in od.REQUIRED}
+            (Path(tmp)/"assets.json").write_text(json.dumps(specs))
+            (Path(tmp)/"app_version.txt").write_text("test")
+            env = od.ensure("generate")
+            self.assertEqual(env["ASR_BACKEND"], "api")
+            names = [c.args[0] for c in install.call_args_list]
+            self.assertIn("vision", names)
+            self.assertNotIn("models", names)
 
     def test_disabled(self):
         with patch.object(od, "enabled", return_value=False), patch.object(od, "detect") as detect:

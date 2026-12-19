@@ -656,15 +656,14 @@ def main(argv: list[str] | None = None) -> int:
     if env.get("TIER2_SECTION_SUMMARY"):
         tex_args += ["--section-summary", env["TIER2_SECTION_SUMMARY"]]
 
-    writer_backend = (env.get("WRITER_BACKEND") or "dsh").strip().lower()
+    writer_backend = (env.get("WRITER_BACKEND") or "dsh_remote").strip().lower()
     use_dsh_family = writer_backend in ("dsh", "dsh_remote", "dsh_local")
     if not skip(7):
         if use_dsh_family:
-            force_remote = writer_backend == "dsh_remote" or env.get("DSH_FORCE_REMOTE") == "1"
-            has_local_dsh = bool(shutil.which("dsh") or shutil.which("dsh.cmd"))
-            use_remote = force_remote or (writer_backend == "dsh" and not has_local_dsh)
+            force_remote = writer_backend == "dsh_remote" or (writer_backend == "dsh" and env.get("DSH_FORCE_REMOTE") == "1")
+            use_remote = force_remote
             if use_remote:
-                say("6/7 DSH 云端 Agent 讲义生成（自动断点续写，跳过 06b）")
+                say("6/7 DSH 云端 Agent 讲义生成（自动断点续写，完成后独立审校）")
                 dsh_log = logs / "dsh_writer.log"
                 remote_args = [
                     py, "-u", str(STEPS / "06_dsh_writer" / "remote_dsh_client.py"),
@@ -681,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
                 _print_tail(dsh_log, 6)
             else:
-                say("6/7 DSH 原生 Agent 讲义生成（自动断点续写，跳过 06b）")
+                say("6/7 DSH 原生 Agent 讲义生成（自动断点续写，完成后独立审校）")
                 dsh_log = logs / "dsh_writer.log"
                 dsh_args = [
                     py, "-u", str(STEPS / "06_dsh_writer" / "dsh_writer.py"),
@@ -761,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             print("标红失败，已停止编译，请重新校验", file=sys.stderr)
             return 1
         print("  内容校验状态：annotated（用户选择保留标红疑点）", flush=True)
-    elif not use_dsh_family and not skip(9):
+    elif not skip(9):
         review_state = "failed"
         if not (v / "notes.tex").is_file():
             if not skip(7):
@@ -811,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
                     _print_tail(patch_log, 8)
                     _, p_word = review_query("--status-word")
                     p_word = p_word or "missing"
-                    if p_rc == 0:
+                    if p_rc == 0 and p_word == "pass":
                         review_state = "patched"
                     elif p_rc in (1, 3):
                         review_state = "errors_after_patch"
@@ -821,8 +820,6 @@ def main(argv: list[str] | None = None) -> int:
                         review_state = "unverified_after_patch"
                     elif p_rc in (2, 4):
                         review_state = "patch_failed"
-                    elif p_word == "pass":
-                        review_state = "patched"
                     elif p_word == "errors":
                         review_state = "errors_after_patch"
                     elif p_word in ("unavailable", "not_reviewed", "partial"):
@@ -843,6 +840,9 @@ def main(argv: list[str] | None = None) -> int:
                                cwd=str(ROOT), env=stage_env(), creationflags=_creationflags(env))
         elif review_state in ("errors", "errors_after_patch", "patch_refused", "errors_no_rewrite"):
             print("内容校验暂停：仍有共识问题，保留旧 PDF。请重试或手动选择标红编译。", file=sys.stderr)
+            return 1
+        elif review_state in ("unavailable", "unverified") and env.get("L2T_GATEWAY_URL") and env.get("CONTENT_REVIEW", "1") != "0":
+            print("内容校验未完成，保留旧 PDF，请稍后重试", file=sys.stderr, flush=True)
             return 1
         elif review_state in ("patch_failed", "failed", "unverified_after_patch"):
             if review_state != "failed" or env.get("CONTENT_REVIEW", "1") != "0":

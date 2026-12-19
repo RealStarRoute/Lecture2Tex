@@ -27,6 +27,58 @@ import proofgrader_lite as PGL  # noqa: E402
 
 os.environ.setdefault("LECTURE_USAGE_SKIP_SQLITE", "1")
 
+
+class DraftTest(unittest.TestCase):
+    def test_only_verified_draft_replaces_original(self):
+        from unittest.mock import patch
+        for case in ("pass", "errors", "partial", "edited"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                notes, out = Path(root)/"notes.tex", Path(root)/"review.json"
+                notes.write_bytes(b"old")
+                initial = dict(notes=dict(sha256=CR._sha256(notes)), status="errors",
+                               review_status="ok", pending=[], confirmed_errors=[dict(tex_line=1, reason="bad")])
+                out.write_text(json.dumps(initial), encoding="utf8")
+
+                def rounds(args, **kw):
+                    draft = kw["notes_path"]
+                    self.assertTrue(kw["private_draft"])
+                    self.assertNotEqual(draft, notes)
+                    draft.write_bytes(b"verified")
+                    if case == "edited":
+                        notes.write_bytes(b"manual")
+                    report = dict(initial, status="pass", confirmed_errors=[],
+                                  notes=dict(sha256=CR._sha256(draft)),
+                                  coverage=dict(review=dict(status="partial" if case == "partial" else "ok")))
+                    kw["out_path"].write_text(json.dumps(report), encoding="utf8")
+                    return int(case == "errors")
+
+                write = CR._write_report
+                with patch.dict(os.environ, L2T_GATEWAY_URL="example"), patch.object(
+                        CR, "_repair_rounds", rounds), patch.object(
+                        CR, "_write_report", lambda doc, p: write(doc, p, markdown=False)):
+                    rc = CR._auto_repair(None, notes_path=notes, out_path=out,
+                                         notes_sha=CR._sha256(notes), fuse_found=False)
+                self.assertEqual(rc == 0, case == "pass")
+                self.assertEqual(notes.read_bytes(), {"pass": b"verified", "edited": b"manual"}.get(case, b"old"))
+                self.assertEqual(bool(CR._load_report(out)["confirmed_errors"]), case != "pass")
+                self.assertFalse(list(Path(root).glob(".review-*")))
+
+
+class SplitFocusTest(unittest.TestCase):
+    def test_recovered_and_incomplete_children(self):
+        left = dict(enabled=True, status="ok", candidates=2, promoted=1, refused=1)
+        right = dict(enabled=True, status="ok", candidates=1, promoted=0, refused=1)
+        cfg = dict(mode="model", runs=2, workflow="decompose-then-judge")
+        for failed in (False, True):
+            focus = CR._merge_split_focus([left, dict(right, status="failed", failure_kind="format")
+                                           if failed else right])
+            self.assertEqual(focus["candidates"], 3)
+            block = dict(status="ok", n_valid=2, focus=focus)
+            status, _ = CR._review_status(cfg, [block], [block], 1, [])
+            self.assertEqual(status == "ok", not failed)
+            self.assertEqual(CR._focus_coverage([block])["failed_blocks"], int(failed))
+
+
 # 一份「看起来正常、实际有一处变形错误」的讲义
 NOTES = r"""\documentclass{ctexart}
 \usepackage{amsmath}

@@ -3,10 +3,10 @@
 
 流程：
 1. 音频解码为 16 kHz 单声道 float32（优先 PyAV，缺失时自动回退本地 ffmpeg）。
-2. 复用内置离线 Silero VAD 切分语音段，合并为 ≤ 25s 的音频分片（自动跳过静音）。
+2. 复用内置离线 Silero VAD 切分语音段，合并为 ≤ 12s 的音频分片（自动跳过静音）。
 3. 并发调用云端 ASR 接口（默认走托管网关 `https://10.129.246.27/api/asr/v1/chat/completions`，
    复用 `gateway_access` 的 `X-L2T-Session` 与 `l2t-edge.pem`；也支持 `ASR_API_BASE_URL` + `ASR_API_KEY` 直连）。
-4. 按中英文句末标点切分句子并按字数比例插值句级时间戳，输出与 `asr_qwen.py` 完全同构的
+4. 按中英文句末标点切分句子并结合语音能量与停顿估算句界，输出与 `asr_qwen.py` 完全同构的
    `asr.json` 与 `.srt`，下游 ③/⑤/⑥/⑦ 零改动无缝衔接。
 """
 from __future__ import annotations
@@ -49,8 +49,8 @@ from asr_audio import (  # noqa: E402
 sanitize_no_proxy()
 
 SR = 16000
-CHUNK_MAX_S = 25.0
-MERGE_GAP_S = 1.0
+CHUNK_MAX_S = 12.0
+MERGE_GAP_S = 0.15
 VAD_PAD_MS = 300
 CONTEXT_MAX_CHARS = 1500
 DEFAULT_API_MODEL = "qwen3-asr-flash"
@@ -104,6 +104,7 @@ def build_speech_chunks(audio: np.ndarray) -> list[tuple[int, int]]:
     try:
         opts = VadOptions(
             threshold=0.45,
+            max_speech_duration_s=CHUNK_MAX_S,
             min_speech_duration_ms=250,
             min_silence_duration_ms=400,
             speech_pad_ms=VAD_PAD_MS,
@@ -116,7 +117,7 @@ def build_speech_chunks(audio: np.ndarray) -> list[tuple[int, int]]:
     gap_samp = int(MERGE_GAP_S * SR)
 
     if not spans:
-        # 无语音或缺少 onnxruntime 时按固定 25s 滑窗兜底
+        # 无语音或缺少 onnxruntime 时按固定 12s 滑窗兜底
         return [(i, min(n, i + max_samp)) for i in range(0, n, max_samp)]
 
     chunks: list[tuple[int, int]] = []
@@ -244,12 +245,26 @@ def _call_asr_chunk(
                 req = urllib.request.Request(url, data=raw, method="POST", headers=headers)
                 with gateway_access.open_request(req, timeout=60) as resp:
                     doc = json.loads(resp.read().decode("utf-8"))
+            usage = doc.get("usage") or {}
+            if isinstance(usage, dict):
+                from client.app import usage as meter
+                record = dict(base_url=url, model=model, usage=usage, stage="2/7 云端语音转写",
+                              job=os.getenv("LECTURE_API_JOB", ""), created_at=time.time())
+                if os.getenv("LECTURE_API_USAGE_LOG"):
+                    with open(os.environ["LECTURE_API_USAGE_LOG"], "a", encoding="utf8") as log:
+                        log.write(json.dumps(record) + "\n")
+                elif os.getenv("LECTURE_USAGE_SKIP_SQLITE") != "1":
+                    meter.record(**record)
             choices = doc.get("choices") or []
+            if not choices or choices[0].get("finish_reason") in ("length", "content_filter"):
+                raise ValueError("云端未返回完整转写")
             msg = (choices[0].get("message") or {}) if choices else {}
             content = msg.get("content") or ""
             if isinstance(content, list):
                 content = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
-            return str(content).strip(), dict(doc.get("usage") or {})
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("云端转写为空")
+            return content.strip(), usage
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:260]
             last_err = RuntimeError(f"HTTP {exc.code}: {detail}")
@@ -283,18 +298,45 @@ def _split_sentences(text: str) -> list[str]:
     return out
 
 
-def _chunk_to_segments(text: str, t_start: float, t_end: float) -> list[Segment]:
+def _chunk_to_segments(text: str, t_start: float, t_end: float,
+                       samples: np.ndarray | None = None) -> list[Segment]:
     sents = _split_sentences(text)
     if not sents:
         return []
     dur = max(0.05, t_end - t_start)
     weights = [max(1, len(re.sub(r"\s+", "", s))) for s in sents]
     total_w = float(sum(weights))
+    # 以 20ms 窗口估计有效发声时间。多句时优先落在相邻短停顿，不能当作模型强制对齐。
+    frame = SR // 50
+    active = None
+    if samples is not None and len(sents) > 1 and len(samples) >= 10 * frame:
+        frames = samples[:len(samples)//frame*frame].reshape(-1, frame)
+        rms = np.sqrt(np.mean(np.square(frames), axis=1))
+        audible = rms > max(0.001, np.percentile(rms, 90) * 0.08)
+        if audible.sum() >= len(sents) * 3:
+            active = np.flatnonzero(audible)
+    consumed = 0
     segs: list[Segment] = []
     cursor = t_start
     for idx, (s, w) in enumerate(zip(sents, weights)):
-        seg_end = t_end if idx == len(sents) - 1 else round(cursor + dur * (w / total_w), 3)
-        segs.append(Segment(start=round(cursor, 3), end=round(max(cursor + 0.05, seg_end), 3), text=s))
+        consumed += w
+        seg_end = t_end
+        if idx + 1 < len(sents):
+            fraction = consumed / total_w
+            offset = dur * fraction
+            if active is not None:
+                i = min(len(active)-1, int(len(active)*fraction))
+                offset = active[i] / 50
+                gaps = np.flatnonzero(np.diff(active) >= 6)
+                if len(gaps):
+                    k = min(gaps, key=lambda j: abs(j-i))
+                    single_pause = len(sents) == 2 and len(gaps) == 1 and active[k+1]-active[k] >= 16
+                    if single_pause or abs(k-i) <= min(30, len(active)*0.12):
+                        offset = (active[k]+active[k+1]+1)/100
+            reserve = min(0.05, dur / (2*len(sents)))
+            seg_end = round(max(cursor+reserve, min(t_end-reserve*(len(sents)-idx-1),
+                                                    t_start+offset)), 3)
+        segs.append(Segment(start=round(cursor, 3), end=round(seg_end, 3), text=s))
         cursor = seg_end
     return segs
 
@@ -330,40 +372,66 @@ def transcribe_file(
     workers: int = 4,
 ) -> Transcript:
     t0 = time.monotonic()
-    url, model, api_key = _resolve_asr_endpoint()
-    mode_tag = "直连" if api_key else "托管网关"
-    print(f"[Cloud-ASR] 解码音频：{media_path.name}（模式={mode_tag}，模型={model}）", flush=True)
+    if os.environ.get("ASR_MODE", "filetrans" if os.environ.get("L2T_GATEWAY_URL") and not os.environ.get("ASR_API_KEY") else "chunk") == "filetrans":
+        from filetrans import recognize, gateway
+        print("Filetrans · 正在提取音轨并请求句级时间戳", flush=True)
+        duration = len(decode_audio_16k(media_path)) / SR
+        mp3 = subprocess.check_output([_find_ffmpeg(), "-loglevel", "error", "-i", str(media_path),
+                                       "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", "-f", "mp3", "-"])
+        result = recognize(mp3, gateway)
+        segments = []
+        for row in result["sentences"]:
+            start, end = row["begin_time"]/1000, row["end_time"]/1000
+            if start == end and row["text"].strip(" 。！？,.!?") in ("", "嗯", "啊", "呃"):
+                continue
+            if not (0 <= start < end <= duration+1) or (segments and start < segments[-1].start):
+                raise ValueError("Filetrans 时间戳异常")
+            if row["text"].strip():
+                segments.append(Segment(start=start, end=end, text=row["text"].strip()))
+        if json_out and segments:
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            json_out.with_suffix(".filetrans.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")
+        print("Filetrans", result["usage"], flush=True)
+    else:
+        url, model, api_key = _resolve_asr_endpoint()
+        mode_tag = "直连" if api_key else "托管网关"
+        print(f"[Cloud-ASR] 解码音频：{media_path.name}（模式={mode_tag}，模型={model}）", flush=True)
 
-    audio = decode_audio_16k(media_path)
-    duration = len(audio) / float(SR)
-    chunks = build_speech_chunks(audio)
-    spans = [{"start": s, "end": e} for s, e in chunks]
-    audio, gain_db = _normalize_loudness(audio, speech_spans=spans)
-    print(f"[Cloud-ASR] 时长 {duration:.1f}s，VAD 切分 {len(chunks)} 段（增益 {gain_db:+.1f} dB），并发 {workers}", flush=True)
+        audio = decode_audio_16k(media_path)
+        duration = len(audio) / float(SR)
+        chunks = build_speech_chunks(audio)
+        spans = [{"start": s, "end": e} for s, e in chunks]
+        audio, gain_db = _normalize_loudness(audio, speech_spans=spans)
+        print(f"[Cloud-ASR] 时长 {duration:.1f}s，VAD 切分 {len(chunks)} 段（增益 {gain_db:+.1f} dB），并发 {workers}", flush=True)
 
-    ctx_text = _load_context(ocr_path, hotwords_file, context)
-    results: dict[int, tuple[float, float, str]] = {}
-    done_cnt = 0
+        ctx_text = _load_context(ocr_path, hotwords_file, context)
+        results: dict[int, tuple[float, float, str]] = {}
+        done_cnt = 0
 
-    def _run_one(idx: int, s: int, e: int) -> tuple[int, float, float, str]:
-        wav = _float_to_wav_bytes(audio[s:e])
-        txt, _ = _call_asr_chunk(wav, url=url, model=model, api_key=api_key, context=ctx_text)
-        return idx, s / float(SR), e / float(SR), txt
+        def _run_one(idx: int, s: int, e: int) -> tuple[int, float, float, str]:
+            wav = _float_to_wav_bytes(audio[s:e])
+            txt, _ = _call_asr_chunk(wav, url=url, model=model, api_key=api_key, context=ctx_text)
+            if not txt.strip():
+                raise ValueError(f"语音片段 {idx+1} 无转写结果")
+            return idx, s / float(SR), e / float(SR), txt
 
-    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-        futs = [pool.submit(_run_one, idx, s, e) for idx, (s, e) in enumerate(chunks)]
-        for fut in as_completed(futs):
-            idx, ts, te, txt = fut.result()
-            results[idx] = (ts, te, txt)
-            done_cnt += 1
-            if done_cnt == len(chunks) or done_cnt % max(1, min(10, len(chunks))) == 0:
-                print(f"[Cloud-ASR] {done_cnt}/{len(chunks)} 段完成（耗时 {time.monotonic() - t0:.1f}s）", flush=True)
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            futs = [pool.submit(_run_one, idx, s, e) for idx, (s, e) in enumerate(chunks)]
+            for fut in as_completed(futs):
+                idx, ts, te, txt = fut.result()
+                results[idx] = (ts, te, txt)
+                done_cnt += 1
+                if done_cnt == len(chunks) or done_cnt % max(1, min(10, len(chunks))) == 0:
+                    print(f"[Cloud-ASR] {done_cnt}/{len(chunks)} 段完成（耗时 {time.monotonic() - t0:.1f}s）", flush=True)
 
-    segments: list[Segment] = []
-    for idx in range(len(chunks)):
-        ts, te, txt = results[idx]
-        segments.extend(_chunk_to_segments(txt, ts, te))
+        segments: list[Segment] = []
+        for idx in range(len(chunks)):
+            ts, te, txt = results[idx]
+            first, last = chunks[idx]
+            segments.extend(_chunk_to_segments(txt, ts, te, audio[first:last]))
 
+    if not segments:
+        raise RuntimeError("没有识别出语音，未写入转写缓存")
     lang_out = "zh" if language in ("", "auto", "Chinese", "zh-cn") else language
     tr = Transcript(
         text="\n".join(s.text for s in segments),

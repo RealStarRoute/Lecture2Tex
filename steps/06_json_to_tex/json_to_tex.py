@@ -2529,6 +2529,9 @@ def main(argv=None) -> int:
     for seg in segs:
         seg["_with_section_summary"] = _should_generate_summary(seg, _section_summary_mode)
 
+    system += ("\n提交前逐式代入例题数值和特殊情形，核对定义、自由度计数、量纲、归一化、积分区间及上下标。"
+               "确保通式和紧随的例子给出相同结果。区分变量、分布密度与累计量，明确式中常量的适用范围。"
+               "不要把相邻但独立的话题写成因果推论。保留授课顺序、原始例子和所有必要推导。")
     if args.show_prompt:
         seg = segs[0]
         print("─" * 70)

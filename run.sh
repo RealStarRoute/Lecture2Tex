@@ -598,10 +598,17 @@ fi
 [[ "${TIER2_COURSE_LEDGER:-}" == "0" ]] && TEX_ARGS+=(--no-course-ledger)
 [[ "${TIER2_COURSE_LEDGER:-}" == "1" ]] && TEX_ARGS+=(--course-ledger)
 [[ -n "${TIER2_SECTION_SUMMARY:-}" ]] && TEX_ARGS+=(--section-summary "$TIER2_SECTION_SUMMARY")
-WRITER_BACKEND="${WRITER_BACKEND:-dsh}"
+WRITER_BACKEND="${WRITER_BACKEND:-dsh_remote}"
 if ! skip 7; then
-  if [[ "$WRITER_BACKEND" == "dsh" ]]; then
-    say "6/7 DSH 原生 Agent 讲义生成（自动断点续写，跳过 06b）"
+  if [[ "$WRITER_BACKEND" == "dsh_remote" || ( "$WRITER_BACKEND" == "dsh" && "${DSH_FORCE_REMOTE:-0}" == 1 ) ]]; then
+    say "6/7 DSH 云端 Agent 讲义生成（完成后独立审校）"
+    "$PY" -u "$S/06_dsh_writer/remote_dsh_client.py" "$V" --out "$V/notes.tex" \
+      --mark-mode "${MARK_MODE:-copy}" --timeout "${DSH_TIMEOUT:-1800}" > "$V/logs/dsh_writer.log" 2>&1 || {
+        tail -n 12 "$V/logs/dsh_writer.log" >&2
+        exit 1
+      }
+  elif [[ "$WRITER_BACKEND" == "dsh" || "$WRITER_BACKEND" == "dsh_local" ]]; then
+    say "6/7 DSH 原生 Agent 讲义生成（自动断点续写，完成后独立审校）"
     DSH_ARGS=(--out "$V/notes.tex" --pdf-dir "$V/build" --mark-mode "${MARK_MODE:-copy}" --timeout "${DSH_TIMEOUT:-1800}")
     [[ -n "${TIER2_API:-}" ]] && DSH_ARGS+=(--api "$TIER2_API")
     [[ -n "${TIER2_MODEL:-}" ]] && DSH_ARGS+=(--model "$TIER2_MODEL")
@@ -724,7 +731,7 @@ if [[ "${L2T_IGNORE_REVIEW:-0}" == "1" ]]; then
   "$PY" -u "$S/06b_content_review/annotate_tex.py" "$V" --out "$TEX_TO_COMPILE" --state manual || exit 1
   [[ -f "$TEX_TO_COMPILE" ]] || exit 1
   echo "  内容校验状态：annotated（用户选择保留标红疑点）"
-elif [[ "$WRITER_BACKEND" != "dsh" ]] && ! skip 9; then
+elif ! skip 9; then
   if [[ ! -f "$V/notes.tex" ]]; then
     if ! skip 7; then
       echo "  ⚠️ 没有 notes.tex（⑥ 被跳过？）：校验无输入，已跳过" >&2
@@ -802,13 +809,13 @@ elif [[ "$WRITER_BACKEND" != "dsh" ]] && ! skip 9; then
         case "$REVIEW_RC:$REVIEW_WORD" in
           0:partial|0:unavailable|0:not_reviewed)
                             REVIEW_STATE="unverified_after_patch";;
-          0:*)              REVIEW_STATE="patched";;
+          0:pass)           REVIEW_STATE="patched";;
+          0:*)              REVIEW_STATE="patch_failed";;
           1:*|3:*)          REVIEW_STATE="errors_after_patch";;
           5:*)              REVIEW_STATE="patch_refused";;
           6:*)              REVIEW_STATE="unverified_after_patch";;
           4:*|2:*)          REVIEW_STATE="patch_failed";;
           *:errors)         REVIEW_STATE="errors_after_patch";;
-          *:pass)           REVIEW_STATE="patched";;
           *:unavailable|*:not_reviewed|*:partial)
                             REVIEW_STATE="unverified_after_patch";;
           *)                REVIEW_STATE="patch_failed";;
@@ -859,6 +866,10 @@ elif [[ "$WRITER_BACKEND" != "dsh" ]] && ! skip 9; then
       [[ "${CONTENT_REVIEW:-1}" == "0" ]] || { echo "评审端点不可用，保留旧 PDF" >&2; exit 1; }
       ;;
     unverified)
+      if [[ -n "${L2T_GATEWAY_URL:-}" && "${CONTENT_REVIEW:-1}" != "0" ]]; then
+        echo "内容校验未完成，保留旧 PDF，请稍后重试" >&2
+        exit 1
+      fi
       # 首次评审未完成（离线/端点不可用）：报告存在且如实标注，按既有「宽松」
       # 约定不阻断编译，但状态绝不是 pass —— 下次续跑不会拿它当「已检查」跳过。
       echo "  ⚠️ 本次未完成模型评审：报告已注明未覆盖，继续编译但不视为已检查" >&2

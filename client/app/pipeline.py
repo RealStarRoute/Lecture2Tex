@@ -579,6 +579,13 @@ def reuse_skip(work: Path, media: Path | str | None = None,
                 params: dict | None = None) -> str | None:
     """按阶段清单决定 SKIP；没有可信清单时只允许「TeX 已存在 → 只编译」。"""
     from .vault import writing_failed
+    if (work/"asr.json").is_file():
+        try:
+            transcript = json.loads((work/"asr.json").read_text("utf8"))
+            if isinstance(transcript, dict) and transcript.get("segments") == []:
+                return None
+        except (ValueError, OSError):
+            return None
     failed = writing_failed(work)
     path = work / MANIFEST_NAME
     if path.is_file():
@@ -685,7 +692,12 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
             continue
         ts = item.get("created_at")
         if ts is None:
-            ts = item.get("time")
+            ts = item.get("time", item.get("ts"))
+        if item.get("source") == "dsh_remote" and not isinstance(item.get("usage"), dict):
+            item["usage"] = dict(prompt_tokens=item.get("prompt_tokens"),
+                                 completion_tokens=item.get("completion_tokens"),
+                                 prompt_cache_hit_tokens=item.get("cached_tokens"),
+                                 estimated_cost_cny=item.get("cost_cny"), call_count=item.get("calls"))
         usagemod.record(
             base_url=str(item.get("base_url") or ""),
             model=str(item.get("model") or ""),

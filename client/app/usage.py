@@ -205,6 +205,14 @@ def connect() -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=15000")
     conn.executescript(_SCHEMA)
+    def has_count():
+        return any(r[1] == "call_count" for r in conn.execute("PRAGMA main.table_info(api_usage)"))
+    if not has_count():
+        try:
+            conn.execute("ALTER TABLE api_usage ADD COLUMN call_count INTEGER NOT NULL DEFAULT 1")
+        except sqlite3.OperationalError:
+            if not has_count():
+                raise
     return conn
 
 
@@ -404,7 +412,7 @@ def _historical_gateway_costs(conn):
             AND base_url LIKE '%/api/model/v1%' AND (prompt_tokens>0 OR completion_tokens>0)
             AND stage IN ('真题热力图','真题考点统计','考前速查卡','纯语音总结'))) AND status='ok' AND (prompt_tokens>0 OR completion_tokens>0) AS legacy
             FROM main.api_usage)
-        SELECT id, created_at, base_url, model, tier, job, stage, prompt_tokens, completion_tokens,
+        SELECT id, created_at, base_url, model, tier, job, stage, prompt_tokens, completion_tokens, call_count,
             cached_tokens, latency_ms, status, http_status, error,
             CASE WHEN legacy THEN 'gateway_estimate' ELSE price_source END AS price_source,
             CASE WHEN legacy THEN lecture_estimate(prompt_tokens,completion_tokens,cached_tokens,created_at)
@@ -545,6 +553,7 @@ def record(
         prompt_tok, comp_tok, cached_tok = tokens_of(usage)
         cost_cny = None
 
+    count = usage.get("call_count") if isinstance(usage, dict) else None
     row = {
         "created_at": ts,
         "base_url": str(base_url or "").strip()[:240],
@@ -561,14 +570,15 @@ def record(
         "status": status,
         "http_status": int(http_status) if http_status is not None else None,
         "error": str(error or "")[:300],
+        "call_count": count if isinstance(count, int) and 1 <= count <= 1000000 else 1,
     }
     try:
         with _db() as conn:
             conn.execute(
                 "INSERT INTO api_usage (created_at, base_url, model, tier, price_source, job, stage,"
-                " prompt_tokens, completion_tokens, cached_tokens, cost_cny, latency_ms, status, http_status, error)"
+                " prompt_tokens, completion_tokens, cached_tokens, cost_cny, latency_ms, status, http_status, error, call_count)"
                 " VALUES (:created_at, :base_url, :model, :tier, :price_source, :job, :stage,"
-                " :prompt_tokens, :completion_tokens, :cached_tokens, :cost_cny, :latency_ms, :status, :http_status, :error)",
+                " :prompt_tokens, :completion_tokens, :cached_tokens, :cost_cny, :latency_ms, :status, :http_status, :error, :call_count)",
                 row,
             )
     except Exception:
@@ -618,8 +628,8 @@ def _empty_bucket(key: str, label: str, extra: dict | None = None) -> dict[str, 
 
 
 def _add_bucket(bucket: dict[str, Any], row: sqlite3.Row) -> None:
-    bucket["requests"] += 1
-    bucket["unpriced_ok"] += int(row["cost_cny"] is None)
+    bucket["requests"] += row["call_count"]
+    bucket["unpriced_ok"] += row["call_count"] if row["cost_cny"] is None else 0
     bucket["prompt_tokens"] += int(row["prompt_tokens"] or 0)
     bucket["completion_tokens"] += int(row["completion_tokens"] or 0)
     bucket["cached_tokens"] += int(row["cached_tokens"] or 0)
@@ -636,9 +646,9 @@ def _period_totals(conn: sqlite3.Connection, now_ts: float | None = None) -> dic
 
     def _agg(since_ts: float | None, label: str) -> dict[str, Any]:
         cols = (
-            "SELECT COUNT(*) AS requests,"
-            f" SUM(CASE WHEN {_BILLABLE_PRED} AND cost_cny IS NULL THEN 1 ELSE 0 END) AS unpriced_ok,"
-            " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
+            "SELECT COALESCE(SUM(call_count), 0) AS requests,"
+            f" SUM(CASE WHEN {_BILLABLE_PRED} AND cost_cny IS NULL THEN call_count ELSE 0 END) AS unpriced_ok,"
+            " SUM(CASE WHEN status='ok' THEN call_count ELSE 0 END) AS ok,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,"
@@ -802,10 +812,10 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
     try:
         _historical_gateway_costs(conn)
         t = conn.execute(
-            "SELECT COUNT(*) AS requests,"
-            " SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok,"
-            " SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS errors,"
-            f" SUM(CASE WHEN {_BILLABLE_PRED} AND cost_cny IS NULL THEN 1 ELSE 0 END) AS unpriced_ok,"
+            "SELECT COALESCE(SUM(call_count), 0) AS requests,"
+            " SUM(CASE WHEN status='ok' THEN call_count ELSE 0 END) AS ok,"
+            " SUM(CASE WHEN status='error' THEN call_count ELSE 0 END) AS errors,"
+            f" SUM(CASE WHEN {_BILLABLE_PRED} AND cost_cny IS NULL THEN call_count ELSE 0 END) AS unpriced_ok,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,"
             f" COALESCE(SUM(CASE WHEN {_BILLABLE_PRED} THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,"
@@ -831,7 +841,7 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
         weeks_map: dict[str, dict[str, Any]] = {}
         months_map: dict[str, dict[str, Any]] = {}
         for r in conn.execute(
-            f"SELECT created_at, prompt_tokens, completion_tokens, cached_tokens, cost_cny FROM api_usage{ok_scope} ORDER BY created_at",
+            f"SELECT created_at, call_count, prompt_tokens, completion_tokens, cached_tokens, cost_cny FROM api_usage{ok_scope} ORDER BY created_at",
             args,
         ):
             dt = _bj_dt(r["created_at"])
@@ -861,11 +871,11 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
         # 各阶段费用
         stages: dict[str, dict[str, Any]] = {}
         for r in conn.execute(
-            "SELECT stage, COUNT(*) AS requests,"
+            "SELECT stage, COALESCE(SUM(call_count), 0) AS requests,"
             " COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,"
             " COALESCE(SUM(completion_tokens),0) AS completion_tokens,"
             " COALESCE(SUM(cached_tokens),0) AS cached_tokens,"
-            " SUM(cost_cny IS NULL) AS unpriced_ok, COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny"
+            " SUM(CASE WHEN cost_cny IS NULL THEN call_count ELSE 0 END) AS unpriced_ok, COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny"
             f" FROM api_usage{ok_scope} GROUP BY stage",
             args,
         ):
@@ -889,11 +899,11 @@ def overview(days: Any = None, limit: int = 50, *, now_ts: float | None = None) 
         # 各视频费用
         videos: list[dict[str, Any]] = []
         for r in conn.execute(
-            "SELECT job, COUNT(*) AS requests,"
+            "SELECT job, COALESCE(SUM(call_count), 0) AS requests,"
             " COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,"
             " COALESCE(SUM(completion_tokens),0) AS completion_tokens,"
             " COALESCE(SUM(cached_tokens),0) AS cached_tokens,"
-            " SUM(cost_cny IS NULL) AS unpriced_ok, COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny,"
+            " SUM(CASE WHEN cost_cny IS NULL THEN call_count ELSE 0 END) AS unpriced_ok, COALESCE(SUM(COALESCE(cost_cny, 0)),0) AS cost_cny,"
             " COUNT(DISTINCT stage) AS stage_count,"
             " MIN(created_at) AS first_at, MAX(created_at) AS last_at"
             f" FROM api_usage{ok_scope} GROUP BY job ORDER BY last_at DESC LIMIT 300",
