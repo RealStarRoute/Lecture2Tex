@@ -65,6 +65,42 @@ class CloudAsrTest(unittest.TestCase):
             self.assertEqual(api.transcribe_file(Path("test.mp4")).text, "云端。")
             cloud.assert_called_once()
 
+    def test_sense_terms(self):
+        import mac_sense
+        self.assertFalse(mac_sense.usable_text("。！"))
+        text = "".join(chr(0x4e00+i) for i in range(40))
+        ocr = {"lines": [{"text": text}]*4}
+        self.assertTrue(mac_sense.weak_vocabulary(ocr, "无关"))
+        self.assertFalse(mac_sense.weak_vocabulary(ocr, text*2))
+        self.assertFalse(mac_sense.weak_vocabulary({"lines": []}, ""))
+
+    def test_sense_watermark_and_short_terms(self):
+        import mac_sense as ms
+        notice = "课堂教学视频受知识产权保护,未经北京大学授权,不得翻录转载,违者追究法律责任"
+        self.assertFalse(ms.weak_vocabulary({"lines": [{"text": notice}]*6}, ""))
+        self.assertTrue(ms.weak_vocabulary({"lines": [{"text": notice+"熵"}]*6}, "混合商"*14))
+        self.assertEqual(ms.correct("卡洛循环的等商过程与热熔胶"), "卡诺循环的等熵过程与热熔胶")
+
+    def test_sense_term_alignment_requires_board_evidence_and_preserves_times(self):
+        import json
+        import mac_sense as ms
+        ocr = {"lines": [{"text": "热力学 熵变 熵增 二阶导数"}]*6}
+        text = "热温商、商品、信息商、商变、二阶倒数。"
+        tr = dict(text=text, asr={"model":"sensevoice-small-int8"},
+                  segments=[dict(start=5.,end=8.5,text=text)])
+        self.assertEqual(ms.align_terms({"lines":[]},tr),0)
+        self.assertEqual(ms.align_terms(ocr,tr),1)
+        self.assertEqual(ms.align_terms(ocr,tr),0)
+        self.assertEqual(tr["text"], "热温商、商品、信息商、熵变、二阶导数。")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"asr.json"
+            sub = Path(folder)/"lecture.srt"
+            ms.save_aligned(tr,path,sub)
+            self.assertEqual(json.loads(path.read_text("utf8")),tr)
+            self.assertIn("00:00:05,000 --> 00:00:08,500\n"+tr["text"],sub.read_text("utf8"))
+        self.assertTrue(ms.weak_vocabulary(ocr, "熵"*36+"商"*81))
+        self.assertFalse(ms.weak_vocabulary(ocr, "热温商"*20+"熵变"*2))
+
     def test_sense_boundaries(self):
         import mac_sense
         from types import SimpleNamespace

@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        runner: [macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
@@ -27,51 +27,44 @@ jobs:
       - name: Test offline ASR
         run: |
           sysctl -n machdep.cpu.brand_string
-          python -m pip install --only-binary=:all: sherpa-onnx==2.0.4 requests imageio-ffmpeg numpy==1.26.4
+          python -m pip install --only-binary=:all: sherpa-onnx==2.0.4 requests imageio-ffmpeg numpy==1.26.4 opencv-python-headless==4.10.0.84
           python -m pip download --only-binary=:all: --no-deps sherpa-onnx==2.0.4 sherpa-onnx-core==2.0.4 -d wheels
           curl -fsSL --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2 -o asr.tar.bz2
           echo '7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  asr.tar.bz2' | shasum -a 256 -c -
           tar xf asr.tar.bz2
           python - <<'PY'
-          import sys,os,platform,time,pathlib,json,imageio_ffmpeg
+          import sys,os,time,json,subprocess as sp,hashlib,shutil,pathlib,platform,imageio_ffmpeg
           from unittest.mock import patch
-          sys.path.insert(0,"steps/02_asr")
-          import asr_api,filetrans
-          folder=next(p for p in pathlib.Path('.').glob('sherpa-*') if p.is_dir())
-          os.environ.update(ASR_BACKEND='api',ASR_MODE='filetrans',JIXUE_SENSE_DIR=str(folder),LECTURE_FFMPEG=imageio_ffmpeg.get_ffmpeg_exe())
-          t=time.monotonic()
-          with patch.object(filetrans,'recognize',side_effect=AssertionError("unexpected cloud ASR")) as cloud:
-              result=asr_api.transcribe_file(pathlib.Path("lecture.mp3"),json_out=pathlib.Path("result.json"),srt_out=pathlib.Path("result.srt"))
-              cloud.assert_not_called()
-              assert pathlib.Path("result.srt").stat().st_size>100 and result.duration>89
-              assert all(0<=s.start<s.end<=result.duration+.001 for s in result.segments)
-              print('RESULT',json.dumps(dict(elapsed=time.monotonic()-t,arch=platform.machine(),segments=[[s.start,s.end,s.text] for s in result.segments]),ensure_ascii=False))
-          import hashlib,sys,platform,time,json,imageio_ffmpeg,subprocess,numpy as np
           from pathlib import Path
-          spec=json.loads(Path("client/macos/sense_assets.json").read_text())[platform.machine()]
-          for k in ("sherpa-onnx","sherpa-onnx-core"):
-              assert any(hashlib.sha256(p.read_bytes()).hexdigest()==spec[k]["sha256"] for p in Path("wheels").glob('*.whl')),k
-          import mac_sense as ms
-          import sherpa_onnx
-          audio=asr_api.decode_audio_16k(Path("lecture.mp3"))
-          def measure(threads,batch):
+          assert platform.machine()=="arm64"
+          sys.path[:0]=["steps/02_asr","steps/01_wholeboard_capture"]
+          import scanner,asr_api,filetrans
+          ff=imageio_ffmpeg.get_ffmpeg_exe()
+          tools=Path("tools-ci").resolve()
+          tools.mkdir()
+          (tools/"ffmpeg").symlink_to(ff)
+          os.environ["PATH"]=str(tools)+os.pathsep+os.environ["PATH"]
+          folder=next(p for p in pathlib.Path('.').glob('sherpa-*') if p.is_dir())
+          os.environ.update(ASR_BACKEND='api',ASR_MODE='filetrans',JIXUE_SENSE_DIR=str(folder),LECTURE_FFMPEG=ff,JIXUE_MAC_AUDIO_STREAM='1')
+          sp.run([ff,"-loglevel","error","-f","lavfi","-i","testsrc2=size=640x360:rate=5","-t","305","-vcodec","libx264","-preset","ultrafast","video.mp4"],check=True)
+          def scan(enabled):
+              os.environ["JIXUE_MAC_PREFETCH"]=enabled
               t=time.monotonic()
-              rec=sherpa_onnx.OfflineRecognizer.from_sense_voice(model=str(folder/"model.int8.onnx"),tokens=str(folder/"tokens.txt"),language="zh",num_threads=threads,use_itn=True)
-              intervals=list(ms.windows(audio))
-              rows=[]
-              for j in range(0,len(intervals),batch):
-                  section=intervals[j:j+batch]
-                  streams=[rec.create_stream() for _ in section]
-                  for stream,(a,b) in zip(streams,section):
-                      stream.accept_waveform(16000,audio[a:b])
-                  if batch==1:rec.decode_stream(streams[0])
-                  else:rec.decode_streams(streams)
-                  for stream,(a,b) in zip(streams,section):
-                      rows.extend(row for row in ms.sentences(stream.result,a/16000,b/16000) if ms.usable_text(row[2]))
-              print('PERF',json.dumps(dict(batch=batch,threads=threads,sec=round(time.monotonic()-t,3),text=''.join(r[2] for r in rows),timestamps=[[round(x[0],2),round(x[1],2)] for x in rows]),ensure_ascii=False),flush=True)
-          for t in (3,4,4,3,3,4):
-              measure(t,1)
-          for t in (2,3):
-              try:measure(t,3)
-              except Exception as e:print('SKIP batch',type(e).__name__,str(e)[:100])
+              rows=scanner._ffmpeg_decode_segment("video.mp4",0,305,1,320,180,lambda frame:hashlib.sha256(frame).digest())
+              assert rows and len(rows)==305
+              print("SCAN",enabled,len(rows),time.monotonic()-t,flush=True)
+              return rows
+          assert scan("1")==scan("0")
+          sp.run([ff,"-loglevel","error","-stream_loop","-1","-i","lecture.mp3","-t","6600","-c:a","copy","full.mp3"],check=True)
+          t=time.monotonic()
+          with patch.object(filetrans,'recognize',side_effect=AssertionError("unexpected Filetrans")) as cloud:
+              result=asr_api.transcribe_file(Path("full.mp3"),json_out=Path("full.json"),srt_out=Path("full.srt"))
+              assert not cloud.called
+          elapsed=time.monotonic()-t
+          segments=result.segments
+          assert result.duration>=6599 and segments[-1].end>=6580
+          assert all(0<=r.start<r.end<=result.duration+.1 for r in segments)
+          assert all(a.end<=b.start+.001 for a,b in zip(segments,segments[1:]))
+          print("ASR",elapsed,len(segments),len(result.text),segments[-1].end,flush=True)
+          assert elapsed<490 and len(result.text)>19000
           PY

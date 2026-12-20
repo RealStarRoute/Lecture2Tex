@@ -22,6 +22,36 @@ def edge_track(n, lines, H=240, val=60):
     return e
 
 
+class MacDecodeTest(unittest.TestCase):
+    def test_speed_and_exact_frames_required(self):
+        import scanner
+        import subprocess
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-t", "900", "-i", "file", "-"]
+        for data, elapsed, use in [(b"a"*8, .1, True), (b"a"*8, 1.1, False),
+                                  (b"b"*8, .1, False), (b"a"*7, .1, False)]:
+            with patch("subprocess.run", side_effect=[Mock(stdout=data),Mock(stdout=b"a"*8)]) as run, \
+                    patch("time.monotonic", side_effect=[0, elapsed, 2, 3]):
+                selected = scanner._faster_mac_decoder(cmd, 1, 1.)
+                self.assertEqual("videotoolbox" in selected, use)
+                self.assertIn("900", selected)
+                self.assertIn("8.0", run.call_args_list[0].args[0])
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 6)):
+            self.assertIs(scanner._faster_mac_decoder(cmd, 1, 1.), cmd)
+
+
+class DistinctSlidesTest(unittest.TestCase):
+    def test_same_pixels_require_identical_capture_and_intervals(self):
+        from render import distinct_slides
+        base = dict(mode="ppt", t_start=1, t_done=10, t_picked=9,
+                    time_spans=[[1, 10]], rect=[0, 0, 640, 480])
+        rows = [base, dict(base, stem="duplicate"), dict(base, t_picked=8),
+                dict(base, time_spans=[[1, 3], [8, 10]]), dict(base, mode="classroom"),
+                dict(base, rect=None), dict(base, stem="changed")]
+        kept, imgs = distinct_slides(rows, [b"a"] * 6 + [b"b"])
+        self.assertEqual(kept, [base] + rows[2:])
+        self.assertEqual(imgs, [b"a"] * 5 + [b"b"])
+
+
 class CalibrationTest(unittest.TestCase):
     def test_video_without_boards_produces_empty_manifest(self):
         cap = Mock()

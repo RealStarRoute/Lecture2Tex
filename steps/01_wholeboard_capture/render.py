@@ -646,6 +646,23 @@ def _resolve_render_max_frames() -> int:
     return 24
 
 
+def distinct_slides(rows, buffers):
+    """同一视频帧被多条轨迹同时捕获时，只保留一份。返讲、不同时间窗和手写板不合并。"""
+    unique_rows, unique_buffers = [], []
+    seen = set()
+    for row, buf in zip(rows, buffers, strict=True):
+        if (row.get("mode") == "ppt" and row.get("time_spans")
+                and row.get("rect") and row.get("t_picked") is not None):
+            key = (row["t_picked"], row.get("t_start"), row.get("t_done"),
+                   tuple(row["rect"]), tuple(map(tuple, row["time_spans"])), buf)
+            if key in seen:
+                continue
+            seen.add(key)
+        unique_rows.append(row)
+        unique_buffers.append(buf)
+    return unique_rows, unique_buffers
+
+
 def _encode_png_fast(img: np.ndarray) -> bytes:
     ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
     if not ok:
@@ -874,6 +891,10 @@ def deliver(
             merged = sorted(list(zip(rows, kept_bufs)) + extras, key=lambda pair: pair[0]["t_done"])
             rows, kept_bufs = map(list, zip(*merged))
             print(f"[同屏] 新增 {len(extras)} 个板书局部或课件页面", flush=True)
+    before = len(rows)
+    rows, kept_bufs = distinct_slides(rows, kept_bufs)
+    if len(rows) < before:
+        print(f"[课件] 合并 {before - len(rows)} 份同帧同时段的重复截图", flush=True)
     (out / "boards").mkdir(exist_ok=True)
     for old in (out / "boards").glob("*.png"):
         old.unlink()
