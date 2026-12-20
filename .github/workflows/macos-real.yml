@@ -1,0 +1,112 @@
+name: 记学 macOS 真实课程单次验收
+on:
+  push:
+    branches: [ci/real-macos-f5ea5560835285]
+    paths: [client/macos/live.json]
+
+permissions: {}
+
+jobs:
+  mac:
+    name: 真实制稿 / ${{ matrix.arch }}
+    if: github.run_attempt == 1 && github.repository == 'RealStarRoute/Lecture2Tex'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 46
+    permissions:
+      contents: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            tool: arm64
+            sha: 9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3
+          - arch: x86_64
+            runner: macos-15-intel
+            tool: amd64
+            sha: f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97
+    env:
+      ARCH: ${{ matrix.arch }}
+      LANG: en_US.UTF-8
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: 校验原生环境并下载原包和授权片段
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          test "$(uname -m)" = "$ARCH"
+          sw_vers
+          uname -m
+          for file in live.json ci_real.py ci_link.py; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/client/macos/$file?ref=$GITHUB_SHA" > "$file"
+          done
+          for obj in video "$ARCH"; do
+            id=$(jq -er --arg a "$obj" '.[$a].id | numbers' live.json)
+            sha=$(jq -er --arg a "$obj" '.[$a].sha256 | select(test("^[0-9a-f]{64}$"))' live.json)
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$obj"
+            printf '%s  %s\n' "$sha" "$obj" | shasum -a 256 -c -
+            echo "$obj SHA-256 $sha"
+          done
+          mv video 'Linear Search.mp4'
+
+      - name: 解压并检查原包签名
+        run: |
+          ditto -x -k "$ARCH" "$RUNNER_TEMP/Mac Test"
+          app="$RUNNER_TEMP/Mac Test/记学.app"
+          lipo "$app/Contents/MacOS/Jixue" -verify_arch "$ARCH"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          echo "APP=$app" >> "$GITHUB_ENV"
+          echo "RES=$app/Contents/Resources" >> "$GITHUB_ENV"
+
+      - name: 校验一次性连接工具
+        env:
+          TOOL: ${{ matrix.tool }}
+          DIGEST: ${{ matrix.sha }}
+        run: |
+          curl -fsSL --retry 2 "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-darwin-$TOOL.tgz" -o cf.tgz
+          printf '%s  cf.tgz\n' "$DIGEST" | shasum -a 256 -c -
+          tar -xzf cf.tgz
+          test -x ./cloudflared
+          ./cloudflared --version
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, zipfile
+          data = json.load(open("live.json"))
+          for name, meta in data["tools"].items():
+              if "cffi-" in name and os.environ["ARCH"] not in name:
+                  continue
+              subprocess.run(["curl", "-fsSL", "--retry", "2", meta["url"], "-o", name], check=True)
+              if hashlib.sha256(open(name,"rb").read()).hexdigest() != meta["sha256"]:
+                  raise SystemExit("依赖摘要不符")
+              with zipfile.ZipFile(name) as whl:
+                  whl.extractall("dependencies")
+          PY
+          "$RES/tools/bin/ffprobe" -v error -show_entries format=duration:stream=codec_name,width,height -of compact "Linear Search.mp4"
+
+      - name: 通过本次任务专用的临时连接运行客户端完整制稿
+        timeout-minutes: 38
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export SSL_CERT_FILE="$RES/python/lib/python3.11/site-packages/certifi/cacert.pem"
+          export PYTHONPATH="$PWD/dependencies"
+          "$RES/python/bin/python3.11" -B -u ci_link.py "$RES" "$PWD/Linear Search.mp4" "$RUNNER_TEMP/result"
+          codesign --verify --deep --strict "$APP"
+          jq -e --arg a "$ARCH" --arg v "$(jq -r .video.sha256 live.json)" \
+            '.arch==$a and .video_sha256==$v and .pdf_check and .review_passed and .boards>0 and .pages>0' "$RUNNER_TEMP/result/report.json"
+          jq . "$RUNNER_TEMP/result/report.json"
+          jq -r .license live.json > "$RUNNER_TEMP/result/来源与许可.txt"
+
+      - name: 只保存讲义、指标和署名信息
+        uses: actions/upload-artifact@v6
+        with:
+          name: real-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/result/notes.pdf
+            ${{ runner.temp }}/result/report.json
+            ${{ runner.temp }}/result/来源与许可.txt
+          if-no-files-found: error
+          retention-days: 1
