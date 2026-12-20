@@ -1,4 +1,5 @@
 """在原生 macOS 验证校内镜像缓存的离线安装、热更新和 Metal/CPU 推理。"""
+import json
 import requests
 import os
 from pathlib import Path
@@ -32,13 +33,14 @@ def test_update(root, tmp):
     with patch.object(mac_update, "_read", side_effect=[raw, blob + b"x", raw, blob, raw, raw, raw]):
         assert start() == base
         selected = start()
-        assert selected == home / str(bundled)
+        assert selected == home / str(json.loads(raw)["version"])
         assert start() == base
         (home / "state.json").write_text("{}")
         assert start() == selected
         mac_update.confirm(selected)
         assert start() == selected
     print("更新验签、拒绝损坏包、失败回滚、成功保留通过", flush=True)
+    return selected
 
 
 def test_vision():
@@ -76,7 +78,35 @@ def test_install(root, tmp):
     with patch.object(requests.Session, "get",
                       side_effect=AssertionError("不应访问公网")):
         env = online.ensure("generate", print, None)
-        assert online.ensure("generate", print, None) == env
+        engine = Path(env["JIXUE_ENGINE"])
+        modules = [engine / "steps" / name for name in ("figure_schema.py", "config_center.py")]
+        for module in modules:
+            assert module.read_bytes() == (root / "steps" / module.name).read_bytes()
+            module.unlink()
+        with patch.object(online, "_install", side_effect=AssertionError("不应重装已有组件")):
+            assert online.ensure("generate", print, None) == env
+    subprocess.run([sys.executable, "-B", "-c", """
+from pathlib import Path
+import sys, tempfile
+sys.path.insert(0, "steps/06_dsh_writer")
+import numeric_evidence, remote_dsh_client
+import cv2, numpy as np
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    media = work / "lecture.avi"
+    writer = cv2.VideoWriter(str(media), cv2.VideoWriter_fourcc(*"MJPG"), 5, (320, 240))
+    assert writer.isOpened()
+    writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+    writer.release()
+    (work / "fuse.json").write_text('{"pages":[]}')
+    numeric_evidence.prepare(work, media)
+    assert (work / "chapter_request.json").is_file()
+    assert remote_dsh_client.pack_lecture_inputs(work)
+    import figure_schema, config_center
+    for module in (figure_schema, config_center):
+        assert Path(module.__file__).resolve().parent == Path.cwd() / "steps"
+print("DSH preparation and cache repair passed")
+"""], cwd=engine, env={**os.environ, **env}, check=True)
     subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--vision"],
                    env={**os.environ, **env}, cwd=env["JIXUE_ENGINE"], check=True)
 
@@ -89,5 +119,6 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             os.environ.update(HOME=directory, CFFIXED_USER_HOME=directory)
-            test_update(resources, path)
-            test_install(resources, path)
+            active = test_update(resources, path)
+            assert (active / "online.json").read_bytes() == (resources / "online.json").read_bytes()
+            test_install(active, path)

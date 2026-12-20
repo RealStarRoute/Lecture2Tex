@@ -29,6 +29,7 @@ VISION = {
 }
 PRIVATE = re.compile(rb"10\.129\.80\.196|sk-[\w-]{24,}|l2t_a_[\w-]{16,}|BEGIN .*PRIVATE KEY-----")
 FILES = {
+    "steps/figure_schema.py", "steps/config_center.py",
     "gateway_access.py", "pipeline_dag.py", "run_pipeline.py", "lecture2tex.json",
     "client/server.py", "client/worker.py", "client/launch_client.py", "client/app/l2t-edge.pem",
     "eval/filter_screen_boards.py", "eval/quality_scorecard.py", "eval/cost_report.py",

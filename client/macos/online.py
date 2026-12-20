@@ -229,6 +229,22 @@ def _ready(dest):
         return False
 
 
+def _sync_engine_modules(engine):
+    # 从签名更新包修补已有引擎，保留 online.json 的版本键和大组件缓存。
+    steps = engine / "steps"
+    if engine.is_symlink() or steps.is_symlink():
+        raise RuntimeError("制稿脚本目录异常，请检查组件目录。")
+    for name in ("figure_schema.py", "config_center.py"):
+        data = (ROOT / "steps" / name).read_bytes()
+        target = steps / name
+        if not target.is_symlink() and target.is_file() and target.read_bytes() == data:
+            continue
+        with tempfile.TemporaryDirectory(dir=steps) as tmp:
+            staged = Path(tmp) / name
+            staged.write_bytes(data)
+            os.replace(staged, target)
+
+
 def ensure(name, log, cancel):
     version, spec = _manifest()
     home = Path(os.environ["JIXUE_CONFIG_DIR"]) / "组件" / version
@@ -245,6 +261,8 @@ def ensure(name, log, cancel):
                 log(f"准备{TITLES[group]}（{i}/{len(todo)}）")
                 _install(group, home / group, cache, spec, log, cancel)
             log("组件已准备好，继续当前任务。")
+        if "engine" in GROUPS[name]:
+            _sync_engine_modules(home / "engine")
     return {"JIXUE_ENGINE": str(home / "engine"),
             "PYTHONPATH": os.pathsep.join(str(home / group / "site")
                                          for group in GROUPS[name] if group in ("core", "vision"))}

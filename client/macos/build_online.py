@@ -49,7 +49,8 @@ def build(base, dest, version, key, openssl):
                     asset["url"] = PREFIX + asset["sha256"]
                 if not asset["url"].startswith("/jixue-assets/v1/"):
                     raise ValueError("组件必须由入口机托管")
-    for rel in ("client/launch_client.py", "client/server.py", "client/app/ondemand.py",
+    for rel in ("steps/figure_schema.py", "steps/config_center.py",
+                "client/launch_client.py", "client/server.py", "client/app/ondemand.py",
                 "client/app/pipeline.py", "client/app/transcribe.py", "client/macos/desktop.py",
                 "client/macos/mac_update.py", "client/macos/main.py", "client/macos/update.pem",
                 "client/macos/portal.js", "client/macos/online.py", "client/macos/fetch_asset.py"):

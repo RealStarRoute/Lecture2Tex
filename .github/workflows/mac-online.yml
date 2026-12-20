@@ -1,8 +1,8 @@
-name: Mac online beta
+name: Mac schema 20003
 on:
   workflow_dispatch:
   push:
-    branches: [ci/mac-online-020-20001]
+    branches: [fix/mac-schema-20003]
 permissions: {}
 jobs:
   test:
@@ -32,7 +32,6 @@ jobs:
           lipo "$app/Contents/MacOS/Jixue" -verify_arch arm64 x86_64
           codesign --force --sign - --timestamp=none "$app"
           codesign --verify --deep --strict "$app"
-          ditto -c -k --keepParent "$app" Jixue.zip
           swift -e 'import Metal; print("Metal:",MTLCreateSystemDefaultDevice()?.name ?? "unavailable")'
       - name: Test bundled interpreter and resources
         run: |
@@ -59,7 +58,7 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$1" > "$2.zip"
             echo "$3  $2.zip" | shasum -a 256 -c -
           }
-          download 910612753 update-test 3169b30a62de15ec6cbb1ef2117632f1a05eb450948830e4650124723cede9a9
+          download 911442170 update-test 92012e5a334c3cba3c46819bfd3c20a35cfcb2daa8a417f53597def9ecdf326c
           unzip -q update-test.zip
           download 910608673 common bdc1bc9934d84c193c381ceae5c390dd072dc491f5136a7c470e762aed58ffd7
           if [ "$(uname -m)" = arm64 ]; then
@@ -71,8 +70,3 @@ jobs:
         run: |
           记学.app/Contents/Resources/python/bin/python3.11 -B -u ci_online.py "$PWD/记学.app/Contents/Resources"
           codesign --verify --deep --strict 记学.app
-      - uses: actions/upload-artifact@v6
-        with:
-          name: Mac-beta-${{ matrix.arch }}
-          path: Jixue.zip
-          retention-days: 3
