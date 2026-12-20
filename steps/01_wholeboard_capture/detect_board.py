@@ -244,6 +244,14 @@ class BoardDetector:
         else:
             self.model = YOLOE(str(weights))  # 让 ultralytics 自己下载
 
+        # 文本编码和其他步骤继续使用 CPU。仅自动选择板书检测的 Metal 后端。
+        import platform
+        self._mps = False
+        if (device is None and platform.system() == "Darwin" and platform.machine() == "arm64"
+                and os.environ.get("JIXUE_MAC_MPS") == "auto"):
+            import torch
+            self._mps = torch.backends.mps.is_available()
+            self._weights = str(w)
         if os.environ.get("L2T_CPU_ONLY") == "1":
             device = "cpu"
         if device:
@@ -262,6 +270,28 @@ class BoardDetector:
         self.model.set_classes(self.classes)
 
     # ------------------------------------------------------------ 检测
+
+    def _predict(self, *args, **kwargs):
+        if not self._mps:
+            return self.model.predict(*args, **kwargs)
+        try:
+            results = self.model.predict(*args, device="mps", half=False, **kwargs)
+            if self.model.predictor.device.type != "mps":
+                raise RuntimeError("未使用 Metal")
+            # 及时转回 CPU，避免跨批次持有 Metal 缓冲区。
+            cpu = [r.cpu() for r in results]
+            if not getattr(self, "_announced", False):
+                print("[板书] Apple GPU · MPS FP32", flush=True)
+                self._announced = True
+            return cpu
+        except (RuntimeError, NotImplementedError, TypeError, ValueError, AssertionError) as exc:
+            from ultralytics import YOLOE
+            print(f"[板书] MPS 不可用（{type(exc).__name__}），以 CPU 重试同批帧", flush=True)
+            self._mps = False
+            self.model = YOLOE(self._weights)
+            self.model.to("cpu")
+            self.model.set_classes(self.classes)
+            return self.model.predict(*args, device="cpu", **kwargs)
 
     def _result_to_boards(self, r, *, compute_occlusion: bool = True) -> list[Board]:
         if r.boxes is None or len(r.boxes) == 0:
@@ -290,7 +320,7 @@ class BoardDetector:
 
     def detect(self, image: str | Path | np.ndarray, *, compute_occlusion: bool = True) -> list[Board]:
         """检测一帧，返回所有目标（按面积从大到小）。"""
-        results = self.model.predict(
+        results = self._predict(
             image, conf=self.conf, imgsz=self.imgsz, verbose=self.verbose)
         if not results:
             return []
@@ -310,7 +340,7 @@ class BoardDetector:
         out: list[list[Board]] = []
         for start in range(0, len(images), bs):
             chunk = images[start:start + bs]
-            results = self.model.predict(
+            results = self._predict(
                 chunk,
                 conf=self.conf,
                 imgsz=self.imgsz,
@@ -344,7 +374,7 @@ class BoardDetector:
 
         for start in range(0, len(images), bs):
             chunk = list(images[start:start + bs])
-            results = self.model.predict(
+            results = self._predict(
                 chunk, conf=self.conf, imgsz=self.imgsz, verbose=self.verbose
             )
             for img, r in zip(chunk, results):

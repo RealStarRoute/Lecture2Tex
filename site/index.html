@@ -254,7 +254,7 @@ footer {
 </header>
 
 <section class="hero">
-  <div class="pill"><span class="dot"></span><span id="heroVer">最新版本 v2026.12.18.2 · 校园网直连</span></div>
+  <div class="pill"><span class="dot"></span><span id="heroVer">Windows v2026.12.18.2 · 校园网直连</span></div>
   <h1>把两小时的<span>北大课堂实录</span>，<br />变成一本可点击回看的学术讲义</h1>
   <p class="sub">
     内置增强版北大教学网，一键同步课程实录，自动整理板书、公式、课堂插图与语音讲解，
@@ -262,13 +262,17 @@ footer {
   </p>
   <div class="hero-cta">
     <a href="/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg">
-      ⬇ 下载 Windows 客户端（记学.exe · 40.4 MB）
+      ⬇ Windows · EXE（79.4 MB）
     </a>
+    <a href="/site/Jixue-macOS-0.2.0.zip" class="btn btn-primary btn-lg" download>⬇ macOS · ZIP（85.1 MB）</a>
+  </div>
+  <div class="hero-cta" style="margin-top:12px">
     <a href="#demo" class="btn btn-outline btn-lg">▶ 在线体验客户端 Demo</a>
     <a href="/site/demo-lecture.pdf" target="_blank" class="btn btn-outline btn-lg">📄 预览 23 页真实讲义</a>
   </div>
   <div class="meta-row">
     <span>✓ Windows 10/11 免安装单文件</span>
+    <span>✓ macOS 14+ · Apple 芯片和 Intel</span>
     <span>✓ 轻薄本 / 无独显自动云端加速</span>
     <span>✓ 讲义与视频逐句联动回看</span>
     <span>✓ 启动自动更新</span>
@@ -492,8 +496,8 @@ footer {
       <p>内置增强版教学网：课程按专业/通识/思政自动分类、隐藏冗长课号、折叠空白栏目、一键直达回放。</p>
     </div>
     <div class="feat">
-      <h3>🔄 单文件免安装 + 自动更新</h3>
-      <p>只需下载单个 40 MB 的 记学.exe；后续新功能与修复在启动时自动增量更新，无需重复重装。</p>
+      <h3>🔄 启动自动更新</h3>
+      <p>Windows 双击运行，Mac 解压后拖入「应用程序」。首次生成时按需下载组件，后续启动自动检查更新。</p>
     </div>
   </div>
 </section>
@@ -501,30 +505,37 @@ footer {
 <section class="section" id="download">
   <div class="dl-card">
     <div>
-      <div class="pill" style="margin-bottom:12px">Windows 10 / 11 (64-bit) · 校园网直连</div>
+      <div class="pill" style="margin-bottom:12px">Windows 10 / 11 (64-bit) · macOS 14+ · 校园网直连</div>
       <h2 style="margin:0 0 10px;font-size:28px">立即下载最新版《记学》</h2>
       <p id="releaseNotes" style="margin:0 0 18px;color:var(--muted);font-size:14.5px">
         新增无独立显卡轻薄本自动云端加速支持，优化讲义排版质量与客户端稳定性。
       </p>
       <div style="display:flex;flex-wrap:wrap;gap:12px">
         <a href="/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg">
-          ⬇ 下载 记学.exe（40.4 MB）
+          ⬇ Windows · EXE（79.4 MB）
         </a>
+        <a href="/site/Jixue-macOS-0.2.0.zip" class="btn btn-primary btn-lg" download>⬇ macOS · ZIP（85.1 MB）</a>
         <a href="/site/demo-lecture.pdf" target="_blank" class="btn btn-outline btn-lg">
           📄 下载 23 页样例讲义
         </a>
       </div>
       <ol class="steps-ol">
-        <li>下载 <code>记学.exe</code> 到任意文件夹，双击运行（首次使用自动准备运行环境，无需配置 Python）。</li>
-        <li>若 Windows SmartScreen 弹出提示，点击「更多信息 → 仍要运行」即可。</li>
-        <li>已安装过旧版的同学<strong>无需重新下载</strong>，直接打开旧版《记学》即可自动更新至最新版。</li>
+        <li><strong>Windows</strong>　下载记学.exe，双击运行。已有客户端可直接启动更新。</li>
+        <li><strong>Mac</strong>　在 Mac 上解压 ZIP，将「记学.app」拖入「应用程序」。0.1.0 用户请先退出旧版并手动替换一次。</li>
+        <li>Mac 内测包暂未通过 Apple 公证。若系统拦截，请先核对文件来源和下方校验码，再查看<a href="https://support.apple.com/zh-cn/102445" target="_blank" rel="noopener">苹果的安全打开说明</a>。</li>
+        <li>首次生成时请保持校园网连接，客户端会自动准备组件，无需手动安装 Python。</li>
       </ol>
     </div>
     <div class="dl-meta">
-      <div><strong>当前最新版本：</strong><span id="metaVer">v2026.12.18.2</span></div>
-      <div style="margin-top:6px"><strong>安装包体积：</strong><span>40.4 MB（增量热更新约 4.4 MB）</span></div>
-      <div style="margin-top:6px"><strong>更新校验码（SHA-256）：</strong>
+      <div><strong>Windows 版本　</strong><span id="metaVer">v2026.12.18.2</span></div>
+      <div style="margin-top:6px"><strong>Windows 安装包　</strong><span>79.4 MB</span></div>
+      <div style="margin-top:6px"><strong>Windows 热更新 SHA-256</strong>
         <code id="metaSha">正在校验最新版本信息…</code>
+      </div>
+      <div style="margin-top:14px"><strong>macOS 0.2.0 内测版</strong> · 85.1 MB</div>
+      <div style="margin-top:6px">Apple 芯片与 Intel 通用 · macOS 14 或更高版本</div>
+      <div style="margin-top:6px"><strong>Mac ZIP SHA-256</strong>
+        <code>2e54d864eae5aa4b1d764260e22a625edb42764bd96f93e552a983c9c5e13367</code>
       </div>
       <div style="margin-top:10px"><strong>服务状态：</strong><span style="color:var(--ok);font-weight:600">● 校园网服务在线</span></div>
     </div>
@@ -608,7 +619,7 @@ fetch('/api/v1/client/latest', { cache: 'no-store' })
   .then(r => r.ok ? r.json() : null)
   .then(rel => {
     if (!rel || !rel.version) return;
-    document.getElementById('heroVer').textContent = '最新版本 v' + rel.version + ' · 校园网直连';
+    document.getElementById('heroVer').textContent = 'Windows v' + rel.version + ' · 校园网直连';
     document.getElementById('metaVer').textContent = 'v' + rel.version;
     if (rel.sha256) document.getElementById('metaSha').textContent = rel.sha256;
     if (rel.notes) document.getElementById('releaseNotes').textContent = rel.notes;

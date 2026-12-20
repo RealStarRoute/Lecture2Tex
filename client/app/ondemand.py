@@ -1,4 +1,4 @@
-"""Windows 单文件版。启动和能力探测不触发下载，执行任务时按需准备。"""
+"""学生版按需安装。启动和能力探测不触发下载，执行任务时按需准备。"""
 from __future__ import annotations
 
 import contextlib
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -30,6 +31,10 @@ REQUIRED = {
     "runtime": ["python/python.exe", "python/Lib/site-packages/torch", "python/Lib/site-packages/qwen_asr"],
     "models": ["hf/hub", "yoloe-26s-seg.pt", "mobileclip2_b.ts", "models/diagram_cls_v2.pt"],
 }
+
+
+def mac_enabled():
+    return sys.platform == "darwin" and (ROOT / "online.json").is_file()
 
 
 def enabled():
@@ -305,6 +310,9 @@ def _optional_board_cpu(specs, log, cancel):
 
 
 def ensure(name, log=lambda s: None, cancel=None):
+    if mac_enabled():
+        from macos import online
+        return online.ensure(name, log, cancel)
     if not enabled():
         return {}
     full = name == "generate"

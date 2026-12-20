@@ -23,7 +23,7 @@ from pathlib import Path
 from app import config as cfgmod
 from app import jobs as jobsmod
 from app import auth
-from app import pipeline
+from app import pipeline, ondemand
 from app import upload as uploadmod
 from app import store as storemod
 from app import readonly as readonlymod
@@ -53,7 +53,7 @@ def api_system(cfg: dict) -> dict:
         if not dsh_available:
             notes_api_source = None
         asr_cloud = True
-        asr_available = dsh_available and transcribemod.ASR_API_SCRIPT.is_file()
+        asr_available = dsh_available and (ondemand.mac_enabled() or transcribemod.ASR_API_SCRIPT.is_file())
         asr_model = "Filetrans（云端）"
     else:
         try:
@@ -75,6 +75,7 @@ def api_system(cfg: dict) -> dict:
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
         "notes_api_only": macos,
+        "mac_on_demand": ondemand.mac_enabled(),
         "writer_backend": writer_backend,
         "dsh_available": dsh_available,
         "content_review_enabled": True,
