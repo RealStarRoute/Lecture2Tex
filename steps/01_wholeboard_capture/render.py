@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import gc
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 import sys
@@ -259,14 +261,15 @@ def pick_views(page: dict, sc: dict) -> list[int]:
         board_area = np.ones((gy1 - gy0, gx1 - gx0), bool)
     board_cells = int(board_area.sum())
 
-    occ_arr = sc["occ"][:, gy0:gy1, gx0:gx1] >= OCC_ON
-    ink_arr = sc["ink"][:, gy0:gy1, gx0:gx1] >= INK_STRONG
+    # 只对候选帧做阈值判断，避免为每页分配两份整节课的布尔数组。
+    occ_arr = sc["occ"][:, gy0:gy1, gx0:gx1]
+    ink_arr = sc["ink"][:, gy0:gy1, gx0:gx1]
 
     def _occ(idx: int) -> np.ndarray:
-        return (cv2.dilate(occ_arr[idx].astype(np.uint8), k3) > 0) & board_area
+        return (cv2.dilate((occ_arr[idx] >= OCC_ON).astype(np.uint8), k3) > 0) & board_area
 
     def _occ_wide(idx: int) -> np.ndarray:
-        return (cv2.dilate(occ_arr[idx].astype(np.uint8), k5) > 0) & board_area
+        return (cv2.dilate((occ_arr[idx] >= OCC_ON).astype(np.uint8), k5) > 0) & board_area
 
     # 1. 在近邻完成态窗口内挑选最干净的底帧（避免拿正在擦板/人挡正中的 i1 当唯一底帧）
     base = i1
@@ -276,7 +279,7 @@ def pick_views(page: dict, sc: dict) -> list[int]:
         near_lo = max(i0, i1 - 25)
         best_idx = i1
         best_occ = occ_i1_cnt
-        ink_i1 = ink_arr[i1]
+        ink_i1 = ink_arr[i1] >= INK_STRONG
         for k in range(i1 - 1, near_lo - 1, -1):
             ok_occ = _occ(k)
             cnt = int(ok_occ.sum())
@@ -287,7 +290,7 @@ def pick_views(page: dict, sc: dict) -> list[int]:
             ref_ink = ink_i1 & vis_both
             ref_n = int(ref_ink.sum())
             if ref_n >= 10:
-                missing = int((ref_ink & ~ink_arr[k]).sum())
+                missing = int((ref_ink & (ink_arr[k] < INK_STRONG)).sum())
                 if missing > max(6, int(0.05 * ref_n)):
                     continue
             best_occ = cnt
@@ -337,7 +340,7 @@ def pick_views(page: dict, sc: dict) -> list[int]:
 
     # 3. 兜底：若本页窗口很短且仍有较多未覆盖板面，从紧邻前后未擦除帧借景补洞
     if int(need.sum()) >= max(8, int(0.02 * board_cells)) and len(views) < MAX_VIEWS:
-        ref_ink_base = ink_arr[base]
+        ref_ink_base = ink_arr[base] >= INK_STRONG
         occ_base = _occ(base)
         v_lo, v_hi = page.get("valid_range") or (0, n_total)
         v_lo = max(0, int(v_lo))
@@ -355,7 +358,7 @@ def pick_views(page: dict, sc: dict) -> list[int]:
             vis_both = board_area & ~occ_base & ~ok_occ
             ref_n = int((ref_ink_base & vis_both).sum())
             if ref_n >= 15:
-                lost = int((ref_ink_base & vis_both & ~ink_arr[k]).sum()) / ref_n
+                lost = int((ref_ink_base & vis_both & (ink_arr[k] < INK_STRONG)).sum()) / ref_n
                 if lost > 0.12:
                     continue
             views.append(k)
@@ -478,6 +481,23 @@ def _warp_shift_mask(mask: np.ndarray, dx: float, dy: float, *, border_val: int 
     return warped > 0
 
 
+def _dilate_crop(mask, kernel, rect):
+    """对 0/1 掩码外扩后裁切；保留裁框外一圈源像素，不截断手臂和阴影。"""
+    x0, y0, x1, y1 = rect
+    ry, rx = kernel.shape[0] // 2, kernel.shape[1] // 2
+    left, top = max(0, x0 - rx), max(0, y0 - ry)
+    src = mask[top:y1 + ry, left:x1 + rx]
+    crop = np.s_[y0 - top:y1 - top, x0 - left:x1 - left]
+    if not cv2.countNonZero(src):
+        return np.zeros_like(src[crop], dtype=bool)
+    if kernel.size < 1024:
+        return cv2.dilate(src, kernel)[crop] > 0
+    # 椭圆核与二值图的相关和为整数，至少命中一个像素即为膨胀。
+    # 大核走 OpenCV 频域卷积，用半整数阈值隔离浮点误差。
+    hits = cv2.filter2D(src, cv2.CV_32F, kernel, borderType=cv2.BORDER_CONSTANT)
+    return hits[crop] > 0.5
+
+
 def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal: dict,
                 person: dict[int, np.ndarray] | None = None,
                 sc: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -514,8 +534,9 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
         per = (person[i].astype(np.uint8) if person is not None and i in person
                else np.zeros((H, W), np.uint8))
         # 在整帧上外扩再裁：人在裁框外、手伸进来以及身体旁边的投射阴影也包进去
-        per = cv2.dilate(per, kpad_per)[y0:y1, x0:x1] > 0
-        occ = (cv2.dilate(occ, kpad)[y0:y1, x0:x1] > 0) | per
+        rect = (x0, y0, x1, y1)
+        per = _dilate_crop(per, kpad_per, rect)
+        occ = _dilate_crop(occ, kpad, rect) | per
         if out is None:
             out, filled = crop.copy(), ~occ
             shifts[i] = (0.0, 0.0, True)
@@ -663,6 +684,26 @@ def _chunk_pages_by_frames(
     return chunks
 
 
+def _frame_batches(video, cal, times, chunks, views, prefetch):
+    """CPU 检测上一批时预读下一批。每次独立打开解码器，保留原始 seek 顺序。"""
+    def read(chunk):
+        ids = sorted({i for k in chunk for i in views[k]})
+        return read_frames(video, cal, times, ids)
+
+    if not prefetch or len(chunks) < 2:
+        for chunk in chunks:
+            yield chunk, read(chunk)
+        return
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(read, chunks[0])
+        for n, chunk in enumerate(chunks):
+            frames = future.result()
+            if n + 1 < len(chunks):
+                future = pool.submit(read, chunks[n + 1])
+            yield chunk, frames
+            del frames
+
+
 def deliver(
     video: str,
     cal: dict,
@@ -705,9 +746,12 @@ def deliver(
     processed = 0
     if progress:
         progress(0, len(pages))
-    for chunk_idxs in chunks:
-        chunk_frame_ids = sorted({i for k in chunk_idxs for i in views[k]})
-        frames = read_frames(video, cal, sc["t"], chunk_frame_ids)
+    # 低内存档、超高清源不多驻留一组全分辨率帧。
+    w, h = cal["size"]
+    parallel = (os.environ.get("L2T_CPU_ONLY") == "1" and (os.cpu_count() or 1) >= 8
+                and max_chunk_frames >= 24 and w * h * max_chunk_frames <= 1920 * 1080 * 24)
+    batches = _frame_batches(video, cal, sc["t"], chunks, views, parallel)
+    for chunk_idxs, frames in batches:
         person: dict[int, np.ndarray] = {}
         if det is not None:
             # 仅对非 PPT 教室页所用帧跑全分辨率人形检测，避免对全部 PPT 页白跑 YOLO
@@ -730,14 +774,11 @@ def deliver(
                                 m |= b.mask
                         person[i] = m
 
-        for k in chunk_idxs:
+        def render_one(k):
             p = pages[k]
-            processed += 1
             v = [i for i in views[k] if i in frames]
             if not v:
-                if progress:
-                    progress(processed, len(pages))
-                continue
+                return None
             if p.get("mode") == "ppt":
                 f = frames[v[0]]
                 H, W = f.shape[:2]
@@ -753,18 +794,26 @@ def deliver(
 
             s_mask = (p.get("grid") if p.get("cause") == "slide" and p.get("grid") is not None
                       else strokes(im, valid))
-            ok_pages.append(p)
-            ok_views.append(v)
-            S.append(s_mask)
-            seen_list.append(float(valid.mean()))
-            img_widths.append(int(im.shape[1]))
-            png_bufs.append(_encode_png_fast(im))
-            del im, valid
+            return p, v, s_mask, float(valid.mean()), int(im.shape[1]), _encode_png_fast(im)
 
-            if progress:
-                progress(processed, len(pages))
+        # 只并行只读的合成和编码，按原页序收集结果，避免改变后续去重的先后关系。
+        with (ThreadPoolExecutor(max_workers=2) if parallel else nullcontext()) as pool:
+            results = pool.map(render_one, chunk_idxs) if pool else map(render_one, chunk_idxs)
+            for result in results:
+                processed += 1
+                if result is not None:
+                    p, v, s_mask, seen, width, png = result
+                    ok_pages.append(p)
+                    ok_views.append(v)
+                    S.append(s_mask)
+                    seen_list.append(seen)
+                    img_widths.append(width)
+                    png_bufs.append(png)
+                if progress:
+                    progress(processed, len(pages))
         del frames, person
-        gc.collect()
+        if not parallel:
+            gc.collect()
 
     pages, views = ok_pages, ok_views
     kept = dedup(pages, [], [], precomputed=(S, seen_list, img_widths))

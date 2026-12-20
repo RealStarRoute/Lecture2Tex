@@ -85,6 +85,8 @@ if (out/"cpu.zip").exists():
         for block in iter(lambda: f.read(4 << 20), b""):
             digest.update(block)
     data["cpu"] = dict(size=cpu.stat().st_size, unpack=unpack, sha256=digest.hexdigest())
+assets = json.loads((HERE / "release_assets.json").read_bytes())
+data["board_cpu_2025_4"] = assets["board_cpu_2025_4"]
 manifest.write_text(json.dumps(data, indent=2), encoding="ascii")
 
 app_version = args.version.strip() or datetime.datetime.now().strftime("%Y.%m.%d.%H%M")

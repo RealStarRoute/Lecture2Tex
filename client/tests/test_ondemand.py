@@ -38,9 +38,24 @@ class OnDemandTest(unittest.TestCase):
             self.assertEqual(env["L2T_CPU_ONLY"], "1")
             names = [c.args[0] for c in install.call_args_list]
             self.assertIn("cpu", names)
+            self.assertIn(od.BOARD_CPU, names)
+            self.assertEqual(env["OPENVINO_TELEMETRY_OPTOUT"], "1")
             self.assertNotIn("runtime", names)
             self.assertIn("vision", names)
             self.assertNotIn("models", names)
+
+    def test_optional_board_cpu_install_can_fall_back_but_respects_cancel(self):
+        specs = {od.BOARD_CPU: dict(size=1, unpack=1, sha256="hash")}
+        log = MagicMock()
+        with patch.object(od, "_ready", return_value=False), \
+                patch.object(od.shutil, "disk_usage", return_value=MagicMock(free=10 << 30)), \
+                patch.object(od, "_install", side_effect=[RuntimeError("offline"), InterruptedError()]) as install:
+            od._optional_board_cpu({}, log, None)
+            install.assert_not_called()
+            od._optional_board_cpu(specs, log, None)
+            self.assertIn("offline", log.call_args.args[0])
+            with self.assertRaises(InterruptedError):
+                od._optional_board_cpu(specs, log, None)
 
     def test_disabled(self):
         with patch.object(od, "enabled", return_value=False), patch.object(od, "detect") as detect:

@@ -37,10 +37,23 @@ python client/windows/build_online.py D:\CS230\Jixue-release D:\CS230\Jixue-onli
 
 HTTPS 入口按 /jixue-assets/v1/ 下的四个准确文件名提供 GET 和 Range 分片下载。runtime.zip 与 models.zip 来自离线包目录，media.zip 与 tex.zip 来自单文件构建目录。上传后核对 assets.json 中的长度与 SHA-256 再发布。入口不需要用户密钥，也不提供目录列表。不要把课程、配置或设备凭证放进此目录。
 
-双击记学.exe，首次展开基础客户端到可用空间较多的本地 NTFS 盘，路径记录在 %LOCALAPPDATA%\Jixue\install-v1.txt。以后仍从同一 EXE 启动。基础阅读无需 CUDA。视频封装和 PDF 排版按需获取独立工具。首次生成或本地转写会检测显卡、显存与驱动，使用同一套 CUDA 12.8 运行库和语音、视觉模型，按显存选择转写批量。没有受支持显卡时跳过大包下载，保留阅读。建议预留至少 26 GB，另需课程视频和产物空间。下载使用入口证书验证和分片续传，重新提交任务可复用下载进度。首次自检日志位于安装目录的 .packages\verify.log。
+双击记学.exe，首次展开基础客户端到可用空间较多的本地 NTFS 盘，路径记录在 %LOCALAPPDATA%\Jixue\install-v1.txt。以后仍从同一 EXE 启动。基础阅读无需 CUDA。视频封装和 PDF 排版按需获取独立工具。首次生成或本地转写会检测显卡、显存与驱动，使用同一套 CUDA 12.8 运行库和语音、视觉模型，按显存选择转写批量。没有受支持显卡时，使用 CPU 运行库、视觉模型分片和云端 Filetrans 转写，整板采集仍在本机执行。建议预留至少 26 GB，另需课程视频和产物空间。下载使用入口证书验证和分片续传，重新提交任务可复用下载进度。首次自检日志位于安装目录的 .packages\verify.log。
 
 ### 学生版存储位置
 
 默认选择可写、空闲空间较大的 NTFS 磁盘。以 D 盘为例，程序目录为 `D:\Jixue\runtime`，视频和云端讲义在 `D:\记学\课程资料`，手动导出的 PDF 在 `D:\记学\导出讲义`。多账户占用时使用数字后缀。
 
 升级前退出旧客户端。首次启动会在原盘迁移安装目录和原有 data，不合并冲突目录。课程和导出目录可从教学网右上角设置中打开、更改或恢复默认。更改后重启生效，原有文件不会自动移动。请使用专用文件夹。
+
+### 无显卡整板采集加速
+
+Windows x64 的 CPU 生成路径按需加载独立组件。学生端只从现有 HTTPS 入口获取组件，使用清单中的长度和 SHA-256 校验。未安装组件、设备不支持或模型转换失败时沿用 PyTorch。只在粗扫阶段使用 OpenVINO CPU FP32，校准和精修仍用原模型。排查兼容性时可设置环境变量 `BOARDSCAN_OPENVINO=0`。
+
+发布前在 Windows 准备与 `build_board_cpu.py` 固定摘要匹配的两个 wheel。组件与讲义和模型分开存放，构建只需执行一次。
+
+```powershell
+python -m pip download --only-binary=:all: --no-deps --platform win_amd64 --python-version 3.11 --dest $wheels openvino==2025.4.0 openvino-telemetry==2026.5.1
+python client/windows/build_board_cpu.py $wheels $out
+```
+
+将生成的 `board_cpu_2025_4.zip` 在入口机配置为 `/jixue-assets/v1/board_cpu_2025_4.zip`，与 cpu.zip 一样支持 HTTPS Range 下载。校验构建输出与 `client/windows/release_assets.json` 一致，再发布学生版。未部署该文件时，新版仍可走原有 CPU 路径。升级组件请使用新名称，保留旧版可用的文件。

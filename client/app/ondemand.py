@@ -17,7 +17,12 @@ from .config import GATEWAY_CERT, STUDENT_GATEWAY
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / ".packages"
 LABELS = {"cpu": "CPU 运行库", "vision": "视觉模型", "media": "视频工具", "tex": "PDF 排版工具", "runtime": "CUDA 运行库", "models": "语音与视觉模型"}
+BOARD_CPU = "board_cpu_2025_4"
+LABELS[BOARD_CPU] = "CPU 板书加速组件"
 REQUIRED = {
+    BOARD_CPU: ["python/Lib/site-packages/openvino/libs/openvino_intel_cpu_plugin.dll",
+                "python/Lib/site-packages/openvino/__init__.py",
+                "python/Lib/site-packages/openvino_telemetry/__init__.py"],
     "cpu": ["python/python.exe", "python/Lib/site-packages/torch", "python/Lib/site-packages/torchvision"],
     "vision": ["yoloe-26s-seg.pt", "mobileclip2_b.ts", "models/diagram_cls_v2.pt", "models/diagram_pages_yolo11s.pt", "models/diagram_ppt_yolo11s.pt", "models/diagram_v7_yolo11s.pt"],
     "media": ["tools/bin/ffmpeg.exe", "tools/bin/ffprobe.exe"],
@@ -127,6 +132,8 @@ def _download(name, spec, log, cancel):
                         raise requests.ConnectionError("分片不完整")
                 failures = 0
             except requests.RequestException as exc:
+                if name == BOARD_CPU and exc.response is not None and exc.response.status_code == 404:
+                    raise RuntimeError("入口暂未提供加速组件") from exc
                 failures += 1
                 if failures > 3:
                     raise RuntimeError("组件下载中断，请检查校园网连接，重试可续传。") from exc
@@ -281,6 +288,22 @@ def _install(name, spec, log, cancel):
     path.unlink()
 
 
+def _optional_board_cpu(specs, log, cancel):
+    spec = specs.get(BOARD_CPU)
+    if not spec or os.environ.get("BOARDSCAN_OPENVINO") == "0":
+        return
+    try:
+        if not _ready(BOARD_CPU, spec):
+            if shutil.disk_usage(ROOT).free < (2 << 30) + spec["size"] + spec["unpack"]:
+                log("磁盘空间不足，沿用原 CPU 板书检测")
+                return
+            _install(BOARD_CPU, spec, log, cancel)
+    except InterruptedError:
+        raise
+    except (RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        log(f"CPU 板书加速组件暂不可用，沿用原模型：{exc}")
+
+
 def ensure(name, log=lambda s: None, cancel=None):
     if not enabled():
         return {}
@@ -332,6 +355,9 @@ def ensure(name, log=lambda s: None, cancel=None):
             for tool in ("media", "tex"):
                 if not _ready(tool, specs[tool]):
                     _install(tool, specs[tool], log, cancel)
+            if env.get("L2T_CPU_ONLY"):
+                _optional_board_cpu(specs, log, cancel)
+                env["OPENVINO_TELEMETRY_OPTOUT"] = "1"
             media = media_bin(specs["media"])
             env.update(LECTURE_FFMPEG=str(media / "ffmpeg.exe"), LECTURE_FFPROBE=str(media / "ffprobe.exe"),
                        PATH=str(media) + os.pathsep + str(ROOT / "tools/bin") + os.pathsep + os.environ.get("PATH", ""))

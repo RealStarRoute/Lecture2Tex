@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ class Feat:
 
     def __init__(self, cal: dict, det=None):
         self.det = det
+        self.accelerator = None
         self._lock = threading.Lock()
         self.ppt_layout = cal.get("ppt_layout")
         W, H = cal["size"]
@@ -26,6 +28,12 @@ class Feat:
         self.hs = int(round(H * self.s))
         self.med = np.array(cal["med"], np.float32)
         self.mad = np.maximum(np.array(cal["mad"], np.float32), [8, 3, 3])
+        # Lab 是三通道 uint8。按原来的浮点严格不等式枚举一次边界，
+        # 后续每帧用 inRange，避免创建整帧浮点差值和布尔中间数组。
+        levels = np.arange(256, dtype=np.int16)[:, None]
+        valid = np.abs(levels - self.med) < self.mad * (3, 3.5, 3.5)
+        self.lab_min = tuple(int(x) for x in valid.argmax(axis=0))
+        self.lab_max = tuple(int(x) for x in np.where(valid.any(axis=0), 255 - valid[::-1].argmax(axis=0), -1))
         pad = 12                                   # 检测器的框常切掉板的上下沿
         self.rois = [[max(0, int(round(r[0] * self.s))), max(0, int(round(r[1] * self.s)) - pad),
                       min(WS, int(round(r[2] * self.s))), min(self.hs, int(round(r[3] * self.s)) + pad)]
@@ -42,10 +50,8 @@ class Feat:
             small = frame
         else:
             small = cv2.resize(frame, (WS, self.hs), interpolation=cv2.INTER_AREA)
-        lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.int16)
-        d = np.abs(lab - self.med)
-        board = ((d[..., 1] < 3.5 * self.mad[1]) & (d[..., 2] < 3.5 * self.mad[2])
-                 & (d[..., 0] < 3 * self.mad[0]))
+        lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)
+        board = cv2.inRange(lab, self.lab_min, self.lab_max) != 0
         g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, self.k_th)
         # 暗笔画 = 底帽：亮底（投影幕/白板）上的深色字。粉笔字是「亮笔画」（tophat），
@@ -118,10 +124,15 @@ class Feat:
         H4, W4 = self.gh * GRID, self.gw * GRID
 
         def pool(m):
-            return m[:H4, :W4].reshape(self.gh, GRID, self.gw, GRID).sum((1, 3)).astype(np.uint8)
+            # 二值输入在 4×4 块的计数为 0..16，乘 16 再面积缩小与整数求和等价。
+            return cv2.resize(m[:H4, :W4].view(np.uint8) * (GRID * GRID),
+                              (self.gw, self.gh), interpolation=cv2.INTER_AREA)
 
         def pool_mean(m):
-            return m[:H4, :W4].reshape(self.gh, GRID, self.gw, GRID).mean((1, 3)).astype(np.uint8)
+            # 用整数和再向下取整，不能直接对灰度做会四舍五入的 INTER_AREA。
+            sums = cv2.boxFilter(m[:H4, :W4], cv2.CV_16U, (GRID, GRID),
+                                 anchor=(0, 0), normalize=False)
+            return (sums[::GRID, ::GRID] // (GRID * GRID)).astype(np.uint8)
         # 墨迹 = 亮的细笔画（话筒等暗的固定物不算）
         # 画中画 PPT 混合课的 med/mad 按绿黑板标定，亮白 PPT 帧会被 ~board 全标成 blob；
         # PPT 录屏帧上不存在真人遮挡，因此暗色文字网格（dark）不能被 ~blob 抹零。
@@ -143,6 +154,10 @@ class Feat:
         """批量提取特征 + 批量人形检测（自动跳过 PPT 帧与相邻静止帧的冗余 YOLO 推理）。"""
         if not frames:
             return []
+        return self.finish_batch(self.prepare_batch(frames, prev_state), prev_state)
+
+    def prepare_batch(self, frames, prev_state):
+        """按时间顺序判断哪些帧需要检测，允许后续批次提前提交推理。"""
         skip_ppt = os.environ.get("BOARDSCAN_SKIP_PPT_PERSON", "1") != "0"
         try:
             static_thr = float(os.environ.get("BOARDSCAN_STATIC_THR", "1.5"))
@@ -166,7 +181,7 @@ class Feat:
                     static_thr > 0.0
                     and ref_g is not None
                     and streak < 5
-                    and float(np.abs(g.astype(np.int16) - ref_g.astype(np.int16)).mean()) < static_thr
+                    and float(cv2.absdiff(g, ref_g).mean()) < static_thr
                 ):
                     kinds[i] = "reuse"
                     streak += 1
@@ -178,7 +193,26 @@ class Feat:
             prev_state["g"] = ref_g
             prev_state["streak"] = streak
 
-        det_masks = self.person_batch([bases[i][0] for i in need_idx]) if need_idx else []
+        smalls = [bases[i][0] for i in need_idx]
+        engine = self.accelerator
+        pending = [engine.submit(fr) for fr in smalls] if engine is not None else []
+        return bases, kinds, smalls, pending
+
+    def finish_batch(self, batch, prev_state):
+        """即使推理乱序完成，掩码复用和写入特征也必须保持原帧序。"""
+        bases, kinds, smalls, pending = batch
+        if pending:
+            try:
+                det_masks = []
+                for future in pending:
+                    m = future.result()
+                    det_masks.append(cv2.dilate(m.astype(np.uint8), self.k_pad) > 0 if m.any() else m)
+            except Exception as exc:
+                self.accelerator = None
+                print(f"[粗扫] CPU 加速失败，回退原模型：{exc}", flush=True)
+                det_masks = self.person_batch(smalls)
+        else:
+            det_masks = self.person_batch(smalls) if smalls else []
         det_iter = iter(det_masks)
         last_mask = prev_state.get("mask")
         out: list[dict] = []
@@ -225,14 +259,29 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
     ts_buf: list[float] = []
     fr_buf: list[np.ndarray] = []
 
+    queued = deque()
+
+    def _collect():
+        times, batch = queued.popleft()
+        out.extend(zip(times, feat.finish_batch(batch, prev_state)))
+        if progress:
+            progress(len(out))
+
     def _flush():
         if not fr_buf:
             return
-        feats = feat.process_batch(fr_buf, prev_state) if hasattr(feat, "process_batch") else [feat(f) for f in fr_buf]
-        for ts_val, fv in zip(ts_buf, feats):
-            out.append((ts_val, fv))
-        if progress:
-            progress(len(out))
+        engine = getattr(feat, "accelerator", None)
+        if engine is not None:
+            queued.append((ts_buf.copy(), feat.prepare_batch(fr_buf, prev_state)))
+            if len(queued) * bs >= engine.depth:
+                _collect()
+        else:
+            while queued:
+                _collect()
+            feats = feat.process_batch(fr_buf, prev_state) if hasattr(feat, "process_batch") else [feat(f) for f in fr_buf]
+            out.extend(zip(ts_buf, feats))
+            if progress:
+                progress(len(out))
         ts_buf.clear()
         fr_buf.clear()
 
@@ -251,6 +300,8 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
             if len(fr_buf) >= bs:
                 _flush()
         _flush()
+        while queued:
+            _collect()
         rc = proc.wait()
         if rc != 0 or not out:
             return None
@@ -355,8 +406,22 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
         cap.release()
         return out
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        parts = list(pool.map(work, range(workers)))
+    engine = None
+    if (det is not None and os.environ.get("L2T_CPU_ONLY") == "1"
+            and os.environ.get("BOARDSCAN_OPENVINO", "1") != "0"):
+        try:
+            from cpu_scan import CpuScan
+            engine = CpuScan(det, (feat.hs, WS, 3), workers)
+            feat.accelerator = engine
+            print(f"[粗扫] OpenVINO CPU FP32 · {engine.size} 路推理", flush=True)
+        except Exception as exc:
+            print(f"[粗扫] 使用 PyTorch CPU：{exc}", flush=True)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parts = list(pool.map(work, range(workers)))
+    finally:
+        if engine is not None:
+            engine.close()
     rows = [x for p in parts for x in p]
     T = np.array([t for t, _ in rows], np.float32)
     return {

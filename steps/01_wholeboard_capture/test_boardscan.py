@@ -639,6 +639,72 @@ class SpeedupTest(unittest.TestCase):
         self.assertEqual(calls[0][:2], (B.WS, feat_ref.hs))
         self.assertEqual(len(sc["t"]), 1)
 
+    def test_cpu_async_keeps_static_frame_across_batches_and_recovers(self):
+        from concurrent.futures import Future
+        cal = self._sample_cal()
+        frame = np.zeros((540, 960, 3), np.uint8)
+        mask = np.zeros((540, 960), bool)
+        mask[:20] = True
+        det = Mock()
+        det.detect_person_masks_batch.return_value = [mask]
+        for failure in (False, True):
+            feat = B.Feat(cal, det)
+            state = {}
+            engine = feat.accelerator = Mock()
+            job = engine.submit.return_value = Future()
+            with patch.dict(B.os.environ, {"BOARDSCAN_STATIC_THR": "1.5"}):
+                first = feat.prepare_batch([frame], state)
+                second = feat.prepare_batch([frame], state)
+            engine.submit.assert_called_once()
+            if failure:
+                job.set_exception(RuntimeError("test"))
+            else:
+                job.set_result(mask)
+            feat.finish_batch(first, state)
+            np.testing.assert_array_equal(state["mask"], B.cv2.dilate(mask.astype(np.uint8), feat.k_pad) > 0)
+            previous = state["mask"]
+            feat.finish_batch(second, state)
+            self.assertIs(state["mask"], previous)
+            self.assertEqual(feat.accelerator is None, failure)
+        det.detect_person_masks_batch.assert_called_once()
+
+    def test_fast_features_match_integer_and_float_reference(self):
+        cal = self._sample_cal()
+        cal.update(med=[60.25, 128.0, 123.5], mad=[10, 4.5, 6])
+        feat = B.Feat(cal)
+        rng = np.random.default_rng(432)
+        frame = rng.integers(0, 256, (feat.hs, B.WS, 3), dtype=np.uint8)
+        _, board, ink, blob, g, dark = feat.masks(frame)
+        lab = B.cv2.cvtColor(frame, B.cv2.COLOR_BGR2LAB).astype(np.int16)
+        expected = (np.abs(lab - feat.med) < feat.mad * [3, 3.5, 3.5]).all(axis=2)
+        np.testing.assert_array_equal(board, expected)
+        for binary in (board, np.zeros_like(board), np.ones_like(board)):
+            row = feat._finalize(board, ink, binary, g, dark, np.zeros_like(board))
+            cells = (feat.gh, B.GRID, feat.gw, B.GRID)
+            for name, m in (("ink", ink & ~binary), ("dark", dark & ~binary),
+                            ("occ", binary), ("nb", ~board)):
+                np.testing.assert_array_equal(row[name], m.reshape(cells).sum((1, 3)))
+            np.testing.assert_array_equal(row["gray"], g.reshape(cells).mean((1, 3)).astype(np.uint8))
+
+    def test_cropped_dilation_matches_whole_frame(self):
+        from render import _dilate_crop
+        rng = np.random.default_rng(234)
+        for size in (5, 71, 101):
+            kernel = B.cv2.getStructuringElement(B.cv2.MORPH_ELLIPSE, (size, size))
+            for density in (0, .0005, .5):
+                mask = (rng.random((241, 407)) < density).astype(np.uint8)
+                mask[80, 65] = 1
+                expected = B.cv2.dilate(mask, kernel) != 0
+                for rect in ((0, 0, 103, 102), (67, 62, 209, 190), (200, 130, 407, 241)):
+                    x0, y0, x1, y1 = rect
+                    np.testing.assert_array_equal(_dilate_crop(mask, kernel, rect), expected[y0:y1, x0:x1])
+
+    def test_prefetch_preserves_chunk_order_and_unique_ids(self):
+        from render import _frame_batches
+        with patch("render.read_frames", side_effect=lambda v, c, t, ids: ids):
+            args = ("video", {}, None, [[0, 1], [2], [3]], [[3, 2], [2, 1], [0], [4, 4]])
+            self.assertEqual(list(_frame_batches(*args, True)), list(_frame_batches(*args, False)))
+
     def test_feat_masks_skips_resize_for_prescaled_frame(self):
         cal = self._sample_cal()
         feat = B.Feat(cal)

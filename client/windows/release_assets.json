@@ -30,5 +30,10 @@
     "size": 666473688,
     "unpack": 1858068558,
     "sha256": "addc2eda53d454a4b2044deb6b0f011312b6b1528d528906215fbd2987e1dca7"
+  },
+  "board_cpu_2025_4": {
+    "size": 43440784,
+    "unpack": 138991437,
+    "sha256": "a830dc04f08708dfe3bf53e70dfed18b0d2af731433896b0263e865d9d026213"
   }
 }
