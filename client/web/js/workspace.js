@@ -34,6 +34,19 @@ async function loadSys(){
     notice.hidden=false;
     return;
   }
+  if(SYS.notes_api_only){
+    const backend=$('backend');
+    backend.querySelector('option[value="local"]')?.remove();
+    backend.value='api';
+    backend.disabled=true;
+    $('sysline').textContent='Mac CPU · 云端转写和写稿 · 本机编译 PDF';
+    const label=document.querySelector('label[for="targetCourse"]');
+    if(label) label.textContent='保存到课程资料目录';
+    $('mediaPath').placeholder='选择或拖入 Mac 上的音视频文件';
+    updateCourseHint();
+    syncNotesBackend();
+    return;
+  }
   const isDsh=(SYS.writer_backend||'local').startsWith('dsh');
   const badges=[
     `<span class="badge ${SYS.device.includes('CUDA')?'ok':''}">${SYS.device.startsWith('CUDA')?'⚡ '+SYS.device:'🖥 '+SYS.device}</span>`,
@@ -48,6 +61,16 @@ async function loadSys(){
   if(!notesBackendChosen) $('backend').value=SYS.default_backend||'local';
   syncNotesBackend();
 }
+function generationError(){
+  if(SYS?.notes_api_only){
+    if(!SYS.notes_api) return '未配置记学服务入口，请从 Mac 客户端启动。';
+    if(!SYS.notes_pipeline || !SYS.asr_available) return '讲义生成组件缺失，请重新安装记学 Mac 客户端。';
+  }
+  if($('backend').value==='api' && SYS && !SYS.notes_api){
+    return '讲义 API 未配置，请改用「本地模型」，或联系管理员';
+  }
+  return '';
+}
 function syncNotesBackend(chosen=false){
   if(chosen) notesBackendChosen=true;
   const isAudio=$('mode').value==='audio';
@@ -55,7 +78,11 @@ function syncNotesBackend(chosen=false){
   const isDsh=(SYS?.writer_backend||'local').startsWith('dsh');
   $('notesBackendInfo').hidden=false;
   const status=$('notesBackendStatus');
-  if(!useApi){
+  if(SYS?.notes_api_only){
+    const inputs=isAudio?'音频和文字':'音频、板书截图、插图和文字';
+    status.textContent=generationError() ||
+      `生成时会将${inputs}发送到云端，用于转写、${isAudio?'':'板书识别、'}写稿和校验。PDF 在这台 Mac 上编译，匹配到课堂实录的讲义会自动同步到云端。`;
+  }else if(!useApi){
     status.textContent=isAudio?'使用本地模型写稿。':'使用本地模型识别和写稿。';
   }else if(isDsh && SYS && SYS.dsh_available===false){
     status.textContent='未检测到本机 DSH（@deepseek-ai/dsh），请先安装并加入 PATH 后再启动讲义生成。';
@@ -329,6 +356,11 @@ function updateCourseHint(){
     return;
   }
   const name=selectedCourseName();
+  if(SYS?.notes_api_only){
+    hint.textContent=name ? `视频、中间文件和 PDF 会保存在「${name}」的讲次目录中。`
+      : '请选择已有课程或输入新课程名。课程资料目录中的视频会在原位置处理。';
+    return;
+  }
   if(!name){
     hint.textContent='请先选择教学网/已有课程，或输入自定义课程名；若通过“浏览”选已在 data/ 内的视频则原地运行。';
     return;
@@ -535,10 +567,8 @@ async function uploadFiles(fileList){
   if(files.length===1){ uploadFile(files[0]); return; }
   if(upXHR || upBatchRunning) return toast('已有上传在进行中',false);
   const fallbackCourse=selectedCourseName();
-  if($('backend').value==='api' && SYS && !SYS.notes_api){
-    toast('讲义 API 未配置，请改用「本地模型」，或联系管理员',false);
-    return;
-  }
+  const problem=generationError();
+  if(problem) return toast(problem,false);
   const bad=files.filter(f=>!upMediaOk(f.name));
   const valid=files.filter(f=>upMediaOk(f.name))
     .sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true,sensitivity:'base'}));
@@ -657,10 +687,8 @@ async function startJob(){
   if(!p) return toast('请先选择音视频文件',false);
   $('btnStart').disabled=true;
   try{
-    if($('backend').value==='api' && SYS && !SYS.notes_api){
-      toast('讲义 API 未配置，请改用「本地模型」，或联系管理员',false);
-      return;
-    }
+    const problem=generationError();
+    if(problem) return toast(problem,false);
     const r=await createJobForPath(p, selectedCourseName());
     toast('任务已创建'); $('mediaPath').value=''; $('extraReq').value='';
     loadCourseDirs();

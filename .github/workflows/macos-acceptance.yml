@@ -1,0 +1,123 @@
+name: 记学 macOS 双架构验收
+
+on:
+  push:
+    branches: ['ci/macos-acceptance-*']
+    paths:
+      - .github/workflows/macos-acceptance.yml
+      - client/macos/ci_*.py
+      - client/macos/ci_assets.json
+  workflow_dispatch:
+    inputs:
+      assets:
+        description: 两个安装包的资源 ID 和 SHA-256（见 client/macos/README.md 中的 JSON 格式）
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  mac:
+    name: macOS 15 / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    # 只有具备推送权限的令牌能读取未发布草稿。仅在下载步骤传入令牌，不写入 git。
+    permissions:
+      contents: write
+    env:
+      ARCH: ${{ matrix.arch }}
+      LANG: en_US.UTF-8
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: 确认原生架构
+        run: |
+          sw_vers
+          uname -m
+          test "$(uname -m)" = "$ARCH"
+          test "$(sysctl -in sysctl.proc_translated || true)" != 1
+
+      - name: 读取本次提交的测试脚本和私有安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ inputs.assets }}
+        run: |
+          for file in ci_launch.py ci_generation.py; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/client/macos/$file?ref=$GITHUB_SHA" > "$file"
+          done
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            printf '%s\n' "$MANIFEST" > ci_assets.json
+          else
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/client/macos/ci_assets.json?ref=$GITHUB_SHA" > ci_assets.json
+          fi
+          id=$(jq -er --arg a "$ARCH" '.[$a].id | numbers' ci_assets.json)
+          gh api -H 'Accept: application/octet-stream' \
+            "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/package.zip"
+
+      - name: 校验 SHA-256 与应用入口
+        id: unpack
+        working-directory: ${{ runner.temp }}
+        run: |
+          sha=$(jq -er --arg a "$ARCH" '.[$a].sha256 | select(test("^[0-9a-f]{64}$"))' "$GITHUB_WORKSPACE/ci_assets.json")
+          printf '%s  package.zip\n' "$sha" | shasum -a 256 -c -
+          echo "SHA-256 $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          ditto -x -k package.zip "$RUNNER_TEMP/Mac Test"
+          app="$RUNNER_TEMP/Mac Test/记学.app"
+          root="$app/Contents/Resources"
+          test -x "$app/Contents/MacOS/Jixue"
+          lipo "$app/Contents/MacOS/Jixue" -verify_arch "$ARCH"
+          echo "APP=$app" >> "$GITHUB_ENV"
+          echo "RES=$root" >> "$GITHUB_ENV"
+          echo "TECTONIC_CACHE_DIR=$HOME/Library/Application Support/记学/Tectonic-v33" >> "$GITHUB_ENV"
+
+      - name: 检查临时签名与封装完整性
+        run: codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: 原始入口、主窗口、工作台与 JS 桥
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 5
+        run: python3 -B ci_launch.py "$APP"
+
+      - name: 应用自检、六个视觉权重与仅语音 PDF（模拟云端）
+        id: smoke
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          "$APP/Contents/MacOS/Jixue" --self-test || {
+            tail -n 50 "$HOME/Library/Logs/记学/startup.log" || true
+            exit 1
+          }
+
+      - name: 完整模式视频生成中文 PDF（模拟云端）
+        id: full
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 9
+        env:
+          JIXUE_CI_PDF: ${{ runner.temp }}/notes-${{ matrix.arch }}.pdf
+        run: |
+          test -d "$TECTONIC_CACHE_DIR"
+          "$RES/python/bin/python3.11" -B ci_generation.py "$RES"
+          shasum -a 256 "$JIXUE_CI_PDF"
+          echo "已用合成视频和模拟云端响应生成并核验中文 PDF。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 留存合成视频的样例讲义
+        if: ${{ !cancelled() && steps.full.outcome == 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: notes-${{ matrix.arch }}
+          path: ${{ runner.temp }}/notes-${{ matrix.arch }}.pdf
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: 确认运行后应用包未被改写
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: codesign --verify --deep --strict "$APP"

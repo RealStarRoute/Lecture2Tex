@@ -110,6 +110,7 @@
 | `python run_incremental.py <工作目录> --video <视频>` | ⭐ **增量重跑**：按内容指纹只跑变了的那几步。`--plan` 先看计划，`--why` 看原因 |
 | `./eval/run_all_tests.sh` | ⭐ **一键全链路测试**：运行 DAG、01–07/06b 与 `client/` 单元测试及脚本语法检查 |
 | `./offline_check.sh` | ⭐ **断网自检**：验证全本地链路不依赖网络（当前 **12/12 通过**） |
+| [`client/macos/`](client/macos/README.md) | 记学 Mac 内测版，支持 Apple 芯片与 Intel 的视频制稿、阅读和云同步 |
 | `client/Lecture2TeX.bat` / `client/run.sh` | Windows 桌面客户端 / Linux WebUI 服务与 Worker，见 [客户端说明](client/README.md) 与 [服务说明](client/SERVICE.md) |
 | `cloud_hub/server.py` | **云主机 (0) 讲义分发中心**：双令牌鉴权、原子发布、ETag/Range 续传，并发上限 64 + 空闲超时 30s；部署与权限矩阵见 [cloud_hub/README.md](cloud_hub/README.md) |
 

@@ -2,16 +2,21 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = (Path.home() / "Library/Application Support/记学" if sys.platform == "darwin"
+        else Path(__file__).resolve().parents[2])
 PREFS = ROOT / "folders.json"
 NAMES = {"vault": "课程资料", "exports": "导出讲义"}
 ENV = {"vault": "LECTURE_VAULT_DIR", "exports": "JIXUE_EXPORT_DIR"}
 
 
 def defaults():
-    home = Path((ROOT / ".storage-v2").read_text(encoding="utf-8-sig").strip())
+    if sys.platform == "darwin":
+        home = Path.home() / "记学"
+    else:
+        home = Path((ROOT / ".storage-v2").read_text(encoding="utf-8-sig").strip())
     if not home.is_absolute():
         raise ValueError("记学文件位置无效")
     return {key: str(home / name) for key, name in NAMES.items()}
@@ -40,6 +45,9 @@ def _check(paths):
 
 
 def configure():
+    if sys.platform == "darwin":
+        for folder in defaults().values():
+            Path(folder).mkdir(mode=0o700, parents=True, exist_ok=True)
     paths = selected()
     try:
         _check(paths)

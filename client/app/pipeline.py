@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""「完整讲义」任务：在网页里跑 Lecture2Tex 主流水线（仓库根目录的 run.sh）。
+"""讲义任务。macOS 和 Windows 用 run_pipeline.py，Linux 用 run.sh。
 
 run.sh 要求视频放在工作目录里（`./run.sh <工作目录> <视频文件名>`），这里给每个任务建
 `outputs/<任务id>/work/`，把视频软链进去（不复制几个 GB 的文件）；run.sh 的标准输出逐行
@@ -19,6 +19,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -330,13 +331,23 @@ def build_tex_compile_cmd(
         if native_py is not None and has_tectonic:
             return [str(native_py), "-u", str(script), str(tex_path), "--outdir", str(out_dir)], env, ""
         return None, env, "未检测到原生 Windows Python（D:\\venvs\\scinote）或 tectonic.exe，无法编译 PDF"
+    if sys.platform == "darwin":
+        return [sys.executable, "-u", str(script), str(tex_path), "--outdir", str(out_dir)], env, ""
     py = str(Path.home() / "venvs" / "scinote" / "bin" / "python")
     if not Path(py).is_file():
         py = shutil.which("python3") or "python3"
     return [py, "-u", str(script), str(tex_path), "--outdir", str(out_dir)], env, ""
 
 
-def available() -> tuple[bool, str]:
+def available(backend: str | None = None) -> tuple[bool, str]:
+    if sys.platform == "darwin":
+        if backend is not None and backend != "api":
+            return False, "Mac 版生成讲义需要云端 API，请选择云端处理。"
+        if not cfgmod.gateway_url():
+            return False, "未配置记学服务入口，请从 Mac 客户端启动。"
+        if not RUN_PY.is_file():
+            return False, "缺少 run_pipeline.py，请重新安装记学 Mac 客户端。"
+        return True, str(RUN_PY)
     if os.name == "nt":
         native_py = native_windows_python()
         if native_py is not None and RUN_PY.is_file():
@@ -718,17 +729,27 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
               keep_llm: bool = False, skip: str | None = None, *, audio_only: bool = False,
               job_name: str | None = None, unblocked_review: bool = False) -> Path:
-    """跑 run.sh；返回成稿 PDF 路径。backend: local（全离线）| api（OCR/写稿走云端网关）。
+    """运行讲义流水线并返回成稿 PDF 路径。Mac 版的转写、板书识别和写稿使用云端 API。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
     run.sh 的 trap 会关掉它自己拉起的 llama-server。
     """
-    ok, why = available()
+    ok, why = available(backend)
     if not ok:
         raise PipelineError(why)
     media = Path(media_path).resolve()
     generation_env = ondemand.ensure("generate", lambda msg: on_log("准备组件 · " + msg), cancel)
-    env = dict(os.environ)
+    macos = sys.platform == "darwin"
+    env = _native_tools_env(REPO) if macos else dict(os.environ)
+    if macos:
+        # 桌面任务只走受管网关，避免终端里的调试端点、开发密钥和跳步选项覆盖本次选择。
+        for key in ("DSH_REMOTE_URL", "DSH_WORKER_TOKEN", "TIER2_API", "TIER2_API_KEY",
+                    "ASR_API_BASE_URL", "ASR_API_KEY", "IMAGE_API_BASE_URL", "IMAGE_API_KEY",
+                    "OPENAI_API_KEY", "OPENAI_BASE_URL", "SKIP", "AUDIO_ONLY"):
+            env.pop(key, None)
+        env.update(PY=sys.executable, ASR_PY=sys.executable, L2T_CPU_ONLY="1",
+                   BOARDSCAN_NVDEC="0", ASR_BACKEND="api", ASR_MODE="filetrans",
+                   WRITER_BACKEND="dsh_remote")
     if job_name and str(job_name).strip():
         env["LECTURE_API_JOB"] = str(job_name).strip()[:120]
     if skip:
@@ -773,6 +794,9 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
         env.pop("LECTURE_USAGE_DB", None)
         cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
+    elif macos:
+        # 传绝对路径，不复制视频。保留 POSIX 独立进程组，取消任务时可一并停止子进程。
+        cmd = [sys.executable, "-u", str(RUN_PY), str(work.resolve()), str(media), "--TEXapi"]
     else:
         name = _link_video(media, work)
         cmd = ["bash", str(RUN_SH), str(work), name]
@@ -793,6 +817,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     # 仅本次用户操作有效，不从启动环境继承放行。
     env["L2T_IGNORE_REVIEW"] = "1" if unblocked_review else "0"
     mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else "运行主流水线"
+    if macos:
+        mode_tag = "Mac 本机编译 PDF，云端转写、写稿和校验"
     on_log(mode_tag + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
            + " ".join(cmd[1:]))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
