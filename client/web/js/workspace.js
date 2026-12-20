@@ -79,9 +79,12 @@ function syncNotesBackend(chosen=false){
   $('notesBackendInfo').hidden=false;
   const status=$('notesBackendStatus');
   if(SYS?.notes_api_only){
+    const setup=SYS.mac_on_demand
+      ? (isAudio?'首次生成会自动安装语音与排版组件，不下载视觉模型。':'首次生成会自动下载制稿脚本、工具和视觉模型，之后复用。') + '请保持校园网和互联网连接。'
+      : '';
     const inputs=isAudio?'音频和文字':'音频、板书截图、插图和文字';
     status.textContent=generationError() ||
-      `生成时会将${inputs}发送到云端，用于转写、${isAudio?'':'板书识别、'}写稿和校验。PDF 在这台 Mac 上编译，匹配到课堂实录的讲义会自动同步到云端。`;
+      setup + `生成时会将${inputs}发送到云端，用于转写、${isAudio?'':'板书识别、'}写稿和校验。PDF 在这台 Mac 上编译，匹配到课堂实录的讲义会自动同步到云端。`;
   }else if(!useApi){
     status.textContent=isAudio?'使用本地模型写稿。':'使用本地模型识别和写稿。';
   }else if(isDsh && SYS && SYS.dsh_available===false){
@@ -892,7 +895,7 @@ function applyJobDetail(j, jobId){
     // 同一 attempt 内报告也会被重写（先出初审、补丁后再覆盖），所以缓存键还要带
     // 报告自身的签名：只按 attempt/started 会一直显示第一次拿到的那份。
     const rvSig=rv?`${rv.generated_at||''}|${rv.state||''}|${rv.committed?1:0}|${rv.errors||0}|${rv.attempts||0}`:'';
-    const sig=`${epoch}@${rvSig}`;
+    const sig=`${epoch}@${rvSig}|${j.status}|${!!rv?.stale}`;
     let refreshReview=false;
     if(sig!==resEpoch){
       const attemptChanged=epoch!==resEpoch.split('@')[0];
@@ -1285,6 +1288,7 @@ function rvStageModel(j, rv, prev){
   if(done&&hasPdf) compile=s('编译','已完成','done');
   else if(running&&isCompile) compile=s('编译','进行中','run','正在本地编译 PDF');
   else if((isErr||cancelled)&&isCompile) compile=s('编译','已失败','bad','见上方错误');
+  else if(running&&isPatch) compile=s('编译','等待复查','wait','修补结束后按最终报告决定');
   else if(blocked&&!prev) compile=s('编译','已阻断','bad','校验未通过，未进入编译');
   else if(done&&!hasPdf) compile=s('编译','无 PDF','warn');
   else compile=s('编译','待处理','wait');
@@ -1367,7 +1371,7 @@ function parseReviewJson(text){
   return keys.some(k=>k in doc)?doc:null;
 }
 
-function rvIssueHtml(it, idx){
+function rvIssueHtml(it, idx, canEdit=false){
   const o=rvObj(it);
   const line=rvLine(o.tex_line, o.tex_line_end);
   const quote=rvTxt(o.quote);
@@ -1386,7 +1390,7 @@ function rvIssueHtml(it, idx){
     esc(excerpt)+(ev.clock?'（'+esc(rvTxt(ev.clock))+'）':'')+'</div>');
   const lnNum=rvNum(o.tex_line);
   const lnEnd=rvNum(o.tex_line_end)||lnNum;
-  const editBtn=(lnNum>0&&o.confirmed!==false)
+  const editBtn=(canEdit&&lnNum>0&&o.confirmed!==false)
     ?('<button type="button" class="rv-edit-btn" style="margin-left:auto;font-size:11px;padding:2px 8px;cursor:pointer" '+
       'onclick="rvEditTexLine(this,'+lnNum+','+lnEnd+')">✎ 修改此行并重编</button>')
     :'';
@@ -1402,13 +1406,18 @@ function rvIssueHtml(it, idx){
     '</div>';
 }
 
-async function rvIgnoreAndCompile(){
-  if(!CUR) return;
+async function rvIgnoreAndCompile(btn){
+  if(!CUR||btn.disabled) return;
+  const jid=CUR;
+  if(!isTerminalJob(curJob)){toast('任务仍在处理，请等修补和复查结束。',false);return}
+  btn.disabled=true;
   try{
     const r=await api(`/api/jobs/${encodeURIComponent(CUR)}/ignore-review`,{method:'POST'});
-    if(r&&r.ok){toast('正在复核并标红剩余疑点，原稿保留');await refreshJobs();pollDetail()}
-    else toast('当前任务状态不支持继续编译',false);
-  }catch(e){toast(e.message||'操作失败',false)}
+    if(CUR!==jid) return;
+    if(r&&r.ok){toast('已排队，标红剩余疑点并编译，原稿保留');await refreshJobs()}
+    else toast('任务状态已变化，正在刷新进度。',false);
+  }catch(e){if(CUR===jid){btn.disabled=false;toast(e.message||'操作失败',false)}}
+  finally{if(CUR===jid) pollDetail()}
 }
 
 async function rvEditTexLine(btn, startLn, endLn){
@@ -1571,9 +1580,18 @@ function renderReviewReport(doc, md, j, rv){
   if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
   if(rvTxt(doc.generated_at)) kv.push(['报告时间',rvTxt(doc.generated_at)]);
 
-  const ignoreBtn=(status==='errors'&&rvArr(doc.confirmed_errors).length>0)
+  const canEdit=isTerminalJob(j)&&!stale&&rv?.has_json!==false;
+  const hasErrors=status==='errors'&&confirmed.length>0;
+  if(hasErrors&&!isTerminalJob(j)){
+    kv.push(['人工处理','请等当前任务结束。复查后若仍有共识问题，可在此选择标红编译。']);
+  }else if(hasErrors&&stale){
+    kv.push(['人工处理','讲义已改变，请重新校验后再处理。']);
+  }else if(hasErrors&&prev&&canEdit){
+    kv.push(['人工处理','上轮报告与当前原稿一致，可保留疑点重新标红编译。']);
+  }
+  const ignoreBtn=(canEdit&&hasErrors&&['errors','annotated'].includes(rv?.state))
     ?('<div class="rv-actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'+
-      '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile()">保留疑点，标红编译并按设置上传</button>'+
+      '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile(this)">保留疑点，标红编译并按设置上传</button>'+
       '</div>')
     :'';
   const sum='<div class="rv-sum '+cls+'">'+
@@ -1609,14 +1627,14 @@ function renderReviewReport(doc, md, j, rv){
   const issueSec='<section class="rv-sec"><h4>共识问题 <span class="rv-count">'+
     issues.length+' 条</span></h4>'+
     (issuesNote?'<p class="rv-sub">'+esc(issuesNote)+'</p>':'')+
-    (issues.length?issues.map(rvIssueHtml).join(''):
+    (issues.length?issues.map((item,i)=>rvIssueHtml(item,i,canEdit)).join(''):
       '<p class="rv-empty">'+esc(issueEmpty)+'</p>')+'</section>';
 
   // 待复核：单独折叠，不与「确认错误」混在一起
   const pendingSec=pending.length?'<details class="rv-sec"><summary>待复核 <span class="rv-count">'+
     pending.length+' 条</span></summary>'+
     '<p class="rv-sub">C 为可补充的推导，D 为表达建议，E 为待核实线索。均不触发自动改稿。</p>'+
-    pending.map(rvIssueHtml).join('')+'</details>':'';
+    pending.map((item,i)=>rvIssueHtml(item,i,canEdit)).join('')+'</details>':'';
 
   // 补丁：只列真正写进去的改动与拒绝原因
   const records=rvArr(doc.issue_history);

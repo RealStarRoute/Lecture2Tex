@@ -961,6 +961,12 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         if last_step < 7 and (review_state in REVIEW_BLOCKING
                               or (not review_state and failed_in_review)):
             raise PipelineError(review_error_message(work, review_state, rc))
+        if last_step == 7:
+            quality = next((ln for ln in reversed(recent_lines) if "PDF 质检未通过" in ln), "")
+            if quality:
+                reason = next((ln.lstrip("- ") for ln in recent_lines if "严重横向越界" in ln), quality)
+                raise PipelineError(f"PDF 已编译，但排版质检未通过，未发布。{reason}。"
+                                    f"请查看 {work / 'build' / 'pdf_check.json'}")
         detail = ""
         for ln in reversed(recent_lines):
             if any(k in ln for k in ("Error", "Exception", "失败", "❌", "校准失败", "找不到", "Traceback")):

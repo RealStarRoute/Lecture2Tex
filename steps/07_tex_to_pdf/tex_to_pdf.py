@@ -383,6 +383,29 @@ def _is_tex_resource_error(output: str) -> bool:
     ))
 
 
+def _fit_review_copy(src: str) -> str:
+    """只在标红稿出现严重越界时用于一次重排，保留原文、疑点及编号。"""
+    if r"\begin{document}" not in src:
+        return src
+    src = src.replace(r"\begin{document}", r"\begin{document}\emergencystretch=3em ", 1)
+    if not re.search(r"(?m)^[^%\n]*\\usepackage(?:\[[^]]*\])?\{[^}]*\bgraphicx\b", src):
+        return src
+
+    def fit(m):
+        body = m["body"]
+        if re.search(r"[%$]|\\(?:tag|label|verb|begin|end|adjustbox|resizebox|refstepcounter|footnote)\b|\\\\", body):
+            return m[0]
+        # 只处理独立、无编号的普通公式，超过 1.2 倍行宽的仍交给质检阻断。
+        return (m["left"] + r"\begingroup\setbox0=\hbox{$\displaystyle " + body +
+                r"$}\ifdim\wd0>\linewidth\ifdim\wd0>1.2\linewidth\box0"
+                r"\else\resizebox{\linewidth}{!}{\copy0}\fi\else\box0\fi\endgroup" + m["right"])
+
+    pattern = (r"(?m)^(?P<left>[ \t]*(?:(?P<bracket>\\\[)|\$\$))"
+               r"(?P<body>(?:(?!\\\[|\\\]|\$|\n[ \t]*\n)[\s\S]){1,4000}?)"
+               r"(?P<right>(?(bracket)\\\]|\$\$))[ \t]*$")
+    return re.sub(pattern, fit, src)
+
+
 def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 keep_logs: bool = True, timeout: int = 600,
                 autoheal: bool = True, max_heal: int = 25,
@@ -451,6 +474,7 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         src = typeset
 
     compile_target = tex
+    tried_layout = False
     temp_compile_copy: Path | None = None
     if src != orig_src:
         if in_place:
@@ -498,6 +522,20 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             if r.returncode != 0 and resource_error:
                 break                  # 资源仍不可用：失败退出，不删内容
             if r.returncode == 0 and pdf.is_file():
+                log = outdir / (tex.stem + ".log")
+                if (tex.name == "notes.annotated.tex" and not in_place and not tried_layout
+                        and keep_logs and log.is_file() and any(
+                            float(n) >= 30 for n in re.findall(r"Overfull \\hbox \(([\d.]+)pt too wide\)",
+                                                              log.read_text("utf8", errors="ignore")))):
+                    tried_layout = True
+                    refit = _fit_review_copy(src)
+                    if refit != src:
+                        print("  标红稿存在严重越界，在副本上重新断行并适配独立公式，再次质检")
+                        src = refit
+                        temp_compile_copy = tex.parent / f".compile_{os.getpid()}_{tex.name}"
+                        temp_compile_copy.write_text(src, encoding="utf-8")
+                        compile_target = temp_compile_copy
+                        continue
                 if healed:
                     print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
                           % (len(healed), ", ".join(map(str, healed[:10]))))

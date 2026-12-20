@@ -337,6 +337,41 @@ class QueueServerTest(unittest.TestCase):
         c.close()
         return r.status, json.loads(data) if data else {}
 
+    def test_ignore_review_only_after_terminal_and_matching_report(self):
+        import hashlib
+        work = Path(self.td.name) / "review-retry"
+        work.mkdir()
+        original = b"% original"
+        tex = work / "notes.tex"
+        tex.write_bytes(original)
+        (work / "content_review.json").write_text(json.dumps({
+            "notes": {"sha256": hashlib.sha256(original).hexdigest()},
+            "status": "errors", "confirmed_errors": [{"tex_line": 1}],
+            "generated_at": "2020-01-01T00:00:00+08:00",
+        }), encoding="utf8")
+        with closing(store.connect(self.db)) as conn:
+            jid, _ = store.create_job(conn, "queueuser", str(self.media),
+                                      {"mode": "notes", "work_dir": str(work)})
+            route = f"/api/jobs/{jid}/"
+            conn.execute("UPDATE jobs SET status='running' WHERE id=?", (jid,))
+            conn.commit()
+            for action in ("ignore-review", "edit-tex"):
+                st, out = self._req("POST", route + action, {})
+                self.assertEqual(st, 409, out)
+                self.assertIn("复查", out["error"])
+            conn.execute("UPDATE jobs SET status='interrupted' WHERE id=?", (jid,))
+            conn.commit()
+            tex.write_bytes(b"% changed")
+            self.assertEqual(self._req("POST", route + "ignore-review", {})[0], 409)
+            tex.write_bytes(original)
+            st, out = self._req("POST", route + "ignore-review", {})
+            self.assertEqual(st, 200, out)
+            self.assertEqual(out["attempt"], 2)
+            self.assertEqual(self._req("POST", route + "ignore-review", {})[0], 409)
+            job = store.get_job(conn, "queueuser", jid)
+            self.assertTrue(json.loads(job["params_json"])["ignore_review_block"])
+            self.assertEqual(job["attempt"], 2)
+
     def test_submit_list_detail_and_cancel(self):
         st, out = self._req("POST", "/api/jobs", {
             "path": str(self.media), "mode": "notes", "backend": "local"})

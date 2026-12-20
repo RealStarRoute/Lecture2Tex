@@ -397,6 +397,10 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
             conn.close()
         handler._json({"ok": attempt is not None, "attempt": attempt})
         return True
+    if method == "POST" and action in ("ignore-review", "edit-tex") and row["status"] not in (
+            "failed", "interrupted", "cancelled", "succeeded"):
+        handler._json({"error": "当前任务仍在处理，请等待修补和复查结束后再操作。"}, 409)
+        return True
     if action == "ignore-review" and method == "POST":
         # 用户在 WebUI 确认忽略剩余校验争议，直接继续编译 PDF
         _, work_dir = _job_dirs(cfgmod.load(), jid, _queue_params(row))
@@ -411,7 +415,10 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
                                      params_patch={"ignore_review_block": True})
         finally:
             conn.close()
-        handler._json({"ok": attempt is not None, "attempt": attempt})
+        if attempt is None:
+            handler._json({"error": "任务已被重新启动，请查看最新进度。"}, 409)
+            return True
+        handler._json({"ok": True, "attempt": attempt})
         return True
     if action == "edit-tex" and method == "POST":
         # 在线微调 notes.tex 指定行段，可选立即触发重编 PDF
@@ -437,18 +444,24 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
             handler._json({"error": f"行号越界（有效范围 1–{len(lines)}）"}, 400)
             return True
         new_lines = lines[:start_ln - 1] + replacement.replace("\r\n", "\n").split("\n") + lines[end_ln:]
-        tmp = tex_path.with_suffix(".tex.edit.tmp")
-        tmp.write_text("\n".join(new_lines), encoding="utf-8", newline="\n")
-        tmp.replace(tex_path)
-        attempt = None
-        if body.get("recompile", True):
-            conn = _qconn()
-            try:
-                attempt = storemod.retry(conn, owner, jid,
-                                         allow_succeeded=True,
+        conn = _qconn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            current = storemod.get_job(conn, owner, jid)
+            if (not current or current["attempt"] != row["attempt"]
+                    or current["status"] != row["status"]
+                    or tex_path.read_text(encoding="utf-8") != raw_text):
+                handler._json({"error": "任务或原稿已变化，请刷新后重新编辑。"}, 409)
+                return True
+            tmp = tex_path.with_suffix(".tex.edit.tmp")
+            tmp.write_text("\n".join(new_lines), encoding="utf-8", newline="\n")
+            tmp.replace(tex_path)
+            attempt = None
+            if body.get("recompile", True):
+                attempt = storemod.retry(conn, owner, jid, allow_succeeded=True,
                                          params_patch={"review_edited": True})
-            finally:
-                conn.close()
+        finally:
+            conn.close()
         handler._json({"ok": True, "lines": len(new_lines), "attempt": attempt})
         return True
     if action == "live-preview" and method == "GET":

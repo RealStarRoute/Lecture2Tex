@@ -606,8 +606,8 @@ class ReviewUiTest(unittest.TestCase):
                 res.locator(".rv-save-btn").first.click()
             first_line = (work / "notes.tex").read_text(encoding="utf-8").splitlines()[0]
             self.assertEqual(first_line, "% edited line 1")
-            with page.expect_response(lambda r: f"/api/jobs/{jid}/ignore-review" in r.url and r.status == 200):
-                res.locator(".rv-ignore-btn").click()
+            # 编辑后任务已重新排队，不能对同一任务再次发起标红编译。
+            res.locator(".rv-ignore-btn").wait_for(state="hidden")
         finally:
             page.close()
 

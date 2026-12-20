@@ -12,6 +12,18 @@ sys.path.insert(0, str(HERE.parent))
 import tex_to_pdf as T  # noqa: E402
 
 
+class ReviewLayoutTest(unittest.TestCase):
+    def test_refit_preserves_markers_and_numbered_equations(self):
+        src = (r"\usepackage{graphicx}" + "\n" + r"\begin{document}" + "\n" +
+               r"\[a+b+c\]" + "\n" + r"\[x\tag{1}\]" + "\n" + r"\flag{2}")
+        out = T._fit_review_copy(src)
+        self.assertEqual(out.count(r"\resizebox"), 1)
+        self.assertIn(r"1.2\linewidth", out)
+        self.assertIn(r"\[x\tag{1}\]", out)
+        self.assertIn(r"\flag{2}", out)
+        self.assertEqual(out.count("a+b+c"), 1)
+
+
 class PickTexTest(unittest.TestCase):
     def test_prefers_notes_tex(self):
         with tempfile.TemporaryDirectory() as td:

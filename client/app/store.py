@@ -357,11 +357,15 @@ def retry(conn, owner_id: str, jid: str, *, allow_succeeded: bool = False,
         cur_params.pop("review_edited", None)
         cur_params.update(params_patch or {})
         params_json = json.dumps(cur_params, ensure_ascii=False)
-    conn.execute(
+    changed = conn.execute(
         "UPDATE jobs SET status='queued', stage='queued', progress=0, eta=0,"
         " pipeline_step='', attempt=?, worker_id=NULL, lease_until=NULL,"
         " cancel_requested=0, error_code='', error='', started_at=NULL, finished_at=NULL,"
-        " params_json=? WHERE id=?", (new_attempt, params_json, jid))
+        " params_json=? WHERE id=? AND owner_id=? AND status=? AND attempt=?",
+        (new_attempt, params_json, jid, owner_id, row["status"], row["attempt"]))
+    if changed.rowcount != 1:
+        conn.rollback()
+        return None
     append_event(conn, jid, new_attempt, "status",
                  {"status": "queued", "retry_of": row["attempt"]})
     conn.commit()
