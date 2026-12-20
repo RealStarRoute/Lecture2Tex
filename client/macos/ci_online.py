@@ -87,7 +87,7 @@ def test_install(root, tmp):
             assert online.ensure("generate", print, None) == env
     subprocess.run([sys.executable, "-B", "-c", """
 from pathlib import Path
-import sys, tempfile
+import hashlib, json, sys, tempfile
 sys.path.insert(0, "steps/06_dsh_writer")
 import numeric_evidence, remote_dsh_client
 import cv2, numpy as np
@@ -98,9 +98,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert writer.isOpened()
     writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
     writer.release()
-    (work / "fuse.json").write_text('{"pages":[]}')
+    image = work / "pictures/diagram.png"
+    image.parent.mkdir()
+    assert cv2.imwrite(str(image), np.full((120, 160, 3), 200, dtype=np.uint8))
+    key = hashlib.sha256(numeric_evidence.VISION_PROMPT.encode() + image.read_bytes()).hexdigest()
+    cache = work / "chapter_vision"
+    cache.mkdir()
+    (cache / (key + ".txt")).write_text("reaction diagram")
+    blocks = [{"kind": "speech", "t": 0, "text": "Chemical equilibrium"},
+              {"kind": "figure", "image": "pictures/diagram.png", "t": 0}]
+    (work / "fuse.json").write_text(json.dumps({"sections": [{"blocks": blocks}]}))
     numeric_evidence.prepare(work, media)
-    assert (work / "chapter_request.json").is_file()
+    assert json.loads((work / "chapter_request.json").read_text())["visuals"]["pictures/diagram.png"] == "reaction diagram"
     assert remote_dsh_client.pack_lecture_inputs(work)
     import figure_schema, config_center
     for module in (figure_schema, config_center):
