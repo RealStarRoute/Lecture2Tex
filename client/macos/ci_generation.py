@@ -20,6 +20,7 @@ def fixtures(resources: Path):
     sys.path.insert(0, str(resources / "client/macos"))
     import smoke_pipeline as fixture
 
+    fixture.GATEWAY = "https://127.0.0.1:1"
     sys.addaudithook(fixture.offline)
     fixture.require(fixture.ROOT == resources, "未加载目标应用的测试资源")
     return fixture
@@ -33,6 +34,10 @@ def install_gateway(resources: Path):
 
     def gateway(opener, request, *args, **kwargs):
         url = request.full_url.split("?", 1)[0]
+        if url == fixture.GATEWAY + "/api/access/challenge":
+            return io.BytesIO(b'{"bits": 1, "challenge": "ci-test"}')
+        if url == fixture.GATEWAY + "/api/access/enroll":
+            return io.BytesIO(b'{"access": "ci-test", "expires": 1e10}')
         if url == fixture.GATEWAY + "/api/model/v1/chat/completions" and b"image_url" in request.data:
             fixture.require(b"data:image/jpeg;base64," in request.data, "OCR 未提交板图")
             # 第二轮必须收到转写上下文，排除只重试了两次首轮请求的情况。
@@ -118,8 +123,23 @@ esac
     media = tmp / "平方差 讲次.mp4"
     work = tmp / "合成课件" / "1"
     make_video(ffmpeg, media, env)
-    subprocess.run([sys.executable, str(resources / "run_pipeline.py"), str(work), str(media),
-                    "--OCRapi", "--TEXapi"], cwd=resources, env=env, check=True, timeout=480)
+    # 完整模式走桌面客户端的任务处理入口，保留真实的参数选择、子进程调度和输出定位。
+    import threading
+    from unittest.mock import patch
+    sys.path.insert(0, str(resources / "client"))
+    with patch.dict(os.environ, env, clear=True):
+        from app import pipeline
+        require(pipeline.REPO == resources, "未加载目标包的桌面任务处理器")
+        stages = []
+        cancel = threading.Event()
+        timer = threading.Timer(480, cancel.set)
+        timer.start()
+        try:
+            result = pipeline.run_notes(str(media), work, "api", cancel, print,
+                                        lambda stage, _: stages.append(stage), job_name="平方差")
+        finally:
+            timer.cancel()
+        require(result.is_file() and 7 in stages, "客户端未确认讲义生成成功")
 
     def read(name):
         return json.loads((work / name).read_bytes())
@@ -135,6 +155,7 @@ esac
     require(read("build/pdf_check.json")["ok"], "PDF 质检失败")
     import pymupdf
     pdf_path, = (work / "build").glob("*.pdf")
+    require(result.samefile(pdf_path), "客户端返回的 PDF 和生成结果不同")
     with pymupdf.open(pdf_path) as pdf:
         require(len(pdf) == 1 and "两个数的平方之差" in "".join(pdf[0].get_text().split()),
                 "中文 PDF 正文缺失")

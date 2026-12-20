@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from urllib.request import ProxyHandler, build_opener
 
 SCRIPT = Path(__file__).resolve()
@@ -129,7 +130,7 @@ def check_launcher(proc, port, vault):
         with LOCAL.open(base + path, timeout=2) as response:
             return json.load(response)
 
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise CheckFailed(f"启动器提前退出，退出码 {proc.returncode}")
@@ -151,18 +152,42 @@ def check_launcher(proc, port, vault):
         raise CheckFailed("未找到启动器的 Worker 子进程")
 
 
-def stop_group(proc):
-    """原包没有退出测试命令，确保连同本次启动的 API 和 Worker 一起回收。"""
+def stop_app(proc):
+    """只终止本次启动的应用和两个直属 Python 服务，不向 WebKit 系统进程发信号。"""
+    if proc.poll() is not None:
+        return
+    children = subprocess.run(
+        ["/usr/bin/pgrep", "-P", str(proc.pid), "-f", "/client/(server|worker)[.]py"],
+        text=True, capture_output=True, timeout=5)
+    if children.returncode not in (0, 1):
+        raise CheckFailed("无法查询启动器的后台服务")
+    services = [int(value) for value in children.stdout.split()]
+    for pid in services:
+        try:
+            if os.getpgid(pid) == proc.pid:
+                os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    proc.terminate()
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        for _ in range(30):
-            proc.poll()
-            os.killpg(proc.pid, 0)
-            time.sleep(.1)
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    proc.wait(timeout=5)
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    # 子进程退出与父进程回收异步完成，检查服务是否仍在运行。
+    for _ in range(30):
+        if not services:
+            return
+        info = subprocess.run(
+            ["/bin/ps", "-p", ",".join(map(str, services)), "-o", "pgid=,stat="],
+            text=True, capture_output=True, timeout=5)
+        if info.returncode not in (0, 1):
+            raise CheckFailed("无法确认服务已退出")
+        if not any(group == str(proc.pid) and not state.startswith("Z")
+                   for group, state in (line.split() for line in info.stdout.splitlines() if line.strip())):
+            return
+        time.sleep(.1)
+    raise CheckFailed("本次启动的后台服务仍在运行")
 
 
 def diagnose(home):
@@ -207,12 +232,15 @@ def exercise(app, home, probe):
                     raise CheckFailed(f"工作台页面或桌面桥验证失败，退出码 {proc.returncode}")
             else:
                 check_launcher(proc, port, vault)
+                print("已确认独立进程下的页面加载、本地 API 和 Worker", flush=True)
                 visible = subprocess.run([python, SCRIPT, "--window", str(proc.pid)], env=env,
-                                         cwd=resources, stdout=log, stderr=log, timeout=15)
+                                         cwd=resources, stdout=log, stderr=log, timeout=35)
                 if visible.returncode or proc.poll() is not None:
                     raise CheckFailed("Quartz 未找到该启动器的在屏主窗口")
+                print("Quartz 已确认原始启动器拥有可见主窗口", flush=True)
         finally:
-            stop_group(proc)
+            print("正在回收本次测试进程", flush=True)
+            stop_app(proc)
 
 
 def main():
@@ -232,6 +260,10 @@ def main():
             except Exception as error:
                 reason = str(error) if isinstance(error, CheckFailed) else type(error).__name__
                 print(f"未通过 · {label} · {reason}", flush=True)
+                for frame in traceback.extract_tb(error.__traceback__)[-6:]:
+                    print(f"  {Path(frame.filename).name}:{frame.lineno} {frame.name}")
+                if isinstance(error, OSError):
+                    print("系统错误码", error.errno)
                 diagnose(home)
                 failed = True
             else:

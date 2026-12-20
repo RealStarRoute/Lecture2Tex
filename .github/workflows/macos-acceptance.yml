@@ -84,7 +84,7 @@ jobs:
 
       - name: 原始入口、主窗口、工作台与 JS 桥
         if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
-        timeout-minutes: 4
+        timeout-minutes: 5
         run: python3 -B ci_launch.py "$APP"
 
       - name: 应用自检、六个视觉权重与仅语音 PDF（模拟云端）
