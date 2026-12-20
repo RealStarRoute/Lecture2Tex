@@ -40,7 +40,7 @@ jobs:
           python -m unittest discover -s steps/06b_content_review/tests -p 'test_local_patch.py' -t steps/06b_content_review/tests
           python -m unittest discover -s steps/06b_content_review/tests -p 'test_pipeline.py' -t steps/06b_content_review/tests
           python -m unittest discover -s steps/07_tex_to_pdf/tests -p 'test_*.py' -t steps/07_tex_to_pdf/tests
-          cd client && python -m unittest tests.test_auth tests.test_integration tests.test_pku_integration tests.test_queue tests.test_reader tests.test_readonly tests.test_review tests.test_routes_sse tests.test_study_tools tests.test_usage tests.test_vault
+          cd client && python -m unittest tests.test_auth tests.test_integration tests.test_pku_integration tests.test_ondemand tests.test_queue tests.test_reader tests.test_readonly tests.test_review tests.test_routes_sse tests.test_study_tools tests.test_usage tests.test_vault
 
       - name: Run step 01 & 04 unit tests
         run: |

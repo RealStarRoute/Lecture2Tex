@@ -41,10 +41,10 @@ def gpu_profile(output):
         except ValueError:
             continue
     if not choices:
-        raise RuntimeError("本地生成需要支持 BF16 的 NVIDIA 显卡和 CUDA 12.8 驱动。请更新驱动，已有讲义仍可阅读。")
+        raise RuntimeError("本地 GPU 转写需要支持 BF16 的 NVIDIA 显卡和 CUDA 12.8 驱动。")
     mb, index, name = max(choices)
     if mb < 5500:
-        raise RuntimeError("可用显卡总显存低于本地转写所需的约 6 GB，已跳过模型下载。仍可阅读云端讲义。")
+        raise RuntimeError("可用显存低于本地转写所需的约 6 GB。")
     return index, name, mb, 8 if mb >= 14000 else 6 if mb >= 8000 else 2
 
 
@@ -60,7 +60,7 @@ def detect():
              "--format=csv,noheader,nounits"], timeout=15, text=True, errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError("未检测到可用的 NVIDIA 驱动，已跳过大文件下载。仍可阅读已有讲义。") from exc
+        raise RuntimeError("未检测到可用的 NVIDIA 驱动，无法使用本地 GPU 转写。") from exc
     return gpu_profile(result)
 
 

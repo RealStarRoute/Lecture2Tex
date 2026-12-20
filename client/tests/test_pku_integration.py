@@ -49,6 +49,29 @@ class PkuIntegrationTest(unittest.TestCase):
         self._p_root.stop()
         self.tmp.cleanup()
 
+    def test_generate_without_nvidia_defers_hardware_selection(self):
+        handler = Mock()
+        srv = Mock(MGR=None)
+        srv._queue_enabled.return_value = False
+        body = {"pku_course_id": "_100708_1", "video_id": "v_002", "stream_url": "test"}
+        handler._body.return_value = body
+        with (
+            patch.object(pku_sync, "has_cloud_lecture", return_value=False),
+            patch.object(pipeline, "available", return_value=(True, "")),
+            patch.object(pipeline.ondemand, "enabled", return_value=True),
+            patch.object(pipeline.ondemand, "detect", side_effect=RuntimeError("no NVIDIA")) as detect,
+            patch.object(pku_downloader, "clear_stale_enqueued"),
+            patch.object(pku_downloader, "start_stream_download_and_enqueue", return_value={}) as download,
+            patch.object(pku_downloader, "enqueue_bound_video", return_value={}) as reuse,
+        ):
+            for cached in (False, True):
+                body["reuse_video"] = cached
+                pku_routes.dispatch(srv, handler, "POST", "/api/pku/generate", {}, {}, "tester", True)
+                self.assertEqual(handler._json.call_args.args, ({"ok": True, "download": {}},))
+            self.assertTrue(callable(download.call_args.kwargs["enqueue_fn"]))
+            reuse.assert_called_once()
+            detect.assert_not_called()
+
     def test_cloud_lecture_blocks_generation_before_download(self):
         cloud = pku_sync.cloud_sync
         cid = "_100708_1"

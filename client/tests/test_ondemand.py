@@ -27,12 +27,15 @@ class OnDemandTest(unittest.TestCase):
                 patch.object(od, "CACHE", Path(tmp)), patch.object(od, "enabled", return_value=True), \
                 patch.object(od, "detect", side_effect=RuntimeError), \
                 patch.object(od, "_install") as install, patch.object(od, "_lock", return_value=MagicMock()), \
+                patch.object(od.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
                 patch.object(od.subprocess, "run", return_value=MagicMock(returncode=0)):
             specs = {n: dict(size=1, unpack=1, sha256=n) for n in od.REQUIRED}
             (Path(tmp)/"assets.json").write_text(json.dumps(specs))
             (Path(tmp)/"app_version.txt").write_text("test")
             env = od.ensure("generate")
             self.assertEqual(env["ASR_BACKEND"], "api")
+            self.assertEqual(env["ASR_MODE"], "filetrans")
+            self.assertEqual(env["L2T_CPU_ONLY"], "1")
             names = [c.args[0] for c in install.call_args_list]
             self.assertIn("cpu", names)
             self.assertNotIn("runtime", names)
