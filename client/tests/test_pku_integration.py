@@ -66,7 +66,7 @@ class PkuIntegrationTest(unittest.TestCase):
         ):
             for cached in (False, True):
                 body["reuse_video"] = cached
-                pku_routes.dispatch(srv, handler, "POST", "/api/pku/generate", {}, {}, "tester", True)
+                pku_routes.dispatch(srv, handler, "POST", "/api/pku/generate", {}, cfgmod.DEFAULTS, "tester", True)
                 self.assertEqual(handler._json.call_args.args, ({"ok": True, "download": {}},))
             self.assertTrue(callable(download.call_args.kwargs["enqueue_fn"]))
             reuse.assert_called_once()
