@@ -74,7 +74,7 @@ jobs:
           app="$RUNNER_TEMP/Mac Test/记学.app"
           root="$app/Contents/Resources"
           test -x "$app/Contents/MacOS/Jixue"
-          lipo -verify_arch "$ARCH" "$app/Contents/MacOS/Jixue"
+          lipo "$app/Contents/MacOS/Jixue" -verify_arch "$ARCH"
           echo "APP=$app" >> "$GITHUB_ENV"
           echo "RES=$root" >> "$GITHUB_ENV"
           echo "TECTONIC_CACHE_DIR=$HOME/Library/Application Support/记学/Tectonic-v33" >> "$GITHUB_ENV"
