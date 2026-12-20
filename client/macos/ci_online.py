@@ -80,7 +80,7 @@ def test_install(root, tmp):
         env = online.ensure("generate", print, None)
         engine = Path(env["JIXUE_ENGINE"])
         for src in online._overrides():
-            assert (engine / src.relative_to(root / "steps/mac_overlay")).read_bytes() == src.read_bytes()
+            assert (engine / src.relative_to(root.resolve() / "steps/mac_overlay")).read_bytes() == src.read_bytes()
         modules = [engine / "steps" / name for name in ("figure_schema.py", "config_center.py")]
         for module in modules:
             assert module.read_bytes() == (root / "steps" / module.name).read_bytes()
