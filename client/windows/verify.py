@@ -23,7 +23,10 @@ assert (root / "steps/02_asr/assets/silero_vad_v6.onnx").is_file()
 
 assert pipeline.native_windows_python() == Path(sys.executable)
 assert transcribe._find_qwen_asr_python() == sys.executable
-assert Path(transcribe._find_ffmpeg()).parent == root / "tools/bin"
+from app import ondemand
+media_bin = ondemand.media_bin() if (root / "assets.json").is_file() else root / "tools/bin"
+assert Path(transcribe._find_ffmpeg()).parent == media_bin
+assert Path(transcribe._find_ffprobe()).parent == media_bin
 assert Path(summary_pdf._find_tectonic()).parent == root / "tools/bin"
 from webview.platforms import winforms
 if winforms.renderer != "edgechromium":

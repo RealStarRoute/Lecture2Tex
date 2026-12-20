@@ -69,6 +69,11 @@ def _win_to_wsl(p: Path) -> str:
 
 def _find_ffmpeg() -> str | None:
     """按优先级定位本机 ffmpeg：环境变量 → 客户端便携版 → 系统 PATH → ~/.local/bin。"""
+    from . import ondemand
+    if ondemand.enabled():
+        candidate = ondemand.media_bin() / "ffmpeg.exe"
+        if candidate.is_file():
+            return str(candidate)
     explicit = os.environ.get("LECTURE_FFMPEG", "").strip()
     if explicit:
         for candidate in (project_path(explicit), Path(explicit)):

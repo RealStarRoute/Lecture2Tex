@@ -48,6 +48,63 @@ class OnDemandTest(unittest.TestCase):
             od.ensure("media")
             detect.assert_not_called()
 
+    def test_media_install_does_not_overwrite_old_tools(self):
+        import json
+        import zipfile
+        from app import transcribe
+        for current in (False, True):
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cache = root / ".packages"
+                cache.mkdir()
+                source = cache / "download"
+                with zipfile.ZipFile(source, "w") as archive:
+                    for name in od.REQUIRED["media"]:
+                        archive.writestr(name, b"current")
+                        (root / name).parent.mkdir(parents=True, exist_ok=True)
+                        (root / name).write_bytes(b"current" if current else b"old")
+                spec = dict(sha256="a"*64, unpack=14)
+                (root / "assets.json").write_text(json.dumps({"media": spec}))
+                old = root / od.REQUIRED["media"][0]
+                before = old.stat().st_ino
+                with (patch.object(od, "ROOT", root), patch.object(od, "CACHE", cache),
+                      patch.object(od, "enabled", return_value=True),
+                      patch.object(od, "_download", return_value=source)):
+                    od._install("media", spec, lambda _: None, None)
+                    self.assertTrue(od._ready("media", spec))
+                    self.assertEqual(old.stat().st_ino, before)
+                    self.assertEqual(old.read_bytes(), b"current" if current else b"old")
+                    self.assertEqual(od.media_bin() == old.parent, current)
+                    self.assertEqual(Path(transcribe._find_ffmpeg()), od.media_bin() / "ffmpeg.exe")
+                    self.assertEqual(Path(transcribe._find_ffprobe()), od.media_bin() / "ffprobe.exe")
+
+    def test_media_ready_requires_read_access(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(od, "ROOT", Path(tmp)), \
+                patch.object(od, "CACHE", Path(tmp)):
+            (Path(tmp) / "media.ready").write_text("abc")
+            for name in od.REQUIRED["media"]:
+                tool = Path(tmp) / name
+                tool.parent.mkdir(parents=True, exist_ok=True)
+                tool.write_bytes(b"tool")
+            original = Path.open
+
+            def restricted(path, *args, **kwargs):
+                if path.name == "ffmpeg.exe":
+                    raise PermissionError(path)
+                return original(path, *args, **kwargs)
+
+            with patch.object(Path, "open", restricted):
+                self.assertFalse(od._ready("media", {"sha256": "abc"}))
+
+    def test_remux_retries_only_denied_launch(self):
+        from app import pku_downloader as dl
+        with patch.object(dl.time, "sleep"), patch.object(dl.subprocess, "run") as run:
+            run.side_effect = [PermissionError(), "started"]
+            self.assertEqual(dl._run_remux(["ffmpeg.exe"]), "started")
+            run.side_effect = PermissionError()
+            with self.assertRaisesRegex(RuntimeError, "拒绝启动"):
+                dl._run_remux(["ffmpeg.exe"])
+
     def test_resume(self):
         spec = dict(sha256=hashlib.sha256(b"abc").hexdigest(), size=3)
         with tempfile.TemporaryDirectory() as tmp, patch.object(od,"CACHE",Path(tmp)), \

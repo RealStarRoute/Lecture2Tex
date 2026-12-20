@@ -191,7 +191,10 @@ def vision(check):
 
 
 def tools(check):
-    os.environ["PATH"] = str(BIN) + os.pathsep + os.environ.get("PATH", "")
+    search = [str(BIN)]
+    if check and os.environ.get("LECTURE_FFMPEG"):
+        search.insert(0, str(Path(os.environ["LECTURE_FFMPEG"]).parent))
+    os.environ["PATH"] = os.pathsep.join([*search, os.environ.get("PATH", "")])
     archives = {
         "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip": {
             "ffmpeg.exe": "ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07",

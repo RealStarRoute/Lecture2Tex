@@ -95,11 +95,15 @@ def _find_bin(name: str, env_key: str) -> str:
 
 def _find_ffmpeg() -> str:
     ondemand.ensure("media")
+    if ondemand.enabled():
+        return str(ondemand.media_bin() / "ffmpeg.exe")
     return _find_bin("ffmpeg", "LECTURE_FFMPEG")
 
 
 def _find_ffprobe() -> str:
     ondemand.ensure("media")
+    if ondemand.enabled():
+        return str(ondemand.media_bin() / "ffprobe.exe")
     ffprobe = _find_bin("ffprobe", "LECTURE_FFPROBE")
     if Path(ffprobe).is_file():
         return ffprobe

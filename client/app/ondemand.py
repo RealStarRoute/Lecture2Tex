@@ -143,8 +143,79 @@ def _download(name, spec, log, cancel):
     return path
 
 
+def _media_dir(spec):
+    return CACHE / ("media-" + spec["sha256"])
+
+
+def _media_present(directory):
+    try:
+        for rel in REQUIRED["media"]:
+            # 管理员创建的文件可能可以列出，但当前用户读不了。
+            with (directory / Path(rel).name).open("rb") as stream:
+                if not stream.read(1):
+                    return False
+        return True
+    except (PermissionError, FileNotFoundError, IsADirectoryError):
+        return False
+
+
+def media_bin(spec=None):
+    """兼容旧安装，优先使用与当前资源清单对应的独立工具目录。"""
+    if spec is None:
+        spec = json.loads((ROOT / "assets.json").read_text("ascii"))["media"]
+    current = _media_dir(spec)
+    return current if current.is_dir() else ROOT / "tools/bin"
+
+
+def _identical(src, dst):
+    try:
+        if src.stat().st_size != dst.stat().st_size:
+            return False
+        with src.open("rb") as a, dst.open("rb") as b:
+            for chunk in iter(lambda: a.read(1 << 20), b""):
+                if chunk != b.read(len(chunk)):
+                    return False
+            return not b.read(1)
+    except (FileNotFoundError, PermissionError):
+        return False
+
+
+def _publish_media(stage, spec, cancel):
+    # 两个程序成对发布。旧文件可能正在运行、只读或由管理员安装，不能原地覆盖。
+    files = [stage / rel for rel in REQUIRED["media"]]
+    if not all(f.is_file() for f in files):
+        raise RuntimeError("视频工具包缺少 FFmpeg 或 FFprobe，请重试安装。")
+    target = _media_dir(spec)
+    if not target.exists() and all(_identical(f, ROOT / f.relative_to(stage)) for f in files):
+        for f in files:
+            f.unlink()
+        return
+    incoming = stage / "media-pair"
+    incoming.mkdir()
+    for f in files:
+        f.replace(incoming / f.name)
+    for delay in (0, .2, .5, 1, 2):
+        _check(cancel)
+        time.sleep(delay)
+        try:
+            if target.exists():
+                if all(_identical(incoming / f.name, target / f.name) for f in files):
+                    shutil.rmtree(incoming)
+                    return
+                # 不删除仍可能被其他任务引用的旧文件。
+                target.rename(CACHE / ("media-old-" + stage.name))
+            incoming.rename(target)
+            return
+        except PermissionError as exc:
+            if delay == 2:
+                raise RuntimeError(f"无法安装视频工具，请检查当前账户对 {CACHE} 的写入权限及安全软件记录。") from exc
+
+
 def _ready(name, spec):
     flag = CACHE/(name+".ready")
+    if name == "media":
+        return (flag.is_file() and flag.read_text("ascii") == spec["sha256"]
+                and _media_present(media_bin(spec)))
     return (flag.is_file() and flag.read_text("ascii") == spec["sha256"]
             and all((ROOT/x).exists() for x in REQUIRED[name]))
 
@@ -193,7 +264,9 @@ def _install(name, spec, log, cancel):
                 log(f"正在解压{LABELS[name]} {pct}%")
                 last = pct//5
         # 只发布校验过的固定资源，不接触客户端和课程数据。
-        pending = list(stage.iterdir())
+        if name == "media" or "media" in bundled:
+            _publish_media(stage, spec if name == "media" else bundled["media"], cancel)
+        pending = [] if name == "media" else list(stage.iterdir())
         while pending:
             f = pending.pop()
             dst = ROOT/f.relative_to(stage)
@@ -259,6 +332,9 @@ def ensure(name, log=lambda s: None, cancel=None):
             for tool in ("media", "tex"):
                 if not _ready(tool, specs[tool]):
                     _install(tool, specs[tool], log, cancel)
+            media = media_bin(specs["media"])
+            env.update(LECTURE_FFMPEG=str(media / "ffmpeg.exe"), LECTURE_FFPROBE=str(media / "ffprobe.exe"),
+                       PATH=str(media) + os.pathsep + str(ROOT / "tools/bin") + os.pathsep + os.environ.get("PATH", ""))
             stamp = CACHE/"verified"
             key = specs[runtime]["sha256"]+specs[model_asset]["sha256"]+gpu_tag+(ROOT/"app_version.txt").read_text("ascii")
             if missing or not stamp.is_file() or stamp.read_text("utf8") != key:

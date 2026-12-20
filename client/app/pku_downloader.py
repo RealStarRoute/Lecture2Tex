@@ -209,6 +209,23 @@ def _lookup_prefetched_key(aes_keys: dict[str, str] | None, key_url: str, raw_ur
     return None
 
 
+def _run_remux(cmd):
+    # Windows 在解压后短时间内可能仍占用新程序。只重试进程启动失败，不重下视频。
+    for delay in (0, .3, 1, 2):
+        if delay:
+            time.sleep(delay)
+        try:
+            return subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=300, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except PermissionError as exc:
+            if delay == 2:
+                raise RuntimeError(
+                    f"系统拒绝启动视频封装工具 {cmd[0]}。请检查安全软件拦截记录和当前用户的读取、执行权限。"
+                ) from exc
+
+
 def _download_hls_ffmpeg(
     url: str,
     dest: Path,
@@ -372,15 +389,7 @@ def _download_hls_ffmpeg(
             _update_task(key, status="downloading", progress=0.95, msg="正在本地解密封装 MP4…")
             for use_bsf in (True, False):
                 cmd = _build_local_remux_cmd(local_m3u8, tmp_mp4, use_aac_bsf=use_bsf)
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=300,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                res = _run_remux(cmd)
                 if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size >= 1024:
                     remux_ok = True
                     break
