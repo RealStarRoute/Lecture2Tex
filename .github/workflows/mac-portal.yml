@@ -1,0 +1,33 @@
+name: Mac portal 20002
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/mac-portal-20002]
+permissions: {}
+jobs:
+  portal:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 7
+    permissions:
+      contents: write
+    steps:
+      - name: Download pinned private fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/client/macos/ci_portal.py?ref=$GITHUB_SHA" > ci_portal.py
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/910598304" > beta.zip
+          echo '8d9e4929f2303d5eb63ce6f665e9c989a223199d430b188f2f45130c861afdd7  beta.zip' | shasum -a 256 -c -
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/911244431" > patch.zip
+          echo '9711dfcd38274e6b0b90b4fadc5834c7ac822618d72ef892967e316236c5589c  patch.zip' | shasum -a 256 -c -
+      - name: Verify signed overlay and WKWebView layout
+        run: |
+          ditto -x -k beta.zip .
+          unzip -q patch.zip
+          codesign --verify --deep --strict 记学.app
+          记学.app/Contents/Resources/python/bin/python3.11 -B -u ci_portal.py "$PWD/记学.app/Contents/Resources"
+          codesign --verify --deep --strict 记学.app

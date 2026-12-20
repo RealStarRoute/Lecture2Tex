@@ -171,6 +171,13 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
     if dialogs_path.is_file():
         bridge_js += "\n" + dialogs_path.read_text(encoding="utf-8-sig")
     art_js = art_path.read_text(encoding="utf-8", errors="replace") if art_path.is_file() else ""
+    if sys.platform == "darwin" and art_js:
+        portal = CLIENT / "macos" / "portal.js"
+        if portal.is_file():
+            import base64
+            seal = (CLIENT / "web/img/pku_seal.svg").read_bytes()
+            patch = portal.read_text(encoding="utf8").replace("__JX_SEAL__", base64.b64encode(seal).decode("ascii"))
+            art_js = patch + "\n" + art_js
     return bridge_js, art_js
 
 

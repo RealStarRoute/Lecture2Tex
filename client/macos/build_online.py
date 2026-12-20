@@ -20,6 +20,14 @@ def pack(path, files):
             z.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
 
 
+def source(rel):
+    # 延用 20001 的换行，避免 Git 检出方式改变组件摘要、触发整套模型重装。
+    path = ROOT / rel
+    if path.suffix == ".py":
+        return path.read_text(encoding="utf8").replace("\n", "\r\n").encode("utf8")
+    return path.read_bytes()
+
+
 def build(base, dest, version, key, openssl):
     dest.mkdir(parents=True, exist_ok=True)
     c = base/"Contents"
@@ -44,12 +52,12 @@ def build(base, dest, version, key, openssl):
     for rel in ("client/launch_client.py", "client/server.py", "client/app/ondemand.py",
                 "client/app/pipeline.py", "client/app/transcribe.py", "client/macos/desktop.py",
                 "client/macos/mac_update.py", "client/macos/main.py", "client/macos/update.pem",
-                "client/macos/online.py", "client/macos/fetch_asset.py"):
-        shutil.copyfile(ROOT/rel, r/rel)
+                "client/macos/portal.js", "client/macos/online.py", "client/macos/fetch_asset.py"):
+        (r/rel).write_bytes(source(rel))
     with zipfile.ZipFile(resources/"scripts.zip") as z:
         scripts = {name:z.read(name) for name in shared["scripts"]}
     detect = "steps/01_wholeboard_capture/detect_board.py"
-    scripts[detect] = (ROOT/detect).read_bytes()
+    scripts[detect] = source(detect)
     shared["scripts"] = {k:sha256(v).hexdigest() for k,v in scripts.items()}
     pack(r/"scripts.zip", scripts)
     script = (r/"scripts.zip").read_bytes()

@@ -34,7 +34,7 @@ FILES = {
     "eval/filter_screen_boards.py", "eval/quality_scorecard.py", "eval/cost_report.py",
     "steps/02_asr/hotwords-default.txt", "steps/05_refine/profiles.json",
     "steps/06_json_to_tex/prompts/notes.zh.txt", "steps/07_tex_to_pdf/warm_cache.tex",
-    *("client/macos/" + n for n in ("main.py", "__init__.py", "desktop.py",
+    *("client/macos/" + n for n in ("main.py", "__init__.py", "desktop.py", "portal.js",
                                     "smoke_pipeline.py", "smoke_vision.py")),
 }
 
