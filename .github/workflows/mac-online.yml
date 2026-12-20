@@ -1,8 +1,8 @@
-name: Mac schema 20003
+name: Mac perf 20004
 on:
   workflow_dispatch:
   push:
-    branches: [fix/mac-schema-20003]
+    branches: [fix/mac-perf-20004]
 permissions: {}
 jobs:
   test:
@@ -58,7 +58,7 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$1" > "$2.zip"
             echo "$3  $2.zip" | shasum -a 256 -c -
           }
-          download 911442170 update-test 92012e5a334c3cba3c46819bfd3c20a35cfcb2daa8a417f53597def9ecdf326c
+          download 911619694 update-test 9932d1c51a462e38970755cdcdd41d3a260ef92a1ab435e1ae2ffaa52c32ba9e
           unzip -q update-test.zip
           download 910608673 common bdc1bc9934d84c193c381ceae5c390dd072dc491f5136a7c470e762aed58ffd7
           if [ "$(uname -m)" = arm64 ]; then

@@ -21,12 +21,19 @@ def configure(repo: Path) -> Path:
     env = os.environ
     for key in ("L2T_GENERATED_HUB_URL", "L2T_GENERATED_HUB_TOKEN"):
         env.pop(key, None)
+    import platform
+    try:
+        ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError):
+        ram = 0
+    fast = platform.machine() == "arm64" and ram >= 16 * 1024 ** 3
     env.update(
         JIXUE_CONFIG_DIR=str(support), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
         PY=sys.executable, ASR_PY=sys.executable, ASR_BACKEND="api", ASR_MODE="filetrans",
         L2T_CPU_ONLY="1", BOARDSCAN_NVDEC="0",
         JIXUE_MAC_MPS=env.get("JIXUE_MAC_MPS", "auto"), PYTORCH_ENABLE_MPS_FALLBACK="1", WRITER_BACKEND="dsh_remote",
-        WEBUI_WORKER_CONCURRENCY="1", SCAN_WORKERS="1", BOARDSCAN_RENDER_MAX_FRAMES="16",
+        WEBUI_WORKER_CONCURRENCY="1", SCAN_WORKERS="1", BOARDSCAN_RENDER_MAX_FRAMES="24" if fast else "16",
+        JIXUE_MAC_PREFETCH="1" if fast else "0", JIXUE_MAC_AUDIO_STREAM="1",
         YOLO_CONFIG_DIR=str(support), MPLCONFIGDIR=str(support / "Matplotlib"),
         YOLO_AUTOINSTALL="false", YOLO_OFFLINE="true",
     )

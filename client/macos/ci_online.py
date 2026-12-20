@@ -79,6 +79,8 @@ def test_install(root, tmp):
                       side_effect=AssertionError("不应访问公网")):
         env = online.ensure("generate", print, None)
         engine = Path(env["JIXUE_ENGINE"])
+        for src in online._overrides():
+            assert (engine / src.relative_to(root / "steps/mac_overlay")).read_bytes() == src.read_bytes()
         modules = [engine / "steps" / name for name in ("figure_schema.py", "config_center.py")]
         for module in modules:
             assert module.read_bytes() == (root / "steps" / module.name).read_bytes()
@@ -96,8 +98,32 @@ with tempfile.TemporaryDirectory() as tmp:
     media = work / "lecture.avi"
     writer = cv2.VideoWriter(str(media), cv2.VideoWriter_fourcc(*"MJPG"), 5, (320, 240))
     assert writer.isOpened()
-    writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+    for i in range(55):
+        writer.write(np.full((240, 320, 3), i * 4, dtype=np.uint8))
     writer.release()
+    import os, subprocess, wave, time
+    sys.path[:0] = ["steps/01_wholeboard_capture", "steps/02_asr"]
+    import scanner, asr_api
+    def scan(prefetch):
+        os.environ["JIXUE_MAC_PREFETCH"] = prefetch
+        rows = scanner._ffmpeg_decode_segment(media, 0, 11, 1, 160, 120,
+                                             lambda fr: hashlib.sha256(fr).digest(), batch_size=4)
+        assert rows and len(rows) == 11
+        return rows
+    assert scan("0") == scan("1")
+    wav = work / "test.wav"
+    with wave.open(str(wav), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "PCM"))
+        audio.writeframes((np.sin(np.arange(16000 * 90) * 0.1)*15000).astype("<i2").tobytes())
+    start = time.monotonic()
+    samples = len(asr_api.decode_audio_16k(wav))
+    reference = subprocess.check_output([asr_api._find_ffmpeg(), "-loglevel", "error", "-i", str(wav),
+                                         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", "-f", "mp3", "-"])
+    middle = time.monotonic()
+    duration, mp3 = asr_api._mac_filetrans_audio(wav)
+    print("Audio seconds old/new", middle - start, time.monotonic() - middle)
+    assert duration == samples / 16000 == 90 and mp3 == reference
+    print("Exact frames, timestamps and Filetrans audio passed")
     image = work / "pictures/diagram.png"
     image.parent.mkdir()
     assert cv2.imwrite(str(image), np.full((120, 160, 3), 200, dtype=np.uint8))

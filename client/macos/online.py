@@ -134,6 +134,11 @@ def _engine(dest, spec, package, cancel):
         target = dest / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
+    for module in _overrides():
+        target = dest / module.relative_to(ROOT / "steps/mac_overlay")
+        if not target.is_file() or target.is_symlink():
+            raise RuntimeError("引擎补丁与原始脚本不匹配")
+        shutil.copyfile(module, target)
     for name in ("models", "mobileclip2_b.ts", "yoloe-26s-seg.pt"):
         (dest / name).symlink_to(Path("..") / "vision" / name)
 
@@ -176,14 +181,15 @@ def _install(group, dest, cache, spec, log, cancel):
             path = fetch(asset, cache, log if asset["size"] >= 10**7 else lambda _: None,
                          cancel, cert=GATEWAY_CERT, campus=STUDENT_GATEWAY)
         except RuntimeError as exc:
-            if group != "engine":
-                raise RuntimeError(f"{asset['label']} 安装失败。{exc}") from exc
-            log("校内脚本包暂不可用，改用同一版本的内置备份。")
-            path = None
+            raise RuntimeError(f"{asset['label']} 安装失败。{exc}") from exc
         return key, path
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        paths = dict(pool.map(obtain, assets.items()))
+    if group == "engine":
+        # 使用已随热更新验签的内置脚本备份，避免为本地补丁重复请求网关。
+        paths = {"package": None}
+    else:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            paths = dict(pool.map(obtain, assets.items()))
     _check(cancel)
     log("正在安装" + TITLES[group])
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
@@ -218,9 +224,22 @@ def _install(group, dest, cache, spec, log, cancel):
             path.unlink(missing_ok=True)
 
 
+def _overrides():
+    return sorted((ROOT / "steps/mac_overlay/steps").glob("*/*.py"))
+
+
+def _engine_name():
+    # 新旧版本可以独立启动，热更新回滚时也不会加载新脚本。
+    key = hashlib.sha256()
+    for module in _overrides():
+        key.update(module.relative_to(ROOT).as_posix().encode())
+        key.update(hashlib.sha256(module.read_bytes()).digest())
+    return "engine-" + key.hexdigest()[:16]
+
+
 def _ready(dest):
     try:
-        if dest.name == "engine" and not all((dest / n).is_symlink() for n in
+        if dest.name.startswith("engine-") and not all((dest / n).is_symlink() for n in
                                               ("models", "mobileclip2_b.ts", "yoloe-26s-seg.pt")):
             return False
         files = json.loads((dest / ".installed").read_text(encoding="utf8"))
@@ -250,19 +269,22 @@ def ensure(name, log, cancel):
     home = Path(os.environ["JIXUE_CONFIG_DIR"]) / "组件" / version
     cache = home / "下载"
     with _lock(home, cancel):
-        todo = [group for group in GROUPS[name] if not _ready(home / group)]
+        targets = {g: home / g for g in GROUPS[name]}
+        targets["engine"] = home / _engine_name()
+        todo = [group for group in GROUPS[name] if not _ready(targets[group])]
         if todo:
-            size = sum(a["size"] for g in todo for a in spec[g].values())
+            size = sum(a["size"] for g in todo if g != "engine" for a in spec[g].values())
             free = shutil.disk_usage(home).free
             if free < size * 4 + (256 << 20):
                 raise RuntimeError(f"安装组件的空间不足，请先预留 {(size*4+(256<<20))/1e9:.1f} GB。")
-            log(f"首次使用将自动安装组件，下载约 {size / 1e6:.0f} MB，支持断点续传。")
+            if size:
+                log(f"首次使用将自动安装组件，下载约 {size / 1e6:.0f} MB，支持断点续传。")
             for i, group in enumerate(todo, 1):
                 log(f"准备{TITLES[group]}（{i}/{len(todo)}）")
-                _install(group, home / group, cache, spec, log, cancel)
+                _install(group, targets[group], cache, spec, log, cancel)
             log("组件已准备好，继续当前任务。")
         if "engine" in GROUPS[name]:
-            _sync_engine_modules(home / "engine")
-    return {"JIXUE_ENGINE": str(home / "engine"),
+            _sync_engine_modules(targets["engine"])
+    return {"JIXUE_ENGINE": str(targets["engine"]),
             "PYTHONPATH": os.pathsep.join(str(home / group / "site")
                                          for group in GROUPS[name] if group in ("core", "vision"))}

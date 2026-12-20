@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections import deque
 import os
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -285,20 +286,37 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
         ts_buf.clear()
         fr_buf.clear()
 
+    proc = None
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         idx = 0
         assert proc.stdout is not None
-        while True:
-            buf = proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            fr = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
-            ts_buf.append(t0 + idx * sample_s)
-            fr_buf.append(fr)
-            idx += 1
-            if len(fr_buf) >= bs:
-                _flush()
+        if os.getenv("JIXUE_MAC_PREFETCH") == "1" and sys.platform == "darwin":
+            # 只预读下一批，保持单个推理线程、原批大小、原时间戳和跨批状态。
+            with ThreadPoolExecutor(max_workers=1) as reader:
+                pending = reader.submit(proc.stdout.read, frame_bytes * bs)
+                while True:
+                    buf = pending.result()
+                    count = len(buf) // frame_bytes
+                    if not count:
+                        break
+                    pending = reader.submit(proc.stdout.read, frame_bytes * bs)
+                    fr_buf.extend(np.frombuffer(buf, dtype=np.uint8, count=count * frame_bytes)
+                                  .reshape(count, h, w, 3))
+                    ts_buf.extend(t0 + j * sample_s for j in range(idx, idx + count))
+                    idx += count
+                    _flush()
+        else:
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                fr = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
+                ts_buf.append(t0 + idx * sample_s)
+                fr_buf.append(fr)
+                idx += 1
+                if len(fr_buf) >= bs:
+                    _flush()
         _flush()
         while queued:
             _collect()
@@ -308,6 +326,13 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
         return out
     except Exception:  # noqa: BLE001
         return None
+    finally:
+        if proc is not None and sys.platform == "darwin":
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
 
 
 def _resolve_batch_size(det=None) -> int:
