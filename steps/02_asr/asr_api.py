@@ -491,7 +491,10 @@ def transcribe_file(
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         tmp = json_out.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(tr.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = tr.to_dict()
+        if rows:
+            payload["asr"] = {"model": "sensevoice-small-int8"}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(json_out)
         print(f"💾 已写入 {json_out}（{len(segments)} 句，耗时 {time.monotonic() - t0:.1f}s）", flush=True)
     if srt_out is not None:

@@ -1,6 +1,7 @@
 """Mac 离线中文转写。只读已验签组件，不调用网络或在本机编译扩展。"""
 from pathlib import Path
 import re
+from collections import Counter
 import time
 
 import numpy as np
@@ -60,6 +61,19 @@ def sentences(result, start, end):
     return rows
 
 
+def usable_text(text):
+    return bool(re.search(r"\w", text))
+
+
+def weak_vocabulary(ocr, transcript):
+    """跨板重复出现的三字短语是否在语音中系统性缺失。少量板书不作判断。"""
+    counts = Counter()
+    for line in ocr.get("lines", []):
+        counts.update(set(re.findall(r"(?=([\u4e00-\u9fff]{3}))", line.get("text", ""))))
+    terms = [k for k, n in counts.items() if n >= 4]
+    return len(terms) >= 25 and sum(transcript.count(k) < 2 for k in terms) >= len(terms)*.60
+
+
 def recognize(audio, folder, seconds=480):
     import sherpa_onnx
     folder = Path(folder)
@@ -77,7 +91,7 @@ def recognize(audio, folder, seconds=480):
         parts = sentences(st.result, a / SR, b / SR)
         if not parts and np.mean(chunk ** 2) > 1e-5:
             missed += b-a
-        rows.extend(parts)
+        rows.extend(part for part in parts if usable_text(part[2]))
         elapsed = time.monotonic()-t0
         if elapsed > seconds or (elapsed > 35 and elapsed * len(audio) / b > seconds * 1.3):
             raise TimeoutError("本地转写速度不足")
