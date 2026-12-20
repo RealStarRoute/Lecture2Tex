@@ -1,7 +1,7 @@
 name: Mac ASR evaluation
 on:
   push:
-    branches: [ci/mac-asr-20004]
+    branches: [ci/mac-local-20004]
 permissions: {}
 jobs:
   asr:
@@ -20,14 +20,17 @@ jobs:
         run: |
           sysctl -n machdep.cpu.brand_string
           swift -e 'import Metal;print(MTLCreateSystemDefaultDevice()?.name ?? "CPU")'
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          brew install whisper-cpp
-          curl --retry 3 -fsSL 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin' -o model.bin
-          shasum -a 256 model.bin
+          python3 -m venv env
+          source env/bin/activate
+          pip install -q faster-whisper
+          export HF_HUB_DISABLE_XET=1
           python3 - <<'PY'
-          import subprocess,time,json
+          import time,json
+          from faster_whisper import WhisperModel
+          model=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=3)
           for i in range(3):
               start=time.monotonic()
-              subprocess.run(['whisper-cli','-m','model.bin','-l','zh','-t','3','-oj','-of','out','-f','lecture.mp3'],check=True)
-              print('RESULT',json.dumps(dict(elapsed=time.monotonic()-start,segments=[[s['offsets']['from'],s['offsets']['to'],s['text']] for s in json.load(open('out.json'))['transcription']]),ensure_ascii=False))
+              segs,_=model.transcribe('lecture.mp3',language='zh',beam_size=5)
+              rows=[[round(s.start*1000),round(s.end*1000),s.text] for s in segs]
+              print('RESULT',json.dumps(dict(elapsed=time.monotonic()-start,segments=rows),ensure_ascii=False))
           PY
