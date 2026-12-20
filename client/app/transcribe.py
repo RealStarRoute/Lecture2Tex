@@ -434,8 +434,11 @@ def transcribe_cloud(
     """无显卡自动云端 ASR：调用 steps/02_asr/asr_api.py（走托管网关 qwen3-asr-flash）。"""
     import sys as _sys
 
-    if not ASR_API_SCRIPT.is_file():
-        raise FileNotFoundError(f"找不到云端 ASR 脚本：{ASR_API_SCRIPT}")
+    mac_env = ondemand.ensure("asr", on_log, cancel) if ondemand.mac_enabled() else {}
+    asr_script = (Path(mac_env["JIXUE_ENGINE"]) / "steps/02_asr/asr_api.py"
+                  if mac_env else ASR_API_SCRIPT)
+    if not asr_script.is_file():
+        raise FileNotFoundError(f"找不到云端 ASR 脚本：{asr_script}")
     wav_abs = Path(wav_path).resolve()
     api_python = _sys.executable
     if ondemand.enabled():
@@ -452,7 +455,7 @@ def transcribe_cloud(
     with TemporaryDirectory(prefix="l2t_asr_api_") as tmp:
         out_json = Path(tmp) / "asr.json"
         cmd = [
-            api_python, "-u", str(ASR_API_SCRIPT), str(wav_abs),
+            api_python, "-u", str(asr_script), str(wav_abs),
             "--language", q_lang,
             "--workers", os.environ.get("ASR_API_WORKERS", "4"),
             "--json", str(out_json),
@@ -465,7 +468,7 @@ def transcribe_cloud(
         pop_kw: dict = dict(
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
-            env=_clean_subproc_env(),
+            env={**_clean_subproc_env(), **mac_env},
         )
         if os.name == "nt":
             pop_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

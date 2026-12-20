@@ -1,0 +1,47 @@
+name: Mac online beta
+on:
+  push:
+    branches: [ci/mac-online-020-20001]
+permissions: {}
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, os: macos-15}
+          - {arch: x86_64, os: macos-15-intel}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch private beta and test code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/client/macos/ci_launch.py?ref=$GITHUB_SHA" > ci_launch.py
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/910598304" > beta.zip
+          echo '8d9e4929f2303d5eb63ce6f665e9c989a223199d430b188f2f45130c861afdd7  beta.zip' | shasum -a 256 -c -
+      - name: Native bundle signature
+        run: |
+          ditto -x -k beta.zip .
+          app=记学.app
+          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/Jixue"
+          codesign --force --deep --sign - --timestamp=none "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" Jixue.zip
+          swift -e 'import Metal; print("Metal:",MTLCreateSystemDefaultDevice()?.name ?? "unavailable")'
+      - name: Test bundled interpreter and resources
+        run: |
+          记学.app/Contents/MacOS/Jixue --self-test || { tail -40 "$HOME/Library/Logs/记学/startup.log"; exit 1; }
+      - name: Window and JS bridge
+        run: |
+          python3 -B ci_launch.py "$PWD/记学.app"
+          codesign --verify --deep --strict 记学.app
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Mac-beta-${{ matrix.arch }}
+          path: Jixue.zip
+          retention-days: 3

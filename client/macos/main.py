@@ -20,6 +20,16 @@ def main():
     with log.open("a", encoding="utf-8", buffering=1) as output:
         sys.stderr = output
         try:
+            if (ROOT / "mac_version").exists() and "--self-test" not in sys.argv:
+                import mac_update
+                home = Path.home() / "Library/Application Support/记学/热更新"
+                try:
+                    selected = mac_update.select(ROOT, home, (ROOT / "mac_origin").read_text().strip(), output)
+                    sys.path.insert(0, str(selected / "client"))
+                except BlockingIOError:
+                    return 0
+                except Exception:
+                    traceback.print_exc()
             import launch_client
             if sys.argv[1:] == ["--self-test"]:
                 from macos import desktop
@@ -27,6 +37,10 @@ def main():
                 from webview.platforms import cocoa
                 if cocoa.renderer != "wkwebview":
                     raise RuntimeError("无法加载 WKWebView")
+                if (ROOT / "online.json").is_file():
+                    from macos import online
+                    online.self_test()
+                    return 0
                 for test in ("smoke_vision.py", "smoke_pipeline.py"):
                     subprocess.run([sys.executable, str(CLIENT / "macos" / test)], check=True)
                 return 0

@@ -842,7 +842,10 @@ def main(argv: list[str] | None = None) -> int:
                     return
                 if server.poll() is None and worker.poll() is None:
                     from app import updater
-                    updater.mark_boot_ok(REPO)
+                    if mac and "mac_update" in sys.modules:
+                        sys.modules["mac_update"].confirm(REPO)
+                    else:
+                        updater.mark_boot_ok(REPO)
 
             actions._window.events.loaded += confirm_boot
             options = {}

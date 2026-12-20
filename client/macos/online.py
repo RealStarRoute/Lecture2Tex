@@ -1,0 +1,250 @@
+"""通用 Mac 客户端的组件安装器。打开工作台时只设置路径，任务开始后才触网。"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import shutil
+import stat
+import tarfile
+import tempfile
+import time
+from zipfile import ZipFile
+
+from app.config import GATEWAY_CERT, STUDENT_GATEWAY
+from app.ondemand import _ZipSlice
+from .fetch_asset import fetch
+
+ROOT = Path(__file__).resolve().parents[2]
+GROUPS = {
+    "media": ("media",),
+    "tex": ("tex",),
+    "asr": ("media", "engine", "core"),
+    "audio": ("media", "tex", "engine", "core"),
+    "generate": ("media", "tex", "engine", "core", "vision"),
+}
+TITLES = {"media": "视频工具", "tex": "中文排版", "core": "基础运行库",
+          "engine": "制稿脚本", "vision": "视觉模型与运行库"}
+
+
+def _manifest():
+    data = (ROOT / "online.json").read_bytes()
+    arch = platform.machine()
+    if arch not in ("arm64", "x86_64"):
+        raise RuntimeError("无法识别这台 Mac 的处理器。")
+    doc = json.loads(data)
+    spec = {**doc["shared"], **doc[arch]}
+    return arch + "-" + hashlib.sha256(data).hexdigest()[:16], spec
+
+
+def configure(support):
+    version, _ = _manifest()
+    home = support / "组件" / version
+    media, tex = home / "media", home / "tex"
+    os.environ.update(TECTONIC=str(tex / "tectonic"), TECTONIC_CACHE_DIR=str(tex / "cache"),
+                      LECTURE_FFMPEG=str(media / "ffmpeg"), LECTURE_FFPROBE=str(media / "ffprobe"),
+                      PATH=os.pathsep.join([str(media), str(tex), os.environ.get("PATH", os.defpath)]))
+
+
+def self_test():
+    """轻量客户端自检仅验证内置组件，不因自检或打开工作台联网。"""
+    _, spec = _manifest()
+    with ZipFile(ROOT / "scripts.zip") as backup, ZipFile(ROOT / "tex-extra.zip") as fonts:
+        if fonts.testzip() is not None:
+            raise RuntimeError("内置字体包校验失败")
+        for name, digest in spec["scripts"].items():
+            if hashlib.sha256(backup.read(name)).hexdigest() != digest:
+                raise RuntimeError("脚本备份校验失败")
+    print("记学通用版桌面组件已就绪，首次生成时自动安装制稿组件。", flush=True)
+
+
+def _check(cancel):
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("已取消组件安装，再次生成时会继续。")
+
+
+@contextmanager
+def _lock(home, cancel):
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (home / "install.lock").open("a+b") as lock:
+        while True:
+            _check(cancel)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(.25)
+        yield
+
+
+def _copy(stream, path, cancel, executable=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as out:
+        while buf := stream.read(1 << 20):
+            _check(cancel)
+            out.write(buf)
+    if executable:
+        path.chmod(0o755)
+
+
+def _safe(name):
+    item = PurePosixPath(name)
+    if not item.parts or item.is_absolute() or ".." in item.parts or "\\" in name:
+        raise ValueError("组件文件路径无效")
+    return item
+
+
+def _wheel(archive, dest, cancel):
+    # 只安装库文件，不执行安装脚本，不在用户电脑上调用 pip 或构建编译器。
+    with ZipFile(archive) as z:
+        for member in z.infolist():
+            name = _safe(member.filename)
+            if member.is_dir() or member.filename.startswith("torch/include/"):
+                continue
+            if stat.S_ISLNK(member.external_attr >> 16):
+                raise ValueError("不支持带链接的依赖")
+            if name.parts[0].endswith(".data"):
+                if name.parts[1] not in ("purelib", "platlib"):
+                    continue
+                name = PurePosixPath(*name.parts[2:])
+            with z.open(member) as stream:
+                _copy(stream, dest / name, cancel, bool(member.external_attr >> 16 & 0o111))
+
+
+def _engine(dest, spec, package, cancel):
+    # 校内客户端包有保留期限。只采用与本次 main 逐文件一致的脚本，旧包下线则用内置压缩备份。
+    with ZipFile(package or ROOT / "scripts.zip") as z:
+        for name, digest in spec["scripts"].items():
+            _check(cancel)
+            content = z.read(name)
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise RuntimeError("制稿脚本版本与应用不一致，已停止安装。")
+            path = dest / _safe(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    for name, digest in spec["local"].items():
+        if hashlib.sha256((ROOT / _safe(name)).read_bytes()).hexdigest() != digest:
+            raise RuntimeError("应用文件损坏，请重新解压记学。")
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, target)
+    for name in ("models", "mobileclip2_b.ts", "yoloe-26s-seg.pt"):
+        (dest / name).symlink_to(Path("..") / "vision" / name)
+
+
+def _tex(dest, paths, spec, cancel):
+    with tarfile.open(paths["tectonic"]) as archive, archive.extractfile("tectonic") as stream:
+        _copy(stream, dest / "tectonic", cancel, True)
+    with ZipFile(paths["fonts"]) as resources, ZipFile(ROOT / "tex-extra.zip") as extra:
+        for target, (member, digest) in spec["tex_files"].items():
+            _check(cancel)
+            data = resources.read(member) if member else extra.read(target)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise RuntimeError("中文排版资源损坏。")
+            out = dest / "cache" / _safe(target)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+
+
+def _models(dest, paths, spec, cancel):
+    with ZipFile(paths["clip"]) as z:
+        for name in z.namelist():
+            if not name.endswith("/") and ("/clip/" in name or name.endswith("/LICENSE")):
+                with z.open(name) as stream:
+                    _copy(stream, dest / "site/clip" / _safe(name).name, cancel)
+    with paths["models"].open("rb") as f, ZipFile(_ZipSlice(f, spec["vision"]["models"]["offset"])) as z:
+        for name, digest in spec["models"].items():
+            path = dest / _safe(name)
+            with z.open(name) as stream:
+                _copy(stream, path, cancel)
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise RuntimeError("视觉模型与当前客户端不匹配。")
+
+
+def _install(group, dest, cache, spec, log, cancel):
+    assets = spec[group]
+    def obtain(pair):
+        key, asset = pair
+        try:
+            path = fetch(asset, cache, log if asset["size"] >= 10**7 else lambda _: None,
+                         cancel, cert=GATEWAY_CERT, campus=STUDENT_GATEWAY)
+        except RuntimeError as exc:
+            if group != "engine":
+                raise RuntimeError(f"{asset['label']} 安装失败。{exc}") from exc
+            log("校内脚本包暂不可用，改用同一版本的内置备份。")
+            path = None
+        return key, path
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        paths = dict(pool.map(obtain, assets.items()))
+    _check(cancel)
+    log("正在安装" + TITLES[group])
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp) / "ready"
+        stage.mkdir()
+        if group == "media":
+            for tool in ("ffmpeg", "ffprobe"):
+                with gzip.open(paths[tool]) as stream:
+                    _copy(stream, stage / tool, cancel, True)
+        elif group == "tex":
+            _tex(stage, paths, spec, cancel)
+        elif group == "engine":
+            _engine(stage, spec, paths["package"], cancel)
+        else:
+            for label, archive in paths.items():
+                if label not in ("models", "clip"):
+                    _wheel(archive, stage / "site", cancel)
+            if group == "vision":
+                _models(stage, paths, spec, cancel)
+        _check(cancel)
+        # 缺件时可重建整组。只有完整目录才会在约定位置出现。
+        # Tectonic 会在排版时更新宏包索引，不把可变索引的长度作为重装条件。
+        index = {str(p.relative_to(stage)): p.stat().st_size for p in stage.rglob("*")
+                 if not p.is_symlink() and p.is_file()
+                 and (group != "tex" or p.name == "tectonic" or "files" in p.relative_to(stage).parts)}
+        (stage / ".installed").write_text(json.dumps(index), encoding="utf8")
+        if dest.exists():
+            dest.rename(Path(tmp) / "damaged")
+        stage.rename(dest)
+    for path in paths.values():
+        if path:
+            path.unlink(missing_ok=True)
+
+
+def _ready(dest):
+    try:
+        if dest.name == "engine" and not all((dest / n).is_symlink() for n in
+                                              ("models", "mobileclip2_b.ts", "yoloe-26s-seg.pt")):
+            return False
+        files = json.loads((dest / ".installed").read_text(encoding="utf8"))
+        return bool(files) and all((dest / name).stat().st_size == size for name, size in files.items())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def ensure(name, log, cancel):
+    version, spec = _manifest()
+    home = Path(os.environ["JIXUE_CONFIG_DIR"]) / "组件" / version
+    cache = home / "下载"
+    with _lock(home, cancel):
+        todo = [group for group in GROUPS[name] if not _ready(home / group)]
+        if todo:
+            size = sum(a["size"] for g in todo for a in spec[g].values())
+            free = shutil.disk_usage(home).free
+            if free < size * 4 + (256 << 20):
+                raise RuntimeError(f"安装组件的空间不足，请先预留 {(size*4+(256<<20))/1e9:.1f} GB。")
+            log(f"首次使用将自动安装组件，下载约 {size / 1e6:.0f} MB，支持断点续传。")
+            for i, group in enumerate(todo, 1):
+                log(f"准备{TITLES[group]}（{i}/{len(todo)}）")
+                _install(group, home / group, cache, spec, log, cancel)
+            log("组件已准备好，继续当前任务。")
+    return {"JIXUE_ENGINE": str(home / "engine"),
+            "PYTHONPATH": os.pathsep.join(str(home / group / "site")
+                                         for group in GROUPS[name] if group in ("core", "vision"))}

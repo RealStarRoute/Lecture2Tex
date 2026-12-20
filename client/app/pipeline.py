@@ -345,6 +345,8 @@ def available(backend: str | None = None) -> tuple[bool, str]:
             return False, "Mac 版生成讲义需要云端 API，请选择云端处理。"
         if not cfgmod.gateway_url():
             return False, "未配置记学服务入口，请从 Mac 客户端启动。"
+        if ondemand.mac_enabled():
+            return True, "首次生成时自动准备本机组件"
         if not RUN_PY.is_file():
             return False, "缺少 run_pipeline.py，请重新安装记学 Mac 客户端。"
         return True, str(RUN_PY)
@@ -738,7 +740,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if not ok:
         raise PipelineError(why)
     media = Path(media_path).resolve()
-    generation_env = ondemand.ensure("generate", lambda msg: on_log("准备组件 · " + msg), cancel)
+    components = "audio" if audio_only and ondemand.mac_enabled() else "generate"
+    generation_env = ondemand.ensure(components, lambda msg: on_log("准备组件 · " + msg), cancel)
     macos = sys.platform == "darwin"
     env = _native_tools_env(REPO) if macos else dict(os.environ)
     if macos:
@@ -775,6 +778,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                        DEEPSEEK_MODEL=llm["model"].strip())
     usage_jsonl: Path | None = None
     use_win_native = False
+    run_root = REPO
     if windows:
         native_py = native_windows_python()
         work_resolved = work.resolve()
@@ -796,7 +800,10 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
     elif macos:
         # 传绝对路径，不复制视频。保留 POSIX 独立进程组，取消任务时可一并停止子进程。
-        cmd = [sys.executable, "-u", str(RUN_PY), str(work.resolve()), str(media), "--TEXapi"]
+        if ondemand.mac_enabled():
+            env.update(generation_env)
+            run_root = Path(generation_env["JIXUE_ENGINE"])
+        cmd = [sys.executable, "-u", str(run_root / "run_pipeline.py"), str(work.resolve()), str(media), "--TEXapi"]
     else:
         name = _link_video(media, work)
         cmd = ["bash", str(RUN_SH), str(work), name]
@@ -825,7 +832,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if windows and env.get("GENTLE_MODE", "1") != "0":
         creationflags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000)
     try:
-        proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, cwd=str(run_root), env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
                                 encoding="utf-8", errors="replace",
                                 start_new_session=not windows,
