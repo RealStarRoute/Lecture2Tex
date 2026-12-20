@@ -32,6 +32,7 @@ jobs:
           curl -fsSL --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2 -o asr.tar.bz2
           echo '7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  asr.tar.bz2' | shasum -a 256 -c -
           tar xf asr.tar.bz2
+          python -m unittest discover -s steps/02_asr -p test_asr_api.py -k sense
           python - <<'PY'
           import sys,os,time,json,subprocess as sp,hashlib,shutil,pathlib,platform,imageio_ffmpeg
           from unittest.mock import patch
@@ -93,6 +94,16 @@ jobs:
           Path(flag+'.json').write_text(json.dumps(result))
           print("METRICS",flag,json.dumps(result),flush=True)
           """)
-          a,b=measure("0"),measure("1")
-          assert a["digest"]==b["digest"] and b["peak"] < a["peak"]
+          from concurrent.futures import ThreadPoolExecutor
+          def decode():
+              ref=scan("1")
+              for _ in range(21):
+                  assert scan("1")==ref
+              return len(ref)*22
+          with ThreadPoolExecutor(2) as pool:
+              task = pool.submit(decode)
+              b = measure("1")
+              assert task.result()==6710
+          assert b["digest"]=="d763cf92da35f27701f38b9ac2468ba53eb3089fc88bd2f23cf2c7b730c2d283"
+          assert b["peak"] < 1100
           PY

@@ -238,16 +238,24 @@ def _recognize(chunks, folder, seconds, total=None):
     rows = []
     missed = 0
     b = 0
+    # 模型初始化与首块解码包含冷启动，不能把这段时间乘以全讲的窗口数。
+    first_done = None
+    first_end = 0
     for idx, (a, b, chunk) in enumerate(chunks):
         st = rec.create_stream()
         st.accept_waveform(SR, chunk)
         rec.decode_stream(st)
-        parts = sentences(st.result, a / SR, b / SR)
+        parts = [p for p in sentences(st.result, a / SR, b / SR) if usable_text(p[2])]
         if not parts and np.mean(chunk ** 2) > 1e-5:
             missed += b-a
-        rows.extend(part for part in parts if usable_text(part[2]))
+        rows.extend(parts)
         elapsed = time.monotonic()-t0
-        if elapsed > seconds or (total and elapsed > 35 and elapsed * total / b > seconds * 1.3):
+        if first_done is None:
+            first_done, first_end = elapsed, b
+        projected = elapsed
+        if total and total > b and idx >= 5 and b > first_end:
+            projected += (elapsed-first_done) * (total-b) / (b-first_end)
+        if elapsed > seconds or (elapsed > 35 and projected > seconds * 1.3):
             raise TimeoutError("本地转写速度不足")
         if idx % 15 == 0:
             suffix = f"/{total/SR:.0f}" if total else ""
