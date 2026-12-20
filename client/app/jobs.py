@@ -379,6 +379,9 @@ class JobManager:
                 j.progress = 1.0
                 if audio_only:
                     pipeline.export_transcript(work)
+                if j.params.get("edition") and not audio_only:
+                    from .editions import export_personal
+                    export_personal(work, j.params["edition"], j.log)
                 if audio_only or not j.params.get("summarize"):
                     j.status, j.stage, j.progress = "done", "done", 1.0
                     j.finished = time.time()

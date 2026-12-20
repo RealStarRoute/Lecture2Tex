@@ -29,6 +29,13 @@ def _board() -> np.ndarray:
     return img
 
 
+class ParseMathTest(unittest.TestCase):
+    def test_latex_escapes_preserve_existing_and_reject_partial(self):
+        data = R.parse_json(r'{"is_figure":true,"caption":"\alpha \\beta \frac{1}{2}"}')
+        self.assertEqual(data["caption"], r"\alpha \beta \frac{1}{2}")
+        self.assertIsNone(R.parse_json(r'{"caption":"\alpha", "is_figure":'))
+
+
 class GrowBoxTest(unittest.TestCase):
     def test_stroke_cut_by_box_edge_is_pulled_in(self):
         box = R.grow_box(_board(), [30, 40, 170, 72])
@@ -83,6 +90,21 @@ class RefineOneTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_hd_slide_not_upsampled_twice(self):
+        from unittest.mock import patch
+        page = np.full((1080, 1432, 3), 250, dtype=np.uint8)
+        cv2.imwrite(str(self.v / "boards" / "b1.png"), page)
+        pic = dict(self.pic, board_mode="ppt", bbox_native=[100,120,1200,800])
+        for flag, shape in (("1", page.shape), ("0", (2160,2864,3))):
+            with patch.dict(R.os.environ,L2T_GPU_ECONOMY=flag), patch.object(
+                    R, "ask", return_value={"is_figure": True}) as ask:
+                R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
+                full, detail = ask.call_args.args[2]
+                self.assertEqual(full.shape,shape)
+                self.assertGreaterEqual(detail.shape[1],1100)
+                if flag=="1":
+                    self.assertLessEqual(max(detail.shape),1600)
 
     def test_caption_anchor_and_clean_image(self):
         ans = json.dumps({"is_figure": True, "caption": "数轴示意图", "anchor": "例 (0,1)"})

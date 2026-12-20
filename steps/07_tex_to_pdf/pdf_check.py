@@ -152,6 +152,12 @@ def check_compiled_pdf(
 
     # 3. 未解析占位符
     unresolved_placeholders = _PLACEHOLDER_RE.findall(tex_text)
+    # 只有源稿缺少目标标签且成品确实显示了问号，才按失效的交叉引用处理。
+    if any("??" in p["text"] for p in pages):
+        body = re.sub(r"(?m)(?<!\\)%.*$", "", tex_text)
+        labels = set(re.findall(r"\\label\{([^{}]+)\}",body))
+        refs = set(re.findall(r"\\(?:eqref|ref|pageref)\{((?:\d+:)?(?:fig|eq|tab):[\w.:-]+)\}",body))
+        unresolved_placeholders.extend("未解析引用 " + name for name in sorted(refs-labels))
 
     # 4. 时间戳错误包裹结构命令
     wrapped_structure_commands = [m.group(1).strip()[:60] for m in _TSMARK_STRUCT_RE.finditer(tex_text)]

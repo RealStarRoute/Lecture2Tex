@@ -84,8 +84,13 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
 
             with mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/dsh" if x == "dsh" else None), \
                  mock.patch.object(DW, "_resolve_api_config", return_value=("https://api.example/v1", "deepseek", "sk-test")), \
-                 mock.patch("subprocess.run", side_effect=fake_run):
+                 mock.patch("subprocess.run", side_effect=fake_run), \
+                 mock.patch.object(DW, "finalize_dsh_tex", wraps=DW.finalize_dsh_tex) as finalize:
                 rc = DW.run_dsh_writer(lec, out_tex, timeout_s=1800, max_resumes=2)
+                finalize.assert_called_once()
+                raw = (lec / "dsh_work/output/notes.tex").read_text(encoding="utf-8")
+                expected, _ = DW.finalize_dsh_tex(raw, lec, lec / "dsh_work", mark_mode="copy")
+                self.assertEqual(out_tex.read_text(encoding="utf-8"), expected)
 
             self.assertEqual(rc, 0)
             self.assertEqual(len(calls), 2)

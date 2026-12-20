@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfgmod
-from . import pipeline, vault
+from . import pipeline, vault, editions
 
 BOOKLET_DIR = cfgmod.runtime_dir() / "outputs" / "booklets"
 STYLED_DIR = cfgmod.runtime_dir() / "outputs" / "styled"
@@ -402,6 +402,8 @@ def _inject_style_tex(tex: str, style: str, ldir: Path) -> str:
     # 用正斜杠绝对路径确保 XeLaTeX/Tectonic 跨平台可读（在 WSL 下会在编译前用相对 ../ 回退）
     gpath = r"\graphicspath{{../}{./}}"
 
+    if style in editions.EDITIONS:
+        return editions.render(tex, style)
     if style == "ipad":
         inject_pre = (
             "\n% === Lecture2Tex iPad 留白批注版 ===\n"
@@ -443,8 +445,8 @@ def _decorate_ipad_margin(pdf_path: Path) -> int:
         lbl_col = (0.62, 0.63, 0.67)
         for page in doc:
             pw, ph = page.rect.width, page.rect.height
-            # 正文右边界约 21cm - 6.8cm = 14.2cm ≈ 402pt；竖线画在 410pt
-            sep_x = pw * 0.685
+            # 正文右边界约 21cm - 6.8cm = 14.2cm ≈ 402pt；为标点悬挂留出间隙
+            sep_x = pw * 0.705
             page.draw_line((sep_x, 34), (sep_x, ph - 34), color=line_col, width=0.7)
             page.insert_text(
                 (sep_x + 12, 46),
@@ -480,7 +482,7 @@ def _compile_styled_tex(tex_path: Path, out_dir: Path) -> tuple[bool, str]:
         r = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf8", errors="replace",
             env=env,
             timeout=120,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -494,11 +496,13 @@ def _compile_styled_tex(tex_path: Path, out_dir: Path) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -> dict[str, Any]:
+def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True, edition: str = "") -> dict[str, Any]:
     """导出单讲 PDF：标准阅读版（standard）、iPad 留白批注版（ipad）或打印省纸紧凑版（print）。"""
-    if style not in ("standard", "ipad", "print"):
-        raise ValueError("style 必须为 standard、ipad 或 print")
+    if style not in ("standard", "ipad", "print", *editions.EDITIONS):
+        raise ValueError("不支持的讲义版本或配色")
 
+    if edition and (style not in ("ipad", "print") or edition not in editions.LECTURE_EDITIONS):
+        raise ValueError("导出版式只支持完整或精简讲义")
     all_lecs = vault.list_lectures()
     meta = next((x for x in all_lecs if x["id"] == lecture_id), None)
     ldir = vault.resolve_lecture_dir(lecture_id)
@@ -506,6 +510,16 @@ def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -
         raise ValueError("未找到指定讲次")
 
     orig_pdf = vault._find_pdf(ldir)
+    if style.startswith("sheet-"):
+        from . import cheatsheet
+        result = cheatsheet.generate_cheatsheet(meta["course_id"], [lecture_id], columns=1,
+                                                landscape=False, color=style.split("-")[1])
+        src = cheatsheet.resolve_cheatsheet_file(result["id"], "cheatsheet.pdf")
+        if not src:
+            raise ValueError("速查卡编译失败")
+        return dict(result, ok=True, style=style, pdf_path=str(src), size_bytes=src.stat().st_size,
+                    pages_styled=result["pages"],
+                    filename=f"{_safe_name(meta['title'])}_{editions.EDITIONS[style]}.pdf")
     if style == "standard":
         if orig_pdf is None or not orig_pdf.is_file():
             raise ValueError("该讲次尚未编译标准 PDF")
@@ -532,6 +546,8 @@ def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -
         }
 
     tex_path = ldir / "notes.tex"
+    if style in editions.EDITIONS and not tex_path.is_file():
+        raise ValueError("这讲只有 PDF，需要本地完整的 notes.tex 才能换色或精简")
     if not tex_path.is_file() and orig_pdf and compile_pdf:
         fitz = _import_pymupdf()
         sig = hashlib.sha1(f"{lecture_id}|{style}|{orig_pdf.stat().st_mtime_ns}".encode()).hexdigest()[:10]
@@ -560,25 +576,30 @@ def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -
                 _decorate_ipad_margin(path)
             path.replace(final)
         return dict(ok=True, id=f"st_{sig}", style=style, title=meta["title"], filename=fname,
+                    fallback_note="仅有 PDF，保留现有内容与配色，只调整版式。" if edition else "",
                     compiled=True, pages_orig=n, pages_styled=count, size_bytes=final.stat().st_size,
                     pdf_path=str(final), pdf_url=f"/api/tools/styled/st_{sig}/{fname}")
     if not tex_path.is_file():
         raise ValueError("该讲次没有可重排的讲义")
 
     orig_tex = tex_path.read_text(encoding="utf-8", errors="replace")
-    styled_tex = _inject_style_tex(orig_tex, style, ldir)
+    styled_tex = (editions.render(orig_tex, edition, layout=style) if edition
+                  else _inject_style_tex(orig_tex, style, ldir))
 
     # 写到 <ldir>/build/_styled_<style>.tex，确保 ../pictures/... 相对路径零拷贝直接可用
     build_dir = ldir / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
-    tmp_tex = build_dir / f"_styled_{style}.tex"
+    with tempfile.NamedTemporaryFile(dir=build_dir, prefix=f"_styled_{style}_", suffix=".tex", delete=False) as tmp:
+        tmp_tex = Path(tmp.name)
     tmp_tex.write_text(styled_tex, encoding="utf-8")
 
-    sig = hashlib.sha1(f"{lecture_id}|{style}|{tex_path.stat().st_mtime_ns}".encode("utf-8")).hexdigest()[:10]
+    sig = hashlib.sha1(f"{lecture_id}|{style}|{edition}|{tex_path.stat().st_mtime_ns}".encode("utf-8")).hexdigest()[:10]
     out_dir = STYLED_DIR / f"st_{sig}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    suffix_cn = "iPad批注版" if style == "ipad" else "打印省纸版"
+    suffix_cn = editions.EDITIONS.get(style, "iPad批注版" if style == "ipad" else "打印省纸版")
+    if edition:
+        suffix_cn = editions.LECTURE_EDITIONS[edition] + "_" + suffix_cn
     fname = f"{_safe_name(meta['title'])}_{suffix_cn}.pdf"
     final_pdf = out_dir / fname
 
@@ -613,14 +634,15 @@ def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True) -
     if not ok or not compiled_pdf.is_file():
         raise RuntimeError(f"重排编译失败：{err}")
 
-    if final_pdf.exists():
-        final_pdf.unlink()
-    compiled_pdf.rename(final_pdf)
-
-    pages_styled = 0
-    if style == "ipad":
-        pages_styled = _decorate_ipad_margin(final_pdf)
-    else:
+    if (edition or style).endswith("-yellow"):
+        fitz = _import_pymupdf()
+        with fitz.open(str(compiled_pdf)) as doc:
+            editions.marker_strokes(doc)
+            doc.saveIncr()
+    pages_styled = _decorate_ipad_margin(compiled_pdf) if style == "ipad" else 0
+    compiled_pdf.replace(final_pdf)
+    editions.remember_edition(lecture_id, edition or style)
+    if style != "ipad":
         try:
             fitz = _import_pymupdf()
             with fitz.open(str(final_pdf)) as d:
@@ -672,7 +694,7 @@ def _compile_notes_clean(notes_tex: Path, out_dir: Path) -> tuple[bool, str]:
         r = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf8", errors="replace",
             env=env,
             timeout=180,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

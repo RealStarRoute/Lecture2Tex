@@ -144,7 +144,13 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         try:
             if body.get("save") and not local_client:
                 raise ValueError("请从本地客户端导出 PDF")
-            res = pdfmod.build_styled_pdf(lecture_id, style, compile_pdf=True)
+            edition = str(body.get("edition") or "").strip()
+            if edition and not local_client:
+                raise ValueError("请从本地客户端选择讲义样式")
+            if local_client and not edition and style in ("ipad", "print"):
+                from app.editions import last_edition
+                edition = last_edition(lecture_id)
+            res = pdfmod.build_styled_pdf(lecture_id, style, compile_pdf=True, edition=edition)
             if body.get("save"):
                 if not res.get("pdf_path"):
                     raise ValueError("未生成可保存的 PDF 文件")

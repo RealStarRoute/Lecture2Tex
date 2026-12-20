@@ -14,6 +14,22 @@ import pdf_check as PC  # noqa: E402
 
 
 class PdfCheckTest(unittest.TestCase):
+    def test_missing_figure_reference_needs_rendered_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tex = root/"notes.tex"
+            marker = r"图~\ref{03:fig:energy}"
+            for src, rendered, failed in [
+                (marker,"图 ??",True), (marker,"图 7",False),
+                (marker+r"\label{03:fig:energy}","其他问题??",False),
+                ("%"+marker,"其他问题??",False),
+            ]:
+                tex.write_text(src, encoding="utf8")
+                pages=[dict(page=1,text=rendered,images=1)]
+                with mock.patch.object(PC,"_extract_pdf_pages",return_value=pages):
+                    report = PC.check_compiled_pdf(tex,root/"notes.pdf")
+                    self.assertEqual(bool(report["unresolved_placeholders"]),failed)
+
     def test_rejected_pdf_preserves_last_good_copy(self):
         import tex_to_pdf as cli
         with tempfile.TemporaryDirectory() as td:

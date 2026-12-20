@@ -887,6 +887,7 @@ def list_lectures(root: Path | None = None, *, course_name: str | None = None) -
             "has_video": vid is not None,
             "video_name": vid.name if vid else "",
             "has_pdf": pdf is not None,
+            "has_tex": (d / "notes.tex").is_file(),
             "cloud_copy": pdf == d / "cloud.pdf",
             "writing_failed": writing_failed(content) or (content / ".publication-pending").exists(),
             "has_full_pdf": full_pdf is not None,

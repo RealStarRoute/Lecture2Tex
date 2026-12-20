@@ -41,6 +41,43 @@ class NativePipelineTest(unittest.TestCase):
             self.assertEqual(pipeline.resolve_result_file(work, "notes.pdf"), pdf)
             self.assertIn("build/2026-12-10.pdf", pipeline._required_artifacts(work, 7))
 
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_chapter_default_only_with_student_gpu(self):
+        class Captured(Exception):
+            pass
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ),
+            patch.object(pipeline, "available", return_value=(True, "")),
+            patch.object(pipeline.cfgmod, "load", return_value={}),
+            patch.object(pipeline.cfgmod, "notes_api_source", return_value="pipeline"),
+            patch.object(pipeline.cfgmod, "gateway_url") as gateway,
+            patch.object(pipeline, "native_windows_python", return_value=Path("python.exe")),
+            patch.object(pipeline, "_native_tools_env", return_value={}),
+            patch.object(pipeline.ondemand, "ensure") as ensure,
+            patch.object(pipeline.subprocess, "Popen", side_effect=Captured) as launch,
+        ):
+            for asr, team, override, expected in [
+                    ("local",True,None,"1"), ("local",True,"0","0"),
+                    ("api",True,None,None), ("local",False,None,None)]:
+                os.environ.pop("L2T_GPU_ECONOMY", None)
+                os.environ.pop("OCR_WORKERS", None)
+                if override:
+                    os.environ["L2T_GPU_ECONOMY"] = override
+                gateway.return_value = pipeline.cfgmod.STUDENT_GATEWAY if team else ""
+                ensure.return_value = {"ASR_BACKEND": asr}
+                with self.assertRaises(Captured):
+                    pipeline.run_notes("sample.mp4", Path(tmp), "api", threading.Event(), Mock(), Mock())
+                env = launch.call_args.kwargs["env"]
+                self.assertEqual(env.get("L2T_GPU_ECONOMY"), expected)
+                self.assertEqual(env.get("OCR_WORKERS"), "6" if expected == "1" else None)
+            gateway.return_value = pipeline.cfgmod.STUDENT_GATEWAY
+            os.environ["OCR_WORKERS"] = "2"
+            with self.assertRaises(Captured):
+                pipeline.run_notes("sample.mp4", Path(tmp), "api", threading.Event(), Mock(), Mock())
+            self.assertEqual(launch.call_args.kwargs["env"]["OCR_WORKERS"], "2")
+
     def test_native_failures_keep_exit_code(self):
         with (
             tempfile.TemporaryDirectory() as tmp,

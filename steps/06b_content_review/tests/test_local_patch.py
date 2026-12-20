@@ -161,6 +161,15 @@ class StrictBytesTest(unittest.TestCase):
 class OutsideBytesTest(unittest.TestCase):
     """范围之外的字节必须逐字节保留（构造上保证 + 事后校验）。"""
 
+    def test_unchanged_quote_is_not_a_repair(self):
+        with _Workdir() as wd:
+            scan = CR.scan_notes(wd.notes)
+            cand = LP.plan_ranges(scan, [_err()])["candidates"][0]
+            for quote in (cand["quote"], "a^2-b^2 = (a+b)^2"):
+                with self.assertRaisesRegex(LP.PatchError, "未做实质修改"):
+                    LP.validate(scan, cand, dict(start_line=cand["start"], end_line=cand["end"],
+                                                quote=quote, replacement=quote))
+
     def test_outside_bytes_are_identical(self):
         with _Workdir() as wd:
             text, raw = LP.read_strict(wd.notes)

@@ -85,7 +85,32 @@ def verify(token, kind):
         raise ValueError('凭证失效，请重试') from None
 
 
+def device_limit(subject, kind, default):
+    """测试设备可由服务器管理员限时扩容。客户端参数不能设置额度，团队总限额另行结算。"""
+    if not subject or kind not in ("model-daily", "model-fair-daily", "model-tokens"):
+        return default
+    policy_path = os.environ.get("L2T_MODEL_TEST_POLICY")
+    if not policy_path:
+        return default
+    try:
+        with open(policy_path, encoding="utf8") as stream:
+            policy = json.load(stream)
+        if not isinstance(policy, dict):
+            return default
+        now = int(time.time())
+        start, end = int(policy["start"]), int(policy["end"])
+        if not (start <= now < end <= start + 86400):
+            return default
+        if not hmac.compare_digest(hashlib.sha256(subject.encode()).hexdigest(), policy["device_hash"]):
+            return default
+        maximum = 16384 * 10000 if kind == "model-tokens" else 10000
+        return max(default, min(maximum, int(policy[kind])))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return default
+
+
 def consume(subject, kind, amount=1, limit=120, period=60):
+    limit = device_limit(subject, kind, limit)
     bucket = int(time.time()) // period
     with database() as db:
         changed = db.execute('INSERT INTO usage VALUES (?,?,?,?) ON CONFLICT(subject,kind,bucket) DO UPDATE SET amount=amount+excluded.amount WHERE amount+excluded.amount<=?',

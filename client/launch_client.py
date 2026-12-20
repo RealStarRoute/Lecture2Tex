@@ -160,6 +160,9 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
     bridge_path = CLIENT / "web" / "js" / "pku_bridge.js"
     art_path = CLIENT / "web" / "vendor" / "pku_art.user.js"
     bridge_js = f"window.__L2T_LOCAL_BASE__ = {json.dumps(base)};\n"
+    editions_path = bridge_path.parent / "editions.js"
+    if editions_path.is_file():
+        bridge_js += editions_path.read_text(encoding="utf-8-sig") + "\n"
     if bridge_path.is_file():
         bridge_js += bridge_path.read_text(encoding="utf-8", errors="replace")
     dialogs_path = CLIENT / "web" / "js" / "pku_dialogs.js"
@@ -372,13 +375,13 @@ class DesktopActions:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def pku_styled_pdf(self, lecture_id, style):
+    def pku_styled_pdf(self, lecture_id, style, edition=""):
         try:
             return _post_local_json(
                 self._base,
                 "/api/tools/styled-pdf",
-                {"lecture_id": lecture_id, "style": style, "save": True},
-                timeout=180,
+                {"lecture_id": lecture_id, "style": style, "edition": edition, "save": True},
+                timeout=600,
             )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -579,6 +582,7 @@ class DesktopActions:
             try:
                 result = _post_local_json(self._base, "/api/pku/generate", {
                     "pku_course_id": meta["pku_course_id"], "video_id": meta["video_id"],
+                    "edition": meta.get("edition", ""),
                     "reuse_video": True,
                 })
                 return {**result, "msg": "已使用本地视频提交生成任务"}
@@ -671,6 +675,7 @@ class DesktopActions:
             "date": (meta or {}).get("date") or "",
             "teacher": (meta or {}).get("teacher") or res.get("lecturer_name") or "",
             "play_url": (meta or {}).get("play_url") or str(player_url),
+            "edition": meta.get("edition", ""),
             "download_only": bool(meta.get("download_only")),
             "stream_url": res["stream_url"],
             "jwt": res.get("jwt") or "",

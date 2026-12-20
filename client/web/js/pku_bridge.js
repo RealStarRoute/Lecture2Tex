@@ -473,6 +473,7 @@
   }
 
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
+  if (window.name === 'jx-replay-paging' && window !== window.top) return;
 
   // 若 playVideo.action 通过 iframe 嵌套 onlineroomse 播放器，顶层窗口接收中继消息并上报 Python
   window.addEventListener('message', async (ev) => {
@@ -584,6 +585,7 @@
       .l2t-dd{position:relative;display:inline-block}
       .l2t-menu{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:168px;background:#fff;border:1px solid #d6d2cc;
         border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.14);padding:4px;display:flex;flex-direction:column;gap:2px}
+      .l2t-menu{max-height:65vh;overflow:auto}
       .l2t-menu[hidden]{display:none}
       .l2t-menu button{text-align:left;border:none;background:transparent;padding:7px 10px;border-radius:6px;font-size:12.5px;color:#1f2329;cursor:pointer;white-space:nowrap}
       .l2t-menu button:hover{background:#f7f1ee;color:#8c1d24}
@@ -652,8 +654,8 @@
         <button type="button" id="l2tNavStop" title="中止加载">✕</button>
       </span>
       <span class="l2t-nav-sep"></span>
-      <a class="l2t-brand" href="${LOCAL_BASE}/index.html#/courses">记学 · 全部讲义</a>
-      <a href="${LOCAL_BASE}/index.html#/workspace">🎬 本地加工</a>
+      <a class="l2t-brand" href="${LOCAL_BASE}/index.html?from=pku#/courses">记学 · 全部讲义</a>
+      <a href="${LOCAL_BASE}/index.html?from=pku#/workspace">🎬 本地加工</a>
       <button type="button" id="l2tOpenUsageBtn">📊 用量</button>
     `;
     document.body.appendChild(bar);
@@ -916,12 +918,18 @@
     const rows = doc.querySelectorAll('#listContainer_databody > tr, table.inventory tbody > tr');
     rows.forEach(tr => {
       const cells = Array.from(tr.querySelectorAll('td, th')).map(c => c.textContent.trim().replace(/\s+/g, ' '));
-      const a = tr.querySelector('a[href*="playVideo"]') || tr.querySelector('a[href*="video"]') || tr.querySelector('a');
+      const a = tr.querySelector('a[href*="playVideo.action" i],a[href*="/player" i],a[data-video-id][href]');
+      if (!a) return;
+      let url;
+      try { url = new URL(a.getAttribute('href'), baseHref); } catch (_) { return; }
+      if (!/\/(?:playVideo\.action|player)\/?$/i.test(url.pathname)) return;
+      if (!/^https?:$/.test(url.protocol) || (url.origin !== new URL(baseHref).origin &&
+          url.hostname !== 'onlineroomse.pku.edu.cn')) return;
       const title = (cells[0] || '').replace(/^名称\s*[:：]\s*/, '');
       if (!title || title === '名称') return;
       const dateStr = (cells[1] || '').replace(/^时间\s*[:：]\s*/, '');
       const teacher = (cells[2] || '').replace(/^教师\s*[:：]\s*/, '');
-      const playUrl = a ? absUrl(a.getAttribute('href') || '', baseHref) : '';
+      const playUrl = url.href;
       // 链接参数与无 ID 实录统一由后端解析，行号随列表排序变化。
       const videoId = a?.getAttribute('data-video-id') || tr.getAttribute('data-video-id') || '';
       videos.push({
@@ -979,19 +987,27 @@
   }
 
   async function fetchDoc(url) {
-    const r = await fetch(url, { credentials: 'include' });
+    const r = await fetch(url, { credentials: 'include', cache: 'no-store' });
     if (!r.ok) return null;
     const html = await r.text();
     return { doc: new DOMParser().parseFromString(html, 'text/html'), finalUrl: r.url || url };
   }
 
-  function replayNextControl(doc) {
+  function replayTotal(doc) {
+    const text = doc.querySelector('#listContainer_itemcount')?.textContent || '';
+    return Number(/(?:\bof|共|显示)\s*([\d,]+)/i.exec(text)?.[1]?.replace(/,/g, '') || 0);
+  }
+
+  function replayPageControl(doc, backwards = false) {
     const paging = '#listContainer_pagingcontrols, #listContainer_navpaging_top, #listContainer_navpaging_bot, .inventory_paging';
-    const selector = `${paging.split(', ').map(s => `${s} a, ${s} button, ${s} input[type=button]`).join(', ')}, a[rel~=next]`;
+    const selector = `${paging.split(', ').map(s => `${s} a, ${s} button, ${s} input[type=button]`).join(', ')}, a[rel~=next], a[rel~=prev], a[rel~=first]`;
     return Array.from(doc.querySelectorAll(selector)).find(el => {
       if (el.matches(':disabled, [aria-disabled=true], .disabled') || el.closest('.disabled, [aria-disabled=true]')) return false;
       const img = el.querySelector('img');
       const label = [el.rel, el.id, el.title, el.getAttribute('aria-label'), el.textContent, el.value, img?.alt, img?.title].join(' ');
+      if (backwards) return /上一页|上页|首页|第一页|\b(?:first|prev|previous)\b|(?:prev(?:ious)?|first)page|pagingprev|^\s*[‹«<]\s*$/i.test(label)
+        || /(?:^|[_-])(?:prev(?:ious)?|first)(?:[_-]|btn|link|$)/i.test(el.id)
+        || el.textContent.trim() === '1' && !el.matches('[aria-current=page]');
       return /下一页|下页|\bnext\b|nextpage|pagingnext|^\s*[›»>]\s*$/i.test(label)
         || /(?:^|[_-])next(?:[_-]|btn|link|$)/i.test(el.id);
     });
@@ -1015,6 +1031,20 @@
       const previousRows = new Set();
       const pages = new Set();
       let page = first;
+      // Blackboard 会记住上次翻到的页码。先回到第一页，再按顺序读取全部实录。
+      const rewound = new Set();
+      let partial = false;
+      while (page && isReplayPage(page.finalUrl) && isList(page.doc)) {
+        const prev = replayPageControl(page.doc, true);
+        if (!prev) break;
+        const key = signature(parseVideoListDoc(page.doc, page.finalUrl));
+        if (rewound.has(key) || rewound.size >= maxPages) { partial = true; break; }
+        rewound.add(key);
+        let earlier;
+        try { earlier = await nextPage(prev, page, key); } catch (_) {}
+        if (!earlier || !isReplayPage(earlier.finalUrl) || !isList(earlier.doc)) { partial = true; break; }
+        page = earlier;
+      }
       while (page && isReplayPage(page.finalUrl) && isList(page.doc) && pages.size < maxPages) {
         const rows = parseVideoListDoc(page.doc, page.finalUrl);
         const key = signature(rows);
@@ -1022,11 +1052,10 @@
         pages.add(key);
         gathered.push(...rows.filter(row => !previousRows.has(JSON.stringify(row))));
         rows.forEach(row => previousRows.add(JSON.stringify(row)));
-        const next = replayNextControl(page.doc);
+        const next = replayPageControl(page.doc);
         if (!next) {
-          const itemCount = page.doc.querySelector('#listContainer_itemcount')?.textContent || '';
-          const total = Number(/(?:\bof|共)\s*([\d,]+)/i.exec(itemCount)?.[1]?.replace(/,/g, '') || 0);
-          return { videos: gathered, complete: gathered.length >= total };
+          const total = replayTotal(page.doc);
+          return { videos: gathered, complete: !partial && gathered.length >= total };
         }
         try { page = await nextPage(next, page, key); } catch (_) { break; }
       }
@@ -1035,6 +1064,10 @@
 
     let needsNativePaging = false;
     const first = await fetchDoc(start.href);
+    if (first && isReplayPage(first.finalUrl) && !isList(first.doc) &&
+        first.doc.querySelector('#listContainer')?.textContent.includes('找不到条目')) {
+      return { videos: [], complete: true };
+    }
     const result = await collect(first, async (next, page) => {
       const href = next.getAttribute('href');
       if (!href || href.startsWith('#') || /^javascript:/i.test(href) || next.hasAttribute('onclick')) {
@@ -1049,6 +1082,7 @@
     // Blackboard 的按钮可能只调用页面脚本。让同源课程页自己执行翻页。
     const frame = document.createElement('iframe');
     frame.hidden = true;
+    frame.name = 'jx-replay-paging';
     frame.title = '后台同步课堂实录';
     frame.src = start.href;
     document.body.appendChild(frame);
@@ -1110,23 +1144,13 @@
   async function crawlHomeCourses() {
     const api = await waitPyApi(4000);
     if (!api || typeof api.pku_sync_courses !== 'function') return;
-    const links = document.querySelectorAll('a[href*="course_id="], a[href*="launcher?type=Course"]');
-    const map = new Map();
-    links.forEach(a => {
-      const href = absUrl(a.getAttribute('href') || '', location.href);
-      const cid = parseCourseIdFromUrl(href);
-      const name = a.textContent.trim().replace(/\s+/g, ' ');
-      if (cid && name && name.length >= 2 && !map.has(cid)) {
-        map.set(cid, { pku_course_id: cid, raw_name: name, url: href });
-      }
-    });
-    const list = Array.from(map.values());
+    const list = extractHomeCourseList().courses;
     if (!list.length) return;
     await api.pku_sync_courses(list);
 
-    if (sessionStorage.getItem('__l2t_home_crawled__')) return;
-    sessionStorage.setItem('__l2t_home_crawled__', '1');
-    for (const c of list.slice(0, 16)) {
+    for (const c of list) {
+      const key = '__l2t_crawled_' + c.pku_course_id;
+      if (sessionStorage.getItem(key)) continue;
       try {
         const got = await fetchDoc(c.url);
         const navLinks = got ? Array.from(got.doc.querySelectorAll('#courseMenuPalette_contents a[href]')).map(a => ({
@@ -1134,6 +1158,7 @@
           url: absUrl(a.getAttribute('href') || '', got.finalUrl),
         })) : [];
         await syncSingleCourseDeep(c.pku_course_id, c.raw_name, navLinks);
+        sessionStorage.setItem(key, '1');
         await new Promise(r => setTimeout(r, 300));
       } catch (_) {}
     }
@@ -1232,7 +1257,7 @@
       const status = pending || (video?.download?.status === 'downloading' ? '下载中…' : '');
       const readLabel = status || '📖 联动阅读';
       const rUrl = readerUrl(lec.id, lec.has_pdf, lec.has_audio_pdf, lec.has_full_pdf);
-      const csUrl = `${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}&lecture=${encodeURIComponent(lec.id)}`;
+      const csUrl = `${LOCAL_BASE}/index.html?from=pku#/cheatsheet?course=${encodeURIComponent(localCid)}&lecture=${encodeURIComponent(lec.id)}`;
       const badges = [
         lec.review_warnings > 0
           ? `<button type="button" class="l2t-badge warn-btn" data-review-lec="${esc(lec.id)}" data-review-title="${esc(title)}" title="PDF 中已用红下划线与 ?N 标出待确认疑点，点击核对或一键消除红标">⚠ ${lec.review_warnings} 处待确认</button>`
@@ -1269,7 +1294,6 @@
           <div class="l2t-dd">
             <button type="button" class="l2t-btn" data-exp-toggle="1">⬇ 导出 PDF ▾</button>
             <div class="l2t-menu" hidden>
-              ${lec.has_pdf ? `<button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="standard">📄 标准阅读版 PDF</button>` : ''}
               <button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="ipad">✏️ iPad 留白批注版</button>
               <button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="print">🖨 打印省纸紧凑版</button>
             </div>
@@ -1331,7 +1355,7 @@
         if (isReviewBlock) {
           badgeText = '待确认';
           badgeCls = 'busy';
-          progHtml = `<div class="l2t-alerts" style="color:#b26a00">⚠ ${esc(err.slice(0, 140))} <a class="l2t-alert-ts" href="${LOCAL_BASE}/index.html#/workspace">前往工作台确认并继续编译 PDF →</a></div>`;
+          progHtml = `<div class="l2t-alerts" style="color:#b26a00">⚠ ${esc(err.slice(0, 140))} <a class="l2t-alert-ts" href="${LOCAL_BASE}/index.html?from=pku#/workspace">前往工作台确认并继续编译 PDF →</a></div>`;
         } else {
           progHtml = `<div class="l2t-alerts" style="color:#b91c1c">⚠ ${esc(err.slice(0, 140))}</div>`;
         }
@@ -1360,6 +1384,18 @@
     }
 
     const cacheKey = '__l2t_view_cache_' + cid;
+
+    let selectedEdition = window.JixueEditions?.defaultEdition || '';
+    const editionKey = '__l2t_edition_' + cid;
+    try {
+      const saved = localStorage.getItem(editionKey);
+      if (/^(full|brief)-(red|blue|yellow)$/.test(saved)) selectedEdition = saved;
+    } catch (_) {}
+    panel.addEventListener('change', event => {
+      if (!event.target.matches('[data-edition]')) return;
+      selectedEdition = event.target.value;
+      try { localStorage.setItem(editionKey, selectedEdition); } catch (_) {}
+    });
 
     function renderViewObject(view) {
       if (!view || view.error) {
@@ -1396,12 +1432,13 @@
               <p class="l2t-sub">课堂实录 ${st.video_count || 0} 讲 · 本地讲义 ${st.generated_count || 0} 份${cn.available ? ` · 云端 ${cn.lecture_count || (cn.lectures || []).length || 0} 讲` : ''}${sync.failed ? ' · 部分讲义同步失败，重新进入课程可重试' : ''} · 同步通知 ${st.announcement_count || 0} / 作业 ${st.assignment_count || 0} / 课件 ${st.material_count || 0}</p>
             </div>
             <div class="l2t-actions">
+              ${window.JixueEditions?.picker(selectedEdition) || ''}
               ${cloudBtnHtml}
               ${cloudPubHtml}
               ${sync.running ? `<button type="button" class="l2t-btn" disabled>正在同步讲义${sync.total ? ' ' + sync.done + '/' + sync.total : '…'}</button>` :
                 st.generated_count > 0 ? `<button type="button" class="l2t-btn primary" data-bk-course="${esc(localCid)}">📘 整课合订本 PDF</button>` : ''}
-              <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/cheatsheet?course=${encodeURIComponent(localCid)}">📑 A4 速查卡</a>
-              <a class="l2t-btn" href="${LOCAL_BASE}/index.html#/exam-map?course=${encodeURIComponent(localCid)}">🔥 真题热力图</a>
+              <a class="l2t-btn" href="${LOCAL_BASE}/index.html?from=pku#/cheatsheet?course=${encodeURIComponent(localCid)}">📑 A4 速查卡</a>
+              <a class="l2t-btn" href="${LOCAL_BASE}/index.html?from=pku#/exam-map?course=${encodeURIComponent(localCid)}">🔥 真题热力图</a>
               <button type="button" class="l2t-btn" data-toggle-meta="1">📋 通知/作业/课件</button>
             </div>
           </div>
@@ -1461,8 +1498,11 @@
       api.pku_set_last_videolist(pageHref).catch(() => {});
     }
 
+    let refreshSeq = 0;
     async function refreshPanel() {
+      const seq = ++refreshSeq;
       const view = await api.pku_get_course_view(cid);
+      if (seq !== refreshSeq || !panel.isConnected) return;
       if (view && !view.error) {
         try {
           const raw = JSON.stringify(view);
@@ -1473,29 +1513,37 @@
       renderViewObject(view);
     }
 
-    // 已缓存列表先显示，分页同步在后台完成后刷新面板。
-    const syncFirst = (async () => {
-      try {
-        const result = await fetchAllReplayPages(pageHref);
-        if (result.videos.length) {
-          await api.pku_sync_course(cid, { raw_name: rawName, videos: result.videos,
-            videos_partial: !result.complete, nav_links: navLinks });
-        }
-        return result.videos;
-      } catch (_) {
-        return [];
+    // 原生页面已显示的实录即使后台翻页失败也要入库。SPA 的旧 DOM 不能作为本课来源。
+    const visibleVideos = isSpa || parseCourseIdFromUrl(location.href) !== cid
+      ? [] : parseVideoListDoc(document, pageHref);
+    async function syncReplays() {
+      const result = await fetchAllReplayPages(pageHref).catch(() => ({ videos: [], complete: false }));
+      const videos = result.videos;
+      const key = v => JSON.stringify([v.title, v.date, v.teacher]);
+      const seen = new Set(videos.map(key));
+      const extra = visibleVideos.filter(v => !seen.has(key(v)));
+      if (!videos.length && !extra.length) {
+        if (!result.complete) throw Error('未能读取教学网实录，请刷新重试');
+        return;
       }
-    })();
+      const saved = await api.pku_sync_course(cid, { raw_name: rawName, videos: [...videos, ...extra],
+        videos_partial: !result.complete || extra.length > 0, nav_links: navLinks });
+      if (!saved?.ok) throw Error(saved?.error || '课堂实录同步失败');
+      await refreshPanel();
+      if (!result.complete || extra.length) showToast('仅同步了部分实录，原有讲次已保留，请刷新重试');
+    }
+    const syncFirst = syncReplays().catch(err => showToast(err.message || '课堂实录同步失败'));
 
-    async function exportLecturePdf(lid, style) {
-      const result = await api.pku_styled_pdf(lid, style);
+    async function exportLecturePdf(lid, style, edition = selectedEdition) {
+      const result = await api.pku_styled_pdf(lid, style, edition);
       if (!result?.ok || !result.saved_path) {
         throw new Error(result?.error || '未确认 PDF 保存位置，请重试');
       }
-      showToast('PDF 已保存到 ' + result.saved_path, 10000);
+      showToast((result.fallback_note || '') + 'PDF 已保存到 ' + result.saved_path, 10000);
     }
 
     async function studyAction(v, action, style, seconds) {
+      const edition = selectedEdition;
       const vid = v.video_id;
       if (preparing.has(vid)) return;
       function progress(label) {
@@ -1519,11 +1567,11 @@
         if (prepared.error) throw new Error(prepared.error);
         const lid = prepared.id;
         if (action === 'export') {
-          await exportLecturePdf(lid, style);
+          await exportLecturePdf(lid, style, edition);
           return;
         }
         if (action === 'sheet') {
-          location.href = LOCAL_BASE + '/index.html#/cheatsheet?course=' +
+          location.href = LOCAL_BASE + '/index.html?from=pku#/cheatsheet?course=' +
             encodeURIComponent(prepared.course) + '&lecture=' + encodeURIComponent(lid);
           return;
         }
@@ -1899,7 +1947,9 @@
         gen.textContent = gen.dataset.reuseVideo === '1' ? '正在提交…' : '正在解析视频…';
         try {
           // 直接把 playVideo.action 交给隐藏 WebView2 窗口（原生跟随 302 跳转并带完整登录态，不走易被 CORS 拦的 fetch）
+          const edition = selectedEdition;
           const res = await api.pku_capture_stream(playUrl, {
+            edition,
             reuse_video: gen.dataset.reuseVideo === '1',
             pku_course_id: cid,
             video_id: vid,
@@ -1908,7 +1958,8 @@
             teacher: gen.dataset.genTeacher || '',
             play_url: playUrl,
           });
-          if (res && res.ok) showToast(res.msg || '已开始后台下载并生成讲义 PDF');
+          if (res && res.ok) showToast((res.msg || '已开始后台下载并生成讲义 PDF') +
+            (edition ? '。完整讲义会保留，所选副本完成后另存到导出目录。' : ''));
           else showToast((res && res.error) || '请先点击一次「观看原视频」');
         } catch (err) {
           showToast('提交生成任务失败：' + err.message);
@@ -1929,16 +1980,8 @@
     await refreshPanel();
     const hadVideos = (panelState.view?.videos || []).length > 0;
     const stale = (Date.now() / 1000 - (panelState.view?.updated_at || 0)) > 600;
-    if (!hadVideos) {
-      await syncFirst;
-      await refreshPanel();
-    } else {
-      syncFirst.then((freshVids) => {
-        if (freshVids.length && panel.isConnected) {
-          refreshPanel();
-        }
-      });
-    }
+    await syncFirst;
+    if (!panel.isConnected) return;
     if (stale || !hadVideos) {
       syncSingleCourseDeep(cid, rawName, navLinks, refreshPanel, { includeVideos: false }).catch(() => {});
     }
@@ -2019,8 +2062,17 @@
   }
 
   function extractHomeCourseList() {
-    // 优先在「我的课程」portlet 内查找课程列表，兼容不同学期分组
-    const lists = Array.from(document.querySelectorAll('ul.courseListing, ul.portletList-img.courseListing'));
+    // Blackboard 异步装载多个模块。只接管当前学期，历史列表始终由教学网管理。
+    const all = Array.from(document.querySelectorAll('ul.courseListing'));
+    const headings = Array.from(document.querySelectorAll('h1,h2,h3,h4,.portletTitle,.termHeading,[role=heading]'))
+      .filter(h => /^(当前学期课程|本学期课程|历史课程|过往课程|往期课程|Current Courses|Past Courses)/i.test(h.textContent.trim()));
+    const current = h => /^(当前学期课程|本学期课程|Current Courses)/i.test(h.textContent.trim());
+    const lists = all.filter(ul => {
+      const heading = headings.filter(h => h.compareDocumentPosition(ul) & Node.DOCUMENT_POSITION_FOLLOWING).pop();
+      if (heading) return current(heading);
+      // 无模块标题时仅增强首个明确的课程列表，避免把全页链接混在一起。
+      return ul === all[0] && !headings.some(current);
+    });
     let hostContainer = null;
     const map = new Map();
 
@@ -2047,23 +2099,6 @@
     if (lists.length) {
       hostContainer = lists[0].closest('.collapsible') || lists[0].parentElement;
       lists.forEach(ul => harvestFromRoot(ul));
-    } else {
-      const links = document.querySelectorAll('a[href*="launcher?type=Course"], a[href*="course_id="]');
-      links.forEach(a => {
-        if (a.closest('#l2tHomeCourseBoard')) return;
-        const href = absUrl(a.getAttribute('href') || '', location.href);
-        const cid = parseCourseIdFromUrl(href);
-        const rawName = (a.textContent || '').trim().replace(/\s+/g, ' ');
-        if (!cid || !rawName || rawName.length < 2 || map.has(cid)) return;
-        if (!hostContainer) hostContainer = a.closest('.collapsible, .portlet, ul')?.parentElement || a.closest('ul')?.parentElement;
-        map.set(cid, {
-          pku_course_id: cid,
-          raw_name: rawName,
-          clean_name: cleanHomeCourseName(rawName),
-          url: href,
-          teacher: '',
-        });
-      });
     }
     return { hostContainer, origLists: lists, courses: Array.from(map.values()) };
   }
@@ -2073,7 +2108,9 @@
 
     // 隐藏原版平铺课程列表（保留「原始列表」切换按钮）
     const origEls = origLists.length ? origLists : [];
-    const origTermHeads = Array.from(hostContainer.querySelectorAll('.termHeading, h3.termHeading, .courseRole'));
+    const origTermHeads = Array.from(hostContainer.querySelectorAll('.termHeading, .courseRole'))
+      .filter(h => origLists.includes(Array.from(hostContainer.querySelectorAll('ul.courseListing'))
+        .find(ul => h.compareDocumentPosition(ul) & Node.DOCUMENT_POSITION_FOLLOWING)));
     const hiddenOriginals = [...origEls, ...origTermHeads];
     let showOriginal = preferences.showOriginal;
     const setOrigVisible = (vis) => {
@@ -2136,8 +2173,7 @@
         const canDel = !defaults.has(cat);
         const rowsHtml = list.length ? list.map(c => {
           const rp = replays[c.pku_course_id];
-          // 新用户也能直达实录。只有教学网明确提示无录像时才隐藏入口。
-          const hasReplay = rp?.has_replay || !rp?.confirmed_empty || (Date.now() / 1000 - (rp?.checked_at || 0)) > 21600;
+          const hasReplay = rp?.verified && rp.has_replay && rp.video_count > 0;
           const vc = rp ? Number(rp.video_count || 0) : 0;
           const replayHref = `${location.origin}/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=${encodeURIComponent(c.pku_course_id)}&mode=view`;
           return `<li class="l2t-home-course" draggable="true" data-home-cid="${esc(c.pku_course_id)}">
@@ -2370,19 +2406,16 @@
         try {
           const got = await fetchDocFollow(u, 2);
           if (!got || !got.doc) continue;
+          const page = new URL(got.finalUrl, location.href);
+          if (page.origin !== location.origin || parseCourseIdFromUrl(page.href) !== cid) continue;
           const list = got.doc.querySelector('#listContainer_databody, table.inventory, #listContainer');
-          if (list && /暂无(?:课堂)?(?:实录|录像|视频|数据)|没有(?:可显示的)?(?:项目|记录|内容)|无可显示的项目/.test(list.textContent.trim())
-              && !list.querySelector('a[href*="playVideo"]')) {
-            empty = true;
-            continue;
-          }
           const vids = parseVideoListDoc(got.doc, got.finalUrl);
-          if (vids.length > 0) return { has_replay: true, video_count: vids.length };
-          const playLinks = got.doc.querySelectorAll('a[href*="playVideo.action"]').length;
-          if (playLinks > 0) return { has_replay: true, video_count: playLinks };
+          if (vids.length) return { verified: true, has_replay: true, video_count: Math.max(vids.length, replayTotal(got.doc)) };
+          if (list && (/找不到条目|暂无(?:课堂)?(?:实录|录像|视频|数据)|没有(?:可显示的)?(?:项目|记录|内容)|无可显示的项目/.test(list.textContent)
+              || list.matches('#listContainer_databody') && !list.querySelector('tr'))) empty = true;
         } catch (_) {}
       }
-      return empty ? { has_replay: false, confirmed_empty: true, video_count: 0 } : null;
+      return empty ? { verified: true, has_replay: false, confirmed_empty: true, video_count: 0 } : null;
     };
 
     const probeAllReplays = async (force = false) => {
@@ -2392,7 +2425,7 @@
       const need = courses.filter(c => {
         if (force) return true;
         const r = existing[c.pku_course_id];
-        return !r || (!r.has_replay && !r.confirmed_empty) || !r.checked_at || (nowSec - r.checked_at) > 21600;
+        return !r?.verified || (!r.has_replay && !r.confirmed_empty) || !r.checked_at || (nowSec - r.checked_at) > 21600;
       });
       if (!need.length) return;
       state.probingReplays = true;
@@ -2406,6 +2439,7 @@
           const cur = need[idx++];
           const res = await probeSingleCourseReplay(cur.pku_course_id);
           if (!board.isConnected) return;
+          // 网络故障不是空列表；继续显示上次核实过的回放，过期状态下次仍会重试。
           if (!res) continue;
           updates[cur.pku_course_id] = res;
           state.layout.replay_status = {
@@ -2415,11 +2449,14 @@
           renderBoard();
         }
       };
-      await Promise.all(Array.from({ length: Math.min(concurrency, need.length) }, worker));
+      // 教学网重写了 Array.from，忽略第二个参数，必须显式启动检测任务。
+    const tasks = [];
+    for (let i = 0; i < Math.min(concurrency, need.length); i++) tasks.push(worker());
+    await Promise.all(tasks);
       state.probingReplays = false;
       if (Object.keys(updates).length && typeof api.pku_update_home_replays === 'function') {
         const res = await api.pku_update_home_replays(updates);
-        if (res?.replay_status) state.layout.replay_status = res.replay_status;
+        if (res?.replay_status) state.layout.replay_status = { ...res.replay_status, ...state.layout.replay_status };
       }
       renderBoard();
     };
@@ -2773,7 +2810,10 @@
         if (freshMap[t.label]) applyVisibility(freshMap, false);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(concurrency, needProbe.length) }, worker));
+    // 教学网重写了 Array.from，忽略第二个参数，必须显式启动检测任务。
+    const tasks = [];
+    for (let i = 0; i < Math.min(concurrency, needProbe.length); i++) tasks.push(worker());
+    await Promise.all(tasks);
     probingNow = false;
     window.__L2T_NAV_DEBUG__ = { cid, map: freshMap, debug: debugMap };
     try {

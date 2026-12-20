@@ -67,7 +67,7 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                     retries: int = 3, retry_wait: float = 2.0,
                     recorder=None, json_mode: str = "auto",
                     enable_thinking: bool = True,
-                    budget_cap: int = 16384):
+                    budget_cap: int = 16384, purpose: str = "content_review"):
     """做一个 ``complete`` 回调：OpenAI 兼容 ``/chat/completions``。
 
     * 只用标准库 ``urllib``，不引第三方依赖；
@@ -109,6 +109,43 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
     _tls = threading.local()
     _base_max_tokens = int(max_tokens)
     _stats_lock = threading.Lock()
+    daily_limit = threading.Event()
+    # 经费预留冲突时逐步降低同一审校任务的并发，保留每个分块的完整预算。
+    capacity = threading.Condition()
+    concurrency = None
+    in_flight = 0
+
+    def send(opener, req):
+        nonlocal in_flight, concurrency
+        with capacity:
+            capacity.wait_for(lambda: concurrency is None or in_flight < concurrency)
+            if daily_limit.is_set():
+                raise Unavailable(exhausted)
+            in_flight += 1
+        try:
+            with opener(req, timeout=timeout) as resp:
+                return resp.read(4 << 20).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and gateway_for(url):
+                detail = exc.read(2000).decode("utf-8", "replace")
+                try:
+                    reason = json.loads(detail).get("error")
+                except (ValueError, AttributeError):
+                    reason = detail
+                if isinstance(reason, str):
+                    if reason.startswith(("本设备今日生成量较多", "今日团队模型调用次数已用完")):
+                        daily_limit.set()
+                    elif reason.startswith("今日团队模型预算不足"):
+                        with capacity:
+                            if concurrency is None or in_flight <= concurrency:
+                                concurrency = max(1, in_flight // 2)
+                exc.gateway_detail = detail
+            raise
+        finally:
+            with capacity:
+                in_flight -= 1
+                capacity.notify_all()
+    exhausted = "今日模型额度已达上限，已停止审校请求，请待额度恢复后重试"
     _stats = {
         "calls": 0,
         "prompt_tokens": 0,
@@ -136,7 +173,7 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
             "stream": False,
         }
         if gateway_for(url):
-            payload["purpose"] = "content_review"
+            payload["purpose"] = purpose
         cur_thinking = bool(getattr(_tls, "thinking", enable_thinking))
         if api_key and not cur_thinking:
             payload["thinking"] = {"type": "disabled"}
@@ -159,6 +196,8 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         last_error = ""
         for attempt in range(1, max(1, retries) + 1):
+            if daily_limit.is_set():
+                raise Unavailable(exhausted)
             req = urllib.request.Request(url, data=body, headers=headers)
             t0 = time.monotonic()
             try:
@@ -169,18 +208,19 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                     _open = urllib.request.urlopen
                 if gateway_for(url):
                     _open = gateway_open
-                with _open(req, timeout=timeout) as resp:
-                    raw = resp.read(4 << 20).decode("utf-8", "replace")
+                raw = send(_open, req)
                 latency = int((time.monotonic() - t0) * 1000)
             except urllib.error.HTTPError as exc:
                 latency = int((time.monotonic() - t0) * 1000)
                 text = ""
                 try:
-                    text = exc.read(2000).decode("utf-8", "replace")
+                    text = getattr(exc, "gateway_detail", "") or exc.read(2000).decode("utf-8", "replace")
                 except Exception:                        # noqa: BLE001
                     pass
                 _record({}, latency_ms=latency, status="error",
                         http_status=exc.code, error="HTTP %s" % exc.code)
+                if daily_limit.is_set():
+                    raise Unavailable(exhausted) from exc
                 if (exc.code == 400 and "response_format" in payload
                         and "response_format" in text.lower()):
                     # 端点不支持 JSON 模式：去掉再试一次，之后整轮都不再发
@@ -248,11 +288,15 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
     # 用 thread-local 保存每线程的 max_tokens / last_finish_reason，避免并发块互相覆盖。
     _budget_cap = max(int(budget_cap), _base_max_tokens * 2, 16384)
     _host = (urllib.parse.urlparse(url).hostname or "").lower()
-    _is_remote = _host not in ("", "127.0.0.1", "localhost", "::1")
+    _is_remote = _host not in ("", "127.0.0.1", "localhost", "::1") or os.environ.get("CONTENT_REVIEW_PARALLEL") == "1"
 
     class _OpenAIComplete:
         budget_cap = _budget_cap
         is_remote_http = _is_remote
+
+        @property
+        def quota_exhausted(self):
+            return daily_limit.is_set()
 
         @property
         def max_tokens(self) -> int:

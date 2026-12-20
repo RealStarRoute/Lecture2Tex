@@ -42,8 +42,12 @@ class TestRemoteDsh(unittest.TestCase):
             lecture_dir = root / "lec1"
             (lecture_dir / "pictures").mkdir(parents=True)
             (lecture_dir / "boards").mkdir(parents=True)
-            (lecture_dir / "fuse.json").write_text(json.dumps({"segments": []}), encoding="utf-8")
+            (lecture_dir / "fuse.json").write_text(json.dumps({
+                "sections": [{"blocks": [{"kind": "figure", "image": "pictures/fig1.png"}]}]
+            }), encoding="utf-8")
             (lecture_dir / "pictures" / "fig1.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            (lecture_dir / "pictures" / "unused.png").write_bytes(b"not referenced")
+            (lecture_dir / "chapter_request.json").write_text('{"references":[]}')
             (lecture_dir / "video.mp4").write_bytes(b"should-not-be-packed" * 100)
 
             # 验证打包器自动跳过 .mp4
@@ -52,6 +56,8 @@ class TestRemoteDsh(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertIn("fuse.json", names)
                 self.assertIn("pictures/fig1.png", names)
+                self.assertIn("chapter_request.json", names)
+                self.assertNotIn("pictures/unused.png", names)
                 self.assertNotIn("video.mp4", names)
 
             # 构造桩 dsh_writer.py

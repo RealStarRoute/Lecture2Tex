@@ -764,6 +764,11 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         use_win_native = True
         env.update(_native_tools_env(REPO))
         env.update(generation_env)
+        if (backend == "api" and not audio_only and generation_env.get("ASR_BACKEND") == "local"
+                and cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY):
+            if env.setdefault("L2T_GPU_ECONOMY", "1") == "1":
+                # 与整课验收时的板书识别并发一致，仍允许低带宽设备降并发。
+                env.setdefault("OCR_WORKERS", "6")
         env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
         env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
         env.pop("LECTURE_USAGE_DB", None)

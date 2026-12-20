@@ -16,22 +16,50 @@ class HomeOrganizerTest(unittest.TestCase):
             self.skipTest("需要 Chromium 或 Edge")
         src = (Path(__file__).resolve().parents[1] / "web/js/pku_bridge.js").read_text("utf8")
         organizer = src[src.index("function cleanHomeCourseName"):src.index("// ======================== 8.")]
-        html = """<!doctype html><meta charset=utf-8><div class=collapsible></div><script>
+        organizer += src[src.index("function parseCourseIdFromUrl"):src.index("function parseAnnouncementsDoc")]
+        organizer += src[src.index("function replayTotal"):src.index("async function syncSingleCourseDeep")]
+        # file:// 测试页用课程站点的 origin 解析模拟响应，不发外部请求。
+        organizer = organizer.replace("location.origin", "'https://course.pku.edu.cn'")
+        html = """<!doctype html><meta charset=utf-8><h2>当前学期课程</h2><div class=collapsible></div>
+        <h2>历史课程</h2><div id=old><ul class=courseListing><li><a href="?course_id=_3_1">旧课</a></li></ul></div><script>
         const host=document.querySelector('.collapsible'), errors=[];
         const row=n=>'<li><a href="?course_id=_'+n+'_1">课程'+n+'</a></li>';
         const list=()=>host.innerHTML='<ul class="courseListing">'+row(1)+'</ul>';
         const board=()=>document.getElementById('l2tHomeCourseBoard');
         const check=(ok,msg)=>{if(!ok)errors.push(msg)};
-        const esc=String, absUrl=s=>s, parseCourseIdFromUrl=s=>s.split('=')[1];
+        const esc=String;
+        // 教学网使用的旧 Array.from 仅复制元素，忽略 mapFn。
+        const nativeFrom=Array.from;
+        Array.from=items=>nativeFrom(items);
+        const probes=new Set();
+        const pageUrl='https://course.pku.edu.cn/videoList.action?course_id=_1_1';
+        const makePage=(day,link)=>new DOMParser().parseFromString(
+          '<table><tbody id=listContainer_databody><tr><td>2026-12-'+day+'第1-2节</td><td>2026-12-'+day+
+          '</td><td>王立中</td><td><a href="playVideo.action?id='+day+'">观看</a></td></tr>'+
+          '<tr><td>暂无数据</td></tr></tbody></table><div class=inventory_paging>'+link+'</div>','text/html');
+        const fetchDoc=async url=>{
+          if (url.includes('/webapps/')) {
+            probes.add(new URL(url).searchParams.get('course_id'));
+            if (url.includes('_2_1')) return {finalUrl:url,doc:new DOMParser().parseFromString(
+              '<div id=listContainer>找不到条目。</div>', 'text/html')};
+          }
+          const first=url.includes('page=1');
+          const link=first?'<a href="?course_id=_1_1&page=2">下一页</a>':'<a href="?course_id=_1_1&page=1">上一页</a>';
+          return {finalUrl:url,doc:makePage(first?'17':'15',link)};
+        };
+        let paging=false;
         let api=null, calls=0;
         const waitPyApi=async()=>api;
         """ + organizer + """
+        fetchAllReplayPages(pageUrl).then(r=>{
+          paging=r.complete && r.videos.map(v=>v.date).join(',')==='2026-12-17,2026-12-15';
+        });
         list();
         const ready=location.hash==='#ready';
         const connect=()=>{api={pku_get_home_layout:async()=>{
           if(++calls===1&&!ready)throw Error('temporary');
           return {categories:['其他'],course_category:{_1_1:'其他',_2_1:'其他'},
-            replay_status:{_1_1:{checked_at:Date.now()},_2_1:{checked_at:Date.now()}}};
+            replay_status:{}};
         }}};
         if(ready)connect(); else setTimeout(connect,200);
         watchHomeCourseOrganizer();
@@ -53,6 +81,11 @@ class HomeOrganizerTest(unittest.TestCase):
           check(document.querySelectorAll('#l2tHomeCourseBoard').length===1,'restore');
           check(document.querySelectorAll('[data-home-cid]').length===2,'rows');
           check(calls<10,'loop');
+          check(paging,'rewind');
+          check(probes.has('_1_1') && probes.has('_2_1'),'missing-probe');
+          check(document.querySelector('#old ul').style.display!=='none','history-hidden');
+          check(board()?.querySelectorAll('.l2t-replay-btn').length===1,'replay-count');
+          check(board()?.querySelector('[data-home-cid="_1_1"] .l2t-replay-btn'),'wrong-replay');
           document.title=errors.join(',')||'PASS';
         },18000);
         </script>"""

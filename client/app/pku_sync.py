@@ -1080,6 +1080,7 @@ def _normalize_layout(doc: dict[str, Any] | None) -> dict[str, Any]:
         if not str(k).strip() or not isinstance(v, dict):
             continue
         replay_status[str(k)] = {
+            "verified": bool(v.get("verified")),
             "confirmed_empty": bool(v.get("confirmed_empty")),
             "has_replay": bool(v.get("has_replay")),
             "video_count": int(v.get("video_count") or 0),
@@ -1124,6 +1125,8 @@ def get_home_layout_view() -> dict[str, Any]:
         vc = int((meta or {}).get("video_count") or 0)
         if vc > 0:
             prev = replays.get(cid) or {}
+            if prev.get("verified"):
+                continue
             replays[cid] = {
                 "has_replay": True,
                 "video_count": max(vc, int(prev.get("video_count") or 0)),
@@ -1335,6 +1338,7 @@ def update_replay_status(replays: dict[str, Any]) -> dict[str, Any]:
             vc = int(info.get("video_count") or 0)
             has_r = bool(info.get("has_replay", vc > 0))
             layout["replay_status"][k] = {
+                "verified": bool(info.get("verified")),
                 "confirmed_empty": not has_r and bool(info.get("confirmed_empty")),
                 "has_replay": has_r,
                 "video_count": vc,

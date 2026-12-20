@@ -75,7 +75,6 @@ function renderGeneratedCard(title, subtitle, lec, localCourseId, extraPlayUrl =
       <div class="export-dd">
         <button type="button" class="btn-sm" data-export-toggle="1">⬇ 导出 PDF ▾</button>
         <div class="export-menu" hidden>
-          ${lec.has_pdf ? `<button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="standard">📄 标准阅读版 PDF</button>` : ''}
           <button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="ipad">✏️ iPad 留白批注版</button>
           <button type="button" data-styled-lec="${esc(lec.id)}" data-styled-mode="print">🖨 打印省纸紧凑版</button>
         </div>
@@ -341,7 +340,7 @@ function bind() {
           style: stBtn.dataset.styledMode,
           save: Boolean(state.view?.local_client),
         });
-        toast(res.saved_path ? `已导出 ${res.filename} 到下载目录` : `已导出 ${res.filename}`);
+        toast(res.saved_path ? `${res.fallback_note || ""}已导出 ${res.filename} 到下载目录` : `已导出 ${res.filename}`);
         if (!res.saved_path && res.pdf_url) window.open(res.pdf_url, '_blank');
       } catch (err) {
         toast('导出失败：' + err.message);

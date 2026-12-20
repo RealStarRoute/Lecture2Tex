@@ -144,7 +144,7 @@ def _parse(text: str) -> dict:
 
 def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
                     upscale: float = 2.0, max_tokens: int = 2048,
-                    siblings: list[str] | None = None) -> list[dict]:
+                    siblings: list[str] | None = None, *, native_slide: bool = False) -> list[dict]:
     """仲裁一块板；就地改 final_doc，返回仲裁记录。"""
     import cv2
 
@@ -173,11 +173,15 @@ def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
                     final_doc["arbitration_view"] = "contrast"
                 except (ValueError, cv2.error):
                     pass
-    if upscale > 1.0:
+    opts = {}
+    if native_slide and min(img.shape[:2]) >= 1000:
+        # 全高清课件和两次转写一样保持原生采样，避免先插值放大再缩回传输上限。
+        opts["jpeg_quality"] = max(95, int(client.cfg["jpeg_quality"]))
+    elif upscale > 1.0:
         img = cv2.resize(img, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
     try:
         text, _ = client.chat_image(PROMPT.format(items=listing), img,
-                                    max_tokens=max_tokens)
+                                    max_tokens=max_tokens, **opts)
     except Exception as exc:                            # noqa: BLE001
         return [{"error": "%s: %s" % (type(exc).__name__, exc)}]
     answer = _parse(text)
@@ -238,6 +242,10 @@ def main(argv=None) -> int:
     max_tokens = 8192 if args.think else 2048
 
     p1_dir, fin_dir, img_dir = Path(args.pass1_dir), Path(args.final_dir), Path(args.images)
+    slides = set()
+    if os.getenv("L2T_GPU_ECONOMY") == "1":
+        from board_ocr import native_slides
+        slides = native_slides(img_dir.parent / "boards.json")
     jobs = []
     for fin in sorted(fin_dir.glob("*.board_ocr.json")):
         p1 = p1_dir / fin.name
@@ -261,7 +269,7 @@ def main(argv=None) -> int:
         fdoc = json.loads(fin.read_text(encoding="utf-8"))
         pdoc = json.loads(p1.read_text(encoding="utf-8"))
         recs = arbitrate_board(client, img, pdoc, fdoc, args.upscale, max_tokens,
-                               siblings=_siblings(fin.name))
+                               siblings=_siblings(fin.name), native_slide=img.stem in slides)
         if any(r.get("changed") or ("line" in r and fdoc.get("arbitration_view")) for r in recs):
             fin.write_text(json.dumps(fdoc, ensure_ascii=False, indent=2), encoding="utf-8")
         return fin.name, recs

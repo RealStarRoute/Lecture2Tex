@@ -23,6 +23,24 @@ from app.routes import model_gateway
 
 
 class SharedBudgetTest(unittest.TestCase):
+    def test_server_test_device_grant_is_scoped_and_expires(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                "L2T_MODEL_TEST_POLICY": str(Path(tmp)/"policy.json")}):
+            dest = Path(tmp)/"policy.json"
+            kind = "model-tokens"
+            now = int(time.time())
+            rule = {"device_hash": hashlib.sha256(b"qa").hexdigest(), "start": now-1,
+                    "end": now+900, kind: 64000000, "upload": 999}
+            dest.write_text(json.dumps(rule))
+            self.assertEqual(security.device_limit("qa", kind, 24000000), 64000000)
+            self.assertEqual(security.device_limit("student", kind, 24000000), 24000000)
+            self.assertEqual(security.device_limit("qa", "upload", 5), 5)
+            for end in (now-1, now+86401):
+                dest.write_text(json.dumps(dict(rule, end=end)))
+                self.assertEqual(security.device_limit("qa", kind, 24000000), 24000000)
+            dest.write_text("invalid")
+            self.assertEqual(security.device_limit("qa", kind, 24000000), 24000000)
+
     def test_parallel_reservations_and_rollover(self):
         import sqlite3
         from concurrent.futures import ThreadPoolExecutor

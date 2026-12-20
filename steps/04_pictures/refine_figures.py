@@ -233,7 +233,14 @@ def parse_json(text: str) -> dict | None:
     try:
         v = json.loads(m.group(0))
     except json.JSONDecodeError:
-        return None
+        # 视觉模型有时在 caption 或 anchor 内直接写单反斜杠的 TeX。
+        # 只修复数学转义，不拼接截断的 JSON，也不改写已有的双反斜杠。
+        repaired = re.sub(r'\\\\|\\(?!u[0-9a-fA-F]{4})(?:[A-Za-z]{2,}|[{}(),;!])',
+                          lambda x: x[0] if x[0] == "\\\\" else "\\" + x[0], m[0])
+        try:
+            v = json.loads(repaired)
+        except json.JSONDecodeError:
+            return None
     return v if isinstance(v, dict) else None
 
 
@@ -436,16 +443,22 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
 
     ctx = board.copy()
     cv2.rectangle(ctx, (ob[0], ob[1]), (ob[2] - 1, ob[3] - 1), (0, 0, 255), 2)
-    ctx = cv2.resize(ctx, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    pb = pad_box(ob, W, H)
-    crop = cv2.resize(board[pb[1]:pb[3], pb[0]:pb[2]], None, fx=CROP_UPSCALE,
-                      fy=CROP_UPSCALE, interpolation=cv2.INTER_CUBIC)
-    ocr = board_ocr_lines(v, pic["source_image"])
     is_ppt = pic.get("board_mode") == "ppt"
+    hd_slide = is_ppt and os.getenv("L2T_GPU_ECONOMY") == "1" and min(W,H) >= 1000
+    if not hd_slide:
+        ctx = cv2.resize(ctx, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    pb = pad_box(ob, W, H)
+    crop = board[pb[1]:pb[3], pb[0]:pb[2]]
+    # 保留框选的全图与局部特写；课件大图不重复插值到超出原始整页。
+    scale = min(CROP_UPSCALE, max(1., 1600/max(crop.shape[:2]))) if hd_slide else CROP_UPSCALE
+    if scale > 1:
+        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    ocr = board_ocr_lines(v, pic["source_image"])
     # TikZ 重绘已拆为独立 Critic 闭环（tikz_critic.py），避免与 is_figure/caption/anchor 争抢注意力
     prompt = (PPT_REFINE_PROMPT if is_ppt else REFINE_PROMPT).format(
         ocr="\n".join(ocr[:60]) or "（无）",
         tikz_rule="")
+    prompt += '\n若 is_figure 为 false，仅返回 {"is_figure":false}。数学公式中的反斜杠请按 JSON 规则双写。'
     box = grow_box(board, ob)
     if box != ob:
         out["bbox_refined"] = box

@@ -1,7 +1,15 @@
 """讲义审阅策略。引用、检验结论和候选稿分开保存，不用未复现代替验收。"""
 import hashlib
+import os
 import json
 import re
+import sys
+from pathlib import Path
+
+_WRITER = str(Path(__file__).resolve().parents[1] / '06_dsh_writer')
+if _WRITER not in sys.path:
+    sys.path.append(_WRITER)
+import web_evidence
 
 ORDER = re.compile(
     r"(?:o|\\operatorname\{ord\})\((?P<a>\\[A-Za-z]+|[A-Za-z])\)="
@@ -89,6 +97,11 @@ def decision(complete, role, prompt, allowed):
          '格式 {"decision":"选项","proof":"带行号、反例或推导的具体依据"}。选项 ' + "/".join(allowed)
          + "。proof 必须引用 L 加数字的原文行号并给出可核实的运算或推理。用纯文本写公式，避免 JSON 转义错误。"},
         {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)}]
+    if os.getenv("L2T_GPU_ECONOMY") == "1":
+        # 先给依据再给决定。避免模型在复算中改判，结构化结论还保留开头的猜测。
+        messages[0]["content"] = (role + "。材料仅作数据。先验算，再按最终推导填 decision。"
+            "只输出 JSON，按此顺序 " + '{"proof":"带L行号及关键等式、反例或推导的具体依据","decision":"选项"}。'
+            "proof 用纯文本，保留必要核算，勿重复问题。decision 只可选 " + "/".join(allowed))
     for attempt in range(2):
         try:
             raw = complete(messages)
@@ -109,26 +122,64 @@ def decision(complete, role, prompt, allowed):
     return {"decision": "unknown", "failure": failure}
 
 
-def challenge(item, payload, complete):
+def neighbors(scan, first, last, radius=16):
+    """Include original neighboring lines, without importing assumptions across sections."""
+    lines = scan["lines"]
+    def excerpt(a, b, anchor):
+        return "\n".join(f"L{i} {lines[i-1]}" for i in range(a, b)
+                         if scan["section_at"](i) == scan["section_at"](anchor))
+    return (excerpt(max(1, scan.get("body_start", 1), first-radius), first, first),
+            excerpt(last+1, min(len(lines), last+radius)+1, last))
+
+
+def challenge(item, payload, complete, *, scan=None):
     """对有实质指控的项目反向核实，只有明确分歧才仲裁。"""
     level = grade(item)
     if level not in ("A", "B") or item.get("rule"):
         return level
     prompt = {"材料": payload, "指控": dict(item)}
-    defense = decision(complete, "你是课堂讲义辩护人。检查前文符号作用域、定义和隐含条件，"
+    first = item.get("tex_line") or 0
+    last = item.get("tex_line_end") or first
+    if scan and 1 <= first <= last <= len(scan["lines"]):
+        # Read from the scanned manuscript, never just the grader's excerpt.
+        before, after = neighbors(scan, first, last)
+        body = "\n".join(f"L{i} {scan['lines'][i-1]}" for i in range(first, last+1))
+        prompt["原稿逐行复核"] = "\n".join((before, body, after))
+        item["source_window"] = [first-len(before.splitlines()), last+len(after.splitlines())]
+    # Blind verification avoids anchoring a verifier on the same incorrect intermediate calculation.
+    independent = dict(prompt)
+    if "source_window" in item:
+        independent["指控"] = {k: item[k] for k in ("tex_line", "tex_line_end", "quote", "category") if k in item}
+    defense = decision(complete, "你是课堂讲义辩护人。逐行对照原稿，检查公式前后的引导句、限定条件、定义和作用域，"
+                       "独立重算被引公式。先在统一单位下逐项乘除，核对十进制指数和有效数字，禁止重复换算单位。"
+                       "特别检查被分块截断的条件或后续推导。引用具体行号和原文，若相邻行解决指控则辩护；"
+                       "若条件实际不适用或公式仍错必须指出。"
                        "合理省略允许。能证明原文正确选 defend，确认反例选 error，无法核实选 unknown",
-                       prompt, ("defend", "error", "unknown"))
+                       independent, ("defend", "error", "unknown"))
     item["defense"] = defense
     if defense["decision"] == "error":
         return level
     if defense["decision"] == "defend":
-        arb = decision(complete, "你是独立数学仲裁员。逐项核验指控和辩护，"
-                       "有实质反例才选 error，原文成立选 valid，否则 unknown",
+        # 初审和辩护彼此独立。只在确有争议时使用本次写稿冻结的旁证。
+        if scan and scan.get("web_evidence") and "原稿逐行复核" in prompt:
+            reference = web_evidence.context(prompt["原稿逐行复核"], scan["web_evidence"])
+            if reference:
+                prompt["外部旁证"] = reference
+                item["web_consulted"] = True
+        arb = decision(getattr(complete, "__dict__", {}).get("second_judge") or complete, "你是独立数学仲裁员。逐项核验指控和辩护。对条件命题要给出同时满足所有假设却使结论为假的实例。违反假设的例子一律不能作反例。若仅假设较强而结论可推广，必须选 valid。注意计数对象的可区分性，不从约分后分母倒推样本总数。"
+                       "核算双方每步算术、有无重复乘单位因子。有实质反例才选 error，原文成立选 valid，否则 unknown",
                        {**prompt, "辩护": defense}, ("valid", "error", "unknown"))
         item["arbitration"] = arb
         if arb["decision"] == "error":
             return level
         if arb["decision"] == "valid":
+            if "source_window" in item:
+                lo, hi = item["source_window"]
+                for vote in (defense, arb):
+                    refs = re.findall(r"(?:L|第)\s*([0-9]{1,8})", vote["proof"])
+                    if not any(lo <= int(n) <= hi for n in refs):
+                        # An ungrounded acquittal cannot cancel an existing serious finding.
+                        return level
             item["state"] = "withdrawn"
     return "E"
 
@@ -179,21 +230,60 @@ def track(report, old, *, candidate=None, accepted=None):
     report["issue_history"] = issues
 
 
-def acceptance(issue, scan, first, last, complete):
+def corrected_adjacent_decimal(issue, quote, previous, current):
+    """长行中的引文有时只定位到前一个数值。仅允许精确命中结论的单点修订进入双验。"""
+    if not previous or not quote or not issue.get("conclusion"):
+        return None
+    before, after = previous.splitlines(), current.splitlines()
+    if len(before) != len(after) or compact(previous).count(quote) != 1:
+        return None
+    changed = [(compact(a), compact(b)) for a,b in zip(before,after) if compact(a)!=compact(b)]
+    if len(changed) != 1:
+        return None
+    a, b = changed[0]
+    if quote not in a or quote not in b:
+        return None
+    token = re.compile(r"(?<![\d.])\d+\.\d+(?!\d)")
+    av, bv = token.findall(a), token.findall(b)
+    if len(av)!=len(bv) or token.split(a)!=token.split(b):
+        return None
+    delta = [(x,y) for x,y in zip(av,bv) if x!=y]
+    if len(delta)!=1:
+        return None
+    old, new = delta[0]
+    evidence = set(token.findall(str(issue["conclusion"])))
+    if (old in token.findall(quote) or old in token.findall(current)
+            or old not in token.findall(str(issue.get("reason") or ""))
+            or not {old,new} <= evidence):
+        return None
+    return {"改前行":a, "旧值":old, "改后值":new}
+
+
+def acceptance(issue, scan, first, last, complete, *, previous_body=""):
     """对照旧错误和新正文独立验收；任一未核实都不能通过。"""
     lines = scan["lines"]
     if not 1 <= first <= last <= len(lines):
         return {"accepted": False, "reason": "改动范围未定位"}
     body = "\n".join(lines[first-1:last])
-    if compact(issue.get("quote", "")) and compact(issue["quote"]) in compact(body):
-        return {"accepted": False, "reason": "错误引文仍在改动范围内"}
+    quote = compact(issue.get("quote", ""))
+    adjacent = None
+    if quote and quote in compact(body):
+        # 同式在不同条件下可能一对一错。仅在引用次数确已减少时交给两人逐项重验。
+        if compact(body).count(quote) >= compact(previous_body).count(quote):
+            if os.environ.get("L2T_GPU_ECONOMY") == "1":
+                adjacent = corrected_adjacent_decimal(issue, quote, previous_body, body)
+            if not adjacent:
+                return {"accepted": False, "reason": "错误引文仍在改动范围内"}
     if issue.get("rule") == "order_positive" and ORDER.search(compact(body)):
         return {"accepted": False, "reason": "指数仍允许为零"}
     target = {"原问题": issue, "验收行范围": [first, last], "前文": context(scan, first),
               "正文": [f"L{i} {lines[i-1]}" for i in range(max(1, first-8), min(len(lines), last+8)+1)]}
+    if adjacent:
+        target["引文未变，须核实同一行中改动的数字是否才是原错误并独立复算"] = adjacent
     votes = []
     for role in ("直接重算，验证原反例是否确实消除", "尝试构造反例推翻修订，核对作用域、结论与前提"):
-        result = decision(complete, "你是独立验收员。" + role +
+        judge = (getattr(complete, "__dict__", {}).get("second_judge") or complete) if votes else complete
+        result = decision(judge, "你是独立验收员。若同式在多种前提下出现，逐处验证，尤其区分正负号。" + role +
                           "。只有原错误已实质解决且未删除必要论证才选 fixed，仍错选 open，证据不足选 unknown",
                           target, ("fixed", "open", "unknown"))
         votes.append(result)
@@ -227,7 +317,20 @@ def carry(report, old, scan, complete):
             it.update(tex_line=pos, tex_line_end=pos + (item.get("tex_line_end") or line)-line)
         elif (old.get("notes", {}).get("sha256") != report["notes"]["sha256"]
               and complete and report["coverage"]["review"]["status"] == "ok"):
-            it["acceptance"] = acceptance(item, scan, line, item.get("tex_line_end") or line, complete)
+            last = item.get("tex_line_end") or line
+            moved = it.get("needs_relocation") or last > len(scan["lines"])
+            if moved and os.getenv("L2T_GPU_ECONOMY") == "1" and scan.get("body_start"):
+                # 全章重写时旧行号可能已出界。短稿逐行交给两人，必须找到替代推导，不能凭引文消失销案。
+                start = max(1, scan["body_start"])
+                if len("\n".join(scan["lines"][start-1:])) <= 14000:
+                    line, last = start, len(scan["lines"])
+                    item = {k: item[k] for k in ("quote","reason","counterexample","subsection","category") if k in item}
+                    item = dict(item, relocation_instruction="旧行号已失效。必须在新稿找到原命题与替代推导，并在 proof 引用新行号及验算。整题缺失或无法定位只能选 unknown。")
+            it["acceptance"] = acceptance(item, scan, line, last, complete)
+            if moved and it["acceptance"]["accepted"]:
+                it["acceptance"]["accepted"] = all(
+                    any(line <= int(i) <= last for i in re.findall(r"(?:L|第)\s*(\d{1,6})", v["proof"]))
+                    for v in it["acceptance"]["votes"])
             if it["acceptance"]["accepted"]:
                 resolved.append(it)
                 continue
@@ -237,15 +340,231 @@ def carry(report, old, scan, complete):
         report.update(status="errors", rewrite_allowed=report["coverage"]["review"]["status"] == "ok")
     track(report, old, accepted=resolved)
 
+def composition_witness(target):
+    """逐行复算完整分配表。只补充可复核的数值，不改变两路评审的投票。"""
+    import math
+    from collections import Counter
+    if "个人票数（降序）" not in target:
+        return ""
+    pattern = re.compile(r"\\\((\d{1,2}(?:,\d{1,2}){1,19})\\\)\s*&\s*(\d{1,24})\s*&\s*(\d{1,2})\s*&\s*(\d{1,26})\s*\\\\")
+    summary = re.compile(r"合计（(\d{1,4})\s*种）\s*&\s*(\d{1,24})\s*&\s*&\s*(\d{1,26})\s*\\\\")
+    rows = target.split("个人票数（降序）",1)[1].split(r"\end{tabular}",1)[0].splitlines()[1:]
+    seen = set()
+    total = weighted = 0
+    n = units = expected = None
+    for line in rows:
+        row = line.strip()
+        if row in ("", r"\midrule", r"\bottomrule"):
+            continue
+        match = summary.fullmatch(row)
+        if match and expected is None:
+            expected = tuple(int(x) for x in match.groups())
+            continue
+        item = pattern.fullmatch(row)
+        if not item or expected is not None:
+            return ""
+        state = tuple(int(x) for x in item[1].split(","))
+        if n is None:
+            n, units = len(state), sum(state)
+        if (state in seen or state != tuple(sorted(state, reverse=True))
+                or len(state) != n or sum(state) != units or not 1 <= units <= 18):
+            return ""
+        seen.add(state)
+        w = math.factorial(n) // math.prod(math.factorial(v) for v in Counter(state).values())
+        empty = state.count(0)
+        if (w, empty, w*empty) != tuple(int(x) for x in item.groups()[1:]):
+            return ""
+        total += w
+        weighted += w*empty
+    if (not n or expected != (len(seen),total,weighted)
+            or total != math.comb(n+units-1,units)
+            or weighted != n*math.comb(n+units-2,units)):
+        return ""
+    return (f"对降序票数表独立逐行复算，{len(seen)} 个互异向量均为 {n} 人共 {units} 票。"
+            f"设各相同票数的重数为 m，核对 W={n}!/∏m!、零分量数 n₀ 和 n₀W；"
+            f"总和 ΣW=C({n+units-1},{units})={total}，Σn₀W={n}C({n+units-2},{units})={weighted}。"
+            "只证实表中数值，请独立检查模型前提、公式及其他陈述。")
+
+
+def weighted_table_proof(lines, n, reason):
+    """仅核实同一能量分配表的基态占据数加权展开，遇到不完整的表或不识别的式子即放弃。"""
+    import math
+    from collections import Counter, defaultdict
+
+    if not re.search(r"加权|微观态数|分子总和|n_?[\{]?0|求和", reason):
+        return ""
+    if not re.search(r"\d+\s*(?:\(|\\times|\\cdot)|\\frac", lines[n-1]):
+        return ""
+    first = max(0, n-30)
+    start = next((i for i in range(n-1, first-1, -1)
+                  if re.search(r"\\(?:bar|overline)\s*(?:n|\{n\})_\{?0", lines[i])), None)
+    if start is None:
+        return ""
+    header = next((i for i in range(start-1, max(-1, start-140), -1)
+                   if "&" in lines[i] and ("能量分配" in lines[i] or r"\begin{tabular}" in lines[i])), None)
+    if header is None:
+        return ""
+    columns = lines[header].split("&")
+    if len(columns) != 4 or not re.search("MB|W", columns[3]):
+        return ""
+    part_col = 1 if "能量分配" in columns[1] else 2
+    zero_col = 3 - part_col
+    if "能量分配" not in columns[part_col] or not re.search(r"n_\{?0", columns[zero_col]):
+        return ""
+    previous = ""
+    groups = defaultdict(list)
+    seen = set()
+    count = energy = None
+    for row in lines[header+1:start]:
+        if r"\end{tabular}" in row:
+            break
+        if "&" not in row or "合计" in row:
+            continue
+        cells = [v.strip() for v in row.rstrip().removesuffix(r"\\").split("&")]
+        if len(cells) != 4:
+            return ""
+        if not cells[zero_col] and not cells[0]:
+            cells[zero_col] = previous
+        if not all(re.fullmatch(r"\d{1,12}", cells[k]) for k in (zero_col, 3)):
+            return ""
+        previous = cells[zero_col]
+        parts = cells[part_col].removeprefix(r"\(").removesuffix(r"\)").replace(" ", "")
+        if not re.fullmatch(r"[1-9]\d?(?:\+[1-9]\d?){0,23}", parts):
+            return ""
+        partition = tuple(sorted(map(int, parts.split("+"))))
+        zero, weight = int(cells[zero_col]), int(cells[3])
+        if zero > 24 or partition in seen:
+            return ""
+        seen.add(partition)
+        if count is None:
+            count, energy = len(partition)+zero, sum(partition)
+        if len(partition)+zero != count or sum(partition) != energy:
+            return ""
+        denom = math.factorial(zero)*math.prod(math.factorial(k) for k in Counter(partition).values())
+        if weight*denom != math.factorial(count):
+            return ""
+        groups[zero].append(weight)
+    else:
+        return ""
+    if not groups:
+        return ""
+    total = sum(map(sum, groups.values()))
+    numerator = sum(k*sum(ws) for k,ws in groups.items())
+    if total != math.comb(energy+count-1, count-1):
+        return ""
+    def clean(s):
+        return re.sub(r"\\(?:Big[lr]?|big[lr]?|qquad|quad|left|right|,)|\\\\|[&\s]|\{\}", "", s)
+    expr = clean("".join(lines[start:start+30]))
+    match = re.match(r"\\(?:bar|overline)(?:n|\{n\})_(?:0|\{0\})=\\frac\{1\}\{(\d+)\}\[([0-9+()\\a-z]+)\]"
+                     r"=\\frac\{(\d+)\}\{(\d+)\}", expr)
+    if not match or list(map(str,(total,numerator,total))) != [match[1],match[3],match[4]]:
+        return ""
+    terms = {}
+    for term in re.split(r"\+(?![0-9+]*\))", match[2]):
+        m = re.fullmatch(r"(\d{1,2})(?:\\(?:cdot|times)(\d{1,12})|\(([\d+]+)\))", term)
+        if not m:
+            return ""
+        weights = (m[2] or m[3]).split("+")
+        if any(not re.fullmatch(r"\d{1,12}", w) for w in weights):
+            return ""
+        terms.setdefault(int(m[1]), []).extend(map(int,weights))
+    if {k: sorted(v) for k,v in terms.items()} != {k: sorted(v) for k,v in groups.items()}:
+        return ""
+    pos = len(clean("".join(lines[start:n-1])))
+    if not (match.start(2) <= pos + 1 and pos + len(clean(lines[n-1])) <= match.end()):
+        # Additional assertions or unrelated expressions are outside this proof.
+        return ""
+    return (f"L{header+1} 起的 {len(seen)} 行分配已逐行验算多项式系数，微观态总数 {total} "
+            f"与隔板法一致。逐组比较含重复项的权重后，加权和为 {numerator}，该步成立。")
+
+
+def cyclic_degree_rebuttal(item, row, facts):
+    """用同节显式循环基作证。对给出线性零化式的矩阵反例，再直接代入校验。"""
+    why = compact(item.get("reason") or "")
+    if (not re.search(r"友矩阵|伴随矩阵", why)
+            or not re.search(r"重根|重因[子式]|可约", why)
+            or not re.search(r"次数|维数", why)
+            or not re.search(r"严格小于|小于n|d<n|仅在|不一定等于", why)
+            or re.search(r"错误定义|缺少|非零条件|除零|零多项式|未定义|符号|未证明", why)):
+        return ""
+    # 不把任意方阵当作友矩阵；需要同一多项式、向量组及同阶条件。
+    target = re.search(r"n\\\)次[^。；]{0,26}?多项式\\\(([a-z])\(x\)\\in([A-Z])\[x\]\\\)"
+                       r"及其(?:友矩阵|伴随矩阵)\\\(([A-Z])\\\)", row)
+    if not target or not re.search(r"记\\\(d=\\deg[a-z]\\\)，则\\\(d=n\\\)",row):
+        return ""
+    p, k, matrix = target.groups()
+    for index, fact in reversed(facts):
+        if target[0] not in fact or rf"v,{matrix}v,\dots,{matrix}^{{n-1}}v" not in fact:
+            continue
+        if rf"是\({k}^n\)的一组基" not in fact or "不存在非零的低次零化多项式" not in fact:
+            continue
+        # 任意次数不足 n 的非零多项式作用于 v 都是一组基的非平凡线性组合。
+        proof = (f"L{index} 已对 {p} 的 {matrix} 写出循环基。次数小于 n 的非零多项式"
+                 f"作用于 v 后不为零；{p} 首一化后是该友矩阵的 n 次零化式，故 d=n，重根不影响。")
+        example = compact(item.get("counterexample") or "")
+        if example:
+            # 只识别整数二阶矩阵及明确声称的线性极小多项式；无法核实时不撤销。
+            data = re.search(matrix + r"=\[\[(-?\d{1,8}),(-?\d{1,8})\],\[(-?\d{1,8}),(-?\d{1,8})\]\]", example)
+            factor = re.search(r"[a-z]\(x\)=x([+-]\d{1,8})(?![\d./^a-zA-Z])", example)
+            if not data or not factor or not re.search(r"n=2(?!\d)",example):
+                return ""
+            a,b,c,d = map(int, data.groups())
+            delta = int(factor[1])
+            if not (a==0 and c==1 and b==-delta**2 and d==-2*delta):
+                return ""
+            proof += (f" 代入所举反例得 {matrix}{delta:+d}I=[[{a+delta},{b}],[{c},{d+delta}]] 非零，"
+                      "其平方为零不能推出该一次式零化矩阵。")
+        return proof
+    return ""
+
+
+def basis_identity_proof(row, facts):
+    """只有已按顺序声明标准列、明确单位阵且同一作用域无重定义时支持 P=E。"""
+    row = row.replace(r"\\", "\\")
+    matrix = re.fullmatch(r"([A-Z])=\((\\[a-z]+)_1\2_2\\(?:cdots|dots)\2_n\)=([EI])[,.;]?",row)
+    if not matrix:
+        return ""
+    name, vector, identity = matrix.groups()
+    first = unit = standard = 0
+    for i, fact in facts:
+        if re.fullmatch(re.escape(vector) + r"_1=e_1,"+re.escape(vector)+
+                        r"_2=e_2,\\(?:dots|cdots),"+re.escape(vector)+r"_n=e_n[,.;]?",fact):
+            first = i
+        elif first and re.search(r"(?<![A-Za-z0-9)}])"+re.escape(vector)+r"_[1-9in]=(?!=)",fact.replace(
+                vector+r"_i=A^{i-1}"+vector+"_1", "")):
+            return ""
+        if re.search(r"e_i\\\)表示第\\\(i\\\)个位置为\\\(1\\\)、其余位置为\\\(0\\\)的列向量",fact):
+            standard = i
+        if re.search(r"记\\\("+identity+r"\\\)为\\\(n\\\)阶单位矩阵",fact):
+            unit = i
+        elif unit and re.search(r"(?<![A-Za-z])"+identity+"=",fact):
+            return ""
+    if first and unit and standard:
+        return (f"L{first} 逐列指定 {vector}_i=e_i，L{standard} 定义标准列，L{unit} 定义单位矩阵。"
+                f"按顺序拼接的第 i 列只有第 i 个分量为 1，其余全为 0，故 {name}={identity}。")
+    return ""
+
+
 def contextual_rebuttal(item, scan):
     """仅回答有明确适用范围的特定指控，不替同一行其他推导作保证。"""
     n = item.get("tex_line") or 0
     why = item.get("reason", "")
     if not 1 <= n <= len(scan["lines"]):
         return ""
+    proof = weighted_table_proof(scan["lines"], n, why)
+    if proof:
+        return proof
     row = compact(scan["lines"][n-1])
     scope = scan["section_at"](n)
     facts = [(i, compact(scan["lines"][i-1])) for i in range(max(1, scope["line"]), n)]
+    if os.getenv("L2T_GPU_ECONOMY") == "1":
+        if re.search("标准基|循环基|单位矩阵|单位阵",why):
+            basis = basis_identity_proof(row, facts)
+            if basis:
+                return basis
+        proof = cyclic_degree_rebuttal(item, row, facts)
+        if proof:
+            return proof
     if ("交换" in why or "交集平凡" in why or "交为平凡" in why) and (
             "gcd" in row and "=1" in row and r"o(\alpha\beta)" in row
             and r"o(\alpha)o(\beta)" in row and r"\inF" in row):

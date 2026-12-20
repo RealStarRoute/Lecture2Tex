@@ -125,6 +125,16 @@ class PkuHomeLayoutTest(unittest.TestCase):
             "太极拳",
         )
 
+    def test_verified_empty_overrides_old_video_count(self):
+        pku_sync.merge_course_payload("_77_1", {
+            "videos": [{"video_id": "v1", "title": "旧记录", "play_url": "https://example.com/1"}],
+        })
+        pku_sync.update_replay_status({"_77_1": {"verified": True, "confirmed_empty": True}})
+        status = pku_sync.get_home_layout_view()["replay_status"]["_77_1"]
+        self.assertTrue(status["verified"])
+        self.assertTrue(status["confirmed_empty"])
+        self.assertFalse(status["has_replay"])
+
     def test_category_add_delete_and_replay_status_merge(self):
         layout = pku_sync.add_home_category("实验课")
         self.assertIn("实验课", layout["categories"])

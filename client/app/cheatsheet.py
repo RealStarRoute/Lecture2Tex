@@ -405,7 +405,7 @@ def _compile_tex_to_pdf(tex_path: Path) -> tuple[bool, str]:
 _SHEET_LOCK = threading.Lock()
 
 
-def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, compile_pdf, pages, progress=None):
+def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, compile_pdf, pages, progress=None, color=None):
     from . import card_extract, cloud_sync
     import pymupdf
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -422,7 +422,7 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
         review = folder / "content_review.json"
         inputs.append((folder.name, source.name, cloud_sync._sha256_file(source),
                        cloud_sync._sha256_file(review) if pitfalls and review.is_file() else ""))
-    signature = json.dumps(["layout-6", course_name, inputs, columns, landscape, formulas, pitfalls,
+    signature = json.dumps([("typography-1-" + color) if color else "layout-6", course_name, inputs, columns, landscape, formulas, pitfalls,
                             compile_pdf, pages, card_extract.PROMPT, card_extract.REVIEW,
                             cfgmod.llm_settings(cfgmod.load()).get("model")], ensure_ascii=False)
     digest = hashlib.sha256(signature.encode()).hexdigest()
@@ -493,7 +493,7 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
                 report("排版与编译", i-1, len(batches))
                 try:
                     src, pdf, items = _layout_page(course_name, batch, columns, landscape,
-                                                   compile_pdf, i, len(batches))
+                                                   compile_pdf, i, len(batches), **({"color":color} if color else {}))
                 except ValueError as exc:
                     raise ValueError(f"第 {i} 页：{exc}") from exc
                 sources.append(src)
@@ -501,6 +501,9 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
                 if pdf:
                     with pymupdf.open(stream=pdf, filetype="pdf") as doc:
                         merged.insert_pdf(doc)
+            if color == "yellow" and compile_pdf:
+                from .editions import marker_strokes
+                marker_strokes(merged)
             data = merged.tobytes(garbage=4, deflate=True) if compile_pdf else b""
         src = sources[0]
         if len(sources) > 1:
@@ -534,7 +537,7 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
         return result
 
 
-def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, total):
+def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, total, color=None):
     import pymupdf
     from tempfile import TemporaryDirectory
     # 每轮每讲取一个要点。优先级相同时优先可直接使用的关系式和适用条件，
@@ -570,6 +573,10 @@ def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, t
     course = _tex_escape_plain(course_name.replace("$", ""))
     best = None
     limit = min(len(ranked), 34 if len(groups) >= 20 else 40)
+    questions = {}
+    if color and columns == 1:
+        from .editions import card_questions
+        questions = card_questions([card for _, card in ranked[:limit]])
     font = 7.5 if len(groups) >= 20 else 9.0
     page_label = f" {number}/{total}" if total > 1 else ""
     tried = set()
@@ -593,11 +600,25 @@ def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, t
                 for card in cards:
                     label = _tex_escape_plain(card["title"])
                     body = _tex_escape_plain(card["body"])
-                    color = "warnfg" if card.get("warning") else "accent"
-                    prefix = rf"{{\bfseries\color{{{color}}}{label}：}}" if label != _tex_escape_plain(topic) else ""
+                    if color == "yellow" and (card.get("warning") or card["body"] in questions):
+                        body = r"{\color{jxAnswer}" + body + "}"
+                    text_color = "warnfg" if card.get("warning") else "accent"
+                    prefix = rf"{{\bfseries\color{{{text_color}}}{label}：}}" if label != _tex_escape_plain(topic) else ""
                     if card.get("warning"):
                         prefix = r"{\bfseries\color{warnfg}易错提醒}\enspace " + prefix
-                    rows.append(rf"\noindent {prefix}{body}\par")
+                    question = questions.get(card["body"])
+                    if question:
+                        warning = r"{\bfseries\color{warnfg}易错提醒}\enspace " if card.get("warning") else ""
+                        if color == "yellow":
+                            rows.append(r"\noindent\jxMarker{" + question + r"}\enspace "
+                                        + warning + body + r"\par")
+                            continue
+                        rows.append(r"\par\noindent\begingroup\setlength{\fboxsep}{4pt}"
+                                    r"\colorbox{softbg}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{"
+                                    r"{\bfseries\color{accent}" + question + r"}\quad "
+                                    + warning + body + r"}}\endgroup\par")
+                    else:
+                        rows.append(rf"\noindent {prefix}{body}\par")
             src = render_cheatsheet_tex(course_name.replace("$", ""), [], columns=cols, landscape=landscape)
             src = src.split(r"\begin{document}")[0].replace("[9pt]", "[10pt]")
             src += rf"""\begin{{document}}
@@ -614,6 +635,22 @@ def _layout_page(course_name, groups, columns, landscape, compile_pdf, number, t
 \raggedcolumns
 \interlinepenalty=10000
 """ + "\n".join(rows) + "\n\\end{multicols}\n\\end{document}\n"
+            if columns == 1:
+                src = src.replace(r"\begin{multicols}{3}", "").replace(r"\end{multicols}", "").replace(r"\raggedcolumns", "")
+            if color:
+                from .editions import PALETTES, FONT_TEX
+                src = src.replace(r"\begin{document}", FONT_TEX[color] + r"\begin{document}")
+                _, accent, _, tint = PALETTES[color]
+                src = src.replace("8C1D24", accent).replace("F8F4F0", tint)
+                if color == "yellow":
+                    from .editions import MARKER_TEX, _FOCUS_COLORS
+                    marker_heading = r"""
+\renewcommand{\cslec}[1]{\needspace{3\baselineskip}\par\addvspace{5pt}%
+  \noindent{\large\jxMarker{#1}}\par\nobreak}
+"""
+                    marker_heading += r"\definecolor{jxAnswer}{HTML}{" + _FOCUS_COLORS[color][0] + "}\n"
+                    src = src.replace("8A5300", _FOCUS_COLORS[color][0]).replace("FFF7E6", "F6FFAC")
+                    src = src.replace(r"\begin{document}", MARKER_TEX + marker_heading + r"\begin{document}")
             path.write_text(src, encoding="utf8")
             if not compile_pdf:
                 best = (0, src, b"", chosen)
@@ -668,6 +705,7 @@ def generate_cheatsheet(
     compile_pdf: bool = True,
     pages: int = 1,
     progress=None,
+    color=None,
 ) -> dict[str, Any]:
     """为指定课程（或指定讲次列表）生成 A4 考前速查卡。"""
     all_lecs = vault.list_lectures()
@@ -686,7 +724,7 @@ def generate_cheatsheet(
         raise ValueError("页数须为 1 到 12 的整数")
     if cfgmod.gateway_url() or compile_pdf or pages > 1:
         return _smart_sheet(course_name, selected, columns, landscape, include_formulas,
-                            include_pitfalls, compile_pdf, pages, progress)
+                            include_pitfalls, compile_pdf, pages, progress, color=color)
     # 多讲时每讲条目上限自动收紧，确保能压进 1–2 页 A4
     per_lec_max = 16 if len(selected) <= 2 else (8 if len(selected) <= 6 else 5)
     extracted = []

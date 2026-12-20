@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import time
+import threading
 from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -39,8 +40,11 @@ DEFAULT_TIMEOUT_S = 1800
 DEFAULT_MAX_RESUMES = 3
 
 INITIAL_TASK = (
-    "请遵循当前目录中的 AGENTS.md 指令，阅读 source/ 中的完整课堂材料，"
-    "专注于数学内容生成、证据查阅、插图判断和 TeX 写作，在 workspace/ 中维护大纲、数学约定与分节进度，"
+    "按 AGENTS.md 执行。无需探查目录或生成处理脚本。先读 workspace/evidence/index.txt、workspace/candidate_figures.json 和模板，"
+    "按批读取 workspace/evidence/batchNN.txt，每批只读一次，必要时回查 source/ 原文和原图。"
+    "将连续证据包按教学逻辑合并为章节。各章文件名从 01.tex 起，首行 % packets: 1-3 标记该章覆盖的包号区间（闭区间），之后只写正文。"
+    "最后执行 python3 workspace/assemble.py 自动核查覆盖、拼稿；不要自行重写拼稿脚本，不试编译或重读全文。"
+    "专注于数学内容生成、证据查阅、插图判断和 TeX 写作，在 workspace/ 中维护大纲和数学约定，进度由拼稿工具生成，"
     "保留必要的数学推理、Python/SymPy 公式核实和原始板书查看。"
     "关于插图：必须先查看 workspace/candidate_figures.json，并用 read_image 查看候选图片的真实视觉内容"
     "（候选图 >= 5 张时先看 workspace/thumbnails/ 中的缩略图集，不确定时再看原图），"
@@ -54,7 +58,7 @@ INITIAL_TASK = (
 )
 
 RESUME_TASK = (
-    "请从当前断点继续完成剩余讲义生成任务：先检查 workspace/outline.md、workspace/progress.json、workspace/selected_figures.json 与 workspace/sections/，"
+    "请从当前断点继续完成剩余讲义生成任务：运行 python3 workspace/assemble.py --status 查看缺包，核对大纲、符号与选图，最后运行 python3 workspace/assemble.py，"
     "不要重复生成已完成章节，每次写 1~2 节到 workspace/sections/，保留必要的数学推理与公式核实。"
     "继续严格遵守：必须用 read_image 查看候选图并在 workspace/selected_figures.json 记录全部候选图去向，正文中仅用 %%FIGk%% 占位符（严禁手写 \\includegraphics/\\begin{figure}/\\begin{minipage}）；"
     "严禁生成任何分节小结、全讲小结、知识点汇总或重复性概括段落。"
@@ -131,6 +135,78 @@ def _resolve_api_config(api_arg: str, model_arg: str) -> tuple[str, str, str]:
     return base_url, model, api_key
 
 
+def build_evidence_packets(source: pathlib.Path, workspace: pathlib.Path) -> None:
+    """Preserve every fused block in order. Always leave original evidence available."""
+    sections = json.loads((source / "fuse.json").read_text(encoding="utf-8")).get("sections", [])
+    folder = workspace / "evidence"
+    folder.mkdir(exist_ok=True)
+    batches, group, size = [], [], 0
+    index = ["按原顺序逐包阅读。每行依次为块号、秒、类型、来源、正文。标题为自动提取，仅作定位。"]
+    for number, section in enumerate(sections, 1):
+        blocks = section.get("blocks") or []
+        rows = []
+        for i, block in enumerate(blocks, 1):
+            src = block.get("src") or block.get("sources", [])
+            text = block.get("text", "")
+            if block.get("kind") == "figure" or not text:
+                text = json.dumps(block, ensure_ascii=False, separators=(",", ":"))
+            rows.append(f"{i}\t{block.get('t', '?')}\t{block.get('kind', '?')}\t{src}\t{text}")
+        name = f"{number:03d}.txt"
+        boards = section.get("boards", [])
+        header = (f"第{number}包 {section.get('title', '')} "
+                  f"{section.get('t_start', '?')}–{section.get('t_end', '?')}秒")
+        packet = "\n".join([header, f"板书 {boards}", *rows])+"\n"
+        (folder / name).write_text(packet, encoding="utf-8")
+        if group and size + len(packet) > 6200:
+            batches.append(group)
+            group, size = [], 0
+        group.append(packet)
+        size += len(packet)
+        index.append(f"batch{len(batches)+1:02d} {name} {header.replace(chr(10),' ').replace(chr(13),' ')} 共{len(rows)}块，公式{sum(b.get('kind') == 'formula' for b in blocks)}")
+    if group:
+        batches.append(group)
+    for i, batch in enumerate(batches, 1):
+        (folder / f"batch{i:02d}.txt").write_text("\n".join(batch), encoding="utf-8")
+    (folder / "index.txt").write_text("\n".join(index)+"\n", encoding="utf-8")
+
+
+class DraftTimeline:
+    """Measure observed drafting milestones without retaining filenames, prompts or commands."""
+    def __init__(self, root):
+        self.root = root
+        self.seen = set()
+        self.events = []
+        self.stop = threading.Event()
+
+    def sample(self):
+        try:
+            paths = list((self.root / "workspace/sections").glob("*"))
+            paths.extend(self.root / path for path in ("workspace/outline.md", "output/notes.tex"))
+            for p in paths:
+                if p in self.seen or not p.is_file() or not p.stat().st_size:
+                    continue
+                self.seen.add(p)
+                stage = "section" if p.parent.name == "sections" else p.stem
+                self.events.append({"stage": stage, "elapsed_s": round(time.monotonic()-self.start, 2)})
+        except OSError:
+            pass  # Atomic file replacements must not interrupt generation.
+
+    def watch(self):
+        while not self.stop.wait(1):
+            self.sample()
+
+    def __enter__(self):
+        self.start = time.monotonic()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join()
+        self.sample()
+
+
 def prepare_dsh_workspace(lecture_dir: pathlib.Path, dsh_work: pathlib.Path) -> pathlib.Path:
     """幂等构造隔离工作目录；若已存在有效 session_state 则保留 workspace/ 以支持断点续写。"""
     if not (lecture_dir / "fuse.json").is_file():
@@ -156,6 +232,7 @@ def prepare_dsh_workspace(lecture_dir: pathlib.Path, dsh_work: pathlib.Path) -> 
                 shutil.copytree(dp, src_out / dname)
         _set_readonly_tree(src_out)
 
+    build_evidence_packets(src_out, ws_out)
     # 始终更新模板与 AGENTS.md（含联动阅读时间戳宏 TS_MACROS）
     preamble = render_preamble(
         title=lecture_dir.name,
@@ -166,6 +243,7 @@ def prepare_dsh_workspace(lecture_dir: pathlib.Path, dsh_work: pathlib.Path) -> 
     )
     (tpl_out / "preamble.tex").write_text(preamble, encoding="utf-8")
     shutil.copy2(HERE / "AGENTS.md", dsh_work / "AGENTS.md")
+    shutil.copy2(HERE / "assemble_sections.py", ws_out / "assemble.py")
 
     # 复用④⑤阶段结果分离「正式候选教学插图」与「辅助板书证据」，并按数量自动生成缩略图集
     candidates, ref_crops = FS.collect_candidate_figures(lecture_dir)
@@ -358,6 +436,7 @@ def parse_zstd_telemetry(dsh_home: pathlib.Path) -> dict[str, Any]:
         "llm_calls": 0,
         "tool_calls": 0,
         "tool_by_name": {},
+        "turns": [],
         "compaction_count": 0,
         "max_context_tokens": 0,
         "input_uncached_tokens": 0,
@@ -392,10 +471,14 @@ def parse_zstd_telemetry(dsh_home: pathlib.Path) -> dict[str, Any]:
             tele["cache_read_tokens"] += c_t
             tele["output_tokens"] += o_t
             tele["max_context_tokens"] = max(tele["max_context_tokens"], i_t + c_t)
+            turn = {"call": tele["llm_calls"], "tools": [], "context": i_t+c_t, "output": o_t,
+                    "compactions": tele["compaction_count"]}
+            tele["turns"].append(turn)
             for blk in ((data.get("message") or {}).get("content") or []):
                 if isinstance(blk, dict) and blk.get("type") == "tool-call":
                     tele["tool_calls"] += 1
                     tn = str(blk.get("name") or "unknown")
+                    turn["tools"].append(tn)
                     tele["tool_by_name"][tn] = tele["tool_by_name"].get(tn, 0) + 1
         elif tp == "compaction/start":
             tele["compaction_count"] += 1
@@ -477,6 +560,7 @@ def run_dsh_writer(
         print("❌ 未找到 dsh 可执行文件，请确认已安装 @deepseek-ai/dsh 并加入 PATH", file=sys.stderr)
         return 2
 
+    prepare_start = time.monotonic()
     dsh_work = prepare_dsh_workspace(lecture_dir, lecture_dir / "dsh_work")
     dsh_home = dsh_work / ".dsh_home"
     patch_file = HERE / "dsh_patch.yml"
@@ -519,12 +603,23 @@ def run_dsh_writer(
             pass
 
     t_start = time.monotonic()
+    timings = []
     last_rc = 1
     attempts = 0
     max_attempts = 1 + max(0, max_resumes)
     feedback_note = ""
 
-    while attempts < max_attempts:
+    finalized = None
+    chapter_stats = None
+    if (lecture_dir/"chapter_request.json").is_file():
+        from chapter_writer import schedule
+        chapter_stats = schedule(sys.modules[__name__], lecture_dir, dsh_work,
+                                 lambda task: build_dsh_command(dsh_bin, patch_file, task),
+                                 env, timeout_s, max_resumes)
+        attempts = chapter_stats["attempts"]
+        last_rc = 0
+    while chapter_stats is None and attempts < max_attempts:
+        finalized = None  # A resumed writer may change both TeX and figure choices.
         attempts += 1
         remaining = max(60, int(timeout_s - (time.monotonic() - t_start)))
         task_text = (RESUME_TASK + feedback_note) if session_id else INITIAL_TASK
@@ -535,7 +630,7 @@ def run_dsh_writer(
 
         print(f"  🚀 DSH Agent 第 {attempts}/{max_attempts} 轮执行（timeout={remaining}s, resume={'YES' if session_id else 'NO'}）…", flush=True)
         try:
-            with ev_file.open("w", encoding="utf-8") as fout, err_file.open("w", encoding="utf-8") as ferr:
+            with DraftTimeline(dsh_work) as timeline, ev_file.open("w", encoding="utf-8") as fout, err_file.open("w", encoding="utf-8") as ferr:
                 proc = subprocess.run(
                     cmd, stdout=fout, stderr=ferr, cwd=str(dsh_work), env=env, timeout=remaining, **_subproc_kwargs(),
                 )
@@ -544,6 +639,8 @@ def run_dsh_writer(
             last_rc = 124
             print(f"  ⚠️ DSH Agent 第 {attempts} 轮达到超时上限（{remaining}s）", file=sys.stderr, flush=True)
 
+        timings.append({"attempt": attempts, "elapsed_s": round(time.monotonic()-timeline.start, 2),
+                        "milestones": timeline.events})
         new_sid, reason_kind = extract_session_id_and_reason(ev_file)
         if new_sid:
             session_id = new_sid
@@ -563,12 +660,14 @@ def run_dsh_writer(
             # 组装前检查：若存在已选中但正文中遗漏占位符、或引用了未知占位符，在还有续写额度时反馈给 DSH 修正
             if attempts < max_attempts and session_id:
                 try:
-                    _, chk_rep = finalize_dsh_tex(
+                    preflight_start = time.monotonic()
+                    checked_tex, chk_rep = finalize_dsh_tex(
                         out_cand.read_text(encoding="utf-8"),
                         lecture_dir,
                         dsh_work,
                         mark_mode=mark_mode,
                     )
+                    timings[-1]["preflight_s"] = round(time.monotonic()-preflight_start, 2)
                     fg_chk = chk_rep["figure_report"]
                     missing_sel = fg_chk.get("selected_but_unplaced") or []
                     unk_ph = fg_chk.get("unknown_placeholders") or []
@@ -581,6 +680,7 @@ def run_dsh_writer(
                         feedback_note = "\n\n【组装阶段占位符校验反馈】" + "；".join(parts) + "。"
                         print(f"  🔄 占位符校验发现待修正项，反馈给 DSH 同一会话处理：{parts}", flush=True)
                         continue
+                    finalized = checked_tex, chk_rep
                 except Exception:
                     pass
             break
@@ -600,13 +700,25 @@ def run_dsh_writer(
         print(f"  🔄 触发同一会话自动断点续写（reason={reason_kind or 'exit_' + str(last_rc)}, session={session_id}）…", flush=True)
 
     elapsed = round(time.monotonic() - t_start, 1)
-    tele = parse_zstd_telemetry(dsh_home)
+    tele = chapter_stats if chapter_stats is not None else parse_zstd_telemetry(dsh_home)
     tele.update({
         "session_id": session_id,
         "attempts": attempts,
         "exit_code": last_rc,
         "elapsed_s": elapsed,
+        "prepare_s": round(t_start-prepare_start, 2),
+        "draft_timeline": timings,
     })
+    tele["warnings"] = []
+    if chapter_stats is not None:
+        timings.extend(dict(chapter=c["chapter"], elapsed_s=sum(a["elapsed_s"] for a in c["attempts"]))
+                       for c in tele["chapters"])
+    if any(v["compaction_count"] >= 5 for v in (
+            [a for c in tele["chapters"] for a in c["attempts"]] if chapter_stats else [tele])):
+        tele["warnings"].append("上下文压缩频繁")
+    if elapsed >= timeout_s * 0.75:
+        tele["warnings"].append("写稿接近时限")
+    post_start = time.monotonic()
 
     out_cand = dsh_work / "output/notes.tex"
     if not out_cand.is_file() or out_cand.stat().st_size <= 200:
@@ -615,7 +727,7 @@ def run_dsh_writer(
         return 1
 
     # 原子写入目标 notes.tex（路径重写 + table_safety + 原有插图渲染与图号同步 + 联动阅读时间戳）
-    rewritten, post_rep = finalize_dsh_tex(
+    rewritten, post_rep = finalized or finalize_dsh_tex(
         out_cand.read_text(encoding="utf-8"),
         lecture_dir,
         dsh_work,
@@ -650,6 +762,8 @@ def run_dsh_writer(
         "elapsed_s": elapsed,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    tele["reused_preflight"] = finalized is not None
+    tele["finalize_s"] = round(time.monotonic()-post_start, 2)
     state_path.write_text(json.dumps(state_doc, ensure_ascii=False, indent=2), encoding="utf-8")
     (dsh_work / "dsh_telemetry.json").write_text(json.dumps(tele, ensure_ascii=False, indent=2), encoding="utf-8")
 

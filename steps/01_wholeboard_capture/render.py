@@ -42,8 +42,8 @@ def lost_frac(sa: np.ndarray, sb: np.ndarray, dx: int = 0) -> float:
     """a 的笔画有多大比例**不在** b 里（0 = a ⊆ b）。
 
     机位固定、都是原分辨率裁图：同一块板在两张图里只差一个纵向位移（板被推走/被遮住
-    一部分），横向位移 dx 由两张图的裁框给定。先在 1/4 分辨率上搜纵向位移，再在原分辨率
-    ±4px 内细化；a 的笔画落在 b 画面外的算丢。
+    一部分），横向位移 dx 由两张图的裁框给定。先在 1/2 分辨率上搜纵向位移，再在原分辨率
+    ±8px 内细化；a 的笔画落在 b 画面外的算丢。
     """
     na = int(sa.sum())
     if na == 0:
@@ -60,7 +60,7 @@ def lost_frac(sa: np.ndarray, sb: np.ndarray, dx: int = 0) -> float:
         x0, x1 = max(0, ddx), min(w_a, ddx + w_b)
         if y1 <= y0 or x1 <= x0:
             return 0
-        return int((A[y0:y1, x0:x1] & B[y0 - dy:y1 - dy, x0 - ddx:x1 - ddx]).sum())
+        return int(np.count_nonzero(A[y0:y1, x0:x1] & B[y0 - dy:y1 - dy, x0 - ddx:x1 - ddx]))
 
     # 粗搜纵向位移：1/2 分辨率、b 不膨胀（膨胀后密集页对谁都「差不多对得上」，峰不尖）
     q = 2
@@ -74,11 +74,11 @@ def lost_frac(sa: np.ndarray, sb: np.ndarray, dx: int = 0) -> float:
     got = 0
     for c in range(LOST_STRIPS):
         c0, c1 = c * wa // LOST_STRIPS, (c + 1) * wa // LOST_STRIPS
-        strip = np.zeros_like(sa)
-        strip[:, c0:c1] = sa[:, c0:c1]
+        # 只遍历非补零区。条内 x 对应原图 x+c0，故 B 的相对偏移减去 c0。
+        strip = sa[:, c0:c1]
         if not strip.any():
             continue
-        got += max(hits(best + dy, dx + ddx, strip, B)
+        got += max(hits(best + dy, dx + ddx - c0, strip, B)
                    for dy in range(-8, 9, 2) for ddx in range(-8, 9, 2))
     return 1.0 - got / na
 

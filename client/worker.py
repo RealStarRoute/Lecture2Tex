@@ -448,6 +448,9 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
     _maybe_auto_publish_cloud(work, params, ex)
+    if params.get("edition") and not audio_only:
+        from app.editions import export_personal
+        export_personal(work, params["edition"], ex.log)
     if audio_only:
         pipeline.export_transcript(work)
     elif params.get("summarize"):

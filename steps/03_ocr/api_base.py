@@ -186,6 +186,7 @@ def _content_text(content: Any) -> str:
 
 
 _USAGE_LOCK = threading.Lock()
+_LEDGER_LOCK = threading.Lock()
 _USAGE_MOD: Any = False
 
 
@@ -283,11 +284,25 @@ def record_api_usage(
     }
     data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(descriptor, data)
-        finally:
-            os.close(descriptor)
+        # Windows 的 O_APPEND 不能保证多线程/多进程同时追加时各行都保留。
+        # 进程内先串行；不同流水线子进程用同一文件尾部之外的一个字节互斥。
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        with _LEDGER_LOCK:
+            descriptor = os.open(destination, flags, 0o600)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(descriptor, 1 << 40, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+                    os.lseek(descriptor, 0, os.SEEK_END)
+                remaining = memoryview(data)
+                while remaining:
+                    count = os.write(descriptor, remaining)
+                    if count <= 0:
+                        raise OSError("incomplete API usage record")
+                    remaining = remaining[count:]
+            finally:
+                os.close(descriptor)  # 同时释放文件区间锁
     except OSError as exc:
         print("API usage ledger unavailable: %s" % type(exc).__name__)
 
@@ -376,8 +391,9 @@ class APIClient:
         model: str | None = None,
         max_tokens: int | None = None,
         temperature: float = 0.0,
-    ) -> tuple[str, dict]:
-        """一次对话，返回 ``(文本, usage)``。"""
+        with_finish: bool = False,
+    ) -> tuple[str, dict] | tuple[str, dict, str]:
+        """一次对话。写稿可同时取本次结束原因，不在共享实例保存请求状态。"""
 
         body: dict[str, Any] = {
             "model": model or self.cfg["model"],
@@ -409,6 +425,7 @@ class APIClient:
         try:
             choices = data["choices"]
             text = _content_text(choices[0]["message"]["content"])
+            use_model = data.get("model") or use_model
         except (KeyError, IndexError, TypeError) as exc:
             record_api_usage(
                 self.cfg["base_url"], use_model, usage, "3/7 板级 OCR",
@@ -425,6 +442,8 @@ class APIClient:
             self.cfg["base_url"], use_model, usage, "3/7 板级 OCR",
             latency_ms=latency_ms, has_api_key=has_key,
         )
+        if with_finish:
+            return text, usage, str(choices[0].get("finish_reason") or "")
         return text, usage
 
     def chat_image(
@@ -436,6 +455,7 @@ class APIClient:
         max_tokens: int | None = None,
         temperature: float = 0.0,
         system: str | None = None,
+        jpeg_quality: int | None = None,
     ) -> tuple[str, dict]:
         """带一张图的对话（图片自动 JPEG+base64）。"""
 
@@ -449,7 +469,7 @@ class APIClient:
                     {"type": "text", "text": prompt},
                     {
                         "type": "image_url",
-                        "image_url": {"url": encode_image(image, jpeg_quality=int(self.cfg["jpeg_quality"]))},
+                        "image_url": {"url": encode_image(image, jpeg_quality=jpeg_quality or int(self.cfg["jpeg_quality"]))},
                     },
                 ],
             }

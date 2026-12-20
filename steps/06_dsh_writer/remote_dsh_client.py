@@ -44,12 +44,16 @@ def pack_lecture_inputs(lecture_dir: Path) -> bytes:
         raise FileNotFoundError(f"找不到互证成品：{lecture_dir / 'fuse.json'}")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        if (lecture_dir/"chapter_request.json").is_file():
+            zf.write(lecture_dir/"chapter_request.json", "chapter_request.json")
         for name in _INPUT_FILES:
             p = lecture_dir / name
             if p.is_file():
                 zf.write(p, name)
         references = "\n".join((lecture_dir / n).read_text("utf8").replace("\\\\", "/")
                                for n in _INPUT_FILES if (lecture_dir / n).is_file())
+        if (lecture_dir/"chapter_request.json").is_file():
+            references += (lecture_dir/"chapter_request.json").read_text("utf8")
         for dname in _INPUT_DIRS:
             dp = lecture_dir / dname
             if not dp.is_dir():
@@ -322,10 +326,14 @@ def main() -> int:
     ap.add_argument("--max-resumes", type=int, default=3)
     ap.add_argument("--poll-interval", type=float, default=5.0)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--video", type=Path, help="仅在本机提取有争议的语音数值对应课件帧")
     args = ap.parse_args()
 
     wd = Path(args.workdir).resolve()
     out_tex = Path(args.out).resolve() if args.out else (wd / "notes.tex")
+    if args.video and not args.dry_run:
+        from numeric_evidence import prepare
+        prepare(wd, args.video)
     return run_remote_dsh(
         wd,
         out_tex,

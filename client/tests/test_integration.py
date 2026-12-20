@@ -355,21 +355,29 @@ class PureAudioSummaryFallbackTest(unittest.TestCase):
     def test_transcribe_uses_qwen_even_with_an_old_saved_model(self):
         expected = {"language": "Chinese", "duration": 3.0,
                     "segments": [{"start": 0.0, "end": 3.0, "text": "直连千问"}]}
-        with patch.object(transcribe, "qwen_asr_available", return_value=True), \
+        with patch.dict(os.environ, {"ASR_BACKEND": "auto"}), \
+                patch.object(transcribe, "has_cuda_gpu", return_value=True), \
+                patch.object(transcribe, "qwen_asr_available", return_value=True), \
+                patch.object(transcribe, "transcribe_cloud") as cloud, \
                 patch.object(transcribe, "transcribe_qwen", return_value=expected) as qwen:
             config = {"model": "faster-whisper-large-v3", "initial_prompt": "同构"}
             got = transcribe.transcribe(Path("/tmp/a.wav"), config, "auto")
+        cloud.assert_not_called()
         self.assertEqual(got, expected)
         self.assertEqual(qwen.call_args.kwargs["context"], "同构")
 
-    def test_transcribe_without_qwen_uses_cloud(self):
-        with patch.object(transcribe, "qwen_asr_available", return_value=False), \
-                patch.object(transcribe, "transcribe_qwen") as qwen:
-            with patch.object(transcribe, "transcribe_cloud") as cloud:
+    def test_transcribe_without_gpu_or_local_model_uses_cloud(self):
+        for gpu, installed in ((False, True), (True, False), (False, False)):
+            with self.subTest(gpu=gpu, installed=installed), \
+                    patch.dict(os.environ, {"ASR_BACKEND": "auto"}), \
+                    patch.object(transcribe, "has_cuda_gpu", return_value=gpu), \
+                    patch.object(transcribe, "qwen_asr_available", return_value=installed), \
+                    patch.object(transcribe, "transcribe_qwen") as qwen, \
+                    patch.object(transcribe, "transcribe_cloud") as cloud:
                 result = transcribe.transcribe(Path("/tmp/a.wav"), {}, "zh")
                 cloud.assert_called_once()
                 self.assertIs(result, cloud.return_value)
-        qwen.assert_not_called()
+                qwen.assert_not_called()
 
     def test_wsl_qwen_keeps_prompt_in_a_positional_argument(self):
         prompt = '--context=欢迎 "$HOME" 使用讲义'

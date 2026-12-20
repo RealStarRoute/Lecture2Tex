@@ -602,7 +602,7 @@ WRITER_BACKEND="${WRITER_BACKEND:-dsh_remote}"
 if ! skip 7; then
   if [[ "$WRITER_BACKEND" == "dsh_remote" || ( "$WRITER_BACKEND" == "dsh" && "${DSH_FORCE_REMOTE:-0}" == 1 ) ]]; then
     say "6/7 DSH 云端 Agent 讲义生成（完成后独立审校）"
-    "$PY" -u "$S/06_dsh_writer/remote_dsh_client.py" "$V" --out "$V/notes.tex" \
+    "$PY" -u "$S/06_dsh_writer/remote_dsh_client.py" "$V" --video "$VID" --out "$V/notes.tex" \
       --mark-mode "${MARK_MODE:-copy}" --timeout "${DSH_TIMEOUT:-1800}" > "$V/logs/dsh_writer.log" 2>&1 || {
         tail -n 12 "$V/logs/dsh_writer.log" >&2
         exit 1
@@ -670,6 +670,11 @@ REVIEW_STATE="skipped"
 # 直接调 CLI 的场景），这样 `ps` 里看不到 key。
 review_common_args() {                 # 把公共参数写进全局数组 REVIEW_COMMON
   REVIEW_COMMON=()
+  if [[ -f "$V/chapter_request.json" ]]; then
+    local bound
+    bound=$("$PY" "$S/06_dsh_writer/numeric_evidence.py" --bound "$V") || exit 1
+    [[ "$bound" == "yes" ]] && REVIEW_COMMON+=(--fuse "$V/fuse.verified.json")
+  fi
   if [[ "${CONTENT_REVIEW_NO_MODEL:-0}" == "1" ]]; then
     REVIEW_COMMON+=(--skip-model)      # 离线：不调模型，只出报告
   elif [[ "$TEX_BACKEND" == "api" ]]; then
@@ -880,6 +885,9 @@ fi
 # ── ⑦ Text to PDF：本地编译，内容/格式零改动 ──────────────────────────
 TEX_TO_COMPILE="${TEX_TO_COMPILE:-$V/notes.tex}"
 if ! skip 8; then
+  if [[ -f "$V/chapter_request.json" ]]; then
+    "$PY" "$S/06_dsh_writer/numeric_evidence.py" --bound "$V" "$TEX_TO_COMPILE" >/dev/null || exit 1
+  fi
   say "7/7 TeX to PDF（本地编译）"
   "$PY" -u "$S/07_tex_to_pdf/tex_to_pdf.py" "$TEX_TO_COMPILE" \
       --outdir "$V/build" > "$V/logs/tex_to_pdf.log" 2>&1 || {

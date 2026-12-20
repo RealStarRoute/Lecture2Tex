@@ -175,6 +175,25 @@ def _rescue_display_tags(src: str) -> str:
     return multi_pat.sub(_sub_multi, text)
 
 
+def _fit_centered_tables(src: str) -> str:
+    """显卡稿按实际排印宽度处理居中的普通表格，保留原始 TeX 及行号。"""
+    if (os.getenv("L2T_GPU_ECONOMY") != "1" or
+            not re.search(r"\\usepackage(?:\[[^]]*\])?\{[^}]*\bgraphicx\b",src)):
+        return src
+
+    def fit(m):
+        table = m["table"]
+        # 不处理嵌套、跨页或本身已有缩放的表格。过宽时交给质检，避免缩到不可读。
+        if re.search(r"\\(?:begin|end|resizebox|scalebox|label|footnote|caption)\b",table.removeprefix(r"\begin{tabular}").removesuffix(r"\end{tabular}")):
+            return m[0]
+        return (m["before"] + r"\begingroup\setbox0=\hbox{" + table + r"}"
+                r"\ifdim\wd0>\linewidth\ifdim\wd0>1.35\linewidth\box0"
+                r"\else\resizebox{\linewidth}{!}{\copy0}\fi\else\box0\fi\endgroup" + m["after"])
+    return re.sub(r"(?P<before>\\begin\{center\}\s*(?:\\(?:small|footnotesize)\s*)?)"
+                  r"(?P<table>\\begin\{tabular\}\{[lcr| ]+\}.*?\\end\{tabular\})"
+                  r"(?P<after>\s*\\end\{center\})",fit,src,flags=re.S)
+
+
 def _sanitize_known_latex(src: str) -> str:
     r"""无损修复已知的 LLM 生成 LaTeX 常见小缺陷（绝不删正文）：
     1. 未加载 textcomp 符号：\textcelsius / \textdegree / \textmu → \ensuremath{...}
@@ -204,6 +223,22 @@ def _sanitize_known_latex(src: str) -> str:
         if uni in text:
             text = text.replace(uni, rep)
 
+    # A prose number or range followed by a unit and an orphan inline closer.
+    # Keep the range in text mode so "--" remains a dash, not two minus signs.
+    if text.count(r"\)") == text.count(r"\(") + 1:
+        unit = _re.compile(r"(?<=\d)(?:\\ |\\,|[ \t]+)(\\mathrm\{[a-zA-Z]{1,8}\}\\\))")
+        for match in unit.finditer(text):
+            before = text[:match.start(1)]
+            if (before.count(r"\(") == before.count(r"\)")
+                    and before.count("$") % 2 == 0
+                    and "%" not in before.rsplit("\n", 1)[-1]):
+                text = before + r"\(" + text[match.start(1):]
+                break
+
+    # 独立的单字母下标向量可能由校对补丁引入。仅处理中文行文里被标点
+    # 包围的完整符号，用 ensuremath 保留原有下标；不匹配路径、宏参数或标识符。
+    text = _re.sub(r"(?m)([，；。即为是指：]\s*)([a-zA-Z]_(?:[0-9]|\{[0-9]+\}))(?=[，；。！？、])",
+                   lambda m: m[1] + r"\ensuremath{" + m[2] + "}", text)
     orphan_cases = _re.compile(
         r"^\s*(?:%\s*\[autoheal\]\s*)?\\end\{cases\}\s*([^$\n]+?)\$\s*$"
     )
@@ -317,7 +352,7 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
     if rescued != src:
         src = rescued
         print("  🔧 $$…\\tag{}$$ → equation 环境（无损保留公式与编号）")
-    sanitized = _sanitize_known_latex(src)
+    sanitized = _fit_centered_tables(_sanitize_known_latex(src))
     if sanitized != src:
         src = sanitized
         print("  🔧 预检无损修复已知 LaTeX 命令/孤立环境")

@@ -323,6 +323,20 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"环境: PY={py}  ASR_PY={asr_py}  RUNTIME={'windows-native' if IS_WIN else 'posix'}", flush=True)
 
+    # 只在 GPU 本地转写 + 团队 API 路径启用。保留 Filetrans 和显式选择的其他写稿方式。
+    economy = (env.get("L2T_GPU_ECONOMY") == "1" and env.get("ASR_BACKEND") == "local"
+               and tex_backend == "api" and ocr_backend == "api" and not audio_only
+               and env.get("WRITER_BACKEND", "dsh_remote") == "dsh_remote")
+    if economy:
+        env.setdefault("CONTENT_REVIEW_WORKFLOW", "repeat-and-aggregate")
+        env.setdefault("CONTENT_REVIEW_RUNS", "2")
+        env.setdefault("CONTENT_REVIEW_MODEL", "qwen/qwen3.5-plus")
+        env.setdefault("CONTENT_REVIEW_WORKERS", "5")
+        # 普通审稿只输出结构化发现。截断会自动扩容重审，补丁仍可显式扩大预算。
+        env.setdefault("CONTENT_REVIEW_MAX_TOKENS", "3072")
+        env.setdefault("CONTENT_REVIEW_TIMEOUT", "180")
+        env.setdefault("TIER2_API", env.get("DEEPSEEK_BASE_URL", ""))
+        env.setdefault("TIER2_API_KEY", env.get("DEEPSEEK_API_KEY", ""))
     parallel_pipeline = env.get("PARALLEL_PIPELINE", "1") == "1"
     ocr_mode = env.get("OCR_MODE", "whole")
     asr_already_ran = False
@@ -432,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
                 py, "-u", str(STEPS / "03_ocr" / "board_ocr.py"),
                 str(stage), "--mode", ocr_mode, *ocr_args,
                 "--ocr-backend", ocr_backend, "--outdir", str(outdir),
-                *(extra or []),
+                *(extra or (["--boards-json", str(v / "boards.json")] if economy else [])),
             ]
             rc = _run_to_log(cmd, log_file, stage_env())
         if rc != 0:
@@ -660,7 +674,15 @@ def main(argv: list[str] | None = None) -> int:
     writer_backend = (env.get("WRITER_BACKEND") or "dsh_remote").strip().lower()
     use_dsh_family = writer_backend in ("dsh", "dsh_remote", "dsh_local")
     if not skip(7):
-        if use_dsh_family:
+        if economy:
+            say("6/7 云端分章写稿（本地调度、数字核查和拼稿）")
+            path = logs / "dsh_writer.log"
+            rc = _run_to_log([py, "-u", str(STEPS / "06_dsh_writer/efficient_writer.py"),
+                              str(v), str(vid)], path, stage_env())
+            _print_tail(path, 10, stream=sys.stderr if rc else sys.stdout)
+            if rc:
+                return rc
+        elif use_dsh_family:
             force_remote = writer_backend == "dsh_remote" or (writer_backend == "dsh" and env.get("DSH_FORCE_REMOTE") == "1")
             use_remote = force_remote
             if use_remote:
@@ -668,7 +690,7 @@ def main(argv: list[str] | None = None) -> int:
                 dsh_log = logs / "dsh_writer.log"
                 remote_args = [
                     py, "-u", str(STEPS / "06_dsh_writer" / "remote_dsh_client.py"),
-                    str(v), "--out", str(v / "notes.tex"),
+                    str(v), "--out", str(v / "notes.tex"), "--video", str(vid),
                     "--mark-mode", env.get("MARK_MODE", "copy"),
                     "--timeout", env.get("DSH_TIMEOUT", "1800"),
                 ]
@@ -715,14 +737,23 @@ def main(argv: list[str] | None = None) -> int:
             _print_tail(j2t_log, 6)
 
     # ── ⑥b 内容校验与局部纠错 ────────────────────────────────────────────
+    def chapter_evidence():
+        if not (v / "chapter_request.json").is_file():
+            return None
+        writer_path = str(STEPS / "06_dsh_writer")
+        if writer_path not in sys.path:
+            sys.path.insert(0, writer_path)
+        from numeric_evidence import bound_request
+        return bound_request(v)
+
     def review_common_args() -> list[str]:
         out: list[str] = []
+        if chapter_evidence():
+            out += ["--fuse", str(v / "fuse.verified.json")]
         if env.get("CONTENT_REVIEW_NO_MODEL", "0") == "1":
             out.append("--skip-model")
         elif tex_backend == "api":
             out += ["--api", env.get("TIER2_API") or "shared"]
-            if env.get("TIER2_API") and env.get("TIER2_API_KEY"):
-                out += ["--api-key", env["TIER2_API_KEY"]]
             mdl = env.get("CONTENT_REVIEW_MODEL") or env.get("TIER2_MODEL")
             if mdl:
                 out += ["--model", mdl]
@@ -852,6 +883,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # ── ⑦ TeX to PDF（本地编译）──────────────────────────────────────────
     if not skip(8):
+        req = chapter_evidence()
+        if req:
+            from numeric_evidence import check_anchors
+            check_anchors(tex_to_compile.read_text("utf8"), req["verified"])
         say("7/7 TeX to PDF（本地编译）")
         pdf_log = logs / "tex_to_pdf.log"
         rc_pdf = _run_to_log(

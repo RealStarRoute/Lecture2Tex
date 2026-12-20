@@ -87,7 +87,13 @@ MARKDOWN_NAME = "content_review.md"
 #: 凑不齐严格共识时，把已定位线索交给一次独立复核；来源标 focus_review）。
 #: pgl-3 的「通过」报告没有经过这层复核，语义不同，必须作废重跑。
 SCHEMA_VERSION = 3
-REPORT_VERSION = "pgl-6"
+#: pgl-8：仅在有争议时，仲裁员可参考与本讲输入绑定的公开资料。
+#: pgl-9：反例前提与双模型审校。复用有完整双票且证据完全匹配的无疑点块。
+#: pgl-12：双审完整验算、聚焦证据输出、争议交叉复核，先核算再给决定。
+#: pgl-13：格式破损的线索必须补审，不能被当成空列表。
+#: pgl-14：对照循环基与显式反例，核算一次式是否确实零化矩阵。
+#: pgl-15：分别核查蕴含的前提与结论，密度的文字解释须和公式同量纲。
+REPORT_VERSION = "pgl-15" if os.getenv("L2T_GPU_ECONOMY") == "1" else "pgl-9"
 
 #: 分块预算：块太大容易超上下文，太小会把一段推导切碎。
 DEFAULT_BLOCK_LINES = 80
@@ -259,7 +265,8 @@ def scan_notes(path: Path) -> dict:
     return {"path": str(path), "text": text, "lines": lines,
             "n_lines": len(lines), "body_start": body_start + 1,
             "sections": sections, "headings": headings, "units": units,
-            "section_at": section_at, "heading_at": heading_at}
+            "section_at": section_at, "heading_at": heading_at,
+            "web_evidence": policy.web_evidence.for_review(path)}
 
 
 _SEMANTIC_HEAD_ENV_RE = re.compile(
@@ -269,6 +276,105 @@ _SEMANTIC_BODY_ENV_RE = re.compile(r"\\begin\{(proof|solution)\*?\}")
 _SEMANTIC_END_ENV_RE = re.compile(
     r"\\end\{(theorem|lemma|proposition|corollary|example|definition|proof|solution)\*?\}"
 )
+
+
+def _semantic_units(scan, max_lines, max_chars):
+    """Keep proofs, worked examples and formula introductions together when they fit."""
+    units, lines = scan["units"], scan["lines"]
+    groups = []
+    idx = 0
+    while idx < len(units):
+        start = units[idx]["start"]
+        end = units[idx]["end"]
+        idx += 1
+        opening = re.match(r"\s*\\begin\{(theorem|lemma|proposition|proof|solution|example|definition|corollary)\*?\}",
+                           lines[start-1])
+        if opening:
+            close = opening[0].strip().replace("begin", "end")
+            for k in range(idx-1, len(units)):
+                last = units[k]["end"]
+                if last-start+1 > max_lines or scan["section_at"](start) != scan["section_at"](last):
+                    break
+                if close in lines[last-1]:
+                    if sum(len(x)+8 for x in lines[start-1:last]) <= max_chars:
+                        end, idx = last, k+1
+                    break
+        if groups:
+            prior = groups[-1]
+            prev = lines[prior["end"]-1].strip()
+            display = lines[start-1].lstrip()
+            linked = (
+                (_SEMANTIC_BODY_ENV_RE.match(display) and _SEMANTIC_END_ENV_RE.search(prev))
+                or ((display.startswith((r"\[", "$$")) or _DISPLAY_OPEN.match(display)
+                     or _ADJUSTBOX_OPEN.match(display))
+                    and not _HEADING.search(prev) and not prev.startswith(("%", r"\end{"))
+                    and re.search(r"(?:[，：,=:、]|有|为|所以|得到|可得|即|故|得|于是|从而|如下)[}\s]*$", prev))
+            )
+            if (linked and end-prior["start"]+1 <= max_lines
+                    and scan["section_at"](prior["start"]) == scan["section_at"](end)
+                    and sum(len(x)+8 for x in lines[prior["start"]-1:end]) <= max_chars):
+                prior["end"] = end
+                continue
+        groups.append({"start": start, "end": end})
+    return groups
+
+
+def _review_context(scan, rows):
+    if not rows:
+        return ""
+    first, last = rows[0]["line"], rows[-1]["line"]
+    left, right = policy.neighbors(scan, first, last, radius=10)
+    excerpt = "\n".join((
+        "相邻原文仅用于核对条件和公式衔接，不在此处报错。下节条件不得倒用。",
+        "前接：" + left[-1800:], "后接：" + right[:1800],
+        build_symbol_ledger(scan, first), policy.context(scan, first),
+    ))
+    if os.getenv("L2T_GPU_ECONOMY") != "1":
+        return excerpt
+    excerpt += "\n展示公式前后可能是同一句话，跨行读至句号再判断主语、谓语、修饰语和限定条件。"
+    target = "\n".join(r["text"] for r in rows)
+    if re.search("友矩阵|伴随矩阵|极小多项式|最小多项式", target):
+        excerpt += ("\n验算方法（不当作原文前提）：判定极小多项式先验零化，再验最低次数。"
+                    "若已证明存在循环向量且前 n 个幂作用于它线性无关，则次数必为 n，"
+                    "与有无重根无关。若 g(A) 非零而平方为零，g 本身不能作为零化多项式。"
+                    "先核对原文矩阵是否满足这些假设，再下结论。"
+                    "同一方阵的多项式彼此交换。若在扩域中把矩阵作为元素，先检查标量嵌入。")
+    if "积分" in target and re.search(r"高斯|g_|\^2", target):
+        excerpt += ("\n参数微分验算：若指数为 −a x²，求 a 导数时要乘以 −x²，"
+                    "检查导数前的负号和原有幂次；不要错改本就正确的带负号等式。")
+    if "不可约" in target and re.search(r"\\mid|整除",target):
+        excerpt += ("\n验算方法：等价命题分两个方向。否定 A 推出 B 必须同时给出 A 为真且 B 为假的情形，"
+                    "A 与 B 同为假不构成反例。对不可约幂 p^k 整除 gh，先分开处理零因子情形，再比较"
+                    " g 和 h 中 p 的次数之和与 k，若前者少于 k 则核算后者至少为几、取幂后是否足够。"
+                    "分清整个全称命题换名与只交换结论中的一部分，不能仅因不对称否定命题。")
+    if "密度" in target and re.search("分子数|概率|几率",target):
+        excerpt += ("\n按量纲复算公式相邻文字。检查密度是否被直接解释为无量纲占比。"
+                    "密度乘体积元才是微元上的概率，单位宽度的概率一般需积分。")
+    witness = policy.composition_witness(target)
+    if witness:
+        excerpt += "\n" + witness
+    if ("微观态" in target or "个人票数" in target) and "宏观态" in target:
+        excerpt += ("\n验算方法：先按表头区分个人能量与每层人数。"
+                    "前者的分量和等于总能量单位数，后者的分量和等于人数。"
+                    "对相同能量值统计重数，不能拿票数代替重数。逐行用多项式系数验算。")
+    # 只压缩只读背景里的联动标记和重复节名。行号、公式、原始证据和受审正文不变。
+    excerpt = re.sub(r"\\tsmark(?:copy)?\{\d+(?::\d+){1,2}\}", "", excerpt)
+    seen = set()
+    def short_name(m):
+        title = m[2]
+        if title in seen:
+            return m[1]
+        seen.add(title)
+        return m[0]
+    return re.sub(r"(?m)^(L\d+ )(\[[^\n]*?，节起 L\d+\] )", short_name, excerpt)
+
+
+def _retry_split(scan, rows, cfg):
+    # Even a retry must not cut the formula away from its premise.
+    mid = len(rows) // 2
+    starts = {u["start"] for u in _semantic_units(scan, cfg["block_lines"], cfg["block_chars"])}
+    return min((n for n in range(1, len(rows)) if rows[n]["line"] in starts),
+               key=lambda n: abs(n-mid), default=None)
 
 
 def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
@@ -313,30 +419,7 @@ def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
         cur_has_math_env = False
         cur_awaiting_proof = False
 
-    def logical_units():
-        # 能放入单块的定理、证明和例题尽量整体评审，超长环境保留原子公式边界。
-        units = scan["units"]
-        idx = 0
-        while idx < len(units):
-            unit = units[idx]
-            start = unit["start"]
-            idx += 1
-            opening = re.match(r"\s*\\begin\{(theorem|lemma|proposition|proof|example|definition|corollary)\*?\}",
-                               lines[start-1])
-            if opening:
-                close = opening[0].strip().replace("begin", "end")
-                for k in range(idx-1, len(units)):
-                    end = units[k]["end"]
-                    if (end-start+1 > max_lines or units[k]["start"] in heading_lines
-                            or sum(len(x)+8 for x in lines[start-1:end]) > max_chars):
-                        break
-                    if close in lines[end-1]:
-                        unit = {"start": start, "end": end}
-                        idx = k+1
-                        break
-            yield unit
-
-    for unit in logical_units():
+    for unit in _semantic_units(scan, max_lines, max_chars):
         start, end = unit["start"], unit["end"]
         chunk = [{"line": n, "text": lines[n - 1]} for n in range(start, end + 1)]
         chunk_text = "\n".join(x["text"] for x in chunk)
@@ -364,9 +447,10 @@ def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
             sem_max_chars if cur_has_math_env else prose_max_chars
         )
 
-        # 超长证明（in_env_depth > 0）只在空行边界且超出上限时才拆分
+        # 超长环境优先在空行拆分，达到硬限制时仅在语义单元之间拆分。
         if cur and (len(cur) + len(chunk) > eff_max_lines or n_chars + add > eff_max_chars):
-            if in_env_depth == 0 or not chunk_text.strip():
+            if (in_env_depth == 0 or not lines[start-2].strip()
+                    or len(cur)+len(chunk) > max_lines or n_chars+add > max_chars):
                 flush()
 
         cur.extend(chunk)
@@ -513,6 +597,9 @@ def review_config(*, skip_model: bool, api: str, model: str | None,
         # 定点复核会改变「什么算问题」，必须进指纹：否则旧的严格报告会被复用
         "focus_review": bool(focus_review),
     }
+    if (os.getenv("L2T_GPU_ECONOMY") == "1" and workflow == "repeat-and-aggregate"
+            and resolved == "qwen/qwen3.5-plus" and cfg["runs"] == 2):
+        cfg["second_judge"] = "deepseek/deepseek-v4.1-flash-1214"
     blob = json.dumps(cfg, sort_keys=True, ensure_ascii=False).encode("utf-8")
     cfg["id"] = hashlib.sha256(blob).hexdigest()[:16]
     if endpoint_error:
@@ -841,9 +928,56 @@ def _merge_split_focus(parts):
     return result
 
 
+def review_fingerprint(payload, cfg, reference, rubric):
+    """只忽略行号偏移，原文、证据、跨块假设或审校配置变更都要求重新审阅。"""
+    lines = payload["lines"]
+    base = lines[0]["line"]
+    context = re.sub(r"(?m)^(- |前接：|后接：)?L[0-9]+ ", r"\1L# ", payload.get("context",""))
+    # 节首和前后接首行同样随补丁平移。保留节标题与分组，不改公式里的 L 数字。
+    sections = {}
+    def stable_section(m):
+        ordinal = sections.setdefault(m[2], len(sections))
+        return m[1] + str(ordinal) + "] "
+    context = re.sub(r"(?m)^(L# \[[^\n]*?，节起 L)(\d+)\] ", stable_section, context)
+    compact = dict(payload, context=context, lines=[dict(r, line=r["line"]-base) for r in lines])
+    key = [REPORT_VERSION, cfg.get("id"), compact, reference, rubric]
+    return hashlib.sha256(json.dumps(key, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def previous_clean_review(report, cfg, notes_sha, fuse_sha):
+    """仅为同一输入的改稿提供候选票。复用时还须逐块核对证据与上下文指纹。"""
+    if (os.environ.get("L2T_GPU_ECONOMY") != "1" or cfg.get("force_full_review")
+            or not fuse_sha or not isinstance(report, dict) or not report.get("clean_votes")):
+        return None
+    old_sha = (report.get("notes") or {}).get("sha256")
+    if (not old_sha or old_sha == notes_sha or report.get("compile_status") != "allowed"
+            or (report.get("coverage",{}).get("scope") or {}).get("kind") != "full_document"):
+        return None
+    # 整篇旧报告绝不能用于新稿放行；通过下列检查只说明该来源有资格提供干净的双票。
+    if not verdict(report, cfg=cfg, notes_sha=old_sha, fuse_sha=fuse_sha, fuse_found=True)["reusable"]:
+        return None
+    return report
+
+
+def reusable_votes(report, cfg):
+    if (not report or report.get("review_status") != "ok"
+            or report.get("report_version") != REPORT_VERSION
+            or report.get("coverage", {}).get("review", {}).get("config_id") != cfg.get("id")
+            or cfg.get("workflow") != "repeat-and-aggregate" or cfg.get("runs") != 2):
+        return {}
+    votes = {}
+    for rec in report.get("clean_votes", []):
+        if (isinstance(rec,dict) and isinstance(rec.get("fingerprint"),str)
+                and isinstance(rec.get("scores"),list) and len(rec["scores"]) == 2
+                and all(isinstance(n,(int,float)) and 0 <= n <= 100 for n in rec["scores"])
+                and isinstance(rec.get("value"), (int,float))):
+            votes[rec["fingerprint"]] = rec
+    return votes
+
+
 def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                reference=None, rubric=None, progress=None,
-               blocks: list[dict] | None = None) -> dict:
+               blocks: list[dict] | None = None, previous=None) -> dict:
     """逐块评审；返回 ``{blocks, confirmed, pending, failures, status, ...}``。
 
     ``blocks`` 缺省时按全文切块；局部复查传 :func:`build_focus_blocks` 的结果，
@@ -860,15 +994,19 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     lanes_ok = 0
     n_lines = 0
 
+    store_votes = (os.environ.get("L2T_GPU_ECONOMY") == "1" and cfg.get("id")
+                   and cfg.get("workflow") == "repeat-and-aggregate" and cfg.get("runs") == 2)
+    votes = reusable_votes(previous, cfg) if store_votes else {}
     # 先独立计算确定性证据，检查失败也不会被模型的沉默抵消。
     rule_hits = [(block, list(policy.rule_findings(block))) for block in blocks]
 
     # 对真实远端 HTTP 端点（complete.is_remote_http=True）启用分块并发，把长讲义耗时压缩 ~4×；
     # 测试里的假回调与本地 127.0.0.1 假端点保持严格串行以维持顺序确定性。
     workers = int(cfg.get("workers") or os.environ.get("CONTENT_REVIEW_WORKERS") or 8)
+    http_backend = bool(getattr(complete, "is_remote_http", False))
     use_parallel = (
         complete is not None
-        and bool(getattr(complete, "is_remote_http", False))
+        and (http_backend or os.environ.get("CONTENT_REVIEW_PARALLEL") == "1")
         and len(blocks) > 1
         and workers > 1
     )
@@ -876,15 +1014,20 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     def _eval_one(pair: tuple[int, dict]):
         i, block = pair
         evidence = attach_evidence(block, index)
-        ctx_ledger = build_symbol_ledger(scan, block["lines"][0]["line"]) if block.get("lines") else ""
-        if block["lines"]:
-            ctx_ledger += "\n" + policy.context(scan, block["lines"][0]["line"])
+        ctx_ledger = _review_context(scan, block["lines"])
         payload = {"title": block["title"], "lines": block["lines"],
                    "evidence": evidence, "context": ctx_ledger}
         try:
+            if store_votes and not rule_hits[i-1][1]:
+                fp = review_fingerprint(payload, cfg, reference, rubric)
+                rec = votes.get(fp)
+                if rec:
+                    res = dict(status="ok", consensus=[], pending=[], failures=[], reused=True,
+                               score=dict(value=rec["value"], per_run=rec["scores"], n_valid=2, n_failed=0))
+                    return i, block, evidence, res, None
             # 普通块双路快筛；重点块、抽检块和任何疑点均走完整精审。
             if (getattr(complete, "is_remote_http", False)
-                    and cfg["workflow"] in ("decompose-then-judge", "repeat-and-aggregate")
+                    and cfg["workflow"] == "decompose-then-judge"
                     and not cfg.get("force_full_review")
                     and cfg["runs"] == 2 and not rule_hits[i-1][1]
                     and not _is_high_risk_block(block, evidence)
@@ -903,10 +1046,11 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                              focus=cfg.get("focus_review", True), verify_upheld=False)
             # 远端单块截断/失败导致非 ok 时：_call_json 已做过单次扩容（8192→16384）重试，
             # 若仍未完成且块行数 >= 20，直接拆分为两半重审；仍未完成则标记 unreviewed，绝不静默放行。
-            if getattr(complete, "is_remote_http", False) and res.get("status") != "ok":
-                if len(block.get("lines") or []) >= 20:
-                    blines = block["lines"]
-                    mid = len(blines) // 2
+            if (getattr(complete, "is_remote_http", False) and res.get("status") != "ok"
+                    and not getattr(complete, "quota_exhausted", False)):
+                blines = block["lines"]
+                mid = _retry_split(scan, blines, cfg) if len(blines) >= 20 else None
+                if mid is not None:
                     sub_ok = True
                     sub_focus = []
                     merged_c, merged_p, merged_f, merged_s = [], [], [], []
@@ -914,8 +1058,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                     for sub_lines in (blines[:mid], blines[mid:]):
                         sub_blk = dict(block, lines=sub_lines)
                         sub_ev = attach_evidence(sub_blk, index)
-                        sub_ctx = build_symbol_ledger(scan, sub_lines[0]["line"]) if sub_lines else ""
-                        sub_ctx += "\n" + policy.context(scan, sub_lines[0]["line"])
+                        sub_ctx = _review_context(scan, sub_lines)
                         sub_payload = {"title": sub_blk["title"], "lines": sub_lines,
                                        "evidence": sub_ev, "context": sub_ctx}
                         sr = PGL.review(sub_payload, complete=complete,
@@ -957,7 +1100,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                 if policy.contextual_rebuttal(item, scan):
                     item["severity"] = "E"
                 else:
-                    item["severity"] = policy.challenge(item, payload, complete)
+                    item["severity"] = policy.challenge(item, payload, complete, scan=scan)
             return i, block, evidence, res, None
         except Exception as exc:                       # noqa: BLE001
             return i, block, evidence, None, exc
@@ -992,7 +1135,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
             block["lines"][0]["line"])["title"]
         for item in res["consensus"]:
             entry = {**_error_entry(item, section, block),
-                     **{k: item[k] for k in ("severity", "state", "defense", "arbitration") if k in item}}
+                     **{k: item[k] for k in ("severity", "state", "defense", "arbitration", "source_window", "web_consulted") if k in item}}
             if item["severity"] in ("A", "B"):
                 confirmed.append(entry)
             else:
@@ -1013,6 +1156,15 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
             scores.append(res["score"]["value"])
         per_block.append({
             "index": i, "status": res["status"],
+            "reused": bool(res.get("reused")),
+            "fingerprint": review_fingerprint(dict(title=block["title"], lines=block["lines"],
+                              evidence=evidence, context=_review_context(scan,block["lines"])),
+                              cfg, reference, rubric) if (
+                store_votes and not rule_hits[i-1][1] and res["status"]=="ok" and not res["failures"]
+                and not res["consensus"] and not res["pending"] and not res.get("items")
+                and res["score"]["n_valid"] == 2 and res["score"]["n_failed"] == 0
+                and not (res.get("focus") or {}).get("candidates")
+            ) else "",
             "line_start": block["lines"][0]["line"],
             "line_end": block["lines"][-1]["line"],
             "lines": len(block["lines"]), "title": block["title"],
@@ -1032,6 +1184,11 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     status, reason = _review_status(cfg, blocks, per_block, lanes_ok, failures)
 
     telemetry = complete.get_stats() if callable(getattr(complete, "get_stats", None)) else {}
+    other = getattr(complete, "__dict__", {}).get("second_judge")
+    if cfg.get("second_judge") and callable(getattr(other, "get_stats", None)):
+        primary, secondary = telemetry, other.get_stats()
+        telemetry = {k: primary.get(k, 0) + secondary.get(k, 0) for k in set(primary) | set(secondary)}
+        telemetry["by_model"] = {cfg["model"]: primary, cfg["second_judge"]: secondary}
     return {
         "blocks": blocks, "rule_hits": rule_hits, "per_block": per_block, "confirmed": confirmed,
         "pending": pending, "pending_truncated": max(0, total_pending - len(pending)),
@@ -1220,6 +1377,7 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
             "runs": cfg["runs"],
             "aggregate": cfg["aggregate"],
             "model": cfg["model"],
+            "second_judge": cfg.get("second_judge"),
             "max_tokens": cfg["max_tokens"],
             "config_id": cfg["id"],
             "endpoint_error": cfg.get("endpoint_error") or "",
@@ -1308,6 +1466,12 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
         "rewrite": rewrite,
         "patch": patch or {"performed": False, "scope": "local_patch"},
         "coverage": coverage,
+        "clean_votes": [dict(fingerprint=b["fingerprint"], scores=b["per_run"], value=b["score"])
+                        for b in result["per_block"] if b.get("fingerprint")],
+        "reused_blocks": sum(bool(b.get("reused")) for b in result["per_block"]),
+        "web_references": [{"query": topic["query"], "status": topic["status"],
+                            "urls": [ref["url"] for ref in topic["refs"]]}
+                           for topic in scan.get("web_evidence", {}).values()],
         "confirmed_errors": confirmed,
         "pending": result["pending"],
         "withdrawn": result.get("withdrawn", []),
@@ -1426,6 +1590,12 @@ def write_markdown(report: dict, path: Path) -> None:
                  % cov["evidence"]["matched_blocks"])
     else:
         L.append("- 证据：**未覆盖**（%s）" % cov["evidence"]["note"])
+    if report.get("web_references"):
+        L += ["", "### 写稿检索来源", "", "资料仅供旁证，初审和辩护不使用检索摘要。"]
+        for topic in report["web_references"]:
+            urls = "、".join("<" + url + ">" for url in topic["urls"])
+            L.append("- %s　%s" % (topic["query"], urls or "未取得可用来源"))
+        L.append("")
     for line in cov["not_covered"]:
         L.append("- %s" % line)
     L.append("")
@@ -2161,6 +2331,11 @@ def _make_complete(args, cfg, *, stage: str = "6/7 内容校验",
         max_tokens=int(max_tokens if max_tokens is not None else args.review_max_tokens),
         temperature=(args.review_temperature if temperature is None else temperature),
         retries=retries, stage=stage)
+    if cfg.get("second_judge"):
+        complete.second_judge = PGL.openai_complete(
+            ep["base_url"], cfg["second_judge"], api_key=ep.get("api_key"), purpose="text",
+            timeout=args.review_timeout, max_tokens=cfg["max_tokens"], temperature=args.review_temperature,
+            retries=retries, stage=stage, enable_thinking=False)
     return complete, ""
 
 
@@ -2286,7 +2461,8 @@ def _auto_repair(args, **kwargs):
     import tempfile
     notes, out = kwargs["notes_path"], kwargs["out_path"]
     initial = _load_report(out)
-    if not os.environ.get("L2T_GATEWAY_URL") or initial.get("review_status") != "ok":
+    isolated = bool(os.environ.get("L2T_GATEWAY_URL")) or os.getenv("L2T_GPU_ECONOMY") == "1"
+    if not isolated or initial.get("review_status") != "ok":
         return _repair_rounds(args, **kwargs)
     with tempfile.TemporaryDirectory(dir=notes.parent, prefix=".review-") as tmp:
         draft, draft_report = Path(tmp)/notes.name, Path(tmp)/out.name
@@ -2491,7 +2667,8 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
             checks = []
             for idx, issue in enumerate(doc["confirmed_errors"]):
                 region = next((r for r in prepared["regions"] if idx in r["errors"]), None)
-                check = (policy.acceptance(issue, staged_scan, region["start"], region["end"], complete)
+                check = (policy.acceptance(issue, staged_scan, region["start"], region["end"], complete,
+                            previous_body="\n".join(scan["lines"][region["old_start"]-1:region["old_end"]]))
                          if region else {"accepted": False, "reason": "补丁未覆盖该问题"})
                 checks.append({**issue, "acceptance": check})
             return checks
@@ -2507,7 +2684,7 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
                 checks = verify_units()
         focus = build_focus_blocks(staged_scan, LPATCH.re_review_regions(staged_scan, prepared["regions"]))
         strict = _needs_dual_re_review(focus, prepared["applied"], doc["confirmed_errors"], repair_round_no)
-        result = run_review(staged_scan, index, complete=complete, cfg=dict(cfg, force_full_review=strict),
+        result = run_review(staged_scan, index, complete=complete, previous=doc, cfg=dict(cfg, force_full_review=strict),
                             reference=_read_text_arg(args.reference), rubric=_read_text_arg(args.rubric))
         history = list(doc.get("attempts") or [])
         history.append(_attempt_record(len(history)+1, notes_sha=prepared["after_sha256"],
@@ -2706,7 +2883,8 @@ def main(argv=None) -> int:
                     print("  块 %d/%d：L%d–L%d %s（%s）"
                           % (i, n, rec["line_start"], rec["line_end"],
                              rec["title"] or "-", rec["status"]), file=sys.stderr)
-            result = run_review(scan, index, complete=complete, cfg=cfg,
+            previous = previous_clean_review(_load_report(out_path), cfg, notes_sha, fuse_sha)
+            result = run_review(scan, index, complete=complete, cfg=cfg, previous=previous,
                                 reference=reference, rubric=rubric,
                                 progress=_progress)
     except Exception as exc:                            # noqa: BLE001

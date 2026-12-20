@@ -285,6 +285,17 @@ class PkuIntegrationTest(unittest.TestCase):
         self.assertEqual(view["videos"][0]["local_lecture"]["id"], "数学分析 (I)__2026-09-07")
         self.assertTrue(view["videos"][0]["local_lecture"]["has_pdf"])
 
+    def test_new_algebra_replays_above_older_cached_rows(self):
+        cid = "_100724_1"
+        def row(day):
+            return {"title": f"2026-12-{day}第1-2节", "date": f"2026-12-{day} 08:00:00",
+                    "teacher": "王立中", "play_url": f"https://course.pku.edu.cn/playVideo.action?token={day}"}
+        pku_sync.merge_course_payload(cid, {"raw_name": "高等代数（I）", "videos": [row(10)]})
+        pku_sync.merge_course_payload(cid, {"videos": [row(15), row(17)], "videos_partial": True})
+        view = pku_sync.build_course_view(cid)
+        self.assertEqual([v["date"][:10] for v in view["videos"]],
+                         ["2026-12-17", "2026-12-15", "2026-12-10"])
+
     def test_partial_replay_sync_preserves_cached_later_pages(self):
         cid = "_100708_1"
         first = {"video_id": "v_001", "title": "第一讲", "date": "2026-12-07"}

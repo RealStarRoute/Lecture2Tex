@@ -26,7 +26,7 @@ def _jobs_by_id(srv, username: str) -> dict[str, dict]:
     return out
 
 
-def _make_enqueue_fn(srv, cfg: dict, username: str):
+def _make_enqueue_fn(srv, cfg: dict, username: str, edition: str = ""):
     notes_backend = "api" if cfgmod.notes_api_source(cfg) else "local"
 
     def enqueue_fn(*, media_path: str, title: str, category: str, work_dir: str = "") -> str:
@@ -42,6 +42,8 @@ def _make_enqueue_fn(srv, cfg: dict, username: str):
             "work_dir": work_dir,
             "extra_request": "",
         }
+        if edition:
+            params["edition"] = edition
         if srv._queue_enabled():
             conn = srv._qconn()
             try:
@@ -201,6 +203,11 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         cid = str(body.get("pku_course_id") or "").strip()
         vid = str(body.get("video_id") or "").strip()
         stream_url = str(body.get("stream_url") or "").strip()
+        from app.editions import EDITIONS
+        edition = str(body.get("edition") or "")
+        if edition and (not local_client or edition not in EDITIONS):
+            handler._json({"error": "请从本地客户端选择讲义版本"}, 400)
+            return True
         reuse = body.get("reuse_video") is True
         if not cid or not vid or (not stream_url and not reuse):
             handler._json({"error": "缺少课程 ID、实录 ID 或视频流地址"}, 400)
@@ -241,7 +248,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             }
             dlmod.clear_stale_enqueued(f"{cid}:{vid}", active_job_ids=active_jids)
             if reuse:
-                state = dlmod.enqueue_bound_video(cid, vid, _make_enqueue_fn(srv, cfg, username))
+                state = dlmod.enqueue_bound_video(cid, vid, _make_enqueue_fn(srv, cfg, username, edition))
                 handler._json({"ok": True, "download": state})
                 return True
             state = dlmod.start_stream_download_and_enqueue(
@@ -258,7 +265,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 playlist_text=str(body.get("playlist_text") or ""),
                 playlist_base_url=str(body.get("playlist_base_url") or ""),
                 key_prefetch_error=str(body.get("key_prefetch_error") or ""),
-                enqueue_fn=None if download_only else _make_enqueue_fn(srv, cfg, username),
+                enqueue_fn=None if download_only else _make_enqueue_fn(srv, cfg, username, edition),
             )
             handler._json({"ok": True, "download": state})
         except Exception as exc:

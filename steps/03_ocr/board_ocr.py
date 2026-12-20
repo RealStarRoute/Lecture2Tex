@@ -141,7 +141,8 @@ class APIBoardModel:
             # 在 JPEG 压缩后只剩 1~2 像素；先放大再编码，模型更容易看清。
             image = cv2.resize(image, None, fx=self._upscale, fy=self._upscale,
                                interpolation=cv2.INTER_CUBIC)
-        text, _ = self._client.chat_image(prompt, image, max_tokens=self._max_tokens)
+        opts = {"jpeg_quality": self._jpeg_quality} if hasattr(self, "_jpeg_quality") else {}
+        text, _ = self._client.chat_image(prompt, image, max_tokens=self._max_tokens, **opts)
         return text
 
     def unload(self) -> None:
@@ -295,6 +296,17 @@ def _make_regions(
 SPEECH_PAD_AFTER_S = 30.0
 #: 每板语音上下文上限（字）：太长会稀释图像注意力，也拖慢推理
 SPEECH_MAX_CHARS = 1200
+
+
+def native_slides(manifest_path):
+    """仅识别明确标为课件的整页，缺失清单时沿用粉笔字放大策略。"""
+    if not manifest_path or os.getenv("L2T_GPU_ECONOMY") != "1":
+        return set()
+    try:
+        manifest = json.loads(Path(manifest_path).read_text("utf8"))
+        return {b["stem"] for b in manifest["boards"] if b.get("mode") == "ppt"}
+    except (KeyError, TypeError, AttributeError, OSError, ValueError):
+        return set()
 
 
 def _board_speech(asr_path: str, boards_path: str | None) -> dict[str, str]:
@@ -454,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.task == "board" and args.ocr_backend != "api":
         print("[warn] board 任务只有 API 提示词；本地后端退回 ocr 任务")
         args.task = "ocr"
+    slides = native_slides(args.boards_json) if args.mode == "whole" else set()
     speech = _board_speech(args.asr, args.boards_json) if args.asr else {}
 
     def quota_error():
@@ -472,6 +485,10 @@ def main(argv: list[str] | None = None) -> int:
             # 每张图一份浅拷贝：context 各管各的，HTTP 客户端共用（urllib 每次单独连）
             model = copy.copy(model)
             model.context = speech.get(path.stem, "")
+            if path.stem in slides and min(image.shape[:2]) >= 1000:
+                # 1080p 整页直接发送原始采样，不做先放大到 4K 再缩到 2048 的两次插值。
+                model._upscale = 1.0
+                model._jpeg_quality = max(95, int(model._client.cfg["jpeg_quality"]))
         regions, spotting_raw = _make_regions(
             image,
             mode=args.mode,

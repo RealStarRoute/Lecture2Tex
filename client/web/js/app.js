@@ -96,6 +96,19 @@ function showQuote(step = 0) {
 }
 
 function bind() {
+  // WebView2 exposes only the contiguous same-origin history. Jump over all
+  // local routes, including hash changes, to restore the teaching page itself.
+  document.getElementById('backToPkuLink')?.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.button !== 0) return;
+    const nav = window.navigation;
+    const first = nav?.entries()[0]?.url || location.href;
+    if (new URL(first).searchParams.get('from') !== 'pku') return;
+    const steps = (nav?.currentEntry?.index ?? 0) + 1;
+    if (steps < 1 || history.length <= steps) return;
+    event.preventDefault();
+    history.go(-steps);
+  });
+
   bindUsage();
   bindCoursesHub();
   bindCheatsheetPage();

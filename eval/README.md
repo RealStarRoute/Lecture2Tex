@@ -284,3 +284,16 @@ python eval/fuse_eval.py data/math_cases_1018
 
 一个敢报 `31/77 = 40.3%` 的作品，比一个声称 99% 但拿不出评测方法的作品可信得多——
 **"我们发现手写板书识别只有 68%"本身就是有价值的结论。**
+
+## 显卡整讲验收
+
+按讲次独立运行，先用完整原视频和新的工作目录生成。第一次启动流水线前记录时间，每次进程退出后追加结束事件。已安装的本地依赖可用，不能预填转写、OCR、章节、审校或编译产物。某阶段失败后可在相同目录恢复，计时从首次启动一直到最终成功退出，中间的等待也算。不同代码版本的实验分开列出，保留未通过的记录。
+
+```powershell
+python eval/lecture_acceptance.py <讲次目录> --template
+python eval/lecture_acceptance.py <讲次目录>
+```
+
+- 第一条命令打印按定稿 SHA-256 绑定的复核模板。切块参数为 80 行、6000 字符，沿用语义切分与公式边界。纯注释块不进分母。复核人员另存为 `inspection.json`，逐块核算定义、条件、公式、推导、数值及关键题意，填写 `verdict` 和 `reason`。实质错误标为 `error`，未发现错误标为 `ok`，无法核对保持 `unknown`。对照全量原材料确认没有漏掉核心主题后再置 `content_coverage_verified` 为 true。
+- 第二条命令只复核给定记录。另需外部计时文件 `events.jsonl`（首条含 start、skip，结束条含相同 start、finish、rc，单位为 Unix 秒），按请求记录的 `billing.jsonl`（t、stage、status、model、prompt、completion、cny、peak）和本机的 `usage.jsonl`。计入视觉和文本、返工、复查及所有重试，未知费用不可填零。peak 是相同用量改按峰时价格估算的情景。核查上游调用与本地日志的实际模型名、输入和输出 token 是否逐项对应。
+- 验收要求分别严格低于 2400 秒、1.5 元、5% 有实质错误的块，且双模型审校、材料包覆盖、PDF 检查、账单核对均通过。结果只描述被测讲次，不能代替其他课程的独立抽检。

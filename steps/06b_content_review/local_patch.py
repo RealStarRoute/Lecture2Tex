@@ -256,6 +256,34 @@ def _enclosing_logical_env(scan: dict, line: int) -> tuple[str, int, int] | None
     return None
 
 
+def _paired_formula(scan, start, end, line, max_lines):
+    """同一个被指控的公式在命题和紧跟的证明里重复出现时，两处必须一起核对。"""
+    env = _enclosing_logical_env(scan, line)
+    claims = {"theorem", "lemma", "proposition", "corollary"}
+    if not env or env[0] not in claims | {"proof"}:
+        return start, end
+    lines = scan["lines"]
+    formula = re.sub(r"\s+", "", lines[line-1]).rstrip(".。,，;；")
+    if len(formula) < 10 or not re.search(r"[=<>]|\\(?:le|ge|in|ne)", formula):
+        return start, end
+    proof = env[0] == "proof"
+    pos = env[1]-1 if proof else env[2]+1
+    while 1 <= pos <= len(lines) and not lines[pos-1].strip():
+        pos += -1 if proof else 1
+    if pos < 1 or pos > len(lines):
+        return start, end
+    other = _enclosing_logical_env(scan, pos)
+    if not other or (other[0] not in claims if proof else other[0] != "proof"):
+        return start, end
+    lo, hi = min(start,env[1],other[1]), max(end,env[2],other[2])
+    if (hi-lo+1 > max_lines or lo < scan["body_start"]
+            or any(lo <= h["line"] <= hi for h in scan["headings"])):
+        return start, end
+    if not any(formula == re.sub(r"\s+", "", s).rstrip(".。,，;；") for s in lines[other[1]-1:other[2]]):
+        return start, end
+    return lo, hi
+
+
 def _should_cascade_merge(scan: dict, last: dict, cand: dict, *,
                           max_lines: int, max_gap: int = 3) -> bool:
     """判断相邻候选区是否应合并为同一逻辑单元/推导链补丁（防止级联错误各自孤立修补而冲突）。
@@ -326,6 +354,7 @@ def plan_ranges(scan: dict, errors: list[dict], *,
         if kind == "paragraph":
             start, end = _grow_paragraph(scan, start, end, max_lines=max_lines)
         start, end = _expand_premise_or_env(scan, start, end, err, max_lines=max_lines)
+        start, end = _paired_formula(scan, start, end, line, max_lines)
         start, end = _clamp_body(scan, start, end)
         start, end = _snap_to_units(scan, start, end)
         start, end = _clamp_body(scan, start, end)
@@ -798,6 +827,8 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
     if is_sub and single_line_orig:
         _check_control_chars("replacement", replacement, original, inline_only=True)
     replacement = effective
+    if replacement.rstrip("\n") == original:
+        raise PatchError("替换内容与原文完全相同，未做实质修改")
     for rep_line in replacement.split("\n"):
         if _LINENO_PREFIX.match(rep_line):
             raise PatchError("replacement 里带了提示词行号前缀（模型在回抄输入）")
@@ -1050,6 +1081,19 @@ def extract_patch_targets(scan: dict, cand: dict, errors: list[dict]) -> tuple[s
 
     units = scan.get("units") or []
     cand_err_idxs = list(cand.get("errors") or [])
+    # plan_ranges 已锁定重复公式所在的命题与证明。再次按报错行缩窄会遗漏另一处。
+    for ei in cand_err_idxs:
+        if not 0 <= ei < len(errors):
+            continue
+        ln = _as_int(errors[ei].get("tex_line"))
+        if not ln or not cand["start"] <= ln <= cand["end"]:
+            continue
+        lo, hi = _paired_formula(scan, ln, ln, ln, MAX_PATCH_LINES)
+        if cand["start"] <= lo < hi <= cand["end"]:
+            src = "\n".join(scan["lines"][cand["start"]-1:cand["end"]])
+            return "tier1_locked", [dict(target_id="T1", start=cand["start"], end=cand["end"],
+                    original=src, sha256=hashlib.sha256(src.encode("utf8")).hexdigest(),
+                    is_math_env=False, errors=cand_err_idxs)]
     matched_spans: dict[tuple[int, int], list[int]] = {}
     for ei in cand_err_idxs:
         if not (0 <= ei < len(errors)):

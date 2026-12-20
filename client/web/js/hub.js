@@ -122,7 +122,6 @@ export async function loadCoursesHub() {
             <div class="export-dd">
               <button type="button" class="btn-sm" data-export-toggle="1">⬇ 导出 PDF ▾</button>
               <div class="export-menu" hidden>
-                ${l.has_pdf ? `<button type="button" data-styled-lec="${esc(l.id)}" data-styled-mode="standard">📄 标准阅读版 PDF</button>` : ''}
                 <button type="button" data-styled-lec="${esc(l.id)}" data-styled-mode="ipad">✏️ iPad 留白批注版</button>
                 <button type="button" data-styled-lec="${esc(l.id)}" data-styled-mode="print">🖨 打印省纸紧凑版</button>
               </div>
@@ -218,7 +217,7 @@ async function triggerStyledPdf(btn) {
   const targetBtn = toggleBtn || btn;
   const orig = targetBtn.textContent;
   targetBtn.disabled = true;
-  targetBtn.textContent = mode === 'standard' ? '⏳ 导出中…' : (mode === 'ipad' ? '⏳ 生成 iPad 版…' : '⏳ 生成省纸版…');
+  targetBtn.textContent = mode === 'standard' ? '⏳ 导出中…' : (mode === 'ipad' ? '⏳ 生成 iPad 版…' : '⏳ 正在排版…');
   try {
     const res = await apiPost('/api/tools/styled-pdf', {
       lecture_id: lid,
@@ -230,7 +229,7 @@ async function triggerStyledPdf(btn) {
       ? `${res.pages_orig} 页 → ${res.pages_styled} 页`
       : `${res.pages_styled || '?'} 页`;
     if (res.saved_path) {
-      showToast(`已导出 ${res.filename}（${pageInfo} · ${kb} KB）到下载目录`);
+      showToast(`${res.fallback_note || ""}已导出 ${res.filename}（${pageInfo} · ${kb} KB）到下载目录`);
     } else if (res.pdf_url) {
       window.open(res.pdf_url, '_blank');
       showToast(`已导出 ${res.filename}（${pageInfo} · ${kb} KB）`);

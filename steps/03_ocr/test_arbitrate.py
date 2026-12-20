@@ -64,6 +64,20 @@ class ArbitrateBoardTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_native_ppt_preserves_full_resolution_and_chalk_zoom(self):
+        import numpy as np
+        from unittest.mock import Mock, patch
+        for native, height, expected in ((True,1080,1080),(True,320,640),(False,1080,2160)):
+            client=Mock(cfg={"jpeg_quality":90})
+            client.chat_image.return_value=('{}',{})
+            source=np.zeros((height,1200,3),dtype=np.uint8)
+            with patch.object(A.cv_image_io,"imread",return_value=source):
+                A.arbitrate_board(client,self.img,self.p1,self.fin,native_slide=native)
+            _,image=client.chat_image.call_args.args
+            self.assertEqual(image.shape[0],expected)
+            if expected==height:
+                self.assertEqual(client.chat_image.call_args.kwargs["jpeg_quality"],95)
+
     def test_choice_is_written_back_with_audit(self):
         # 第 1 处 A=终稿、B=首轮；第 2 处顺序交替：A=首轮、B=终稿
         client = FakeClient({"1": "B", "2": "B"})

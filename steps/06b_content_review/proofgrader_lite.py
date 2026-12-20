@@ -381,6 +381,16 @@ def _norm_tex(text: str) -> str:
     return re.sub(r"\s+", "", s)
 
 
+def _restore_inline_quote(lines, line, quote):
+    """模型常把原文的行内数学定界符改成美元符。只接受能逐字匹配原稿的复原。"""
+    if not isinstance(quote, str) or quote.count("$") < 2 or quote.count("$") % 2:
+        return quote
+    if "$$" in quote or r"\$" in quote or locate_quote(lines, line, quote):
+        return quote
+    candidate = re.sub(r"\$([^$\n]+)\$", lambda m: r"\(" + m[1] + r"\)", quote)
+    return candidate if "$" not in candidate and locate_quote(lines, line, candidate) else quote
+
+
 def locate_quote(lines: list[dict], line: int, quote: str, *, max_span: int = 3):
     """在 ``lines`` 里定位引文：必须**从报告的首行开始**，最多跨 ``max_span`` 行。
 
@@ -505,6 +515,7 @@ def validate_verdict(obj: dict, block: dict) -> dict:
                              "line": line, "category": category})
             continue
 
+        quote = _restore_inline_quote(block["lines"], line, quote)
         span = locate_quote(block["lines"], line, quote)
         if span is None:
             rejected.append({
@@ -577,7 +588,7 @@ def validate_verdict(obj: dict, block: dict) -> dict:
 # 中文 Prompt 模板与拼装辅助已拆分至 pgl_prompts.py（此处原样重导出保持兼容）
 from pgl_prompts import (  # noqa: E402
     CRITIQUE_SYSTEM, CRITIQUE_USER, DECOMPOSE_SYSTEM, DECOMPOSE_USER,
-    FINAL_SYSTEM, FINAL_USER, FOCUS_DEFEND_SYSTEM, FOCUS_SYSTEM,
+    FINAL_SYSTEM, FINAL_USER, FOCUS_DEFEND_SYSTEM, FOCUS_SYSTEM, GPU_FOCUS,
     JUDGE_SYSTEM, JUDGE_USER, _LANE_PERSPECTIVES, _body_text,
     _context_text, _evidence_text, _fill, _lane_system, _messages,
     _reference_text, _where,
@@ -818,6 +829,7 @@ def collect_clues(block: dict, *, consensus: list, pending: list,
             return
         if category == "source_conflict":
             return                      # 来源冲突只待复核，绝不进自动改稿链路
+        quote = _restore_inline_quote(block["lines"], line, quote)
         span = locate_quote(block["lines"], line, quote)
         if span is None:
             return                      # 引文对不上原文：不算「已定位」
@@ -896,8 +908,9 @@ def build_focus_messages(block: dict, clues: list[dict], *,
     ])
     user += ("\n输出 judgements 必须一一对应编号 1 到 %d。若归因行与候选一致，省略 quote 和 line，"
              "程序将沿用已定位的原始引文。uphold 必须给出 category、reason 和含运算或反例的 check，"
-             "reject 必须给出具体 why。不要在 JSON 字符串里使用未转义的反斜杠。" % len(clues))
-    return _messages(FOCUS_SYSTEM, user)
+             "check 至少给出一个可具体代入且满足前提的例子，或写出验证等式的运算。"
+             "如果只是定义约定、条件更强或有合理教材省略，选 reject 并给出具体 why。用纯文本，不使用未转义的反斜杠。" % len(clues))
+    return _messages(GPU_FOCUS if os.getenv("L2T_GPU_ECONOMY") == "1" else FOCUS_SYSTEM, user)
 
 
 def _meaningful_lines(block: dict) -> list[int]:
@@ -1023,6 +1036,7 @@ def validate_focus(obj: dict, block: dict, clues: list[dict]) -> dict:
         # 引文优先用模型给的（必须在该归因行逐字命中），否则沿用首审引文
         quote = str(it.get("quote") or "").strip()
         if quote:
+            quote = _restore_inline_quote(block["lines"], target, quote)
             span = locate_quote(block["lines"], target, quote)
             if span is None:
                 problems.append(
@@ -1238,7 +1252,11 @@ def _run_judge(complete, block, *, lane: str, system: str = JUDGE_SYSTEM,
     holder: dict = {}
 
     def validate(obj):
-        holder["verdict"] = validate_verdict(obj, block)
+        verdict = validate_verdict(obj, block)
+        if os.getenv("L2T_GPU_ECONOMY") == "1" and any(
+                not isinstance(item, dict) for item in obj["findings"]):
+            raise ModelFormatError("findings 中每条必须是包含 line、quote、reason 和 check 的 JSON 对象")
+        holder["verdict"] = verdict
 
     _call_json(complete, _messages(system, user), stage=stage, validate=validate)
     verdict = holder["verdict"]
@@ -1468,8 +1486,24 @@ def _defend_focus_upheld(complete, block: dict, judgements: list[dict], *,
     return out
 
 
+def _opposite_reviewer(complete, lanes, clues):
+    """把争议交给提出线索更少的一路重新计算。逐块选择，避免拆散同一推导。"""
+    other = getattr(complete, "__dict__", {}).get("second_judge")
+    if (not callable(other) or os.getenv("L2T_GPU_ECONOMY") != "1" or len(lanes)!=2
+            or {lane.get("id") for lane in lanes} != {"judge-1","judge-2"}):
+        return False
+    targets = {item["tex_line"] for item in clues}
+    counts = {}
+    for lane in lanes:
+        findings = (lane.get("findings") or []) + (lane.get("rejected") or [])
+        lines = {_as_int(item.get("tex_line", item.get("line"))) for item in findings}
+        counts[lane["id"]] = len(targets & lines)
+    return counts["judge-1"] > counts["judge-2"]
+
+
 def focus_review(complete, block, clues: list[dict], *,
                  evidence_text: str = "", stage: str = "focus",
+                 prefer_other: bool = False, allow_fallback: bool = True,
                  verify_upheld: bool | None = None) -> dict:
     """对一块里的**全部**候选跑一次定点复核。
 
@@ -1491,8 +1525,10 @@ def focus_review(complete, block, clues: list[dict], *,
         holder["attempts"] = holder.get("attempts", 0) + 1
         holder["result"] = validate_focus(obj, block, clues)
 
+    other = getattr(complete, "__dict__", {}).get("second_judge")
+    first, second = (other, complete) if prefer_other and callable(other) else (complete, other)
     try:
-        _call_json(complete, build_focus_messages(block, clues,
+        _call_json(first, build_focus_messages(block, clues,
                                                   evidence_text=evidence_text),
                    stage=stage, validate=validate)
     except (CallFailure, ModelFormatError) as exc:
@@ -1505,6 +1541,7 @@ def focus_review(complete, block, clues: list[dict], *,
                 sub_res = focus_review(
                     complete, block, [one_clue],
                     evidence_text=evidence_text, stage=stage,
+                    prefer_other=prefer_other, allow_fallback=allow_fallback,
                     verify_upheld=verify_upheld,
                 )
                 tot_att += int(sub_res.get("attempts") or 0)
@@ -1527,6 +1564,13 @@ def focus_review(complete, block, clues: list[dict], *,
                 "failure": any_fail,
                 "attempts": tot_att,
             }
+        # 两次格式校验仍失败，只把这一条交另一裁判。证据标准、候选和正文都不变。
+        if allow_fallback and isinstance(exc, ModelFormatError) and callable(second) and second is not first:
+            rerun = focus_review(second, block, clues, evidence_text=evidence_text,
+                                 stage=stage, verify_upheld=verify_upheld, allow_fallback=False)
+            rerun["attempts"] += max(1, holder.get("attempts", 0))
+            rerun["summary"] = "首路复核格式无效，改由另一路重新核对。" + (rerun.get("summary") or "")
+            return rerun
         return {"status": "failed", "judgements": [], "rejected": [],
                 "summary": "", "failure": _failure("focus", stage, exc),
                 "attempts": max(1, holder.get("attempts", 0))}
@@ -1616,7 +1660,8 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
         """跑一条评审线。``official=False`` 的线（reflect 初审）只留 trace，
         既不进项级投票，也不参与分数聚合。"""
         try:
-            res = _run_judge(complete, blk, lane=lane_id, system=system,
+            judge = getattr(complete, "__dict__", {}).get("second_judge") or complete if lane_id == "judge-2" and independent else complete
+            res = _run_judge(judge, blk, lane=lane_id, system=system,
                              user=user, independent=independent, stage=stage)
         except (CallFailure, ModelFormatError) as exc:
             f = _failure(lane_id, stage, exc)
@@ -1633,7 +1678,8 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
     def _eval_judge_lane(spec: tuple):
         lane_id, system, user, independent, stage, official = spec
         try:
-            res = _run_judge(complete, blk, lane=lane_id, system=system,
+            judge = getattr(complete, "__dict__", {}).get("second_judge") or complete if lane_id == "judge-2" and independent else complete
+            res = _run_judge(judge, blk, lane=lane_id, system=system,
                              user=user, independent=independent, stage=stage)
             res["official"] = official
             return res, None
@@ -1884,7 +1930,10 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                  if (c["tex_line"], _norm_ws(c["quote"])) not in done]
         focus_trace["candidates"] = len(clues)
         if clues:
-            res = focus_review(complete, blk, clues, evidence_text=ev_text, verify_upheld=verify_upheld)
+            cross = _opposite_reviewer(complete, official_lanes, clues)
+            focus_trace["reviewer"] = "judge-2" if cross else "judge-1"
+            res = focus_review(complete, blk, clues, evidence_text=ev_text, verify_upheld=verify_upheld,
+                               prefer_other=cross)
             focus_trace["attempts"] = res.get("attempts", 1)
             focus_trace["summary"] = res.get("summary") or ""
             if res["status"] != "ok":

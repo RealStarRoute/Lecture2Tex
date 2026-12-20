@@ -14,6 +14,38 @@ import tex_to_pdf
 
 
 class SanitizeLatexTest(unittest.TestCase):
+    def test_width_guard_keeps_source_rows_and_ignores_other_tables(self):
+        from unittest.mock import patch
+        src = r"""\usepackage{graphicx}
+\begin{center}
+\begin{tabular}{cc}
+a & b\\
+\end{tabular}
+\end{center}"""
+        with patch.dict(tex_to_pdf.os.environ, L2T_GPU_ECONOMY="1"):
+            result = tex_to_pdf._fit_centered_tables(src)
+            self.assertIn(r"\ifdim\wd0>\linewidth", result)
+            self.assertIn(r"a & b\\",result)
+            self.assertEqual(len(result.splitlines()),len(src.splitlines()))
+            for other in (result,src.replace("graphicx","other"),src.replace("center","figure"),
+                          src.replace("a & b",r"\begin{tabular}{c}x\end{tabular} & b")):
+                self.assertEqual(tex_to_pdf._fit_centered_tables(other),other)
+        with patch.dict(tex_to_pdf.os.environ, L2T_GPU_ECONOMY="0"):
+            self.assertEqual(tex_to_pdf._fit_centered_tables(src),src)
+
+    def test_single_bare_subscript_in_chinese_prose(self):
+        source = r"第一列，即 e_2；下一列为 \(e_3\)。另见 fig_2 与 \url{file_2}。"
+        out = tex_to_pdf._sanitize_known_latex(source)
+        self.assertEqual(out,source.replace(" e_2",r" \ensuremath{e_2}"))
+        self.assertEqual(tex_to_pdf._sanitize_known_latex(out),out)
+
+    def test_orphan_unit_after_range(self):
+        broken = r"约 \(10^{-7}\ \mathrm m\)，孔径 20--30\ \mathrm{nm}\)。"
+        fixed = r"约 \(10^{-7}\ \mathrm m\)，孔径 20--30\ \(\mathrm{nm}\)。"
+        self.assertEqual(tex_to_pdf._sanitize_known_latex(broken), fixed)
+        for valid in [fixed, r"\(30\ \mathrm{nm}\)", "\\(x+\n" + r"30\ \mathrm{nm}\)"]:
+            self.assertEqual(tex_to_pdf._sanitize_known_latex(valid), valid)
+
     def test_replaces_unloaded_textcomp_commands(self):
         src = r"室温 $25$\textcelsius（或 25℃），夹角 30\textdegree，精度 5\textmu m，电阻 10\textohm，误差 \textpm 1。"
         out = tex_to_pdf._sanitize_known_latex(src)

@@ -10,6 +10,19 @@ import api_base
 
 
 class UsageRecordingTest(unittest.TestCase):
+    def test_concurrent_ledger_preserves_every_response(self):
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "usage.jsonl"
+            env = {"LECTURE_API_USAGE_LOG": str(log), "LECTURE_USAGE_SKIP_SQLITE": "1"}
+            def record(i):
+                api_base.record_api_usage("test","mock",{"prompt_tokens":42}, "审校",job=str(i))
+            with patch.dict(os.environ,env), ThreadPoolExecutor(10) as workers:
+                list(workers.map(record,range(250)))
+            jobs = [int(json.loads(line)["job"]) for line in log.read_text("utf8").splitlines()]
+            self.assertEqual(sorted(jobs),list(range(250)))
+
     def test_record_api_usage_writes_sqlite(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "usage.sqlite3"
