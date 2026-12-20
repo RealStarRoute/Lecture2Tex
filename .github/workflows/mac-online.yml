@@ -51,6 +51,10 @@ jobs:
               if [ "$state" = uploaded ]; then break; fi
               sleep 8
             done
+            if [ "$state" != uploaded ]; then
+              echo "测试包 $2 尚未上传完成" >&2
+              exit 1
+            fi
             gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$1" > "$2.zip"
             echo "$3  $2.zip" | shasum -a 256 -c -
           }
