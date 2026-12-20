@@ -40,6 +40,32 @@ jobs:
         run: |
           python3 -B ci_launch.py "$PWD/记学.app"
           codesign --verify --deep --strict 记学.app
+      - name: Install cached campus components and test update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/client/macos/ci_online.py?ref=$GITHUB_SHA" > ci_online.py
+          download() {
+            for attempt in {1..40}; do
+              state=$(gh api "repos/$GITHUB_REPOSITORY/releases/assets/$1" --jq .state)
+              if [ "$state" = uploaded ]; then break; fi
+              sleep 8
+            done
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$1" > "$2.zip"
+            echo "$3  $2.zip" | shasum -a 256 -c -
+          }
+          download 910612753 update-test 3169b30a62de15ec6cbb1ef2117632f1a05eb450948830e4650124723cede9a9
+          unzip -q update-test.zip
+          download 910608673 common bdc1bc9934d84c193c381ceae5c390dd072dc491f5136a7c470e762aed58ffd7
+          if [ "$(uname -m)" = arm64 ]; then
+            download 910608617 arm64 ed410d489b0ac9f8eae05a62d02f777d189fa72fbc89e8cc6574f5b25fb2d202
+          else
+            download 910608655 x86_64 d2e930c2bb59feb9e63941b790a9a32774ee8fb67500f20a0f2b59a9aece8b70
+          fi
+      - name: Validate CPU or MPS inference, offline install and rollback
+        run: |
+          记学.app/Contents/Resources/python/bin/python3.11 -B -u ci_online.py "$PWD/记学.app/Contents/Resources"
+          codesign --verify --deep --strict 记学.app
       - uses: actions/upload-artifact@v6
         with:
           name: Mac-beta-${{ matrix.arch }}

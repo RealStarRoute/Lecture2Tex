@@ -118,6 +118,8 @@ def check_page(port, vault):
         return original_start(func=observe, args=(webview.windows[0],), **options)
 
     webview.start = start
+    # run_path 不会像 Python 脚本入口一样把脚本所在目录放进 sys.path。
+    sys.path.insert(0, str(entry.parent))
     result = runpy.run_path(str(entry))["main"]()
     return result or int(not passed.is_set())
 
