@@ -1,5 +1,6 @@
 """Mac 离线中文转写。只读已验签组件，不调用网络或在本机编译扩展。"""
 from pathlib import Path
+import platform
 import re
 from collections import Counter
 import time
@@ -80,7 +81,7 @@ def recognize(audio, folder, seconds=480):
     t0 = time.monotonic()
     rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=str(folder / "model.int8.onnx"), tokens=str(folder / "tokens.txt"),
-        language="zh", num_threads=3, use_itn=True)
+        language="zh", num_threads=4 if platform.machine() == "arm64" else 3, use_itn=True)
     rows = []
     missed = 0
     for idx, (a, b) in enumerate(windows(audio)):

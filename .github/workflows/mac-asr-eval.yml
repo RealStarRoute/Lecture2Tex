@@ -69,7 +69,7 @@ jobs:
                   for stream,(a,b) in zip(streams,section):
                       rows.extend(row for row in ms.sentences(stream.result,a/16000,b/16000) if ms.usable_text(row[2]))
               print('PERF',json.dumps(dict(batch=batch,threads=threads,sec=round(time.monotonic()-t,3),text=''.join(r[2] for r in rows),timestamps=[[round(x[0],2),round(x[1],2)] for x in rows]),ensure_ascii=False),flush=True)
-          for t in (1,2,3,4):
+          for t in (3,4,4,3,3,4):
               measure(t,1)
           for t in (2,3):
               try:measure(t,3)
