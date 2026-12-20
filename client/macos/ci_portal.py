@@ -103,6 +103,7 @@ def test(root, home):
         assert "jxMacPortal" not in launch_client._load_pku_scripts("http://127.0.0.1")[1]
     with patch.object(desktop, "install_script", return_value=True) as register:
         window = Mock()
+        window.get_current_url.return_value = "http://127.0.0.1:1/"
         window.events.loaded = Mock()
         window.events.loaded.__iadd__ = lambda self, cb: (cb(), self)[1]
         launch_client._attach_pku_injector(window, "http://127.0.0.1:1")
