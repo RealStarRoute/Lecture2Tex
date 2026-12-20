@@ -5,12 +5,15 @@ on:
 permissions: {}
 jobs:
   asr:
-    runs-on: macos-15
+    strategy:
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           clean: false
@@ -31,16 +34,17 @@ jobs:
           echo '7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  asr.tar.bz2' | shasum -a 256 -c -
           tar xf asr.tar.bz2
           python - <<'PY'
-          import subprocess,time,json,imageio_ffmpeg,numpy as np,pathlib,sys
-          sys.path.insert(0,'steps/02_asr')
-          from mac_sense import recognize
+          import sys,os,platform,time,pathlib,json,imageio_ffmpeg
+          from unittest.mock import patch
+          sys.path.insert(0,"steps/02_asr")
+          import asr_api,filetrans
           folder=next(p for p in pathlib.Path('.').glob('sherpa-*') if p.is_dir())
-          audio=np.frombuffer(subprocess.check_output([imageio_ffmpeg.get_ffmpeg_exe(),'-loglevel','error','-i','lecture.mp3','-ac','1','-ar','16000','-f','s16le','-']),np.int16).astype(np.float32)/32768
-          for repeats in (1,80):
-              a=np.tile(audio,repeats)
-              t=time.monotonic()
-              rows=recognize(a,folder)
-              assert all(0<=lo<hi<=len(a)/16000+0.01 for lo,hi,text in rows)
-              assert all(y[0]>=x[1]-0.001 for x,y in zip(rows,rows[1:]))
-              print('RESULT',json.dumps(dict(elapsed=time.monotonic()-t,count=len(rows),duration=len(a)/16000,segments=rows[:16]),ensure_ascii=False))
+          os.environ.update(ASR_BACKEND='api',ASR_MODE='filetrans',JIXUE_SENSE_DIR=str(folder),LECTURE_FFMPEG=imageio_ffmpeg.get_ffmpeg_exe())
+          t=time.monotonic()
+          with patch.object(filetrans,'recognize',side_effect=AssertionError("unexpected cloud ASR")) as cloud:
+              result=asr_api.transcribe_file(pathlib.Path("lecture.mp3"),json_out=pathlib.Path("result.json"),srt_out=pathlib.Path("result.srt"))
+              cloud.assert_not_called()
+              assert pathlib.Path("result.srt").stat().st_size>100 and result.duration>89
+              assert all(0<=s.start<s.end<=result.duration+.001 for s in result.segments)
+              print('RESULT',json.dumps(dict(elapsed=time.monotonic()-t,arch=platform.machine(),segments=[[s.start,s.end,s.text] for s in result.segments]),ensure_ascii=False))
           PY

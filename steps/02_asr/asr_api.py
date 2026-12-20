@@ -73,6 +73,24 @@ def _find_ffmpeg() -> str:
     return "ffmpeg"
 
 
+def _mac_filetrans_audio(media_path: Path) -> tuple[float, bytes]:
+    """一次解码。一路保留原 MP3 编码参数，一路流式计算精确采样数。"""
+    import tempfile
+    with tempfile.TemporaryFile() as encoded:
+        fd = encoded.fileno()
+        cmd = [_find_ffmpeg(), "-loglevel", "error", "-i", str(media_path),
+               "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", "-f", "mp3", f"pipe:{fd}",
+               "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
+        with subprocess.Popen(cmd, pass_fds=(fd,), stdout=subprocess.PIPE) as proc:
+            size = 0
+            while chunk := proc.stdout.read(262144):
+                size += len(chunk)
+            if proc.wait() or not size or not encoded.tell():
+                raise RuntimeError("未能提取完整音轨")
+        encoded.seek(0)
+        return size / (2 * SR), encoded.read()
+
+
 def decode_audio_16k(path: Path) -> np.ndarray:
     """解码音视频为 16 kHz float32 单声道数组，优先 PyAV，失败时回退 ffmpeg。"""
     try:
@@ -372,12 +390,37 @@ def transcribe_file(
     workers: int = 4,
 ) -> Transcript:
     t0 = time.monotonic()
-    if os.environ.get("ASR_MODE", "filetrans" if os.environ.get("L2T_GATEWAY_URL") and not os.environ.get("ASR_API_KEY") else "chunk") == "filetrans":
+    local = os.getenv("JIXUE_SENSE_DIR") if sys.platform == "darwin" else None
+    rows = None
+    if local:
+        try:
+            from mac_sense import recognize as offline
+            print("本地 SenseVoiceSmall · 提取音轨与句级时间戳", flush=True)
+            samples = decode_audio_16k(media_path)
+            duration = len(samples) / SR
+            rows = offline(samples, local)
+        except Exception as exc:
+            print(f"本地转写不可用（{type(exc).__name__}），切换 Filetrans", flush=True)
+        finally:
+            samples = None
+    if rows:
+        segments = [Segment(start=a, end=b, text=t) for a, b, t in rows]
+    elif os.environ.get("ASR_MODE", "filetrans" if os.environ.get("L2T_GATEWAY_URL") and not os.environ.get("ASR_API_KEY") else "chunk") == "filetrans":
         from filetrans import recognize, gateway
         print("Filetrans · 正在提取音轨并请求句级时间戳", flush=True)
-        duration = len(decode_audio_16k(media_path)) / SR
-        mp3 = subprocess.check_output([_find_ffmpeg(), "-loglevel", "error", "-i", str(media_path),
-                                       "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", "-f", "mp3", "-"])
+        audio = None
+        if sys.platform == "darwin" and os.getenv("JIXUE_MAC_AUDIO_STREAM") == "1":
+            try:
+                audio = _mac_filetrans_audio(media_path)
+            except (OSError, RuntimeError, ValueError):
+                print("流式提取不可用，回退标准音轨提取", flush=True)
+        if audio is not None:
+            duration, mp3 = audio
+            del audio
+        else:
+            duration = len(decode_audio_16k(media_path)) / SR
+            mp3 = subprocess.check_output([_find_ffmpeg(), "-loglevel", "error", "-i", str(media_path),
+                                           "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", "-f", "mp3", "-"])
         result = recognize(mp3, gateway)
         segments = []
         for row in result["sentences"]:

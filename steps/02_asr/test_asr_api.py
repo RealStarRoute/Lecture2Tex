@@ -47,6 +47,41 @@ class CloudAsrTest(unittest.TestCase):
         with patch.object(api, "_bundled_speech_timestamps", return_value=spans):
             self.assertEqual(api.build_speech_chunks(np.ones(80000)), [(0, 16000), (64000, 80000)])
 
+    def test_mac_local_first_with_filetrans_fallback(self):
+        import mac_sense
+        import filetrans
+        result = dict(usage=dict(seconds=1), sentences=[
+            dict(begin_time=130, end_time=914, text="云端。")])
+        with patch.dict(os.environ, ASR_MODE="filetrans", JIXUE_SENSE_DIR="test",
+                        JIXUE_MAC_AUDIO_STREAM="0"), \
+                patch.object(api.sys, "platform", "darwin"), \
+                patch.object(api, "decode_audio_16k", return_value=np.ones(api.SR)), \
+                patch.object(api.subprocess, "check_output", return_value=b"sample"), \
+                patch.object(filetrans, "recognize", return_value=result) as cloud, \
+                patch.object(mac_sense, "recognize", return_value=[(.1, .9, "本地。")]) as local:
+            self.assertEqual(api.transcribe_file(Path("test.mp4")).text, "本地。")
+            cloud.assert_not_called()
+            local.side_effect = ValueError("bad timestamps")
+            self.assertEqual(api.transcribe_file(Path("test.mp4")).text, "云端。")
+            cloud.assert_called_once()
+
+    def test_sense_boundaries(self):
+        import mac_sense
+        from types import SimpleNamespace
+        audio = np.ones(api.SR * 59 + 71, dtype=np.float32)
+        windows = list(mac_sense.windows(audio))
+        self.assertEqual(windows[0][0], 0)
+        self.assertEqual(windows[-1][1], len(audio))
+        self.assertTrue(all(a[1] == b[0] for a, b in zip(windows, windows[1:])))
+        r = SimpleNamespace(text="甲。乙。", tokens=list("甲。乙。"), timestamps=[.1, .2, .8, .9])
+        a, b = mac_sense.sentences(r, 12, 13)
+        self.assertEqual(a[0], 12.1)
+        self.assertLessEqual(a[1], b[0])
+        self.assertEqual(b, (12.8, 13, "乙。"))
+        r.timestamps[1] = 1.3
+        with self.assertRaises(ValueError):
+            mac_sense.sentences(r, 12, 13)
+
     def test_filetrans_uses_real_timestamps(self):
         result = dict(usage=dict(seconds=1), sentences=[
             dict(begin_time=0, end_time=0, text="嗯。"),
