@@ -6,6 +6,7 @@ permissions: {}
 jobs:
   asr:
     strategy:
+      fail-fast: false
       matrix:
         runner: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.runner }}
@@ -29,7 +30,7 @@ jobs:
       - name: Test offline ASR
         run: |
           sysctl -n machdep.cpu.brand_string
-          python -m pip install --only-binary=:all: sherpa-onnx==2.0.4 imageio-ffmpeg numpy==1.26.4
+          python -m pip install --only-binary=:all: sherpa-onnx==2.0.4 requests imageio-ffmpeg numpy==1.26.4
           curl -fsSL --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2 -o asr.tar.bz2
           echo '7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  asr.tar.bz2' | shasum -a 256 -c -
           tar xf asr.tar.bz2
