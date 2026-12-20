@@ -912,9 +912,8 @@ function applyJobDetail(j, jobId){
         refreshReview=true;
       }
     }
-    // ⑥b 内容校验：DSH 默认模式已跳过 06b，新任务不展示校验卡片/标签页；
-    // 仅当启用传统校验（content_review_enabled===true）或查看已有历史报告时才显示。
-    const reviewEnabled=SYS ? SYS.content_review_enabled!==false : false;
+    // 任务详情可能早于系统配置到达。按服务端默认开启审校，避免首屏漏掉卡片。
+    const reviewEnabled=SYS?.content_review_enabled!==false;
     const hasReviewFiles=!!(rv&&(rv.has_json||rv.has_markdown));
     const showReview=isNotes&&hasReviewFiles;
     const rvPrev=rvIsPrev(j, rv);

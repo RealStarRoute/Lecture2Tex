@@ -521,6 +521,7 @@ class ReviewUiTest(unittest.TestCase):
         try:
             self._open(page, "新任务")
             card = page.locator("#dReview")
+            card.wait_for(timeout=5000)
             self.assertTrue(card.is_visible())
             state = card.locator("#dReviewState").inner_text()
             self.assertIn("等待开始", state)
@@ -564,10 +565,42 @@ class ReviewUiTest(unittest.TestCase):
             page.wait_for_function(
                 "() => document.querySelectorAll('#dReview .rc-step').length === 4")
             steps = card.locator(".rc-step")
-            tops = {round(steps.nth(i).bounding_box()["y"]) for i in range(4)}
+            tops = set(steps.evaluate_all(
+                "nodes => nodes.map(n => Math.round(n.getBoundingClientRect().y))"))
             self.assertGreater(len(tops), 1, "小屏上四个阶段应当换行，而不是挤成一行")
             box = card.bounding_box()
             self.assertLessEqual(box["x"] + box["width"], 420 + 1)
+        finally:
+            page.close()
+
+    def test_manual_annotate_only_after_review_stops(self):
+        now = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime())
+        jid = self._job("等待自动修补", work=self.tmp / "auto_fix", status="running",
+                        started_at=time.time() - 60, pipeline_step="6b/7 局部纠错",
+                        report=initial_report(generated_at=now, sha="0" * 64))
+        page = self._page()
+        try:
+            self._open(page, "等待自动修补")
+            page.locator('[id="tab-content_review.md"]').click()
+            report = page.locator("#resBox")
+            report.get_by_text("请等当前任务结束", exact=False).first.wait_for(timeout=5000)
+            self.assertEqual(report.locator(".rv-ignore-btn").count(), 0)
+            self.assertEqual(page.request.post(
+                f"http://127.0.0.1:{self.port}/api/jobs/{jid}/ignore-review").status, 409)
+            with closing(store.connect()) as conn:
+                conn.execute("UPDATE jobs SET status='failed', stage='failed' WHERE id=?", (jid,))
+                conn.commit()
+            page.evaluate("pollDetail()")
+            button = report.locator(".rv-ignore-btn")
+            button.wait_for(timeout=5000)
+            with page.expect_response(lambda r: r.url.endswith("/ignore-review"), timeout=5000) as result:
+                button.click()
+            self.assertTrue(result.value.json()["ok"])
+            with closing(store.connect()) as conn:
+                status, params = conn.execute(
+                    "SELECT status, params_json FROM jobs WHERE id=?", (jid,)).fetchone()
+                self.assertEqual(status, "queued")
+                self.assertTrue(json.loads(params)["ignore_review_block"])
         finally:
             page.close()
 
