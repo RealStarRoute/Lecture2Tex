@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -307,7 +308,6 @@ class ReadReviewTest(unittest.TestCase):
         self.addCleanup(self.td.cleanup)
         self.work = Path(self.td.name)
         (self.work / "notes.tex").write_text("x", encoding="utf-8")
-        import hashlib
         self.sha = hashlib.sha256(b"x").hexdigest()
 
     def _write(self, doc):
@@ -428,6 +428,7 @@ class ReportRouteTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
         cls.load_patch.stop()
         cls.server.auth.DB = cls.old_auth
         os.environ.clear()
@@ -466,7 +467,7 @@ class ReportRouteTest(unittest.TestCase):
             "coverage": {"review": {"status": "ok"},
                          "scope": {"kind": "full_document",
                                    "covered_lines": 1, "lecture_lines": 1}},
-            "confirmed_errors": [{"tex_line": 1, "reason": "错"}],
+            "confirmed_errors": [] if status == "pass" else [{"tex_line": 1, "reason": "错"}],
             "pending": [], "patch": {"committed": False, "commit_reason": "补丁被拒"},
             "attempt_count": 1,
             "generated_at": "2026-12-05T09:00:00+08:00",
@@ -499,6 +500,49 @@ class ReportRouteTest(unittest.TestCase):
         self.assertEqual(st, 404, bad)
         st, bad = self._req(f"/api/jobs/{jid}/file?name=../config.json")
         self.assertEqual(st, 400, bad)
+
+    def test_reused_pass_survives_event_cursor_on_compile_failure(self):
+        jid, _, work = self._queue_job(None)
+        self._write_report(work, "pass", hashlib.sha256(b"x").hexdigest())
+        conn = self.store.connect(self.db)
+        self.addCleanup(conn.close)
+        conn.execute("UPDATE jobs SET attempt=2, status='failed', started_at=1800000000,"
+                     " pipeline_step='7/7 TeX to PDF' WHERE id=?", (jid,))
+        reused = {"type": "log", "msg": "  内容校验状态：reused（报告 content_review.json）"}
+        self.store.append_event(conn, jid, 1, "log", reused)
+        path = f"/api/jobs/{jid}"
+        # 报告匹配、上轮复用、这轮已到编译，都不能代替本轮复用信号。
+        self.assertEqual(self._req(path)[1]["review"]["state"], "pass")
+        cursor = self.store.append_event(conn, jid, 2, "log", reused)
+        status, view = self._req(f"{path}?after={cursor}")
+        self.assertEqual(status, 200)
+        self.assertEqual(view["events"], [])
+        self.assertEqual(view["status"], "error")
+        self.assertEqual(view["review"]["state"], "reused")
+        self.assertEqual(view["review"]["status"], "pass")
+        _, raw = self._req(f"{path}/stream?after={cursor}")
+        first = next(line[6:] for line in raw.splitlines() if line.startswith(b"data: "))
+        self.assertEqual(json.loads(first)["review"]["state"], "reused")
+        self.assertEqual(pipeline.read_review(work)["state"], "pass")  # 未写回报告
+        (work / "notes.tex").write_text("y", encoding="utf-8")
+        self.assertEqual(self._req(path)[1]["review"]["state"], "stale")
+        self._write_report(work, "errors", hashlib.sha256(b"x").hexdigest())
+        self.assertEqual(self._req(path)[1]["review"]["state"], "errors")
+
+    def test_memory_reuse_scoped_to_current_start_and_latest_status(self):
+        from app.routes.jobs_routes import _memory_job_detail
+        job = self.jobsmod.Job("memory", "/v.mp4", {"mode": "notes"}, self.outputs / "memory")
+        work = job.lecture_work_dir()
+        work.mkdir(parents=True)
+        self._write_report(work, "pass", hashlib.sha256(b"x").hexdigest())
+        job.started, job.status = 200, "error"
+        signal = "内容校验状态：reused（报告 content_review.json）"
+        job.events = [{"t": 199, "type": "log", "msg": signal}]
+        self.assertEqual(_memory_job_detail(job)["review"]["state"], "pass")
+        job.events.append({"t": 201, "type": "log", "msg": signal})
+        self.assertEqual(_memory_job_detail(job)["review"]["state"], "reused")
+        job.events.append({"t": 202, "type": "log", "msg": "内容校验状态：pass"})
+        self.assertEqual(_memory_job_detail(job)["review"]["state"], "pass")
 
     def test_summary_job_has_no_report_files(self):
         jid, out, work = self._queue_job(None, {"mode": "summary"})

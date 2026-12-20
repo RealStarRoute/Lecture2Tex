@@ -2,7 +2,9 @@
 """验证 tex_to_pdf._sanitize_known_latex 无损修复未加载命令与孤立 \\end{cases}。"""
 from __future__ import annotations
 
+import os
 import sys
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -15,7 +17,6 @@ import tex_to_pdf
 
 class SanitizeLatexTest(unittest.TestCase):
     def test_width_guard_keeps_source_rows_and_ignores_other_tables(self):
-        from unittest.mock import patch
         src = r"""\usepackage{graphicx}
 \begin{center}
 \begin{tabular}{cc}
@@ -31,7 +32,7 @@ a & b\\
                           src.replace("a & b",r"\begin{tabular}{c}x\end{tabular} & b")):
                 self.assertEqual(tex_to_pdf._fit_centered_tables(other),other)
         with patch.dict(tex_to_pdf.os.environ, L2T_GPU_ECONOMY="0"):
-            self.assertEqual(tex_to_pdf._fit_centered_tables(src),src)
+            self.assertEqual(tex_to_pdf._fit_centered_tables(src), result)
 
     def test_single_bare_subscript_in_chinese_prose(self):
         source = r"第一列，即 e_2；下一列为 \(e_3\)。另见 fig_2 与 \url{file_2}。"
@@ -69,6 +70,79 @@ a & b\\
         self.assertEqual(lines[0], r"\begin{cases}")
         self.assertEqual(lines[2], r"\end{cases}")
         self.assertEqual(lines[3], r"$$\implies F=(m_1+m_2)g$$")
+
+    def test_texttt_arrows_inside_display_math_and_escaped_braces(self):
+        src = r"\[\texttt{while (未完成) \{ 思考 \to 行动 \to 观察 \}}.\]"
+        fixed = tex_to_pdf._repair_texttt_arrows(src)
+        self.assertEqual(fixed, src.replace(r"\to", r"\ensuremath{\to}"))
+        self.assertEqual(tex_to_pdf._repair_texttt_arrows(fixed), fixed)
+
+    def test_texttt_mixed_math_macros_and_plain_arrows(self):
+        prefix = (r"\texttt{a $\to$ b \(\to\) \ensuremath{\to} \textbf{x} "
+                  r"\today \top \string\to \\to \% " + "\n")
+        src = prefix + r"c \rightarrow d} $x\to y$"
+        self.assertEqual(tex_to_pdf._repair_texttt_arrows(src),
+                         prefix + r"c \ensuremath{\rightarrow} d} $x\to y$")
+
+    def test_texttt_skips_literal_and_unbalanced_input(self):
+        src = "\n".join([r"% \texttt{x \to y}",
+                         r"\verb|\texttt{x \to y}|",
+                         r"\begin{verbatim}\texttt{x \to y}\end{verbatim}",
+                         r"\begin{lstlisting}", r"\texttt{x \to y}", r"\end{lstlisting}",
+                         r"\texttt{x \to y"])
+        self.assertEqual(tex_to_pdf._repair_texttt_arrows(src), src)
+
+    def test_centered_tables_fit_in_both_modes_without_changing_rows(self):
+        src = (r"\usepackage{graphicx}" + "\n" + r"\begin{center}\small" + "\n"
+               r"\begin{tabular}{llll}" + "\n" + r"1 & 2 & 3 & $x\to y$ \\" + "\n"
+               r"\end{tabular}\end{center}")
+        for mode in ("0", "1"):
+            with self.subTest(mode=mode), patch.dict(os.environ, L2T_GPU_ECONOMY=mode):
+                fitted = tex_to_pdf._fit_centered_tables(src)
+                self.assertIn(r"\ifdim\wd0>\linewidth", fitted)
+                self.assertIn(r"1.35\linewidth", fitted)
+                self.assertEqual(fitted.count(r"\resizebox"), 1)
+                self.assertEqual(fitted.count(r"1 & 2 & 3 & $x\to y$"), 1)
+                self.assertEqual(fitted.count("\n"), src.count("\n"))
+                self.assertEqual(tex_to_pdf._fit_centered_tables(fitted), fitted)
+
+    def test_skip_complex_wrapped_or_literal_tables_and_missing_package(self):
+        tbl = r"\begin{tabular}{lr}x & y\end{tabular}"
+        centered = r"\begin{center}" + tbl + r"\end{center}"
+        pkg = "\\usepackage{graphicx}\n"
+        for src in [centered, "% " + pkg + centered, pkg + "% " + centered,
+                    pkg + r"\begin{verbatim}" + centered + r"\end{verbatim}",
+                    pkg + centered.replace("{lr}", "{p{2cm}r}"),
+                    pkg + centered.replace("x &", r"\footnote{x} &"),
+                    pkg + centered.replace(tbl, r"\resizebox{\linewidth}{!}{" + tbl + "}"),
+                    pkg + centered.replace("x &", tbl + " &")]:
+            with self.subTest(src=src):
+                self.assertEqual(tex_to_pdf._fit_centered_tables(src), src)
+
+    def test_only_simple_text_flows_in_display_math_are_fitted(self):
+        pre = "\\usepackage{adjustbox}\n"
+        flow = r"\[\text{规划}\to\text{执行}\to\text{观察}.\]"
+        self.assertEqual(tex_to_pdf._fit_text_flows(flow), flow)
+        fixed = tex_to_pdf._fit_text_flows(pre + flow)
+        self.assertIn(r"\adjustbox{max width=\linewidth}", fixed)
+        self.assertIn(flow[2:-2], fixed)
+        self.assertEqual(tex_to_pdf._fit_text_flows(fixed), fixed)
+        for untouched in (r"\[x\to y\to z\]", "% " + flow, r"\verb|" + flow + "|",
+                          flow.replace("观察", r"\textbf{观察}")):
+            self.assertEqual(tex_to_pdf._fit_text_flows(pre + untouched), pre + untouched)
+
+    def test_ctex_symbols_preserve_literal_examples_and_line_numbers(self):
+        src = (r"\documentclass[11pt]{ctexart}\usepackage{amsmath,amssymb}" + "\n"
+               r"\begin{document}① ② ✓ ⏸ \verb|✓ ⏸|\end{document}")
+        fixed = tex_to_pdf._ctex_symbols(src)
+        self.assertIn(r"\xeCJKDeclareCharClass{CJK}", fixed)
+        self.assertIn(r"① ② \ensuremath{\checkmark}", fixed)
+        self.assertIn(r"\verb|✓ ⏸|", fixed)
+        self.assertIn(r"\rule", fixed)
+        self.assertEqual(tex_to_pdf._ctex_symbols(fixed), fixed)
+        self.assertEqual(fixed.count("\n"), src.count("\n"))
+        other = src.replace("ctexart", "article")
+        self.assertEqual(tex_to_pdf._ctex_symbols(other), other)
 
 
 if __name__ == "__main__":

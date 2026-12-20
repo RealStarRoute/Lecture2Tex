@@ -95,6 +95,8 @@ class PdfCheckTest(unittest.TestCase):
             self.assertGreaterEqual(len(rep["unexpected_summaries"]), 1)
             self.assertEqual(len(rep["severe_overfull_hboxes"]), 1)
             self.assertEqual(rep["severe_overfull_hboxes"][0]["pt"], 42.5)
+            self.assertEqual(rep["severe_overfull_hboxes"][0]["lines"], "10--12")
+            self.assertIn("10--12", " ".join(rep["warnings"]))
 
     def test_clean_document_passes(self):
         with tempfile.TemporaryDirectory() as td:

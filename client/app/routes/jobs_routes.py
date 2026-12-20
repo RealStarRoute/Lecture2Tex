@@ -96,6 +96,52 @@ def _parse_timeout(q: dict) -> float:
     return max(0.2, min(val, 60.0))
 
 
+def _mark_review_reused(view: dict, events) -> None:
+    """只有当前稿通过且本次流水线明确复用时，才让旧报告成为本次结论。"""
+    review = view.get("review") or {}
+    if (review.get("state") != "pass" or review.get("review_status") != "ok"
+            or review.get("stale") or review.get("blocking") or review.get("errors")
+            or review.get("scope") == "changed_regions"
+            or view.get("status") == "queued"):
+        return
+    # 同一 attempt 可能自动重试多次，只看最后一次明确的校验结论。
+    for event in events:
+        if event.get("type", "log") != "log":
+            continue
+        match = pipeline._REVIEW_STATE_RE.match(str(event.get("msg") or "").lstrip())
+        if match:
+            if match.group(1) == "reused":
+                review.update(state="reused", label=pipeline.REVIEW_STATE_LABEL["reused"])
+            break
+
+
+def add_queue_details(conn, view: dict) -> None:
+    jid, attempt = view["id"], view["attempt"]
+    view["stages"] = storemod.stages_of(conn, jid, attempt)
+    _mark_review_reused(view, storemod.review_status_events(conn, jid, attempt))
+
+
+def _memory_job_detail(job) -> dict:
+    d = job.to_dict()
+    if job.params.get("mode") == "notes":
+        try:
+            d["review"] = pipeline.read_review(
+                job.lecture_work_dir() if hasattr(job, "lecture_work_dir")
+                else job.out_dir / "work"
+            )
+        except Exception:
+            d["review"] = {
+                "state": "unreadable", "label": "校验报告不可读",
+                "has_json": False, "has_markdown": False,
+                "blocking": False, "errors": 0, "attempts": 0,
+            }
+        started = d.get("started")
+        if started and d["review"].get("state") == "pass":
+            history, _ = job.events_after(0)
+            _mark_review_reused(d, (e for e in reversed(history) if e.get("t", 0) >= started))
+    return d
+
+
 def _stream_queue_job(srv, handler, username: str, jid: str, q: dict) -> None:
     """通过 SSE 推送持久化队列任务的状态与增量事件。"""
     if not _try_acquire_sse():
@@ -124,12 +170,11 @@ def _stream_queue_job_inner(srv, handler, username: str, jid: str, q: dict) -> N
                 _write_sse(handler, "error", {"error": "任务不存在"})
                 return
             evs, nxt = storemod.events_after(conn, username, jid, after)
-            stages = storemod.stages_of(conn, jid, row["attempt"])
+            snap = srv._queue_view(row, full=True)
+            add_queue_details(conn, snap)
         finally:
             conn.close()
 
-        snap = srv._queue_view(row, full=True)
-        snap["stages"] = stages
         snap["events"] = evs
         snap["next"] = nxt
         sig = (snap.get("status"), snap.get("progress"), snap.get("stage"), nxt)
@@ -178,7 +223,7 @@ def _stream_memory_job_inner(srv, handler, job, q: dict) -> None:
 
     while True:
         evs, nxt = job.events_after(after)
-        snap = job.to_dict()
+        snap = _memory_job_detail(job)
         snap["events"] = evs
         snap["next"] = nxt
         sig = (snap.get("status"), snap.get("progress"), snap.get("stage"), nxt)
@@ -391,19 +436,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
     if action == "" and method == "GET":
         after = int(q.get("after", "0") or 0)
         evs, nxt = job.events_after(after)
-        d = job.to_dict()
-        if job.params.get("mode") == "notes":
-            try:
-                d["review"] = pipeline.read_review(
-                    job.lecture_work_dir() if hasattr(job, "lecture_work_dir")
-                    else job.out_dir / "work"
-                )
-            except Exception:
-                d["review"] = {
-                    "state": "unreadable", "label": "校验报告不可读",
-                    "has_json": False, "has_markdown": False,
-                    "blocking": False, "errors": 0, "attempts": 0,
-                }
+        d = _memory_job_detail(job)
         d["events"] = evs
         d["next"] = nxt
         handler._json(d)

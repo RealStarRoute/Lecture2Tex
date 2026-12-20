@@ -41,7 +41,7 @@ _SUMMARY_RE = re.compile(
     r"(?:\\(?:sub)*section\*?\{|\\paragraph\{|\*\*|【)?\s*"
     r"(?:本节小结|第.{1,4}节小结|全讲小结|本讲小结|课程总结|本节总结|章节总结|知识点汇总|核心结论回顾)"
 )
-_OVERFULL_RE = re.compile(r"Overfull \\hbox \((\d+(?:\.\d+)?)pt too wide\).*?(?:lines?\s+(\d+(?:--\d+)?))?")
+_OVERFULL_RE = re.compile(r"Overfull \\hbox \((\d+(?:\.\d+)?)pt too wide\)(?:[^\n]*?\blines?\s+(\d+(?:--\d+)?))?")
 
 
 def _extract_pdf_pages(pdf_path: Path) -> list[dict[str, Any]]:
@@ -197,7 +197,9 @@ def check_compiled_pdf(
     if unexpected_summaries:
         warnings.append(f"检测到意外小结：{unexpected_summaries[:5]}")
     if severe_overfulls:
-        warnings.append(f"存在严重横向越界（>={severe_overfull_pt:.0f}pt）{len(severe_overfulls)} 处")
+        lines = "、".join(item["lines"] for item in severe_overfulls[:5] if item["lines"])
+        where = f"（TeX 行号 {lines}）" if lines else ""
+        warnings.append(f"存在严重横向越界（>={severe_overfull_pt:.0f}pt）{len(severe_overfulls)} 处{where}")
 
     return {
         "ok": len(warnings) == 0,

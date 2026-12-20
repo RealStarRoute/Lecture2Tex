@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-r"""⑧ TeX to PDF —— 只做本地编译：.tex 进，.pdf 出，内容与格式零改动。
+r"""TeX to PDF —— 用本地 Tectonic 编译，并检查成稿。
 
-这一步**不调 API、不重写、不修复**。07 交出来的 notes.tex 是什么，PDF 里就是
-什么；这里只负责找一个本地 TeX 引擎（默认 tectonic）把它编译出来。
-
-为什么单独成一步
-================
-- 编译是唯一需要 TeX 发行版/引擎的环节，和「生成内容」分开后，07 可以在没有
-  TeX 的机器上跑、08 可以在不联网的机器上跑；
-- 也让「排版出问题」与「内容被模型改坏」两件事可以分开定位。
+默认在临时编译副本上修正已知的命令和排版问题，保留原稿与校验指纹。
+不调用模型。只有显式传入 --in-place 才允许将预检改动写回源码。
 
 用法：
     python steps/07_tex_to_pdf/tex_to_pdf.py data/1              # 编译 data/1/notes.tex
@@ -175,23 +169,108 @@ def _rescue_display_tags(src: str) -> str:
     return multi_pat.sub(_sub_multi, text)
 
 
+# 不改注释、转义符号、行内代码和逐字排印的代码示例。
+_LITERAL = (r"\\[\\%]|%[^\n]*|\\string\s*\\[A-Za-z@]+|\\verb\*?(?P<sep>[^a-zA-Z\s])[^\n]*?(?P=sep)"
+            r"|\\begin\{(?P<env>verbatim\*?|Verbatim|lstlisting|minted|comment)\}.*?\\end\{(?P=env)\}")
+_TEXT_TOKENS = re.compile(_LITERAL + r"|\\texttt\s*\{|\\[a-zA-Z@]+|\\.|\$\$|[{}$]", re.S)
+_ARROWS = {r"\to", r"\rightarrow", r"\leftarrow", r"\leftrightarrow",
+           r"\Rightarrow", r"\Leftarrow", r"\Leftrightarrow", r"\mapsto"}
+
+
+def _repair_texttt_arrows(src: str) -> str:
+    r"""外层即使是展示公式，\texttt 的参数仍在文本模式。只包裹裸箭头。"""
+    if r"\texttt" not in src:
+        return src
+    delimiters = {"$": "$", "$$": "$$", r"\(": r"\)", r"\[": r"\]"}
+    depth = 0
+    math_end = ""
+    pending = []
+    edits = []
+    for token in _TEXT_TOKENS.finditer(src):
+        cmd = token[0]
+        if cmd.startswith(r"\texttt") and cmd.endswith("{"):
+            depth += 1
+        elif not depth:
+            continue
+        elif cmd == "{":
+            depth += 1
+        elif cmd == "}":
+            depth -= 1
+            if not depth:
+                # 不改未配平的参数。嵌套宏（包括 \ensuremath）保留原样。
+                if not math_end:
+                    edits.extend(pending)
+                pending = []
+                math_end = ""
+        elif depth == 1:
+            if math_end:
+                if cmd == math_end:
+                    math_end = ""
+            elif cmd in delimiters:
+                math_end = delimiters[cmd]
+            elif cmd in _ARROWS:
+                pending.append(token)
+    if not edits:
+        return src
+    parts = []
+    pos = 0
+    for token in edits:
+        parts.extend((src[pos:token.start()], r"\ensuremath{" + token[0] + "}"))
+        pos = token.end()
+    return "".join(parts) + src[pos:]
+
+
+_CENTERED_TABLE = re.compile(
+    _LITERAL + r"|(?P<before>\\begin\{center\}\s*(?:\\(?:small|footnotesize)\s*)?)"
+    r"(?P<table>\\begin\{tabular\}(?:\[[tbc]\])?\s*\{[lcr| ]+\}"
+    r"(?P<body>(?:(?!\\(?:begin|end)\{).)*?)\\end\{tabular\})"
+    r"(?P<after>\s*\\end\{center\})", re.S)
+
+
 def _fit_centered_tables(src: str) -> str:
-    """显卡稿按实际排印宽度处理居中的普通表格，保留原始 TeX 及行号。"""
-    if (os.getenv("L2T_GPU_ECONOMY") != "1" or
-            not re.search(r"\\usepackage(?:\[[^]]*\])?\{[^}]*\bgraphicx\b",src)):
+    r"""让 TeX 实测普通居中表格的宽度。保持窄表原尺寸，超宽过多仍由质检拦截。"""
+    if r"\begin{tabular}" not in src or not re.search(
+            r"(?m)^[^%\n]*\\usepackage(?:\[[^]]*\])?\{[^}]*\bgraphicx\b", src):
         return src
 
     def fit(m):
-        table = m["table"]
-        # 不处理嵌套、跨页或本身已有缩放的表格。过宽时交给质检，避免缩到不可读。
-        if re.search(r"\\(?:begin|end|resizebox|scalebox|label|footnote|caption)\b",table.removeprefix(r"\begin{tabular}").removesuffix(r"\end{tabular}")):
+        if not m["table"] or re.search(
+                r"\\(?:resizebox|scalebox|adjustbox|label|footnote|caption|verb)\b|(?<!\\)%",
+                m["body"]):
             return m[0]
-        return (m["before"] + r"\begingroup\setbox0=\hbox{" + table + r"}"
+        # 只排印一次，保留原始行号。先进入水平模式以沿用 center 的居中对齐。
+        return (m["before"] + r"\leavevmode\begingroup\setbox0=\hbox{" + m["table"] + r"}"
                 r"\ifdim\wd0>\linewidth\ifdim\wd0>1.35\linewidth\box0"
                 r"\else\resizebox{\linewidth}{!}{\copy0}\fi\else\box0\fi\endgroup" + m["after"])
-    return re.sub(r"(?P<before>\\begin\{center\}\s*(?:\\(?:small|footnotesize)\s*)?)"
-                  r"(?P<table>\\begin\{tabular\}\{[lcr| ]+\}.*?\\end\{tabular\})"
-                  r"(?P<after>\s*\\end\{center\})",fit,src,flags=re.S)
+
+    return _CENTERED_TABLE.sub(fit, src)
+
+
+_FLOW = re.compile(
+    _LITERAL + r"|\\\[(?P<flow>\s*\\text\{[^{}\\%\n]+\}"
+    r"(?:\s*\\(?:to|rightarrow)\s*\\text\{[^{}\\%\n]+\}){2,}\s*[.。]?\s*)\\\]", re.S)
+
+
+def _fit_text_flows(src: str) -> str:
+    r"""限制连续文字箭头的宽度，排除带编号、嵌套或多行推导的公式。"""
+    if r"\usepackage{adjustbox}" not in src:
+        return src
+    return _FLOW.sub(lambda m: m[0] if not m["flow"] else
+                     r"\[\adjustbox{max width=\linewidth}{$\displaystyle " + m["flow"] + r"$}\]", src)
+
+
+def _ctex_symbols(src: str) -> str:
+    """默认中文模板中让圈号使用中文字体，给缺字的勾选、暂停标识提供等价字形。"""
+    preamble, begin, body = src.partition(r"\begin{document}")
+    if not begin or not re.search(r"(?m)^\s*\\documentclass(?:\[[^]]*\])?\{ctexart\}", preamble):
+        return src
+    if re.search("[①②③④⑤⑥⑦⑧⑨⑩]", body) and r"\xeCJKDeclareCharClass" not in preamble:
+        preamble += r'\ifdefined\xeCJKDeclareCharClass\xeCJKDeclareCharClass{CJK}{"2460 -> "2469}\fi'
+    glyphs = {"⏸": r"\mbox{\rule{.18em}{.7em}\kern.14em\rule{.18em}{.7em}}"}
+    if re.search(r"\\usepackage\{[^}]*\bamssymb\b", preamble):
+        glyphs["✓"] = r"\ensuremath{\checkmark}"
+    body = re.sub(_LITERAL + r"|[✓⏸]", lambda m: glyphs.get(m[0], m[0]), body, flags=re.S)
+    return preamble + begin + body
 
 
 def _sanitize_known_latex(src: str) -> str:
@@ -352,10 +431,24 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
     if rescued != src:
         src = rescued
         print("  🔧 $$…\\tag{}$$ → equation 环境（无损保留公式与编号）")
-    sanitized = _fit_centered_tables(_sanitize_known_latex(src))
+    sanitized = _sanitize_known_latex(src)
     if sanitized != src:
         src = sanitized
         print("  🔧 预检无损修复已知 LaTeX 命令/孤立环境")
+
+    arrows = _repair_texttt_arrows(src)
+    if arrows != src:
+        print(r"  🔧 将 \texttt 中的裸箭头放入数学模式")
+        src = arrows
+    fitted = _fit_centered_tables(src)
+    if fitted != src:
+        print("  🔧 按版心宽度检查居中表格，仅缩放适度超宽的表格")
+        src = fitted
+
+    typeset = _ctex_symbols(_fit_text_flows(src))
+    if typeset != src:
+        print("  🔧 适配文本流程图宽度与中文模板符号")
+        src = typeset
 
     compile_target = tex
     temp_compile_copy: Path | None = None

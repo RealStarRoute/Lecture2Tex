@@ -334,7 +334,7 @@ def _queue_route(handler, row: dict, action: str, method: str, q: dict):
         full["next"] = nxt
         conn = _qconn()
         try:
-            full["stages"] = storemod.stages_of(conn, jid, int(row.get("attempt") or 1))
+            routesmod.jobs_routes.add_queue_details(conn, full)
         finally:
             conn.close()
         handler._json(full)

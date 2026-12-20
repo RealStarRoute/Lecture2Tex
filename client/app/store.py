@@ -396,6 +396,21 @@ def append_event(conn, jid: str, attempt: int, kind: str,
     return int(cur.lastrowid)
 
 
+def review_status_events(conn, jid: str, attempt: int):
+    """本次执行的校验状态日志（新到旧），不受详情页增量事件游标影响。"""
+    rows = conn.execute(
+        "SELECT payload_json FROM job_events WHERE job_id=? AND attempt=?"
+        " AND kind='log' AND instr(payload_json, '内容校验状态')>0 ORDER BY id DESC",
+        (jid, attempt))
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(payload, dict):
+            yield payload
+
+
 def events_after(conn, owner_id: str, jid: str, after: int = 0,
                  limit: int = 200) -> tuple[list[dict], int]:
     job = get_job(conn, owner_id, jid)

@@ -1177,7 +1177,9 @@ function rvClip(text, n){
 function rvIsPrev(j, rv){
   const ts=rv&&rv.generated_at?(Date.parse(rv.generated_at)||0):0;
   const started=j&&j.started?Math.floor(j.started)*1000:0;
-  return !!(ts&&started&&ts<started);
+  // 仅后端确认本轮复用且讲义哈希匹配时，旧时间的报告才属于本次任务。
+  if(rv?.state==='reused'&&!rv.stale&&!rv.blocking) return false;
+  return !!(ts&&(j?.status==='queued'||(started&&ts<started)));
 }
 
 /* ---- 卡片：四个阶段 + 一句结论 ---- */
@@ -1226,6 +1228,7 @@ function rvStageModel(j, rv, prev){
   let patch;
   const partialCommit=rvIsPartialCommit(rv, st);
   if(running&&isPatch) patch=s('局部修补','进行中','run','只改错误所在单元并复查');
+  else if(fresh&&st==='reused') patch=s('局部修补','无需修补','muted');
   else if(fresh&&partialCommit) patch=s('局部修补','部分已提交','warn',
     rvClip(rvTxt(rv.reason)||'部分补丁复查通过已落盘，其余已回滚',34));
   else if(fresh&&rv.committed) patch=s('局部修补','已提交','done',
@@ -1235,7 +1238,7 @@ function rvStageModel(j, rv, prev){
   else if(fresh&&(st==='patch_refused'||st==='patch_failed'||st==='errors_no_rewrite'))
     patch=s('局部修补','未提交','bad',rvClip(rvTxt(rv.reason),34));
   else if(fresh&&(st==='errors'||st==='errors_after_patch')) patch=s('局部修补','未提交','bad','源码保持原样');
-  else if(fresh&&(st==='pass'||st==='reused')) patch=s('局部修补','无需修补','muted');
+  else if(fresh&&st==='pass') patch=s('局部修补','无需修补','muted');
   // 上一轮的报告只能描述上一轮，不能冒充本次的修补结果
   else if(prev&&rv&&rv.committed) patch=s('局部修补','上一轮已提交','muted');
   else if(prev&&rv&&rv.blocking) patch=s('局部修补','上一轮未提交','wait');
@@ -1268,9 +1271,10 @@ function rvCardState(j, rv, prev){
   if(j&&j.status==='running'&&step.indexOf('6b/7 内容校验')===0) return {cls:'run',text:'校验中'};
   if(j&&j.status==='running'&&step.indexOf('6b/7 局部纠错')===0) return {cls:'run',text:'修补与复查中'};
   if(rv&&rv.stale) return {cls:'warn',text:'报告与讲义不一致'};
+  if(st==='reused') return {cls:'ok',text:'已通过（复用报告）'};
   if(rvIsPartialCommit(rv, st)) return {cls:'warn',text:'部分已提交（仍有共识问题）'};
   if(rv&&rv.committed) return {cls:'ok',text:'已通过（修补已提交）'};
-  if(st==='pass'||st==='reused') return {cls:'ok',text:'已通过（无需修补）'};
+  if(st==='pass') return {cls:'ok',text:'已通过（无需修补）'};
   if(st==='missing'&&rv&&rv.has_markdown) return {cls:'warn',text:'报告只有 Markdown'};
   if(RV_BLOCKING.has(st)) return {cls:'bad',text:rvClip(rvStateText(rv, st), 30)};
   if(RV_UNCOVERED.has(st)) return {cls:'warn',text:rvClip(rvStateText(rv, st), 30)};
@@ -1286,13 +1290,14 @@ function rvCardNote(j, rv, prev){
   if(rv&&rv.stale) return '报告与当前讲义不一致，不能当作本次结论；重试会重新校验。';
   if(j&&j.status==='running'&&String(j.pipeline_step||'').indexOf('6b/7')===0)
     return '校验期间进度条照常推进，结论以报告为准。';
+  if(st==='reused') return '本次复用已通过的校验报告，讲义和评审配置均未变化。';
   if(rvIsPartialCommit(rv, st))
     return rvTxt(rv&&rv.reason)||'已按区提交复查通过的补丁，但仍有未消除的共识问题，编译已阻断。';
   if(rv&&rv.committed) return '已按报告做局部修补，复查只覆盖改动范围；其余部分仍是第一次评审的结论。';
   // 长原因（补丁被拒 / 校验失败）放这里，卡片上只看得到短标签
   if(RV_BLOCKING.has(st)) return rvTxt(rv&&rv.reason)||'校验未通过，编译被拦下；逐条问题与反例见「内容校验报告」。';
   if(RV_UNCOVERED.has(st)) return '本次评审没有覆盖全文，不能算「已检查」。';
-  if(st==='pass'||st==='reused') return '全文分块评审未发现共识问题。';
+  if(st==='pass') return '全文分块评审未发现共识问题。';
   if(st==='missing'||st==='unreadable') return '本次任务还没有可读的校验报告。';
   return '';
 }
@@ -1489,6 +1494,7 @@ function renderReviewReport(doc, md, j, rv){
   let cls='warn', title=RV_STATE_TEXT[status]||'状态未记录';
   if(status==='pass'||status==='reused'){
     if(incomplete){cls='warn';title='校验未覆盖全文（不能算通过）'}
+    else if(!prev&&!stale&&rv?.state==='reused'){cls='ok';title='已通过（复用报告）'}
     else if(committed){cls='ok';title='已通过（局部修补已提交）'}
     else{cls='ok';title='已通过（无需修补）'}
   }else if(RV_BLOCKING.has(status)||status==='errors'){
