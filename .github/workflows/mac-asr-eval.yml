@@ -1,0 +1,33 @@
+name: Mac ASR evaluation
+on:
+  push:
+    branches: [ci/mac-asr-20004]
+permissions: {}
+jobs:
+  asr:
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: 获取合成校验音频
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/911593006" > lecture.mp3
+          echo '5f418a3b4e0c95aebcbe806ba8c5d7d2e795cd7574a011f388d318e80ab74543  lecture.mp3' | shasum -a 256 -c -
+      - name: 测试本地识别
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal;print(MTLCreateSystemDefaultDevice()?.name ?? "CPU")'
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install whisper-cpp
+          curl --retry 3 -fsSL 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin' -o model.bin
+          shasum -a 256 model.bin
+          python3 - <<'PY'
+          import subprocess,time,json
+          for i in range(3):
+              start=time.monotonic()
+              subprocess.run(['whisper-cli','-m','model.bin','-l','zh','-t','3','-oj','-of','out','-f','lecture.mp3'],check=True)
+              print('RESULT',json.dumps(dict(elapsed=time.monotonic()-start,segments=[[s['offsets']['from'],s['offsets']['to'],s['text']] for s in json.load(open('out.json'))['transcription']]),ensure_ascii=False))
+          PY
