@@ -14,7 +14,7 @@ PROJECT_ROOT = ROOT.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 AUDIO_NOTES_DIR = "audio-only"
-CONFIG_PATH = ROOT / "config.json"
+CONFIG_PATH = Path(os.environ.get("JIXUE_CONFIG_DIR") or ROOT) / "config.json"
 STUDENT_GATEWAY = "https://10.129.246.27"
 GATEWAY_CERT = ROOT / "app" / "l2t-edge.pem"
 

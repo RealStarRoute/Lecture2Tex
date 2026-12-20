@@ -336,6 +336,7 @@
 
   // ======================== 2b. 北大 IAAA 登录页本机加密记住密码 ========================
   if (/^iaaa\.pku\.edu\.cn$/i.test(HOST)) {
+    if (window.__L2T_MAC__) return;
     const findInputs = () => {
       const passEl = document.querySelector('#password, input[name="password"], input[type="password"]');
       let userEl = document.querySelector('#user_name, input[name="userName"], input[name="user_name"], input[name="username"]');

@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 _CLIENT_ROOT = Path(__file__).resolve().parent.parent
-_CONFIG_PATH = _CLIENT_ROOT / "config.json"
+_CONFIG_PATH = Path(os.environ.get("JIXUE_CONFIG_DIR") or _CLIENT_ROOT) / "config.json"
 _BJ_TZ = _dt.timezone(_dt.timedelta(hours=8))
 _BJ_OFFSET = 8 * 3600
 

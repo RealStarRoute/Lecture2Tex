@@ -37,7 +37,9 @@ def _opener(base):
 def credentials(base, force=False):
     with _LOCK:
         directory = Path((os.environ.get('LOCALAPPDATA') if os.name == 'nt' else '') or Path.home()/'.cache')/'lecture2tex-access'
-        directory.mkdir(parents=True, exist_ok=True)
+        if os.environ.get("JIXUE_CONFIG_DIR"):
+            directory = Path(os.environ["JIXUE_CONFIG_DIR"]) / "gateway"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = directory/(hashlib.sha256(base.encode()).hexdigest()[:20]+'.json')
         saved = _CACHE.get(base, {})
         if not force and saved.get("legacy_until", 0) > time.time():

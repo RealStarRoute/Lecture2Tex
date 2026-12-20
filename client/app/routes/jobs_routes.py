@@ -284,11 +284,11 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 handler._json({"error": f"未知任务类型: {mode}"}, 400)
                 return True
             audio_only = mode == "summary" or body.get("input_source") == "audio"
-            ok, why = pipeline.available()
+            backend = body.get("backend") or srv.cfgmod.default_backend(cfg)
+            ok, why = pipeline.available(backend)
             if not ok:
                 handler._json({"error": why}, 400)
                 return True
-            backend = body.get("backend") or srv.cfgmod.default_backend(cfg)
             if backend not in ("local", "api"):
                 handler._json({"error": f"未知后端: {backend}"}, 400)
                 return True

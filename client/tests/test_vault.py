@@ -69,6 +69,16 @@ class VaultClientTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
 
+    def test_startup_checks_vault_without_listing_lectures(self):
+        from unittest.mock import patch
+        from launch_client import _local_client_ready
+        vault = Path(os.environ["LECTURE_VAULT_DIR"]).resolve()
+        base = f"http://127.0.0.1:{self.port}"
+        with patch("app.vault.list_lectures") as scan:
+            self.assertTrue(_local_client_ready(base, vault))
+            self.assertFalse(_local_client_ready(base, vault / "other"))
+            scan.assert_not_called()
+
     def test_local_client_lists_and_reads_vault_without_login(self):
         st, _, raw = self._get("/api/vault/lectures")
         self.assertEqual(st, 200)

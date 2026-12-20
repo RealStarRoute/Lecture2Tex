@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""启动本地工作台和任务 Worker，内置 Edge WebView2 浏览 PKU-Art 增强版北大教学网。"""
+"""启动本地工作台和任务 Worker，内置系统浏览器浏览 PKU-Art 增强版北大教学网。"""
 from __future__ import annotations
 
 import argparse
@@ -36,7 +36,7 @@ _REQUESTS_MOD = None
 
 def _local_client_ready(base: str, vault: Path) -> bool:
     try:
-        with OPENER.open(base + "/api/vault/lectures", timeout=1.5) as response:
+        with OPENER.open(base + "/api/vault/status", timeout=1.5) as response:
             data = json.load(response)
         return (data.get("local_client") is True
                 and data.get("api_rev") == EXPECTED_API_REV
@@ -160,6 +160,8 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
     bridge_path = CLIENT / "web" / "js" / "pku_bridge.js"
     art_path = CLIENT / "web" / "vendor" / "pku_art.user.js"
     bridge_js = f"window.__L2T_LOCAL_BASE__ = {json.dumps(base)};\n"
+    if sys.platform == "darwin":
+        bridge_js += "window.__L2T_MAC__ = true;\n"
     editions_path = bridge_path.parent / "editions.js"
     if editions_path.is_file():
         bridge_js += editions_path.read_text(encoding="utf-8-sig") + "\n"
@@ -172,7 +174,7 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
     return bridge_js, art_js
 
 
-def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
+def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> dict:
     bridge_js, art_js = _load_pku_scripts(base)
     art_wrapped = (
         "function __l2tRunArt(){\n"
@@ -193,7 +195,7 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
 
     combined_doc_start = (
         "(function(){\n"
-        "  if (!location.hostname || !location.hostname.endsWith('pku.edu.cn')) return;\n"
+        "  if (location.protocol !== 'https:' || !location.hostname.endsWith('.pku.edu.cn')) return;\n"
         "  try {\n" + bridge_js + "\n  } catch (e) { console.error('[L2T Bridge]', e); }\n"
         + art_wrapped
         + "\n})();"
@@ -201,6 +203,9 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
     registered = {"done": False}
 
     def _try_register_doc_start() -> bool:
+        if sys.platform == "darwin" and not registered["done"]:
+            from macos.desktop import install_script
+            registered["done"] = install_script(win, combined_doc_start)
         if registered["done"] or os.name != "nt":
             return registered["done"]
         try:
@@ -238,7 +243,7 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
         except Exception:
             return
         host = urllib.parse.urlparse(url).hostname or ""
-        if not host.endswith("pku.edu.cn"):
+        if not url.startswith("https://") or not host.endswith(".pku.edu.cn"):
             return
         try:
             has_bridge = win.evaluate_js("Boolean(window.__L2T_PKU_BRIDGE_LOADED__)")
@@ -252,6 +257,9 @@ def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> None:
             pass
 
     win.events.loaded += _on_loaded
+    if sys.platform == "darwin" and not include_art:
+        # 子窗口可能在挂上 loaded 回调前已经载入空白页。
+        _try_register_doc_start()
     return registered
 
 
@@ -436,7 +444,8 @@ class DesktopActions:
             return {"error": str(exc)}
 
     def pku_storage(self, action="list", kind="vault"):
-        if os.environ.get("L2T_ON_DEMAND") != "1" or not (REPO / ".storage-v2").exists():
+        if sys.platform != "darwin" and (
+                os.environ.get("L2T_ON_DEMAND") != "1" or not (REPO / ".storage-v2").exists()):
             return {}
         from app import student_storage as storage
         try:
@@ -444,7 +453,10 @@ class DesktopActions:
                 raise ValueError("无效目录")
             current = {k: os.environ[v] for k, v in storage.ENV.items()}
             if action == "open":
-                os.startfile(current[kind])
+                if sys.platform == "darwin":
+                    subprocess.run(["/usr/bin/open", current[kind]], check=True)
+                else:
+                    os.startfile(current[kind])
             elif action == "choose":
                 directory = _pick_path(self._window, folder=True)
                 if directory:
@@ -453,7 +465,7 @@ class DesktopActions:
                     "恢复默认位置", "重启后使用默认目录，原有文件将保留在原处。"):
                 storage.save_choice(kind, None)
             return {"current": current, "selected": storage.selected()}
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             return {"error": str(exc)}
 
     def pku_get_config(self):
@@ -504,8 +516,10 @@ class DesktopActions:
     def _is_iaaa_page(self) -> bool:
         try:
             url = self._window.get_current_url() if self._window is not None else ""
-            host = (urllib.parse.urlparse(url or "").hostname or "").lower()
-            return host == "iaaa.pku.edu.cn"
+            page = urllib.parse.urlparse(url or "")
+            # Mac 只使用 WebKit 的会话，不启用非 Windows 的明文口令文件。
+            return (sys.platform != "darwin" and page.scheme == "https"
+                    and page.hostname == "iaaa.pku.edu.cn" and page.port in (443, None))
         except Exception:
             return False
 
@@ -604,10 +618,14 @@ class DesktopActions:
             try:
                 # 子窗口在 create_window() 内即同步触发首次加载，绝不能等 events.loaded 才注册/跳转；
                 # 必须立刻轮询 CoreWebView2 用非阻塞 BeginInvoke 注册 document-start 钩子，再直接 load_url。
+                cap_api = self
+                if sys.platform == "darwin":
+                    from macos.desktop import bridge
+                    cap_api = bridge(self, lambda: cap_win, player=True)
                 cap_win = webview.create_window(
                     "正在解析教学网视频流…",
                     html="<!doctype html><html><body></body></html>",
-                    js_api=self,
+                    js_api=cap_api,
                     width=640,
                     height=420,
                     hidden=True,
@@ -615,7 +633,7 @@ class DesktopActions:
                 bridge_js, _ = _load_pku_scripts(self._base)
                 cap_doc_start = (
                     "(function(){\n"
-                    "  if (!location.hostname || !location.hostname.endsWith('pku.edu.cn')) return;\n"
+                    "  if (location.protocol !== 'https:' || !location.hostname.endsWith('.pku.edu.cn')) return;\n"
                     "  try {\n" + bridge_js + "\n  } catch (e) { console.error('[L2T Cap]', e); }\n"
                     "\n})();"
                 )
@@ -646,7 +664,7 @@ class DesktopActions:
                     except Exception as exc:
                         print(f"[L2T capture] doc_start reg err: {exc}", file=sys.stderr, flush=True)
                 else:
-                    _attach_pku_injector(cap_win, self._base, include_art=False)
+                    reg_ok = _attach_pku_injector(cap_win, self._base, include_art=False)
 
                 print(f"[L2T capture] reg_ok={reg_ok['done']} queue={acquired-started:.2f}s setup={time.monotonic()-acquired:.2f}s", file=sys.stderr, flush=True)
                 loading = time.monotonic()
@@ -695,6 +713,12 @@ class DesktopActions:
 
 
 def main(argv: list[str] | None = None) -> int:
+    mac = sys.platform == "darwin"
+    if mac:
+        from macos import desktop
+        runtime = desktop.configure(REPO)
+    else:
+        runtime = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "lecture2tex-webui"
     parser = argparse.ArgumentParser(description="Lecture2TeX × PKU-Art 原生桌面客户端")
     parser.add_argument("--vault", default=os.environ.get("LECTURE_VAULT_DIR") or str(REPO / "data"))
     parser.add_argument("--port", type=int, default=8322)
@@ -708,7 +732,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             import webview
         except ImportError:
-            print("缺少 pywebview，请运行 client/setup_client.bat。", file=sys.stderr)
+            print("缺少 pywebview，请重新安装记学。" if mac else
+                  "缺少 pywebview，请运行 client/setup_client.bat。", file=sys.stderr)
             return 2
 
     from app.config import STUDENT_GATEWAY, project_path
@@ -717,8 +742,10 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(os.environ, LECTURE_LOCAL_CLIENT="1", LECTURE_VAULT_DIR=str(vault),
                WEBUI_QUEUE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1")
     env.setdefault("L2T_GATEWAY_URL", STUDENT_GATEWAY)
-    runtime = Path(env.get("LOCALAPPDATA") or Path.home()) / "lecture2tex-webui"
     runtime.mkdir(parents=True, exist_ok=True)
+    if mac:
+        # 课程库切换只影响当前窗口，不覆盖持久偏好。
+        os.environ["LECTURE_VAULT_DIR"] = str(vault)
     if "WEBUI_QUEUE_DB" not in env and vault != (REPO / "data").resolve() and env.get("L2T_ON_DEMAND") != "1":
         digest = hashlib.sha256(os.fsencode(vault)).hexdigest()[:20]
         env["WEBUI_QUEUE_DB"] = str(runtime / "vaults" / digest / "queue.sqlite3")
@@ -727,6 +754,8 @@ def main(argv: list[str] | None = None) -> int:
         env["PATH"] = str(ffmpeg.parent) + os.pathsep + env.get("PATH", "")
     creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     page = "/" + args.page.lstrip("/") if args.page else "/"
+    if mac and not args.page and not args.classic:
+        page = "/#/workspace"
     with ExitStack() as cleanup:
         for port in range(args.port, min(args.port + 30, 65536)):
             if not _port_in_use(port):
@@ -771,11 +800,12 @@ def main(argv: list[str] | None = None) -> int:
             if not shutil.which("ffmpeg", path=env.get("PATH")):
                 print("缺少 FFmpeg。阅读原生 MP4/PDF 可用，抽取音频/拉取 HLS 视频流需要安装 FFmpeg。", file=sys.stderr)
 
-            use_classic = bool(args.classic or args.page)
+            use_classic = bool(mac or args.classic or args.page)
             actions = DesktopActions(base=base)
             if use_classic:
                 actions._window = webview.create_window(
-                    "记学 · 学习工作台", base + page, js_api=actions,
+                    "记学 · 学习工作台", base + page,
+                    js_api=desktop.bridge(actions, lambda: actions._window) if mac else actions,
                     width=1400, height=880, min_size=(960, 640),
                 )
                 _attach_pku_injector(actions._window, base, include_art=True)
@@ -815,7 +845,11 @@ def main(argv: list[str] | None = None) -> int:
                     updater.mark_boot_ok(REPO)
 
             actions._window.events.loaded += confirm_boot
-            webview.start(private_mode=False, storage_path=str(profile_dir))
+            options = {}
+            if mac:
+                options["menu"] = desktop.menu(actions, base, PKU_HOME_URL)
+                options["gui"] = "cocoa"
+            webview.start(private_mode=False, storage_path=str(profile_dir), **options)
             return 0
 
 

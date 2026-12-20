@@ -123,13 +123,14 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             handler._json({"error": str(exc)}, 400)
         return True
 
-    if path == "/api/vault/lectures" and method == "GET":
+    if path in ("/api/vault/status", "/api/vault/lectures") and method == "GET":
         from app import vault as vaultmod
         handler._json({
             "vault_dir": str(vaultmod.vault_root()),
             "local_client": os.environ.get("LECTURE_LOCAL_CLIENT", "").strip() == "1",
             "api_rev": vaultmod.VAULT_API_REV,
-            "lectures": vaultmod.list_lectures(),
+            # 桌面启动检查只验证服务身份，避免跨 WSL 扫描整个讲义库。
+            **({"lectures": vaultmod.list_lectures()} if path == "/api/vault/lectures" else {}),
         })
         return True
 

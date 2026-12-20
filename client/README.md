@@ -1,4 +1,8 @@
-# Lecture2TeX Windows 客户端
+# 记学桌面客户端
+
+Mac 版支持 Apple 芯片与 Intel，使用说明、构建及实机验收见 [macOS 客户端](macos/README.md)。
+
+## Windows 客户端
 
 安装 64 位 Python 3.12（也可使用 3.13）及 Microsoft Edge WebView2 Runtime。在可写目录中用普通用户运行 `setup_client.bat`，检查通过后打开 `Lecture2TeX.bat`。更新已有安装时请先退出客户端。
 

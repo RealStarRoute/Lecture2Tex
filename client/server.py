@@ -41,37 +41,53 @@ MGR: jobsmod.JobManager | None = None
 
 # ------------------------------------------------------------------ api ---
 def api_system(cfg: dict) -> dict:
-    gpu = ""
-    try:
-        import ctranslate2
-        gpu = f"CUDA x{ctranslate2.get_cuda_device_count()}" if ctranslate2.get_cuda_device_count() else "CPU"
-    except Exception as e:
-        gpu = f"未知({e})"
-    import os, shutil, sys
+    import shutil
+    macos = sys.platform == "darwin"
     notes_ok, notes_why = pipeline.available()
     notes_api_source = cfgmod.notes_api_source(cfg)
-    writer_backend = (os.environ.get("WRITER_BACKEND") or "dsh_remote").strip().lower() or "local"
-    dsh_bin = (
-        (shutil.which("dsh.cmd") or shutil.which("dsh.exe") or shutil.which("dsh"))
-        if os.name == "nt" else shutil.which("dsh")
-    )
-    dsh_remote_ready = bool(os.environ.get("DSH_REMOTE_URL", "").strip()) or notes_api_source == "team"
+    if macos:
+        # 系统信息仅反映本机组件与网关配置，不探测网络或本地 NVIDIA / DSH。
+        gpu = "CPU"
+        writer_backend = "dsh_remote"
+        dsh_available = bool(cfgmod.gateway_url())
+        if not dsh_available:
+            notes_api_source = None
+        asr_cloud = True
+        asr_available = dsh_available and transcribemod.ASR_API_SCRIPT.is_file()
+        asr_model = "Filetrans（云端）"
+    else:
+        try:
+            import ctranslate2
+            gpu = f"CUDA x{ctranslate2.get_cuda_device_count()}" if ctranslate2.get_cuda_device_count() else "CPU"
+        except Exception as e:
+            gpu = f"未知({e})"
+        writer_backend = (os.environ.get("WRITER_BACKEND") or "dsh_remote").strip().lower() or "local"
+        dsh_bin = (
+            (shutil.which("dsh.cmd") or shutil.which("dsh.exe") or shutil.which("dsh"))
+            if os.name == "nt" else shutil.which("dsh")
+        )
+        dsh_remote_ready = bool(os.environ.get("DSH_REMOTE_URL", "").strip()) or notes_api_source == "team"
+        dsh_available = dsh_remote_ready if writer_backend == "dsh_remote" else bool(dsh_bin)
+        asr_cloud = transcribemod.should_use_cloud_asr()
+        asr_available = transcribemod.qwen_asr_available() or transcribemod.ASR_API_SCRIPT.is_file()
+        asr_model = "Qwen3-ASR (云端)" if asr_cloud else "Qwen3-ASR"
     return {
         "notes_pipeline": notes_ok,
         "notes_pipeline_info": notes_why,
+        "notes_api_only": macos,
         "writer_backend": writer_backend,
-        "dsh_available": dsh_remote_ready if writer_backend == "dsh_remote" else bool(dsh_bin),
+        "dsh_available": dsh_available,
         "content_review_enabled": True,
         "python": sys.version.split()[0],
         "device": gpu,
-        "asr_model": "Qwen3-ASR (云端)" if transcribemod.should_use_cloud_asr() else "Qwen3-ASR",
-        "asr_backend": "api" if transcribemod.should_use_cloud_asr() else "local",
-        "asr_available": transcribemod.qwen_asr_available() or transcribemod.ASR_API_SCRIPT.is_file(),
+        "asr_model": asr_model,
+        "asr_backend": "api" if asr_cloud else "local",
+        "asr_available": asr_available,
         "llm_provider": cfg["llm"].get("provider", "auto"),
         "llm_provider_effective": cfgmod.effective_provider(cfg),
         "notes_api": notes_api_source is not None,
         "notes_api_source": notes_api_source,
-        "default_backend": "api" if notes_api_source else "local",
+        "default_backend": "api" if macos or notes_api_source else "local",
         "llm_model": cfgmod.llm_settings(cfg).get("model"),
         "llm_base_url": cfgmod.llm_settings(cfg).get("base_url"),
         "has_key": bool(cfg["llm"].get("api_key")),

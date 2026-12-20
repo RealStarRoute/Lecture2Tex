@@ -1,0 +1,11 @@
+% 在构建机上补齐 ctex 在 macOS 上选择的字体配置和讲义列表宏包。
+\documentclass[11pt,fontset=fandol]{ctexart}
+\usepackage{enumitem}
+\IfFileExists{ctex-fontset-mac.def}{}{}
+\IfFileExists{ctex-fontset-macnew.def}{}{}
+\IfFileExists{ctex-fontset-macold.def}{}{}
+\begin{document}
+\begin{enumerate}[label=\Alph*.]
+\item 记学数学 $\sum_{i=1}^n i$。
+\end{enumerate}
+\end{document}
