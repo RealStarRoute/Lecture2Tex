@@ -55,14 +55,24 @@ jobs:
               print("SCAN",enabled,len(rows),time.monotonic()-t,flush=True)
               return rows
           assert scan("1")==scan("0")
-          sp.run([ff,"-loglevel","error","-stream_loop","-1","-i","lecture.mp3","-t","6600","-c:a","copy","full.mp3"],check=True)
+          import wave
+          raw=sp.check_output([ff,"-loglevel","error","-i","lecture.mp3","-ar","16000","-ac","1","-f","s16le","-"])
+          with wave.open("full.wav","wb") as out:
+              out.setparams((1,2,16000,0,"NONE",""))
+              size=6600*16000*2
+              for _ in range(size//len(raw)):
+                  out.writeframesraw(raw)
+              out.writeframesraw(raw[:size%len(raw)])
+          with wave.open("full.wav","rb") as src:
+              assert src.getnframes()==6600*16000
           t=time.monotonic()
           with patch.object(filetrans,'recognize',side_effect=AssertionError("unexpected Filetrans")) as cloud:
-              result=asr_api.transcribe_file(Path("full.mp3"),json_out=Path("full.json"),srt_out=Path("full.srt"))
+              result=asr_api.transcribe_file(Path("full.wav"),json_out=Path("full.json"),srt_out=Path("full.srt"))
               assert not cloud.called
           elapsed=time.monotonic()-t
           segments=result.segments
-          assert result.duration>=6599 and segments[-1].end>=6580
+          print("DURATION",result.duration,segments[-1].end,flush=True)
+          assert result.duration==6600 and segments[-1].end>=6580
           assert all(0<=r.start<r.end<=result.duration+.1 for r in segments)
           assert all(a.end<=b.start+.001 for a,b in zip(segments,segments[1:]))
           print("ASR",elapsed,len(segments),len(result.text),segments[-1].end,flush=True)

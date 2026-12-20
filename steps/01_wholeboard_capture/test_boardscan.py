@@ -22,6 +22,26 @@ def edge_track(n, lines, H=240, val=60):
     return e
 
 
+class ScanCacheTest(unittest.TestCase):
+    def test_fast_npz_roundtrip_and_interrupted_replacement(self):
+        import scanner
+        data = np.arange(16, dtype=np.uint8).reshape(4, 4)[:, ::2]
+        sc = dict.fromkeys(("t", "ink", "dark", "gmean", "gray", "occ", "nb"), data)
+        sc.update(rowp=[data], colp=[data], edge=[data])
+        cal = {"rois": ["板书"]}
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder)/"scan.npz"
+            scanner.save_scan(file, cal, sc)
+            with patch.object(np.lib.format, "write_array", side_effect=OSError("full")):
+                with self.assertRaises(OSError):
+                    scanner.save_scan(file, cal, sc)
+            self.assertEqual(list(file.parent.iterdir()), [file])
+            actual, fields = scanner.load_scan(file)
+            self.assertEqual(actual, cal)
+            for key, val in sc.items():
+                np.testing.assert_array_equal(val, fields[key])
+
+
 class MacDecodeTest(unittest.TestCase):
     def test_speed_and_exact_frames_required(self):
         import scanner

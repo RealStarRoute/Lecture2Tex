@@ -503,11 +503,28 @@ def save_scan(path: Path, cal: dict, sc: dict) -> None:
          "gray": sc["gray"], "occ": sc["occ"], "nb": sc["nb"], "schema": np.int32(SCAN_SCHEMA)}
     for i, (r, c, sp) in enumerate(zip(sc["rowp"], sc["colp"], sc["edge"])):
         d[f"rowp{i}"], d[f"colp{i}"], d[f"edge{i}"] = r, c, sp
-    np.savez_compressed(path, cal=json.dumps(cal), **d)
+    # 仍是标准 NPZ。大数组按块写入，避免在低内存设备上复制整个扫描结果。
+    import tempfile
+    import zipfile
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+            for key, value in {"cal": json.dumps(cal), **d}.items():
+                with archive.open(key + ".npy", "w", force_zip64=True) as stream:
+                    np.lib.format.write_array(stream, np.asanyarray(value), allow_pickle=False)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def load_scan(path: Path) -> tuple[dict, dict]:
-    z = np.load(path, allow_pickle=False)
+    with np.load(path, allow_pickle=False) as z:
+        return _decode_scan(z)
+
+
+def _decode_scan(z):
     cal = json.loads(str(z["cal"]))
     k = len(cal["rois"])
     if int(z["schema"]) not in (2, SCAN_SCHEMA):
