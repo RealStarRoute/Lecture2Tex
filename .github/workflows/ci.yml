@@ -31,7 +31,7 @@ jobs:
 
       - name: Run pipeline DAG & step 02/03/05/06/06b/07 & WebUI unit tests
         run: |
-          python -m unittest test_pipeline_dag test_config_and_cost
+          python -m unittest deploy.test_student_publisher test_pipeline_dag test_config_and_cost
           python -m unittest discover -s steps/02_asr -p 'test_*.py' -t steps/02_asr
           python -m unittest discover -s steps/03_ocr -p 'test_*.py' -t steps/03_ocr
           python -m unittest discover -s steps/05_refine/tests -p 'test_*.py' -t steps/05_refine/tests
@@ -46,3 +46,31 @@ jobs:
         run: |
           python -m unittest discover -s steps/01_wholeboard_capture -p 'test_*.py' -t steps/01_wholeboard_capture
           python -m unittest discover -s steps/04_pictures -p 'test_*.py' -t steps/04_pictures
+
+  student-package:
+    needs: unit-tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Build verified student update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export RUN_CREATED="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+          python client/windows/ci_package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: student-${{ github.sha }}
+          path: dist/release/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30

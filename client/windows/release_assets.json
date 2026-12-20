@@ -1,0 +1,34 @@
+{
+  "runtime": {
+    "size": 4342042358,
+    "unpack": 9068097065,
+    "sha256": "6c1c2fea547785610bca228ada397af4951b70ff7d2c7d36b0c92d5a64756cfc"
+  },
+  "models": {
+    "size": 6898064189,
+    "unpack": 6898057373,
+    "sha256": "171e164bb3fae2a85c7edec1e47123fb4a7add69a9c300d78fc88273258a67cd"
+  },
+  "media": {
+    "size": 80831432,
+    "unpack": 220965888,
+    "sha256": "2466c19371c5647a0c0679ad31bde87a84ff7a3fecd7222e4eb349bd08e34f24"
+  },
+  "tex": {
+    "size": 45793198,
+    "unpack": 100666484,
+    "sha256": "8a45c1b811f57c109ebd72e4488cd7e8d0aa03dbbbe1ac01551b78d2a84a62ac"
+  },
+  "vision": {
+    "size": 354992585,
+    "unpack": 354988476,
+    "sha256": "d80f8f8231fc57a561caff92a006f19f5580d98e1b12bbacfff559404ac3c462",
+    "offset": 6543071604,
+    "total": 6898064189
+  },
+  "cpu": {
+    "size": 666473688,
+    "unpack": 1858068558,
+    "sha256": "addc2eda53d454a4b2044deb6b0f011312b6b1528d528906215fbd2987e1dca7"
+  }
+}
