@@ -263,7 +263,6 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
                            w: int, h: int, feat, *, batch_size: int = 16, progress=None) -> list[tuple[float, dict]] | None:
     """用 ffmpeg 管道按 1/sample_s fps 预缩放到 (w, h) 解码一段视频并批量提取特征。"""
     import shutil
-    import subprocess
     if os.environ.get("BOARDSCAN_USE_FFMPEG", "1") == "0" or not shutil.which("ffmpeg"):
         return None
     dur = max(0.0, t1 - t0)
@@ -286,6 +285,19 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
     if (sys.platform == "darwin" and os.getenv("JIXUE_MAC_PREFETCH") == "1"
             and dur >= 300 and 0.1 <= sample_s <= 2 and "-hwaccel" not in cmd):
         cmd = _faster_mac_decoder(cmd, frame_bytes, sample_s)
+    rows = _read_segment(cmd, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress)
+    if cmd is software:
+        return rows
+    if rows is not None and len(rows) >= int(dur / sample_s) - 1:
+        return rows
+    # VideoToolbox 可能在中途切码率/分辨率时退出。重新开管道并清空跨帧状态，
+    # 保留 fps 滤镜的采样时钟，软件管道也失败才走较慢的 OpenCV 回退。
+    print("[粗扫] 硬件解码中断或帧数不足，使用软件解码同一片段", flush=True)
+    return _read_segment(software, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress)
+
+
+def _read_segment(cmd, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress):
+    import subprocess
     bs = max(1, int(batch_size))
     out: list[tuple[float, dict]] = []
     prev_state: dict = {}
@@ -354,9 +366,6 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
             _collect()
         rc = proc.wait()
         if rc != 0 or not out:
-            return None
-        if cmd is not software and len(out) < int(dur / sample_s) - 1:
-            print("[粗扫] 硬件解码帧数不足，重新读取原片段", flush=True)
             return None
         return out
     except Exception:  # noqa: BLE001

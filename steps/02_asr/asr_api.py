@@ -396,9 +396,16 @@ def transcribe_file(
         try:
             from mac_sense import recognize as offline
             print("本地 SenseVoiceSmall · 提取音轨与句级时间戳", flush=True)
-            samples = decode_audio_16k(media_path)
-            duration = len(samples) / SR
-            rows = offline(samples, local)
+            if os.getenv("JIXUE_MAC_AUDIO_STREAM") == "1":
+                from mac_sense import recognize_file
+                try:
+                    rows, duration = recognize_file(media_path, local, _find_ffmpeg())
+                except OSError:
+                    print("流式读取音轨失败，重试本地解码", flush=True)
+            if rows is None:
+                samples = decode_audio_16k(media_path)
+                duration = len(samples) / SR
+                rows = offline(samples, local)
         except Exception as exc:
             print(f"本地转写不可用（{type(exc).__name__}），切换 Filetrans", flush=True)
         finally:
@@ -434,6 +441,14 @@ def transcribe_file(
             if not (0 <= start < end <= duration+1) or (segments and start < segments[-1].start):
                 raise ValueError("Filetrans 时间戳异常")
             if row["text"].strip():
+                # Filetrans 偶尔返回重叠的句尾。保留下句真实起点，不改原始响应。
+                if segments and start < segments[-1].end:
+                    prev = segments[-1]
+                    if start == prev.start:
+                        segments[-1] = Segment(start=start, end=max(prev.end, end),
+                                               text=prev.text + " " + row["text"].strip())
+                        continue
+                    segments[-1] = Segment(start=prev.start, end=start, text=prev.text)
                 segments.append(Segment(start=start, end=end, text=row["text"].strip()))
         if json_out and segments:
             json_out.parent.mkdir(parents=True, exist_ok=True)

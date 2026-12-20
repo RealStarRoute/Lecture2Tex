@@ -65,16 +65,34 @@ jobs:
               out.writeframesraw(raw[:size%len(raw)])
           with wave.open("full.wav","rb") as src:
               assert src.getnframes()==6600*16000
+          import resource
+          def measure(flag):
+              args=[sys.executable, "-u", "offline_eval.py", flag]
+              sp.run(args,check=True)
+              return json.loads(Path(flag+".json").read_text())
+          Path("offline_eval.py").write_text("""
+          from pathlib import Path
+          from unittest.mock import patch
+          import time,os,sys,json,resource,hashlib,contextlib
+          sys.path.insert(0,'steps/02_asr')
+          import asr_api,filetrans
+          flag=sys.argv[1]
+          os.environ["JIXUE_MAC_AUDIO_STREAM"]=flag
           t=time.monotonic()
           with patch.object(filetrans,'recognize',side_effect=AssertionError("unexpected Filetrans")) as cloud:
-              result=asr_api.transcribe_file(Path("full.wav"),json_out=Path("full.json"),srt_out=Path("full.srt"))
+              with patch.object(asr_api,"decode_audio_16k",side_effect=AssertionError("stream fallback")) if flag=="1" else contextlib.nullcontext():
+                  result=asr_api.transcribe_file(Path("full.wav"),json_out=Path("full.json"),srt_out=Path("full.srt"))
               assert not cloud.called
           elapsed=time.monotonic()-t
           segments=result.segments
-          print("DURATION",result.duration,segments[-1].end,flush=True)
           assert result.duration==6600 and segments[-1].end>=6580
           assert all(0<=r.start<r.end<=result.duration+.1 for r in segments)
           assert all(a.end<=b.start+.001 for a,b in zip(segments,segments[1:]))
-          print("ASR",elapsed,len(segments),len(result.text),segments[-1].end,flush=True)
           assert elapsed<490 and len(result.text)>19000
+          result=dict(elapsed=elapsed,peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1048576,segments=len(segments),chars=len(result.text),digest=hashlib.sha256(json.dumps([(r.start,r.end,r.text) for r in segments]).encode()).hexdigest())
+          Path(flag+'.json').write_text(json.dumps(result))
+          print("METRICS",flag,json.dumps(result),flush=True)
+          """)
+          a,b=measure("0"),measure("1")
+          assert a["digest"]==b["digest"] and b["peak"] < a["peak"]
           PY

@@ -85,6 +85,16 @@ def align_terms(ocr, transcript):
     }
     rules = {a: b for a, b in replacements.items()
              if sum(b in page for page in pages) >= 2 and not any(a in page for page in pages)}
+    # 板书和转写共同确认微分语境，不推断含混的左、右方向。
+    calculus = (sum("可导" in page for page in pages) >= 2
+                and sum("导数" in page for page in pages) >= 2
+                and any("导数" in row["text"] for row in segments))
+    if calculus:
+        for term in ("核导性", "刻导性", "可岛性"):
+            if not any(term in page for page in pages):
+                rules[term] = "可导性"
+        if sum("等价" in page for page in pages) >= 2:
+            rules["等亚于"] = "等价于"
     if (sum("熵" in page for page in pages) >= 6
             and any("热力学" in page or "熵增" in page for page in pages)):
         # 热温商、两数之商、商品、商店等均可能为正确原文。
@@ -100,6 +110,8 @@ def align_terms(ocr, transcript):
         after = before
         for wrong, right in rules.items():
             after = after.replace(wrong, right)
+        if calculus:
+            after = re.sub(r"(?<=处)刻到(?=[，。？！,\s]|$)", "可导", after)
         if after != before:
             row["text"] = after
             changed += 1
@@ -144,7 +156,79 @@ def weak_vocabulary(ocr, transcript):
     return len(terms) >= 25 and sum(transcript.count(k) < 2 for k in terms) >= len(terms)*.60
 
 
+def pcm_windows(stream):
+    """与 windows 完全相同的静音分割。多读一个采样点用于区分末段与连续语音。"""
+    size = (20 * SR + 1) * 2
+    pending = b""
+    pos = 0
+    while True:
+        more = stream.read(size - len(pending))
+        if more:
+            pending += more
+            if len(pending) < size:
+                continue
+        if not pending:
+            return
+        if len(pending) % 2:
+            raise OSError("音频最后一个采样不完整")
+        samples = np.frombuffer(pending, dtype="<i2").astype(np.float32) / 32768.0
+        _, count = next(windows(samples))
+        yield pos, pos + count, samples[:count]
+        pos += count
+        pending = pending[count * 2:]
+
+
+def recognize_file(path, folder, ffmpeg, seconds=480):
+    """限制长视频的 PCM 常驻内存。识别时 ffmpeg 可同时解码下一段。"""
+    import subprocess
+    import threading
+
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
+           "-ar", str(SR), "-ac", "1", "-f", "s16le", "pipe:1"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        expired = threading.Event()
+        def abort():
+            expired.set()
+            proc.kill()
+
+        timer = threading.Timer(seconds, abort)
+        timer.daemon = True
+        timer.start()
+        try:
+            # 视频元数据只用于慢设备的提前回退，最终时长总按实际音频样本统计。
+            total = None
+            try:
+                import cv2
+                cap = cv2.VideoCapture(str(path))
+                try:
+                    fps = cap.get(cv2.CAP_PROP_FPS)
+                    frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                    if fps > 0 and 0 < frames / fps <= 24 * 3600:
+                        total = round(SR * frames / fps)
+                finally:
+                    cap.release()
+            except Exception:
+                pass
+            rows, duration = _recognize(pcm_windows(proc.stdout), folder, seconds, total)
+            rc = proc.wait()
+            if expired.is_set():
+                raise TimeoutError("本地音轨解码超时")
+            if rc != 0:
+                raise OSError("本地音轨解码未完成")
+            return rows, duration
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
 def recognize(audio, folder, seconds=480):
+    chunks = ((a, b, audio[a:b]) for a, b in windows(audio))
+    return _recognize(chunks, folder, seconds, len(audio))[0]
+
+
+def _recognize(chunks, folder, seconds, total=None):
     import sherpa_onnx
     folder = Path(folder)
     t0 = time.monotonic()
@@ -153,9 +237,9 @@ def recognize(audio, folder, seconds=480):
         language="zh", num_threads=4 if platform.machine() == "arm64" else 3, use_itn=True)
     rows = []
     missed = 0
-    for idx, (a, b) in enumerate(windows(audio)):
+    b = 0
+    for idx, (a, b, chunk) in enumerate(chunks):
         st = rec.create_stream()
-        chunk = audio[a:b]
         st.accept_waveform(SR, chunk)
         rec.decode_stream(st)
         parts = sentences(st.result, a / SR, b / SR)
@@ -163,11 +247,12 @@ def recognize(audio, folder, seconds=480):
             missed += b-a
         rows.extend(part for part in parts if usable_text(part[2]))
         elapsed = time.monotonic()-t0
-        if elapsed > seconds or (elapsed > 35 and elapsed * len(audio) / b > seconds * 1.3):
+        if elapsed > seconds or (total and elapsed > 35 and elapsed * total / b > seconds * 1.3):
             raise TimeoutError("本地转写速度不足")
         if idx % 15 == 0:
-            print(f"本地 SenseVoice 已转写 {b/SR:.0f}/{len(audio)/SR:.0f} 秒", flush=True)
-    if (not rows or missed > len(audio)*0.12
-            or sum(len(r[2]) for r in rows) < len(audio)/SR*0.35):
+            suffix = f"/{total/SR:.0f}" if total else ""
+            print(f"本地 SenseVoice 已转写 {b/SR:.0f}{suffix} 秒", flush=True)
+    if (not rows or missed > b*0.12
+            or sum(len(r[2]) for r in rows) < b/SR*0.35):
         raise ValueError("本地转写覆盖不足")
-    return rows
+    return rows, b/SR
