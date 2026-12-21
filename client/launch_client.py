@@ -779,9 +779,8 @@ def main(argv: list[str] | None = None) -> int:
                WEBUI_QUEUE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1")
     env.setdefault("L2T_GATEWAY_URL", STUDENT_GATEWAY)
     runtime.mkdir(parents=True, exist_ok=True)
-    if mac:
-        # 课程库切换只影响当前窗口，不覆盖持久偏好。
-        os.environ["LECTURE_VAULT_DIR"] = str(vault)
+    # 桌面打开目录和本地服务使用同一个 --vault，不覆盖持久偏好。
+    os.environ["LECTURE_VAULT_DIR"] = str(vault)
     if "WEBUI_QUEUE_DB" not in env and vault != (REPO / "data").resolve() and env.get("L2T_ON_DEMAND") != "1":
         digest = hashlib.sha256(os.fsencode(vault)).hexdigest()[:20]
         env["WEBUI_QUEUE_DB"] = str(runtime / "vaults" / digest / "queue.sqlite3")

@@ -318,6 +318,16 @@ header h1 em{color:var(--acc);font-style:normal}
 .page-head h2{font-size:20px;font-weight:700;letter-spacing:.2px}
 .page-head .sub,.sub{color:var(--fg2);font-size:13px;margin-top:2px}
 .ro-badge{display:inline-block;font-size:11px;line-height:18px;padding:0 8px;border-radius:9px;background:var(--bg3);color:var(--fg2);border:1px solid var(--line);white-space:nowrap}
+#page-courses .page-head{justify-content:space-between}
+#page-courses .page-head>div:last-child{flex:none;max-width:100%}
+#coursesSource{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+#coursesSource:has(.vault-folder){padding:0;border:0;background:none}
+.vault-folder{display:inline-flex;align-items:center;gap:6px;max-width:clamp(215px,24vw,360px);padding:4px 8px;vertical-align:middle;white-space:nowrap;color:var(--acc2);font-size:11px}
+.vault-folder span:first-child{color:var(--fg2);border-right:1px solid var(--line2);padding-right:7px}
+.vault-folder svg{flex:none}
+.vault-path{overflow:hidden;text-overflow:ellipsis}
+.vault-folder:is(:hover,:focus-visible) .vault-path{text-decoration:underline;text-underline-offset:3px}
+@media(max-width:600px){.vault-folder{max-width:calc(100vw - 30px)}}
 .ro-badge.demo{background:var(--warn-soft);color:var(--warn);border-color:#f0d9b5}
 .course-pick{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--fg2);margin-left:8px}
 .course-pick select{width:auto;min-width:140px;padding:4px 8px}

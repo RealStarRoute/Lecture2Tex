@@ -5,6 +5,7 @@ const $ = (id) => document.getElementById(id);
 const hubState = {
   vaultLectures: [],
   localClient: false,
+  vaultDir: '',
   alertsMap: {},
   distilledIds: new Set(),
   alertsOpen: new Set(),
@@ -34,7 +35,44 @@ function renderAlertsHtml(lectureId, alerts) {
   </div>`;
 }
 
+function renderCoursesSource() {
+  const source = $('coursesSource');
+  if (!source) return;
+  const { vaultDir, localClient, vaultLectures } = hubState;
+  const label = `本地讲义 ${vaultLectures.length} 讲`;
+  if (!localClient || !vaultDir || typeof window.pywebview?.api?.pku_storage !== 'function') {
+    source.textContent = `${label} · 目录 ${vaultDir || 'data/'}`;
+    return;
+  }
+
+  source.innerHTML = `<button type="button" class="vault-folder">
+    <span>${label}</span>
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 18V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M3 19l3-9h17l-3 9a2 2 0 0 1-2 1H5a2 2 0 0 1-2-1Z"/>
+    </svg>
+    <span class="vault-path">${esc(vaultDir)}</span>
+  </button>`;
+  const button = source.querySelector('button');
+  button.title = `打开课程资料文件夹 · ${vaultDir}`;
+  button.setAttribute('aria-label', `${label}，打开课程资料文件夹 ${vaultDir}`);
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const result = await window.pywebview.api.pku_storage('open', 'vault');
+      if (result?.error || !result?.current?.vault) {
+        showToast(result?.error || '当前客户端无法打开课程资料文件夹', false);
+      }
+    } catch {
+      showToast('无法打开课程资料文件夹，请检查目录是否可用', false);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 export async function loadCloudCourses() {
+  hubState.localClient = false;
   const box = $('courseList');
   $('coursesSource').textContent = '云端讲义';
   box.innerHTML = '<div class="ro-loading">正在加载云端讲义…</div>';
@@ -72,10 +110,8 @@ export async function loadCoursesHub() {
     hubState.localClient = Boolean(vdata.local_client);
     hubState.alertsMap = alertsRes.alerts || {};
     const selectedCourse = $('courseSelect')?.value || '';
-    const srcEl = $('coursesSource');
-    if (srcEl) {
-      srcEl.textContent = `本地讲义 ${hubState.vaultLectures.length} 讲 · 目录 ${vdata.vault_dir || 'data/'}`;
-    }
+    hubState.vaultDir = vdata.vault_dir || '';
+    renderCoursesSource();
 
     const groups = new Map();
     for (const lec of hubState.vaultLectures) {
@@ -389,6 +425,10 @@ async function openReviewModal(lid, lecTitle) {
 }
 
 export function bindCoursesHub() {
+  // 首屏课程数据可能早于桌面接口就绪。
+  window.addEventListener('pywebviewready', () => {
+    if (hubState.localClient) renderCoursesSource();
+  }, { once: true });
   const box = $('courseList');
   if (!box) return;
   box.addEventListener('click', (e) => {
