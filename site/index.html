@@ -278,6 +278,26 @@ a { color: inherit; text-decoration: none; }
 .steps-ol a { color: var(--pku); text-decoration: underline; }
 .divider { height: 1px; background: var(--line); margin: 14px 0; }
 
+/* Campus Network Modal */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 100; display: none;
+  background: rgba(28, 25, 23, 0.56); backdrop-filter: blur(4px);
+  align-items: center; justify-content: center; padding: 20px;
+}
+.modal-mask.show { display: flex; }
+.modal-card {
+  width: 100%; max-width: 480px; background: #fff; border-radius: 16px;
+  border: 1px solid var(--line); box-shadow: 0 24px 60px rgba(0,0,0,0.22);
+  padding: 24px; animation: fade .18s ease;
+}
+.modal-card h3 { margin: 0 0 10px; font-size: 19px; color: var(--pku); }
+.modal-card p { margin: 0 0 12px; font-size: 14px; color: var(--muted); }
+.modal-tip {
+  background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 10px;
+  padding: 12px 14px; font-size: 13px; color: #78350F; margin-bottom: 16px;
+}
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+
 footer {
   max-width: 1120px; margin: 20px auto 0; padding: 24px;
   border-top: 1px solid var(--line); font-size: 13px; color: var(--muted);
@@ -310,10 +330,10 @@ footer {
     自动交付排版精美的 PDF 讲义。<strong>Windows 轻薄本与 MacBook 均顺畅可用</strong>。
   </p>
   <div class="hero-cta">
-    <a href="/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg" id="heroWinBtn">
+    <a href="https://10.129.246.27/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg" id="heroWinBtn" onclick="return openCampusDownload(event, 'win')">
       ⬇ 下载 Windows 版（EXE · 76 MB）
     </a>
-    <a href="/site/Jixue-macOS-0.2.0.zip" class="btn btn-outline btn-lg" id="heroMacBtn" download>
+    <a href="https://10.129.246.27/site/Jixue-macOS-0.2.0.zip" class="btn btn-outline btn-lg" id="heroMacBtn" onclick="return openCampusDownload(event, 'mac')">
       ⬇ 下载 macOS 版（ZIP · 82 MB）
     </a>
     <a href="#demo" class="btn btn-outline btn-lg">▶ 在线体验 Demo</a>
@@ -580,10 +600,10 @@ footer {
         支持 Windows 与 macOS 双平台，新增全自动交付、疑点标红出稿、同班云端同步与无独显轻薄本自适应加速。
       </p>
       <div style="display:flex;flex-wrap:wrap;gap:12px">
-        <a href="/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg" id="dlWinBtn">
+        <a href="https://10.129.246.27/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg" id="dlWinBtn" onclick="return openCampusDownload(event, 'win')">
           ⬇ Windows · 记学.exe（76 MB）
         </a>
-        <a href="/site/Jixue-macOS-0.2.0.zip" class="btn btn-primary btn-lg" id="dlMacBtn" download>
+        <a href="https://10.129.246.27/site/Jixue-macOS-0.2.0.zip" class="btn btn-primary btn-lg" id="dlMacBtn" onclick="return openCampusDownload(event, 'mac')">
           ⬇ macOS · 0.2.0 通用版（82 MB）
         </a>
         <a href="/site/demo-lecture.pdf" target="_blank" class="btn btn-outline btn-lg">
@@ -599,18 +619,18 @@ footer {
     </div>
 
     <div class="dl-meta">
-      <div><strong>Windows 最新版本：</strong><span id="metaVer">加载中…</span></div>
+      <div><strong>Windows 最新版本：</strong><span id="metaVer">v2026.12.21.1134</span></div>
       <div style="margin-top:4px"><strong>安装包体积：</strong><span>76 MB（增量更新约 4.6 MB）</span></div>
       <div style="margin-top:6px"><strong>Windows 热更新 SHA-256</strong>
         <div class="sha-row">
-          <code id="metaSha">正在向校园网网关校验…</code>
+          <code id="metaSha">202baaea90c6aaf5d1e5701ba5a9bd1a6ec11f3cb556518ac250f50a27d8fd3f</code>
           <button class="copy-btn" onclick="copyText('metaSha', this)">复制</button>
         </div>
       </div>
 
       <div class="divider"></div>
 
-      <div><strong>macOS 版本：</strong><span id="macVer">0.2.0 内测版</span></div>
+      <div><strong>macOS 版本：</strong><span id="macVer">0.2.0 内测版 · 在线热更新 #20008</span></div>
       <div style="margin-top:4px"><strong>兼容设备：</strong><span>Apple 芯片与 Intel 通用 · macOS 14+ · 82 MB</span></div>
       <div style="margin-top:6px"><strong>Mac 安装包 SHA-256</strong>
         <div class="sha-row">
@@ -620,10 +640,28 @@ footer {
       </div>
 
       <div class="divider"></div>
-      <div><strong>服务状态：</strong><span style="color:var(--ok);font-weight:600">● 校园网双平台服务在线</span></div>
+      <div><strong>下载通道：</strong><span style="color:var(--ok);font-weight:600">● 校内高速直连（需连接北大校园网）</span></div>
     </div>
   </div>
 </section>
+
+<div class="modal-mask" id="campusModal" onclick="if(event.target===this)closeCampusModal()">
+  <div class="modal-card" role="dialog" aria-modal="true">
+    <h3 id="modalTitle">即将前往校内高速通道下载</h3>
+    <p id="modalDesc">客户端安装包托管在北京大学校园网高速节点，不限速下载。</p>
+    <div class="modal-tip">
+      <strong>下载前请确认：</strong><br/>
+      1. 当前设备已连接<strong>北京大学校园网</strong>（PKU / PKU Secure / 校内 VPN）；<br/>
+      2. 首次打开校内 HTTPS 下载地址时，若浏览器提示自签名证书风险，点击「<strong>高级 → 继续前往</strong>」即可自动开始下载。
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" onclick="closeCampusModal()">稍后再下</button>
+      <a href="#" id="modalGoBtn" class="btn btn-primary" target="_blank" rel="noopener" onclick="closeCampusModal()">
+        我已连接校园网，立即下载 →
+      </a>
+    </div>
+  </div>
+</div>
 
 <footer>
   <span>记学（北京大学校园网内部测试版）</span>
@@ -729,38 +767,75 @@ function shortWinVer(v) {
   return parts.length >= 3 ? parts.slice(0, 3).join('.') : String(v || '');
 }
 
-let winBadge = '';
+const CAMPUS_URLS = {
+  win: {
+    url: 'https://10.129.246.27/jixue-assets/v1/Jixue-latest.exe',
+    title: '下载 Windows 客户端（记学.exe · 76 MB）',
+    desc: '将跳转至北大校园网高速节点下载 记学.exe（Windows 10/11 64 位单文件版）。'
+  },
+  mac: {
+    url: 'https://10.129.246.27/site/Jixue-macOS-0.2.0.zip',
+    title: '下载 macOS 客户端（0.2.0 通用版 · 82 MB）',
+    desc: '将跳转至北大校园网高速节点下载 Jixue-macOS-0.2.0.zip（Apple 芯片 / Intel 通用）。'
+  }
+};
+const IS_CAMPUS_HOST = location.hostname === '10.129.246.27';
+
+function openCampusDownload(ev, plat) {
+  const item = CAMPUS_URLS[plat];
+  if (!item) return true;
+  if (IS_CAMPUS_HOST) {
+    // 已在校园网内网节点时直接下载，不额外弹窗
+    ev.currentTarget.href = item.url;
+    return true;
+  }
+  ev.preventDefault();
+  document.getElementById('modalTitle').textContent = item.title;
+  document.getElementById('modalDesc').textContent = item.desc;
+  document.getElementById('modalGoBtn').href = item.url;
+  document.getElementById('campusModal').classList.add('show');
+  return false;
+}
+function closeCampusModal() {
+  document.getElementById('campusModal').classList.remove('show');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeCampusModal(); });
+
+let winBadge = 'Windows v2026.12.21';
 let macBadge = 'macOS 0.2.0';
 function refreshHeroPill() {
   const parts = [];
   if (winBadge) parts.push(winBadge);
   if (macBadge) parts.push(macBadge);
   if (parts.length) {
-    document.getElementById('heroVer').textContent = parts.join(' · ') + ' · 校园网直连';
+    document.getElementById('heroVer').textContent = parts.join(' · ') + ' · 北大校园网下载';
   }
 }
+refreshHeroPill();
 
-fetch('/api/v1/client/latest', { cache: 'no-store' })
-  .then(r => r.ok ? r.json() : null)
-  .then(rel => {
-    if (!rel || !rel.version) return;
-    winBadge = 'Windows v' + shortWinVer(rel.version);
-    refreshHeroPill();
-    document.getElementById('metaVer').textContent = 'v' + rel.version;
-    if (rel.sha256) document.getElementById('metaSha').textContent = rel.sha256;
-    if (rel.notes) document.getElementById('releaseNotes').textContent = rel.notes;
-  })
-  .catch(() => {});
+if (IS_CAMPUS_HOST) {
+  fetch('/api/v1/client/latest', { cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(rel => {
+      if (!rel || !rel.version) return;
+      winBadge = 'Windows v' + shortWinVer(rel.version);
+      refreshHeroPill();
+      document.getElementById('metaVer').textContent = 'v' + rel.version;
+      if (rel.sha256) document.getElementById('metaSha').textContent = rel.sha256;
+      if (rel.notes) document.getElementById('releaseNotes').textContent = rel.notes;
+    })
+    .catch(() => {});
 
-fetch('/jixue-assets/v1/mac/latest.json', { cache: 'no-store' })
-  .then(r => r.ok ? r.json() : null)
-  .then(rel => {
-    if (!rel || !rel.version) return;
-    macBadge = 'macOS 0.2.0 (补丁 ' + rel.version + ')';
-    refreshHeroPill();
-    document.getElementById('macVer').textContent = '0.2.0 内测版 · 在线热更新 #' + rel.version;
-  })
-  .catch(() => {});
+  fetch('/jixue-assets/v1/mac/latest.json', { cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(rel => {
+      if (!rel || !rel.version) return;
+      macBadge = 'macOS 0.2.0 (补丁 ' + rel.version + ')';
+      refreshHeroPill();
+      document.getElementById('macVer').textContent = '0.2.0 内测版 · 在线热更新 #' + rel.version;
+    })
+    .catch(() => {});
+}
 </script>
 </body>
 </html>
