@@ -66,6 +66,13 @@ jobs:
           else
             download 910608655 x86_64 d2e930c2bb59feb9e63941b790a9a32774ee8fb67500f20a0f2b59a9aece8b70
           fi
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Cache local speech components
+        run: |
+          python -m pip download --only-binary=:all: --no-deps sherpa-onnx==2.0.4 sherpa-onnx-core==2.0.4 -d wheels
+          curl -fsSL --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2 -o wheels/asr.tar.bz2
       - name: Validate CPU or MPS inference, offline install and rollback
         run: |
           记学.app/Contents/Resources/python/bin/python3.11 -B -u ci_online.py "$PWD/记学.app/Contents/Resources"

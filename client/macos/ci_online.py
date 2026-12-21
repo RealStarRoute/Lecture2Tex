@@ -72,12 +72,17 @@ def test_install(root, tmp):
     for name in ("common", platform.machine()):
         with zipfile.ZipFile(name + ".zip") as z:
             z.extractall(cache)
+    import hashlib
+    for file in Path("wheels").iterdir():
+        sha = hashlib.sha256(file.read_bytes()).hexdigest()
+        shutil.copyfile(file,cache/(sha+".part"))
     for group in online.GROUPS["generate"]:
         for asset in spec[group].values():
             assert asset["url"].startswith("/jixue-assets/v1/")
     with patch.object(requests.Session, "get",
                       side_effect=AssertionError("不应访问公网")):
         env = online.ensure("generate", print, None)
+        assert env["JIXUE_SENSE_DIR"]
         engine = Path(env["JIXUE_ENGINE"])
         for src in online._overrides():
             assert (engine / src.relative_to(root.resolve() / "steps/mac_overlay")).read_bytes() == src.read_bytes()
