@@ -775,8 +775,10 @@ def compile_summary_pdf(
     target_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = target_dir / (tex_abs.stem + ".pdf")
 
-    if not TEX_TO_PDF_SCRIPT.is_file():
-        on_log(f"未找到编译脚本 {TEX_TO_PDF_SCRIPT}，跳过 PDF 生成")
+    from . import ondemand
+    script = ondemand.prepare_tex_script(TEX_TO_PDF_SCRIPT, on_log)
+    if not script.is_file():
+        on_log(f"未找到编译脚本 {script}，跳过 PDF 生成")
         return None
 
     env = dict(os.environ)
@@ -788,8 +790,6 @@ def compile_summary_pdf(
             parts.insert(0, b)
     env["PATH"] = os.pathsep.join(parts)
 
-    from . import ondemand
-    ondemand.ensure("tex", on_log)
     local_tectonic = _find_tectonic()
     use_wsl = (os.name == "nt" and not local_tectonic and bool(shutil.which("wsl.exe")))
     if not local_tectonic and not use_wsl:
@@ -799,7 +799,7 @@ def compile_summary_pdf(
     if use_wsl:
         from . import pipeline as pipelinemod
         prefix = pipelinemod._wsl_prefix(REPO_ROOT)
-        w_script = pipelinemod._wsl_path(TEX_TO_PDF_SCRIPT, prefix)
+        w_script = pipelinemod._wsl_path(script, prefix)
         w_tex = pipelinemod._wsl_path(tex_abs, prefix)
         w_out = pipelinemod._wsl_path(target_dir, prefix)
         cmd = [
@@ -810,7 +810,7 @@ def compile_summary_pdf(
             f'"$PY" "{w_script}" "{w_tex}" --outdir "{w_out}"',
         ]
     else:
-        cmd = [sys.executable, str(TEX_TO_PDF_SCRIPT), str(tex_abs), "--outdir", str(target_dir)]
+        cmd = [sys.executable, str(script), str(tex_abs), "--outdir", str(target_dir)]
         if local_tectonic:
             env["TECTONIC"] = local_tectonic
 

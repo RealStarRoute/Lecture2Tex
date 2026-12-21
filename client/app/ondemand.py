@@ -309,6 +309,20 @@ def _optional_board_cpu(specs, log, cancel):
         log(f"CPU 板书加速组件暂不可用，沿用原模型：{exc}")
 
 
+def prepare_tex_script(script: Path, log=lambda s: None) -> Path:
+    """Mac 轻量版从完整的制稿脚本目录编译，其他版本沿用随包的脚本。"""
+    env = ensure("tex", log)
+    if not mac_enabled():
+        return script
+    steps = Path(env["JIXUE_ENGINE"]) / "steps"
+    compiler = steps / "07_tex_to_pdf/tex_to_pdf.py"
+    required = (compiler, compiler.with_name("pdf_check.py"),
+                steps / "06_json_to_tex/table_safety.py", steps / "06_json_to_tex/figure_numbering.py")
+    if not all(path.is_file() for path in required):
+        raise RuntimeError("记学排版脚本不完整，请联网重启以获取更新。")
+    return compiler
+
+
 def ensure(name, log=lambda s: None, cancel=None):
     if mac_enabled():
         from macos import online

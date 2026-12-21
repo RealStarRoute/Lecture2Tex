@@ -13,3 +13,44 @@
 计划任务 Jixue-Publish-Main 使用当前用户权限。%LOCALAPPDATA%\JixuePublisher 内的 release.log 记录阶段，published.json 记录已验证的版本和摘要。发布器独立安装，修改其代码须审查后重新安装。管理员令牌由 Hub 本机读取。仅允许可信人员合并到 main，并保护工作流文件。
 
 离线期间跳过被后续提交取代的版本。失败保留旧版并在之后轮询重试。若上传已成功而回读失败，云端可能已经生效，下次核对同版本摘要后继续。制品过期后重新运行打包任务。需要暂停发布时禁用计划任务，修复后启用。回退代码使用 git revert 并推送新提交，禁止降级覆盖。
+
+## Mac 自动签发
+
+同一次 main 推送通过 CI 后，Windows 继续读取原有 student-提交哈希，Mac 读取单独的 student-mac-提交哈希。发布机核对提交、运行编号、制品摘要与固定的 20008 底包，在本机合成更新、签名、验签。GitHub 不保管私钥。两端各自轮询、回读和重试。Mac 资源发生变化才会递增版本。
+
+### 首次接入
+
+1. 原发布者和持有人核对 client/macos/teammate_pub.pem 公钥指纹。用 OpenSSL 导出 DER 后计算 SHA-256，应为 de138dd724dca6f3796c5ebf550f84718366998166f7f17e8448bc30fcd5dbd1。
+2. 入口机保留按摘要命名的 20008 包。SSH 用户需可直接读写 Mac 目录，远端有 Python 3。学生 HTTPS 入口 /jixue-assets/v1/mac/ 需能读取摘要文件、latest.json 和 team.json。两份 JSON 禁止长期缓存。部署目录取入口机真实路径。给新发布人单独配置目录权限，无需转交旧私钥。
+3. 原发布机安装下方任务，首次使用原密钥。也可由原发布者离线签发已审核的 20010，先上传按 SHA-256 命名的包并回读，再写入 team.json，最后原子替换 latest.json。清单需签入 team_key、base、commit 和 run。核对两份文件相同并通过原公钥验签。
+4. 原发布机可继续自动签发。也可以停用其任务，改在有新密钥和入口机权限的发布机上安装。常驻一台即可。可信成员推送 main 会触发两端构建，请限制 main 和工作流写入权限。
+
+旧版 0.2.0 每次都由只读应用包用原公钥验证 latest.json。保持这份清单为原签名的 20010。首次重启先独立确认 20010，之后重启由它使用原公钥或已授权的新公钥验证 team.json。两级独立记录试用、成功和失败状态。旧版若在试用 20010 时异常退出会拒绝同版本重试，需要原发布者提供更高版本的恢复入口或重新分发已验证的应用。撤销授权同样需要原密钥签发更高版本的入口，团队更新不能更换信任来源。不要删除 20008、20010 或仍在使用的更新文件。
+
+### 发布机安装
+
+从审核过的提交运行一次。要求 Python 3.10+、requests、OpenSSL、Git 已登录且能读取本仓库 Actions、已确认 SSH 主机密钥。私钥留在仓库外，访问权限限发布账号，定时签名需可非交互使用。安装器会先只读检查密钥、GitHub、校内 HTTPS 和 SSH 目录。修改发布器代码后须复核并重装。
+
+Windows 用 PowerShell 运行
+
+~~~powershell
+./deploy/install_mac_publisher.ps1 -MacKey $keyPath -MacSsh $sshAlias -MacDir $macDirectory
+~~~
+
+任务名为 Jixue-Publish-Mac-Main，使用当前登录账号，工作目录为 %LOCALAPPDATA%\JixueMacPublisher。与 Windows 热更新任务分开。
+
+WSL 或 Linux 启动用户级 systemd 后运行
+
+~~~bash
+bash deploy/install_mac_publisher.sh "$ssh_alias" "$mac_directory" --key "$key_path"
+~~~
+
+本项目 WSL 先执行 source ~/ChallengeCup/env.sh。省略 --key 使用本机新密钥。定时器为 jixue-mac-publisher.timer，工作目录为 ~/.local/share/jixue-mac-publisher。发布机、WSL 和网络需保持可用。
+
+每五分钟检查一次。release.log 记录阶段，published.json 只记录回读通过的版本。签名前和切换前会复核当前 main，目录加锁后核对旧清单。若中断在 team.json 初始化与 latest.json 切换之间，先核对原签名和已上传的 20010，使用相同的签发清单完成切换。正常更新失败后自动重试，回退代码用 git revert 推送更高版本。需要暂停时停用相应定时任务。
+
+只读预览可在仓库根目录执行下列命令，输出目录必须尚不存在。它只读取当前 main 的成功制品和校内已签名资源，不使用私钥或 SSH。
+
+~~~bash
+python -m deploy.mac_publisher --preview /path/to/new-preview
+~~~

@@ -750,6 +750,25 @@ class DesktopActions:
 
 def main(argv: list[str] | None = None) -> int:
     mac = sys.platform == "darwin"
+    if mac and __name__ == "launch_client" and "mac_update" in sys.modules and REPO.name.isdecimal():
+        # 旧 .app 固定从自身加载 mac_update。必须在导入桌面模块前选择团队签发的完整版本。
+        import runpy
+        bundled = Path(sys.modules["mac_update"].__file__).resolve().parents[2]
+        try:
+            updater = runpy.run_path(str(CLIENT / "macos/mac_update.py"))
+            selected = updater["select_team"](REPO, bundled, sys.stderr)
+        except Exception as exc:
+            print("沿用入口版本", type(exc).__name__, file=sys.stderr)
+            selected = REPO
+        if selected != REPO:
+            sys.path.insert(0, str(selected / "client"))
+            try:
+                launch = runpy.run_path(str(selected / "client/launch_client.py"))["main"]
+            except (OSError, SyntaxError, ImportError, KeyError) as exc:
+                sys.path.pop(0)
+                print("团队版启动文件不可用，沿用入口版本", type(exc).__name__, file=sys.stderr)
+            else:
+                return launch(argv)
     if mac:
         from macos import desktop
         runtime = desktop.configure(REPO)

@@ -24,7 +24,8 @@ from .fetch_asset import fetch
 ROOT = Path(__file__).resolve().parents[2]
 GROUPS = {
     "media": ("media",),
-    "tex": ("tex",),
+    # 重排与制稿共用编译器及其 06 辅助模块。engine 仅从内置脚本解包。
+    "tex": ("tex", "engine"),
     "asr": ("media", "engine", "core"),
     "audio": ("media", "tex", "engine", "core"),
     "generate": ("media", "tex", "engine", "core", "vision"),
@@ -135,9 +136,12 @@ def _engine(dest, spec, package, cancel):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
     for module in _overrides():
-        target = dest / module.relative_to(ROOT / "steps/mac_overlay")
-        if target.is_symlink() or (not target.is_file() and target != dest / "steps/02_asr/mac_sense.py"):
+        rel = module.relative_to(ROOT / "steps/mac_overlay")
+        target = dest / rel
+        new_module = rel.parts[0] == "steps" and rel.suffix == ".py"
+        if module.is_symlink() or target.is_symlink() or (not target.is_file() and not new_module):
             raise RuntimeError("引擎补丁与原始脚本不匹配")
+        target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(module, target)
     for name in ("models", "mobileclip2_b.ts", "yoloe-26s-seg.pt"):
         (dest / name).symlink_to(Path("..") / "vision" / name)
@@ -243,7 +247,9 @@ def _install(group, dest, cache, spec, log, cancel):
 
 
 def _overrides():
-    return sorted((ROOT / "steps/mac_overlay").rglob("*.py"))
+    # 提示词和词表变化也要生成新引擎目录，避免回滚时读取新版资源。
+    return sorted(p for p in (ROOT / "steps/mac_overlay").rglob("*")
+                  if p.is_file() and p.suffix in {".py", ".txt", ".json"})
 
 
 def _engine_name():

@@ -17,7 +17,10 @@ PREFIX = "/jixue-assets/v1/mac/"
 def pack(path, files):
     with zipfile.ZipFile(path, "w") as z:
         for name, data in sorted(files.items()):
-            z.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
+            info = zipfile.ZipInfo(name)
+            # 固定为已发布脚本包的 ZIP 元数据，跨平台重打包不会改变组件缓存键。
+            info.create_system = 0
+            z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
 
 
 def source(rel):
@@ -51,7 +54,8 @@ def build(base, dest, version, key, openssl):
                     raise ValueError("组件必须由入口机托管")
     for rel in ("steps/figure_schema.py", "steps/config_center.py",
                 "client/launch_client.py", "client/server.py", "client/app/ondemand.py",
-                "client/app/pipeline.py", "client/app/transcribe.py", "client/macos/desktop.py",
+                "client/app/pipeline.py", "client/app/summary_pdf.py", "client/app/transcribe.py",
+                "client/web/js/hub.js", "client/web/styles.css", "client/macos/desktop.py",
                 "client/macos/mac_update.py", "client/macos/main.py", "client/macos/update.pem",
                 "client/macos/teammate_pub.pem",
                 "client/macos/portal.js", "client/macos/online.py", "client/macos/fetch_asset.py"):
@@ -67,6 +71,15 @@ def build(base, dest, version, key, openssl):
         dest_file.write_bytes(source(rel))
     with zipfile.ZipFile(resources/"scripts.zip") as z:
         scripts = {name:z.read(name) for name in shared["scripts"]}
+    # 导出使用与制稿相同的脚本目录。缺少动态导入的模块时禁止发布。
+    for rel in ("steps/06_json_to_tex/table_safety.py", "steps/06_json_to_tex/figure_numbering.py",
+                "steps/07_tex_to_pdf/tex_to_pdf.py", "steps/07_tex_to_pdf/pdf_check.py"):
+        if rel in shared["local"]:
+            content, expected = (r/rel).read_bytes(), shared["local"][rel]
+        else:
+            content, expected = scripts.get(rel), shared["scripts"].get(rel)
+        if not content or sha256(content).hexdigest() != expected:
+            raise ValueError(f"底包排版脚本缺失或校验失败：{rel}")
     detect = "steps/01_wholeboard_capture/detect_board.py"
     scripts[detect] = source(detect)
     shared["scripts"] = {k:sha256(v).hexdigest() for k,v in scripts.items()}

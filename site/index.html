@@ -828,6 +828,16 @@ if (IS_CAMPUS_HOST) {
 
   fetch('/jixue-assets/v1/mac/latest.json', { cache: 'no-store' })
     .then(r => r.ok ? r.json() : null)
+    .then(async entry => {
+      if (!entry?.team_key) return entry;
+      try {
+        const r = await fetch('/jixue-assets/v1/mac/team.json', { cache: 'no-store' });
+        const team = r.ok ? await r.json() : null;
+        if (team?.team_key === entry.team_key && Number.isSafeInteger(team.version)
+            && team.version > entry.version) return team;
+      } catch {}
+      return entry;
+    })
     .then(rel => {
       if (!rel || !rel.version) return;
       macBadge = 'macOS 0.2.0 (补丁 ' + rel.version + ')';

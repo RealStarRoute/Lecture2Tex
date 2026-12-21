@@ -29,6 +29,13 @@ def _read(url, cert, limit):
             return bytes(buf)
 
 
+def fingerprint(public):
+    lines = Path(public).read_bytes().strip().splitlines()
+    if lines[0] != b"-----BEGIN PUBLIC KEY-----" or lines[-1] != b"-----END PUBLIC KEY-----":
+        raise ValueError("无效的更新公钥")
+    return hashlib.sha256(base64.b64decode(b"".join(lines[1:-1]), validate=True)).hexdigest()
+
+
 def _trusted_keys(key):
     """支持单公钥或双公钥（根公钥 update.pem + 协作者公钥 teammate_pub.pem）验签。"""
     if isinstance(key, (list, tuple, set)):
@@ -117,7 +124,7 @@ def save(home, state):
     temp.replace(home/"state.json")
 
 
-def select(root, home, origin, log):
+def select(root, home, origin, log, *, bridge=None):
     import fcntl
     global _lock
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -125,7 +132,11 @@ def select(root, home, origin, log):
     fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     key = root/"client/macos/update.pem"
     cert = root/"client/app/l2t-edge.pem"
-    bundled = int((root/"mac_version").read_text())
+    if bridge is not None:
+        key = (key, root/"client/macos/teammate_pub.pem")
+        bundled = bridge
+    else:
+        bundled = int((root/"mac_version").read_text())
     state = json.loads((home/"state.json").read_bytes()) if (home/"state.json").exists() else {}
     if "trial" in state:
         state["failed"] = state.pop("trial")
@@ -141,8 +152,11 @@ def select(root, home, origin, log):
             print("上次更新不可用", type(e).__name__, file=log)
     try:
         base = origin + PREFIX
-        raw = _read(base+"latest.json", cert, 8192)
-        version = check(raw, key)["version"]
+        raw = _read(base + ("team.json" if bridge is not None else "latest.json"), cert, 8192)
+        msg = check(raw, key)
+        if bridge is not None and msg.get("team_key") != fingerprint(key[1]):
+            raise ValueError("团队更新授权不匹配")
+        version = msg["version"]
         if version > max(active, state.get("failed", 0)):
             candidate = stage(raw, home, key, base, cert)
             state["trial"] = version
@@ -151,6 +165,20 @@ def select(root, home, origin, log):
     except Exception as e:
         print("保留当前版本", type(e).__name__, file=log)
     return current
+
+
+def select_team(root, bundled, log):
+    """旧 .app 只接受原签名。先让入口版独立启动成功，再检查双公钥通道。"""
+    state = json.loads((root.parent/"state.json").read_bytes())
+    if state.get("good") != int(root.name):
+        return root
+    anchor = check((root/"manifest").read_bytes(), (bundled/"client/macos/update.pem",))
+    if (anchor["version"] != int(root.name)
+            or anchor.get("team_key") != fingerprint(root/"client/macos/teammate_pub.pem")
+            or fingerprint(root/"client/macos/update.pem") != fingerprint(bundled/"client/macos/update.pem")):
+        raise ValueError("团队入口与已授权版本不匹配")
+    origin = (bundled/"mac_origin").read_text().strip()
+    return select(root, root.parent/"team", origin, log, bridge=anchor["version"])
 
 
 def confirm(root):

@@ -322,7 +322,7 @@ def build_tex_compile_cmd(
     script: Path, tex_path: Path, out_dir: Path, repo_root: Path,
 ) -> tuple[list[str] | None, dict[str, str], str]:
     """构造本地 TeX→PDF 编译命令：Windows 仅使用原生 Python + tectonic.exe。"""
-    ondemand.ensure("tex")
+    script = ondemand.prepare_tex_script(script)
     env = _native_tools_env(repo_root)
     if os.name == "nt":
         native_py = native_windows_python()

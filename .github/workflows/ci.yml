@@ -42,6 +42,11 @@ jobs:
           python -m unittest discover -s steps/07_tex_to_pdf/tests -p 'test_*.py' -t steps/07_tex_to_pdf/tests
           cd client && python -m unittest tests.test_auth tests.test_integration tests.test_pku_integration tests.test_ondemand tests.test_queue tests.test_reader tests.test_readonly tests.test_review tests.test_routes_sse tests.test_study_tools tests.test_usage tests.test_vault
 
+      - name: 验证 Mac 导出、更新包、签名和原子发布
+        run: |
+          python -m unittest client.tests.test_macos_pdf_export client.tests.test_mac_update_multikey
+          python -m unittest deploy.test_mac_package deploy.test_mac_publisher deploy.test_mac_store
+
       - name: Run step 01 & 04 unit tests
         run: |
           python -m unittest discover -s steps/01_wholeboard_capture -p 'test_*.py' -t steps/01_wholeboard_capture
@@ -71,6 +76,29 @@ jobs:
         with:
           name: student-${{ github.sha }}
           path: dist/release/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  mac-student-package:
+    needs: unit-tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: 构建 Mac 学生端更新输入
+        run: python -m deploy.mac_package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: student-mac-${{ github.sha }}
+          path: dist/mac-release/
           if-no-files-found: error
           overwrite: true
           retention-days: 30
