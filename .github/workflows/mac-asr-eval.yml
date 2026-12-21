@@ -78,10 +78,11 @@ jobs:
           sys.path.insert(0,'steps/02_asr')
           import asr_api,filetrans
           flag=sys.argv[1]
-          os.environ["JIXUE_MAC_AUDIO_STREAM"]=flag
+          os.environ["JIXUE_MAC_AUDIO_STREAM"]="1"
+          os.environ["JIXUE_SENSE_DUAL"]=flag
           t=time.monotonic()
           with patch.object(filetrans,'recognize',side_effect=AssertionError("unexpected Filetrans")) as cloud:
-              with patch.object(asr_api,"decode_audio_16k",side_effect=AssertionError("stream fallback")) if flag=="1" else contextlib.nullcontext():
+              with patch.object(asr_api,"decode_audio_16k",side_effect=AssertionError("stream fallback")):
                   result=asr_api.transcribe_file(Path("full.wav"),json_out=Path("full.json"),srt_out=Path("full.srt"))
               assert not cloud.called
           elapsed=time.monotonic()-t
@@ -100,10 +101,12 @@ jobs:
               for _ in range(21):
                   assert scan("1")==ref
               return len(ref)*22
-          with ThreadPoolExecutor(2) as pool:
-              task = pool.submit(decode)
-              b = measure("1")
-              assert task.result()==6710
-          assert b["digest"]=="d763cf92da35f27701f38b9ac2468ba53eb3089fc88bd2f23cf2c7b730c2d283"
-          assert b["peak"] < 1100
+          print("CPUS",os.cpu_count(),flush=True)
+          for flag in ("0", "1"):
+              with ThreadPoolExecutor(2) as pool:
+                  task = pool.submit(decode)
+                  b = measure(flag)
+                  assert task.result()==6710
+              assert b["digest"]=="d763cf92da35f27701f38b9ac2468ba53eb3089fc88bd2f23cf2c7b730c2d283"
+              assert b["peak"] < (1100 if flag=="0" else 1700)
           PY

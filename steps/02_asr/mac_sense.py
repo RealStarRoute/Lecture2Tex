@@ -228,24 +228,53 @@ def recognize(audio, folder, seconds=480):
     return _recognize(chunks, folder, seconds, len(audio))[0]
 
 
-def _recognize(chunks, folder, seconds, total=None):
+def _decoded(chunks, folder, workers, threads):
+    """每个线程独占模型。保留输入顺序，最多预读两个窗口，不装载整课。"""
     import sherpa_onnx
+    import threading
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    local = threading.local()
+
+    def one(item):
+        a, b, chunk = item
+        if not hasattr(local, "model"):
+            local.model = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(folder / "model.int8.onnx"), tokens=str(folder / "tokens.txt"),
+                language="zh", num_threads=threads, use_itn=True)
+        st = local.model.create_stream()
+        st.accept_waveform(SR, chunk)
+        local.model.decode_stream(st)
+        parts = [p for p in sentences(st.result, a / SR, b / SR) if usable_text(p[2])]
+        return a, b, chunk, parts
+
+    if workers == 1:
+        yield from map(one, chunks)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque()
+        for item in chunks:
+            pending.append(pool.submit(one, item))
+            if len(pending) >= workers + 1:
+                yield pending.popleft().result()
+        for task in pending:
+            yield task.result()
+
+
+def _recognize(chunks, folder, seconds, total=None):
+    import os
     folder = Path(folder)
     t0 = time.monotonic()
-    rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=str(folder / "model.int8.onnx"), tokens=str(folder / "tokens.txt"),
-        language="zh", num_threads=4 if platform.machine() == "arm64" else 3, use_itn=True)
+    workers = 2 if os.environ.get("JIXUE_SENSE_DUAL") == "1" else 1
+    threads = 2 if workers == 2 else (4 if platform.machine() == "arm64" else 3)
     rows = []
     missed = 0
     b = 0
     # 模型初始化与首块解码包含冷启动，不能把这段时间乘以全讲的窗口数。
     first_done = None
     first_end = 0
-    for idx, (a, b, chunk) in enumerate(chunks):
-        st = rec.create_stream()
-        st.accept_waveform(SR, chunk)
-        rec.decode_stream(st)
-        parts = [p for p in sentences(st.result, a / SR, b / SR) if usable_text(p[2])]
+    for idx, (a, b, chunk, parts) in enumerate(_decoded(chunks, folder, workers, threads)):
         if not parts and np.mean(chunk ** 2) > 1e-5:
             missed += b-a
         rows.extend(parts)
