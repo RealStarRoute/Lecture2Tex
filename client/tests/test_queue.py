@@ -27,6 +27,30 @@ import server  # noqa: E402
 import worker  # noqa: E402
 
 
+class StudentPublishTest(unittest.TestCase):
+    def test_student_publication_includes_tex_and_retries(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "pku_meta.json").write_text('{"pku_course_id":"course"}', "utf8")
+            ex = mock.Mock()
+            settings = dict(enabled=True, student=True, auto_publish=True)
+            result = dict(total_lectures=1, existing_lectures=1, uploaded_lectures=0,
+                          failed_tex=0, uploaded_tex=1, conflicting_lectures=0, candidate_lectures=0)
+            with mock.patch.dict(os.environ, {"L2T_GENERATED_HUB_URL":""}), \
+                    mock.patch.object(worker.cfgmod, "load", return_value={}), \
+                    mock.patch.object(worker.pku_sync, "load_course_record", return_value={}), \
+                    mock.patch.object(cloud_sync, "cloud_settings", return_value=settings), \
+                    mock.patch.object(worker.time, "sleep"), \
+                    mock.patch.object(cloud_sync, "publish_course",
+                        side_effect=[dict(result, failed_tex=1),result]) as publish:
+                worker._maybe_auto_publish_cloud(work, {"course":"course"}, ex)
+            self.assertEqual(publish.call_count, 2)
+            for call in publish.call_args_list:
+                self.assertTrue(call.kwargs["include_tex"])
+                self.assertEqual(call.kwargs["generated_lecture_dir"], work)
+            self.assertIn("补传 TeX 1", ex.log.call_args.args[0])
+
+
 class QueueStoreTest(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()

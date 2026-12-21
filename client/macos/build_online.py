@@ -55,7 +55,7 @@ def build(base, dest, version, key, openssl):
                 "client/macos/mac_update.py", "client/macos/main.py", "client/macos/update.pem",
                 "client/macos/portal.js", "client/macos/online.py", "client/macos/fetch_asset.py"):
         (r/rel).write_bytes(source(rel))
-    for rel in ("client/macos/sense_assets.json", "client/app/routes/pku_routes.py", "client/web/js/workspace.js", "client/app/store.py", "client/worker.py"):
+    for rel in ("client/app/cloud_sync.py", "client/macos/sense_assets.json", "client/app/routes/pku_routes.py", "client/web/js/workspace.js", "client/app/store.py", "client/worker.py"):
         (r/rel).write_bytes(source(rel))
     # 覆盖层独立签入更新包，原始组件索引保持不变，避免重下运行库、模型和字体。
     for rel in ("run_pipeline.py", "steps/01_wholeboard_capture/scanner.py", "steps/01_wholeboard_capture/render.py", "steps/02_asr/asr_api.py", "steps/02_asr/mac_sense.py", "steps/02_asr/filetrans.py",

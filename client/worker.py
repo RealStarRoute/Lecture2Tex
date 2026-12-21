@@ -78,7 +78,7 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
         raw_name = str(rec.get("raw_name") or "")
         term = str(rec.get("term") or "")
 
-    def _run():
+    def _run(retry=True):
         try:
             res = cloud_sync.publish_course(
                 cfg,
@@ -87,10 +87,18 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
                 local_course=local_course,
                 raw_name=raw_name,
                 term=term,
-                generated_lecture_dir=None if cs["student"] else work,
+                generated_lecture_dir=work,
+                include_tex=cs["student"],
                 service_publish=service_publish,
             )
             if cs["student"]:
+                if not res.get("total_lectures"):
+                    raise RuntimeError("本讲未绑定实录或找不到可发布的 PDF")
+                if res.get("failed_tex"):
+                    raise RuntimeError("讲义源码上传失败")
+                if res.get("candidate_lectures") or res.get("conflicting_lectures"):
+                    ex.log("本讲存在其他云端版本，未覆盖", "warn")
+                    return
                 ex.log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲，"
                        f"补传 TeX {res.get('uploaded_tex', 0)} 份，待重试 {res.get('failed_tex', 0)} 份，"
                        f"候选版本 {res.get('candidate_lectures', 0)} 讲，版本冲突未发布 {res.get('conflicting_lectures', 0)} 讲")
@@ -101,6 +109,11 @@ def _maybe_auto_publish_cloud(work: Path, params: dict, ex) -> None:
             else:
                 ex.log("本讲讲义已自动发布")
         except Exception as exc:
+            if cs["student"] and retry:
+                ex.log("云端同步未完成，自动重试一次", "warn")
+                time.sleep(2)
+                return _run(False)
+            ex.log(f"本地 PDF 已保留，自动发布未完成（{type(exc).__name__}），下次同步重试", "warn")
             print(f"[cloud_sync] 自动发布失败（{local_course}）：{exc}", flush=True)
 
     ex.log(f"正在检查本讲是否需要自动发布：{local_course}")

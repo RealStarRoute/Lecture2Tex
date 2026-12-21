@@ -815,7 +815,7 @@ def schedule_course_archive(cfg: dict, record: dict) -> None:
         try:
             publish_course(cfg, pku_course_id=cid, clean_name=record.get("clean_name") or cid,
                            local_course=record.get("local_course") or "",
-                           term=record.get("term") or "")
+                           term=record.get("term") or "", include_tex=True)
         except (ValueError, RuntimeError, OSError) as exc:
             print(f"[cloud_sync] {cid} 归档未完成：{exc}", flush=True)
         finally:
@@ -994,7 +994,7 @@ def publish_course(
         else:
             entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
         sources = (_publish_sources(lecs, bindings, entry, contribution_url, s["timeout"])
-                   if s["student"] and include_tex and generated_lecture_dir is None else (0, 0))
+                   if s["student"] and include_tex else (0, 0))
         if rejected:
             raise RuntimeError(f"{rejected} 份讲义未通过云端质量检查，请重新生成。其他讲义已处理。")
         return {

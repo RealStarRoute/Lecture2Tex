@@ -71,6 +71,18 @@ _ERR_LINE = re.compile(r"^error: .*?\.tex:(\d+):|^l\.(\d+)")
 _STRUCT_LINE = re.compile(r"^\s*\\(begin|end)\{[^}]*\}\s*(\[[^\]]*\])?\s*$")
 
 
+def _wrap_formula_lists(src):
+    """定宽表格中的化学式列表只在项目间允许断行，保留上下标和原始顺序。"""
+    def table(m):
+        def split(cell):
+            parts = re.split(r",\s*\\,\s*", cell[1])
+            if len(parts) < 3 or not all(re.fullmatch(r"[A-Za-z0-9_+^{}()-]+", x) for x in parts):
+                return cell[0]
+            return r"\(\mathrm{" + r",}\)\allowbreak\(\mathrm{\, ".join(parts) + r"}\)"
+        return re.sub(r"\\\(\\mathrm\{([^&\n]+?)\}\\\)", split, m[0])
+    return re.sub(r"\\begin\{tabular\}[^\n]*?p\{[^\n]*?\n.*?\\end\{tabular\}", table, src, flags=re.S)
+
+
 def _preserve_line(line):
     """仅在临时排版副本保留无法排版的短正文，拒绝吞掉结构、外部资源或整段。"""
     if (not line.strip() or len(line) > 180 or "%" in line or "^^" in line
@@ -441,7 +453,7 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             except OSError:
                 pass
     orig_src = tex.read_text(encoding="utf-8")
-    src = orig_src
+    src = _wrap_formula_lists(orig_src) if not in_place else orig_src
     # Repair repeated plain-table column mismatches without deleting any cells.
     import importlib.util
     helper = Path(__file__).resolve().parents[1] / "06_json_to_tex" / "table_safety.py"

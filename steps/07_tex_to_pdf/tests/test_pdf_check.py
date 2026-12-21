@@ -14,6 +14,34 @@ import pdf_check as PC  # noqa: E402
 
 
 class PdfCheckTest(unittest.TestCase):
+    def test_dense_chemistry_table_wraps_only_between_formulas(self):
+        from tex_to_pdf import _wrap_formula_lists
+        cell = r"\(\mathrm{H^{+},\, Li^{+},\, Sn^{4+}}\)"
+        table = "\\begin{tabular}{p{6cm}}\n" + cell + "\n\\end{tabular}"
+        out = _wrap_formula_lists(table)
+        self.assertEqual(out.count(r"\allowbreak"), 2)
+        self.assertEqual(out.replace(r"}\)\allowbreak\(\mathrm{", ""), table)
+        self.assertEqual(_wrap_formula_lists(out), out)
+        self.assertEqual(_wrap_formula_lists(cell), cell)
+
+    def test_styled_figure_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tex = root / "build/_styled_full-red_x.tex"
+            tex.parent.mkdir()
+            pic = root / "pictures/test.png"
+            pic.parent.mkdir()
+            fig = r"\includegraphics{pictures/test.png}"
+            src = r"\graphicspath{{../}{./}}" + "\n" + fig
+            with mock.patch.object(PC, "_extract_pdf_pages", return_value=[]):
+                tex.write_text(src, "utf8")
+                check = lambda: PC.check_compiled_pdf(tex, root/"out.pdf")["missing_figures"]
+                self.assertEqual(check(), ["pictures/test.png"])
+                pic.touch()
+                self.assertEqual(check(), [])
+                tex.write_text(fig, "utf8")
+                self.assertEqual(check(), ["pictures/test.png"])
+
     def test_reader_accepts_packaged_module_or_legacy_name(self):
         with tempfile.TemporaryDirectory() as td:
             pdf = pathlib.Path(td)/"course.pdf"

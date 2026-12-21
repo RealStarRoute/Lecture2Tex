@@ -144,10 +144,15 @@ def check_compiled_pdf(
     missing_figures: list[str] = []
     seen_imgs: set[str] = set()
     duplicate_figures: list[str] = []
+    # 个性化排版的临时文件位于 build，TeX 按 graphicspath 从讲次目录加载插图。
+    styled = (tex_dir.name == "build" and tex_path.name.startswith("_styled_")
+              and r"\graphicspath{{../}{./}}" in tex_text)
     for img in incs:
         if img in seen_imgs and img not in duplicate_figures:
             duplicate_figures.append(img)
         seen_imgs.add(img)
+        if styled and (tex_dir.parent / img).is_file():
+            continue
         cand = tex_dir / img
         if not cand.is_file() and not (tex_dir / "pictures" / img).is_file():
             missing_figures.append(img)
