@@ -53,6 +53,7 @@ def build(base, dest, version, key, openssl):
                 "client/launch_client.py", "client/server.py", "client/app/ondemand.py",
                 "client/app/pipeline.py", "client/app/transcribe.py", "client/macos/desktop.py",
                 "client/macos/mac_update.py", "client/macos/main.py", "client/macos/update.pem",
+                "client/macos/teammate_pub.pem",
                 "client/macos/portal.js", "client/macos/online.py", "client/macos/fetch_asset.py"):
         (r/rel).write_bytes(source(rel))
     for rel in ("client/app/cloud_sync.py", "client/macos/sense_assets.json", "client/app/routes/pku_routes.py", "client/web/js/workspace.js", "client/app/store.py", "client/worker.py"):

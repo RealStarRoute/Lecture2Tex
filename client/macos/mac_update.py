@@ -29,15 +29,45 @@ def _read(url, cert, limit):
             return bytes(buf)
 
 
+def _trusted_keys(key):
+    """支持单公钥或双公钥（根公钥 update.pem + 协作者公钥 teammate_pub.pem）验签。"""
+    if isinstance(key, (list, tuple, set)):
+        paths = [Path(k) for k in key]
+    else:
+        p = Path(key)
+        paths = [p]
+        if p.name == "update.pem":
+            sib = p.with_name("teammate_pub.pem")
+            if sib.is_file():
+                paths.append(sib)
+    out = [p for p in paths if p.is_file()]
+    if not out:
+        raise FileNotFoundError(f"找不到更新验签公钥：{key}")
+    return out
+
+
 def check(raw, key):
     msg = json.loads(raw)
     sig = base64.b64decode(msg.pop("signature"), validate=True)
     payload = json.dumps(msg, sort_keys=True).encode()
+    keys = _trusted_keys(key)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"sig"
         path.write_bytes(sig)
-        subprocess.run([OPENSSL, "dgst", "-sha256", "-verify", str(key), "-signature", str(path)],
-                       input=payload, check=True, capture_output=True, timeout=5)
+        verified = False
+        last_err = None
+        for pub in keys:
+            try:
+                subprocess.run(
+                    [OPENSSL, "dgst", "-sha256", "-verify", str(pub), "-signature", str(path)],
+                    input=payload, check=True, capture_output=True, timeout=5,
+                )
+                verified = True
+                break
+            except subprocess.CalledProcessError as exc:
+                last_err = exc
+        if not verified:
+            raise last_err or ValueError("更新签名校验失败")
     if (msg["channel"] != "mac-1" or type(msg["version"]) is not int
             or not re.fullmatch("[a-f0-9]{64}", msg["sha256"])
             or not 0 < msg["size"] <= 32 << 20):
