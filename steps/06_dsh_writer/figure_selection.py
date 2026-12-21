@@ -135,6 +135,8 @@ def collect_candidate_figures(
                 "caption": str(b.get("text") or extra.get("caption") or "").strip(),
                 "timestamp": b.get("t"),
             }
+            # 兼容旧 OCR 缓存中误按 JSON 控制字符解码的数学符号。
+            rec["caption"] = rec["caption"].replace("$\theta$", r"$\theta$")
             for fkey in FIGURE_PASSTHROUGH_FIELDS:
                 val = b.get(fkey)
                 if val is None and fkey in extra:
@@ -300,6 +302,35 @@ def strip_disallowed_board_embeds(tex: str) -> tuple[str, int]:
     return out, removed
 
 
+def preserve_graph_evidence(fig, lecture_dir):
+    """跳点的实心标记和虚线容易被矢量化抹掉，只在有原始截图时改用原图。"""
+    caption = fig.get("text") or ""
+    if not caption.startswith("板书"):
+        return
+    # 开球的边缘、去心标记和相交的细线与正文笔画很像。未经复核的圈内
+    # 字母不能用来断言集合间的包含关系，原图和时间戳仍可回看。
+    sketch = re.search("手绘|示意图",caption)
+    geometry = sketch and re.search("开球|闭球|邻域|集合|大圈|小圈|圆盘|边界",caption)
+    if geometry and re.search("大圈|小圈|带圈数字",caption):
+        fig["text"] = "板书：圈示区域与标记"
+    elif sketch and "开球" in caption and "半径" in caption:
+        fig["text"] = "板书：开球的中心与半径示意"
+    elif sketch and "数轴" in caption and "标有" in caption:
+        fig["text"] = "板书：数轴上的点与区间"
+    if geometry or re.search("空心|实心|跳跃|间断点|开闭端点|数轴", caption):
+        image = fig.get("image") or ""
+        if re.fullmatch(r"pictures/fig_\d+\.png", image) and (lecture_dir / image).is_file():
+            for key in ("image_vec", "image_clean", "image_redraw", "tikz"):
+                fig.pop(key, None)
+    if not re.search("图像|函数|间断点", caption):
+        return
+    # 仅靠草图自动生成的图题无法可靠区分原函数与反函数，正文仍保留精确的定义域和值域。
+    if "手绘" in caption and re.search(r"\\arc(?:sin|cos|tan)\b|反[正余]弦|反正切", caption):
+        fig["text"] = "板书：反三角函数与原函数的关系示意"
+    elif "手绘" in caption and "一致连续" in caption and r"\delta" in caption:
+        fig["text"] = "板书：连续函数的图像与辅助线"
+
+
 def render_dsh_figures_in_tex(
     tex: str,
     candidates: list[dict[str, Any]],
@@ -352,6 +383,7 @@ def render_dsh_figures_in_tex(
     ordered_figs = []
     for new_i, orig_k in enumerate(used_orig_k, 1):
         fg = dict(allowed_slots[orig_k])
+        preserve_graph_evidence(fg, lecture_dir)
         fg["_n"] = new_i
         ordered_figs.append(fg)
 

@@ -17,6 +17,30 @@ class BoundariesTest(unittest.TestCase):
             p.write_text(text, encoding="utf8")
             return cr.scan_notes(p)
 
+    def test_withdrawal_that_assumes_a_correction_needs_literal_check(self):
+        scan = self.scan("m,n>N 时有约束\n取 m=n、n=N+1，故 n 可任取。")
+        for vote, proof, level, withdraw in [
+            ("error", "L2 代入 m=n=N+1 推出 n 固定，与任取矛盾", "B", False),
+            ("error", "L1 代入 m=n=N+1 推出 n 固定，与任取矛盾", "E", False),
+            ("unknown", "L2 还无法核实变量之间的约束", "E", False),
+            ("valid", "L2 确有符号笔误，但猜测原意正确", "E", False),
+            ("valid", "L2 根据上下文可推出这是独立两组变量的重命名", "E", True),
+        ]:
+            answers = iter([("defend","L2 由对称可推出最后的结论成立"),
+                            ("valid","L2 是下标笔误，改为 m=N+1 即可推出"),
+                            (vote,proof)])
+            seen = []
+            def complete(messages):
+                seen.append(json.loads(messages[-1]["content"]))
+                decision, reason = next(answers)
+                return json.dumps(dict(decision=decision,proof=reason))
+            item = dict(tex_line=2,reason="推导不成立",check="代入 m=n 后变量取值矛盾")
+            self.assertEqual(policy.challenge(item,{},complete,scan=scan),level)
+            self.assertEqual(item.get("state")=="withdrawn",withdraw)
+            self.assertEqual(item["literal_review"]["decision"],vote)
+            self.assertNotIn("辩护",seen[2])
+            self.assertNotIn("reason",seen[2]["指控"])
+
     def test_public_evidence_only_reaches_disputed_arbitration(self):
         scan = self.scan("连续型随机变量的概率密度是累积分布函数的导数。")
         scan["web_evidence"] = {"density": {"refs": [

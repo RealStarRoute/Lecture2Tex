@@ -44,6 +44,71 @@ def plan(sections, target=8000):
     return result+[(start, len(sections))]
 
 
+def chronological_packets(sections, report, figures):
+    """按时间重组交叉章节。图仍按源路径分配，数值证据跟随其原始语句。"""
+    if len(sections) < 3:
+        return sections, report
+    rows = []
+    for i, section in enumerate(sections):
+        if not section.get("blocks"):
+            return sections, report
+        for j, block in enumerate(section["blocks"]):
+            t = block.get("t")
+            if not isinstance(t, (float, int)) or not math.isfinite(t) or t < 0:
+                return sections, report
+            rows.append((t, i, j, block))
+    # 只有能唯一映射回材料的插图才允许重排，避免同一图片在不同时间出现时换了出处。
+    images = Counter(str(b["image"]).replace("\\", "/") for _, _, _, b in rows if b.get("image"))
+    if any(images[f.get("image")] != 1 for f in figures):
+        return sections, report
+    ranges = plan(sections, target=10000)
+    if not any(max(t for t, i, _, _ in rows if i < boundary)
+               - min(t for t, i, _, _ in rows if i >= boundary) > 120
+               for _, boundary in ranges[:-1]):
+        return sections, report
+    rows.sort(key=lambda r: r[0])
+    packets, positions = [], {}
+    offset = 0
+    for k in range(len(sections)):
+        # 优先在长停顿处换包，不把同一秒附近的口述与板书硬拆到不同章。
+        size = (len(rows)-offset)/(len(sections)-k)
+        end = len(rows)
+        if k+1 < len(sections):
+            lo = offset + max(1, int(size * .7))
+            hi = min(len(rows)-(len(sections)-k-1), offset + math.ceil(size * 1.3))
+            end = max(range(lo, hi+1), key=lambda n:
+                      min(20, rows[n][0]-rows[n-1][0]) - 15*abs((n-offset)/size-1))
+        batch = rows[offset:end]
+        for n, (_, i, j, _) in enumerate(batch):
+            positions[i, j] = (k, n)
+        ids = list(dict.fromkeys(i for _, i, _, _ in batch))
+        boards = list(dict.fromkeys(b for i in ids for b in sections[i].get("boards", [])))
+        packets.append(dict(title=f"{batch[0][0]:.0f}–{batch[-1][0]:.0f} 秒",
+                            boards=boards, blocks=[r[3] for r in batch]))
+        offset = end
+    moved = dict(report)
+    frame_targets = {}
+    for kind in ("pending", "verified"):
+        if kind not in report:
+            continue
+        moved[kind] = []
+        for item in report[kind]:
+            loc = positions.get((item.get("section"), item.get("block")))
+            if loc is None:
+                return sections, report
+            moved[kind].append(dict(item, section=loc[0], block=loc[1]))
+            if kind == "pending" and item.get("t") is not None:
+                frame_targets.setdefault((item["section"], item["t"]), set()).add(loc[0])
+    if "references" in report:
+        moved["references"] = []
+        for frame in report["references"]:
+            matches = frame_targets.get((frame.get("section"), frame.get("t")))
+            if not matches or len(matches) != 1:
+                return sections, report
+            moved["references"].append(dict(frame, section=next(iter(matches))))
+    return packets, moved
+
+
 def packet(sections, first, end):
     rows = []
     for j in range(first, end):
@@ -130,6 +195,9 @@ def schedule(dw, lecture, work, command, env, timeout, max_resumes, *, write_cha
     if report.get("fuse_sha") != hashlib.sha256((lecture/"fuse.json").read_bytes()).hexdigest():
         raise ValueError("分章证据版本与讲义输入不一致")
     sections = overlay(doc, report)["sections"]
+    figures = json.loads((ws/"candidate_figures.json").read_text("utf8"))["figures"]
+    if write_chapter:
+        sections, report = chronological_packets(sections, report, figures)
     # 小课尽量同章完整推导，长课让相邻材料留在同一上下文。按累计字符量规划，
     # 不截断材料包；只有 API 单次成章的 GPU 路径使用此预算。
     ranges = plan(sections, target=10000) if write_chapter else plan(sections)
@@ -140,7 +208,6 @@ def schedule(dw, lecture, work, command, env, timeout, max_resumes, *, write_cha
     search_time = round(time.monotonic()-search_started, 3)
     if web:
         print(f"公开资料核查 {len(web)} 个主题，{sum(bool(v['refs']) for v in web.values())} 个有来源", flush=True)
-    figures = json.loads((ws/"candidate_figures.json").read_text("utf8"))["figures"]
     indexed = allocate_figures(sections, figures)
     overview = "\n".join(f"{i+1} {s.get('title','')[:60]}" for i,s in enumerate(sections))
     formulas = [(i, b.get("text","")) for i,s in enumerate(sections)

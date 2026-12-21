@@ -14,6 +14,21 @@ import pdf_check as PC  # noqa: E402
 
 
 class PdfCheckTest(unittest.TestCase):
+    def test_reader_accepts_packaged_module_or_legacy_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdf = pathlib.Path(td)/"course.pdf"
+            pdf.touch()
+            for installed in ("pymupdf","fitz"):
+                reader = mock.MagicMock()
+                page = mock.Mock()
+                page.get_text.return_value = "内容"
+                page.get_images.return_value = [1, 2]
+                reader.open.return_value.__enter__.return_value = [page]
+                modules = {"pymupdf":None,"fitz":None,installed:reader}
+                with mock.patch.dict(sys.modules, modules):
+                    self.assertEqual(PC._extract_pdf_pages(pdf), [dict(page=1,text="内容",images=2)])
+                reader.open.assert_called_once()
+
     def test_missing_figure_reference_needs_rendered_failure(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -29,6 +44,14 @@ class PdfCheckTest(unittest.TestCase):
                 with mock.patch.object(PC,"_extract_pdf_pages",return_value=pages):
                     report = PC.check_compiled_pdf(tex,root/"notes.pdf")
                     self.assertEqual(bool(report["unresolved_placeholders"]),failed)
+
+    def test_unreadable_pdf_cannot_pass(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.object(PC, "_extract_pdf_pages", return_value=[]):
+            root = pathlib.Path(tmp)
+            report = PC.check_compiled_pdf(root/"notes.tex", root/"notes.pdf")
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["page_count"], 0)
 
     def test_rejected_pdf_preserves_last_good_copy(self):
         import tex_to_pdf as cli

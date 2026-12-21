@@ -46,6 +46,15 @@ class AsrAudioTest(unittest.TestCase):
 
 
 class AsrQwenHelpersTest(unittest.TestCase):
+    def test_boundary_repair_preserves_text_and_valid_segments(self):
+        segments = [asr_qwen.Segment(a,b,str(i)) for i,(a,b) in enumerate(
+            [(0.0101,.4),(.45,.45),(.5,1.2),(1,1.5),(1.5,1.5),(1.5,1.5)])]
+        asr_qwen.repair_boundaries(segments,1.5)
+        self.assertEqual(segments[0].start,.0101)
+        self.assertEqual("".join(s.text for s in segments),"012345")
+        self.assertTrue(all(s.start < s.end <= 1.5 for s in segments))
+        self.assertTrue(all(a.end <= b.start for a,b in zip(segments,segments[1:])))
+
     def test_normalize_req_language(self):
         self.assertIsNone(asr_qwen._normalize_req_language("auto"))
         self.assertIsNone(asr_qwen._normalize_req_language(""))

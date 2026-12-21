@@ -193,11 +193,41 @@ def _print_tail(path: Path, n: int, *, stream=None) -> None:
 def _run_to_log(cmd: list[str], log_path: Path, env: dict[str, str], *, append: bool = False) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "ab" if append else "wb"
+    rc = _run_stage_once(cmd, log_path, env, mode)
+    if (rc and env.get("L2T_AUTO_PDF") == "1"
+            and log_path.name in {"dsh_writer.log", "board_ocr.log", "board_ocr_pass1.log", "asr.log"}
+            and float(env.get("L2T_PDF_DEADLINE") or 0) > time.time() + 300):
+        tail = " ".join(_tail_lines(log_path, 30)).lower()
+        if (any(x in tail for x in ("timed out", "timeout", "connection reset", "502", "503", "504", "连接中断"))
+                and not any(x in tail for x in ("quota", "余额", "额度", "预算", "429"))):
+            print(f"  {log_path.stem} 网络异常，自动从已有进度重试一次", flush=True)
+            time.sleep(2)
+            return _run_stage_once(cmd, log_path, env, "ab")
+    return rc
+
+
+def _run_stage_once(cmd, log_path, env, mode):
     with log_path.open(mode) as fh:
-        proc = subprocess.run(
-            cmd, stdout=fh, stderr=subprocess.STDOUT,
-            cwd=str(ROOT), env=env, creationflags=_creationflags(env),
-        )
+        timeout = None
+        if (env.get("L2T_AUTO_PDF") == "1" and env.get("L2T_PDF_DEADLINE")
+                and log_path.name in {"content_review.log", "content_patch.log"}):
+            # 只限可选的审校子进程。正式稿按原子替换提交，不读取未验收的暂存稿。
+            timeout = float(env["L2T_PDF_DEADLINE"]) - time.time() - 180
+        elif env.get("L2T_AUTO_PDF") == "1":
+            # 必要步骤即使排队过久也要有完成机会，避免无限等待。
+            limits = {"tex_to_pdf.log": 240, "quality_scorecard.log": 20,
+                      "cost_report.log": 20, "dsh_writer.log": 900}
+            timeout = limits.get(log_path.name, 1800)
+        try:
+            if timeout is not None and timeout <= 0:
+                raise subprocess.TimeoutExpired(cmd, 0)
+            proc = subprocess.run(
+                cmd, stdout=fh, stderr=subprocess.STDOUT, timeout=timeout,
+                cwd=str(ROOT), env=env, creationflags=_creationflags(env),
+            )
+        except subprocess.TimeoutExpired:
+            fh.write(f"{log_path.name} 执行超时，保留已完成的阶段。\n".encode())
+            return 4
     return int(proc.returncode)
 
 
@@ -323,8 +353,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"环境: PY={py}  ASR_PY={asr_py}  RUNTIME={'windows-native' if IS_WIN else 'posix'}", flush=True)
 
-    # 只在 GPU 本地转写 + 团队 API 路径启用。保留 Filetrans 和显式选择的其他写稿方式。
-    economy = (env.get("L2T_GPU_ECONOMY") == "1" and env.get("ASR_BACKEND") == "local"
+    # 学生客户端复用分章调度、独立审校和数字证据检查。
+    economy = (env.get("L2T_GPU_ECONOMY") == "1"
+               and (env.get("ASR_BACKEND") == "local" or sys.platform == "darwin"
+                    or (env.get("ASR_BACKEND") == "api" and env.get("ASR_MODE") == "filetrans"))
                and tex_backend == "api" and ocr_backend == "api" and not audio_only
                and env.get("WRITER_BACKEND", "dsh_remote") == "dsh_remote")
     if economy:
@@ -340,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     parallel_pipeline = env.get("PARALLEL_PIPELINE", "1") == "1"
     ocr_mode = env.get("OCR_MODE", "whole")
     asr_already_ran = False
+    early_ocr_rc = None
     pictures_already_ran = False
     two_pass = False
 
@@ -357,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         use_api_asr = asr_backend == "api" or (asr_backend == "auto" and _vram_mb() == 0)
         if use_api_asr:
             reason = "ASR_BACKEND=api" if asr_backend == "api" else "未检测到独立显卡，自动开启云端 ASR 模式"
-            print(f"  ☁️ {reason}", flush=True)
+            print("  本地 SenseVoice 优先，Filetrans 备用" if env.get("JIXUE_SENSE_DIR") else f"  ☁️ {reason}", flush=True)
             cmd = [
                 py, "-u", str(STEPS / "02_asr" / "asr_api.py"),
                 str(vid), *ocr_ctx, *terms_arg,
@@ -515,6 +548,18 @@ def main(argv: list[str] | None = None) -> int:
                 f_cap = ex.submit(_run_to_log, cap_cmd, logs / "wholeboard_capture.log", stage_env())
                 f_asr = ex.submit(run_asr, False)
                 rc_cap = f_cap.result()
+                # Mac 离线转写及 Filetrans 不依赖首轮 OCR。整板就绪后可立即识别，
+                # 终稿仍须等转写完成并按首轮板书校对术语。首轮失败不能在下方静默重跑。
+                if (rc_cap == 0 and filetrans and ocr_backend == "api" and not skip(3)
+                        and not f_asr.done() and env.get("OCR_PASS1_READY") != "1"
+                        and (v / "boards.json").is_file()):
+                    try:
+                        have_boards = bool(json.loads((v / "boards.json").read_bytes()).get("boards"))
+                    except (OSError, ValueError, AttributeError):
+                        have_boards = False
+                    if have_boards:
+                        say("3/7 板级 OCR · 首轮 ‖ ASR 转写（并行）")
+                        early_ocr_rc = run_ocr(v / "board_ocr_pass1", v / "ocr.pass1.json")
                 rc_asr = f_asr.result()
             if rc_cap != 0:
                 print(f"  整板采集失败（退出码 {rc_cap}），日志：{logs / 'wholeboard_capture.log'}", file=sys.stderr)
@@ -551,7 +596,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # ── ③a OCR 首轮 / 单轮 OCR ────────────────────────────────────────────
     if not skip(3) and not no_board and not resume_final:
-        if two_pass:
+        if two_pass and early_ocr_rc is not None:
+            if early_ocr_rc != 0:
+                return early_ocr_rc
+        elif two_pass:
             say("3/7 板级 OCR · 首轮（给 ASR 当上下文）")
             if env.get("OCR_PASS1_READY", "0") == "1" and (v / "ocr.pass1.json").is_file() and (v / "ocr.pass1.json").stat().st_size > 0:
                 print("  复用已校验的首轮 OCR", flush=True)
@@ -591,6 +639,28 @@ def main(argv: list[str] | None = None) -> int:
         for ln in _tail_lines(logs / "asr.log", 40):
             if ln.startswith("[Qwen3-ASR]"):
                 print(ln, flush=True)
+
+    # 并行转写时首轮 OCR 尚不可用。课件中反复出现的术语大面积缺失才回退。
+    if (env.get("JIXUE_SENSE_DIR") and not skip(2) and not skip(3) and two_pass
+            and (v/"ocr.pass1.json").is_file() and (v/"asr.json").is_file()):
+        transcript = json.loads((v/"asr.json").read_bytes())
+        if isinstance(transcript.get("asr"), dict) and transcript["asr"].get("model") == "sensevoice-small-int8":
+            sys.path.insert(0, str(STEPS/"02_asr"))
+            from mac_sense import align_terms, save_aligned, weak_vocabulary
+            first_ocr = json.loads((v/"ocr.pass1.json").read_bytes())
+            changed = align_terms(first_ocr, transcript)
+            if changed:
+                try:
+                    save_aligned(transcript, v/"asr.json", v/f"{vid.stem}.srt")
+                    print(f"  本地转写按板书核对了 {changed} 句，时间戳不变", flush=True)
+                except OSError:
+                    transcript = json.loads((v/"asr.json").read_bytes())
+                    print("  字幕写入受限，按已保存的转写继续", flush=True)
+            if weak_vocabulary(first_ocr, transcript["text"]):
+                say("2/7 本地转写与板书术语偏差较大，改用 Filetrans")
+                env.pop("JIXUE_SENSE_DIR", None)
+                if run_asr(True):
+                    print("  Filetrans 不可用，沿用已保存的本地转写并保留板书互证", flush=True)
 
     # ── ③b OCR 终稿（+ 可选并行 ④ 提图）──────────────────────────────────
     if not skip(3) and two_pass:
@@ -859,13 +929,19 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         review_state = "patch_failed"
                     if review_state != "patched":
-                        print("  notes.tex 未被改动（局部补丁未提交）；旧 PDF 原样保留", flush=True)
+                        print("  仅保留已验收的修改，未解决项详见校验报告", flush=True)
 
         print(f"  内容校验状态：{review_state}（报告 {v / 'content_review.json'}）", flush=True)
         ann_script = STEPS / "06b_content_review" / "annotate_tex.py"
 
 
-        if review_state in ("pass", "reused", "patched"):
+        auto_pdf = env.get("L2T_AUTO_PDF") == "1" and not skip(8)
+        if auto_pdf and (not tex_to_compile.is_file() or not tex_to_compile.stat().st_size):
+            print("找不到可编译的讲义原稿", file=sys.stderr)
+            return 1
+        if auto_pdf or review_state in ("pass", "reused", "patched"):
+            if review_state not in ("pass", "reused", "patched"):
+                print("  审校记录保留，继续编译正式稿；不采用未验收的补丁。", flush=True)
             if ann_script.is_file():
                 subprocess.run([py, "-u", str(ann_script), str(v), "--clear"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

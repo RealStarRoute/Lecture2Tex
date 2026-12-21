@@ -39,7 +39,9 @@ async function loadSys(){
     backend.querySelector('option[value="local"]')?.remove();
     backend.value='api';
     backend.disabled=true;
-    $('sysline').textContent='Mac CPU · 云端转写和写稿 · 本机编译 PDF';
+    $('sysline').textContent=SYS.mac_on_demand
+      ? 'Mac · 本地转写优先 · 云端写稿 · 本机编译 PDF'
+      : 'Mac CPU · 云端转写和写稿 · 本机编译 PDF';
     const label=document.querySelector('label[for="targetCourse"]');
     if(label) label.textContent='保存到课程资料目录';
     $('mediaPath').placeholder='选择或拖入 Mac 上的音视频文件';
@@ -82,9 +84,12 @@ function syncNotesBackend(chosen=false){
     const setup=SYS.mac_on_demand
       ? (isAudio?'首次生成会自动安装语音与排版组件，不下载视觉模型。':'首次生成会自动下载制稿脚本、工具和视觉模型，之后复用。') + '请保持校园网和互联网连接。'
       : '';
-    const inputs=isAudio?'音频和文字':'音频、板书截图、插图和文字';
+    const speech=SYS.mac_on_demand
+      ? '音频优先本地转写，组件不可用、速度不足或结果异常时会将音频发送至云端转写。'
+      : '音频发送至云端转写。';
+    const inputs=isAudio?'文字':'板书截图、插图和文字';
     status.textContent=generationError() ||
-      setup + `生成时会将${inputs}发送到云端，用于转写、${isAudio?'':'板书识别、'}写稿和校验。PDF 在这台 Mac 上编译，匹配到课堂实录的讲义会自动同步到云端。`;
+      setup + speech + `${inputs}发送至云端，用于${isAudio?'':'板书识别、'}写稿和校验。PDF 在这台 Mac 上编译，匹配到课堂实录的讲义会自动同步到云端。`;
   }else if(!useApi){
     status.textContent=isAudio?'使用本地模型写稿。':'使用本地模型识别和写稿。';
   }else if(isDsh && SYS && SYS.dsh_available===false){
@@ -778,7 +783,7 @@ function closeJobStream(){
   }
 }
 function isReviewBlockedJob(j){
-  if(!j || j.status!=='error') return false;
+  if(!j || j.status!=='error'||String(j.pipeline_step||'').startsWith('7/7')) return false;
   if(SYS && SYS.content_review_enabled===false) return false;
   const st=j.review?.state||'';
   if(['errors','errors_after_patch','patch_refused','errors_no_rewrite','partial_commit'].includes(st)) return true;
@@ -916,17 +921,19 @@ function applyJobDetail(j, jobId){
     const reviewEnabled=SYS?.content_review_enabled!==false;
     const hasReviewFiles=!!(rv&&(rv.has_json||rv.has_markdown));
     const showReview=isNotes&&hasReviewFiles;
+    const delivered=j.status==='done'&&j.files?.['notes.pdf'];
+    const backgroundReview=j.status==='running'||delivered;
     const rvPrev=rvIsPrev(j, rv);
     const rtab=$('tab-content_review.md');
     if(rtab){
       rtab.style.display=showReview?'':'none';
       rtab.disabled=showReview?false:true;
-      rtab.textContent=(rv&&rv.blocking&&!rvPrev)?'🔍 内容校验报告（有问题）':'🔍 内容校验报告';
+      rtab.textContent=(!backgroundReview&&rv&&rv.blocking&&!rvPrev)?'🔍 内容校验报告（有问题）':'🔍 内容校验报告';
     }
     const rbox=$('dReview');
     curJob=j;
     if(rbox){
-      if(isNotes && (reviewEnabled || hasReviewFiles)){
+      if(isNotes && (reviewEnabled || hasReviewFiles) && !delivered){
         rbox.style.display='block';
         renderReviewCard(j, rv, rvPrev);
       }else{
@@ -938,7 +945,7 @@ function applyJobDetail(j, jobId){
     const errText=String(j.error||'');
     const reviewErr=reviewEnabled && j.status==='error'&&(inReview||errText.includes('内容校验')||
       errText.includes('局部纠错'));
-    const reviewBlocked=!!(reviewEnabled&&rv&&rv.blocking&&!rv.stale&&!rvPrev&&showReview&&rtab);
+    const reviewBlocked=!!(!backgroundReview&&reviewEnabled&&rv&&rv.blocking&&!rv.stale&&!rvPrev&&showReview&&rtab);
     if(reviewBlocked&&(inReview||reviewErr)&&reviewAutoEpoch!==epoch){
       reviewAutoEpoch=epoch;
       if(!curRes||curRes==='content_review.md') showRes('content_review.md',rtab);
@@ -1000,7 +1007,9 @@ function applyJobDetail(j, jobId){
         }
       }
     }
-    if(j.status==='done' && !curRes){
+    if(delivered&&curRes==='live_preview'){
+      ensureLivePreview(true);
+    }else if(j.status==='done' && !curRes){
       if(hasNotesSummary){
         showRes('summary.md',$('tab-summary.md'));
       }else if(isNotes&&!isAudioNotes){
@@ -1336,7 +1345,8 @@ function rvCardNote(j, rv, prev){
 function renderReviewCard(j, rv, prev){
   const box=$('dReview');
   if(!box) return;
-  const stage=rvCardState(j, rv, prev);
+  const automatic=j.status==='running'&&/^(6b|7)\/7/.test(j.pipeline_step||'');
+  const stage=automatic&&String(j.pipeline_step).startsWith('7/7')?{cls:'run',text:'正在编译'}:rvCardState(j, rv, prev);
   const steps=rvStageModel(j, rv, prev);
   const st=$('dReviewState');
   st.className='rc-state '+stage.cls;
@@ -1344,17 +1354,18 @@ function renderReviewCard(j, rv, prev){
   const meta=[];
   if(rv&&rv.generated_at&&!prev) meta.push('报告 '+(Date.parse(rv.generated_at)?fmtTime(Date.parse(rv.generated_at)/1000):rv.generated_at));
   if(prev&&rv&&rv.generated_at) meta.push('上一轮报告 '+(Date.parse(rv.generated_at)?fmtTime(Date.parse(rv.generated_at)/1000):rv.generated_at));
-  if(rv&&rv.errors&&!prev) meta.push('共识问题 '+rv.errors+' 条');
-  if(rv&&rv.pending&&!prev) meta.push('待复核 '+rv.pending+' 条');
+  if(j.status!=='running'&&rv&&rv.errors&&!prev) meta.push('共识问题 '+rv.errors+' 条');
+  if(j.status!=='running'&&rv&&rv.pending&&!prev) meta.push('待复核 '+rv.pending+' 条');
   if(rv&&rv.committed&&rv.scope==='changed_regions')
     meta.push('复查 '+(rv.covered_lines||0)+'/'+(rv.lecture_lines||0)+' 行');
   $('dReviewMeta').textContent=meta.join(' · ');
-  $('dReviewSteps').innerHTML=steps.map(s=>
+  $('dReviewSteps').innerHTML=automatic?'':steps.map(s=>
     '<li class="rc-step '+s.cls+'"'+(s.note?' title="'+esc(s.note)+'"':'')+'>'+
     '<span class="rc-k">'+esc(s.name)+'</span>'+
     '<span class="rc-v">'+esc(s.label)+'</span>'+
     (s.note?'<span class="rc-n">'+esc(rvClip(s.note, 34))+'</span>':'')+'</li>').join('');
   const note=$('dReviewNote');
+  if(automatic){note.textContent='';note.hidden=true;return}
   const txt=rvCardNote(j, rv, prev);
   note.hidden=!txt; note.textContent=txt;
 }

@@ -390,7 +390,29 @@ def transcribe_file(
     workers: int = 4,
 ) -> Transcript:
     t0 = time.monotonic()
-    if os.environ.get("ASR_MODE", "filetrans" if os.environ.get("L2T_GATEWAY_URL") and not os.environ.get("ASR_API_KEY") else "chunk") == "filetrans":
+    local = os.getenv("JIXUE_SENSE_DIR") if sys.platform == "darwin" else None
+    rows = None
+    if local:
+        try:
+            from mac_sense import recognize as offline
+            print("本地 SenseVoiceSmall · 提取音轨与句级时间戳", flush=True)
+            if os.getenv("JIXUE_MAC_AUDIO_STREAM") == "1":
+                from mac_sense import recognize_file
+                try:
+                    rows, duration = recognize_file(media_path, local, _find_ffmpeg())
+                except OSError:
+                    print("流式读取音轨失败，重试本地解码", flush=True)
+            if rows is None:
+                samples = decode_audio_16k(media_path)
+                duration = len(samples) / SR
+                rows = offline(samples, local)
+        except Exception as exc:
+            print(f"本地转写不可用（{type(exc).__name__}），切换 Filetrans", flush=True)
+        finally:
+            samples = None
+    if rows:
+        segments = [Segment(start=a, end=b, text=t) for a, b, t in rows]
+    elif os.environ.get("ASR_MODE", "filetrans" if os.environ.get("L2T_GATEWAY_URL") and not os.environ.get("ASR_API_KEY") else "chunk") == "filetrans":
         from filetrans import recognize, gateway
         print("Filetrans · 正在提取音轨并请求句级时间戳", flush=True)
         audio = None
@@ -419,6 +441,14 @@ def transcribe_file(
             if not (0 <= start < end <= duration+1) or (segments and start < segments[-1].start):
                 raise ValueError("Filetrans 时间戳异常")
             if row["text"].strip():
+                # Filetrans 偶尔返回重叠的句尾。保留下句真实起点，不改原始响应。
+                if segments and start < segments[-1].end:
+                    prev = segments[-1]
+                    if start == prev.start:
+                        segments[-1] = Segment(start=start, end=max(prev.end, end),
+                                               text=prev.text + " " + row["text"].strip())
+                        continue
+                    segments[-1] = Segment(start=prev.start, end=start, text=prev.text)
                 segments.append(Segment(start=start, end=end, text=row["text"].strip()))
         if json_out and segments:
             json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -476,7 +506,10 @@ def transcribe_file(
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         tmp = json_out.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(tr.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = tr.to_dict()
+        if rows:
+            payload["asr"] = {"model": "sensevoice-small-int8"}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(json_out)
         print(f"💾 已写入 {json_out}（{len(segments)} 句，耗时 {time.monotonic() - t0:.1f}s）", flush=True)
     if srt_out is not None:

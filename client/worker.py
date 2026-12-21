@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 import json
 import os
 import threading
@@ -236,7 +237,30 @@ class Execution:
     # ---- 心跳线程 ----------------------------------------------------------
     def capture_update(self):
         """只读本次采集的日志尾部，避免重试时沿用旧进度。"""
-        if not self.capture_log or not (self.current_stage or "").startswith("1/7 整板采集"):
+        stage = self.current_stage or ""
+        if self.capture_log and stage.startswith("2/7 ASR"):
+            # Qwen 完成逐块解码后还要加载对齐器，保留这一阶段最后 20%。
+            try:
+                path = self.capture_log.with_name("asr.log")
+                if path.stat().st_mtime < self.capture_since:
+                    return {}
+                with path.open("rb") as stream:
+                    stream.seek(max(0, stream.seek(0, 2) - 8192))
+                    lines = stream.read().decode("utf8", "ignore").splitlines()
+                for line in reversed(lines):
+                    match = re.fullmatch(r"\s*转写 (\d+)/(\d+) 块", line)
+                    if match:
+                        done, total = map(int, match.groups())
+                        if not 0 < done <= total:
+                            return {}
+                        progress = pipeline.stage_progress(2, within=0.8*done/total, label=stage)
+                        self._max_progress = max(self._max_progress, progress)
+                        detail = "时间戳对齐中" if done == total else f"{done}/{total} 块"
+                        return {"progress": self._max_progress, "pipeline_step": f"{stage} · {detail}"}
+            except OSError:
+                pass
+            return {}
+        if not self.capture_log or not stage.startswith("1/7 整板采集"):
             return {}
         try:
             with self.capture_log.open("rb") as stream:
@@ -368,7 +392,11 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                 raise Cancelled("已取消")
 
         # 根据 (step, label) 准确推算已完成步骤（兼容两轮 OCR: 1→3a→2'→3b）；持久化清单供 retry 续跑。
+        compiling = False
+
         def on_stage(step: int, label: str):
+            nonlocal compiling
+            compiling = step == 7
             done = pipeline.completed_before_stage(step, label, work)
             pipeline.record_stage(work, media, params, done)
             ex.on_stage(step, label)
@@ -387,6 +415,17 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
         pass_job_kw = "job_name" in run_sig or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.values()
         )
+        if "usage_job_id" in run_sig:
+            options["usage_job_id"] = job["id"]
+        if "requested_at" in run_sig:
+            # 手动续跑从本轮开始计时，旧任务不能继承过期的审校窗口。
+            created = float(job.get("created_at") or time.time())
+            try:
+                requested = float(params.get("requested_at", created))
+            except (ValueError, TypeError):
+                requested = created
+            options["requested_at"] = (time.time() if int(job.get("attempt") or 1) > 1
+                                       else requested if 0 < requested <= created else created)
         if pass_job_kw:
             options["job_name"] = base_job_name[:120]
 
@@ -414,7 +453,8 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                     pdf = _invoke_run(options)
                     break
                 except pipeline.PipelineError:
-                    if writing_failed(work):
+                    # ⑦ 的失败不能因报告仍有疑点而误判成审校中断或重新扣费。
+                    if compiling or writing_failed(work):
                         raise
                     # 若在 ⑥b 内容校验被拦截且 notes.tex 已存在，刷新 manifest 哈希（兼容局部补丁已更新 TeX）
                     # 并自动从断点续跑 ⑥b+⑦（不重跑 ①–⑥，最多重试 max_review_retries 轮）。

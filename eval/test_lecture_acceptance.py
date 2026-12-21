@@ -6,6 +6,42 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lecture_acceptance import both_judges_logged, measure, score
+from desktop_acceptance import timing, reconcile
+
+
+class TestDesktopAcceptance(unittest.TestCase):
+    def test_real_click_required_and_retries_cannot_reset_clock(self):
+        job = dict(params_json='{"requested_at":101}',created_at=130,started_at=1100,
+                   finished_at=2500,attempt=2)
+        self.assertFalse(timing(job,None)["time_ok"])
+        self.assertFalse(timing(job,100000)["time_ok"])
+        job["finished_at"] -= .01
+        self.assertTrue(timing(job,100000)["time_ok"])
+        self.assertEqual(timing(job,100000)["download_and_queue_s"],1000)
+        self.assertEqual(timing(job,100000,140)["download_and_queue_s"],40)
+        with self.assertRaises(ValueError):
+            timing(job,120000)
+
+    def test_retries_and_stage_amounts_reconciled_with_receipt(self):
+        bills = [dict(stage="ocr",status="failed",price_source="gateway_estimate",cost_cny=.10,call_count=1),
+                 dict(stage="ocr",status="ok",price_source="gateway_estimate",cost_cny=.20,call_count=1),
+                 dict(stage="write",status="ok",price_source="gateway_estimate",cost_cny=1.2,call_count=2)]
+        receipt = dict(job_id="abc",calls=4,estimated_cny=1.5,unpriced=0,
+                       stages=dict(ocr=dict(calls=2,estimated_cny=.30,unpriced=0),
+                                   write=dict(calls=2,estimated_cny=1.2,unpriced=0)))
+        self.assertTrue(reconcile(receipt,"abc",bills)["receipt_ok"])
+        self.assertFalse(reconcile(receipt,"abc",bills)["cost_ok"])
+        self.assertFalse(reconcile(receipt,"other",bills)["receipt_ok"])
+        self.assertFalse(reconcile(receipt,"abc",bills[1:])["receipt_ok"])
+        bills[2]["cost_cny"]=1.1
+        receipt["stages"]["write"]["estimated_cny"]=1.1
+        receipt["estimated_cny"]=1.4
+        self.assertTrue(reconcile(receipt,"abc",bills)["cost_ok"])
+        bills[1]["price_source"]="unknown"
+        self.assertFalse(reconcile(receipt,"abc",bills)["cost_ok"])
+        bills[1].update(price_source="gateway_estimate",stage="write")
+        self.assertFalse(reconcile(receipt,"abc",bills)["receipt_ok"])
+
 
 
 class TestLectureAcceptance(unittest.TestCase):

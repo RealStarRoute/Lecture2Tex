@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -15,10 +16,34 @@ from app import student_storage
 from macos import desktop
 
 
+class PlayerNavigationTests(unittest.TestCase):
+    def test_bounded_same_video_retry(self):
+        url = "https://example.invalid/video"
+        for waits, late, expected, visits in [
+                ([True],False,True,1), ([False],True,True,1),
+                ([False,True],False,True,2), ([False,False],False,False,2)]:
+            windows, ready = [Mock(), Mock()], Mock()
+            factory = Mock(side_effect=windows)
+            ready.wait.side_effect = waits
+            ready.is_set.return_value = late
+            self.assertEqual(launch_client._wait_for_player(factory,url,ready),expected)
+            self.assertEqual(factory.call_count, visits)
+            for window in windows[:visits]:
+                window.load_url.assert_called_once_with(url)
+                window.destroy.assert_called_once_with()
+
+    def test_navigation_error_closes_player(self):
+        window = Mock()
+        window.load_url.side_effect = RuntimeError("navigation failed")
+        with self.assertRaises(RuntimeError):
+            launch_client._wait_for_player(lambda: window, "test", Mock())
+        window.destroy.assert_called_once_with()
+
+
 class MacDesktopTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home),
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home),
                                                  "L2T_GATEWAY_URL": "https://example.invalid"}))
         for name in ("WEBUI_QUEUE_DB", "LECTURE_VAULT_DIR", "LECTURE_HOSTED_SERVICE",
                      "L2T_ON_DEMAND", "LECTURE_USAGE_DB"):
@@ -95,6 +120,10 @@ class MacDesktopTests(unittest.TestCase):
                 self.assertIn(b"notes_api_only", r.read())
             launch_client._post_local_json(base, "/api/config", {"asr": {"initial_prompt": "测试"}})
             self.assertIn("测试", (self.support / "config.json").read_text())
+            # 模拟窗口不能先退出并终止尚在初始化的 worker。
+            deadline = time.monotonic() + 10
+            while not list(self.support.glob("vaults/*/queue.sqlite3")) and time.monotonic() < deadline:
+                time.sleep(0.05)
 
         webview.start.side_effect = start
         with patch.dict(sys.modules, {"webview": webview, "webview.menu": webview_menu}):

@@ -230,8 +230,13 @@ def parse_json(text: str) -> dict | None:
     m = re.search(r"\{.*\}", t, re.S)
     if not m:
         return None
+    # 单反斜杠的 theta、frac 等恰好是合法 JSON 转义，等到解析失败才处理会丢字。
+    # 只识别完整 TeX 命令，保留 JSON 换行、Unicode 以及已转义的双反斜杠。
+    source = re.sub(r"\\\\|\\(?:theta|tau|tan|times|to|triangle|text|tfrac|frac|forall|"
+                    r"beta|bar|begin|boldsymbol|bot|big|rho|right|rightarrow|rm|nu|nabla|neq|notin)"
+                    r"(?![A-Za-z])", lambda x: x[0] if x[0] == "\\\\" else "\\" + x[0], m[0])
     try:
-        v = json.loads(m.group(0))
+        v = json.loads(source)
     except json.JSONDecodeError:
         # 视觉模型有时在 caption 或 anchor 内直接写单反斜杠的 TeX。
         # 只修复数学转义，不拼接截断的 JSON，也不改写已有的双反斜杠。
@@ -445,7 +450,13 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     cv2.rectangle(ctx, (ob[0], ob[1]), (ob[2] - 1, ob[3] - 1), (0, 0, 255), 2)
     is_ppt = pic.get("board_mode") == "ppt"
     hd_slide = is_ppt and os.getenv("L2T_GPU_ECONOMY") == "1" and min(W,H) >= 1000
-    if not hd_slide:
+    if hd_slide:
+        # 仅缩略定位图。特写、OCR 行、原始坐标和最终嵌入的图仍使用原图。
+        ratio = min(1., 960/max(W, H))
+        ctx = cv2.resize(board, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_AREA)
+        x1, y1, x2, y2 = [round(c*ratio) for c in ob]
+        cv2.rectangle(ctx, (x1, y1), (x2-1, y2-1), (0, 0, 255), 2)
+    else:
         ctx = cv2.resize(ctx, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     pb = pad_box(ob, W, H)
     crop = board[pb[1]:pb[3], pb[0]:pb[2]]

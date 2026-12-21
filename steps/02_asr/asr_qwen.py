@@ -420,6 +420,25 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
+def repair_boundaries(segments, duration):
+    """将对齐器偶发的零时长和重叠限制到毫秒网格；正常片段保持原精度。"""
+    end_ms = int(round(duration * 1000))
+    if end_ms < len(segments):
+        return
+    previous = 0
+    for i, seg in enumerate(segments):
+        limit = end_ms - (len(segments)-i-1)
+        start = max(previous, min(round(seg.start*1000), limit-1))
+        stop = round(seg.end*1000)
+        next_start = round(segments[i+1].start*1000) if i+1 < len(segments) else end_ms
+        if stop <= start:
+            stop = min(start+100, next_start)
+        stop = max(start+1, min(limit, stop, max(start+1,next_start)))
+        if start != round(seg.start*1000) or stop != round(seg.end*1000):
+            seg.start, seg.end = start/1000, stop/1000
+        previous = stop
+
+
 def sentences_with_times(text: str, items: Sequence[Any], tokenize, offset: float,
                          chunk: Chunk) -> list[Segment]:
     """把对齐器的逐字时间戳按句聚合。
@@ -801,6 +820,7 @@ class QwenASR:
         print(f"[Qwen3-ASR] 转写 {t_asr:.0f}s，对齐 {time.time() - t0 - t_asr:.0f}s，"
               f"{len(segments)} 句")
 
+        repair_boundaries(segments, duration)
         lang_counts: dict[str, int] = {}
         for i, t in enumerate(texts):
             if t.strip():

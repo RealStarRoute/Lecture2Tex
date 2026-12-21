@@ -52,9 +52,9 @@ def api_system(cfg: dict) -> dict:
         dsh_available = bool(cfgmod.gateway_url())
         if not dsh_available:
             notes_api_source = None
-        asr_cloud = True
+        asr_cloud = not ondemand.mac_enabled()
         asr_available = dsh_available and (ondemand.mac_enabled() or transcribemod.ASR_API_SCRIPT.is_file())
-        asr_model = "Filetrans（云端）"
+        asr_model = "Filetrans（云端）" if asr_cloud else "SenseVoice（本地优先，Filetrans 备用）"
     else:
         try:
             import ctranslate2

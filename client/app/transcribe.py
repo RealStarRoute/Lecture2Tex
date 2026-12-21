@@ -431,7 +431,7 @@ def transcribe_cloud(
     on_live: Callable[[dict], None] | None = None,
     context: str = "",
 ) -> dict:
-    """无显卡自动云端 ASR：调用 steps/02_asr/asr_api.py（走托管网关 qwen3-asr-flash）。"""
+    """调用统一语音入口。Mac 优先本地离线识别，实际来源以输出文件为准。"""
     import sys as _sys
 
     mac_env = ondemand.ensure("asr", on_log, cancel) if ondemand.mac_enabled() else {}
@@ -449,7 +449,10 @@ def transcribe_cloud(
             api_python = str(ondemand.ROOT / "python/python.exe")
     t0 = time.time()
     q_lang = _QWEN_LANG_MAP.get((language or "auto").strip().lower(), "auto")
-    on_log("未检测到独立显卡，自动使用云端 ASR（Filetrans）转写…")
+    if mac_env.get("JIXUE_SENSE_DIR"):
+        on_log("优先在本机使用 SenseVoice 转写，失败时使用 Filetrans。")
+    else:
+        on_log("使用云端 ASR 转写…")
 
     tail_lines: list[str] = []
     with TemporaryDirectory(prefix="l2t_asr_api_") as tmp:
@@ -465,10 +468,16 @@ def transcribe_cloud(
         if context.strip():
             cmd += ["--context", context.strip()]
 
+        child_env = _clean_subproc_env()
+        if mac_env:
+            for key in ("JIXUE_SENSE_DIR", "ASR_API_KEY", "ASR_API_BASE_URL"):
+                child_env.pop(key, None)
+            child_env.update(ASR_MODE="filetrans")
+            child_env.update(mac_env)
         pop_kw: dict = dict(
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
-            env={**_clean_subproc_env(), **mac_env},
+            env=child_env,
         )
         if os.name == "nt":
             pop_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -487,7 +496,7 @@ def transcribe_cloud(
                 tail_lines.append(line)
                 if len(tail_lines) > 30:
                     tail_lines.pop(0)
-                if "[Cloud-ASR]" in line or line.startswith("💾"):
+                if "[Cloud-ASR]" in line or line.startswith(("💾", "本地 SenseVoice", "本地转写不可用", "Filetrans")):
                     on_log(line)
                     m = prog_re.search(line)
                     if m and on_live:
@@ -508,11 +517,13 @@ def transcribe_cloud(
                 time.sleep(0.2)
         finally:
             rt.join(timeout=5)
+            if not rt.is_alive() and proc.stdout is not None:
+                proc.stdout.close()
 
         if proc.returncode != 0:
-            raise RuntimeError("云端 ASR 转写失败：\n" + "\n".join(tail_lines[-8:]))
+            raise RuntimeError("语音转写失败：\n" + "\n".join(tail_lines[-8:]))
         if not out_json.is_file():
-            raise RuntimeError("云端 ASR 未生成转写结果文件")
+            raise RuntimeError("未生成转写结果文件")
         data = json.loads(out_json.read_text(encoding="utf-8"))
 
     raw_segs = data.get("segments") or []
@@ -526,7 +537,9 @@ def transcribe_cloud(
         raise RuntimeError("未识别到任何语音内容（音轨可能是静音或纯音乐）")
     dur = float(data.get("duration") or 0.0) or (probe_duration(str(wav_abs)) or segments[-1]["end"])
     lang_out = data.get("language") or q_lang
-    on_log(f"转写完成（云端 ASR）：{len(segments)} 段，语言 {lang_out}，耗时 {time.time() - t0:.0f}s")
+    actual = ("本地 SenseVoice" if (data.get("asr") or {}).get("model") == "sensevoice-small-int8"
+              else "云端 ASR")
+    on_log(f"转写完成（{actual}）：{len(segments)} 段，语言 {lang_out}，耗时 {time.time() - t0:.0f}s")
     if on_live:
         on_live({"pct": 100, "speed": round(dur / max(time.time() - t0, 1e-6), 1),
                  "remain": 0, "text": segments[-1]["text"]})

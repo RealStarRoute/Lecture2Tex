@@ -41,6 +41,52 @@ class PolicyTest(unittest.TestCase):
         self.assertFalse(policy.contextual_rebuttal(item, scan(r"与 \beta 阶最大矛盾", row)))
         self.assertTrue(policy.contextual_rebuttal(item, scan(r"取阶最大的元素 \beta", row)))
 
+    def test_multiline_calculation_targets_formula(self):
+        def rows(*parts):
+            return [{"text": s, "line": i} for i,s in enumerate(parts, 40)]
+        def findings(*parts):
+            return list(policy.rule_findings({"lines": rows(*parts)}))
+        for expr in [r"(x^3)'=2x^2", r"\int(x)dx=\dfrac{1}{3}x^2+C"]:
+            hits = findings(r"\[",expr,r"\]")
+            self.assertEqual(len(hits),1)
+            self.assertEqual((hits[0]["tex_line"],hits[0]["tex_line_end"]),(41,41))
+            self.assertEqual(hits[0]["quote"],expr)
+            self.assertEqual(hits[0]["severity"],"A")
+            self.assertFalse(findings("以下是错误写法",r"\[",expr,r"\]"))
+            self.assertFalse(findings(r"\[",expr))
+        m = [r"\[",r"\begin{pmatrix}1&2\end{pmatrix}",
+             r"\begin{pmatrix}3\\4\end{pmatrix}",r"=\begin{pmatrix}12\end{pmatrix}",r"\]"]
+        hit, = findings(*m)
+        self.assertEqual((hit["tex_line"],hit["tex_line_end"]),(41,43))
+        self.assertFalse(findings(*[s.replace("12","11") for s in m]))
+        self.assertFalse(findings(r"\[",r"\int(x)dx=\tfrac{1}{2}x^2+C",r"\]"))
+        self.assertFalse(findings(r"\[",r"(x)'=2\frac{1}{2}",r"\]"))
+        self.assertFalse(findings(r"\[",r"(x)'=1 2",r"\]"))
+        lines=rows(r"\[",r"(x^2)'=3x",r"\]")
+        lines[1]["line"] += 10
+        self.assertFalse(policy.display_at(lines,0))
+        self.assertTrue(policy.display_at(rows(r"\[",r"\begin{cases}",r"a\\[2pt]",r"b",r"\end{cases}",r"\]"),0))
+
+    def test_derivative_in_second_row(self):
+        lines = [r"\[", r"(\sin x)'=\cos x,\qquad", r"(\cos x)'=\sin x.", r"\]"]
+        block = {"lines":[dict(text=value,line=i) for i,value in enumerate(lines,1)]}
+        hit, = policy.rule_findings(block)
+        self.assertEqual((hit["tex_line"],hit["tex_line_end"],hit["quote"]),(3,3,lines[2]))
+
+    def test_derivative_sign_and_factor(self):
+        for expr in [r"\[(\sin x)'=\cos x,\qquad(\cos x)'=\sin x.\]",
+                     r"\[(\sin(3x))'=2\cos(3x)\]",
+                     r"\[(\cosh y)'=-\sinh y\]",
+                     r"\[(\cot x)'=\csc^2 x\]"]:
+            self.assertIn("链式法则",policy.calculation(expr))
+        for expr in [r"\[(\sin x)'=\cos x,\qquad(\cos x)'=-\sin x.\]",
+                     r"\[(\sin(-3x))'=-3\cos(-3x)\]",
+                     r"\[(\cos(-x))'=\sin(-x)\]",
+                     r"\[(\sin(2x))'=\cos(2y)\]",
+                     r"\[(\cot x)'=-\csc^2 x\]",
+                     r"\[(\sin x)'=\frac{2}{2}\cos x\]"]:
+            self.assertFalse(policy.calculation(expr),expr)
+
     def test_arithmetic(self):
         for expr in [r"\[(x^3)'=2x^2\]", r"\[\int(x)dx=x^2+C\]",
                      r"\[\begin{pmatrix}1&2\end{pmatrix}\begin{pmatrix}3\\4\end{pmatrix}=\begin{pmatrix}12\end{pmatrix}\]"]:

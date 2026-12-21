@@ -93,7 +93,7 @@ SCHEMA_VERSION = 3
 #: pgl-13：格式破损的线索必须补审，不能被当成空列表。
 #: pgl-14：对照循环基与显式反例，核算一次式是否确实零化矩阵。
 #: pgl-15：分别核查蕴含的前提与结论，密度的文字解释须和公式同量纲。
-REPORT_VERSION = "pgl-15" if os.getenv("L2T_GPU_ECONOMY") == "1" else "pgl-9"
+REPORT_VERSION = "pgl-18" if os.getenv("L2T_GPU_ECONOMY") == "1" else "pgl-12"
 
 #: 分块预算：块太大容易超上下文，太小会把一段推导切碎。
 DEFAULT_BLOCK_LINES = 80
@@ -329,8 +329,17 @@ def _review_context(scan, rows):
         "前接：" + left[-1800:], "后接：" + right[:1800],
         build_symbol_ledger(scan, first), policy.context(scan, first),
     ))
+    material = "".join(r["text"] for r in rows)
+    if re.search("聚点|导集|去心邻域|孤立点",material):
+        excerpt += ("\n核验集合成员时检查开闭端点和去心条件。单个半径内找到一点不能证明聚点，"
+                    "逐点结论应与最终导集一致。quote 直接复制含公式定界符的原句。")
+    if re.search("上下极限|上极限|下极限|逼近上确界",material):
+        excerpt += ("\n上下极限分开核验，注意仅单侧无界的数列。二分逼近时按每种分支分别检查"
+                    "上下端点的单调性及逼近目标。区别性质本身与证明该性质时允许引用的定理。")
     if os.getenv("L2T_GPU_ECONOMY") != "1":
         return excerpt
+    # 相邻上下文不参与逐字 quote 定位。
+    excerpt = re.sub(r"\\tsmarkcopy\{[0-9:]+\}(?=\{)", "", excerpt)
     excerpt += "\n展示公式前后可能是同一句话，跨行读至句号再判断主语、谓语、修饰语和限定条件。"
     target = "\n".join(r["text"] for r in rows)
     if re.search("友矩阵|伴随矩阵|极小多项式|最小多项式", target):
@@ -347,6 +356,10 @@ def _review_context(scan, rows):
                     "A 与 B 同为假不构成反例。对不可约幂 p^k 整除 gh，先分开处理零因子情形，再比较"
                     " g 和 h 中 p 的次数之和与 k，若前者少于 k 则核算后者至少为几、取幂后是否足够。"
                     "分清整个全称命题换名与只交换结论中的一部分，不能仅因不对称否定命题。")
+    if re.search("热容|热量|热导|熵变|热流|态密度", target):
+        excerpt += ("\n热学核算：先按物体编号列出各自交换量的正方向再代入。"
+                    "区分总量、密度、速率与通量，核算描述曲线的极限和斜率，阶乘等式代小整数验证。"
+                    "联系上文判断是否已限定非平衡态或采用热力学极限。")
     if "密度" in target and re.search("分子数|概率|几率",target):
         excerpt += ("\n按量纲复算公式相邻文字。检查密度是否被直接解释为无量纲占比。"
                     "密度乘体积元才是微元上的概率，单位宽度的概率一般需积分。")
@@ -398,8 +411,10 @@ def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
     # 含数学环境的语义块与普通块均控制单块行数，避免百行大块撑爆推理预算
     sem_max_lines = min(max_lines, 50)
     sem_max_chars = min(max_chars, 3800)
-    prose_max_lines = min(max_lines, 52)
-    prose_max_chars = min(max_chars, 4000)
+    # 普通叙述合并相邻段落，数学环境和命题边界仍单独控制。
+    batch_prose = os.getenv("L2T_GPU_ECONOMY") == "1" and os.getenv("L2T_AUTO_PDF") == "1"
+    prose_max_lines = min(max_lines, 80 if batch_prose else 52)
+    prose_max_chars = min(max_chars, 6000 if batch_prose else 4000)
 
     def flush():
         nonlocal cur, n_chars, cur_has_math_env, cur_awaiting_proof
@@ -754,6 +769,11 @@ def _find_unnecessary_underlines(block: dict) -> list[dict]:
                 continue
             inner, close_idx = res
             inner_s = inner.strip()
+            # 单独的带下划线变量可能是下界、尾列下确界、向量等有独立语义的记号。
+            # 不靠样式猜测它和无下划线的量相等，空白及整段强调仍继续检查。
+            if text.startswith(r"\underline{", m.start()) and re.fullmatch(
+                    r"[A-Za-z](?:_(?:[a-zA-Z0-9]|\{[a-zA-Z0-9+-]+\}))?", inner_s):
+                continue
             if inner_s in _KEEP_UNDERLINE_INNER:
                 continue
             full_cmd = text[m.start():close_idx + 1]
@@ -1135,7 +1155,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
             block["lines"][0]["line"])["title"]
         for item in res["consensus"]:
             entry = {**_error_entry(item, section, block),
-                     **{k: item[k] for k in ("severity", "state", "defense", "arbitration", "source_window", "web_consulted") if k in item}}
+                     **{k: item[k] for k in ("severity", "state", "defense", "arbitration", "literal_review", "source_window", "web_consulted") if k in item}}
             if item["severity"] in ("A", "B"):
                 confirmed.append(entry)
             else:
@@ -2456,13 +2476,45 @@ def _discard_staged(notes_path: Path) -> None:
             pass
 
 
+def _fix_order_definition(notes, before_sha):
+    """只校正独立展示的阶定义。保留引述、反例及其他上下文不明确的写法。"""
+    import tempfile
+    rows = notes.read_bytes().decode("utf8").splitlines(keepends=True)
+    changes = []
+    for i, row in enumerate(rows):
+        if not 0 < i < len(rows)-1 or rows[i-1].strip() != r"\[" or rows[i+1].strip() != r"\]":
+            continue
+        if not policy.ORDER.fullmatch(policy.compact(row).rstrip(".,，。")):
+            continue
+        context = "".join(rows[max(0, i-6):i+4])
+        if re.search(r"反例|错误|误写|错例|不应|不能|是否|辨析|判断|纠错|incorrect|wrong|counterexample", context, re.I):
+            continue
+        if not re.search(r"定义|元素.{0,10}阶|的阶|order\b", context, re.I):
+            continue
+        fixed, n = re.subn(r"(_\{\s*)(?:\\geqslant|\\geq?|≥|>=)\s*0(\s*\})", r"\g<1>>0\2", row)
+        if n == 1 and not policy.ORDER.search(policy.compact(fixed)):
+            rows[i] = fixed
+            changes.append({"line": i+1, "rule": "order_positive", "before": row.strip(),
+                            "after": fixed.strip(), "check": "零次幂恒为一，取最小正整数"})
+    if changes:
+        with tempfile.TemporaryDirectory(dir=notes.parent) as tmp:
+            staged = Path(tmp)/notes.name
+            staged.write_bytes("".join(rows).encode("utf8"))
+            result = commit_patch(dict(performed=True, staged=staged, before_sha256=before_sha,
+                                       after_sha256=_sha256(staged)), notes)
+            if not result["committed"]:
+                raise RuntimeError(result["reason"])
+    return changes
+
+
 def _auto_repair(args, **kwargs):
     """远程连续纠错使用隔离副本。只有整稿通过，才替换正式稿。"""
     import tempfile
     notes, out = kwargs["notes_path"], kwargs["out_path"]
     initial = _load_report(out)
     isolated = bool(os.environ.get("L2T_GATEWAY_URL")) or os.getenv("L2T_GPU_ECONOMY") == "1"
-    if not isolated or initial.get("review_status") != "ok":
+    # 学生端逐单元提交通过定向验收和复查的修复，未通过的单元不连带撤回其他修复。
+    if os.getenv("L2T_AUTO_PDF") == "1" or not isolated or initial.get("review_status") != "ok":
         return _repair_rounds(args, **kwargs)
     with tempfile.TemporaryDirectory(dir=notes.parent, prefix=".review-") as tmp:
         draft, draft_report = Path(tmp)/notes.name, Path(tmp)/out.name
@@ -2551,7 +2603,10 @@ def _repair_rounds(args, **kwargs):
         # 未通过复查的候选稿不能替换原稿的共识错误和定位。
         report["repair_rounds"] = rounds
         _write_report(report, out)
-    print("  三轮纠错均未通过，保留原稿，等待用户处理。", flush=True)
+    if os.getenv("L2T_AUTO_PDF") == "1":
+        print("  仍有待复核项，保留已验收的修改，继续自动编译。", flush=True)
+    else:
+        print("  三轮纠错均未通过，保留原稿，等待用户处理。", flush=True)
     return rc
 
 
@@ -2559,6 +2614,11 @@ def _accepted_subset(prepared, checks):
     """仅重建同一单元内全部问题都验收通过的补丁，稍后再复核重建稿。"""
     clean = [p for p in prepared["applied"] if p["errors"] and
              all(checks[n]["acceptance"]["accepted"] for n in p["errors"])]
+    if not clean:
+        return None
+    rejected_groups = {p["tx_group"] for p in prepared["applied"]
+                       if p.get("tx_group") and p not in clean}
+    clean = [p for p in clean if p.get("tx_group") not in rejected_groups]
     if not clean:
         return None
     raw = LPATCH.apply_patches(prepared["before_raw"], prepared["before_text"], clean)
@@ -2582,6 +2642,28 @@ def _remaining_issues(checks, regions):
                                 for r in regions if r["old_end"] < row[key])
         remaining.append(row)
     return remaining
+
+
+def _carry_pending(previous, candidate, regions):
+    seen = {(policy.tag(e), e.get("tex_line")) for e in
+            candidate["confirmed_errors"] + candidate["pending"]}
+    for old in previous.get("pending", []):
+        row = dict(old)
+        for key in ("tex_line", "tex_line_end"):
+            n = old.get(key)
+            if not n:
+                continue
+            overlap = next((r for r in regions if r["old_start"] <= n <= r["old_end"]), None)
+            if overlap:
+                row[key] = overlap["start" if key == "tex_line" else "end"]
+                row["needs_relocation"] = True
+            else:
+                row[key] = n + sum(r["end"] - r["start"] - r["old_end"] + r["old_start"]
+                                   for r in regions if r["old_end"] < n)
+        identifier = (policy.tag(row), row.get("tex_line"))
+        if identifier not in seen:
+            candidate["pending"].append(row)
+            seen.add(identifier)
 
 
 def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, notes_path: Path, fuse_path: Path, out_path: Path,
@@ -2663,15 +2745,25 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
     staged = Path(prepared["staged"])
     try:
         staged_scan = scan_notes(staged)
+        verified = {} if os.getenv("L2T_AUTO_PDF") == "1" else None
         def verify_units():
-            checks = []
-            for idx, issue in enumerate(doc["confirmed_errors"]):
+            issues = doc["confirmed_errors"]
+            def verify_one(pair):
+                idx, issue = pair
                 region = next((r for r in prepared["regions"] if idx in r["errors"]), None)
-                check = (policy.acceptance(issue, staged_scan, region["start"], region["end"], complete,
+                check = (policy.acceptance(issue, staged_scan, region["start"], region["end"], complete, verified=verified,
                             previous_body="\n".join(scan["lines"][region["old_start"]-1:region["old_end"]]))
                          if region else {"accepted": False, "reason": "补丁未覆盖该问题"})
-                checks.append({**issue, "acceptance": check})
-            return checks
+                return {**issue, "acceptance": check}
+
+            workers = int(os.getenv("CONTENT_REVIEW_WORKERS") or 5)
+            if (os.getenv("L2T_AUTO_PDF") == "1" and getattr(complete, "is_remote_http", False)
+                    and len(issues) > 1 and workers > 1):
+                # 每项仍须两路独立通过。保持序号，以便按错误 ID 对照后续提交范围。
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(workers, len(issues))) as pool:
+                    return list(pool.map(verify_one, enumerate(issues)))
+            return list(map(verify_one, enumerate(issues)))
 
         checks = verify_units()
         subset = None
@@ -2682,18 +2774,36 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
                 meta = {k: v for k, v in prepared.items() if k not in ("before_text", "before_raw")}
                 staged_scan = scan_notes(staged)
                 checks = verify_units()
-        focus = build_focus_blocks(staged_scan, LPATCH.re_review_regions(staged_scan, prepared["regions"]))
+        if (os.getenv("L2T_AUTO_PDF") == "1" and repair_round_no
+                and any(not checks[idx]["acceptance"]["accepted"]
+                        for region in prepared["regions"] for idx in region["errors"])):
+            # 未通过定向验收的候选不可能提交，无须再重复审查整篇。
+            doc["patch"] = dict(meta, committed=False, acceptance=checks, re_review=None,
+                                commit_reason="定向验收未通过，保留原稿")
+            doc["repair_status"] = "failed"
+            _discard_staged(notes_path)
+            _write_report(doc, out_path)
+            return 1
+        ranges = LPATCH.re_review_regions(staged_scan, prepared["regions"])
+        focus = build_focus_blocks(staged_scan, ranges)
+        local = (os.getenv("L2T_AUTO_PDF") == "1" and repair_round_no in (1, 2)
+                 and prev_review_status == "ok" and bool(focus) and len(focus) == len(ranges))
+        scope = (dict(kind="changed_regions", regions=[dict(start=r["start"], end=r["end"]) for r in ranges],
+                      note="原稿已全审，本轮独立复核补丁和同节上下文。") if local else None)
         strict = _needs_dual_re_review(focus, prepared["applied"], doc["confirmed_errors"], repair_round_no)
-        result = run_review(staged_scan, index, complete=complete, previous=doc, cfg=dict(cfg, force_full_review=strict),
+        result = run_review(staged_scan, index, complete=complete, previous=doc, cfg=dict(cfg, force_full_review=strict or local),
+                            **({"blocks": focus} if local else {}),
                             reference=_read_text_arg(args.reference), rubric=_read_text_arg(args.rubric))
         history = list(doc.get("attempts") or [])
         history.append(_attempt_record(len(history)+1, notes_sha=prepared["after_sha256"],
                                        result=result, cfg=cfg, fuse_found=fuse_found))
-        history[-1]["scope"] = "candidate_full_document"
+        history[-1]["scope"] = "changed_regions" if local else "candidate_full_document"
         candidate = build_report(notes_path=staged, fuse_path=fuse_path if fuse_found else None,
                                  scan=staged_scan, cfg=cfg, result=result, attempts=history,
                                  rewrite={"performed": True, "run": 1}, fuse_found=fuse_found,
-                                 fuse_sha=fuse_sha, patch=meta)
+                                 fuse_sha=fuse_sha, patch=meta, scope=scope)
+        if local:
+            _carry_pending(doc, candidate, prepared["regions"])
     except Exception as exc:
         _discard_staged(notes_path)
         print("候选稿验收失败，原稿未动：%s" % type(exc).__name__, file=sys.stderr)
@@ -2725,7 +2835,7 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
                                  next_action=_next_action("errors"))
                 partial = True
     commit = commit_patch(prepared, notes_path) if passed or partial else {
-        "committed": False, "reason": "逐条验收或全文复查未通过，保留原稿"}
+        "committed": False, "reason": "逐条验收或复查未通过，保留原稿"}
     if commit["committed"]:
         report = candidate
         report["notes"]["path"] = str(notes_path)
@@ -2776,7 +2886,7 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
     report["patch"] = {**meta, "partial_commit": partial and commit["committed"],
                        "committed": commit["committed"], "commit_reason": commit["reason"],
                        "acceptance": checks, "re_review": {"status": candidate["status"],
-                                                          "scope": {"kind": "full_document"}}}
+                                                          "scope": scope or {"kind": "full_document"}}}
     _write_report(report, out_path)
     _discard_staged(notes_path)
     print(commit["reason"])
@@ -2843,12 +2953,17 @@ def main(argv=None) -> int:
                 print("  不复用校验报告：%s" % why, file=sys.stderr)
             return 0 if res["reusable"] else 1
         res = rewrite_allowed(doc, cfg=cfg, notes_sha=notes_sha,
-                              fuse_sha=fuse_sha, fuse_found=fuse_found)
+                              fuse_sha=fuse_sha, fuse_found=fuse_found,
+                              allow_partial_blocks=os.getenv("L2T_AUTO_PDF") == "1")
         for why in res["reasons"]:
             print("  不自动重写：%s" % why, file=sys.stderr)
         return 0 if res["allowed"] else 1
 
     try:
+        corrections = []
+        if os.getenv("L2T_AUTO_PDF") == "1" and notes_path.name == "notes.tex":
+            corrections = _fix_order_definition(notes_path, notes_sha)
+            notes_sha = _sha256(notes_path)
         scan = scan_notes(notes_path)
         fuse = load_fuse(fuse_path) if fuse_found else {"sections": [], "found": False}
         index = build_evidence_index(fuse)
@@ -2940,6 +3055,8 @@ def main(argv=None) -> int:
                           fuse_path=fuse_path if fuse_found else None,
                           scan=scan, cfg=cfg, result=result, attempts=attempts,
                           rewrite=rewrite, fuse_found=fuse_found, fuse_sha=fuse_sha)
+    if corrections:
+        report["automatic_corrections"] = corrections
     policy.carry(report, prev, scan, complete)
     report["next_action"] = _next_action(report["status"])
     _write_report(report, out_path)

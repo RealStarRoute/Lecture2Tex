@@ -14,6 +14,16 @@ import numeric_evidence as evidence
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_sequence_witnesses(self):
+        def scan(a,b):
+            return evidence.sequence_witnesses(f"0 formula ocr:B01L01 ${a}$\n1 text ocr:B02L01 ${b}$")
+        self.assertFalse(scan("b_n=2^n",r"b_{n+1}=2\cdot b_n"))
+        self.assertIn("左侧=8、右侧=12",scan("b_n=2^n","b_{n+1}=3b_n"))
+        self.assertIn("左侧=9/4、右侧=3/2",scan(r"a_n=(1+\frac{1}{n})^n",r"a_n<1+\sum_{k=2}^n\frac{1}{k!}"))
+        for bad in (r"\input{n}", "n^99999", "n/0", "n^", "n.2", "n^{n^9}"):
+            self.assertFalse(scan("b_n="+bad,"b_{n+1}=3b_n"))
+        self.assertFalse(evidence.sequence_witnesses("0 text ocr:B1L1 $a_n=n$\n本章完整证据\n1 text ocr:B2L1 $a_{n+1}=3a_n$"))
+
     row = dict(name="甲烷", symbol="CH₄", field="热容比", unit="1", value="3.16")
 
     def doc(self, text="那么甲烷是三点六"):

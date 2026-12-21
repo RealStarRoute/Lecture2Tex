@@ -29,7 +29,7 @@ GROUPS = {
     "audio": ("media", "tex", "engine", "core"),
     "generate": ("media", "tex", "engine", "core", "vision"),
 }
-TITLES = {"media": "视频工具", "tex": "中文排版", "core": "基础运行库",
+TITLES = {"sense": "本地语音识别 SenseVoiceSmall", "media": "视频工具", "tex": "中文排版", "core": "基础运行库",
           "engine": "制稿脚本", "vision": "视觉模型与运行库"}
 
 
@@ -136,7 +136,7 @@ def _engine(dest, spec, package, cancel):
         shutil.copyfile(ROOT / name, target)
     for module in _overrides():
         target = dest / module.relative_to(ROOT / "steps/mac_overlay")
-        if not target.is_file() or target.is_symlink():
+        if target.is_symlink() or (not target.is_file() and target != dest / "steps/02_asr/mac_sense.py"):
             raise RuntimeError("引擎补丁与原始脚本不匹配")
         shutil.copyfile(module, target)
     for name in ("models", "mobileclip2_b.ts", "yoloe-26s-seg.pt"):
@@ -199,6 +199,24 @@ def _install(group, dest, cache, spec, log, cancel):
             for tool in ("ffmpeg", "ffprobe"):
                 with gzip.open(paths[tool]) as stream:
                     _copy(stream, stage / tool, cancel, True)
+        elif group == "sense":
+            for key in ("sherpa-onnx", "sherpa-onnx-core"):
+                _wheel(paths[key], stage / "site", cancel)
+            needed = {"tokens.txt", "model.int8.onnx", "LICENSE"}
+            with tarfile.open(paths["model"], "r|bz2") as archive:
+                for member in archive:
+                    _check(cancel)
+                    name = _safe(member.name).name
+                    if member.isfile() and name in needed:
+                        with archive.extractfile(member) as stream:
+                            _copy(stream, stage / name, cancel)
+                        needed.remove(name)
+            if needed:
+                raise ValueError("本地语音模型不完整")
+            (stage / "NOTICE").write_text(
+                "SenseVoiceSmall (Alibaba Group, FunASR), int8 ONNX conversion by k2-fsa/sherpa-onnx\n"
+                "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models\n"
+                "https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE\n", encoding="utf8")
         elif group == "tex":
             _tex(stage, paths, spec, cancel)
         elif group == "engine":
@@ -225,7 +243,7 @@ def _install(group, dest, cache, spec, log, cancel):
 
 
 def _overrides():
-    return sorted((ROOT / "steps/mac_overlay/steps").glob("*/*.py"))
+    return sorted((ROOT / "steps/mac_overlay").rglob("*.py"))
 
 
 def _engine_name():
@@ -264,6 +282,31 @@ def _sync_engine_modules(engine):
             os.replace(staged, target)
 
 
+def _prepare_speech(home, spec, log, cancel, reserve):
+    """解压离线模型的同时准备视觉和排版组件。若清单有重叠则隔离下载缓存。"""
+    try:
+        data = (ROOT / "client/macos/sense_assets.json").read_bytes()
+        assets = json.loads(data)[platform.machine()]
+        folder = home / ("sense-" + hashlib.sha256(data).hexdigest()[:16])
+        if not _ready(folder):
+            if shutil.disk_usage(home).free < reserve + (600 << 20):
+                raise OSError("语音组件空间不足")
+            size = sum(a["size"] for a in assets.values())
+            log(f"首次使用本地转写，准备 SenseVoiceSmall（约 {size/1e6:.0f} MB）")
+            # 旧版未完成的语音包继续从原目录断点下载。
+            taken = {a["sha256"] for g in GROUPS["generate"] for a in spec[g].values()}
+            conflict = any(a["sha256"] in taken for a in assets.values())
+            cache = home / ("语音下载" if conflict else "下载")
+            _install("sense", folder, cache, {"sense": assets}, log, cancel)
+        return folder
+    except InterruptedError:
+        raise
+    except (OSError, RuntimeError, ValueError, KeyError, tarfile.TarError) as exc:
+        _check(cancel)
+        log(f"本地语音组件不可用（{type(exc).__name__}），本次改用 Filetrans")
+        return None
+
+
 def ensure(name, log, cancel):
     version, spec = _manifest()
     home = Path(os.environ["JIXUE_CONFIG_DIR"]) / "组件" / version
@@ -272,19 +315,28 @@ def ensure(name, log, cancel):
         targets = {g: home / g for g in GROUPS[name]}
         targets["engine"] = home / _engine_name()
         todo = [group for group in GROUPS[name] if not _ready(targets[group])]
-        if todo:
-            size = sum(a["size"] for g in todo if g != "engine" for a in spec[g].values())
-            free = shutil.disk_usage(home).free
-            if free < size * 4 + (256 << 20):
-                raise RuntimeError(f"安装组件的空间不足，请先预留 {(size*4+(256<<20))/1e9:.1f} GB。")
+        size = sum(a["size"] for g in todo if g != "engine" for a in spec[g].values())
+        reserve = size * 4 + (256 << 20) if size else 0
+        if reserve and shutil.disk_usage(home).free < reserve:
+            raise RuntimeError(f"安装组件的空间不足，请先预留 {reserve/1e9:.1f} GB。")
+        sites = [str(home / g / "site") for g in GROUPS[name] if g in ("core", "vision")]
+        result = {"JIXUE_ENGINE": str(targets["engine"])}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            speech = (pool.submit(_prepare_speech, home, spec, log, cancel, reserve)
+                      if "core" in GROUPS[name] else None)
             if size:
-                log(f"首次使用将自动安装组件，下载约 {size / 1e6:.0f} MB，支持断点续传。")
+                log(f"基础组件下载约 {size / 1e6:.0f} MB，支持断点续传。")
             for i, group in enumerate(todo, 1):
                 log(f"准备{TITLES[group]}（{i}/{len(todo)}）")
                 _install(group, targets[group], cache, spec, log, cancel)
+            if "engine" in GROUPS[name]:
+                _sync_engine_modules(targets["engine"])
+            folder = speech.result() if speech else None
+        _check(cancel)
+        if folder:
+            sites.append(str(folder / "site"))
+            result["JIXUE_SENSE_DIR"] = str(folder)
+        if todo:
             log("组件已准备好，继续当前任务。")
-        if "engine" in GROUPS[name]:
-            _sync_engine_modules(targets["engine"])
-    return {"JIXUE_ENGINE": str(targets["engine"]),
-            "PYTHONPATH": os.pathsep.join(str(home / group / "site")
-                                         for group in GROUPS[name] if group in ("core", "vision"))}
+        result["PYTHONPATH"] = os.pathsep.join(sites)
+        return result

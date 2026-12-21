@@ -11,6 +11,28 @@ import review_policy as policy
 
 
 class ChangedReviewTests(unittest.TestCase):
+    def test_subset_reuses_only_identical_complete_double_acceptance(self):
+        cache, calls = {}, []
+        def vote(messages):
+            calls.append(1)
+            return json.dumps(dict(decision="fixed", proof="L2 代入可知 1+1=2，结论正确"))
+        def unsure(messages):
+            calls.append(2)
+            return json.dumps(dict(decision="unknown", proof="L2 缺少必要条件，仍然不能确定"))
+        def check(before="1+1=1", context="前文", after="1+1=2"):
+            return policy.acceptance({"quote":"1+1=1"}, {"lines":[context,after]},2,2,vote,
+                                     previous_body=before,verified=cache)
+        self.assertTrue(check()["accepted"])
+        self.assertTrue(check()["reused"])
+        self.assertEqual(len(calls),2)
+        for kw in [dict(context="改动"), dict(before="1+1=3"), dict(after="2=1+1")]:
+            self.assertFalse(check(**kw).get("reused"))
+        self.assertEqual(len(calls),8)
+        vote.second_judge=unsure
+        for _ in range(2):
+            self.assertFalse(check()["accepted"])
+        self.assertEqual(len(calls),12)
+
     def test_unchanged_quote_is_only_a_locator_for_verified_single_decimal_fix(self):
         from unittest.mock import patch
         issue = dict(quote="第一项为0.25", reason="第二项原文0.36与计数矛盾",
@@ -209,6 +231,31 @@ class ChangedReviewTests(unittest.TestCase):
         self.assertEqual(quote(lines,7,q),q)
         for changed in (q.replace("e_2","e_3"), "$$x=1$$", r"\$x=1\$", "$x=1"):
             self.assertEqual(quote(lines,8,changed), changed)
+
+    def test_recover_exact_math_span_only_on_unique_line(self):
+        restore = review.PGL._restore_inline_quote
+        src = r"取 \(\delta=1/2\) 时，\(x\in(1/2,3/2)\)。"
+        lines = [dict(line=3,text=src)]
+        q = "取 δ=1/2 时，x∈(1/2,3/2)。"
+        self.assertEqual(restore(lines,3,q), src)
+        self.assertEqual(restore(lines,2,q), q)
+        self.assertEqual(restore([dict(line=3,text=src*2)],3,q),q)
+        for bad in [q.replace("(","["),q.replace("δ","-δ"),q.replace("∈","∉"),
+                    q.replace("δ",r"\deltax"), q.replace("3/2","2")]:
+            self.assertEqual(restore(lines,3,bad),bad)
+
+    def test_restore_unicode_operators_without_changing_inequality(self):
+        restore = review.PGL._restore_inline_quote
+        source = r"特别地，取 \(m=n\)、\(n=N+1\)，对任意 \(n\ge N+1\) 有"
+        lines = [dict(line=8,text=source)]
+        plain = "特别地，取 m=n、n=N+1，对任意 n≥N+1 有"
+        for q in (plain,plain.replace("n≥N+1", "$n≥N+1$")):
+            self.assertEqual(restore(lines,8,q),source)
+            for op in (">","≤","≠",r"\geN"):
+                bad = q.replace("≥",op)
+                self.assertEqual(restore(lines,8,bad),bad)
+            self.assertEqual(restore(lines*0,8,q),q)
+            self.assertEqual(restore([dict(line=8,text=source*2)],8,q),q)
 
     def test_vote_reuse_requires_same_inputs(self):
         cfg = dict(workflow="repeat-and-aggregate",runs=2,id="cfg1")

@@ -34,7 +34,27 @@ def _notes(body: str = BAD, *, tail: str = "\\end{document}\n") -> str:
     return PREAMBLE + body + tail
 
 
+class DigitCheckTest(unittest.TestCase):
+    def test_explicit_range(self):
+        s = r"十进制第 k 位小数 \(e_k\in\{1,2,\dots,8\}\) 且 \(e_k\neq d_k^{(k)}\)，例如 \(e_k=(d_k^{(k)}+1)\bmod 9+1\)"
+        fixed = LP.check_digit_example(s)
+        self.assertEqual(fixed,s.replace("9+1","8+1"))
+        self.assertEqual(LP.check_digit_example(fixed),fixed)
+        with self.assertRaises(LP.PatchError):
+            LP.check_digit_example(s.replace("+1)", "+7)"))
+        for other in (s.replace("8","9"),s.replace("neq","="),s.replace("9+1","9+1+3")):
+            self.assertEqual(LP.check_digit_example(other),other)
+
+
 class WholeExampleTest(unittest.TestCase):
+    def test_carry_pending_after_edits(self):
+        previous = dict(pending=[dict(tex_line=k, quote=str(k)) for k in (5, 9, 11)])
+        new = dict(pending=[dict(tex_line=5, quote="5")], confirmed_errors=[])
+        CR._carry_pending(previous, new, [dict(old_start=8, old_end=10, start=8, end=8)])
+        self.assertEqual([r["tex_line"] for r in new["pending"]], [5,8,9])
+        self.assertTrue(new["pending"][1]["needs_relocation"])
+        self.assertEqual(previous["pending"][-1]["tex_line"],11)
+
     def test_answer_after_environment_and_summary_boundary(self):
         body = ("\\section{题目}\n\\begin{example}\n求积分\n\\end{example}\n"
                 "\\tsmarkcopy{1:00}{解答}\n结果错误\n\\paragraph{本节小结}\n其他内容\n")
@@ -682,6 +702,16 @@ class ReportScopeTest(unittest.TestCase):
             self.assertLessEqual(cand["start"], l_prem)
             self.assertGreaterEqual(cand["end"], l_c2)
             self.assertIn("最小零化多项式", cand["quote"])
+
+    def test_underline_can_distinguish_a_tail_bound_from_the_sequence(self):
+        block = {"lines": [
+            {"line":1,"text":r"\underline{a}_n\le a_n\le\overline{a}_n"},
+            {"line":2,"text":r"\underline{a_{n+1}}=\inf_{k\ge n+1}a_k"},
+            {"line":3,"text":r"\underline{a}_n+\underline{\hspace{1cm}}"},
+        ]}
+        hits = CR._find_unnecessary_underlines(block)
+        self.assertEqual([h["tex_line"] for h in hits],[3])
+        self.assertIn("占位",hits[0]["reason"])
 
     def test_find_unnecessary_underlines_flags_emphasis_and_blank_keeps_underbrace(self):
         """06b 确定性检查应报出强调下划线与空白占位下划线，同时放行 \\underbrace 与 \\underline{\\lim}。"""

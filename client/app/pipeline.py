@@ -676,7 +676,34 @@ def _wsl_environment(env: dict[str, str]) -> None:
     env["WSLENV"] = ":".join(entries)
 
 
-def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "") -> int:
+def _usage_receipt(work, run_id, rows):
+    """同一队列任务从断点继续时累计各次调用。只写计数和估价，不写请求内容或地址。"""
+    if not run_id:
+        return
+    target = work / "logs" / "generation_usage.json"
+    doc = {"job_id": run_id, "stages": {}, "calls": 0, "unpriced": 0, "estimated_cny": 0}
+    if target.is_file():
+        old = json.loads(target.read_text("utf8"))
+        if old.get("job_id") == run_id:
+            doc = old
+    for row in rows:
+        count = int(row.get("call_count") or 1)
+        amount = row.get("cost_cny")
+        stage = doc["stages"].setdefault(row.get("stage") or "其他",
+                                         {"calls": 0, "unpriced": 0, "estimated_cny": 0})
+        for unit in (doc, stage):
+            unit["calls"] += count
+            if amount is None:
+                unit["unpriced"] += count
+            else:
+                unit["estimated_cny"] = round(unit["estimated_cny"] + amount, 6)
+    tmp = target.with_suffix("." + uuid.uuid4().hex + ".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), "utf8")
+    tmp.replace(target)
+    return doc
+
+
+def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "", rows=None) -> int:
     """增量读取 WSL 子进程写入的 JSONL 用量日志并入库到宿主机 usage.sqlite3。"""
     if path is None or not path.is_file():
         return offset
@@ -700,8 +727,10 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
         try:
             item = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            continue
+            item = None
         if not isinstance(item, dict):
+            if rows is not None:
+                rows.append({})
             continue
         ts = item.get("created_at")
         if ts is None:
@@ -711,7 +740,7 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
                                  completion_tokens=item.get("completion_tokens"),
                                  prompt_cache_hit_tokens=item.get("cached_tokens"),
                                  estimated_cost_cny=item.get("cost_cny"), call_count=item.get("calls"))
-        usagemod.record(
+        row = usagemod.record(
             base_url=str(item.get("base_url") or ""),
             model=str(item.get("model") or ""),
             usage=item.get("usage") if isinstance(item.get("usage"), dict) else {},
@@ -724,14 +753,17 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
             created_at=ts,
             has_api_key=bool(item.get("has_api_key")),
         )
+        if rows is not None:
+            rows.append(row if isinstance(row, dict) else {})
     return new_offset
 
 
 
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
               keep_llm: bool = False, skip: str | None = None, *, audio_only: bool = False,
-              job_name: str | None = None, unblocked_review: bool = False) -> Path:
-    """运行讲义流水线并返回成稿 PDF 路径。Mac 版的转写、板书识别和写稿使用云端 API。
+              job_name: str | None = None, unblocked_review: bool = False,
+              requested_at: float | None = None, usage_job_id: str | None = None) -> Path:
+    """运行讲义流水线并返回成稿 PDF 路径。Mac 版优先离线转写。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
     run.sh 的 trap 会关掉它自己拉起的 llama-server。
@@ -740,11 +772,13 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     if not ok:
         raise PipelineError(why)
     media = Path(media_path).resolve()
+    requested_at = requested_at or time.time()
     components = "audio" if audio_only and ondemand.mac_enabled() else "generate"
     generation_env = ondemand.ensure(components, lambda msg: on_log("准备组件 · " + msg), cancel)
     macos = sys.platform == "darwin"
     env = _native_tools_env(REPO) if macos else dict(os.environ)
     if macos:
+        env.pop("JIXUE_SENSE_DIR", None)
         # 桌面任务只走受管网关，避免终端里的调试端点、开发密钥和跳步选项覆盖本次选择。
         for key in ("DSH_REMOTE_URL", "DSH_WORKER_TOKEN", "TIER2_API", "TIER2_API_KEY",
                     "ASR_API_BASE_URL", "ASR_API_KEY", "IMAGE_API_BASE_URL", "IMAGE_API_KEY",
@@ -783,30 +817,40 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         native_py = native_windows_python()
         work_resolved = work.resolve()
         (work_resolved / "logs").mkdir(parents=True, exist_ok=True)
-        usage_jsonl = work_resolved / "logs" / f".usage_{uuid.uuid4().hex[:8]}.jsonl"
         if native_py is None or not RUN_PY.is_file():
             raise PipelineError("未检测到 Windows 原生 Python（D:\\venvs\\scinote）或 run_pipeline.py，无法启动讲义流水线")
         use_win_native = True
         env.update(_native_tools_env(REPO))
         env.update(generation_env)
-        if (backend == "api" and not audio_only and generation_env.get("ASR_BACKEND") == "local"
+        # Filetrans 只影响语音来源。无独显学生端同样并行写章、验收局部修补。
+        filetrans = (generation_env.get("ASR_BACKEND") == "api"
+                     and generation_env.get("ASR_MODE") == "filetrans")
+        if (backend == "api" and not audio_only and (generation_env.get("ASR_BACKEND") == "local" or filetrans)
                 and cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY):
             if env.setdefault("L2T_GPU_ECONOMY", "1") == "1":
                 # 与整课验收时的板书识别并发一致，仍允许低带宽设备降并发。
                 env.setdefault("OCR_WORKERS", "6")
-        env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
-        env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
-        env.pop("LECTURE_USAGE_DB", None)
         cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
     elif macos:
         # 传绝对路径，不复制视频。保留 POSIX 独立进程组，取消任务时可一并停止子进程。
         if ondemand.mac_enabled():
             env.update(generation_env)
+            if backend == "api" and not audio_only and cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY:
+                env.setdefault("OCR_WORKERS", "6")
+                env["L2T_GPU_ECONOMY"] = "1"
             run_root = Path(generation_env["JIXUE_ENGINE"])
         cmd = [sys.executable, "-u", str(run_root / "run_pipeline.py"), str(work.resolve()), str(media), "--TEXapi"]
     else:
         name = _link_video(media, work)
         cmd = ["bash", str(RUN_SH), str(work), name]
+    if windows or macos:
+        # 两端均由宿主进程统一入库。Mac 引擎独立展开，不能依赖其中的用户配置目录。
+        log_dir = work.resolve() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        usage_jsonl = log_dir / f".usage_{uuid.uuid4().hex[:8]}.jsonl"
+        env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
+        env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
+        env.pop("LECTURE_USAGE_DB", None)
     cmd.append("--OCRlocal" if backend == "local" else "--OCRapi")
     if audio_only:
         cmd.append("--audio-only")
@@ -823,9 +867,13 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         env["NO_PROXY"] = ",".join(filter(None, [env.get("NO_PROXY"), "10.129.246.27"]))
     # 仅本次用户操作有效，不从启动环境继承放行。
     env["L2T_IGNORE_REVIEW"] = "1" if unblocked_review else "0"
+    # 学生端保留纠错与报告，评审结论不作为本地 PDF 的交付条件。
+    env["L2T_AUTO_PDF"] = "1"
+    env["L2T_PDF_DEADLINE"] = str(requested_at + 2400)
     mode_tag = "通过 Windows 原生运行主流水线" if use_win_native else "运行主流水线"
     if macos:
-        mode_tag = "Mac 本机编译 PDF，云端转写、写稿和校验"
+        asr_label = "本地转写优先" if env.get("JIXUE_SENSE_DIR") else "云端转写"
+        mode_tag = f"Mac 本机编译 PDF，{asr_label}，云端写稿和校验"
     on_log(mode_tag + (f"（SKIP={skip}，复用已有阶段）" if skip else "") + ": "
            + " ".join(cmd[1:]))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -840,6 +888,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     except OSError as exc:
         raise PipelineError(f"无法启动讲义流水线：{exc}") from exc
     usage_lock = threading.Lock()
+    usage_rows = []
     usage_state = {"offset": 0}
     default_job_label = env.get("LECTURE_API_JOB", "")
 
@@ -848,7 +897,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             return
         with usage_lock:
             usage_state["offset"] = _drain_usage_log(
-                usage_jsonl, usage_state["offset"], default_job=default_job_label,
+                usage_jsonl, usage_state["offset"], default_job=default_job_label, rows=usage_rows,
             )
 
     def stop_group(sig):
@@ -924,6 +973,13 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             except (OSError, ValueError):
                 pass
         if usage_jsonl is not None:
+            try:
+                receipt = _usage_receipt(work, usage_job_id, usage_rows)
+                if receipt and receipt["calls"]:
+                    on_log(f"本任务累计 {receipt['calls']} 次调用，已报价估算 ¥{receipt['estimated_cny']:.4f}，"
+                           f"另有 {receipt['unpriced']} 次未报价。")
+            except Exception:
+                on_log("用量汇总未写入，请核对用量看板")
             try:
                 usage_jsonl.unlink(missing_ok=True)
             except OSError:

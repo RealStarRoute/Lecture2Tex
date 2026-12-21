@@ -50,6 +50,29 @@ class MacPipelineTest(unittest.TestCase):
             "DEEPSEEK_BASE_URL": "https://dev.invalid", "DEEPSEEK_API_KEY": "dev",
         }))
 
+    def test_mac_speech_reports_actual_source(self):
+        script = self.repo / "steps/02_asr/asr_api.py"
+        script.parent.mkdir(parents=True)
+        script.write_text(
+            'import json, os, sys\n'
+            'assert os.environ["ASR_MODE"]=="filetrans" and "ASR_API_KEY" not in os.environ\n'
+            'local = "JIXUE_SENSE_DIR" in os.environ\n'
+            'if local: print("本地 SenseVoice 已转写 5/10 秒")\n'
+            'with open(sys.argv[sys.argv.index("--json")+1],"w") as f:\n'
+            ' json.dump(dict(duration=10,segments=[dict(start=1,end=2,text="hi")],'
+            'asr={"model":"sensevoice-small-int8"} if local else {}),f)\n',encoding="utf8")
+        for local in (True, False):
+            args = {"JIXUE_ENGINE":str(self.repo)}
+            if local:
+                args["JIXUE_SENSE_DIR"] = "managed"
+            logs, live = [], []
+            with patch.multiple(transcribe.ondemand, ensure=Mock(return_value=args),
+                                mac_enabled=lambda: True, enabled=lambda:False), patch.dict(
+                                    os.environ, JIXUE_SENSE_DIR="old", PYTHONUTF8="1"):
+                transcribe.transcribe_cloud(self.video, "zh", on_log=logs.append,on_live=live.append)
+            self.assertIn("本地 SenseVoice" if local else "云端 ASR", logs[-1])
+            self.assertEqual(live[0]["pct"],50 if local else 100)
+
     def test_system_uses_managed_services_without_local_probes(self):
         with patch.object(transcribe, "has_cuda_gpu") as gpu, \
                 patch.object(transcribe, "qwen_asr_available") as qwen, \
@@ -99,6 +122,24 @@ class MacPipelineTest(unittest.TestCase):
         self.assertIn("云端 API", error["error"])
         with self.assertRaisesRegex(pipeline.PipelineError, "云端 API"):
             pipeline.run_notes(str(self.video), self.repo, "local", threading.Event(), Mock(), Mock())
+
+    @unittest.skipIf(os.name == "nt", "需要 POSIX 子进程")
+    def test_filetrans_usage_reaches_host_once(self):
+        work = self.repo.parent / "计费"
+        self.runner.write_text(
+            "import os, json\nfrom pathlib import Path\n"
+            "assert os.environ['LECTURE_USAGE_SKIP_SQLITE']=='1'\n"
+            "log = Path(os.environ['LECTURE_API_USAGE_LOG'])\n"
+            "log.write_text(json.dumps(dict(model='qwen3-asr-flash-filetrans',"
+            "usage=dict(seconds=78, estimated_cost_cny=0.01716)))+'\\n')\n"
+            "out=log.parent.parent/'build'\nout.mkdir()\n"
+            "(out/'notes.pdf').write_bytes(b'%PDF')\n", encoding="utf8")
+        with patch.object(pipeline.usagemod, "record") as record:
+            pipeline.run_notes(str(self.video), work, "api",threading.Event(),Mock(),Mock(),job_name="测试讲次")
+        record.assert_called_once()
+        self.assertEqual(record.call_args.kwargs["job"],"测试讲次")
+        self.assertEqual(record.call_args.kwargs["usage"]["seconds"],78)
+        self.assertFalse(list((work/"logs").glob(".usage_*")))
 
     @unittest.skipIf(os.name == "nt", "需要 POSIX 子进程")
     def test_full_and_audio_jobs_launch_in_current_python(self):

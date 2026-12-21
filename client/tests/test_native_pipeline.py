@@ -10,6 +10,21 @@ from app import pipeline
 
 
 class NativePipelineTest(unittest.TestCase):
+    def test_usage_receipt_counts_only_this_job_and_includes_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"logs").mkdir()
+            row = dict(cost_cny=0.32, stage="写稿", base_url="private", call_count=4)
+            pipeline._usage_receipt(root, "one", [row, {}])
+            retry = pipeline._usage_receipt(root, "one", [row])
+            self.assertEqual(retry["calls"], 9)
+            self.assertEqual(retry["unpriced"], 1)
+            self.assertEqual(retry["estimated_cny"], 0.64)
+            self.assertNotIn("private",str(retry))
+            other = pipeline._usage_receipt(root, "two", [row])
+            self.assertEqual(other["calls"], 4)
+            self.assertEqual(other["unpriced"], 0)
+
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_shared_runtime(self):
         import run_pipeline
@@ -42,7 +57,7 @@ class NativePipelineTest(unittest.TestCase):
             self.assertIn("build/2026-12-10.pdf", pipeline._required_artifacts(work, 7))
 
     @unittest.skipUnless(os.name == "nt", "Windows only")
-    def test_chapter_default_only_with_student_gpu(self):
+    def test_chapter_default_with_managed_local_or_filetrans(self):
         class Captured(Exception):
             pass
 
@@ -60,13 +75,15 @@ class NativePipelineTest(unittest.TestCase):
         ):
             for asr, team, override, expected in [
                     ("local",True,None,"1"), ("local",True,"0","0"),
+                    ("filetrans",True,None,"1"), ("filetrans",False,None,None),
                     ("api",True,None,None), ("local",False,None,None)]:
                 os.environ.pop("L2T_GPU_ECONOMY", None)
                 os.environ.pop("OCR_WORKERS", None)
                 if override:
                     os.environ["L2T_GPU_ECONOMY"] = override
                 gateway.return_value = pipeline.cfgmod.STUDENT_GATEWAY if team else ""
-                ensure.return_value = {"ASR_BACKEND": asr}
+                ensure.return_value = ({"ASR_BACKEND": "api", "ASR_MODE": "filetrans"}
+                                       if asr == "filetrans" else {"ASR_BACKEND": asr})
                 with self.assertRaises(Captured):
                     pipeline.run_notes("sample.mp4", Path(tmp), "api", threading.Event(), Mock(), Mock())
                 env = launch.call_args.kwargs["env"]

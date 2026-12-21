@@ -247,6 +247,14 @@ class WorkerOnceTest(unittest.TestCase):
                         self.assertAlmostEqual(ex.capture_update()["progress"], 0.085)
                         ex.on_stage(3, "板级 OCR · 首轮")
                         self.assertEqual(ex.capture_update(), {})
+                        ex.on_stage(2, "ASR 转写（Qwen3-ASR，板书上下文）")
+                        asr = Path(td) / "asr.log"
+                        asr.write_text("  转写 8/16 块\n", encoding="utf8")
+                        row = ex.capture_update()
+                        self.assertIn("8/16", row["pipeline_step"])
+                        self.assertGreater(row["progress"], .38)
+                        asr.write_text("  转写 16/16 块\n", encoding="utf8")
+                        self.assertIn("对齐", ex.capture_update()["pipeline_step"])
                     finally:
                         ex.stop_heartbeat(thread)
 

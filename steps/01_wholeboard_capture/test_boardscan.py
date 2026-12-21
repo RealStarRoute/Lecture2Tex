@@ -22,6 +22,71 @@ def edge_track(n, lines, H=240, val=60):
     return e
 
 
+class ScanCacheTest(unittest.TestCase):
+    def test_fast_npz_roundtrip_and_interrupted_replacement(self):
+        import scanner
+        data = np.arange(16, dtype=np.uint8).reshape(4, 4)[:, ::2]
+        sc = dict.fromkeys(("t", "ink", "dark", "gmean", "gray", "occ", "nb"), data)
+        sc.update(rowp=[data], colp=[data], edge=[data])
+        cal = {"rois": ["板书"]}
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder)/"scan.npz"
+            scanner.save_scan(file, cal, sc)
+            with patch.object(np.lib.format, "write_array", side_effect=OSError("full")):
+                with self.assertRaises(OSError):
+                    scanner.save_scan(file, cal, sc)
+            self.assertEqual(list(file.parent.iterdir()), [file])
+            actual, fields = scanner.load_scan(file)
+            self.assertEqual(actual, cal)
+            for key, val in sc.items():
+                np.testing.assert_array_equal(val, fields[key])
+
+
+class MacDecodeTest(unittest.TestCase):
+    def test_mac_retries_same_ffmpeg_clock_after_hardware_failure(self):
+        import scanner
+        for incomplete in (None, [(0., {})]):
+            software = [(10., {"fresh": 1})] * 300
+            with patch.object(scanner.sys, "platform", "darwin"), \
+                    patch.dict(scanner.os.environ, JIXUE_MAC_PREFETCH="1", BOARDSCAN_NVDEC="0"), \
+                    patch("shutil.which", return_value="ffmpeg"), \
+                    patch.object(scanner, "_faster_mac_decoder", side_effect=lambda cmd,*a: ["hardware"]+cmd), \
+                    patch.object(scanner, "_read_segment", side_effect=[incomplete, software]) as read:
+                actual = scanner._ffmpeg_decode_segment("video",10,310,1.,8,8,None)
+                self.assertIs(actual, software)
+                first, second = [c.args for c in read.call_args_list]
+                self.assertEqual(first[0][1:],second[0])
+                self.assertEqual(first[1:],second[1:])
+
+    def test_speed_and_exact_frames_required(self):
+        import scanner
+        import subprocess
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-t", "900", "-i", "file", "-"]
+        for data, elapsed, use in [(b"a"*8, .1, True), (b"a"*8, 1.1, False),
+                                  (b"b"*8, .1, False), (b"a"*7, .1, False)]:
+            with patch("subprocess.run", side_effect=[Mock(stdout=data),Mock(stdout=b"a"*8)]) as run, \
+                    patch("time.monotonic", side_effect=[0, elapsed, 2, 3]):
+                selected = scanner._faster_mac_decoder(cmd, 1, 1.)
+                self.assertEqual("videotoolbox" in selected, use)
+                self.assertIn("900", selected)
+                self.assertIn("8.0", run.call_args_list[0].args[0])
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 6)):
+            self.assertIs(scanner._faster_mac_decoder(cmd, 1, 1.), cmd)
+
+
+class DistinctSlidesTest(unittest.TestCase):
+    def test_same_pixels_require_identical_capture_and_intervals(self):
+        from render import distinct_slides
+        base = dict(mode="ppt", t_start=1, t_done=10, t_picked=9,
+                    time_spans=[[1, 10]], rect=[0, 0, 640, 480])
+        rows = [base, dict(base, stem="duplicate"), dict(base, t_picked=8),
+                dict(base, time_spans=[[1, 3], [8, 10]]), dict(base, mode="classroom"),
+                dict(base, rect=None), dict(base, stem="changed")]
+        kept, imgs = distinct_slides(rows, [b"a"] * 6 + [b"b"])
+        self.assertEqual(kept, [base] + rows[2:])
+        self.assertEqual(imgs, [b"a"] * 5 + [b"b"])
+
+
 class CalibrationTest(unittest.TestCase):
     def test_video_without_boards_produces_empty_manifest(self):
         cap = Mock()

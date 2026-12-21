@@ -33,6 +33,10 @@ class ParseMathTest(unittest.TestCase):
     def test_latex_escapes_preserve_existing_and_reject_partial(self):
         data = R.parse_json(r'{"is_figure":true,"caption":"\alpha \\beta \frac{1}{2}"}')
         self.assertEqual(data["caption"], r"\alpha \beta \frac{1}{2}")
+        for raw in (r'{"caption":"角 $\theta$ 与 $\frac{\rho}{\beta}$"}',
+                    r'{"caption":"角 $\\theta$ 与 $\\frac{\\rho}{\\beta}$"}'):
+            self.assertEqual(R.parse_json(raw)["caption"], r"角 $\theta$ 与 $\frac{\rho}{\beta}$")
+        self.assertEqual(R.parse_json(r'{"caption":"a\nb\u4e00"}')["caption"], "a\nb一")
         self.assertIsNone(R.parse_json(r'{"caption":"\alpha", "is_figure":'))
 
 
@@ -96,7 +100,7 @@ class RefineOneTest(unittest.TestCase):
         page = np.full((1080, 1432, 3), 250, dtype=np.uint8)
         cv2.imwrite(str(self.v / "boards" / "b1.png"), page)
         pic = dict(self.pic, board_mode="ppt", bbox_native=[100,120,1200,800])
-        for flag, shape in (("1", page.shape), ("0", (2160,2864,3))):
+        for flag, shape in (("1", (round(1080*960/1432),960,3)), ("0", (2160,2864,3))):
             with patch.dict(R.os.environ,L2T_GPU_ECONOMY=flag), patch.object(
                     R, "ask", return_value={"is_figure": True}) as ask:
                 R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)

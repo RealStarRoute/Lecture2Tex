@@ -2,6 +2,7 @@
 """北大教学网同步、课程实录视图与视频流下载入队路由（/api/pku/*）。"""
 from __future__ import annotations
 
+import time
 import urllib.parse
 
 from app import config as cfgmod
@@ -27,11 +28,13 @@ def _jobs_by_id(srv, username: str) -> dict[str, dict]:
 
 
 def _make_enqueue_fn(srv, cfg: dict, username: str, edition: str = ""):
+    requested_at = time.time()  # 下载之前，包含视频下载与排队耗时
     notes_backend = "api" if cfgmod.notes_api_source(cfg) else "local"
 
     def enqueue_fn(*, media_path: str, title: str, category: str, work_dir: str = "") -> str:
         params = {
             "mode": "notes",
+            "requested_at": requested_at,
             "backend": notes_backend,
             "summarize": False,
             "language": "auto",

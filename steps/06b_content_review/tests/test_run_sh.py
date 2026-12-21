@@ -420,6 +420,15 @@ class CompileBreakpointTest(RunShBase):
 class LocalPatchLoopTest(RunShBase):
     """全文评审 → 局部补丁 → 只复查改动区域 → 通过才提交。"""
 
+    def test_desktop_patch_checks_changed_regions(self):
+        self.write_notes(BAD_BODY)
+        res = self.run_sh("--TEXapi", skip="1,2,3,4,5,7", env=self.env(L2T_AUTO_PDF="1"))
+        report = self.report()
+        self.assertTrue(report["patch"]["committed"], (res.stdout+res.stderr)[-1000:])
+        self.assertEqual(report["coverage"]["scope"]["kind"], "changed_regions")
+        self.assertTrue(report["coverage"]["scope"]["regions"])
+        self.assertTrue(report["patch"]["acceptance"][0]["acceptance"]["accepted"])
+
     def test_error_triggers_local_patch_then_compiles(self):
         before = self.write_notes(BAD_BODY).read_bytes()
         # 预置 notes.tex：连同 ⑦ 一起跳过，用现成讲义跑评审→补丁→复查

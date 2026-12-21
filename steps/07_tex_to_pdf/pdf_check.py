@@ -49,9 +49,12 @@ def _extract_pdf_pages(pdf_path: Path) -> list[dict[str, Any]]:
     if not pdf_path.is_file():
         return []
 
-    # 1) PyMuPDF (fitz)
+    # 优先用客户端已携带的正式模块名，兼容旧版只有 fitz 的环境。
     try:
-        import fitz  # noqa: PLC0415
+        try:
+            import pymupdf as fitz  # noqa: PLC0415
+        except ImportError:
+            import fitz  # noqa: PLC0415
         pages: list[dict[str, Any]] = []
         with fitz.open(str(pdf_path)) as doc:
             for idx, page in enumerate(doc, 1):
@@ -180,6 +183,8 @@ def check_compiled_pdf(
                 severe_overfulls.append({"pt": pt, "lines": m.group(2) or ""})
 
     warnings: list[str] = []
+    if not pages:
+        warnings.append("未能读取 PDF 页面，请检查 PDF 文件和本机 PDF 读取组件")
     if first_page_blank:
         warnings.append("首页异常空白（第 1 页无实质正文/图片）")
     if [p for p in blank_pages if p != 1]:

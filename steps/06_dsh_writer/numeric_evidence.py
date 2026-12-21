@@ -301,3 +301,155 @@ if __name__ == "__main__":
         print("yes" if data else "no")
     else:
         prepare(Path(sys.argv[1]), Path(sys.argv[2]))
+
+
+# 仅解释一个很小的 LaTeX 算术子集。未识别的命令、残式和大数一律不猜。
+def _exact_terms(expr, variables):
+    from fractions import Fraction
+    from math import factorial
+    if len(expr) > 160:
+        raise ValueError
+    tokens = re.findall(r"\\[a-zA-Z]+|[0-9]+|.", expr)
+    if "".join(tokens) != expr or len(tokens)>90:
+        raise ValueError
+    tokens.append("")
+    pos = 0
+
+    def take(expected=None):
+        nonlocal pos
+        t = tokens[pos]
+        if not t or expected is not None and t != expected:
+            raise ValueError
+        pos += 1
+        return t
+
+    def bounded(v):
+        if max(v.numerator.bit_length(), v.denominator.bit_length())>160:
+            raise ValueError
+        return v
+
+    def atom():
+        t = take()
+        if t in ("(", "{"):
+            v = add()
+            take(")" if t=="(" else "}")
+            return v
+        if t in variables:
+            return Fraction(variables[t])
+        if t.isdigit() and len(t)<=5:
+            return Fraction(int(t))
+        if t == r"\frac":
+            if tokens[pos] != "{":
+                raise ValueError
+            a = atom()
+            if tokens[pos] != "{":
+                raise ValueError
+            return bounded(a / atom())
+        raise ValueError
+
+    def power():
+        v = atom()
+        if tokens[pos] == "!":
+            take()
+            if v.denominator != 1 or not 0 <= v <= 22:
+                raise ValueError
+            v = Fraction(factorial(int(v)))
+        if tokens[pos] == "^":
+            take()
+            exponent = atom()
+            if exponent.denominator != 1 or abs(exponent)>12 or not v and not exponent:
+                raise ValueError
+            v = bounded(v ** int(exponent))
+        return v
+
+    def product():
+        v = power()
+        while tokens[pos] in (r"\cdot",r"\times","(") or tokens[pos] in variables:
+            if tokens[pos].startswith("\\"):
+                take()
+            v = bounded(v * power())
+        return v
+
+    def add():
+        negative = tokens[pos] == "-"
+        if negative:
+            take()
+        v = -product() if negative else product()
+        while tokens[pos] in ("+","-"):
+            sign = take()
+            u = product()
+            v = bounded(v+u if sign=="+" else v-u)
+        return v
+
+    result = add()
+    if tokens[pos]:
+        raise ValueError
+    return result
+
+
+def sequence_witnesses(source):
+    """按 OCR 行号交叉验证通项与递推、部分和估计。仅作提示，不据此覆盖板书。"""
+    material = source.split("本章完整证据")[-1]
+    seen, results = {}, {}
+    for row in material.splitlines():
+        hit = re.match(r"^\s*[\d.]+ (?:text|formula) ocr:(B\d+L\d+)\s+(.+)", row)
+        if not hit or len(row)>1600:
+            continue
+        ref, text = hit.groups()
+        for formula in re.findall(r"\$([^$]{1,600})\$", text):
+            if re.search(r"\d\s+\d", formula):
+                continue
+            f = re.sub(r"\\(?:left|right)\b|\\[,;!]\s*|\s+", "", formula)
+            f = f.replace(r"\dfrac",r"\frac").replace(r"\tfrac",r"\frac")
+            f = re.sub(r"\\frac(\d)(?=\{)",r"\\frac{\1}",f)
+            definition = re.fullmatch(r"([a-z])_n=([^=<>]+)",f)
+            if definition and definition[1]!="n":
+                seen[definition[1]] = (ref, definition[2])
+                continue
+            step = re.fullmatch(r"([a-z])_\{n\+1\}=(.+?)(?:\\Rightarrow.*)?",f)
+            bound = re.fullmatch(
+                r"([a-z])_n(<|>|\\leqslant|\\geqslant|\\leq?|\\geq?)(\d{1,3})\+"
+                r"\\sum_\{([a-z])=(\d)\}\^(?:n|\{n\})(.+?)(?:(?:\\le|\\ge|=|<|>).*?)?",f)
+            item = step or bound
+            if not item or item[1] not in seen or ref in results:
+                continue
+            symbol = item[1]
+            origin, expr = seen[symbol]
+            if origin == ref or "n" not in expr:
+                continue
+            if step and (symbol+"_n" not in step[2] or "@" in step[2]):
+                continue
+            if bound and bound[4] in (symbol, "n"):
+                continue
+            for n in (2,3,4,5,1):
+                try:
+                    u = _exact_terms(expr, {"n":n})
+                    if step:
+                        left = _exact_terms(expr, {"n":n+1})
+                        right = _exact_terms(step[2].replace(symbol+"_n","@"), {"n":n,"@":u})
+                        relation = "="
+                        wrong = left != right
+                    else:
+                        if int(bound[5])>n+1:
+                            continue
+                        left = u
+                        right = int(bound[3]) + sum(_exact_terms(bound[6],{bound[4]:k,"n":n})
+                                                    for k in range(int(bound[5]),n+1))
+                        relation = bound[2]
+                        wrong = {"<":left>=right,">":left<=right}.get(
+                            relation,left>right if relation.startswith(r"\le") else left<right)
+                except (ValueError, ArithmeticError):
+                    break
+                if wrong:
+                    results[ref] = (f"{origin} 的通项与 {ref} 若指同一数列，n={n} 时，"
+                                    f"{ref} 的关系 {relation} 左侧={left}、右侧={right}，不成立。")
+                    break
+            if len(results)>=5:
+                break
+        if len(results)>=5:
+            break
+    if not results:
+        return ""
+    return ("以下为程序核算的条件性冲突，先核对指标范围和符号作用域。不得照抄矛盾式。"
+            "不得省略相应的课堂推导和应用背景。若有固定步长的分段模型，保持总步数 n 不变，另设第 k 步的量 u_k，给出初值、递推和末值，再讨论 n 变化。若有部分和估计，从常数项重新展开，并验证和为空或只有一项时能否取等；把首项单独交代。不要输出行号或核算过程。\n"
+            + "\n".join(results.values()) + "\n")

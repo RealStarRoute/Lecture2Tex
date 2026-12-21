@@ -71,6 +71,16 @@ _ERR_LINE = re.compile(r"^error: .*?\.tex:(\d+):|^l\.(\d+)")
 _STRUCT_LINE = re.compile(r"^\s*\\(begin|end)\{[^}]*\}\s*(\[[^\]]*\])?\s*$")
 
 
+def _preserve_line(line):
+    """仅在临时排版副本保留无法排版的短正文，拒绝吞掉结构、外部资源或整段。"""
+    if (not line.strip() or len(line) > 180 or "%" in line or "^^" in line
+            or re.search(r"\\(?:begin|end|input|include|section|subsection|chapter|item|label|def|newcommand|write|openout|usepackage|catcode)|\\[\[\]]", line)):
+        return None
+    escape = dict(zip("\\{}$&#_^~", [r"\textbackslash{}", r"\{", r"\}", r"\$", r"\&",
+                                      r"\#", r"\_", r"\textasciicircum{}", r"\textasciitilde{}"]))
+    return r"\par\noindent [排版异常，保留原文] " + "".join(escape.get(c,c) for c in line) + r"\par"
+
+
 def _bad_lines(output: str) -> list[int]:
     """从 tectonic/XeTeX 输出里抠出出错的行号（只要错误，不要警告）。"""
     nums: list[int] = []
@@ -384,7 +394,7 @@ def _is_tex_resource_error(output: str) -> bool:
 
 
 def _fit_review_copy(src: str) -> str:
-    """只在标红稿出现严重越界时用于一次重排，保留原文、疑点及编号。"""
+    """只在编译稿出现严重越界时用于一次重排，保留原文、疑点及编号。"""
     if r"\begin{document}" not in src:
         return src
     src = src.replace(r"\begin{document}", r"\begin{document}\emergencystretch=3em ", 1)
@@ -484,6 +494,11 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
             temp_compile_copy = tex.parent / f".compile_{os.getpid()}_{tex.name}"
             temp_compile_copy.write_text(src, encoding="utf-8")
             compile_target = temp_compile_copy
+    desktop = os.environ.get("L2T_AUTO_PDF") == "1" and not in_place
+    if desktop:
+        autoheal = True
+        max_heal = 2
+        timeout = min(70, timeout)
     healed: list[int] = []
     last_out = ""
     # 先只用本地宏包缓存编译：tectonic 默认每次都联网核对宏包索引，经代理时实测在
@@ -523,21 +538,21 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 break                  # 资源仍不可用：失败退出，不删内容
             if r.returncode == 0 and pdf.is_file():
                 log = outdir / (tex.stem + ".log")
-                if (tex.name == "notes.annotated.tex" and not in_place and not tried_layout
+                if (tex.name in ("notes.tex", "notes.annotated.tex") and not in_place and not tried_layout
                         and keep_logs and log.is_file() and any(
                             float(n) >= 30 for n in re.findall(r"Overfull \\hbox \(([\d.]+)pt too wide\)",
                                                               log.read_text("utf8", errors="ignore")))):
                     tried_layout = True
                     refit = _fit_review_copy(src)
                     if refit != src:
-                        print("  标红稿存在严重越界，在副本上重新断行并适配独立公式，再次质检")
+                        print("  讲义存在严重越界，在副本上重新断行并适配独立公式，再次质检")
                         src = refit
                         temp_compile_copy = tex.parent / f".compile_{os.getpid()}_{tex.name}"
                         temp_compile_copy.write_text(src, encoding="utf-8")
                         compile_target = temp_compile_copy
                         continue
                 if healed:
-                    print("  🔧 自动注释掉 %d 行无法排版的源码：%s"
+                    print("  🔧 临时处理 %d 行无法排版的源码：%s"
                           % (len(healed), ", ".join(map(str, healed[:10]))))
                 target_pdf = outdir / resolve_pdf_name(tex, pdf_name)
                 if target_pdf != pdf:
@@ -554,9 +569,15 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                    and not (1 <= n <= len(lines) and _STRUCT_LINE.match(lines[n - 1]))]
             if not bad:
                 break
-            for n in bad:
+            if desktop:
+                if len(set(bad)) != 1 or len(healed) >= 2 or not 1 <= bad[0] <= len(lines):
+                    break
+                replacement = _preserve_line(lines[bad[0]-1])
+                if not replacement:
+                    break
+            for n in set(bad):
                 if 1 <= n <= len(lines) and not lines[n - 1].lstrip().startswith("%"):
-                    lines[n - 1] = "% [autoheal] " + lines[n - 1]
+                    lines[n - 1] = replacement if desktop else "% [autoheal] " + lines[n - 1]
                     healed.append(n)
             src = _drop_empty_lists("\n".join(lines))
             if in_place:

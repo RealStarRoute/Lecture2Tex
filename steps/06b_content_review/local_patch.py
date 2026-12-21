@@ -793,6 +793,33 @@ def _effective_replacement(original: str, quote: str, replacement: str,
     return original[:pos] + replacement + original[pos + len(quote):], True
 
 
+def check_digit_example(line: str) -> str:
+    """仅在十进制对角线给出显式取值限制时，穷举原数字 0..9 核算模数。"""
+    if "\n" in line:
+        return "\n".join(check_digit_example(row) for row in line.split("\n"))
+    if line.count(r"\bmod") != 1 or "十进制" not in line or "对角" not in line and "位小数" not in line:
+        return line
+    compact = re.sub(r"\s", "", line)
+    for m in re.finditer(r"([a-z]_[a-z])\s*=\s*\(([a-z]_[a-z]\^\{\([a-z]\)\})\s*\+\s*(\d)\)"
+                         r"\s*\\bmod\s*(\d{1,2})\s*\+\s*1(?=\s*(?:\\\)|\$|[，。]|$))", line):
+        out, digit, add, modulus = m.groups()
+        if out[-1] != digit[2] or digit[-3] != out[-1]:
+            continue
+        if (out+r"\in\{1,2,\dots,8\}" not in compact or
+                out+r"\neq"+digit not in compact or line.count(m[0]) != 1):
+            continue
+
+        def valid(n):
+            return n and all(1 <= (d + int(add)) % n + 1 <= 8 and
+                             (d + int(add)) % n + 1 != d for d in range(10))
+
+        if not valid(int(modulus)):
+            if not valid(8):
+                raise PatchError("逐位代入时示例违反数字限制，请去掉该示例或重新构造")
+            return line[:m.start(4)] + "8" + line[m.end(4):]
+    return line
+
+
 def validate(scan: dict, cand: dict, patch: dict) -> dict:
     """校验一条模型补丁；不合法抛 :class:`PatchError`（调用方保留原稿）。"""
     if not isinstance(patch, dict):
@@ -826,7 +853,7 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
     effective, is_sub = _effective_replacement(original, quote, replacement, start, end)
     if is_sub and single_line_orig:
         _check_control_chars("replacement", replacement, original, inline_only=True)
-    replacement = effective
+    replacement = check_digit_example(effective)
     if replacement.rstrip("\n") == original:
         raise PatchError("替换内容与原文完全相同，未做实质修改")
     for rep_line in replacement.split("\n"):
@@ -1301,7 +1328,7 @@ def validate_targeted_patches(scan: dict, cand: dict, targets: list[dict],
                 "目标 %s (L%d–L%d) 原文哈希校验失败（版本已漂移，拒绝提交）"
                 % (t["target_id"], start, end)
             )
-        replacement = item["replacement"].rstrip("\n")
+        replacement = check_digit_example(item["replacement"].rstrip("\n"))
         if replacement == cur_orig:
             raise PatchError("目标 %s 替换内容与原文完全相同，未做实质修改" % t["target_id"])
         _check_control_chars("replacement", replacement, cur_orig, inline_only=False)

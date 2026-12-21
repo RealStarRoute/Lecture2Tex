@@ -39,13 +39,50 @@ def compact(text):
     return re.sub(r"\s+|\\(?:left|right|,|;|!|quad|displaystyle)", "", text)
 
 
+def display_at(rows, pos):
+    """读取一个独立展示式，返回正文行范围。缺失行号、嵌套或截断不猜测。"""
+    start = rows[pos]["line"]
+    parts = []
+    for offset, row in enumerate(rows[pos:pos+48]):
+        line = row["text"].split("%", 1)[0].strip()
+        if row["line"] != start + offset or (offset and re.search(r"(?<!\\)\\\[", line)):
+            return None
+        if not offset and not line.startswith(r"\["):
+            return None
+        parts.append(line)
+        if r"\]" in line:
+            if not line.rstrip(".,，。").endswith(r"\]"):
+                return None
+            if not offset:
+                return start, start, line, line
+            first = int(parts[0] == r"\[")
+            last = offset - int(line.rstrip(".,，。") == r"\]")
+            if first > last:
+                return None
+            return start+first, start+last, "\n".join(parts[first:last+1]), "\n".join(parts)
+    return None
+
+
 def rule_findings(block):
     rows = block["lines"]
     for pos, row in enumerate(rows):
         line = row["text"].split("%")[0].strip()
-        calculation_proof = calculation(line)
+        display = display_at(rows, pos) if line.startswith(r"\[") else None
+        if display and not (pos and re.search(
+                r"错误写法|错例|误写|不应写|不能写|反例|判断正误|找出错误|假设下式|是否成立",
+                rows[pos-1]["text"])):
+            first, last, quote, formula = display
+            calculation_proof = calculation(formula)
+            if calculation_proof and first != last:
+                for offset, fragment in enumerate(quote.splitlines()):
+                    if elementary_derivative(fragment) == calculation_proof:
+                        first = last = first + offset
+                        quote = fragment
+                        break
+        else:
+            calculation_proof = ""
         if calculation_proof:
-            yield dict(tex_line=row["line"], tex_line_end=row["line"], quote=line,
+            yield dict(tex_line=first, tex_line_end=last, quote=quote,
                        reason="展示公式计算结果不一致", severity="A", category="formula_error",
                        provenance="deterministic_check", agreement="calculation", rule="calculation",
                        lanes=["calculation"], check=calculation_proof)
@@ -132,6 +169,11 @@ def neighbors(scan, first, last, radius=16):
             excerpt(last+1, min(len(lines), last+radius)+1, last))
 
 
+def _semantic_correction(vote):
+    """识别裁决与理由的潜在冲突。只触发复核，不能凭关键词确定错误。"""
+    return re.search(r"笔误|误写|写反|应改为|应写[作成]|改成.{1,36}才|原式有误", vote.get("proof", ""))
+
+
 def challenge(item, payload, complete, *, scan=None):
     """对有实质指控的项目反向核实，只有明确分歧才仲裁。"""
     level = grade(item)
@@ -153,7 +195,7 @@ def challenge(item, payload, complete, *, scan=None):
     defense = decision(complete, "你是课堂讲义辩护人。逐行对照原稿，检查公式前后的引导句、限定条件、定义和作用域，"
                        "独立重算被引公式。先在统一单位下逐项乘除，核对十进制指数和有效数字，禁止重复换算单位。"
                        "特别检查被分块截断的条件或后续推导。引用具体行号和原文，若相邻行解决指控则辩护；"
-                       "若条件实际不适用或公式仍错必须指出。"
+                       "若条件实际不适用或公式仍错必须指出。下标、符号、量词笔误使原式不成立时，不能以改写后的式子辩护。"
                        "合理省略允许。能证明原文正确选 defend，确认反例选 error，无法核实选 unknown",
                        independent, ("defend", "error", "unknown"))
     item["defense"] = defense
@@ -167,7 +209,7 @@ def challenge(item, payload, complete, *, scan=None):
                 prompt["外部旁证"] = reference
                 item["web_consulted"] = True
         arb = decision(getattr(complete, "__dict__", {}).get("second_judge") or complete, "你是独立数学仲裁员。逐项核验指控和辩护。对条件命题要给出同时满足所有假设却使结论为假的实例。违反假设的例子一律不能作反例。若仅假设较强而结论可推广，必须选 valid。注意计数对象的可区分性，不从约分后分母倒推样本总数。"
-                       "核算双方每步算术、有无重复乘单位因子。有实质反例才选 error，原文成立选 valid，否则 unknown",
+                       "核算双方每步算术、有无重复乘单位因子。原文的中间等式、变量代入若有实质错误，即使终式正确也须判错。有实质反例才选 error，原文成立选 valid，否则 unknown",
                        {**prompt, "辩护": defense}, ("valid", "error", "unknown"))
         item["arbitration"] = arb
         if arb["decision"] == "error":
@@ -180,6 +222,23 @@ def challenge(item, payload, complete, *, scan=None):
                     if not any(lo <= int(n) <= hi for n in refs):
                         # An ungrounded acquittal cannot cancel an existing serious finding.
                         return level
+            if "source_window" in item and any(_semantic_correction(v) for v in (defense, arb)):
+                # 只重读原稿和被引用行，避免将仲裁员猜测的写法喂给复核模型。
+                reader = getattr(complete, "__dict__", {}).get("second_judge") or complete
+                check = decision(reader, "只核实被引的原文，不猜作者意图。代入原式，检查下标、正负号、"
+                                 "作用域及前后推导。必须更改数学内容才能成立且可展示具体矛盾选 error，"
+                                 "纯排版或合理省略且原式本身成立选 valid，其余 unknown。必须引用被查行号",
+                                 {"原稿逐行复核": prompt["原稿逐行复核"], "指控": independent["指控"]},
+                                 ("error", "valid", "unknown"))
+                item["literal_review"] = check
+                proof = check.get("proof", "")
+                refs = re.findall(r"(?:L|第)\s*([0-9]{1,8})", proof)
+                if not any(first <= int(n) <= last for n in refs):
+                    return "E"
+                if check["decision"] == "error" and EVIDENCE.search(proof):
+                    return level
+                if check["decision"] != "valid" or _semantic_correction(check):
+                    return "E"
             item["state"] = "withdrawn"
     return "E"
 
@@ -259,7 +318,7 @@ def corrected_adjacent_decimal(issue, quote, previous, current):
     return {"改前行":a, "旧值":old, "改后值":new}
 
 
-def acceptance(issue, scan, first, last, complete, *, previous_body=""):
+def acceptance(issue, scan, first, last, complete, *, previous_body="", verified=None):
     """对照旧错误和新正文独立验收；任一未核实都不能通过。"""
     lines = scan["lines"]
     if not 1 <= first <= last <= len(lines):
@@ -280,6 +339,13 @@ def acceptance(issue, scan, first, last, complete, *, previous_body=""):
               "正文": [f"L{i} {lines[i-1]}" for i in range(max(1, first-8), min(len(lines), last+8)+1)]}
     if adjacent:
         target["引文未变，须核实同一行中改动的数字是否才是原错误并独立复算"] = adjacent
+    if verified is not None:
+        # 仅在同一轮撤回其他单元时复用两路一致通过的结果。重建完整验收输入后才比较。
+        judge2 = getattr(complete, "__dict__", {}).get("second_judge") or complete
+        data = json.dumps([previous_body, target], ensure_ascii=False).encode()
+        key = id(complete), id(judge2), hashlib.sha256(data).digest()
+        if key in verified:
+            return dict(json.loads(verified[key]), reused=True)
     votes = []
     for role in ("直接重算，验证原反例是否确实消除", "尝试构造反例推翻修订，核对作用域、结论与前提"):
         judge = (getattr(complete, "__dict__", {}).get("second_judge") or complete) if votes else complete
@@ -287,14 +353,25 @@ def acceptance(issue, scan, first, last, complete, *, previous_body=""):
                           "。只有原错误已实质解决且未删除必要论证才选 fixed，仍错选 open，证据不足选 unknown",
                           target, ("fixed", "open", "unknown"))
         votes.append(result)
-    return {"accepted": all(v["decision"] == "fixed" for v in votes), "votes": votes}
+    answer = {"accepted": all(v["decision"] == "fixed" for v in votes), "votes": votes}
+    if verified is not None and answer["accepted"]:
+        verified[key] = json.dumps(answer, ensure_ascii=False)
+    return answer
 
 
 def carry(report, old, scan, complete):
     """重跑也不能靠沉默销案。对手动改过的原文重新定位并验收。"""
     resolved = []
     claimed = set()
+    fixes = {(f["rule"], f["line"], compact(f["before"])): f
+             for f in report.get("automatic_corrections", [])}
     for item in old.get("confirmed_errors", []):
+        line = item.get("tex_line") or 0
+        fix = fixes.get((item.get("rule"), line, compact(item.get("quote") or "")))
+        if (fix and item.get("rule") == "order_positive" and 1 <= line <= len(scan["lines"])
+                and scan["lines"][line-1].strip() == fix["after"]):
+            resolved.append(dict(item, acceptance={"accepted": True, "reason": fix["check"]}))
+            continue
         rebuttal = contextual_rebuttal(item, scan) if item.get("quote") else ""
         if rebuttal and any(compact(item["quote"]) in compact(line) for line in scan["lines"]):
             report.setdefault("withdrawn", []).append(dict(item, state="withdrawn",
@@ -583,6 +660,9 @@ def contextual_rebuttal(item, scan):
 def polynomial(expr):
     """只解析有理系数的一元多项式。不对讲义文本执行 eval 或 sympify。"""
     from fractions import Fraction
+    # 相邻的整数与分数可能表示乘积或带分数，不能把字符直接拼成分子或分母。
+    if re.search(r"[\d}]\\frac|\\frac\{\d+\}\{\d+\}\d",expr):
+        raise ValueError
     expr = re.sub(r"\\frac\{(\d{1,6})\}\{([1-9]\d{0,5})\}", r"\1/\2", expr)
     if not 0 < len(expr) <= 120:
         raise ValueError
@@ -598,12 +678,52 @@ def polynomial(expr):
     return {n: a for n, a in terms.items() if a}
 
 
+def elementary_derivative(text):
+    """只验证明确的一阶导数和相同实参的系数，不推测变量域或对数底数。"""
+    from fractions import Fraction
+    functions = {"sin": ("cos", 1), "cos": ("sin", -1),
+                 "sinh": ("cosh", 1), "cosh": ("sinh", 1),
+                 "tan": ("sec^2", 1), "cot": ("csc^2", -1)}
+    for equation in re.split(r"[,，;；]\s*(?:\\qquad|\\quad)?", text):
+        s = compact(equation).strip(".,，。")
+        if not s.startswith("("):
+            continue
+        # \sin(3x)、\sin 3x 与 \sin x。排除变上限、复合变量或参数形式。
+        match = re.fullmatch(
+            r"\(\\(sin|cos|sinh|cosh|tan|cot)(\(?([+-]?[1-9]\d{0,3}|-)?[xyz]\)?)\)'=(.+)", s)
+        if not match:
+            continue
+        name, arg, factor, right = match.groups()
+        if arg.startswith("(") != arg.endswith(")"):
+            continue
+        target, sign = functions[name]
+        slope = int(factor) if factor and factor != "-" else (-1 if factor else 1)
+        expected = sign * slope
+        for rhs in right.split("="):
+            m = re.fullmatch(r"([+-]?(?:\d{1,6}|\\frac\{\d{1,6}\}\{[1-9]\d{0,5}\})?)"
+                             r"(?:\\cdot)?\\(sin|cos|sinh|cosh|sec\^2|csc\^2)" + re.escape(arg), rhs)
+            if not m or m[2] != target:
+                continue
+            coeff = re.sub(r"\\frac\{(\d+)\}\{(\d+)\}", r"\1/\2", m[1])
+            actual = Fraction(coeff+"1" if coeff in ("", "-", "+") else coeff)
+            if actual != expected:
+                return (f"按链式法则，{name} 的导数中 {target} 的系数为 "
+                        f"{sign}×({slope})={expected}，原式为 {actual}。")
+    return ""
+
+
 def calculation(text):
     """仅核实独立展示的多项式微积分和小型整数矩阵乘法，拒绝歧义语法。"""
-    s = compact(text).rstrip(".,，。")
+    if len(text)>4096 or re.search(r"\d\s+\d",text):
+        return ""
+    s = compact(text).rstrip(".,，。").replace(r"\dfrac",r"\frac").replace(r"\tfrac",r"\frac")
     if not (s.startswith(r"\[") and s.endswith(r"\]")):
         return ""
     s = s[2:-2].rstrip(".,，。")
+    if "'=" in s:
+        mismatch = elementary_derivative(text.strip().rstrip(".,，。")[2:-2])
+        if mismatch:
+            return mismatch
     integral = re.fullmatch(r"\\int\(([^()]+)\)(?:\\mathrm\{d\}|d)x=(.+)\+C", s)
     derivative = re.fullmatch(r"\(([^()]+)\)'=(.+)", s)
     if integral or derivative:

@@ -93,6 +93,32 @@ class WorkersTest(unittest.TestCase):
             res[s] = "".join(str(r.get("text", "")) for r in doc["regions"])
         return res
 
+    def test_duplicate_requests_keep_each_board_and_reset_between_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(6):
+                cv2.imwrite(str(root/f"{i}.png"), np.full((100, 200, 3), 50+i//5, np.uint8))
+            with mock.patch.object(board_ocr, "_board_speech", return_value={"4":"different"}), \
+                    mock.patch("api_base.APIClient.chat_image", return_value=("abc", {})) as read:
+                for n in (1, 2):
+                    out = root/f"out{n}"
+                    self.assertEqual(board_ocr.main([tmp, "--mode", "whole", "--task", "board",
+                        "--ocr-backend", "api", "--asr", "x", "--workers", "4",
+                        "--no-retry", "--outdir", str(out)]), 0)
+                    self.assertEqual(read.call_count, 3*n)
+                    self.assertEqual(len(list(out.glob("*.board_ocr.json"))), 6)
+
+    def test_empty_and_failed_read_do_not_poison_next_call(self):
+        api = board_ocr.APIBoardModel(mode="whole", max_new_tokens=100, device=None)
+        img = np.zeros((12, 12, 3), np.uint8)
+        with mock.patch.object(api._client, "chat_image",
+                               side_effect=[RuntimeError("network"), ("", {}), ("ok", {})]) as read:
+            with self.assertRaises(RuntimeError):
+                api.recognize(img, task="board")
+            for expected in ("", "ok", "ok"):
+                self.assertEqual(api.recognize(img, task="board"), expected)
+            self.assertEqual(read.call_count, 3)
+
     def test_daily_limit_stops_queue_without_empty_cache(self):
         requests = []
         def reject(handler):

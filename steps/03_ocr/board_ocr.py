@@ -18,6 +18,9 @@ Use PaddleOCR-VL spotting boxes when available::
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future
+import hashlib
+import threading
 from datetime import datetime, timezone
 import copy
 import os
@@ -108,6 +111,9 @@ class APIBoardModel:
                                  "thinking": {"type": "disabled"}, "enable_thinking": False}
         self._client = APIClient(cfg)
         self._max_tokens = int(max_new_tokens)
+        # 浅拷贝共享同一轮的请求。跨轮、跨任务不共享，保留独立复读。
+        self._requests = {}
+        self._request_lock = threading.Lock()
         self._upscale = float(upscale)
         #: 本板的语音上下文（逐板由 main 设置；空串=不给）
         self.context = ""
@@ -142,7 +148,35 @@ class APIBoardModel:
             image = cv2.resize(image, None, fx=self._upscale, fy=self._upscale,
                                interpolation=cv2.INTER_CUBIC)
         opts = {"jpeg_quality": self._jpeg_quality} if hasattr(self, "_jpeg_quality") else {}
-        text, _ = self._client.chat_image(prompt, image, max_tokens=self._max_tokens, **opts)
+        def read():
+            text, _ = self._client.chat_image(prompt, image, max_tokens=self._max_tokens, **opts)
+            return text
+
+        if task_name != "board":
+            return read()
+        key = (prompt, self._max_tokens, opts.get("jpeg_quality"), image.shape, image.dtype.str,
+               hashlib.sha256(np.ascontiguousarray(image)).digest())
+        with self._request_lock:
+            pending = self._requests.get(key)
+            if pending is None:
+                self._requests[key] = pending = Future()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            return pending.result()
+        try:
+            text = read()
+            reusable = bool(text and text.strip())
+        except BaseException as exc:
+            with self._request_lock:
+                self._requests.pop(key, None)
+            pending.set_exception(exc)
+            raise
+        if not reusable:
+            with self._request_lock:
+                self._requests.pop(key, None)
+        pending.set_result(text)
         return text
 
     def unload(self) -> None:

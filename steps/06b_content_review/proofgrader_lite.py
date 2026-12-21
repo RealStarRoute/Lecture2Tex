@@ -381,14 +381,56 @@ def _norm_tex(text: str) -> str:
     return re.sub(r"\s+", "", s)
 
 
+_QUOTE_TOKEN = re.compile(r"\\[a-zA-Z]+|\\.|[^\s]")
+_QUOTE_ALIAS = {r"\delta": "δ", r"\in": "∈", r"\alpha": "α", r"\beta": "β",
+                r"\xi": "ξ", r"\epsilon": "ϵ", r"\varepsilon": "ε",
+                r"\le": "≤", r"\leq": "≤", r"\ge": "≥", r"\geq": "≥",
+                r"\ne": "≠", r"\neq": "≠", r"\notin": "∉", r"\subseteq": "⊆",
+                r"\supseteq": "⊇", r"\forall": "∀", r"\exists": "∃",
+                r"\infty": "∞", r"\pi": "π", r"\partial": "∂"}
+
+
+def _inline_tokens(text):
+    for token in _QUOTE_TOKEN.finditer(text):
+        if token[0] not in (r"\(", r"\)"):
+            yield _QUOTE_ALIAS.get(token[0], token[0]), token.start(), token.end()
+
+
+def _recover_source_span(lines, line, quote):
+    """只还原同一行唯一命中的原文片段，保留控制词、括号和运算符边界。"""
+    source = next((x["text"] for x in lines if x["line"] == line), "")
+    if not source or "$" in source or "\n" in quote:
+        return quote
+    want = tuple(t[0] for t in _inline_tokens(quote))
+    n = len(want)
+    if n < 10:
+        return quote
+    spans = list(_inline_tokens(source))
+    tokens = tuple(t[0] for t in spans)
+    hits = [i for i in range(len(tokens)-n+1)
+            if tokens[i] == want[0] and tokens[i:i+n] == want]
+    if len(hits) != 1:
+        return quote
+    i = hits[0]
+    return source[spans[i][1]:spans[i+n-1][2]]
+
+
 def _restore_inline_quote(lines, line, quote):
     """模型常把原文的行内数学定界符改成美元符。只接受能逐字匹配原稿的复原。"""
+    if isinstance(quote, str) and "$" not in quote and not locate_quote(lines, line, quote):
+        return _recover_source_span(lines, line, quote)
     if not isinstance(quote, str) or quote.count("$") < 2 or quote.count("$") % 2:
         return quote
     if "$$" in quote or r"\$" in quote or locate_quote(lines, line, quote):
         return quote
     candidate = re.sub(r"\$([^$\n]+)\$", lambda m: r"\(" + m[1] + r"\)", quote)
-    return candidate if "$" not in candidate and locate_quote(lines, line, candidate) else quote
+    if "$" not in candidate:
+        if locate_quote(lines, line, candidate):
+            return candidate
+        recovered = _recover_source_span(lines, line, candidate)
+        if recovered != candidate and locate_quote(lines, line, recovered):
+            return recovered
+    return quote
 
 
 def locate_quote(lines: list[dict], line: int, quote: str, *, max_span: int = 3):

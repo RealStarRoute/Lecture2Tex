@@ -231,11 +231,38 @@ class Feat:
         return out
 
 
+def _faster_mac_decoder(cmd, frame_bytes, sample_s):
+    """同一片段、同一缩放和色彩转换，只有逐字节一致且更快才走 VideoToolbox。"""
+    import subprocess
+    import time
+    accelerated = cmd[:4] + ["-xerror", "-hwaccel", "videotoolbox"] + cmd[4:]
+    # 两条命令均从原分段起点解码，保留原采样时钟；只取少量帧用于对照。
+    def bench(args):
+        probe = args.copy()
+        probe[probe.index("-t") + 1] = str(8 * sample_s)
+        start = time.monotonic()
+        result = subprocess.run(probe, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                check=True, timeout=6)
+        return result.stdout, time.monotonic() - start
+
+    try:
+        hw, elapsed = bench(accelerated)
+        if len(hw) != 8 * frame_bytes:
+            return cmd
+        sw, baseline = bench(cmd)
+        if hw == sw and elapsed < .95 * baseline:
+            print(f"[粗扫] VideoToolbox 校验 8 帧一致，耗时 {elapsed:.2f}s / 软件 {baseline:.2f}s",
+                  flush=True)
+            return accelerated
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return cmd
+
+
 def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
                            w: int, h: int, feat, *, batch_size: int = 16, progress=None) -> list[tuple[float, dict]] | None:
     """用 ffmpeg 管道按 1/sample_s fps 预缩放到 (w, h) 解码一段视频并批量提取特征。"""
     import shutil
-    import subprocess
     if os.environ.get("BOARDSCAN_USE_FFMPEG", "1") == "0" or not shutil.which("ffmpeg"):
         return None
     dur = max(0.0, t1 - t0)
@@ -254,6 +281,23 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
     ]
     frame_bytes = int(w) * int(h) * 3
+    software = cmd
+    if (sys.platform == "darwin" and os.getenv("JIXUE_MAC_PREFETCH") == "1"
+            and dur >= 300 and 0.1 <= sample_s <= 2 and "-hwaccel" not in cmd):
+        cmd = _faster_mac_decoder(cmd, frame_bytes, sample_s)
+    rows = _read_segment(cmd, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress)
+    if cmd is software:
+        return rows
+    if rows is not None and len(rows) >= int(dur / sample_s) - 1:
+        return rows
+    # VideoToolbox 可能在中途切码率/分辨率时退出。重新开管道并清空跨帧状态，
+    # 保留 fps 滤镜的采样时钟，软件管道也失败才走较慢的 OpenCV 回退。
+    print("[粗扫] 硬件解码中断或帧数不足，使用软件解码同一片段", flush=True)
+    return _read_segment(software, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress)
+
+
+def _read_segment(cmd, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress):
+    import subprocess
     bs = max(1, int(batch_size))
     out: list[tuple[float, dict]] = []
     prev_state: dict = {}
@@ -468,11 +512,28 @@ def save_scan(path: Path, cal: dict, sc: dict) -> None:
          "gray": sc["gray"], "occ": sc["occ"], "nb": sc["nb"], "schema": np.int32(SCAN_SCHEMA)}
     for i, (r, c, sp) in enumerate(zip(sc["rowp"], sc["colp"], sc["edge"])):
         d[f"rowp{i}"], d[f"colp{i}"], d[f"edge{i}"] = r, c, sp
-    np.savez_compressed(path, cal=json.dumps(cal), **d)
+    # 仍是标准 NPZ。大数组按块写入，避免在低内存设备上复制整个扫描结果。
+    import tempfile
+    import zipfile
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+            for key, value in {"cal": json.dumps(cal), **d}.items():
+                with archive.open(key + ".npy", "w", force_zip64=True) as stream:
+                    np.lib.format.write_array(stream, np.asanyarray(value), allow_pickle=False)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def load_scan(path: Path) -> tuple[dict, dict]:
-    z = np.load(path, allow_pickle=False)
+    with np.load(path, allow_pickle=False) as z:
+        return _decode_scan(z)
+
+
+def _decode_scan(z):
     cal = json.loads(str(z["cal"]))
     k = len(cal["rois"])
     if int(z["schema"]) not in (2, SCAN_SCHEMA):
