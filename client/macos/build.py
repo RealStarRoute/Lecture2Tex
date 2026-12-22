@@ -61,7 +61,7 @@ def fetch(cache, name):
     return target
 
 
-def copy_source(dest):
+def source_names():
     # 对实际工作树的程序文件打包，绝不递归复制开发目录、配置或用户数据。
     tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     names = FILES.copy()
@@ -75,7 +75,11 @@ def copy_source(dest):
                and not name.startswith("steps/00_")) or (
                    name.startswith("steps/05_refine/lexicon/") and path.suffix == ".json"):
             names.add(name)
-    for name in sorted(names):
+    return names
+
+
+def copy_source(dest):
+    for name in sorted(source_names()):
         src = ROOT / name
         if src.resolve() != src or not src.is_file():
             raise ValueError(f"缺少普通程序文件：{name}")
@@ -175,6 +179,16 @@ def icon(out):
     out.write_bytes(struct.pack(">4sI", b"icns", 8 + len(body)) + body)
 
 
+def write_info(app):
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
+        CFBundleIdentifier="com.realstarroute.jixue", CFBundleName="记学", CFBundleDisplayName="记学",
+        CFBundleExecutable="Jixue", CFBundlePackageType="APPL", CFBundleIconFile="Jixue.icns",
+        CFBundleVersion="1", CFBundleShortVersionString="0.1.0", LSMinimumSystemVersion="14.0",
+        NSHighResolutionCapable=True, NSAppTransportSecurity={"NSAllowsLocalNetworking": True},
+        NSLocalNetworkUsageDescription="连接教学网与记学服务，获取课程并生成讲义。",
+    )))
+
+
 def build(arch, out, cache, tex_cache):
     cache.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
@@ -185,13 +199,7 @@ def build(arch, out, cache, tex_cache):
         res = app / "Contents/Resources"
         mac.mkdir(parents=True)
         res.mkdir()
-        (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
-            CFBundleIdentifier="com.realstarroute.jixue", CFBundleName="记学", CFBundleDisplayName="记学",
-            CFBundleExecutable="Jixue", CFBundlePackageType="APPL", CFBundleIconFile="Jixue.icns",
-            CFBundleVersion="1", CFBundleShortVersionString="0.1.0", LSMinimumSystemVersion="14.0",
-            NSHighResolutionCapable=True, NSAppTransportSecurity={"NSAllowsLocalNetworking": True},
-            NSLocalNetworkUsageDescription="连接教学网与记学服务，获取课程并生成讲义。",
-        )))
+        write_info(app)
         cpu = "aarch64" if arch == "arm64" else "x86_64"
         subprocess.run(["zig", "cc", "-target", cpu + "-macos.14.0", "-Wl,-headerpad,0x400",
                         "-Os", "-Wall", "-Werror",

@@ -15,6 +15,7 @@ if str(CLIENT_DIR) not in sys.path:
     sys.path.insert(0, str(CLIENT_DIR))
 
 from app import pku_sync, summarize  # noqa: E402
+from app.routes import pku_routes  # noqa: E402
 
 
 class PkuHomeLayoutTest(unittest.TestCase):
@@ -165,6 +166,22 @@ class PkuHomeLayoutTest(unittest.TestCase):
         self.assertFalse(view["replay_status"]["_98_1"]["has_replay"])
         self.assertTrue(view["replay_status"]["_77_1"]["has_replay"])
         self.assertEqual(view["replay_status"]["_77_1"]["video_count"], 1)
+
+    def test_local_home_layout_includes_synced_replays_without_cloud(self):
+        pku_sync.merge_course_payload("_77_1", {
+            "raw_name": "数学分析",
+            "videos": [{"video_id": "v1", "title": "第1讲"}],
+        })
+        handler = mock.Mock()
+        with mock.patch.object(pku_sync.cloud_sync, "cloud_settings") as cloud_settings:
+            self.assertTrue(pku_routes.dispatch(
+                None, handler, "GET", "/api/pku/home/layout/local", {}, {}, "", True,
+            ))
+        cloud_settings.assert_not_called()
+        handler._json.assert_called_once()
+        view = handler._json.call_args.args[0]
+        self.assertTrue(view["replay_status"]["_77_1"]["has_replay"])
+        self.assertNotIn("cloud_notes", view)
 
 
 if __name__ == "__main__":

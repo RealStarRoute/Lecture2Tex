@@ -1,8 +1,41 @@
 # 记学 Mac 版 0.1.0 内测说明
 
+当前 0.2.0 轻量版的热更新与部署见 [ONLINE.md](ONLINE.md)。以下是 0.1.0 底包和开发工具说明。
+
+## 通用轻量版
+
+向学生发送一个 `记学.zip` 即可，内含同时支持 Apple 芯片和 Intel 的 `记学.app`。需要 macOS 14 或更高版本。请在 Mac 上解压，退出已打开的旧版，再将应用拖到「应用程序」中双击打开。此包仅有临时签名，尚未做 Developer ID 签名及 Apple 公证，首次启动可能被系统拦截。已完成 WSL 端安装器验证，下面完整版的 macOS 验收记录只适用于当时的两个完整版。
+
+打开工作台和阅读本地讲义无需下载制稿组件。请在首次处理视频时保持校园网和互联网可用，预留至少 4 GB 空间，另需留出视频及中间文件空间。任务会显示下载进度，准备好后继续处理当前视频。仅语音模式跳过视觉模型，以后首次选择完整模式会补装。教学网视频封装和 PDF 重新排版会按需获取对应工具。
+
+| 首次生成时的下载量 | Apple 芯片 | Intel |
+| --- | ---: | ---: |
+| 仅语音讲义 | 约 166 MB | 约 205 MB |
+| 完整讲义 | 约 695 MB | 约 832 MB |
+
+组件存放在 `~/Library/Application Support/记学/组件` 下，按芯片和版本隔离。再次提交可继续下载，来源不支持分片时会从头重取该文件。下载校验通过后分组安装，应用目录保持只读。下载来源包括校内学生入口、GitHub 和 PyPI。校内脚本只取与本次发布一致的文件，若指定版本已下线，会改用内置的同版压缩备份。校内模型只取六项视觉权重，排版资源按文件摘要复用同版本宏包，不安装 Windows 程序。
+
+### 维护者构建通用运行环境
+
+先按下文准备两种架构的 Python、桌面依赖缓存和编译工具。`build_universal.prepare` 用 uv 离线安装，生成双架构启动器及解释器。输出仍需组装为应用、签名并在 macOS 上验收。
+
+```bash
+source ~/ChallengeCup/env.sh
+cd ~/ChallengeCup/Lecture2Tex
+base="$HOME/ChallengeCup/_scratch/jixue-mac"
+export PATH="$base/builder/ziglang:$HOME/ChallengeCup/venv/bin:$PATH"
+export UV_DEFAULT_INDEX=https://pypi.org/simple
+out=$(mktemp -d "$base/universal.XXXXXXXX")
+"$PY" -c 'from client.macos.build_universal import prepare; from pathlib import Path; import sys; prepare(*map(Path, sys.argv[1:]))' "$out" "$base/downloads"
+```
+
+调整制稿依赖后执行 `"$PY" client/macos/lock_wheels.py` 生成并审阅双架构版本清单。轻量版的 `--self-test` 只检查桌面环境和内置备份，不会触发首次安装。日常 main 推送沿用独立热更新流程，无需重新分发运行环境。
+
+## 分架构完整版
+
 面向 macOS 14 及以上。此版从 WSL 交叉构建。Apple 芯片和 Intel 两个安装包均已在 [GitHub Actions 的 macOS 15.8.3 环境](https://github.com/RealStarRoute/Lecture2Tex/actions/runs/50609159714) 通过启动、工作台、仅语音和完整讲义测试。上述测试使用合成视频和模拟的云端响应。另一次[真实校内服务联测](https://github.com/RealStarRoute/Lecture2Tex/actions/runs/50611181505)中，两个版本均取回了写稿结果，随后因内容评审接口返回 HTTP 429 而停止，未生成 PDF。Finder 首次启动还需单独验收。安装包内含 Python、系统窗口所需的 PyObjC 和 pywebview、FFmpeg、FFprobe、Tectonic、中文排版资源及六个视觉模型文件。
 
-## 选择安装包
+### 选择安装包
 
 打开苹果菜单中的“关于本机”。根据芯片或处理器名称，只安装对应的一份。
 

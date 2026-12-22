@@ -266,6 +266,9 @@ def _local_snapshot(model_id: str, required: str = "config.json") -> str | None:
     if os.environ.get("HF_HOME"):
         cands.append(Path(os.environ["HF_HOME"]) / "hub")
     cands.append(Path.home() / ".cache" / "huggingface" / "hub")
+    # WSL 迁移后的共享模型目录只作只读回退，不改变下载位置。
+    if sys.platform == "linux" and Path("/mnt/d/Models/AI/huggingface/hub").is_dir():
+        cands.append(Path("/mnt/d/Models/AI/huggingface/hub"))
 
     sub = "models--" + model_id.replace("/", "--")
     snapshots = None

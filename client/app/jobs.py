@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import config as cfgmod
-from . import pipeline, store, summarize, summary_pdf, transcribe
+from . import cloud_sync, pipeline, store, summarize, summary_pdf, transcribe
 from .utils import build_srt, build_txt, fmt_dur
 
 STAGES = ["queued", "extracting", "transcribing", "pipeline", "summarizing", "done"]
@@ -376,6 +376,8 @@ class JobManager:
                     finally:
                         _PIPELINE_LOCK.release()
                     j.log(f"讲义已生成：{pdf}")
+                if not j.cancel_event.is_set():
+                    cloud_sync.auto_publish_notes(work, pdf, on_log=j.log)
                 j.progress = 1.0
                 if audio_only:
                     pipeline.export_transcript(work)

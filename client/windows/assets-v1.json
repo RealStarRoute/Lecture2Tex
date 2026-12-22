@@ -1,0 +1,22 @@
+{
+  "runtime": {
+    "size": 4342042358,
+    "unpack": 9068097065,
+    "sha256": "6c1c2fea547785610bca228ada397af4951b70ff7d2c7d36b0c92d5a64756cfc"
+  },
+  "models": {
+    "size": 6898064189,
+    "unpack": 6898057373,
+    "sha256": "171e164bb3fae2a85c7edec1e47123fb4a7add69a9c300d78fc88273258a67cd"
+  },
+  "media": {
+    "size": 80831432,
+    "unpack": 220965888,
+    "sha256": "2466c19371c5647a0c0679ad31bde87a84ff7a3fecd7222e4eb349bd08e34f24"
+  },
+  "tex": {
+    "size": 45793198,
+    "unpack": 100666484,
+    "sha256": "8a45c1b811f57c109ebd72e4488cd7e8d0aa03dbbbe1ac01551b78d2a84a62ac"
+  }
+}

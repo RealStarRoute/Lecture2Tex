@@ -115,18 +115,54 @@ class FuseInputTest(unittest.TestCase):
                 out = root / "notes.tex"
                 out.write_text("previous")
                 denial = HTTPError("https://example.invalid", 401, "Unauthorized", {}, None)
-                with patch.object(J, "gateway_open", side_effect=denial) as gateway, \
-                        patch.object(J, "gateway_for", return_value="https://example.invalid"):
-                    self.assertNotEqual(J.main([td, "--api", "https://example.invalid/api/model/v1", *options]), 0)
+                with patch.object(J, "open_request", side_effect=denial) as gateway, \
+                        patch.object(J, "_fallback_section_tex", return_value="speech"):
+                    self.assertNotEqual(J.main([td, *options]), 0)
                 self.assertEqual(gateway.call_count, 1)
                 self.assertEqual(out.read_text(), "previous")
                 self.assertIn("401", (root / ".writing-incomplete").read_text(encoding="utf8"))
+
+    def test_ledger_auth_failure_stops_chunk_retries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = _fuse()
+            data["sections"] = [dict(data["sections"][0], id=i) for i in range(1, 7)]
+            (root / "fuse.json").write_text(json.dumps(data))
+            denial = HTTPError("https://example.invalid", 403, "Forbidden", {}, None)
+            with patch.object(J, "chat", side_effect=[("broken json", {}), denial]) as chat:
+                self.assertEqual(J.main([td, "--no-plan", "--course-ledger"]), 1)
+            self.assertEqual(chat.call_count, 2)
+            self.assertIn("403", (root / ".writing-incomplete").read_text(encoding="utf8"))
+            self.assertFalse((root / "notes.tex").exists())
+
+    def test_partial_failure_preserves_source_and_only_retries_missing_section(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = _fuse()
+            data["sections"] = [dict(data["sections"][0], id=i) for i in range(1, 7)]
+            data["sections"][0]["blocks"] = [{"kind": "speech", "text": "本节的唯一讲解材料", "t": 10.0}]
+            (root / "fuse.json").write_text(json.dumps(data))
+            args = [td, "--no-plan", "--no-course-ledger", "--workers", "1"]
+            good = (r"\section{映射}映射由定义域和值域之间的对应关系确定。", {})
+            with patch.object(J, "chat", side_effect=[RuntimeError("offline")] + [good] * 6) as chat, \
+                    patch.object(J, "section_compile_error", return_value=None):
+                self.assertEqual(J.main(args), 0)
+                first = (root / "notes.tex").read_text(encoding="utf8")
+                self.assertIn("% L2T_SECTION_FALLBACK 1", first)
+                self.assertIn("本节的唯一讲解材料", first)
+                preview = json.loads((root / "notes.preview.json").read_text(encoding="utf8"))
+                self.assertEqual(preview["sections"][0]["status"], "fallback")
+                self.assertIn("本节的唯一讲解材料", preview["sections"][0]["tex"])
+                self.assertEqual(J.main(args), 0)
+                self.assertEqual(chat.call_count, 7)
+                self.assertNotIn("L2T_SECTION_FALLBACK", (root / "notes.tex").read_text(encoding="utf8"))
 
     def test_empty_response_cannot_publish_transcript(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "fuse.json").write_text(json.dumps(_fuse()))
-            with patch.object(J, "chat", return_value=("", {})):
+            with patch.object(J, "chat", return_value=("", {})), \
+                    patch.object(J, "_fallback_section_tex", return_value="speech"):
                 self.assertNotEqual(J.main([td, "--no-plan"]), 0)
             self.assertFalse((root / "notes.tex").exists())
             preview = json.loads((root / "notes.preview.json").read_text(encoding="utf-8"))

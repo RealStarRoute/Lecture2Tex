@@ -183,6 +183,17 @@ def _load_pku_scripts(base: str) -> tuple[str, str]:
 
 def _attach_pku_injector(win, base: str, *, include_art: bool = True) -> dict:
     bridge_js, art_js = _load_pku_scripts(base)
+    if include_art:
+        try:
+            layout = _get_local_json(base, "/api/pku/home/layout/local", timeout=0.5)
+        except Exception:
+            layout = {}
+        if layout.get("categories"):
+            bridge_js = (
+                "if (location.hostname === 'course.pku.edu.cn' && window === window.top) {\n"
+                f"  window.__L2T_PKU_HOME_LAYOUT__ = {json.dumps(layout)};\n"
+                "}\n" + bridge_js
+            )
     art_wrapped = (
         "function __l2tRunArt(){\n"
         "  if (window.__L2T_PKU_ART_RAN__) return;\n"
@@ -352,7 +363,7 @@ class DesktopActions:
 
     def pku_get_home_layout(self):
         try:
-            return _get_local_json(self._base, "/api/pku/home/layout")
+            return _get_local_json(self._base, "/api/pku/home/layout/local")
         except Exception as exc:
             return {"error": str(exc)}
 

@@ -74,8 +74,8 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         handler._json(syncmod.load_index())
         return True
 
-    if method == "GET" and path == "/api/pku/home/layout":
-        handler._json(syncmod.get_home_layout_view())
+    if method == "GET" and path in ("/api/pku/home/layout", "/api/pku/home/layout/local"):
+        handler._json(syncmod.get_home_layout_view(include_cloud=path == "/api/pku/home/layout"))
         return True
 
     if method == "POST" and path == "/api/pku/home/classify":

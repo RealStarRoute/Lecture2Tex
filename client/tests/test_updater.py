@@ -196,7 +196,7 @@ class ClientUpdaterE2ETest(unittest.TestCase):
         self.assertEqual(calls, [False, True, False])
 
     def test_download_via_gateway(self):
-        import server
+        from client import server
         from http.server import ThreadingHTTPServer
         package = _make_client_zip(self.tmp/"pkg.zip", {"client/launch_client.py":"v2"})
         version = "2026.12.16.1"

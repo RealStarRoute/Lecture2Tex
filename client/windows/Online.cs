@@ -79,7 +79,7 @@ class Online {
         using(var zip=new ZipArchive(Assembly.GetExecutingAssembly().GetManifestResourceStream(name),ZipArchiveMode.Read)) {
             foreach(var e in zip.Entries) {
                 string dst=Path.GetFullPath(Path.Combine(root,e.FullName));
-                if(!dst.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException();
+                if(!dst.StartsWith(root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException();
                 Directory.CreateDirectory(Path.GetDirectoryName(dst));
                 e.ExtractToFile(dst,true);
             }
@@ -104,19 +104,19 @@ class Online {
                 }
                 string marker=Path.Combine(root,".desktop");
                 string version=Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString();
-                bool hasHotUpdate=File.Exists(Path.Combine(root,@".updates\state.json")) &&
-                    File.Exists(Path.Combine(root,@"client\launch_client.py"));
-                if(!File.Exists(Path.Combine(root,@"desktop\update_boot.py")) ||
+                bool hasHotUpdate=File.Exists(Path.Combine(root,".updates","state.json")) &&
+                    File.Exists(Path.Combine(root,"client","launch_client.py"));
+                if(!File.Exists(Path.Combine(root,"desktop","update_boot.py")) ||
                    !File.Exists(marker)||File.ReadAllText(marker)!=version ||
-                   !File.Exists(Path.Combine(root,@"desktop\python\pythonw.exe")) ||
-                   !File.Exists(Path.Combine(root,@"client\launch_client.py"))) {
+                   !File.Exists(Path.Combine(root,"desktop","python","pythonw.exe")) ||
+                   !File.Exists(Path.Combine(root,"client","launch_client.py"))) {
                     Extract("desktop",Path.Combine(root,"desktop"));
                     Extract("boot",Path.Combine(root,"desktop"));
                     if(!hasHotUpdate) {
                         Extract("client",root);
                     }
                     // 有热更新记录时，由固定引导器先恢复未完成的安装，再比较版本。
-                    string bundle=Path.Combine(root,@"desktop\bundled.zip");
+                    string bundle=Path.Combine(root,"desktop","bundled.zip");
                     using(var src=Assembly.GetExecutingAssembly().GetManifestResourceStream("client"))
                     using(var dst=File.Create(bundle)) src.CopyTo(dst);
                     File.WriteAllText(marker,version);
@@ -127,7 +127,7 @@ class Online {
     }
     [STAThread] static int Main(string[] args) {
         bool test=args.Length==2 && args[0]=="--prepare";
-        Application.EnableVisualStyles();
+        if(!test) Application.EnableVisualStyles();
         try {
             if(test) {
                 string root=Path.GetFullPath(args[1]);
@@ -147,14 +147,15 @@ class Online {
                 }
                 folder=task.GetAwaiter().GetResult();
             }
-            var psi=new ProcessStartInfo(Path.Combine(folder,@"desktop\python\pythonw.exe"),"-Es -X utf8 desktop/update_boot.py")
+            var psi=new ProcessStartInfo(Path.Combine(folder,"desktop","python","pythonw.exe"),"-Es -X utf8 desktop/update_boot.py")
                 {WorkingDirectory=folder,UseShellExecute=false,CreateNoWindow=true};
             psi.EnvironmentVariables.Remove("PYTHONHOME");
             psi.EnvironmentVariables.Remove("PYTHONPATH");
             Process.Start(psi);
             return 0;
         } catch(Exception ex) {
-            if(!test)MessageBox.Show(ex.Message,"记学启动失败");
+            if(test) Console.Error.WriteLine(ex.Message);
+            else MessageBox.Show(ex.Message,"记学启动失败");
             return 1;
         }
     }

@@ -943,6 +943,8 @@ def build_course_view(
                 term=str(rec.get("term") or ""),
                 teacher=teacher,
             )
+            if cloud_note.get("available"):
+                cloud_sync.prefetch_course(None, cat, cloud_note["remote_course_id"])
     except Exception:
         cloud_note["offline"] = True
     else:
@@ -1116,7 +1118,7 @@ def save_home_layout(layout: dict[str, Any]) -> dict[str, Any]:
     return norm
 
 
-def get_home_layout_view() -> dict[str, Any]:
+def get_home_layout_view(*, include_cloud: bool = True) -> dict[str, Any]:
     """返回首页布局配置，并自动融合 index.json 中已同步的课堂实录视频计数。"""
     layout = load_home_layout()
     idx = load_index()
@@ -1134,6 +1136,8 @@ def get_home_layout_view() -> dict[str, Any]:
             }
     layout["replay_status"] = replays
     layout["politics_pattern"] = _PUBLIC_POLITICS.pattern
+    if not include_cloud:
+        return layout
     cloud_cfg: dict[str, Any] = {"enabled": False, "admin_token": ""}
     cloud_notes: dict[str, dict[str, Any]] = {}
     try:

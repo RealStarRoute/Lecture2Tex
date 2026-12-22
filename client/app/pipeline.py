@@ -305,6 +305,7 @@ def native_windows_python() -> Path | None:
 
 def _native_tools_env(repo_root: Path) -> dict[str, str]:
     env = dict(os.environ)
+    env["LECTURE_CLOUD_PUBLISH_IN_CLIENT"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     tools_bin = repo_root / "tools" / "bin"
@@ -666,7 +667,7 @@ def _wsl_unavailable(prefix: list[str]) -> bool:
 def _wsl_environment(env: dict[str, str]) -> None:
     # WSL 默认只继承 WSLENV 中声明的 Windows 变量。保留调用者的其他声明。
     names = ("L2T_IGNORE_REVIEW", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NO_PROXY", "SKIP", "START_LLM", "ASR_BATCH", "GENTLE_MODE", "SCAN_WORKERS", "FFMPEG_THREADS",
-             "LECTURE_API_JOB", "LECTURE_USAGE_DB",
+             "LECTURE_API_JOB", "LECTURE_USAGE_DB", "LECTURE_CLOUD_PUBLISH_IN_CLIENT",
              "LECTURE_API_USAGE_LOG", "LECTURE_USAGE_SKIP_SQLITE",
              "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BATCH_MODEL",
              "L2T_GATEWAY_URL")
@@ -777,6 +778,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     generation_env = ondemand.ensure(components, lambda msg: on_log("准备组件 · " + msg), cancel)
     macos = sys.platform == "darwin"
     env = _native_tools_env(REPO) if macos else dict(os.environ)
+    env["LECTURE_CLOUD_PUBLISH_IN_CLIENT"] = "1"
     if macos:
         env.pop("JIXUE_SENSE_DIR", None)
         # 桌面任务只走受管网关，避免终端里的调试端点、开发密钥和跳步选项覆盖本次选择。

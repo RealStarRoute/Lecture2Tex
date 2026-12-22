@@ -927,6 +927,10 @@ echo "结构化：$V/tier1.json（调试/评测快照）"
 PDF_OUT="$(find "$V/build" -maxdepth 1 -type f -name '*.pdf' 2>/dev/null | sort | tail -n 1)"
 if [ -n "$PDF_OUT" ] && [ -f "$PDF_OUT" ]; then
   echo "成稿：  $PDF_OUT（⑦ Text to PDF）"
+  if ! skip 8 && [[ "${LECTURE_CLOUD_PUBLISH_IN_CLIENT:-0}" != "1" ]]; then
+    PYTHONPATH="$ROOT/client${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m app.cloud_sync "$V" "$PDF_OUT" ||
+      echo "⚠️ 云端同步未完成，本地 PDF 已生成" >&2
+  fi
 else
   echo "成稿：  未生成（第⑦步被跳过或编译失败）"
 fi

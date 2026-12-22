@@ -18,8 +18,8 @@ LLM 只负责写正文（定义/定理环境、公式整理、口语删减、层
 ============
 - ``--no-llm``：完全跳过 API，用 build_tex_boards.build_document_fuse()
   做确定性构建（同样带时间戳宏），适合离线验收 / 对照。
-- 单节 API 异常、超时或返回空：保留成功章节供续写，停止发布。
-  网关鉴权失败后停止发起新的模型请求。
+- 单节 API 异常、超时或返回空：该节自动退回确定性构建，不静默缺节；
+  鉴权失败或至少五分之一的章节降级时中止，避免将转写稿当作成品。
 - 公式漏写：默认从板书补录（``--no-repair-formulas`` 可关）。
 
 API
@@ -54,6 +54,27 @@ HERE = Path(__file__).resolve().parent            # steps/06_json_to_tex
 ROOT = HERE.parents[1]                            # 仓库根目录
 
 
+def _scrub_speech(text: str) -> str:
+    """语音转写进 prompt 前的确定性清洗（只作用于 speech 文本，只删不改）。
+
+    2026-11-21 实测 10-28 讲：仅靠 prompt 的「口语删减」指示，无板书的节
+    仍被模型整段照抄，正文满页「啊」「对吧」。进 prompt 前先删语气词与
+    转录腔，和输出侧 strip_fillers 互为双保险。
+    """
+    if not text:
+        return text
+    s = text
+    s = re.sub(r"(?:啊|呃|哎|嗯|哟|呀|欸|哦)+[，、,]?", "", s)
+    s = re.sub(r"[，,]?\s*(?:对吧|是吧|对不对|对不对的)[，。,]?", "", s)
+    s = re.sub(r"(这个|那个)\1", r"\1", s)
+    s = re.sub(r"[，,]?\s*(?:我们来看|我们先看|大家注意|接下来呢)[，,]?", "", s)
+    s = re.sub(r"[，,]{2,}", "，", s)
+    s = re.sub(r"[。.]{2,}", "。", s)
+    s = re.sub(r"，。", "。", s)
+    s = re.sub(r"^\s*[，,]\s*", "", s, flags=re.M)
+    return s.strip()
+
+
 def find_tectonic() -> str:
     """定位 tectonic：显式 $TECTONIC → ~/bin → /tmp → PATH。
 
@@ -69,6 +90,12 @@ def find_tectonic() -> str:
 # 档1 的 build_tex.py 是上一个流程（07_tier1_tex），跨文件夹 import。
 sys.path.insert(0, str(ROOT))
 from gateway_access import gateway_for, open_request as gateway_open
+
+def open_request(req, timeout=120):
+    """保留可测试的请求入口，网关识别和鉴权策略与远端一致。"""
+    send = gateway_open if gateway_for(req.full_url) else urllib.request.urlopen
+    return send(req, timeout=timeout)
+
 sys.path.insert(0, str(HERE))
 from build_tex import (  # noqa: E402
     _esc_text, assign_segments, check_tex, detect_cuts, ocrmix_to_tex, provenance_line,
@@ -559,8 +586,7 @@ def chat(api: str, model: str, system: str, user: str, *,
     for attempt in range(1, 61):          # 最多等 ~5 分钟
         t0 = time.monotonic()
         try:
-            send = gateway_open if gateway_for(req.full_url) else urllib.request.urlopen
-            with send(req, timeout=timeout) as r:
+            with open_request(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode("utf-8"))
             latency_ms = int((time.monotonic() - t0) * 1000)
             u = dict(d.get("usage")) if isinstance(d, dict) and isinstance(d.get("usage"), dict) else {}
@@ -721,7 +747,7 @@ _ALIGN_ENVS = {
 # 都不会出现，删掉不损失内容；但**必须只匹配纯文字上下文**——第一版正则写宽了，
 # 实测把 `$a_n$` 整个吃掉过，所以下面每条都要求两侧是中文/标点。
 _FILLER_WORDS = ("这个这个", "就是说", "我们来看", "我们先看", "大家注意", "对不对",
-                 "对吧", "是吧")
+                 "对吧", "是吧", "啊", "呃", "哎", "嗯", "哟", "呀")
 
 
 _BARE_LATEX_HINT = re.compile(
@@ -1927,6 +1953,7 @@ def load_segments_tier1(path_or_doc):
             if kind == "speech":
                 t = b.get("t")
                 span = b.get("t_span") or [t, t]
+                text = _scrub_speech(text)
                 rec = {"start": float(span[0] if span[0] is not None else 0.0),
                        "end": float(span[1] if span[1] is not None else 0.0),
                        "text": text, "src": b.get("src", "")}
@@ -2283,6 +2310,14 @@ def main(argv=None) -> int:
     auth_failed = _threading.Event()
     pending = d / ".writing-incomplete"
 
+    def stop_writing(reason: str) -> int:
+        pending.write_text(reason, encoding="utf8")
+        print(reason, file=sys.stderr, flush=True)
+        return 1
+
+    def stop_for_auth() -> int:
+        return stop_writing("模型鉴权失败（401/403），未发布。请检查网关连接并重试。")
+
     def write_chat(*args, **kwargs):
         if auth_failed.is_set():
             raise RuntimeError("模型鉴权失败，停止后续请求")
@@ -2292,12 +2327,6 @@ def main(argv=None) -> int:
             if exc.code in (401, 403):
                 auth_failed.set()
             raise
-
-    def stop_for_auth():
-        reason = "模型鉴权失败（401/403），未发布。请检查网关连接并重试。"
-        pending.write_text(reason, encoding="utf8")
-        print(reason, file=sys.stderr, flush=True)
-        return 1
 
     _lecture_title = None          # 通读分节时模型从板书上认出的本讲标题
     if args.tier1:
@@ -2630,6 +2659,8 @@ def main(argv=None) -> int:
 
     def _write_one(seg: dict, attempt: int, reason: str) -> tuple[str, list[str], bool]:
         """写一节：返回 (正文, 日志行, 是否空输出)。日志攒起来按节序打印。"""
+        if auth_failed.is_set():
+            return "", ["鉴权失败，跳过后续写稿"], True
         log: list[str] = []
         prompt = build_prompt(seg, asr["segments"], user_template)
         if reason:
@@ -2886,20 +2917,34 @@ def main(argv=None) -> int:
         for idx, seg in enumerate(segs):
             results.append(_write_one_with_preview((idx, seg)))
             print("\n".join(results[-1][1]), flush=True)
-    for seg, (txt, log, empty) in zip(segs, results):
+    for seg, (_, log, empty) in zip(segs, results):
         if workers > 1:
             print("\n".join(log))
         if empty:
             empty_segs.append(seg["label"])
-        bodies.append((seg, txt))
 
     if auth_failed.is_set():
         return stop_for_auth()
+    if len(empty_segs) * 5 >= len(segs):
+        return stop_writing(f"写稿或排版失败比例过高，{len(empty_segs)}/{len(segs)} 节未完成。"
+                            "请重试失败章节：" + ", ".join(map(str, empty_segs)))
+
+    # 兜底节只用于本地复核，不写入成功缓存；重试时仍会重新请求该节。
+    for idx, (seg, (txt, _, empty)) in enumerate(zip(segs, results)):
+        if empty:
+            txt = _fallback_section_tex(seg)
+            if not txt.strip() or "本节没有可排的内容" in txt:
+                return stop_writing(f"第 {seg['label']} 节缺少兜底素材，未发布。请重试。")
+            txt, error = validate_section(txt, d)
+            if error:
+                return stop_writing(f"第 {seg['label']} 节兜底排版失败，未发布。请重试。")
+            _preview_sections[idx].update(status="fallback", tex=txt)
+            txt = f"% L2T_SECTION_FALLBACK {seg['label']}\n" + txt
+        bodies.append((seg, txt))
     if empty_segs:
-        reason = "写稿或排版失败，未发布。请重试失败章节：" + ", ".join(map(str, empty_segs))
-        pending.write_text(reason, encoding="utf8")
-        print(reason, file=sys.stderr, flush=True)
-        return 1
+        _flush_preview()
+        print("\n  ⚠️ 有 %d 个片段写稿或排版失败：%s（已用素材兜底，需复核）"
+              % (len(empty_segs), empty_segs))
 
     if args.dry_run:
         return 0

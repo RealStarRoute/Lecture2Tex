@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import ssl
@@ -15,11 +16,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from . import config as cfgmod
 from . import vault
+
+_LOG = logging.getLogger(__name__)
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_ACTIVE: set[str] = set()
 
 _CATALOG_TTL = 20.0
 _CATALOG_MEM_LOCK = threading.Lock()
@@ -46,6 +52,21 @@ def _get_publish_lock(course_key: str) -> threading.Lock:
             lk = threading.Lock()
             _COURSE_PUBLISH_LOCKS[course_key] = lk
         return lk
+
+
+@contextmanager
+def _publish_lock(course_key: str):
+    with _get_publish_lock(course_key):
+        if os.name != "posix":
+            yield
+            return
+        # WSL 下，CLI 和客户端 Worker 也可能同时发布同一门课。
+        import fcntl
+
+        lock_path = cache_root() / f"publish-{_safe_id(course_key)}.lock"
+        with lock_path.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
 
 
 def _safe_id(raw: str) -> str:
@@ -875,8 +896,7 @@ def publish_course(
 
     if include_lectures is False:
         raise ValueError("云端仅支持单讲发布，不能单独发布合订本")
-    lock = _get_publish_lock(cid)
-    with lock:
+    with _publish_lock(cid):
         all_pdfs = [x for x in vault.list_lectures(course_name=lcourse) if x.get("has_pdf") and not x.get("writing_failed")]
         bindings = pku_sync.publishable_lectures(cid, rec, all_pdfs)
         if generated_lecture_dir is not None:
@@ -1009,3 +1029,148 @@ def publish_course(
             "skipped_lectures": len(all_pdfs) - len(lecs),
             "total_lectures": len(lecs),
         }
+
+
+def prefetch_course(cfg: dict[str, Any] | None, catalog: dict[str, Any], course_id: str) -> None:
+    """后台更新已匹配课程的合订本和单讲缓存。"""
+    entry = (catalog.get("courses") or {}).get(course_id) or {}
+    if not catalog.get("online") or not entry:
+        return
+    course_stale = bool(entry.get('booklet_signature'))
+    lectures = [lec for lec in _pack_lecture_list(course_id, entry.get("lectures") or {})
+                if not lec["up_to_date"]]
+    if not course_stale and not lectures:
+        return
+
+    with _PREFETCH_LOCK:
+        if course_id in _PREFETCH_ACTIVE or len(_PREFETCH_ACTIVE) >= 2:
+            return
+        _PREFETCH_ACTIVE.add(course_id)
+
+    def download() -> None:
+        try:
+            if course_stale:
+                try:
+                    pull_booklet(cfg, course_id)
+                except Exception as exc:
+                    _LOG.warning("合订本自动下载失败（%s）：%s", course_id, exc)
+            for lecture in lectures:
+                try:
+                    pull_lecture_pdf(cfg, course_id, lecture["lecture_key"], catalog=catalog)
+                except Exception as exc:
+                    _LOG.warning("单讲自动下载失败（%s/%s）：%s", course_id, lecture["lecture_key"], exc)
+        finally:
+            with _PREFETCH_LOCK:
+                _PREFETCH_ACTIVE.discard(course_id)
+
+    threading.Thread(target=download, daemon=True).start()
+
+
+def publish_generated_notes(work: Path, params: dict, on_log=print, *, wait: bool = False) -> None:
+    """学生端补齐本课已绑定的讲义，受信发布机沿用单讲发布。"""
+    from . import pku_sync
+
+    try:
+        endpoint = os.environ.get("L2T_GENERATED_HUB_URL", "").strip()
+        token = os.environ.get("L2T_GENERATED_HUB_TOKEN", "").strip()
+        service_publish = bool(endpoint and token)
+        cfg = ({"cloud_hub": {"enabled": True, "base_url": endpoint, "admin_token": token}}
+               if service_publish else cfgmod.load())
+        cs = cloud_settings(cfg, use_public_gateway=not service_publish)
+        if not service_publish and not (cs["enabled"] and cs["auto_publish"] and (cs["student"] or cs["admin_token"])):
+            return
+    except Exception:
+        return
+
+    if work.name == cfgmod.AUDIO_NOTES_DIR:
+        work = work.parent
+    local_course = str(params.get("course") or params.get("category") or "").strip()
+    if not local_course and work.parent.name and work.parent.name != "data":
+        local_course = work.parent.name
+    if not local_course:
+        return
+
+    pku_course_id = ""
+    raw_name = ""
+    term = ""
+    meta_p = work / "pku_meta.json"
+    if meta_p.is_file():
+        try:
+            m = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
+            pku_course_id = str(m.get("pku_course_id") or "").strip()
+        except Exception:
+            pass
+    if not pku_course_id:
+        idx = pku_sync.load_index()
+        for cid, meta in (idx.get("courses") or {}).items():
+            if (meta or {}).get("local_course") == local_course or (meta or {}).get("clean_name") == local_course:
+                pku_course_id = cid
+                raw_name = str((meta or {}).get("raw_name") or "")
+                term = str((meta or {}).get("term") or "")
+                break
+    elif pku_course_id:
+        rec = pku_sync.load_course_record(pku_course_id)
+        raw_name = str(rec.get("raw_name") or "")
+        term = str(rec.get("term") or "")
+
+    def _run(retry=True):
+        try:
+            res = publish_course(
+                cfg,
+                pku_course_id=pku_course_id or local_course,
+                clean_name=local_course,
+                local_course=local_course,
+                raw_name=raw_name,
+                term=term,
+                generated_lecture_dir=work,
+                include_tex=cs["student"],
+                service_publish=service_publish,
+            )
+            if cs["student"]:
+                if not res.get("total_lectures"):
+                    raise RuntimeError("本讲未绑定实录或找不到可发布的 PDF")
+                if res.get("failed_tex"):
+                    raise RuntimeError("讲义源码上传失败")
+                if res.get("candidate_lectures") or res.get("conflicting_lectures"):
+                    on_log("本讲存在其他云端版本，未覆盖")
+                    return
+                on_log(f"课程归档完成，新增 {res['uploaded_lectures']} 讲，已有 {res['existing_lectures']} 讲，"
+                       f"补传 TeX {res.get('uploaded_tex', 0)} 份，待重试 {res.get('failed_tex', 0)} 份，"
+                       f"候选版本 {res.get('candidate_lectures', 0)} 讲，版本冲突未发布 {res.get('conflicting_lectures', 0)} 讲")
+            elif res.get("conflicting_lectures") or res.get("candidate_lectures"):
+                on_log("本讲与云端 PDF 版本不同，未覆盖已发布版本")
+            elif res.get("existing_lectures"):
+                on_log("云端已有本讲讲义，已跳过自动发布")
+            else:
+                on_log("本讲讲义已自动发布")
+        except Exception as exc:
+            if cs["student"] and retry:
+                on_log("云端同步未完成，自动重试一次")
+                time.sleep(2)
+                return _run(False)
+            on_log(f"本地 PDF 已保留，自动发布未完成（{type(exc).__name__}），下次同步重试")
+            print(f"[cloud_sync] 自动发布失败（{local_course}）：{exc}", flush=True)
+
+    on_log(f"正在检查本讲是否需要自动发布：{local_course}")
+    # CLI 返回后进程立即结束，必须等待上传；常驻 Worker 仍可后台执行。
+    if wait or cs["student"]:
+        _run()
+    else:
+        threading.Thread(target=_run, daemon=True).start()
+
+
+def auto_publish_notes(work: Path, pdf: Path, *, on_log=print, wait: bool = False) -> None:
+    """CLI 和旧任务入口复用网关发布策略，仅处理库内的已绑定讲次。"""
+    work, pdf = Path(work).resolve(), Path(pdf).resolve()
+    lecture = work.parent if work.name == cfgmod.AUDIO_NOTES_DIR else work
+    root = vault.vault_root().resolve()
+    if not lecture.is_relative_to(root) or len(lecture.relative_to(root).parts) != 2:
+        return
+    if not pdf.is_file() or not pdf.is_relative_to(lecture):
+        return
+    publish_generated_notes(work, {"course": lecture.parent.name}, on_log=on_log, wait=wait)
+
+
+if __name__ == "__main__":
+    import sys
+    auto_publish_notes(Path(sys.argv[1]), Path(sys.argv[2]), wait=True)
