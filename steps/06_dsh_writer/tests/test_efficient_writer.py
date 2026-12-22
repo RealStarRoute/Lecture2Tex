@@ -1305,3 +1305,49 @@ A\alpha_1=\alpha_2,\quad A\alpha_n=A^n\alpha_1=-a_0\alpha_1-\cdots
             self.assertEqual(second["cache_read_tokens"],5)
             self.assertEqual(json.loads((work/"figures.json").read_text("utf8")),[])
             self.assertIn(first["failure"],reply.call_args.args[0][1]["content"])
+
+    def test_generate_succeeds_without_agents_md_in_slim_mac_engine(self):
+        """回归测试：Mac 精简引擎无 AGENTS.md 时，efficient_writer.generate 可完整完成分章写稿与落盘。"""
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lec = root / "lec"
+            lec.mkdir()
+            video = lec / "demo.mp4"
+            video.write_bytes(b"")
+            fuse = {
+                "sections": [{
+                    "title": "实对称矩阵",
+                    "blocks": [
+                        {"kind": "speech", "t": 12.0, "text": "设 A 是实对称矩阵，有正交特征向量组。"},
+                    ],
+                }]
+            }
+            fuse_bytes = json.dumps(fuse, ensure_ascii=False).encode("utf-8")
+            (lec / "fuse.json").write_bytes(fuse_bytes)
+            req = {
+                "version": 1,
+                "fuse_sha": hashlib.sha256(fuse_bytes).hexdigest(),
+                "verified": [],
+                "pending": [],
+                "references": [],
+                "visuals": {},
+            }
+            (lec / "chapter_request.json").write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
+            slim_here = root / "slim_06_dsh_writer"
+            slim_here.mkdir()
+
+            usage = dict(prompt_tokens=100, prompt_cache_hit_tokens=0, completion_tokens=80, estimated_cost_cny=0.01)
+            with patch.object(writer.dsh_writer, "HERE", slim_here), \
+                    patch.object(writer.numeric_evidence, "prepare"), \
+                    patch.object(writer, "load_api_config", return_value={}), \
+                    patch.object(writer, "APIClient") as client:
+                client.return_value.chat.return_value = (BODY + "% END-CHAPTER", usage, "stop")
+                writer.generate(lec, video)
+
+            notes = (lec / "notes.tex").read_text("utf-8")
+            self.assertIn(r"\section{矩阵}", notes)
+            self.assertIn(r"\tsmarkcopy{", notes)
+            tele = json.loads((lec / "dsh_work/dsh_telemetry.json").read_text("utf-8"))
+            self.assertEqual(len(tele["chapters"]), 1)
+            self.assertGreaterEqual(tele["linked_timestamps"], 1)

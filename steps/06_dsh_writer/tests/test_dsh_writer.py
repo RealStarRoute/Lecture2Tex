@@ -557,6 +557,28 @@ class DshFigureSelectionAndNoSummaryTest(unittest.TestCase):
         self.assertIn("contextWindow: 131072", patch_txt)
         self.assertIn("maxTokens: 32768", patch_txt)
 
+    def test_21_prepare_workspace_without_agent_files_in_slim_engine(self):
+        """回归测试：精简 Mac 引擎目录不含 AGENTS.md 时，efficient_writer 与默认 prepare 不崩溃；原生 DSH 仍强制要求。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            lec = self._make_sample_lecture(root)
+            slim_here = root / "slim_06_dsh_writer"
+            slim_here.mkdir()
+
+            with mock.patch.object(DW, "HERE", slim_here):
+                ws_no_agent = DW.prepare_dsh_workspace(lec, lec / "dsh_no_agent", include_agent_files=False)
+                self.assertTrue((ws_no_agent / "template/preamble.tex").is_file())
+                self.assertTrue((ws_no_agent / "workspace/candidate_figures.json").is_file())
+                self.assertFalse((ws_no_agent / "AGENTS.md").exists())
+                self.assertFalse((ws_no_agent / "workspace/assemble.py").exists())
+
+                ws_default = DW.prepare_dsh_workspace(lec, lec / "dsh_default")
+                self.assertTrue((ws_default / "template/preamble.tex").is_file())
+                self.assertFalse((ws_default / "AGENTS.md").exists())
+
+                with self.assertRaises(FileNotFoundError):
+                    DW.prepare_dsh_workspace(lec, lec / "dsh_strict", require_agent_files=True)
+
 
 if __name__ == "__main__":
     unittest.main()

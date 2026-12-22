@@ -207,7 +207,13 @@ class DraftTimeline:
         self.sample()
 
 
-def prepare_dsh_workspace(lecture_dir: pathlib.Path, dsh_work: pathlib.Path) -> pathlib.Path:
+def prepare_dsh_workspace(
+    lecture_dir: pathlib.Path,
+    dsh_work: pathlib.Path,
+    *,
+    include_agent_files: bool = True,
+    require_agent_files: bool = False,
+) -> pathlib.Path:
     """幂等构造隔离工作目录；若已存在有效 session_state 则保留 workspace/ 以支持断点续写。"""
     if not (lecture_dir / "fuse.json").is_file():
         raise FileNotFoundError(f"找不到互证成品：{lecture_dir / 'fuse.json'}")
@@ -242,8 +248,16 @@ def prepare_dsh_workspace(lecture_dir: pathlib.Path, dsh_work: pathlib.Path) -> 
         extra_lines=(r"\graphicspath{{../source/pictures/}{../source/}}",),
     )
     (tpl_out / "preamble.tex").write_text(preamble, encoding="utf-8")
-    shutil.copy2(HERE / "AGENTS.md", dsh_work / "AGENTS.md")
-    shutil.copy2(HERE / "assemble_sections.py", ws_out / "assemble.py")
+    if include_agent_files:
+        for src_name, dst_path in (
+            ("AGENTS.md", dsh_work / "AGENTS.md"),
+            ("assemble_sections.py", ws_out / "assemble.py"),
+        ):
+            src_path = HERE / src_name
+            if src_path.is_file():
+                shutil.copy2(src_path, dst_path)
+            elif require_agent_files:
+                raise FileNotFoundError(f"找不到 DSH 工作区所需文件：{src_path}")
 
     # 复用④⑤阶段结果分离「正式候选教学插图」与「辅助板书证据」，并按数量自动生成缩略图集
     candidates, ref_crops = FS.collect_candidate_figures(lecture_dir)
@@ -561,7 +575,7 @@ def run_dsh_writer(
         return 2
 
     prepare_start = time.monotonic()
-    dsh_work = prepare_dsh_workspace(lecture_dir, lecture_dir / "dsh_work")
+    dsh_work = prepare_dsh_workspace(lecture_dir, lecture_dir / "dsh_work", require_agent_files=True)
     dsh_home = dsh_work / ".dsh_home"
     patch_file = HERE / "dsh_patch.yml"
     state_path = dsh_work / "session_state.json"

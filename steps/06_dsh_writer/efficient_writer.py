@@ -2931,7 +2931,7 @@ def generate(lecture, video, mark_mode="copy"):
     parent = lecture / "dsh_work"
     # 每次重新写稿使用干净的材料和章节目录，不会把旧稿拼到新稿里。
     run = parent / ("draft-" + uuid4().hex[:12])
-    dsh_writer.prepare_dsh_workspace(lecture, run)
+    dsh_writer.prepare_dsh_workspace(lecture, run, include_agent_files=False)
     meta = chapter_writer.schedule(dsh_writer, lecture, run, None, dict(os.environ), 1600, 1,
                                    write_chapter=cached_writer(parent / "chapter_cache"))
     raw = (run / "output/notes.tex").read_text("utf8")

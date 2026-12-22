@@ -64,7 +64,7 @@ def build(base, dest, version, key, openssl):
         (r/rel).write_bytes(source(rel))
     # 覆盖层独立签入更新包，原始组件索引保持不变，避免重下运行库、模型和字体。
     for rel in ("run_pipeline.py", "steps/01_wholeboard_capture/scanner.py", "steps/01_wholeboard_capture/render.py", "steps/02_asr/asr_api.py", "steps/02_asr/mac_sense.py", "steps/02_asr/filetrans.py",
-                "steps/03_ocr/board_ocr.py", "steps/04_pictures/refine_figures.py", "steps/06_dsh_writer/efficient_writer.py", "steps/06_dsh_writer/numeric_evidence.py", "steps/06_dsh_writer/chapter_writer.py", "steps/06_dsh_writer/figure_selection.py", "steps/06b_content_review/content_review.py", "steps/06b_content_review/proofgrader_lite.py", "steps/06b_content_review/review_policy.py", "steps/06b_content_review/local_patch.py",
+                "steps/03_ocr/board_ocr.py", "steps/04_pictures/refine_figures.py", "steps/06_dsh_writer/dsh_writer.py", "steps/06_dsh_writer/efficient_writer.py", "steps/06_dsh_writer/numeric_evidence.py", "steps/06_dsh_writer/chapter_writer.py", "steps/06_dsh_writer/figure_selection.py", "steps/06b_content_review/content_review.py", "steps/06b_content_review/proofgrader_lite.py", "steps/06b_content_review/review_policy.py", "steps/06b_content_review/local_patch.py",
                 "steps/07_tex_to_pdf/pdf_check.py", "steps/07_tex_to_pdf/tex_to_pdf.py"):
         dest_file = r/"steps/mac_overlay"/rel
         dest_file.parent.mkdir(parents=True, exist_ok=True)
