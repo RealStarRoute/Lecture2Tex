@@ -405,6 +405,53 @@ def _is_tex_resource_error(output: str) -> bool:
     ))
 
 
+# 可安全放入 \hbox{$\displaystyle ...$} 的内部数学环境（不含顶层对齐/编号环境如 align、split）。
+_INNER_MATH_ENVS = frozenset({
+    "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "smallmatrix",
+    "matrix*", "pmatrix*", "bmatrix*", "Bmatrix*", "vmatrix*", "Vmatrix*", "smallmatrix*",
+    "psmallmatrix", "bsmallmatrix", "Bsmallmatrix", "vsmallmatrix", "Vsmallmatrix",
+    "psmallmatrix*", "bsmallmatrix*", "Bsmallmatrix*", "vsmallmatrix*", "Vsmallmatrix*",
+    "cases", "dcases", "rcases", "drcases",
+    "cases*", "dcases*", "rcases*", "drcases*",
+    "aligned", "alignedat", "gathered",
+    "array", "subarray",
+})
+
+_FORBIDDEN_DISPLAY_MATH = re.compile(
+    r"[%$]|\\(?:tag|label|verb|adjustbox|resizebox|scalebox|refstepcounter|footnote|intertext|shortintertext)\b"
+    r"|\\(?:begin|end)\b(?!\{)"
+)
+_INNER_ENV_TOKEN = re.compile(r"\\(begin|end)\{([^}\n]+)\}|\\\\")
+
+
+def _can_hbox_display_math(body: str) -> tuple[bool, bool]:
+    """检查展示公式体是否可安全放入 \\hbox{$\\displaystyle ...$} 测量并按行宽缩放。"""
+    if _FORBIDDEN_DISPLAY_MATH.search(body):
+        return False, False
+    stack: list[str] = []
+    has_inner_env = False
+    for m in _INNER_ENV_TOKEN.finditer(body):
+        kind = m.group(1)
+        if kind is None:
+            # 裸 \\ 仅在内部数学环境（矩阵、cases、aligned 等）内合法
+            if not stack:
+                return False, False
+            continue
+        env = m.group(2).strip()
+        if kind == "begin":
+            if env not in _INNER_MATH_ENVS:
+                return False, False
+            stack.append(env)
+            has_inner_env = True
+        else:
+            if not stack or stack[-1] != env:
+                return False, False
+            stack.pop()
+    if stack:
+        return False, False
+    return True, has_inner_env
+
+
 def _fit_review_copy(src: str) -> str:
     """只在编译稿出现严重越界时用于一次重排，保留原文、疑点及编号。"""
     if r"\begin{document}" not in src:
@@ -415,16 +462,18 @@ def _fit_review_copy(src: str) -> str:
 
     def fit(m):
         body = m["body"]
-        if re.search(r"[%$]|\\(?:tag|label|verb|begin|end|adjustbox|resizebox|refstepcounter|footnote)\b|\\\\", body):
+        ok, has_inner_env = _can_hbox_display_math(body)
+        if not ok:
             return m[0]
-        # 只处理独立、无编号的普通公式，超过 1.2 倍行宽的仍交给质检阻断。
+        # 普通展示公式维持 1.2 倍行宽上限；含矩阵/cases/aligned 等内部环境按 1.35 倍上限（同宽表）缩放。
+        limit = "1.35" if has_inner_env else "1.2"
         return (m["left"] + r"\begingroup\setbox0=\hbox{$\displaystyle " + body +
-                r"$}\ifdim\wd0>\linewidth\ifdim\wd0>1.2\linewidth\box0"
+                r"$}\ifdim\wd0>\linewidth\ifdim\wd0>" + limit + r"\linewidth\box0"
                 r"\else\resizebox{\linewidth}{!}{\copy0}\fi\else\box0\fi\endgroup" + m["right"])
 
-    pattern = (r"(?m)^(?P<left>[ \t]*(?:(?P<bracket>\\\[)|\$\$))"
-               r"(?P<body>(?:(?!\\\[|\\\]|\$|\n[ \t]*\n)[\s\S]){1,4000}?)"
-               r"(?P<right>(?(bracket)\\\]|\$\$))[ \t]*$")
+    pattern = (r"(?m)^(?P<left>[ \t]*(?:(?P<bracket>\\\[)|(?P<eqstar>\\begin\{equation\*\})|\$\$))"
+               r"(?P<body>(?:\\\\|(?!\\\[|\\\]|\\begin\{equation\*\}|\\end\{equation\*\}|\$|\n[ \t]*\n)[\s\S]){1,4000}?)"
+               r"(?P<right>(?(bracket)\\\]|(?(eqstar)\\end\{equation\*\}|\$\$)))[ \t]*$")
     return re.sub(pattern, fit, src)
 
 

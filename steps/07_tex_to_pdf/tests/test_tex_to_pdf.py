@@ -23,6 +23,55 @@ class ReviewLayoutTest(unittest.TestCase):
         self.assertIn(r"\flag{2}", out)
         self.assertEqual(out.count("a+b+c"), 1)
 
+    def test_refit_scales_display_math_with_inner_matrix_and_row_spacing(self):
+        src = (
+            "\\usepackage{amsmath,graphicx}\n"
+            "\\begin{document}\n"
+            "\\[\n"
+            "U^*HU = \\begin{pmatrix}\n"
+            "1 & 0\\\\[4pt]\n"
+            "0 & T^*\n"
+            "\\end{pmatrix}\n"
+            "\\begin{pmatrix}\n"
+            "\\lambda_1 & 0\\\\\n"
+            "0 & B_1\n"
+            "\\end{pmatrix}.\n"
+            "\\]\n"
+            "\\begin{equation*}\n"
+            "f(x) = \\begin{cases} 1 & x > 0 \\\\ 0 & x \\le 0 \\end{cases}\n"
+            "\\end{equation*}\n"
+            "\\end{document}\n"
+        )
+        out = T._fit_review_copy(src)
+        self.assertEqual(out.count(r"\resizebox"), 2)
+        self.assertEqual(out.count(r"1.35\linewidth"), 2)
+        self.assertIn(r"1 & 0\\[4pt]", out)
+        self.assertIn(r"\begin{cases}", out)
+
+    def test_refit_skips_unsafe_envs_loose_linebreaks_and_unbalanced_envs(self):
+        src = (
+            "\\usepackage{amsmath,graphicx}\n"
+            "\\begin{document}\n"
+            "\\[\n"
+            "a \\\\\n"
+            "b\n"
+            "\\]\n"
+            "\\[\n"
+            "\\begin{split} a &= b \\\\ c &= d \\end{split}\n"
+            "\\]\n"
+            "\\[\n"
+            "\\begin{pmatrix} 1 & 0 \\end{bmatrix}\n"
+            "\\]\n"
+            "\\[\n"
+            "\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix} \\label{eq:m}\n"
+            "\\]\n"
+            "\\end{document}\n"
+        )
+        out = T._fit_review_copy(src)
+        self.assertEqual(out.count(r"\resizebox"), 0)
+        self.assertIn(r"\begin{split}", out)
+        self.assertIn(r"\label{eq:m}", out)
+
 
 class PickTexTest(unittest.TestCase):
     def test_prefers_notes_tex(self):
