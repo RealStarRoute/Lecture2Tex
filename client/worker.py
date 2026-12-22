@@ -527,6 +527,13 @@ def _exec_summary(ex: Execution, job: dict, params: dict,
 
 
 # ------------------------------------------------------------------ 主循环 --
+def _parent_exited(parent_pid: int) -> bool:
+    """POSIX 下当桌面宿主进程退出后（如 macOS Cmd+Q），子进程被过继给 init/launchd，自动停止避免残留抢单。"""
+    if parent_pid <= 1 or os.name == "nt":
+        return False
+    return os.getppid() != parent_pid
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     default_conc = max(1, int(os.environ.get("WEBUI_WORKER_CONCURRENCY", "2") or "2"))
@@ -551,6 +558,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 快速重启时旧进程的最后一次续租可能仍有效，启动检查后还需复查。
     next_recovery = time.monotonic() + store.LEASE_SECONDS
+    try:
+        parent_pid = int(os.environ.get("L2T_PARENT_PID") or "0")
+    except ValueError:
+        parent_pid = 0
 
     def check_expired():
         nonlocal next_recovery
@@ -561,6 +572,9 @@ def main(argv: list[str] | None = None) -> int:
     if max_conc == 1:
         try:
             while True:
+                if _parent_exited(parent_pid):
+                    print("[worker] 桌面宿主进程已退出，自动停止", flush=True)
+                    break
                 check_expired()
                 job = store.claim_next(conn, args.worker_id)
                 if job is None:
@@ -610,6 +624,13 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             check_expired()
             active = [t for t in active if t.is_alive()]
+            if _parent_exited(parent_pid):
+                if not active:
+                    print("[worker] 桌面宿主进程已退出，自动停止", flush=True)
+                    break
+                wakeup.wait(timeout=args.poll)
+                wakeup.clear()
+                continue
             can_claim = len(active) < max_conc and (len(active) == 0 or gpu_gate.is_free)
             if can_claim:
                 job = store.claim_next(conn, args.worker_id)

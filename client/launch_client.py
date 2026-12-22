@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -54,12 +56,84 @@ def _port_in_use(port: int) -> bool:
 def _stop(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
-    process.terminate()
+    try:
+        process.terminate()
+    except OSError:
+        return
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+        try:
+            process.kill()
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _find_orphaned_mac_children(ps_output: str, self_pid: int) -> list[int]:
+    """解析 `ps -o pid=,ppid=,command=`，只挑选已成孤儿（ppid=1）的旧版记学 worker/server。"""
+    pids: list[int] = []
+    for raw in ps_output.splitlines():
+        parts = raw.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        cmd = parts[2]
+        if pid <= 1 or pid == self_pid or ppid != 1:
+            continue
+        if ("记学.app/" not in cmd and "Application Support/记学/" not in cmd):
+            continue
+        if "client/worker.py" in cmd or "client/server.py" in cmd:
+            pids.append(pid)
+    return pids
+
+
+def _reap_orphaned_mac_children() -> list[int]:
+    """清理上一次 macOS 退出（如 Cmd+Q）遗留的孤儿 worker/server，防止旧版本 worker 抢占新队列任务。"""
+    if sys.platform != "darwin":
+        return []
+    try:
+        uid = str(os.getuid())
+        proc = subprocess.run(
+            ["ps", "-u", uid, "-o", "pid=,ppid=,command="],
+            capture_output=True, text=True, timeout=5,
+        )
+        if proc.returncode != 0:
+            return []
+    except (OSError, subprocess.SubprocessError):
+        return []
+    targets = _find_orphaned_mac_children(proc.stdout or "", os.getpid())
+    if not targets:
+        return []
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1.5
+    alive = list(targets)
+    while alive and time.monotonic() < deadline:
+        remaining = []
+        for pid in alive:
+            try:
+                os.kill(pid, 0)
+                remaining.append(pid)
+            except OSError:
+                pass
+        alive = remaining
+        if alive:
+            time.sleep(0.1)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    print(f"[launch] 已清理 {len(targets)} 个残留旧版后台进程：{targets}", file=sys.stderr, flush=True)
+    return targets
 
 
 def _pick_path(window, folder=False):
@@ -806,9 +880,12 @@ def main(argv: list[str] | None = None) -> int:
 
     vault = project_path(args.vault).resolve()
     env = dict(os.environ, LECTURE_LOCAL_CLIENT="1", LECTURE_VAULT_DIR=str(vault),
-               WEBUI_QUEUE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+               WEBUI_QUEUE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1",
+               L2T_PARENT_PID=str(os.getpid()))
     env.setdefault("L2T_GATEWAY_URL", STUDENT_GATEWAY)
     runtime.mkdir(parents=True, exist_ok=True)
+    if mac:
+        _reap_orphaned_mac_children()
     # 桌面打开目录和本地服务使用同一个 --vault，不覆盖持久偏好。
     os.environ["LECTURE_VAULT_DIR"] = str(vault)
     if "WEBUI_QUEUE_DB" not in env and vault != (REPO / "data").resolve() and env.get("L2T_ON_DEMAND") != "1":
@@ -834,6 +911,7 @@ def main(argv: list[str] | None = None) -> int:
                                       cwd=CLIENT, env=env, stdout=log, stderr=log,
                                       creationflags=creation)
             cleanup.callback(_stop, server)
+            atexit.register(_stop, server)
             for _ in range(40):
                 if server.poll() is not None:
                     break
@@ -850,6 +928,7 @@ def main(argv: list[str] | None = None) -> int:
                                       cwd=CLIENT, env=env, stdout=log, stderr=log,
                                       creationflags=creation)
             cleanup.callback(_stop, worker)
+            atexit.register(_stop, worker)
             time.sleep(.25)
             if worker.poll() is not None:
                 print(f"任务 Worker 启动失败，日志：{log.name}", file=sys.stderr)
@@ -913,6 +992,7 @@ def main(argv: list[str] | None = None) -> int:
                         updater.mark_boot_ok(REPO)
 
             actions._window.events.loaded += confirm_boot
+            actions._window.events.closed += lambda: (_stop(worker), _stop(server))
             options = {}
             if mac:
                 options["menu"] = desktop.menu(actions, base, PKU_HOME_URL)

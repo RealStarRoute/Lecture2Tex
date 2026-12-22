@@ -13,8 +13,9 @@ import mimetypes
 import os
 import re
 import socket
-import threading
 import sys
+import threading
+import time
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1104,10 +1105,27 @@ def main():
     if not cfgmod.hosted_service() and os.environ.get("LECTURE_LOCAL_CLIENT") == "1":
         from app import cloud_study
         cloud_study.schedule_downloads(cfg)
+    if os.name != "nt" and not cfgmod.hosted_service():
+        try:
+            parent_pid = int(os.environ.get("L2T_PARENT_PID") or "0")
+        except ValueError:
+            parent_pid = 0
+        if parent_pid > 1:
+            def _watch_parent():
+                while True:
+                    time.sleep(2.0)
+                    if os.getppid() != parent_pid:
+                        try:
+                            srv.shutdown()
+                        except Exception:
+                            pass
+                        break
+            threading.Thread(target=_watch_parent, daemon=True, name="parent-watch").start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n正在退出 …（取消在跑的任务）")
+    finally:
         MGR.shutdown()
         srv.server_close()
 
