@@ -135,18 +135,8 @@ class Online {
                 Prepare(root);
                 return 0;
             }
-            string folder;
-            using(var form=new Form {Text="记学", Width=450, Height=145, StartPosition=FormStartPosition.CenterScreen,
-                ControlBox=false,FormBorderStyle=FormBorderStyle.FixedDialog}) {
-                form.Controls.Add(new Label {Text="正在启动记学，首次打开需要展开客户端…",Left=26,Top=24,Width=395,Height=30});
-                form.Controls.Add(new ProgressBar {Style=ProgressBarStyle.Marquee,Left=26,Top=65,Width=380});
-                var task=Task.Run(()=>Prepare(null));
-                while(!task.IsCompleted) {
-                    if(!form.Visible)form.Show();
-                    Application.DoEvents();Thread.Sleep(60);
-                }
-                folder=task.GetAwaiter().GetResult();
-            }
+            // The client owns the only startup window, including update progress.
+            string folder=Prepare(null);
             var psi=new ProcessStartInfo(Path.Combine(folder,"desktop","python","pythonw.exe"),"-Es -X utf8 desktop/update_boot.py")
                 {WorkingDirectory=folder,UseShellExecute=false,CreateNoWindow=true};
             psi.EnvironmentVariables.Remove("PYTHONHOME");

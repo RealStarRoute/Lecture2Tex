@@ -54,14 +54,31 @@ svg{position:absolute;width:100%;height:54vh;bottom:0;pointer-events:none}
 <script>setTimeout(()=>document.querySelector('button').hidden=false,4000)</script></html>"""
 
 
-def _show_portal(win, splash):
+def _show_portal(win, splash=None, startup=None):
     """Keep redirects in the real, hidden browser. Never proxy the sign-in form."""
     finished = threading.Event()
     lock = threading.Lock()
 
     maximized = threading.Event()
-    splash.events.maximized += maximized.set
-    splash.events.restored += maximized.clear
+    if splash:
+        splash.events.maximized += maximized.set
+        splash.events.restored += maximized.clear
+
+    def opacity(value, target=win):
+        # Keep the login surface composited behind the splash before revealing it.
+        if os.name == "nt":
+            from System import Action
+            target.native.Invoke(Action(lambda: setattr(target.native, "Opacity", value)))
+        elif sys.platform == "darwin":
+            from PyObjCTools import AppHelper
+            from webview.platforms.cocoa import BrowserView
+            AppHelper.callAfter(lambda: BrowserView.instances[target.uid].window.setAlphaValue_(value))
+
+    def dismiss():
+        if startup:
+            startup.finish()
+        else:
+            splash.destroy()
 
     def reveal():
         with lock:
@@ -70,31 +87,53 @@ def _show_portal(win, splash):
             finished.set()
         try:
             try:
+                if startup:
+                    width, height, x, y, full = json.loads((startup.folder / "geometry").read_text("utf8"))
+                    if width < 960 or height < 640:
+                        raise ValueError("minimized window")
+                    if full:
+                        maximized.set()
+                else:
+                    width, height, x, y = splash.width, splash.height, splash.x, splash.y
                 if not maximized.is_set():
-                    win.resize(splash.width, splash.height)
-                    win.move(splash.x, splash.y)
+                    win.resize(width, height)
+                    win.move(x, y)
             except Exception:
                 pass  # Some window managers do not expose geometry.
-            win.show()
-            if maximized.is_set():
-                win.maximize()
+            try:
+                opacity(.01)
+            except Exception:
+                pass
+            try:
+                win.show()
+                if maximized.is_set():
+                    win.maximize()
+                time.sleep(.65)
+            finally:
+                opacity(1.0)
+                time.sleep(.15)
         finally:
-            splash.destroy()
+            dismiss()
 
     def close():
         if not finished.is_set():
             finished.set()
             win.destroy()
 
-    splash.events.closed += close
-    win.events.closed += lambda: None if finished.is_set() else splash.destroy()
+    if splash:
+        splash.events.closed += close
+    win.events.closed += lambda: None if finished.is_set() else dismiss()
 
     def monitor():
         deadline = time.monotonic() + 90
         last, since, progress = "", time.monotonic(), 12
         while not finished.wait(.18) and time.monotonic() < deadline:
             try:
-                if splash.evaluate_js("Boolean(window.manual)"):
+                if startup and (startup.folder / "closed").exists():
+                    close()
+                    return
+                if ((startup and (startup.folder / "manual").exists()) or
+                        (splash and splash.evaluate_js("Boolean(window.manual)"))):
                     break
                 if not win.events.loaded.is_set():
                     continue
@@ -127,8 +166,11 @@ def _show_portal(win, splash):
                 else:
                     stage, label = 36, "正在检查登录状态…"
                 if stage > progress:
-                    splash.evaluate_js(f"document.getElementById('bar').style.width='{stage}%';"
-                                       f"document.getElementById('status').textContent='{label}'")
+                    if startup:
+                        startup.update(stage, label)
+                    else:
+                        splash.evaluate_js(f"document.getElementById('bar').style.width='{stage}%';"
+                                           f"document.getElementById('status').textContent='{label}'")
                     progress = stage
                 if state == "home":
                     finished.wait(.38)
@@ -141,10 +183,22 @@ def _show_portal(win, splash):
                 continue
         reveal()
 
-    splash.events.shown += lambda: threading.Thread(target=monitor, daemon=True).start()
+    def start():
+        watchdog.start()
+        if splash:
+            splash.events.loaded.wait(8)
+            if not finished.is_set():
+                try:
+                    opacity(0.0, splash)
+                    splash.show()
+                    time.sleep(.65)
+                finally:
+                    opacity(1.0, splash)
+        threading.Thread(target=monitor, daemon=True).start()
+
     watchdog = threading.Timer(92, reveal)
     watchdog.daemon = True
-    splash.events.shown += watchdog.start
+    win.events.shown += start
 
 
 OPENER = build_opener(ProxyHandler({}))
@@ -990,7 +1044,7 @@ class DesktopActions:
             return {"ok": False, "error": str(exc)}
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, startup=None) -> int:
     mac = sys.platform == "darwin"
     if mac and __name__ == "launch_client" and "mac_update" in sys.modules and REPO.name.isdecimal():
         # 旧 .app 固定从自身加载 mac_update。必须在导入桌面模块前选择团队签发的完整版本。
@@ -1010,6 +1064,10 @@ def main(argv: list[str] | None = None) -> int:
                 sys.path.pop(0)
                 print("团队版启动文件不可用，沿用入口版本", type(exc).__name__, file=sys.stderr)
             else:
+                if startup and "startup" in launch.__code__.co_varnames:
+                    return launch(argv, startup=startup)
+                if startup:
+                    startup.finish()
                 return launch(argv)
     if mac:
         from macos import desktop
@@ -1118,8 +1176,13 @@ def main(argv: list[str] | None = None) -> int:
                     js_api=desktop.bridge(actions, lambda: actions._window) if mac else actions,
                     **_PORTAL_SIZE,
                 )
-                splash = webview.create_window("记学 × 北大教学网", html=_PKU_BOOT_HTML, **_PORTAL_SIZE)
-                _show_portal(actions._window, splash)
+                splash = None
+                if startup:
+                    startup.update(33, "正在连接北大教学网…")
+                else:
+                    splash = webview.create_window("记学 × 北大教学网", html=_PKU_BOOT_HTML,
+                                                   hidden=True, background_color="#fffcf7", **_PORTAL_SIZE)
+                _show_portal(actions._window, splash, startup)
                 reg_state = _attach_pku_injector(actions._window, base, include_art=True)
                 booted = {"done": False}
 

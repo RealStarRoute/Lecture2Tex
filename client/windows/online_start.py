@@ -23,25 +23,34 @@ def configure():
 if __name__ == "__main__":
     configure()
     try:
-        from app import student_storage, updater
+        from app import startup_screen, student_storage, updater
+        screen = startup_screen.connect(ROOT, "--updated" in sys.argv)
         student_storage.configure()
         if "--updated" not in sys.argv:
             try:
-                upd = updater.run_mandatory_update_ui(ROOT)
+                upd = updater.enforce_update(ROOT, progress_cb=screen.download if screen else None)
             except updater.LauncherUpgradeRequired as exc:
+                if screen:
+                    screen.finish()
                 ctypes.windll.user32.MessageBoxW(0, str(exc), "请更新记学启动器", 48)
                 sys.exit(1)
             if upd.get("updated"):
                 # 由独立引导器在当前进程退出后重启，避免同时加载两版模块。
+                if screen:
+                    screen.handoff = True
                 sys.exit(42)
+        if screen:
+            screen.update(29, "正在初始化记学…")
         from webview.platforms import winforms
         if winforms.renderer != "edgechromium":
             raise RuntimeError("请先安装 Microsoft Edge WebView2 Runtime")
         from client.launch_client import main
-        result = main([])
+        result = main([], startup=screen)
         if result:
             raise RuntimeError("请检查本地服务启动日志和 WebView2 运行环境。")
     except Exception as exc:
+        if globals().get("screen"):
+            screen.finish()
         (ROOT/"startup.log").write_text(traceback.format_exc(), encoding="utf8")
         ctypes.windll.user32.MessageBoxW(0, f"{exc}\n详情请看 {ROOT/'startup.log'}", "记学启动失败", 16)
         sys.exit(1)

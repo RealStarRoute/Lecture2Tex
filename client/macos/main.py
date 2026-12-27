@@ -19,9 +19,14 @@ def main():
     log = logs / "startup.log"
     with log.open("a", encoding="utf-8", buffering=1) as output:
         sys.stderr = output
+        screen = None
         try:
             if (ROOT / "mac_version").exists() and "--self-test" not in sys.argv:
                 import mac_update
+                if len(sys.argv) == 1:
+                    # Do not import the bundled app package ahead of the selected hot update.
+                    import runpy
+                    screen = runpy.run_path(str(CLIENT / "app/startup_screen.py"))["connect"](ROOT, False)
                 home = Path.home() / "Library/Application Support/记学/热更新"
                 try:
                     selected = mac_update.select(ROOT, home, (ROOT / "mac_origin").read_text().strip(), output)
@@ -44,11 +49,19 @@ def main():
                 for test in ("smoke_vision.py", "smoke_pipeline.py"):
                     subprocess.run([sys.executable, str(CLIENT / "macos" / test)], check=True)
                 return 0
-            result = launch_client.main()
+            if screen and "startup" in launch_client.main.__code__.co_varnames:
+                screen.update(29, "正在初始化记学…")
+                result = launch_client.main(startup=screen)
+            else:
+                if screen:
+                    screen.finish()
+                result = launch_client.main()
         except Exception:
             traceback.print_exc()
             result = 1
         finally:
+            if screen:
+                screen.finish()
             sys.stderr = sys.__stderr__
     if result and len(sys.argv) == 1:
         from AppKit import NSAlert
