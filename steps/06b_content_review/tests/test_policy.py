@@ -8,6 +8,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import review_policy as policy
 
 
+class OccupationCountTests(unittest.TestCase):
+    def test_exact_count_only(self):
+        for n,e,actual in [(6,8,3),(2,3,2),(3,2,2)]:
+            quote = rf"占据方式共有 \({actual}\) 种"
+            line = f"费米子每个能级最多占据两个粒子，总能量为{e}E与{n}个粒子，"+quote
+            item = dict(quote=quote,check=f"sum(n_i)={n}, sum(i*n_i)={e}, n_i<=2 的所有解共 9 组")
+            check = policy._occupation_count_rebuttal
+            self.assertTrue(check(item,line))
+            self.assertFalse(check(item,line+"，能级间距不等"))
+            self.assertFalse(check(dict(item,check=item["check"].replace("<=2","<=1")),line))
+            wrong = r"占据方式共有 \(9\) 种"
+            self.assertFalse(check(dict(item,quote=wrong,check=item["check"].replace("9 组","8 组")),line.replace(quote,wrong)))
+
+
 def report(issues):
     return dict(confirmed_errors=issues, pending=[], notes={"sha256": "old"},
                 coverage={"review": {"status": "ok"}})
@@ -18,6 +32,38 @@ def scan(*rows):
 
 
 class PolicyTest(unittest.TestCase):
+    def test_single_focus_vote_cannot_both_exonerate_and_convict(self):
+        x = dict(category="formula_error", reason="不等号方向错误", check="代入 a=-12, b=-10, -12<-10",
+                 agreement="focus", provenance="focus_review", independent_votes=1,
+                 conclusion="首审理解有误，原文公式在代数定义下正确，无需修正。")
+        self.assertEqual(policy.grade(x), "E")
+        for extra in (dict(independent_votes=2), dict(agreement="strict"),
+                      dict(conclusion="原式正确，无需修改，但推导中间的约分不成立。"),
+                      dict(conclusion="改后的式子正确，无需修改。")):
+            self.assertEqual(policy.grade(dict(x, **extra)), "A")
+
+    def test_classroom_shortcuts_do_not_become_high_priority_repairs(self):
+        for reason, check in (("跳过两个中间步骤", "取 x=1 代入即可得到该式"),
+                              ("未再次说明前提", "前文取 n=2，此处沿用"),
+                              ("推导过快", "将前式展开得 a=b+c"),
+                              ("缺少证明", "代入定义即可")):
+            item = dict(reason=reason, check=check, confidence="high")
+            self.assertEqual(policy.challenge(item, {}, lambda *_: self.fail("不应仲裁普通跳步")), "C")
+        for reason, check in (("省略中间步骤，结论错误", "代入 x=0 得 1=0"),
+                              ("未给出条件", "反例为 x=-1，此时结论不成立"),
+                              ("没有说明分母为零", "取 x=1 后无法定义该式")):
+            self.assertIn(policy.grade(dict(reason=reason, check=check)), ("A", "B"))
+
+    def test_omissions_keep_concrete_counterexamples_for_defense(self):
+        for reason, check, verification in (
+                ("未明确 x 非负的前提", "取 x=-2，左端=2，右端=-2", "2≠-2"),
+                ("未给出 a 非零条件", "取 a=0 得 0/0，原式无定义", ""),
+                ("未说明 x>1", "代入 x=1/2 得 1/4<1/2", "")):
+            item = dict(reason=reason, check=check, verification=verification, check_type="counterexample")
+            self.assertIn(policy.grade(item), ("A", "B"))
+        for check in ("无反例，代入即得，推导无矛盾", "未找到有效反例，取 x=1 即得", "展开得等式，并无矛盾"):
+            self.assertEqual(policy.grade(dict(reason="略去展开过程", check=check)), "C")
+
     def test_order_domain(self):
         def detect(text):
             return list(policy.rule_findings({"lines": [{"text": text, "line": 225}]}))
@@ -109,6 +155,26 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(issue["state"], "withdrawn")
         self.assertEqual(cb.call_count, 2)
 
+    def test_unknown_defense_needs_explicit_independent_recalculation(self):
+        from unittest.mock import patch
+        issue = dict(tex_line=1, quote="2+2=5", reason="加法结果错误", check="反例，代入 2+2=4",
+                     category="formula_error", provenance="focus_review", confidence="high",
+                     verification="原式两边不同", check_type="algebraic_derivation")
+        with patch.dict("os.environ", {"L2T_GPU_ECONOMY": "1"}):
+            for proof, level in (("L1，复算左边2+2=4，与右边5不等", "A"),
+                                 ("L33，复算左边2+2=4，与右边5不等", "E"),
+                                 ("L1，貌似有点问题，建议自己再看看", "E")):
+                primary = Mock(return_value=json.dumps(dict(decision="unknown", proof="L1 条件可能不确定，目前无结论")))
+                primary.second_judge = Mock(return_value=json.dumps(dict(decision="error", proof=proof)))
+                actual = dict(issue)
+                self.assertEqual(policy.challenge(actual, {}, primary, scan=scan("2+2=5")), level)
+                sent = primary.second_judge.call_args[0][0][-1]["content"]
+                self.assertNotIn("原式两边不同", sent)
+                self.assertNotIn("加法结果错误", sent)
+                primary.second_judge.reset_mock()
+                self.assertEqual(policy.challenge(dict(issue, confidence="medium"), {}, primary, scan=scan("2+2=5")), "E")
+                primary.second_judge.assert_not_called()
+
     def test_silence_does_not_resolve(self):
         issue = dict(quote="bad", tex_line=1, severity="A", category="formula")
         old, new = report([issue]), report([])
@@ -122,6 +188,34 @@ class PolicyTest(unittest.TestCase):
         policy.carry(changed, new, scan("fixed"), Mock(side_effect=[ok, "{}"]))
         self.assertEqual(changed["status"], "errors")
         self.assertTrue(changed["confirmed_errors"][0]["needs_relocation"])
+
+    def test_qualified_unchanged_formula_still_needs_two_fresh_votes(self):
+        from unittest.mock import patch
+        good = json.dumps(dict(decision="fixed",proof="L1 已限定压强恒定，代入得到正比关系"))
+        original = "平均自由程与温度成正比"
+        condition = "在压强 p 恒定时，"
+        issue = dict(quote=original, category="missing_condition", tex_line=1)
+        with patch.dict(policy.os.environ, L2T_GPU_ECONOMY="1"):
+            first = Mock(return_value=good)
+            first.second_judge = Mock(return_value=good)
+            runs = lambda text: policy.acceptance(issue, scan(text), 1, 1, first, previous_body=original)
+            self.assertFalse(runs(original)["accepted"])
+            self.assertTrue(runs(condition+original)["accepted"])
+            first.second_judge.return_value = json.dumps(dict(decision="open", proof="L1 还缺其他物理前提"))
+            self.assertFalse(runs(condition+original)["accepted"])
+            self.assertEqual(first.second_judge.call_count,2)
+
+    def test_first_judge_focus_goes_to_other_defender_and_preserves_arbitration(self):
+        from unittest.mock import patch
+        item = dict(tex_line=1,quote="2+2=4",reason="算术矛盾",check="2+2=5",
+                    category="formula_error",provenance="focus_review",confidence="high",focus_reviewer="judge-1")
+        primary = Mock(return_value=json.dumps(dict(decision="valid",proof="L1 独立验算，2+2=4 与原文一致")))
+        primary.second_judge = Mock(return_value=json.dumps(dict(decision="defend",proof="L1 正确，因为 4-2=2 成立")))
+        with patch.dict(policy.os.environ, L2T_GPU_ECONOMY="1"):
+            self.assertEqual(policy.challenge(item, {}, primary,scan=scan("2+2=4")), "E")
+        self.assertEqual(item["defense_reviewer"], "judge-2")
+        self.assertEqual(item["arbitration"]["decision"],"valid")
+        self.assertEqual(item["state"],"withdrawn")
 
     def test_candidate_separate(self):
         base = report([dict(quote="old", tex_line=1)])

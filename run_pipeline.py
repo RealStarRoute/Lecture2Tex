@@ -12,6 +12,7 @@ SKIP=1..9 与 GENTLE_MODE 硬件自适应调度，同时保持与 run.sh 一致�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -117,6 +118,9 @@ def _vram_mb() -> int:
 
 def _prepare_base_env() -> dict[str, str]:
     env = dict(os.environ)
+    # 预识别仅使用本次任务的临时目录，避免继承上级进程的过期信号。
+    env.pop("L2T_CAPTURE_PREVIEW_DIR", None)
+    env.pop("JIXUE_ASR_OCR_BARRIER", None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
 
@@ -144,8 +148,16 @@ def _prepare_base_env() -> dict[str, str]:
         for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                   "NUMEXPR_NUM_THREADS", "TORCH_NUM_THREADS"):
             env.setdefault(k, str(budget))
+        fast_local = (IS_WIN and cpus >= 24 and env.get("L2T_GPU_ECONOMY") == "1"
+                      and env.get("ASR_BACKEND") == "local" and env.get("L2T_CPU_ONLY") != "1"
+                      and _total_ram_mb() >= 16000)
         if not env.get("SCAN_WORKERS"):
-            env["SCAN_WORKERS"] = "1" if cpus <= 8 else "2"
+            env["SCAN_WORKERS"] = "6" if fast_local else ("1" if cpus <= 8 else "2")
+        if fast_local:
+            env.setdefault("BOARDSCAN_READERS", "3")
+            if cpus >= 32 and _total_ram_mb() >= 24576:
+                env.setdefault("BOARDSCAN_PANEL_READERS", "6")
+                env.setdefault("BOARDSCAN_GPU_BATCH", "1")
         if not env.get("BOARDSCAN_RENDER_MAX_FRAMES"):
             ram = _total_ram_mb()
             env["BOARDSCAN_RENDER_MAX_FRAMES"] = "16" if (0 < ram <= 10240) else "24"
@@ -231,6 +243,32 @@ def _run_stage_once(cmd, log_path, env, mode):
     return int(proc.returncode)
 
 
+def _exclude_portal_screens(v: Path, outdir: Path) -> bool:
+    """Use current OCR only. Retain excluded metadata and original images for local diagnosis."""
+    manifest = v / "boards.json"
+    if not manifest.is_file():
+        return False
+    doc = json.loads(manifest.read_bytes())
+    from steps.figure_schema import is_portal_screen
+    keep, excluded = [], []
+    for board in doc.get("boards", []):
+        portal = is_portal_screen(outdir, board.get("image"))
+        (excluded if portal else keep).append(board)
+    if not excluded:
+        return False
+    doc["boards"] = keep
+    doc.setdefault("excluded_portal_screens", []).extend(excluded)
+    with tempfile.NamedTemporaryFile(dir=v, delete=False) as tmp:
+        pending = Path(tmp.name)
+        tmp.write(json.dumps(doc, ensure_ascii=False, indent=1).encode())
+    try:
+        pending.replace(manifest)
+    finally:
+        pending.unlink(missing_ok=True)
+    print(f"  已排除校园网服务页 {len(excluded)} 张，保留教学画面 {len(keep)} 张", flush=True)
+    return not keep
+
+
 def _board_images(v: Path) -> list[str]:
     bj = v / "boards.json"
     if bj.is_file():
@@ -253,6 +291,39 @@ def _board_images(v: Path) -> list[str]:
         if not p.stem.endswith(("_src", "_ocr", "_revealed", "_ink")):
             out.append(p.relative_to(v).as_posix())
     return out
+
+
+def _copy_verified_preview(folder, work, outdir, rels):
+    """只导入本次任务的同名、同模式、逐字节相同且结果完整的主图。"""
+    import filecmp
+    def modes(root):
+        return {row["image"]: row.get("mode") for row in
+                json.loads((root / "boards.json").read_bytes())["boards"]}
+    before, after = modes(folder), modes(work)
+    outdir.mkdir(exist_ok=True)
+    missing = []
+    for rel in rels:
+        if rel not in before or rel not in after or before[rel] != after[rel]:
+            missing.append(rel)
+            continue
+        name = Path(rel).stem + ".board_ocr.json"
+        try:
+            src = folder / "board_ocr_pass1" / name
+            raw = src.read_bytes()
+            item = json.loads(raw)
+            if (not isinstance(item, dict) or not isinstance(item.get("regions"), list)
+                    or item.get("n_regions") != len(item["regions"])
+                    or not filecmp.cmp(folder/rel, work/rel, shallow=False)):
+                missing.append(rel)
+                continue
+            (outdir / name).write_bytes(raw)
+            overlay = Path(rel).stem + ".regions.png"
+            if (src.parent / overlay).is_file():
+                shutil.copyfile(src.parent / overlay, outdir / overlay)
+        except (OSError, ValueError):
+            missing.append(rel)
+    print(f"  首轮 OCR 核对复用 {len(rels)-len(missing)} 张，新增或变化 {len(missing)} 张", flush=True)
+    return missing
 
 
 def _current_first_pass(v: Path) -> bool:
@@ -316,6 +387,25 @@ def _parse_args(argv: list[str]) -> tuple[Path, Path, str, str, bool]:
     return workdir, vid, ocr_backend, tex_backend, audio_only
 
 
+def _compile_retry_key(work: Path, env: dict) -> str:
+    """为同一队列任务的原稿、审校结论和证据生成指纹。配置还须由评审入口重新核验。"""
+    if (not env.get("L2T_REVIEW_JOB_ID") or env.get("L2T_AUTO_PDF") != "1"
+            or env.get("L2T_FORCE_REVIEW") == "1" or env.get("L2T_IGNORE_REVIEW") == "1"
+            or env.get("CONTENT_REVIEW_NO_MODEL") == "1"
+            or any(env.get(k, "1") != "1" for k in ("CONTENT_REVIEW", "CONTENT_PATCH", "CONTENT_REWRITE"))):
+        return ""
+    data = [env.get(k) for k in ("L2T_REVIEW_JOB_ID", "CONTENT_REVIEW_TIMEOUT", "L2T_GPU_ECONOMY")]
+    names = ["notes.tex", "content_review.json", "fuse.json"]
+    if (work / "chapter_request.json").is_file():
+        names += ["chapter_request.json", "fuse.verified.json"]
+    try:
+        for name in names:
+            data.append(hashlib.sha256((work / name).read_bytes()).hexdigest())
+    except OSError:
+        return ""
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     t_all = time.time()
@@ -363,7 +453,10 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("CONTENT_REVIEW_WORKFLOW", "repeat-and-aggregate")
         env.setdefault("CONTENT_REVIEW_RUNS", "2")
         env.setdefault("CONTENT_REVIEW_MODEL", "qwen/qwen3.5-plus")
-        env.setdefault("CONTENT_REVIEW_WORKERS", "5")
+        local_gpu = IS_WIN and env.get("ASR_BACKEND") == "local"
+        env.setdefault("CONTENT_REVIEW_WORKERS", "6" if local_gpu else "5")
+        if local_gpu:
+            env.setdefault("CHAPTER_WRITER_WORKERS", "8")
         # 普通审稿只输出结构化发现。截断会自动扩容重审，补丁仍可显式扩大预算。
         env.setdefault("CONTENT_REVIEW_MAX_TOKENS", "3072")
         env.setdefault("CONTENT_REVIEW_TIMEOUT", "180")
@@ -375,13 +468,14 @@ def main(argv: list[str] | None = None) -> int:
     early_ocr_rc = None
     pictures_already_ran = False
     two_pass = False
+    no_board = False
 
-    def run_asr(cur_two_pass: bool) -> int:
+    def run_asr(cur_two_pass: bool, barrier=None) -> int:
         ocr_ctx: list[str] = []
         terms_arg: list[str] = []
-        if cur_two_pass and (v / "ocr.pass1.json").is_file():
+        if cur_two_pass and (barrier or (v / "ocr.pass1.json").is_file()):
             ocr_ctx = ["--ocr", str(v / "ocr.pass1.json")]
-        elif (v / "ocr.json").is_file():
+        elif not no_board and (v / "ocr.json").is_file():
             ocr_ctx = ["--ocr", str(v / "ocr.json")]
         if not ocr_ctx:
             terms_arg = ["--hotwords-file", str(STEPS / "02_asr" / "hotwords-default.txt")]
@@ -406,7 +500,10 @@ def main(argv: list[str] | None = None) -> int:
                 "--json", str(v / "asr.json"),
                 "--srt", str(srt_out),
             ]
-        return _run_to_log(cmd, logs / "asr.log", stage_env())
+        child_env = stage_env()
+        if barrier:
+            child_env["JIXUE_ASR_OCR_BARRIER"] = str(barrier)
+        return _run_to_log(cmd, logs / "asr.log", child_env)
 
     def run_pictures(lines_arg: str = "ocr.json") -> int:
         rels = _board_images(v)
@@ -460,32 +557,51 @@ def main(argv: list[str] | None = None) -> int:
             return ["--asr", str(v / "asr.json"), "--boards-json", str(v / "boards.json")]
         return []
 
-    def run_ocr(outdir: Path, out_json: Path, extra: list[str] | None = None) -> int:
+    def recognize(source, outdir, rels, extra=None, *, label=None, append=False):
+        workers = env.get("OCR_WORKERS", "4")
+        if economy and outdir.name == "board_ocr_pass1":
+            workers = env.get("OCR_PASS1_WORKERS", workers)
         ocr_args = (
             ["--task", env.get("OCR_TASK", "board"), "--no-think",
              "--upscale", env.get("OCR_UPSCALE", "2"),
-             "--workers", env.get("OCR_WORKERS", "4")]
+             "--workers", workers]
             if ocr_backend == "api"
             else ["--task", "auto"]
         )
-        rels = _board_images(v)
         log_file = logs / f"{outdir.name}.log"
         with tempfile.TemporaryDirectory(prefix="l2t_ocr_") as td:
             stage = Path(td)
             for rel in rels:
-                _stage_image(v / rel, stage / Path(rel).name)
+                _stage_image(source / rel, stage / Path(rel).name)
             print(f"  板页主图 {len(rels)} 张（已排除 _src/_ocr/_revealed/_ink）", flush=True)
             cmd = [
                 py, "-u", str(STEPS / "03_ocr" / "board_ocr.py"),
                 str(stage), "--mode", ocr_mode, *ocr_args,
                 "--ocr-backend", ocr_backend, "--outdir", str(outdir),
-                *(extra or (["--boards-json", str(v / "boards.json")] if economy else [])),
+                *(extra or (["--boards-json", str(source / "boards.json")] if economy else [])),
             ]
-            rc = _run_to_log(cmd, log_file, stage_env())
+            rc = _run_to_log(cmd, log_file, stage_env(label), append=append)
         if rc != 0:
             _print_tail(log_file, 5, stream=sys.stderr)
             return rc
         _print_tail(log_file, 2)
+        return 0
+
+    def run_ocr(outdir: Path, out_json: Path, extra: list[str] | None = None, *, preview=None) -> int:
+        rels = _board_images(v)
+        if preview is not None:
+            folder, task = preview
+            if (rc := task.result()):
+                return rc
+            rels = _copy_verified_preview(folder, v, outdir, rels)
+        if rels or preview is None:
+            rc = recognize(v, outdir, rels, extra, append=preview is not None)
+            if rc:
+                return rc
+        if outdir.name == "board_ocr_pass1" and _exclude_portal_screens(v, outdir):
+            out_json.write_text(json.dumps(dict(schema="board_ocr.aggregate/1", n_boards=0,
+                                               n_regions=0, lines=[])), encoding="utf8")
+            return 0
         collect_log = logs / "collect_ocr.log"
         rc2 = _run_to_log(
             [py, "-u", str(STEPS / "03_ocr" / "collect_board_ocr.py"),
@@ -494,6 +610,52 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print_tail(collect_log, 1)
         return rc2
+
+    def asr_with_ocr(capture=None, preview_dir=None):
+        nonlocal asr_already_ran
+        # 先加载模型和切音频。每次尝试使用独立信号，首轮失败时禁止读取旧版 OCR。
+        with tempfile.TemporaryDirectory(dir=logs) as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+            signal = Path(tmp).resolve()
+            pending = signal / "capture_pending"
+            if capture is not None:
+                pending.touch()
+            task = pool.submit(run_asr, True, signal)
+            rc = 1
+            try:
+                preview = None
+                if capture is not None:
+                    # CPU 解码与分页同时开始，预识别仍须等主图清单原子发布。
+                    while not capture.done():
+                        if (preview_dir / "boards.json").is_file():
+                            label = "3/7 板级 OCR · 首轮（给 ASR 当上下文）"
+                            print("  同屏板书检查中，主图开始首轮 OCR", flush=True)
+                            preview = (preview_dir, pool.submit(
+                                recognize, preview_dir, preview_dir / "board_ocr_pass1",
+                                _board_images(preview_dir), label=label))
+                            break
+                        time.sleep(.2)
+                    if capture.result():
+                        return rc
+                    try:
+                        manifest = json.loads((v / "boards.json").read_bytes())
+                    except (ValueError, OSError):
+                        return None
+                    if not isinstance(manifest, dict) or not manifest.get("boards"):
+                        # 交回已有的纯音频路径。阻止此次预加载读取历史 OCR。
+                        return None
+                    pending.unlink()
+                    say("3/7 板级 OCR · 首轮（给 ASR 当上下文）")
+                rc = run_ocr(v / "board_ocr_pass1", v / "ocr.pass1.json", preview=preview)
+            finally:
+                (signal / ("ready" if rc == 0 else "failed")).touch()
+            if rc:
+                return rc
+            say("2/7 ASR 转写（Qwen3-ASR，板书上下文）")
+            asr_already_ran = True
+            if task.result() != 0:
+                _print_tail(logs / "asr.log", 8, stream=sys.stderr)
+                return 1
+        return 0
 
     def run_ocr_final() -> int:
         rc = run_ocr(v / "board_ocr", v / "ocr.json", asr_ctx_args())
@@ -504,7 +666,7 @@ def main(argv: list[str] | None = None) -> int:
             rc_arb = _run_to_log(
                 [py, "-u", str(STEPS / "03_ocr" / "arbitrate.py"),
                  str(v / "board_ocr_pass1"), str(v / "board_ocr"),
-                 "--images", str(v / "boards")],
+                 "--images", str(v / "boards"), "--workers", env.get("OCR_WORKERS", "6")],
                 arb_log, stage_env(),
             )
             if rc_arb == 0:
@@ -572,7 +734,23 @@ def main(argv: list[str] | None = None) -> int:
                 return rc_asr
             _print_tail(logs / "asr.log", 4)
         else:
-            rc_cap = _run_to_log(cap_cmd, logs / "wholeboard_capture.log", stage_env())
+            cap_log = logs / "wholeboard_capture.log"
+            if (economy and IS_WIN and parallel_pipeline and env.get("ASR_BACKEND") == "local"
+                    and env.get("BOARDSCAN_PANEL_READERS") == "6" and not skip(2) and not skip(3)
+                    and env.get("OCR_PASS1_READY") != "1" and env.get("L2T_OVERLAP_OCR", "1") == "1"):
+                # 分页时先解码音频，直到采集退出才允许语音模型占用显存。
+                with tempfile.TemporaryDirectory(dir=logs) as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+                    folder = Path(tmp).resolve()
+                    cap_env = dict(stage_env(), L2T_CAPTURE_PREVIEW_DIR=str(folder))
+                    capture = pool.submit(_run_to_log, cap_cmd, cap_log, cap_env)
+                    while not capture.done():
+                        if (folder / "render.started").is_file() or (folder / "boards.json").is_file():
+                            early_ocr_rc = asr_with_ocr(capture, folder)
+                            break
+                        time.sleep(.2)
+                    rc_cap = capture.result()
+            else:
+                rc_cap = _run_to_log(cap_cmd, cap_log, stage_env())
             if rc_cap != 0:
                 print(f"  整板采集失败（退出码 {rc_cap}），日志：{logs / 'wholeboard_capture.log'}", file=sys.stderr)
                 _print_tail(logs / "wholeboard_capture.log", 8, stream=sys.stderr)
@@ -603,6 +781,10 @@ def main(argv: list[str] | None = None) -> int:
             say("3/7 板级 OCR · 首轮（给 ASR 当上下文）")
             if env.get("OCR_PASS1_READY", "0") == "1" and (v / "ocr.pass1.json").is_file() and (v / "ocr.pass1.json").stat().st_size > 0:
                 print("  复用已校验的首轮 OCR", flush=True)
+            elif (economy and IS_WIN and parallel_pipeline and env.get("ASR_BACKEND") == "local"
+                  and not asr_already_ran and not skip(2) and _total_ram_mb() >= 16000):
+                if (rc := asr_with_ocr()):
+                    return rc
             else:
                 rc = run_ocr(v / "board_ocr_pass1", v / "ocr.pass1.json")
                 if rc != 0:
@@ -661,6 +843,12 @@ def main(argv: list[str] | None = None) -> int:
                 env.pop("JIXUE_SENSE_DIR", None)
                 if run_asr(True):
                     print("  Filetrans 不可用，沿用已保存的本地转写并保留板书互证", flush=True)
+
+    if two_pass and not no_board and (v / "boards.json").is_file():
+        current = json.loads((v / "boards.json").read_bytes())
+        if current.get("excluded_portal_screens") and current.get("boards") == []:
+            no_board, two_pass = True, False
+            print("  仅有网络服务页，继续按音频生成", flush=True)
 
     # ── ③b OCR 终稿（+ 可选并行 ④ 提图）──────────────────────────────────
     if not skip(3) and two_pass:
@@ -852,6 +1040,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         return r.returncode, (r.stdout or "").strip()
 
+    # 编译失败凭据只供紧邻的同任务重试使用。旧日志、已成功交付或未进入编译均不算。
+    failure_file = logs / ".review_compile_failed"
+    try:
+        previous_failure = failure_file.read_text("ascii")
+        failure_file.unlink()
+    except (OSError, ValueError):
+        previous_failure = ""
+    compile_key = ""
+    resumed_state = ""
+    if (previous_failure and env.get("L2T_RESUME_FAILED_COMPILE") == "1"
+            and all(skip(n) for n in (1, 2, 3, 4, 5, 7)) and not skip(8) and not skip(9)
+            and previous_failure == _compile_retry_key(v, env)):
+        check_rc, state = review_query("--check-compile-retry")
+        if check_rc == 0 and state in ("errors_after_patch", "patch_refused"):
+            resumed_state, compile_key = state, previous_failure
+
     tex_to_compile = v / "notes.tex"
     if env.get("L2T_IGNORE_REVIEW") == "1":
         tex_to_compile = v / "notes.annotated.tex"
@@ -868,7 +1072,10 @@ def main(argv: list[str] | None = None) -> int:
             if not skip(7):
                 print("  ⚠️ 没有 notes.tex（⑥ 被跳过？）：校验无输入，已跳过", file=sys.stderr, flush=True)
             review_state = "no_notes"
-        elif skip(7) and review_query("--check-report")[0] == 0:
+        elif resumed_state:
+            review_state = resumed_state
+            print("  上次编译失败，原稿已完成双审与三轮纠错，保留未解决项和原审校结论，仅重试编译。", flush=True)
+        elif skip(7) and env.get("L2T_FORCE_REVIEW") != "1" and review_query("--check-report")[0] == 0:
             review_state = "reused"
             print(f"  复用已有校验报告：{v / 'content_review.json'}（notes.tex 与评审配置均未变）", flush=True)
         else:
@@ -912,6 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
                     _print_tail(patch_log, 8)
                     _, p_word = review_query("--status-word")
                     p_word = p_word or "missing"
+                    if p_word == "errors" and p_rc in (1, 5) and not skip(8):
+                        compile_key = _compile_retry_key(v, env)
                     if p_rc == 0 and p_word == "pass":
                         review_state = "patched"
                     elif p_rc in (1, 3):
@@ -963,6 +1172,9 @@ def main(argv: list[str] | None = None) -> int:
         if req:
             from numeric_evidence import check_anchors
             check_anchors(tex_to_compile.read_text("utf8"), req["verified"])
+        if resumed_state and compile_key != _compile_retry_key(v, env):
+            print("原稿、审校记录或材料在恢复期间发生变化，已停止编译，请重新校验。", file=sys.stderr)
+            return 1
         say("7/7 TeX to PDF（本地编译）")
         pdf_log = logs / "tex_to_pdf.log"
         rc_pdf = _run_to_log(
@@ -971,6 +1183,11 @@ def main(argv: list[str] | None = None) -> int:
             pdf_log, stage_env(),
         )
         if rc_pdf != 0:
+            if compile_key and rc_pdf in (1, 2, 4) and compile_key == _compile_retry_key(v, env):
+                try:
+                    failure_file.write_text(compile_key, encoding="ascii")
+                except OSError:
+                    print("  未能保存编译失败记录，下次将重新校验", file=sys.stderr)
             print(f"⚠️ PDF 编译失败；详见 {pdf_log}", file=sys.stderr, flush=True)
             _print_tail(pdf_log, 12, stream=sys.stderr)
             return 1

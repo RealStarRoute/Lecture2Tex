@@ -37,6 +37,10 @@
   name: '@deepseek-ai/dsh-tool-web'
   disabled: true
 
+# Headless jobs are identified by the scheduler. Do not bill a second request for a UI title.
+- id: session-title-llm
+  disabled: true
+
 - id: session-telemetry-otel
   name: '@deepseek-ai/dsh-session-telemetry-otel'
   disabled: true

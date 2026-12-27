@@ -28,8 +28,12 @@ VISION = {
     "models/diagram_v7_yolo11s.pt": "cb4c7f64c6955491ac8098cd32cb71eb938bbb67e592cb1d2ef5b4a6e5f90b69",
 }
 PRIVATE = re.compile(rb"10\.129\.80\.196|sk-[\w-]{24,}|l2t_a_[\w-]{16,}|BEGIN .*PRIVATE KEY-----")
+SERVER_ONLY = {"dsh_worker_server.py", "asr_gateway.py", "filetrans_api.py", "dsh_gateway.py"}
 FILES = {
     "steps/figure_schema.py", "steps/config_center.py",
+    "steps/06_dsh_writer/keypoints.py", "steps/06_dsh_writer/slide_context.py",
+    "steps/06_dsh_writer/energy_signs.py",
+    "steps/06_dsh_writer/transport_consistency.py",
     "gateway_access.py", "pipeline_dag.py", "run_pipeline.py", "lecture2tex.json",
     "client/server.py", "client/worker.py", "client/launch_client.py", "client/app/l2t-edge.pem",
     "eval/filter_screen_boards.py", "eval/quality_scorecard.py", "eval/cost_report.py",
@@ -67,7 +71,8 @@ def source_names():
     names = FILES.copy()
     for name in tracked:
         path = Path(name)
-        if any(p.startswith(".") or p == "tests" for p in path.parts) or path.name.startswith("test_"):
+        if (path.name in SERVER_ONLY or path.name.startswith("test_")
+                or any(p.startswith(".") or p == "tests" for p in path.parts)):
             continue
         if (name.startswith("client/web/") and path.suffix in {
             ".js", ".html", ".css", ".svg", ".woff2", ".bcmap", ".pfb", ".ttf", ".txt",

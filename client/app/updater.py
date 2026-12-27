@@ -364,7 +364,8 @@ def apply_package(
             p = (root_res / rel).resolve()
             if _is_safe_member(rel) and root_res in p.parents:
                 p.unlink(missing_ok=True)
-        (root_res / APP_VERSION_FILE).write_text(version + "\n", encoding="utf-8")
+        # 与发行包内清单约定一致；避免 Windows 文本写入将 LF 改成 CRLF。
+        (root_res / APP_VERSION_FILE).write_bytes((version + "\n").encode("utf-8"))
     except Exception:
         recover_failed_boot(root_res)
         raise

@@ -89,14 +89,14 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
         headers["Authorization"] = "Bearer " + api_key
 
     def _record(usage: dict, *, latency_ms: int, status: str,
-                http_status: int | None, error: str) -> None:
+                http_status: int | None, error: str, resolved_model=None) -> None:
         nonlocal recorder
         if recorder is None:
             recorder = _default_recorder()
         if recorder is None:
             return
         try:
-            recorder(base_url=base_url, model=model, usage=usage, stage=stage,
+            recorder(base_url=base_url, model=resolved_model or model, usage=usage, stage=stage,
                      latency_ms=latency_ms, status=status,
                      http_status=http_status, error=error,
                      has_api_key=bool(api_key))
@@ -127,7 +127,7 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                 return resp.read(4 << 20).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             if exc.code == 429 and gateway_for(url):
-                detail = exc.read(2000).decode("utf-8", "replace")
+                detail = exc.read(1 << 20).decode("utf-8", "replace")
                 try:
                     reason = json.loads(detail).get("error")
                 except (ValueError, AttributeError):
@@ -214,10 +214,17 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                 latency = int((time.monotonic() - t0) * 1000)
                 text = ""
                 try:
-                    text = getattr(exc, "gateway_detail", "") or exc.read(2000).decode("utf-8", "replace")
+                    text = getattr(exc, "gateway_detail", "") or exc.read(1 << 20).decode("utf-8", "replace")
                 except Exception:                        # noqa: BLE001
                     pass
-                _record({}, latency_ms=latency, status="error",
+                try:
+                    detail = json.loads(text)
+                except (ValueError, RecursionError):
+                    detail = {}
+                if not isinstance(detail, dict):
+                    detail = {}
+                _record(detail["usage"] if isinstance(detail.get("usage"), dict) else {},
+                        latency_ms=latency, status="error", resolved_model=detail.get("model"),
                         http_status=exc.code, error="HTTP %s" % exc.code)
                 if daily_limit.is_set():
                     raise Unavailable(exhausted) from exc
@@ -247,15 +254,23 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
             try:
                 doc = json.loads(raw)
             except ValueError as exc:
+                _record({}, latency_ms=latency, status="error", http_status=200, error="响应不是 JSON")
                 raise ModelFormatError("端点返回的不是 JSON：%s" % raw[:200]) from exc
-            choices = doc.get("choices") if isinstance(doc, dict) else None
-            if not isinstance(choices, list) or not choices:
+            doc = doc if isinstance(doc, dict) else {}
+            choices = doc.get("choices")
+            usage = doc["usage"] if isinstance(doc.get("usage"), dict) else {}
+            if (not isinstance(choices, list) or not choices or not isinstance(choices[0], dict)
+                    or not isinstance(choices[0].get("message") or {}, dict)):
+                _record(usage, latency_ms=latency, status="error", resolved_model=doc.get("model"),
+                        http_status=200, error="响应缺少有效 choices")
                 raise ModelFormatError("响应缺少 choices：%s" % raw[:200])
             message = choices[0].get("message") or {}
             text = message.get("content")
             finish_reason = str(choices[0].get("finish_reason") or "")
             _tls.last_finish_reason = finish_reason
-            usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
+            # 已产生计量的响应即使随后触发截断扩容或格式纠正，也只记这一次。
+            _record(usage, latency_ms=latency, status="ok", resolved_model=doc.get("model"),
+                    http_status=200, error="")
             ptok = int(usage.get("prompt_tokens") or 0)
             ctok = int(usage.get("completion_tokens") or 0)
             rtok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
@@ -267,8 +282,6 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                 truncations=(1 if finish_reason == "length" else 0),
                 elapsed_s=latency / 1000.0,
             )
-            _record(usage, latency_ms=latency, status="ok",
-                    http_status=200, error="")
             if not isinstance(text, str) or not text.strip():
                 if finish_reason == "length":
                     # 思维链耗尽预算导致正文为空：抛 OutputTruncated 触发扩容重试，而非普通格式错

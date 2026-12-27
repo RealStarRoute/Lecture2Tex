@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import stat
 import threading
 import time
 import urllib.parse
@@ -88,6 +89,48 @@ def _parse_int_header(raw: str | None, default: int = 0) -> int:
         return default
 
 
+def _pdf_available(folder: Path, row: dict) -> bool:
+    """目录轮询只读取文件属性。旧索引未记录字节数时仍允许非空文件。"""
+    if not row.get("file"):
+        return False
+    try:
+        info = (folder / row["file"]).stat()
+    except OSError:
+        return False
+    size = _parse_int_header(row.get("size_bytes"))
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0 and (not size or info.st_size == size)
+
+
+def _preferred_lectures(lectures: dict, folder: Path) -> dict:
+    """每个实录优先选在盘且未隔离的最新版。无实录 ID 的历史记录相互独立。"""
+    chosen = {}
+    for key, row in lectures.items():
+        present = _pdf_available(folder, row)
+        # 缺失的普通讲次允许重新补传，隔离记录即使丢失仍要核对修复摘要。
+        if not present and not row.get("needs_replacement"):
+            continue
+        if not row.get("lecture_key"):
+            row = {**row, "lecture_key": key}
+        video = str(row.get("video_id") or "").strip()
+        identity = ("video", video) if video else ("legacy", key)
+        rank = (not row.get("needs_replacement"), present, row.get("updated_at") or 0, row.get("version") or 0)
+        if identity not in chosen or rank > chosen[identity][0]:
+            chosen[identity] = (rank, key, row)
+    return {key: row for _, key, row in chosen.values()}
+
+
+def _booklet_rows(lectures: dict) -> list:
+    return sorted((row for row in lectures.values() if not row.get("needs_replacement")),
+                  key=lambda row: (row.get("date") or "", row["lecture_key"]))
+
+
+def _booklet_signature(rows: list, *, legacy: bool = False) -> str:
+    inputs = [(row["lecture_key"], row["sha256"]) if legacy else
+              (row["lecture_key"], row["sha256"], row.get("title") or row["lecture_key"])
+              for row in rows]
+    return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
 class HubStore:
     """磁盘存储与原子索引管理（线程安全，以 catalog.json 为唯一提交点）。"""
 
@@ -124,9 +167,33 @@ class HubStore:
             for course in doc["courses"].values():
                 for row in (course.get("lectures") or {}).values():
                     row.pop("needs_replacement", None)
-                    if row.get("video_id") and row.get("sha256") in flagged:
+                    if row.get("sha256") in flagged:
                         row["needs_replacement"] = True
             return doc, etag
+
+    def _public_course(self, entry: dict) -> dict:
+        """历史地址留在原始目录。公开目录只展示当前讲次，并保留待修复项的摘要。"""
+        if not entry.get("lectures"):
+            return entry
+        folder = self.courses_dir / entry["safe_id"] / "lectures"
+        lectures = _preferred_lectures(entry["lectures"], folder)
+        view = {**entry, "lectures": lectures, "lecture_count": len(lectures)}
+        rows = _booklet_rows(lectures)
+        signature = entry.get("booklet_signature")
+        # 隔离名单可在不改目录的情况下变化。不能继续提供含旧稿的合订本。
+        unavailable = entry.get("file") and not _pdf_available(folder.parent, entry)
+        if not rows or unavailable or (signature and signature != _booklet_signature(rows)
+                                       and signature != _booklet_signature(rows, legacy=True)):
+            view.update(file="", sha256="", size_bytes=0, page_count=0,
+                        booklet_signature="", booklet_pending=bool(rows))
+        return view
+
+    def public_catalog(self) -> tuple[dict, str]:
+        with self._lock:
+            doc, _ = self.load_catalog()
+            doc["courses"] = {cid: self._public_course(entry) for cid, entry in doc["courses"].items()}
+            # 在盘文件变化也会改变可见记录，不能沿用原始目录的 ETag。
+            return doc, hashlib.sha256(json.dumps(doc).encode()).hexdigest()[:24]
 
     def _save_catalog(self, doc: dict[str, Any]) -> None:
         doc["schema_version"] = 1
@@ -134,12 +201,11 @@ class HubStore:
         doc["updated_at"] = round(time.time(), 1)
         _atomic_write_json(self.catalog_path, doc)
 
-    def _prune_old_versions(self, directory: Path, prefix: str, keep_name: str, keep_prev: str = "") -> None:
-        keep = {keep_name}
-        if keep_prev:
-            keep.add(keep_prev)
+    def _prune_old_versions(self, directory: Path, prefix: str, keep: set[str]) -> None:
+        # 讲次名允许带点，day.v2.v1.pdf 属于 day.v2，不能按 day 的旧版删除。
+        version_name = re.compile(re.escape(prefix) + r"\.v[0-9]+\.pdf")
         for p in directory.glob(f"{prefix}.v*.pdf"):
-            if p.name not in keep:
+            if p.name not in keep and version_name.fullmatch(p.name):
                 try:
                     p.unlink()
                 except OSError:
@@ -206,7 +272,8 @@ class HubStore:
         if not cid:
             raise ValueError("缺少 course_id")
         safe_cid = _safe_id(cid)
-        if not video_id.strip():
+        video_id = video_id.strip()
+        if not video_id:
             raise ValueError("单讲发布需要教学网实录 ID，请先绑定视频")
         safe_lkey = _safe_id(lecture_key or date or title or "lecture")
         ldir = self.courses_dir / safe_cid / "lectures"
@@ -238,33 +305,41 @@ class HubStore:
                     "lectures": {},
                 }
             lectures = dict(entry.get("lectures") or {})
-            if skip_existing_video:
-                for existing_key, existing in lectures.items():
-                    filename = str(existing.get("file") or "")
-                    if existing.get("video_id") == video_id and filename and (ldir / filename).is_file():
-                        # 在锁内核对实录及旧版本，避免并发重试覆盖已修好的版本。
-                        if (existing.get("needs_replacement") and replace_sha256 == existing.get("sha256")
-                                and sha256 not in os.environ.get("HUB_REPAIR_SHA256", "").split(",")):
-                            safe_lkey = existing_key
-                            break
-                        if existing.get("sha256") != sha256 and contributor:
-                            # 冲突版本保留供恢复，不覆盖同学已经在看的成品。
-                            candidates = ldir / "candidates" / hashlib.sha256(video_id.encode()).hexdigest()[:32]
-                            candidates.mkdir(parents=True, exist_ok=True)
-                            candidate = candidates / (sha256 + ".pdf")
-                            if not candidate.exists() and len(list(candidates.glob("*.pdf"))) < 8:
-                                os.replace(tmp_path, candidate)
-                                _atomic_write_json(candidate.with_suffix(".json"), {
-                                    "sha256": sha256, "contributor": contributor,
-                                    "video_id": video_id, "title": title, "date": date,
-                                    "created_at": time.time()})
-                            tmp_path.unlink(missing_ok=True)
-                            return {**existing, "skipped_existing": True, "candidate_saved": candidate.exists()}
-                        tmp_path.unlink(missing_ok=True)
-                        return {**existing, "skipped_existing": True}
-                # 自动上传不能因同一日期的目录名相同而覆盖另一段实录。
-                if safe_lkey in lectures and lectures[safe_lkey].get("video_id") != video_id:
-                    safe_lkey = "video-" + hashlib.sha256(video_id.encode()).hexdigest()[:32]
+            # 各台设备的本地目录名可能不同，始终按实录 ID 复用已发布的地址。
+            # 即使单讲文件丢失，补传也要修复原记录，避免合订继续读取缺失的旧文件。
+            matching = {key: row for key, row in lectures.items()
+                        if str(row.get("video_id") or "").strip() == video_id}
+            current = _preferred_lectures(matching, ldir)
+            if matching:
+                safe_lkey, existing = next(iter((current or matching).items()))
+            elif safe_lkey in lectures and (skip_existing_video or lectures[safe_lkey].get("video_id")):
+                # 同日多段实录、不同机器的同名目录不能互相覆盖。
+                base_key = "video-" + hashlib.sha256(video_id.encode()).hexdigest()[:32]
+                safe_lkey = base_key
+                suffix = 1
+                while safe_lkey in lectures:
+                    suffix += 1
+                    safe_lkey = f"{base_key}-{suffix}"
+            if current and skip_existing_video:
+                # 在锁内核对实录及旧版本，避免并发重试覆盖已修好的版本。
+                repair = (existing.get("needs_replacement") and replace_sha256 == existing.get("sha256")
+                          and sha256 not in os.environ.get("HUB_REPAIR_SHA256", "").split(","))
+                if not repair and existing.get("sha256") != sha256 and contributor:
+                    # 冲突版本保留供恢复，不覆盖同学已经在看的成品。
+                    candidates = ldir / "candidates" / hashlib.sha256(video_id.encode()).hexdigest()[:32]
+                    candidates.mkdir(parents=True, exist_ok=True)
+                    candidate = candidates / (sha256 + ".pdf")
+                    if not candidate.exists() and len(list(candidates.glob("*.pdf"))) < 8:
+                        os.replace(tmp_path, candidate)
+                        _atomic_write_json(candidate.with_suffix(".json"), {
+                            "sha256": sha256, "contributor": contributor,
+                            "video_id": video_id, "title": title, "date": date,
+                            "created_at": time.time()})
+                    tmp_path.unlink(missing_ok=True)
+                    return {**existing, "skipped_existing": True, "candidate_saved": candidate.exists()}
+                if not repair:
+                    tmp_path.unlink(missing_ok=True)
+                    return {**existing, "skipped_existing": True}
             prev_lec = lectures.get(safe_lkey) or {}
             new_lver = int(prev_lec.get("version") or 0) + 1
             prev_lfile = str(prev_lec.get("file") or "")
@@ -299,7 +374,9 @@ class HubStore:
             doc["courses"][cid] = entry
             _atomic_write_json(self.courses_dir / safe_cid / "meta.json", entry)
             self._save_catalog(doc)
-            self._prune_old_versions(ldir, safe_lkey, new_lfile, keep_prev=prev_lfile)
+            # 历史地址有时共用同一 PDF，清理旧版本不能删掉其他记录仍引用的文件。
+            keep = {row.get("file") for row in lectures.values() if row.get("file")}
+            self._prune_old_versions(ldir, safe_lkey, keep | {prev_lfile})
             return lec_meta
 
     def resolve_lecture_pdf(self, course_id: str, lecture_key: str) -> tuple[Path | None, dict[str, Any] | None]:
@@ -310,22 +387,33 @@ class HubStore:
         lmeta = (entry.get("lectures") or {}).get(_safe_id(lecture_key))
         if not lmeta or not lmeta.get("file"):
             return None, None
-        p = self.courses_dir / str(entry["safe_id"]) / "lectures" / str(lmeta["file"])
-        return (p if p.is_file() else None), lmeta
+        folder = self.courses_dir / str(entry["safe_id"]) / "lectures"
+        return (folder / lmeta["file"] if _pdf_available(folder, lmeta) else None), lmeta
 
     def build_booklet(self, course_id: str) -> dict[str, Any]:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
 
         with self._lock:
             doc, _ = self.load_catalog()
             entry = doc["courses"].get(course_id)
             if not entry or not entry.get("lectures"):
                 raise ValueError("课程没有已发布的单讲讲义")
-            rows = sorted(entry["lectures"].values(), key=lambda row: (row.get("date", ""), row["lecture_key"]))
-            signature = hashlib.sha256(json.dumps([(row["lecture_key"], row["sha256"]) for row in rows]).encode()).hexdigest()
             directory = self.courses_dir / entry["safe_id"]
+            rows = _booklet_rows(_preferred_lectures(entry["lectures"], directory / "lectures"))
+            if not rows:
+                raise ValueError("课程没有可合订的有效单讲讲义")
+            # 书签标题也是合订本内容。重传相同单讲时可直接确认完成，无须再次合订。
+            signature = _booklet_signature(rows)
             prior = entry.get("file") or ""
-            if prior and entry.get("booklet_signature") == signature and (directory / prior).is_file():
+            if (prior and entry.get("booklet_signature") == signature and (directory / prior).is_file()
+                    and (directory / prior).stat().st_size == entry.get("size_bytes")):
+                if entry.get("booklet_pending"):
+                    entry.update(booklet_pending=False, updated_at=round(time.time(), 1))
+                    _atomic_write_json(directory / "meta.json", entry)
+                    self._save_catalog(doc)
                 return entry
 
             version = int(entry.get("booklet_version") or 0) + 1
@@ -351,7 +439,7 @@ class HubStore:
                              booklet_signature=signature, booklet_pending=False, booklet_version=version, updated_at=round(time.time(), 1))
                 _atomic_write_json(directory / "meta.json", entry)
                 self._save_catalog(doc)
-                self._prune_old_versions(directory, "course", filename, keep_prev=prior)
+                self._prune_old_versions(directory, "course", {filename, prior})
                 return entry
             finally:
                 temp.unlink(missing_ok=True)
@@ -562,6 +650,8 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             if etag:
                 self.send_header("ETag", f'"{etag}"')
             self.end_headers()
@@ -681,7 +771,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                 return
 
             if path == "/api/v1/catalog":
-                doc, etag = store.load_catalog()
+                doc, etag = store.public_catalog()
                 inm = (self.headers.get("If-None-Match") or "").strip()
                 if inm and (inm == f'"{etag}"' or inm == etag):
                     self.send_response(HTTPStatus.NOT_MODIFIED)
@@ -697,7 +787,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
                 if generated_token:
                     cid = urllib.parse.unquote(m_course.group(1))
                     doc, _ = store.load_catalog()
-                    entry = doc["courses"].get(cid) or {}
+                    entry = store._public_course(doc["courses"].get(cid) or {})
                     if entry.get("file"):
                         pdf = store.courses_dir / entry["safe_id"] / entry["file"]
                         if pdf.is_file():
@@ -723,14 +813,31 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
 
             self._send_json({"error": "Not Found"}, 404)
 
+        def _reject_upload(self, message: str, status: int) -> None:
+            # Windows 若在请求正文尚未读完时关闭套接字，客户端可能只收到 RST。
+            # 先发拒绝响应。只丢弃有明确长度的小包，不缓存、更不解析或落盘。
+            self.close_connection = True
+            self._send_json({"error": message}, status)
+            length = _parse_int_header(self.headers.get("Content-Length"), 0)
+            if 0 < length <= 65536 and not self.headers.get("Transfer-Encoding"):
+                deadline = time.monotonic() + .2
+                try:
+                    while length and (left := deadline-time.monotonic()) > 0:
+                        self.connection.settimeout(left)
+                        part = self.rfile.read1(min(length, 8192))
+                        if not part:
+                            break
+                        length -= len(part)
+                except OSError:
+                    pass
+
         def do_PUT(self) -> None:
             role = self._role()
             if role == "none":
-                self._send_json({"error": "未授权"}, 401)
+                self._reject_upload("未授权", 401)
                 return
             if role not in ("admin", "generated"):
-                self.close_connection = True
-                self._send_json({"error": "权限不足：当前令牌为只读权限，禁止上传"}, 403)
+                self._reject_upload("权限不足：当前令牌为只读权限，禁止上传", 403)
                 return
 
             parsed = urllib.parse.urlsplit(self.path)
@@ -740,8 +847,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
             m_pkg = re.match(r"^/api/v1/client/packages/([^/]+)\.zip$", path)
             if m_pkg:
                 if role != "admin":
-                    self.close_connection = True
-                    self._send_json({"error": "权限不足：仅管理员可发布客户端更新"}, 403)
+                    self._reject_upload("权限不足：仅管理员可发布客户端更新", 403)
                     return
                 ver = urllib.parse.unquote(m_pkg.group(1))
                 try:
@@ -819,7 +925,7 @@ def make_handler(store: HubStore, *, read_token: str, admin_token: str, generate
             except ImportError:
                 self._send_json({"error": "讲义服务未安装 PyMuPDF"}, 503)
                 return
-            self._send_json({"ok": True, "course": course})
+            self._send_json({"ok": True, "course": store._public_course(course)})
 
         def do_DELETE(self) -> None:
             role = self._role()

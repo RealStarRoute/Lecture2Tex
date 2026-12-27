@@ -78,6 +78,117 @@ class BoundariesTest(unittest.TestCase):
             self.assertFalse(proof(invalid))
         self.assertFalse(policy.weighted_table_proof(sample.splitlines(), 8, "符号含义未定义"))
 
+    def test_expanded_ground_state_weights(self):
+        rows = [r"个人票数（降序） & \(W\) & \(n_0\) & \(n_0 W\) \\",
+                r"\(2,0,0\) & 3 & 2 & 6 \\", r"\(1,1,0\) & 3 & 1 & 3 \\",
+                r"合计（2 种） & 6 & & 9 \\", r"\end{tabular}",
+                r"\overline{n}_0={}&2\left(\frac{3}{6}\right)",
+                r"+1\left(\frac{3}{6}\right)", "=1.5"]
+        proof = lambda data: policy.weighted_table_proof(data,7,"多项式系数算错")
+        self.assertIn("9/6",proof(rows))
+        self.assertFalse(proof(rows[:-1]))
+        for j in (1,2,6):
+            bad = rows.copy()
+            bad[j] = bad[j].replace("3","4")
+            self.assertFalse(proof(bad))
+
+    def test_expansion_scope_closure_and_conflicting_claims(self):
+        rows = [r"个人票数（降序） & \(W\) & \(n_0\) & \(n_0 W\) \\",
+                r"\(3,0,0\) & 3 & 2 & 6 \\", r"\(2,1,0\) & 6 & 1 & 6 \\",
+                r"\(1,1,1\) & 1 & 0 & 0 \\", r"合计（3 种） & 10 & & 12 \\",
+                r"\end{tabular}", "", r"\overline{n}_0={}&2\left(\frac{3}{10}\right)",
+                r"+1\left(\frac{6}{10}\right)\\", r"&+0\left(\frac{1}{10}\right)",
+                r"=\frac{6}{5}\approx 1.200."]
+        item = dict(tex_line=9, tex_line_end=9, quote=rows[8][1:-2], category="formula_error",
+                    reason="宏观态的多项式系数计算错误，应为 3 而非 6。")
+        proof = lambda data, **extra: policy.contextual_rebuttal(dict(item, **extra), self.scan("\n".join(data)))
+        self.assertIn("12/10", proof(rows))
+        self.assertIn("L3", proof(rows))
+        same = rows.copy()
+        same[6] = r"\subsection{求平均} 可区分粒子的微观态等可能，总微观态数 \(10\)。"
+        self.assertIn("12/10", proof(same))
+        same[6] = same[6].replace("10","11")
+        self.assertFalse(proof(same))
+        for index, bad in [(10, r"=\frac{3}{5}"),(10, r"=\frac{6}{5}\approx 1.210."),
+                           (10, r"=1.2=4"),(5, ""), (6, r"\section{另一题}"),
+                           (6,"改为不可区分粒子"),(6, r"\begin{example}"),
+                           (8,rows[8].replace("{6}","{3}"))]:
+            changed = rows.copy()
+            changed[index] = bad
+            with self.subTest(bad=bad):
+                self.assertFalse(proof(changed))
+        for change in (dict(quote=rows[9]),dict(tex_line_end=11),dict(rule="other"),
+                       dict(category="missing_condition"),dict(reason="加权求和未给出等概率假设"),
+                       dict(reason="多项式系数算错且末项符号未定义")):
+            self.assertFalse(proof(rows,**change))
+
+    def test_weighted_proof_reaches_review_report_and_carry(self):
+        from unittest.mock import patch
+        rows = [r"个人票数（降序） & \(W\) & \(n_0\) & \(n_0 W\) \\",
+                r"\(2,0,0\) & 3 & 2 & 6 \\", r"\(1,1,0\) & 3 & 1 & 3 \\",
+                r"合计（2 种） & 6 & & 9 \\", r"\end{tabular}",
+                r"\overline{n}_0={}&2\left(\frac{3}{6}\right)",
+                r"+1\left(\frac{3}{6}\right)", "=1.5"]
+        issue = dict(tex_line=7, tex_line_end=7, quote=rows[6][1:], category="formula_error",
+                     reason="多项式系数算错", confirmed=True, confidence="high", severity="A")
+        stub = dict(status="ok", consensus=[issue.copy()], pending=[], failures=[],
+                    score=dict(n_valid=2,n_failed=0,value=90,per_run=[90,90]))
+        cfg = dict(mode="model", workflow="repeat-and-aggregate", runs=2, aggregate="mean",
+                   model="offline", max_tokens=3000, id="offline", block_lines=80, block_chars=6000)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cr.PGL,"review",return_value=stub):
+            source = Path(tmp)/"notes.tex"
+            source.write_text("\n".join(rows),encoding="utf8")
+            scan = cr.scan_notes(source)
+            result = cr.run_review(scan,[],complete=self.fail,cfg=cfg)
+            self.assertEqual(result["failures"],[])
+            self.assertFalse(result["confirmed"])
+            doc = cr.build_report(notes_path=source, fuse_path=None, scan=scan, cfg=cfg,
+                                  result=result, attempts=[], rewrite={}, fuse_found=False, fuse_sha="")
+            self.assertIn("9/6",doc["withdrawn"][0]["rebuttal"])
+            saved = dict(notes=doc["notes"], confirmed_errors=[], pending=[])
+            old = dict(notes=doc["notes"], confirmed_errors=[issue])
+            policy.carry(saved,old,scan,self.fail)
+            self.assertIn("9/6",saved["withdrawn"][0]["rebuttal"])
+            self.assertTrue(issue["confirmed"])
+
+    def test_state_weight_is_not_the_marginal_energy_density(self):
+        from unittest.mock import patch
+        rows = [r"\subsection{相空间} \qquad E_k=mv^2/2",
+                r"\tsmarkcopy{1:12}{相互独立时，联合分布为乘积：}",
+                r"\[", r"p_{ab}(\vec u,\vec x)", r"=p_a(\vec u)p_b(\vec x)",
+                r"=A\exp\!\left(-\frac{E_k+E_p}{k_BT}\right).",r"\]",
+                r"记总能量",r"\[",r"E=E_k+E_p,",r"\]", "则",r"\[",
+                r"p_{ab}(E)=A\exp\!\left(-\frac{E}{k_BT}\right).",r"\]",
+                r"某一微观状态的概率与该状态的能量 \(E\) 有关，且与",
+                r"\[",r"\mathrm{e}^{-E/(k_BT)}",r"\]",
+                r"成正比；某一状态区间的粒子数还须乘以该区间的状态数（简并度或态密度）。"]
+        item = dict(tex_line=14, tex_line_end=14, quote=rows[13], category="missing_condition",
+                    reason="能量分布函数须含态密度（简并度）因子，缺失该因子。",
+                    check_type="definition_violation",provenance="focus_review",agreement="focus",
+                    independent_votes=1, verified_votes=1)
+        def proof(data, **extra):
+            with patch.dict("os.environ",L2T_GPU_ECONOMY="1"):
+                return policy.contextual_rebuttal(dict(item,**extra),self.scan("\n".join(data)))
+        self.assertIn("态密度", proof(rows))
+        preface = rows.copy()
+        preface[1] = r"\qquad E_k=mv^2/2 " + preface[1]
+        self.assertIn("态密度", proof(preface))
+        for index, bad in [(1,"能量分布函数为"), (3,"p(E)"),(5,rows[5].replace("E_k+","E_k-")),
+                           (9,"E=E_p-E_k"), (11,"则单位能量的概率密度为"),
+                           (15,r"\subsection{另一模型}"+rows[15]),
+                           (15,rows[15].replace("微观状态","能量区间")),
+                           (17,rows[17].replace("-E","E")), (19,"成正比。"),
+                           (19,rows[19].replace("还须","不须")),
+                           (19, rows[19]+"此式即能量概率密度。"),
+                           (19, rows[19]+r"将 \(p_{ab}(E)\mathrm{d}E\) 积分归一。")]:
+            changed = rows.copy()
+            changed[index] = bad
+            with self.subTest(bad=bad):
+                self.assertFalse(proof(changed))
+        for change in (dict(quote="E"),dict(tex_line_end=15),dict(independent_votes=2),
+                       dict(reason="须含态密度且指数符号错误"),dict(reason="常数缺少单位")):
+            self.assertFalse(proof(rows,**change))
+
     def test_daily_quota_stops_all_lanes_but_transient_limit_retries(self):
         import io
         from urllib.error import HTTPError

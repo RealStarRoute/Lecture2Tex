@@ -136,7 +136,7 @@ def changes(samples, state):
         yield min(times[0],t), t, img[y:Y,x:X], rect, (x,y,X,Y), count
 
 
-def collect(sc, read, size):
+def collect(sc, read, size, read_many=None):
     gray, ts = sc['gray'], sc['t']
     width, height = size
     memory = {}
@@ -162,12 +162,15 @@ def collect(sc, read, size):
                            change_window=[float(ts[a]),float(ts[b-1])]), img
             batch.clear()
         last = -1e9
-        for i in range(a,b):
+        indices = []
+        for i in range(a, b):
             t = float(ts[i])
-            if t-last < 3.9 and i != b-1:
-                continue
-            last = t
-            frame = read(i)
+            if t-last >= 3.9 or i == b-1:
+                indices.append(i)
+                last = t
+        frames = read_many(indices) if read_many else map(read, indices)
+        for i, frame in zip(indices, frames, strict=True):
+            t = float(ts[i])
             if frame is None:
                 continue
             rect = panel(frame, split, reverse)
@@ -199,12 +202,12 @@ def inset_motion(sc, cal):
     return [[float(t[a]),float(t[b])] for a,b in runs((changes>.025)&(changes<.45)) if b-a>=2]
 
 
-def extra_pages(sc, cal, read, pages):
+def extra_pages(sc, cal, read, pages, read_many=None):
     """Pair each delta with a simultaneous PPT, using an existing page if possible."""
     width,height = cal["size"]
     motion = inset_motion(sc, cal)
     generated = []
-    for index,(row,img) in enumerate(collect(sc, read, cal["size"])):
+    for index,(row,img) in enumerate(collect(sc, read, cal["size"], read_many)):
         t = row["t_picked"]
         row["stem"] = f"delta_{index:04d}"
         row["image"] = "boards/"+row["stem"]+".png"
@@ -244,15 +247,108 @@ def extra_pages(sc, cal, read, pages):
         yield row,img
 
 
+def _transport_stream(video):
+    """按实际封装识别 188 字节 TS 包。部分下载的课程文件沿用 mp4 扩展名。"""
+    try:
+        with open(video, "rb") as stream:
+            header = stream.read(188*5)
+    except (OSError, TypeError):
+        return False
+    return len(header) == 188*5 and header[::188] == b"\x47"*5
+
+
+def _advance_panel(decoder, seconds, fps):
+    """仅在相邻短间隔内顺序解码。帧号或时间戳不符时交给原有的独立定位。"""
+    target = int(seconds*fps + .5)
+    pos = decoder.get(cv2.CAP_PROP_POS_FRAMES)
+    if not (0 < pos <= target and target-pos < 5*fps and pos == int(pos)):
+        return None
+    for _ in range(target-int(pos)):
+        if not decoder.grab():
+            return None
+    ok, frame = decoder.read()
+    if (ok and decoder.get(cv2.CAP_PROP_POS_FRAMES) == target+1
+            and abs(decoder.get(cv2.CAP_PROP_POS_MSEC) - 1000*target/fps) <= 1):
+        return frame
+    return None
+
+
 def video_pages(video, sc, cal, pages):
     if sc.get("gray") is None or not len(sc["gray"]) or not layouts(sc["gray"]):
         return
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    def seek(decoder, i):
+        decoder.set(cv2.CAP_PROP_POS_MSEC, float(sc["t"][i])*1000)
+        ok, frame = decoder.read()
+        return frame if ok else None
+
     cap = cv2.VideoCapture(str(video))
     def read(i):
-        cap.set(cv2.CAP_PROP_POS_MSEC,float(sc["t"][i])*1000)
-        ok, frame = cap.read()
-        return frame if ok else None
+        return seek(cap, i)
+
+    # 每个解码器同时只处理一组。在主线程按原顺序处理增量，保留跨帧状态。
+    decoders = []
     try:
-        yield from extra_pages(sc,cal,read,pages)
+        workers = os.getenv("BOARDSCAN_READERS")
+        if os.getenv("BOARDSCAN_PANEL_READERS") == "6" and workers == "3":
+            w, h = cal.get("size", (0, 0))
+            if 0 < w*h <= 1920*1080:
+                workers = "6"
+        if workers in ("2", "3", "6") and hasattr(cv2, "CAP_PROP_N_THREADS"):
+            for _ in range(int(workers)):
+                try:
+                    decoder = cv2.VideoCapture(str(video), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 3])
+                except cv2.error:
+                    break
+                if not decoder.isOpened():
+                    decoder.release()
+                    break
+                decoders.append(decoder)
+        n = len(decoders)
+        if n < 2:
+            yield from extra_pages(sc, cal, read, pages)
+            return
+        # 长课 TS 反复定位需在缺少索引的码流里搜索。仅在原有的六路 CPU 档启用
+        # 短组连续读取，每路最多暂存 4 张原图。帧率异常、超高清和普通 MP4 沿用逐帧定位。
+        fps = cal.get("fps") or 0
+        w, h = cal.get("size", (0, 0))
+        sequential = (n == 6 and 0 < w*h <= 1920*1080 and 0 < fps <= 30
+                      and _transport_stream(video)
+                      and all(abs(c.get(cv2.CAP_PROP_FPS)-fps) < 1e-5 for c in decoders))
+
+        def read_group(decoder, indices):
+            frames = []
+            for i in indices:
+                frame = None
+                if frames and frames[-1] is not None:
+                    try:
+                        frame = _advance_panel(decoder, float(sc["t"][i]), fps)
+                    except cv2.error:
+                        pass
+                if frame is None:
+                    try:
+                        frame = seek(decoder, i)
+                    except cv2.error:
+                        pass
+                frames.append(frame)
+            return frames
+
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            def read_many(indices):
+                size = min(4, max(1, len(indices)//n)) if sequential else 1
+                groups = [indices[i:i+size] for i in range(0, len(indices), size)]
+                jobs = [pool.submit(read_group, d, group) for d, group in zip(decoders, groups)]
+                for pos, group in enumerate(groups):
+                    slot = pos % n
+                    frames = jobs[slot].result()
+                    if pos+n < len(groups):
+                        jobs[slot] = pool.submit(read_group, decoders[slot], groups[pos+n])
+                    for i, frame in zip(group, frames, strict=True):
+                        yield frame if frame is not None else read(i)
+            yield from extra_pages(sc, cal, read, pages, read_many)
     finally:
+        for decoder in decoders:
+            decoder.release()
         cap.release()

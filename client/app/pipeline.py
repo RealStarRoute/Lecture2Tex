@@ -484,7 +484,7 @@ def _sha256(path: Path) -> str:
 def _artifact_hashes(work: Path, completed: int) -> dict[str, str]:
     out: dict[str, str] = {}
     for step in range(1, completed + 1):
-        for rel in _STAGE_ARTIFACTS.get(step, ()):
+        for rel in _required_artifacts(work, step):
             p = work / rel
             if p.is_file():
                 out[rel] = _sha256(p)
@@ -608,8 +608,28 @@ def reuse_skip(work: Path, media: Path | str | None = None,
         except (OSError, ValueError):
             m = {}
         if m:
-            if failed and isinstance(m.get("completed_steps"), int):
-                m["completed_steps"] = min(5, m["completed_steps"])
+            if not isinstance(m, dict) or type(m.get("completed_steps")) is not int:
+                return None
+            if not 0 <= m["completed_steps"] <= len(_STAGE_ARTIFACTS):
+                return None
+            # PDF 总会重新编译，旧版按 notes.pdf 存档而实物按日期命名。
+            # 只核验本次实际打算跳过的步骤，缺稿时仍须逐一核对 1–5 的指纹。
+            # A width-only failure does not invalidate a complete, fingerprinted manuscript.
+            # Never use the relaxed post-review hash match for this recovery path.
+            if failed and (work / "build/.quality-failed").is_file() and m["completed_steps"] >= 6:
+                try:
+                    audit = json.loads((work / "build/pdf_check.json").read_text("utf8"))
+                    if (isinstance(audit, dict) and audit.get("severe_overfull_hboxes")
+                            and not any(audit.get(k) for k in ("missing_figures", "unresolved_placeholders",
+                                "duplicate_figures", "wrapped_structure_commands", "blank_pages", "unexpected_summaries"))
+                            and not writing_failed(work, include_layout=False)
+                            and isinstance(m.get("hashes"), dict)
+                            and m["hashes"].get("notes.tex") == _sha256(work / "notes.tex")):
+                        failed = False
+                except (OSError, ValueError):
+                    pass
+            limit = 5 if failed or not (work / "notes.tex").is_file() else 6
+            m["completed_steps"] = min(limit, m["completed_steps"])
             if _manifest_matches(m, media, params, work):
                 return _skip_for_completed(int(m.get("completed_steps") or 0))
             return None                    # 指纹/哈希不匹配：整条重跑，不猜
@@ -678,22 +698,40 @@ def _wsl_environment(env: dict[str, str]) -> None:
 
 
 def _usage_receipt(work, run_id, rows):
-    """同一队列任务从断点继续时累计各次调用。只写计数和估价，不写请求内容或地址。"""
+    """同一队列任务从断点继续时累计各次调用。不写请求内容、错误详情或地址。"""
     if not run_id:
         return
     target = work / "logs" / "generation_usage.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
     doc = {"job_id": run_id, "stages": {}, "calls": 0, "unpriced": 0, "estimated_cny": 0}
     if target.is_file():
-        old = json.loads(target.read_text("utf8"))
-        if old.get("job_id") == run_id:
+        try:
+            old = json.loads(target.read_text("utf8"))
+        except ValueError:
+            old = None
+        if usagemod.is_generation_receipt(old) and old["job_id"] == run_id:
             doc = old
+    # 旧版收据只记次数和费用。续跑保留其费用，但不能把历史 token 缺失写成零消耗。
+    for unit in (doc, *doc["stages"].values()):
+        unit.setdefault("missing_token_calls", unit["calls"] if "prompt_tokens" not in unit else 0)
+        for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "errors"):
+            unit.setdefault(key, 0)
     for row in rows:
         count = int(row.get("call_count") or 1)
         amount = row.get("cost_cny")
         stage = doc["stages"].setdefault(row.get("stage") or "其他",
                                          {"calls": 0, "unpriced": 0, "estimated_cny": 0})
+        model = str(row.get("model") or "")
+        if model and re.fullmatch(r"[\w./+ -]{1,120}", model) and model not in stage.setdefault("models", []):
+            stage["models"].append(model)
         for unit in (doc, stage):
             unit["calls"] += count
+            # 远端写稿批次按 call_count 记录次数，返回的 token 和费用已是批次合计。
+            for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+                unit[key] = unit.get(key, 0) + int(row.get(key) or 0)
+            missing = not (row.get("prompt_tokens") or row.get("completion_tokens"))
+            unit["missing_token_calls"] = unit.get("missing_token_calls", 0) + (count if missing else 0)
+            unit["errors"] = unit.get("errors", 0) + (count if row.get("status") == "error" else 0)
             if amount is None:
                 unit["unpriced"] += count
             else:
@@ -702,6 +740,22 @@ def _usage_receipt(work, run_id, rows):
     tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), "utf8")
     tmp.replace(target)
     return doc
+
+
+def report_usage(work, run_id, rows, on_log):
+    """追加本阶段的用量并报告累计值。写收据失败不影响讲义交付。"""
+    try:
+        receipt = _usage_receipt(work, run_id, rows)
+    except Exception:
+        on_log("用量汇总未写入，请核对用量看板")
+        return
+    if receipt:
+        try:
+            report = usagemod.receipt_report(work, receipt)
+            on_log(usagemod.receipt_summary(report))
+            usagemod.write_receipt_reports(work, report)
+        except Exception:
+            on_log("成本报告未完整刷新，请以 logs/generation_usage.json 为准")
 
 
 def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "", rows=None) -> int:
@@ -754,7 +808,8 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
             created_at=ts,
             has_api_key=bool(item.get("has_api_key")),
         )
-        if rows is not None:
+        if rows is not None and not (row is None and usagemod.should_skip_local(
+                str(item.get("base_url") or ""), has_api_key=bool(item.get("has_api_key")))):
             rows.append(row if isinstance(row, dict) else {})
     return new_offset
 
@@ -763,7 +818,8 @@ def _drain_usage_log(path: Path | None, offset: int = 0, *, default_job: str = "
 def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stage,
               keep_llm: bool = False, skip: str | None = None, *, audio_only: bool = False,
               job_name: str | None = None, unblocked_review: bool = False,
-              requested_at: float | None = None, usage_job_id: str | None = None) -> Path:
+              requested_at: float | None = None, usage_job_id: str | None = None,
+              resume_failed_compile: bool = False, force_review: bool = False) -> Path:
     """运行讲义流水线并返回成稿 PDF 路径。Mac 版优先离线转写。
 
     on_stage(step:int, label:str) 在进入每一步时回调。取消时给整个进程组发 SIGINT，
@@ -789,8 +845,6 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         env.update(PY=sys.executable, ASR_PY=sys.executable, L2T_CPU_ONLY="1",
                    BOARDSCAN_NVDEC="0", ASR_BACKEND="api", ASR_MODE="filetrans",
                    WRITER_BACKEND="dsh_remote")
-    if job_name and str(job_name).strip():
-        env["LECTURE_API_JOB"] = str(job_name).strip()[:120]
     if skip:
         env["SKIP"] = skip
 
@@ -830,8 +884,11 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         if (backend == "api" and not audio_only and (generation_env.get("ASR_BACKEND") == "local" or filetrans)
                 and cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY):
             if env.setdefault("L2T_GPU_ECONOMY", "1") == "1":
-                # 与整课验收时的板书识别并发一致，仍允许低带宽设备降并发。
-                env.setdefault("OCR_WORKERS", "6")
+                # 终稿同时有 4 路提图，每台设备的模型并发合计不超过 12。
+                if not filetrans and "OCR_WORKERS" not in env:
+                    # 首轮没有并行提图，可以利用空闲请求槽。显式设置的低并发始终优先。
+                    env.setdefault("OCR_PASS1_WORKERS", "10")
+                env.setdefault("OCR_WORKERS", "6" if filetrans else "8")
         cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
     elif macos:
         # 传绝对路径，不复制视频。保留 POSIX 独立进程组，取消任务时可一并停止子进程。
@@ -845,6 +902,9 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
     else:
         name = _link_video(media, work)
         cmd = ["bash", str(RUN_SH), str(work), name]
+    # 启动器或工具环境里的旧任务名不能覆盖当前队列任务。
+    if job_name and str(job_name).strip():
+        env["LECTURE_API_JOB"] = str(job_name).strip()[:120]
     if windows or macos:
         # 两端均由宿主进程统一入库。Mac 引擎独立展开，不能依赖其中的用户配置目录。
         log_dir = work.resolve() / "logs"
@@ -852,6 +912,8 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         usage_jsonl = log_dir / f".usage_{uuid.uuid4().hex[:8]}.jsonl"
         env["LECTURE_API_USAGE_LOG"] = str(usage_jsonl)
         env["LECTURE_USAGE_SKIP_SQLITE"] = "1"
+        # 子进程退出后才能收齐实际调用。个人版导出后继续更新同一份报告。
+        env["L2T_CLIENT_COST_RECEIPT"] = "1" if usage_job_id else "0"
         env.pop("LECTURE_USAGE_DB", None)
     cmd.append("--OCRlocal" if backend == "local" else "--OCRapi")
     if audio_only:
@@ -869,6 +931,12 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
         env["NO_PROXY"] = ",".join(filter(None, [env.get("NO_PROXY"), "10.129.246.27"]))
     # 仅本次用户操作有效，不从启动环境继承放行。
     env["L2T_IGNORE_REVIEW"] = "1" if unblocked_review else "0"
+    # 主动复审和普通断点续跑使用相同的 SKIP，必须显式传递本次队列任务的意图。
+    env["L2T_REVIEW_JOB_ID"] = str(usage_job_id or "")
+    env["L2T_FORCE_REVIEW"] = "1" if force_review else "0"
+    env["L2T_RESUME_FAILED_COMPILE"] = "1" if (
+        resume_failed_compile and usage_job_id and not force_review and not unblocked_review
+    ) else "0"
     # 学生端保留纠错与报告，评审结论不作为本地 PDF 的交付条件。
     env["L2T_AUTO_PDF"] = "1"
     env["L2T_PDF_DEADLINE"] = str(requested_at + 2400)
@@ -975,13 +1043,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             except (OSError, ValueError):
                 pass
         if usage_jsonl is not None:
-            try:
-                receipt = _usage_receipt(work, usage_job_id, usage_rows)
-                if receipt and receipt["calls"]:
-                    on_log(f"本任务累计 {receipt['calls']} 次调用，已报价估算 ¥{receipt['estimated_cny']:.4f}，"
-                           f"另有 {receipt['unpriced']} 次未报价。")
-            except Exception:
-                on_log("用量汇总未写入，请核对用量看板")
+            report_usage(work, usage_job_id, usage_rows, on_log)
             try:
                 usage_jsonl.unlink(missing_ok=True)
             except OSError:

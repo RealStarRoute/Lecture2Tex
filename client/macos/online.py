@@ -22,6 +22,8 @@ from app.ondemand import _ZipSlice
 from .fetch_asset import fetch
 
 ROOT = Path(__file__).resolve().parents[2]
+USAGE = "client/app/usage.py"
+USAGE_DIGEST = "client/macos/usage.sha256"
 GROUPS = {
     "media": ("media",),
     # 重排与制稿共用编译器及其 06 辅助模块。engine 仅从内置脚本解包。
@@ -41,6 +43,17 @@ def _manifest():
         raise RuntimeError("无法识别这台 Mac 的处理器。")
     doc = json.loads(data)
     spec = {**doc["shared"], **doc[arch]}
+    # 20008 把桌面记账模块也列在制稿清单里。新摘要与模块一起随 Mac 更新包验签，
+    # 仅对这个固定路径生效。旧包没有单独的摘要，继续严格校验原始清单。
+    marker = ROOT / USAGE_DIGEST
+    local = spec.get("local", {})
+    if marker.is_file() and USAGE not in local:
+        raise RuntimeError("应用用量模块与组件清单不一致。")
+    if USAGE in local:
+        expected = marker.read_text("ascii") if marker.is_file() else local[USAGE]
+        if hashlib.sha256((ROOT / USAGE).read_bytes()).hexdigest() != expected:
+            raise RuntimeError("应用用量模块校验失败，请重新解压记学。")
+        spec["local"] = {**local, USAGE: expected}
     return arch + "-" + hashlib.sha256(data).hexdigest()[:16], spec
 
 
@@ -255,6 +268,10 @@ def _overrides():
 def _engine_name():
     # 新旧版本可以独立启动，热更新回滚时也不会加载新脚本。
     key = hashlib.sha256()
+    marker = ROOT / USAGE_DIGEST
+    if marker.is_file():
+        key.update(USAGE_DIGEST.encode())
+        key.update(marker.read_bytes())
     for module in _overrides():
         key.update(module.relative_to(ROOT).as_posix().encode())
         key.update(hashlib.sha256(module.read_bytes()).digest())
@@ -266,6 +283,9 @@ def _ready(dest):
         if dest.name.startswith("engine-") and not all((dest / n).is_symlink() for n in
                                               ("models", "mobileclip2_b.ts", "yoloe-26s-seg.pt")):
             return False
+        if dest.name.startswith("engine-") and (ROOT / USAGE_DIGEST).is_file():
+            if (dest / USAGE).read_bytes() != (ROOT / USAGE).read_bytes():
+                return False
         files = json.loads((dest / ".installed").read_text(encoding="utf8"))
         return bool(files) and all((dest / name).stat().st_size == size for name, size in files.items())
     except (OSError, ValueError, AttributeError):

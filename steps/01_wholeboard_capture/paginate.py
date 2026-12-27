@@ -685,9 +685,9 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
             dark_seg = sc.get("dark")
             if ppt_video and dark_seg is not None:
                 x0, y0, x1, y1 = p["rect"]
-                ink = float((dark_seg[p["i0"]:p["i1"], y0 // GRID:-(-y1 // GRID),
-                                       x0 // GRID:-(-x1 // GRID)] >= INK_STRONG)
-                            .mean(axis=0).sum())
+                region = dark_seg[i0:max(i0 + 1, i1), y0 // GRID:-(-y1 // GRID),
+                                  x0 // GRID:-(-x1 // GRID)]
+                ink = float((region >= INK_STRONG).mean(axis=0).sum()) if region.size else 0.
                 if ink < MIN_PAGE_CELLS and not (10 <= p.get("cells", 0) < MIN_PAGE_CELLS and box is not None):
                     box2 = slide_bbox(p, sc, cal)
                     if box2 is not None:
@@ -850,7 +850,10 @@ def paginate_pip_video(cal: dict, sc: dict) -> list[dict]:
     hs = int(round(H * s))
     sx, sy = gw / float(W), gh / float(H)
     pip_box = cal.get("pip_box")
-    is_ppt = classify_pip_frames(cal, sc)
+    # 分栏录屏与教室交替时，黑板 ROI 仅适用于教室段。
+    sidebar = cal.get("ppt_layout") == "sidebar"
+    is_ppt = layout_modes(cal, sc) if sidebar else classify_pip_frames(cal, sc)
+    slide_width = int(round(cal["sidebar_width"] * s)) if sidebar else WS
     pages: list[dict] = []
 
     # ── 1. PPT 直接展示段 ──
@@ -871,7 +874,7 @@ def paginate_pip_video(cal: dict, sc: dict) -> list[dict]:
         sc_ppt = dict(sc, dark=dark_masked, gray=gray_masked, occ=np.zeros_like(sc["occ"]))
         ppt_roi_id = len(cal["rois"]) + 10
         for a, b in ppt_runs:
-            slot = {"roi": ppt_roi_id, "band": 0, "i0": a, "i1": b, "rect": [0, 0, WS, hs]}
+            slot = {"roi": ppt_roi_id, "band": 0, "i0": a, "i1": b, "rect": [0, 0, slide_width, hs]}
             for p in slide_pages(slot, sc_ppt):
                 if p.get("cells", 0) < MIN_PAGE_CELLS:
                     continue
@@ -933,10 +936,15 @@ def paginate_pip_video(cal: dict, sc: dict) -> list[dict]:
 
 
 def paginate(cal: dict, sc: dict) -> list[dict]:
-    if cal.get("ppt_layout") == "pip":
+    mixed = (cal.get("ppt_layout") == "sidebar" and cal.get("sidebar_width")
+             and cal["med"][0] < 160 and sc.get("gray") is not None)
+    if cal.get("ppt_layout") == "pip" or mixed:
         pages = paginate_pip_video(cal, sc)
-        pages.sort(key=lambda p: (p["t1"], p["roi"], p["band"]))
-        return pages
+        if mixed and not any(p.get("mode") == "ppt" for p in pages):
+            pages = []  # 没有稳定课件时沿用普通分页
+        else:
+            pages.sort(key=lambda p: (p["t1"], p["roi"], p["band"]))
+            return pages
     pages = []
     for slot in slots_of(cal, sc):
         pages += paginate_slot(dict(slot, mixed=bool(cal.get("has_ppt"))), sc)

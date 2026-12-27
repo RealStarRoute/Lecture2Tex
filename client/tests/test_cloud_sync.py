@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[2]
@@ -24,6 +24,72 @@ for p in (str(REPO / "client"), str(REPO)):
 
 from cloud_hub import server as hub  # noqa: E402
 from app import cloud_sync, pku_sync  # noqa: E402
+
+
+class GatewayPdfRangeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source = Path(tmp.name) / "source.pdf"
+        self.pdf = b"%PDF-1.5\nexample lecture\n%%EOF\n"
+        self.source.write_bytes(self.pdf)
+        self.digest = hashlib.sha256(self.pdf).hexdigest()
+        self.etag = f'"{self.digest}"'
+
+    def serve(self, headers, method="GET"):
+        from app.routes.cloud_routes import _serve_pdf_file
+        response = io.BytesIO()
+        response.headers = {}
+        handler = Mock(command=method, headers=headers, wfile=response)
+        handler.send_header.side_effect = response.headers.__setitem__
+        _serve_pdf_file(handler, self.source)
+        response.status = handler.send_response.call_args.args[0]
+        response.seek(0)
+        return response
+
+    def test_resume_uses_only_tail_and_checks_whole_pdf(self):
+        target = self.source.with_name("cached.pdf")
+        target.with_suffix(".pdf.part").write_bytes(self.pdf[:7])
+        target.with_suffix(".pdf.part.etag").write_text(self.digest, encoding="utf8")
+
+        def gateway(req, **kwargs):
+            response = self.serve({k.title(): v for k, v in req.header_items()})
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.headers["Content-Range"], f"bytes 7-{len(self.pdf)-1}/{len(self.pdf)}")
+            self.assertEqual(response.headers["X-Content-SHA256"], self.digest)
+            self.assertEqual(response.getvalue(), self.pdf[7:])
+            return response
+
+        with patch.object(cloud_sync, "_http_open", side_effect=gateway):
+            cloud_sync._download_with_resume("https://example.invalid/pdf", target,
+                                             target.with_suffix(".json"), token="",
+                                             expected_sha256=self.digest, timeout=2)
+        self.assertEqual(target.read_bytes(), self.pdf)
+        self.assertFalse(target.with_suffix(".pdf.part").exists())
+
+    def test_if_range_miss_restarts_and_cache_validation_takes_priority(self):
+        response = self.serve({"Range": "bytes=7-", "If-Range": '"old"'})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.read(), self.pdf)
+        self.assertNotIn("Content-Range", response.headers)
+        self.assertEqual(response.headers["ETag"], self.etag)
+        response = self.serve({"Range": "bytes=7-", "If-None-Match": self.etag})
+        self.assertEqual(response.status, 304)
+        self.assertEqual(response.read(), b"")
+
+    def test_bounds_suffix_head_and_unsatisfiable_ranges(self):
+        for value, expected in [("bytes=2-6", self.pdf[2:7]), ("bytes=-4", self.pdf[-4:]),
+                                ("bytes=9-999", self.pdf[9:])]:
+            for method in ("GET", "HEAD"):
+                response = self.serve({"Range": value}, method)
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.headers["Content-Length"], str(len(expected)))
+                self.assertEqual(response.read(), expected if method == "GET" else b"")
+        for value in ("bytes=999-", "bytes=5-3", "bytes=-0", "bytes=-", "bytes=1-2,5-6"):
+            response = self.serve({"Range": value})
+            self.assertEqual(response.status, 416)
+            self.assertEqual(response.headers["Content-Range"], f"bytes */{len(self.pdf)}")
+            self.assertEqual(response.read(), b"")
 
 
 class CloudSyncClientTest(unittest.TestCase):
@@ -277,6 +343,8 @@ class CloudSyncClientTest(unittest.TestCase):
             self.srv.server_close()
             r_off = cloud_sync.pull_lecture_pdf(self.cfg_read, "_301_1", "one", force=True)
             self.assertTrue(r_off["from_cache"])
+            self.assertTrue(r_off["stale_fallback"])
+            self.assertFalse(r_off["ok"])
             self.assertEqual(Path(r_off["path"]).read_bytes(), pdf_v2)
 
     def test_token_priority_read_only_and_admin_only(self):
@@ -416,6 +484,28 @@ class CloudSyncClientTest(unittest.TestCase):
             repaired = cloud_sync.pull_lecture_pdf(self.cfg_read, "course", "2")
             self.assertFalse(repaired["from_cache"])
             self.assertEqual(path.read_bytes(), second.read_bytes())
+
+    def test_forced_download_checks_catalog_and_reports_old_cache(self):
+        pdf = b"%PDF-1.7\nold\n%%EOF"
+        alt = pdf.replace(b"old", b"new")
+        digest = hashlib.sha256(pdf).hexdigest()
+        cat = {"courses": {"course": {"lectures": {"one": {"sha256": digest}}}}}
+        with patch.object(cloud_sync, "cache_root", return_value=self.cache_dir), \
+             patch.object(cloud_sync, "fetch_catalog", return_value=cat):
+            initial = io.BytesIO(pdf)
+            initial.headers = {}
+            with patch.object(cloud_sync, "_http_open", return_value=initial):
+                result = cloud_sync.pull_lecture_pdf(self.cfg_read, "course", "one")
+            path = Path(result["path"])
+            for headers in ({}, {"X-Content-SHA256":hashlib.sha256(alt).hexdigest()}):
+                wrong = io.BytesIO(alt)
+                wrong.headers = headers
+                with patch.object(cloud_sync, "_http_open", return_value=wrong) as opened:
+                    result = cloud_sync.pull_course_pdf(self.cfg_read, "course", force=True)
+                    opened.assert_called_once()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["cached_lectures"] + result["synced_lectures"], 0)
+                self.assertEqual(path.read_bytes(), pdf)
 
     def test_short_response_and_concurrent_resume(self):
         pdf = b"%PDF-1.5\n" + b"data" * 10000 + b"\n%%EOF\n"

@@ -91,7 +91,7 @@ def test_install(root, tmp):
 from pathlib import Path
 import hashlib, json, sys, tempfile
 sys.path.insert(0, "steps/06_dsh_writer")
-import numeric_evidence, remote_dsh_client
+import efficient_writer, numeric_evidence, remote_dsh_client
 import cv2, numpy as np
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)

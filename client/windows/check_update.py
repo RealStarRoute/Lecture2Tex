@@ -76,6 +76,8 @@ def check(pkg: Path):
                     subprocess.run([sys.executable, "-E", "-B", "-c",
                                     "import online_start; online_start.configure(); "
                                     "from client import launch_client, server, worker; "
+                                    "import sys; sys.path.insert(0, 'steps/06_dsh_writer'); "
+                                    "import efficient_writer; "
                                     "from app import updater; updater.mark_boot_ok()"],
                                    cwd=app, env=env, check=True, timeout=60)
                     if updater.load_state(app)["boot_trial"] or updater.enforce_update(app)["status"] != "up_to_date":

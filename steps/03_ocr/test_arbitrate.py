@@ -44,6 +44,53 @@ class MathTokensTest(unittest.TestCase):
 
 
 class DisputesTest(unittest.TestCase):
+    def test_notation_only_and_real_changes(self):
+        for a, b in [(r"$\bar{y} \implies B$", r"$\overline{y} \Longrightarrow B$"),
+                     (r"$\bar{\alpha}$", r"$\overline{\alpha}$"),
+                     ("> 性质：", "➤性质："), ("- 结论", "• 结论")]:
+            self.assertFalse(A.disputes([a], [b]))
+        for a, b in [(r"$\bar{y} \implies B$", r"$\overline{y} \implies C$"),
+                     (r"$\bar{xy}$", r"$\overline{xy}$"),
+                     ("$u > v$", "$u < v$"), ("$x-y$", "$x+y$"),
+                     ("$p_1$", "$p_2$"), (r"$\Rightarrow x$", r"$\rightarrow x$")]:
+            self.assertEqual(A.disputes([a], [b]), [(0, b, a)])
+
+    def test_exact_row_is_reserved_but_duplicate_still_available(self):
+        first, second = "$F_1=ma$", "$F_2=ma$"
+        self.assertFalse(A.disputes([first], [first, second]))
+        self.assertEqual(A.disputes([first, first], [first, second]), [(1, second, first)])
+
+    def test_split_or_reordered_math_labels_do_not_steal_a_different_row(self):
+        first = ["(1) $x_a > x_b > x_c$", "(2) $y_a > y_b > y_c$ $y_c=0$",
+                 "$y_b=x_b$ $y_a=x_a+z_a$"]
+        final = [first[0], "(2) $y_a > y_b > y_c$", "$y_b=x_b$", "$y_c=0$", "$y_a=x_a+z_a$"]
+        self.assertFalse(A.disputes(first, final))
+        self.assertFalse(A.disputes(final, first))
+        axes = ["$a$ —— $b$", "$u_1$ $u_2$ —— $u_3$ —— $u_4$", "$b_3$"]
+        split = ["$a$", "$b$", "$u_1$ $u_2$", "$u_3$", "$u_4$", "$b_3$"]
+        self.assertFalse(A.disputes(axes, split))
+        self.assertFalse(A._regrouped(["$u_1$"], ["$u_1$ + $u_2$"]))
+        self.assertFalse(A._regrouped(["$u_1$"], ["$u_1$ $u_2$", "$u_1$"]))
+        self.assertFalse(A._regrouped(["$u_1$ $u_3$"], ["$u_1$", "$u_2$"]))
+
+    def test_line_wrap_is_not_a_missing_expression(self):
+        one = ["假设区间 $I$ 中有 $n$ 个点，定义函数 $f(x)$。"]
+        wrapped = ["假设区间 $I$ 中有 $n$", "个点，定义函数 $f(x)$。"]
+        self.assertFalse(A.disputes(one, wrapped))
+        self.assertFalse(A.disputes(wrapped, one))
+        self.assertTrue(A.disputes(one, [one[0].replace("$n$", "$m$")]))
+
+    def test_different_label_group_is_not_a_replacement(self):
+        for a, b in [(r"$T_f$", r"$T_f$ $T_f$"), ("0 $V$", "$V$"),
+                     ("$p_1V_1$", "$p_1V_1$ $p_2V_2$")]:
+            self.assertFalse(A.disputes([a], [b]))
+            self.assertFalse(A.disputes([b], [a]))
+        self.assertTrue(A.disputes(["$p_1V_1$"], ["$p_2V_1$"]))
+
+    def test_empty_text_matches_writeback_boundaries(self):
+        doc = {"regions": [{"text": "", "latex": "a\nb"}, {"text": "$x$"}]}
+        self.assertEqual(A._lines(doc), ["", "$x$"])
+
     def test_only_same_line_different_math(self):
         p1 = ["特别地，对于 $n=N+2,N+3,\\cdots$，", "于是对于 $n\\geq N+1$，有", "完全不同的一行字"]
         fin = ["特别地，对于 $n=N+1,N+2,\\cdots$，", "于是对于 $n \\ge N+1$，有", "终稿独有的行 $x$"]
@@ -89,6 +136,109 @@ class ArbitrateBoardTest(unittest.TestCase):
         self.assertEqual(len(self.fin["regions"][0]["arbitration"]), 2)
         self.assertNotIn("讲话", client.prompts[0])
 
+    def test_parallel_duplicate_boards_share_votes_but_keep_own_line_numbers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        cache = A._VoteCache()
+        client = FakeClient({"1": "B", "2": "B"})
+        start = Barrier(3)
+        docs = [_doc("\n" * i + self.fin["regions"][0]["text"]) for i in range(3)]
+
+        def run(doc):
+            start.wait(timeout=5)
+            return A.arbitrate_board(client, self.img, self.p1, doc, cache=cache)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            records = list(pool.map(run, docs))
+        self.assertEqual(len(client.prompts), 1)
+        for i, (doc, recs) in enumerate(zip(docs, records)):
+            self.assertEqual([r["line"] for r in recs], [i + 1, i + 2])
+            self.assertIn("$n=N+2", doc["regions"][0]["text"])
+            self.assertEqual(doc["regions"][0]["arbitration"], recs)
+
+    def test_votes_never_cross_image_prompt_limit_or_run(self):
+        from copy import deepcopy
+        import cv2
+
+        cache = A._VoteCache()
+        client = FakeClient({"1": "A", "2": "B"})
+        for changed, tokens, scope in [(False, 200, cache), (True, 200, cache),
+                                        (False, 201, cache), (False, 200, A._VoteCache())]:
+            p1 = deepcopy(self.p1)
+            if changed:
+                p1["regions"][0]["text"] = p1["regions"][0]["text"].replace("N+2", "N+4")
+            A.arbitrate_board(client, self.img, p1, deepcopy(self.fin), max_tokens=tokens,
+                              cache=scope, upscale=1.)
+        image = A.cv_image_io.imread(str(self.img))
+        image[0, 0, 0] = 1
+        cv2.imwrite(str(self.img), image)
+        A.arbitrate_board(client, self.img, self.p1, self.fin, max_tokens=200, cache=cache, upscale=1.)
+        self.assertEqual(len(client.prompts), 5)
+
+    def test_cli_cache_lives_one_run_and_respects_explicit_sampling(self):
+        import api_base
+        from unittest.mock import patch
+
+        root = self.img.parent
+        p1, fin = root / "pass1", root / "final"
+        p1.mkdir()
+        fin.mkdir()
+        for name in ("first", "second"):
+            (root / (name + ".png")).write_bytes(self.img.read_bytes())
+            (p1 / (name + ".board_ocr.json")).write_text(json.dumps(self.p1), encoding="utf8")
+            (fin / (name + ".board_ocr.json")).write_text(json.dumps(self.fin), encoding="utf8")
+        for mode, temperature, expected in [("--no-think", 0, 1), ("--no-think", 0, 1),
+                                            ("--think", 0, 2), ("--no-think", 0.3, 2)]:
+            client = FakeClient({"1": "A", "2": "B"})
+            cfg = {"extra_body": {"temperature": temperature}}
+            with patch.object(api_base, "APIClient", return_value=client), \
+                    patch.object(api_base, "load_api_config", return_value=cfg):
+                self.assertEqual(A.main([str(p1), str(fin), "--images", str(root), mode]), 0)
+            self.assertEqual(len(client.prompts), expected)
+
+    def test_failed_or_partial_votes_are_not_shared_even_after_followup(self):
+        from copy import deepcopy
+        import os
+        from unittest.mock import Mock, patch
+
+        cache = A._VoteCache()
+        client = Mock()
+        client.chat_image.side_effect = [TimeoutError(), ('{"1":"B","9":"A"}', {}),
+                                         ('{"2":"B"}', {}), ('{"1":"A","2":"A"}', {})]
+        with patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            failed, partial, fresh, shared = [
+                A.arbitrate_board(client, self.img, self.p1, deepcopy(self.fin), cache=cache)
+                for _ in range(4)]
+        self.assertIn("error", failed[0])
+        self.assertEqual([r["answer"] for r in partial], ["B", "B"])
+        self.assertEqual([r["answer"] for r in fresh], ["A", "A"])
+        self.assertEqual(shared, fresh)
+        self.assertEqual(client.chat_image.call_count, 4)
+
+    def test_gpu_short_reply_only_retries_missing_disputes(self):
+        import os
+        from unittest.mock import Mock, patch
+        client = Mock()
+        client.chat_image.side_effect = [('{"1":"B","2":"?"}', {}), ('{"1":"A","2":"B"}', {})]
+        with patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            recs = A.arbitrate_board(client, self.img, self.p1, self.fin, upscale=1.)
+        first, second = client.chat_image.call_args_list
+        self.assertLess(first.kwargs["max_tokens"], 2048)
+        self.assertNotIn("第 1 处", second.args[0])
+        self.assertIn("第 2 处", second.args[0])
+        self.assertEqual([r["answer"] for r in recs], ["B", "B"])
+
+    def test_missing_arbitration_never_overwrites_a_valid_vote(self):
+        import os
+        from unittest.mock import Mock, patch
+        client = Mock()
+        client.chat_image.side_effect = [('{"1":"B"}', {}), TimeoutError()]
+        with patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            recs = A.arbitrate_board(client, self.img, self.p1, self.fin)
+        self.assertEqual([r["changed"] for r in recs], [True, False])
+        self.assertEqual(client.chat_image.call_count, 2)
+
     def test_unusable_answer_keeps_final(self):
         before = self.fin["regions"][0]["text"]
         recs = A.arbitrate_board(FakeClient({"1": "两个都像", "7": "A"}), self.img,
@@ -103,6 +253,29 @@ class ArbitrateBoardTest(unittest.TestCase):
 
 
 class SiblingDisputeTest(unittest.TestCase):
+    def test_ppt_requires_same_page_but_chalk_and_unknown_keep_sibling_check(self):
+        page = ["向量空间中的基和线性映射", "$X_1$", "结论：有唯一的零元素"]
+        unrelated = ["粒子在不同时间的位置坐标", "$Y_1$", "另一个例题的初始条件"]
+        reveal = [page[0], "$Y_1$", page[2], "证明过程"]
+        names = [f"b01e01_s{i:02}.board_ocr.json" for i in range(4)]
+        snapshot = dict(zip(names, [page, unrelated, reveal, unrelated]))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "boards.json"
+            old = A._sibling_lines(snapshot, path)
+            self.assertEqual(old[names[0]], unrelated + reveal + unrelated)
+            for mode in ("ppt", "classroom"):
+                boards = [{"stem": name.split(".")[0], "mode": mode if i < 3 else "classroom"}
+                          for i, name in enumerate(names)]
+                path.write_text(json.dumps({"boards": boards}), encoding="utf-8")
+                siblings = A._sibling_lines(snapshot, path)
+                if mode == "ppt":
+                    self.assertEqual(siblings[names[0]], reveal)
+                    self.assertEqual(siblings[names[3]], [])
+                    self.assertEqual(A.disputes(page, page, siblings[names[0]]),
+                                     [(1, "$X_1$", "$Y_1$")])
+                else:
+                    self.assertEqual(siblings, old)
+
     def test_sibling_reading_is_used_when_passes_agree(self):
         wrong = r"再对 $a_n$ 取下极限得 $\varliminf a_n \le \varlimsup a_n + \varepsilon$."
         right = r"再对 $a_n$ 取下极限得 $\varlimsup a_n \le \varliminf a_n + \varepsilon$."

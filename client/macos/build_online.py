@@ -3,15 +3,20 @@ import argparse
 import base64
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "/jixue-assets/v1/mac/"
+
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+from deploy import mac_package
 
 
 def pack(path, files):
@@ -29,6 +34,33 @@ def source(rel):
     if path.suffix == ".py":
         return path.read_text(encoding="utf8").replace("\n", "\r\n").encode("utf8")
     return path.read_bytes()
+
+
+def install_sources(root, shared, scripts):
+    # 旧底包的桌面与引擎均缺少后续增加的依赖。沿用 CI 的文件筛选和源码检查。
+    with tempfile.TemporaryDirectory() as tmp:
+        sources = mac_package.build_sources(Path(tmp) / "sources.zip")
+    local = shared["local"]
+    if mac_package.USAGE in local:
+        original = (root / mac_package.USAGE).read_bytes()
+        for name, data in mac_package.usage_update(local, original, sources).items():
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+    for name, data in sources.items():
+        if name in local or not (name.startswith("client/") or name in mac_package.MODULES):
+            continue
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    # 保留原有组件校验清单，所有脚本变动写入随包签名的覆盖层。
+    engine = dict(scripts)
+    engine.update({name: (root / name).read_bytes() for name in local
+                   if name.startswith("steps/") and name.endswith(".py")})
+    for name, data in mac_package.engine_updates(engine, sources):
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
 
 
 def build(base, dest, version, key, openssl):
@@ -52,23 +84,6 @@ def build(base, dest, version, key, openssl):
                     asset["url"] = PREFIX + asset["sha256"]
                 if not asset["url"].startswith("/jixue-assets/v1/"):
                     raise ValueError("组件必须由入口机托管")
-    for rel in ("steps/figure_schema.py", "steps/config_center.py",
-                "client/launch_client.py", "client/server.py", "client/app/ondemand.py",
-                "client/app/pipeline.py", "client/app/summary_pdf.py", "client/app/transcribe.py",
-                "client/web/js/hub.js", "client/web/styles.css", "client/macos/desktop.py",
-                "client/macos/mac_update.py", "client/macos/main.py", "client/macos/update.pem",
-                "client/macos/teammate_pub.pem",
-                "client/macos/portal.js", "client/macos/online.py", "client/macos/fetch_asset.py"):
-        (r/rel).write_bytes(source(rel))
-    for rel in ("client/app/cloud_sync.py", "client/macos/sense_assets.json", "client/app/routes/pku_routes.py", "client/web/js/workspace.js", "client/app/store.py", "client/worker.py"):
-        (r/rel).write_bytes(source(rel))
-    # 覆盖层独立签入更新包，原始组件索引保持不变，避免重下运行库、模型和字体。
-    for rel in ("run_pipeline.py", "steps/01_wholeboard_capture/scanner.py", "steps/01_wholeboard_capture/render.py", "steps/02_asr/asr_api.py", "steps/02_asr/mac_sense.py", "steps/02_asr/filetrans.py",
-                "steps/03_ocr/board_ocr.py", "steps/04_pictures/refine_figures.py", "steps/06_dsh_writer/dsh_writer.py", "steps/06_dsh_writer/efficient_writer.py", "steps/06_dsh_writer/numeric_evidence.py", "steps/06_dsh_writer/chapter_writer.py", "steps/06_dsh_writer/figure_selection.py", "steps/06b_content_review/content_review.py", "steps/06b_content_review/proofgrader_lite.py", "steps/06b_content_review/review_policy.py", "steps/06b_content_review/local_patch.py",
-                "steps/07_tex_to_pdf/pdf_check.py", "steps/07_tex_to_pdf/tex_to_pdf.py"):
-        dest_file = r/"steps/mac_overlay"/rel
-        dest_file.parent.mkdir(parents=True, exist_ok=True)
-        dest_file.write_bytes(source(rel))
     with zipfile.ZipFile(resources/"scripts.zip") as z:
         scripts = {name:z.read(name) for name in shared["scripts"]}
     # 导出使用与制稿相同的脚本目录。缺少动态导入的模块时禁止发布。
@@ -82,6 +97,7 @@ def build(base, dest, version, key, openssl):
             raise ValueError(f"底包排版脚本缺失或校验失败：{rel}")
     detect = "steps/01_wholeboard_capture/detect_board.py"
     scripts[detect] = source(detect)
+    install_sources(r, shared, scripts)
     shared["scripts"] = {k:sha256(v).hexdigest() for k,v in scripts.items()}
     pack(r/"scripts.zip", scripts)
     script = (r/"scripts.zip").read_bytes()

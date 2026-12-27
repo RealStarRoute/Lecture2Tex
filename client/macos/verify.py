@@ -8,7 +8,7 @@ import struct
 import unicodedata
 from zipfile import ZipFile
 
-from build import FILES, VISION
+from build import FILES, VISION, SERVER_ONLY
 
 CONTENTS = "记学.app/Contents/"
 CPUS = {"arm64": 0x100000C, "x86_64": 0x1000007}
@@ -65,6 +65,7 @@ def verify(archive, arch):
         require(len(files) + 3 == len(z.infolist()), "文件总数与清单不一致")
         for item in z.infolist():
             name = item.filename
+            require(Path(name).name not in SERVER_ONLY, f"不应打包服务端程序 {name}")
             key = unicodedata.normalize("NFD", name).casefold()
             require(name.startswith(CONTENTS) and key not in seen and ".." not in Path(name).parts, name)
             seen.add(key)

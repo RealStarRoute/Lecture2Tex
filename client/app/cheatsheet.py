@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import threading
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
@@ -444,7 +445,9 @@ def _smart_sheet(course_name, selected, columns, landscape, formulas, pitfalls, 
 
         report("提炼与审校", 0, len(folders))
         with ThreadPoolExecutor(max_workers=3) as pool:
-            tasks = {pool.submit(card_extract.extract, d, 34, formulas, pitfalls): d for d in folders}
+            # 每次提交单独复制上下文，让提炼与审校的用量归入发起导出的任务。
+            tasks = {pool.submit(copy_context().run, card_extract.extract, d, 34, formulas, pitfalls): d
+                     for d in folders}
             for done, future in enumerate(as_completed(tasks), 1):
                 folder = tasks[future]
                 try:

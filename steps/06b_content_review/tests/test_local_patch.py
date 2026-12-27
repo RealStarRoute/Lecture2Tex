@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import sys
@@ -32,6 +34,36 @@ GOOD = BAD.replace("(a+b)^2", "(a-b)(a+b)")
 
 def _notes(body: str = BAD, *, tail: str = "\\end{document}\n") -> str:
     return PREAMBLE + body + tail
+
+
+class LinkedDefinitionTest(unittest.TestCase):
+    def test_only_current_cited_definition_is_patchable(self):
+        body = r"""\section{导热}
+\[
+j=\frac{Q}{At}.
+\]
+\tsmarkcopy{04:30}{其中 \(j\) 表示热量。}
+后续独立论证。
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)/"notes.tex"
+            notes.write_text(_notes(body),encoding="utf8")
+            scan = CR.scan_notes(notes)
+            issue = dict(tex_line=5,quote=scan["lines"][4],source_window=[3,8],
+                         reason="公式与符号定义的量纲冲突",
+                         review_refs=[dict(line=7,sha256=LP.policy._reference_hash(scan,7,5))])
+            def end(**kw):
+                return LP.plan_ranges(scan,[{**issue,**kw}])["candidates"][0]["end"]
+            cand = LP.plan_ranges(scan,[issue])["candidates"][0]
+            tier,targets = LP.extract_patch_targets(scan,cand,[issue])
+            self.assertEqual(tier,"tier1_locked")
+            self.assertEqual(targets[0]["end"],7)
+            self.assertIn("表示热量",targets[0]["original"])
+            self.assertEqual(end(),7)
+            self.assertEqual(end(review_refs=[]),6)
+            self.assertEqual(end(source_window=[3,6]),6)
+            self.assertEqual(end(review_refs=[dict(line=7,sha256="stale")]),6)
+            self.assertEqual(end(reason="漏乘常数"),6)
 
 
 class DigitCheckTest(unittest.TestCase):
@@ -145,6 +177,110 @@ def _good_complete(messages):
     return json.dumps({"start_line": start, "end_line": end,
                        "quote": "\n".join(r[1] for r in rows),
                        "replacement": quote, "why": "改成平方差"}, ensure_ascii=False)
+
+
+class RepairEvidenceTest(unittest.TestCase):
+    BODY = ("\\section{第一节}\n前一节无关说明。\n\\section{估计}\n"
+            "\\subsection{定义}\n单项样本的和等于平均值。\n"
+            + "前文。\n" * 14 + "\\subsection{应用}\n"
+            + "\\tsmarkcopy{4:53}{各项平均值为总和。}\n"
+            + "后文。\n" * 11 + "\\section{下一节}\n下一例的说明。\n")
+
+    def _issue(self, wd):
+        n = _line_of(wd.notes, "各项平均值")
+        cite = _line_of(wd.notes, "单项样本")
+        return _err(n, section="估计", issue_id="ERR-0003", quote="平均值为总和",
+                    reason="缺少项数", check="两项均为一时为一，不为二。",
+                    block=dict(line_start=4, line_end=n+3),
+                    defense=dict(decision="defend", proof=f"L4、L{cite}、L{n+13} 有约定。不要转发我的猜测"),
+                    arbitration=dict(decision="error", proof=f"L{n} 常量样本反驳断言。"))
+
+    def test_verbatim_context_in_targeted_wide_and_both_independent_checks(self):
+        with _Workdir(_notes(self.BODY)) as wd, patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            scan, issue = CR.scan_notes(wd.notes), self._issue(wd)
+            issue["review_refs"] = CR.policy.review_refs(issue, scan)
+            n = issue["tex_line"]
+            messages = []
+            def proposer(msg):
+                messages.append(msg[-1]["content"])
+                return "拒绝"
+            proposer.is_remote_http = True
+            for number in (1, 3):
+                messages.clear()
+                CR.prepare_local_patches(notes_path=wd.notes, report=wd.report([issue]), scan=scan,
+                                         complete=proposer, repair_round_no=number)
+                self.assertIn("单项样本", messages[0])
+                self.assertNotIn("前一节无关说明", messages[0])
+                self.assertNotIn("下一例的说明", messages[0])
+                self.assertNotIn("不要转发我的猜测", messages[0])
+                self.assertIn(issue["check"], messages[0])
+                self.assertEqual(messages[0].count("单项样本"), 1)
+            staged = dict(scan, lines=list(scan["lines"]))
+            staged["lines"][n-1] = "总和除以项数得到平均值。"
+            ballots = []
+            def verify(msg):
+                ballots.append(msg[-1]["content"])
+                return json.dumps(dict(decision="fixed", proof=f"L{n} 已改为总和除以项数，满足定义。"))
+            verify.second_judge = lambda msg: verify(msg)
+            verdict = CR.policy.acceptance(issue, staged, n, n, verify, previous_body=scan["lines"][n-1])
+            self.assertTrue(verdict["accepted"])
+            self.assertEqual(len(ballots), 2)
+            self.assertTrue(all("单项样本" in v and "不要转发我的猜测" not in v for v in ballots))
+            self.assertNotIn(issue["check"], ballots[1])
+
+    def test_source_citations_follow_untouched_rows_only_and_do_not_cross_exercises(self):
+        with _Workdir(_notes(self.BODY)) as wd:
+            scan, issue = CR.scan_notes(wd.notes), self._issue(wd)
+            cite = _line_of(wd.notes, "单项样本")
+            issue["review_refs"] = CR.policy.review_refs(issue, scan)
+            self.assertEqual([r["line"] for r in issue["review_refs"]], [cite])
+            shifted, = CR._remaining_issues([issue], [dict(old_start=4, old_end=4, start=4, end=6, errors=[1])])
+            self.assertEqual(shifted["review_refs"][0]["line"], cite+2)
+            self.assertEqual(issue["review_refs"][0]["line"], cite)
+            replaced, = CR._remaining_issues([issue], [dict(old_start=cite, old_end=cite,
+                                                             start=cite, end=cite, errors=[1])])
+            self.assertEqual(replaced["review_refs"], [])
+            scan["lines"][cite-1] = "新问题，不能套用。"
+            n = issue["tex_line"]
+            self.assertFalse(CR.policy.review_context(issue, scan, n, n))
+            scan["lines"][cite] = r"\begin{example}"
+            self.assertFalse(CR.policy.review_refs(issue, scan))
+
+    def test_rollback_counterexample_reaches_only_the_anchored_current_issue(self):
+        with _Workdir(_notes(self.BODY)) as wd, patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            scan, issue = CR.scan_notes(wd.notes), self._issue(wd)
+            n = issue["tex_line"]
+            staged = dict(scan, lines=list(scan["lines"]))
+            staged["lines"][n-1] = "各项平均值为总和的一半。"
+            new = _err(n, section="估计", quote="总和的一半", severity="B", reason="混淆分母",
+                       check="三项均为二时平均值为二，六除以二得三。")
+            other = dict(new, quote="无关猜测", severity="E", confirmed=False)
+            unit = dict(start=n, end=n, errors=[0])
+            candidate = dict(review_status="ok", confirmed_errors=[new], patch=dict(regions=[unit]))
+            spans = list(CR._rejected_spans(scan, staged, candidate, [issue]))
+            doc = wd.report([issue, dict(issue, issue_id="ERR-0004")],
+                            candidate_reviews=[dict(rejected_spans=spans, findings=[new, other])],
+                            patch=dict(acceptance=[dict(issue, acceptance=dict(accepted=True))]))
+            cue = CR._retry_guidance(doc, dict(errors=[0]), "不同问题的错误", scan=scan)
+            self.assertIn(new["quote"], cue)
+            self.assertIn(new["check"], cue)
+            self.assertNotIn("无关猜测", cue)
+            self.assertNotIn("不同问题", cue)
+            self.assertFalse(CR._retry_guidance(doc, dict(errors=[1]), "不同问题的错误", scan=scan))
+            scan["lines"][n-1] = "新一轮已手动修改。"
+            self.assertFalse(CR._retry_guidance(doc, dict(errors=[0]), "不同问题的错误", scan=scan))
+
+    def test_rejected_format_only_follows_the_exact_prior_file_and_line(self):
+        with _Workdir(_notes(self.BODY)) as wd, patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            scan, issue = CR.scan_notes(wd.notes), self._issue(wd)
+            doc = wd.report([issue], patch=dict(before_sha256=wd.sha(), refused=[
+                dict(error_lines=[issue["tex_line"]], reason="保留插图次序"),
+                dict(error_lines=[issue["tex_line"]+1], reason="另题要求")]))
+            msg = CR._retry_guidance(doc, dict(errors=[0]), "全局反馈", scan=scan)
+            self.assertIn("保留插图次序", msg)
+            self.assertNotIn("另题要求", msg)
+            doc["notes"]["sha256"] = "已改动"
+            self.assertFalse(CR._retry_guidance(doc, dict(errors=[0]), "全局反馈", scan=scan))
 
 
 class StrictBytesTest(unittest.TestCase):
@@ -415,6 +551,364 @@ def _write_report(wd, *, api: str, model: str, **over) -> dict:
     (wd.path / CR.REPORT_NAME).write_text(
         json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     return doc
+
+
+class AutoPatchRollbackTest(unittest.TestCase):
+    """自动修复中的候选稿拆分。只替换模型回调，保留真实验收、分块、报告和原子提交。"""
+
+    BODY = ("\\section{甲}\n$x=0$。\n\n" + "说明。\n" * 20 +
+            "\\section{乙}\n$y=0$。\n\n乙节待核实。\n")
+
+    def test_explicit_rebuttal_on_unchanged_manuscript_blocks_automatic_edit(self):
+        with _Workdir(_notes(GOOD)) as wd:
+            scan = CR.scan_notes(wd.notes)
+            item = _err(6, section="第一节", quote="a^2-b^2 = (a-b)(a+b)", reason="右侧符号错误")
+            old = wd.report(errors=[item])
+            CR.policy.track(old, {})
+            withdrawal = dict(item, confirmed=False, state="withdrawn", source_window=[4, 8],
+                              defense=dict(decision="defend", proof="L6 右侧展开为 a²+ab-ab-b²=a²-b²"),
+                              arbitration=dict(decision="valid", proof="L6 是平方差恒等式，交叉项相消，原式成立"))
+            withdrawal.pop("issue_id")
+            review = wd.report(errors=[], withdrawn=[withdrawal])
+            review["coverage"]["scope"] = {"kind": "full_document"}
+            CR.policy.carry(review, old, scan, None)
+            issue, = review["confirmed_errors"]
+            self.assertEqual(issue["issue_id"], item["issue_id"])
+            self.assertEqual(review["status"], "errors")
+            self.assertEqual(review["compile_status"], "blocked")
+            self.assertEqual(issue["review_conflict"]["arbitration"], withdrawal["arbitration"])
+            for number in (1, 3):
+                def never(*args):
+                    self.fail("有明确反证的原句不应发送给自动改稿")
+                plan = CR.prepare_local_patches(notes_path=wd.notes, report=review, scan=scan,
+                                                complete=never, repair_round_no=number)
+                self.assertFalse(plan["performed"])
+                self.assertIn("冲突", plan["refused"][0]["reason"])
+            for scope, changed, fields in (
+                    ("changed_regions", False, {}), ("full_document", True, {}),
+                    ("full_document", False, {"tex_line": 5}),
+                    ("full_document", False, {"quote": "(a+b)^2"}),
+                    ("full_document", False, {"category": "missing_condition"}),
+                    ("full_document", False, {"arbitration": {"decision": "unknown"}}),
+                    ("full_document", False, {"defense": {"decision": "defend", "proof": "L7 成立"}})):
+                with self.subTest(scope=scope, changed=changed, fields=fields):
+                    fresh = wd.report(errors=[], withdrawn=[dict(withdrawal, **fields)])
+                    fresh["coverage"]["scope"] = {"kind": scope}
+                    if changed:
+                        fresh["notes"]["sha256"] = "changed"
+                    CR.policy.carry(fresh, old, scan, None)
+                    self.assertNotIn("review_conflict", fresh["confirmed_errors"][0])
+                    self.assertEqual(fresh["status"], "errors")
+
+    def _run(self, wd, mode):
+        args = CR._parser().parse_args([str(wd.path)])
+        cfg = dict(_cli_cfg("http://127.0.0.1:1/v1", "mock"), workflow="repeat-and-aggregate", runs=2)
+        x, y = (_line_of(wd.notes, s) for s in ("x=0", "y=0"))
+        doc = wd.report(errors=[_err(x, quote="x=0", section="甲"), _err(y, quote="y=0", section="乙")],
+                        review_status="ok", compile_status="blocked",
+                        pending=[dict(quote="乙节待核实", tex_line=y+2, section="乙")])
+        doc["review"]["config"] = cfg
+        CR.policy.track(doc, {})
+        out = wd.path / CR.REPORT_NAME
+        CR._write_report(doc, out, markdown=False)
+        calls = {"patch": [], "accept": [], "review": []}
+
+        def complete(messages):
+            user = messages[-1]["content"]
+            if "独立验收员" in messages[0]["content"]:
+                issue = json.loads(user)["原问题"]
+                calls["accept"].append(issue["quote"])
+                decision = "open" if mode == "reject" and len(calls["accept"]) == 6 else "fixed"
+                if mode.startswith("wide-") and issue["quote"] == "y=0":
+                    decision = "open"
+                if mode == "refusal" and len(calls["accept"]) == 4:
+                    return json.dumps(dict(decision="open", proof="L28 代入 y=1 后不满足给定的 y=2"))
+                return json.dumps(dict(decision=decision, proof="L4 代入验证，等式两边均为 1=1"))
+            rows = [r.split("|", 1) for r in user.splitlines() if r.startswith("L") and "|" in r]
+            q = "\n".join(r[1] for r in rows)
+            target = "x" if "x=0" in q else "y"
+            calls["patch"].append(target)
+            repaired = calls["patch"].count("y") > 1 and mode != "repeat-rejected"
+            rep = q.replace("x=0", "x=1").replace("y=0", "y=2" if repaired else "y=1")
+            if mode.startswith("retry-"):
+                rep = rep.replace("y=1", "y=2")
+                if mode == "retry-changed" and calls["patch"].count("x") == 2:
+                    rep = rep.replace("x=1", "x=2")
+            if target == "x":
+                rep += "\n补充说明。"
+            if mode.startswith("wide-"):
+                return "<<<TEX\n"+rep+"\n>>>END"
+            if mode == "repeat-rejected" and "重写完整例题" in messages[0]["content"]:
+                return "<<<TEX\n$y=1$。\n\n乙节待核实。\n>>>END"
+            return json.dumps(dict(start_line=int(rows[0][0][1:]), end_line=int(rows[-1][0][1:]),
+                                   quote=q, replacement=rep, why="重新计算"))
+
+        def review(payload, **kwargs):
+            calls["review"].append(payload["title"])
+            quote = "x=1" if mode == "new_error" and len(calls["review"]) == 3 else "y=1"
+            bad = next((r for r in payload["lines"] if quote in r["text"]), None)
+            if mode == "wide-incomplete":
+                raise ValueError("末轮全文复查中断")
+            if mode == "incomplete" and len(calls["review"]) == 3:
+                raise ValueError("模拟重建稿复查中断")
+            findings = [dict(tex_line=bad["line"], quote=quote, category="formula_error",
+                             reason="候选引入新错", check="代入得到 1=2", rule="calculation")] if bad else []
+            if mode in ("repeat-rejected", "substantive-fix") and bad:
+                line = bad["line"]
+                findings = [dict(tex_line=line+2, quote="乙节待核实", category="formula_error",
+                                 reason=f"L{line} 与 L{line+2} 的定义矛盾", check="代入得到 1=2",
+                                 rule="calculation")] if calls["patch"].count("y") == 1 else []
+            return dict(status="ok", consensus=findings, pending=[], failures=[],
+                        score=dict(value=7, per_run=[7, 7], n_valid=2, n_failed=0))
+
+        kwargs = dict(notes_path=wd.notes, out_path=out, notes_sha=wd.sha(), cfg=cfg,
+                      fuse_path=wd.path / "fuse.json", fuse_found=False, fuse_sha="")
+        write = CR._write_report
+        commit = CR.commit_patch
+        def try_commit(prepared, path):
+            if mode.startswith("retry-") and len(calls["patch"]) == 2:
+                return dict(committed=False, reason="模拟首次提交未成功，正式稿仍为原文")
+            return commit(prepared, path)
+
+        with patch.dict(os.environ, L2T_AUTO_PDF="1", CONTENT_REVIEW_PARALLEL="0",
+                        L2T_GPU_ECONOMY="0" if mode in ("incomplete", "new_error") else "1"), \
+                patch.object(CR, "_make_complete", return_value=(complete, "")), \
+                patch.object(CR, "commit_patch", try_commit), \
+                patch.object(CR.PGL, "review", review), \
+                patch.object(CR, "_write_report", lambda data, p: write(data, p, markdown=False)), \
+                redirect_stdout(io.StringIO()):
+            if mode in ("rounds", "repeat-rejected", "substantive-fix") or mode.startswith("retry-"):
+                rc = CR._auto_repair(args, **kwargs)
+            else:
+                number = 3 if mode.startswith("wide-") else 0 if mode == "manual" else 1
+                rc = CR._patch_main(args, repair_round_no=number, **kwargs)
+        self.assertFalse((wd.path / "notes.patch.tex").exists())
+        return rc, CR._load_report(out), calls
+
+    def test_recomputed_reading_keeps_original_evidence(self):
+        before = r"\tsmarkcopy{1:00:08}{代入计算}\[W=3448.02\]"
+        after = r"\tsmarkcopy{1:00:08}{代入计算}\[W=3471.70\]"
+        row = dict(t=3610, src="ocr:1", kind="formula", text="W=3448.02J", norm="W=3448.02J", clock="1:00:10")
+        cand = dict(quote=before, start=1, section="例", replacement=after)
+        self.assertIn("3448.02", CR._missing_source_result(cand, [row]))
+        self.assertEqual(CR._patch_evidence_for_cand(cand, {}, [row])[0]["src"], "ocr:1")
+        for wrong in (dict(t=0),dict(kind="speech"),dict(text="W=3448.021J"),dict(text="3448.02")):
+            self.assertFalse(CR._missing_source_result(cand, [dict(row, **wrong)]))
+        self.assertFalse(CR._missing_source_result(dict(cand, replacement="原列3448.02，复算"+after), [row]))
+        self.assertFalse(CR._recorded_values(r"\includegraphics{pictures/fig_0088.png}"))
+
+    def test_independent_wide_edits_require_full_recheck(self):
+        for mode in ("wide-pass", "wide-incomplete"):
+            with self.subTest(mode=mode), _Workdir(_notes(self.BODY)) as wd:
+                before = wd.sha()
+                rc, doc, calls = self._run(wd, mode)
+                self.assertTrue(calls["review"])
+                self.assertNotEqual(rc, 0)
+                if mode == "wide-incomplete":
+                    self.assertEqual(wd.sha(), before)
+                    continue
+                self.assertTrue(doc["patch"]["partial_commit"])
+                self.assertEqual(doc["patch"]["re_review"]["scope"]["kind"], "full_document")
+                self.assertIn("x=1", wd.notes.read_text("utf8"))
+                self.assertIn("y=0", wd.notes.read_text("utf8"))
+                self.assertEqual([e["quote"] for e in doc["confirmed_errors"]], ["y=0"])
+                self.assertEqual(doc["status"], "errors")
+
+    def test_new_error_keeps_independent_patch_and_tracks_old_and_new_ids(self):
+        with _Workdir(_notes(self.BODY)) as wd:
+            y = _line_of(wd.notes, "y=0")
+            rc, doc, calls = self._run(wd, "partial")
+            self.assertEqual(rc, 1)
+            self.assertTrue(doc["patch"]["partial_commit"])
+            self.assertEqual(doc["notes"]["sha256"], wd.sha())
+            self.assertEqual(doc["patch"]["re_review"]["status"], "pass")
+            self.assertEqual(doc["status"], "errors")
+            self.assertEqual(doc["compile_status"], "blocked")
+            self.assertEqual(doc["coverage"]["scope"]["kind"], "changed_regions")
+            self.assertEqual(len(doc["coverage"]["scope"]["regions"]), 1)
+            self.assertEqual(calls["accept"], ["x=0", "x=0", "y=0", "y=0"])
+            self.assertEqual(doc["reused_blocks"], 1)
+            self.assertEqual(wd.notes.read_text(), _notes(self.BODY.replace("$x=0$。", "$x=1$。\n补充说明。")))
+            self.assertEqual([(r["issue_id"], r["tex_line"]) for r in doc["confirmed_errors"]], [("ERR-0002", y+1)])
+            self.assertEqual(doc["pending"][0]["tex_line"], y+3)
+            self.assertEqual([r["state"] for r in doc["issue_history"]],
+                             ["resolved", "confirmed", "pending", "candidate_rolled_back"])
+            rolled, = doc["candidate_reviews"]
+            self.assertEqual(rolled["findings"][0]["issue_id"], "ERR-0004")
+            self.assertEqual(rolled["sha256"], doc["attempts"][0]["notes_sha256"])
+            self.assertNotEqual(rolled["sha256"], wd.sha())
+            self.assertEqual(doc["attempts"][-1]["notes_sha256"], wd.sha())
+
+    def test_next_round_only_retries_reverted_unit(self):
+        with _Workdir(_notes(self.BODY)) as wd:
+            rc, doc, calls = self._run(wd, "rounds")
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls["patch"], ["x", "y", "y"])
+            self.assertEqual([r["code"] for r in doc["repair_rounds"]], [1, 0])
+            self.assertIn("候选引入新错", doc["repair_rounds"][0]["detail"])
+            self.assertEqual(doc["confirmed_errors"], [])
+            self.assertEqual([r["state"] for r in doc["issue_history"][:2]], ["resolved", "resolved"])
+            self.assertIn("y=2", wd.notes.read_text())
+
+    def test_rejected_adjacent_contradiction_cannot_pass_on_later_silence(self):
+        for mode in ("repeat-rejected", "substantive-fix"):
+            with self.subTest(mode=mode), _Workdir(_notes(self.BODY)) as wd:
+                rc, doc, calls = self._run(wd, mode)
+                self.assertIn("x=1", wd.notes.read_text())
+                if mode == "substantive-fix":
+                    self.assertEqual(rc, 0)
+                    self.assertIn("y=2", wd.notes.read_text())
+                    self.assertEqual(calls["accept"].count("y=0"), 4)
+                else:
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("y=0", wd.notes.read_text())
+                    self.assertEqual(doc["confirmed_errors"][0]["issue_id"], "ERR-0002")
+                    self.assertEqual(doc["compile_status"], "blocked")
+                    self.assertIn("矛盾", doc["repair_rounds"][1]["detail"])
+                    self.assertIn("矛盾", doc["repair_rounds"][2]["detail"])
+
+    def test_rejected_span_is_bound_to_the_changed_unit_and_issue(self):
+        with _Workdir(_notes("\\section{计数}\n$x=1$\n相邻说明\n$x=0$\n相邻说明\n")) as wd:
+            scan = CR.scan_notes(wd.notes)
+            line = _line_of(wd.notes, "x=0")
+            staged = dict(scan, lines=list(scan["lines"]))
+            staged["lines"][line-1] = "$x=1$"
+            unit = dict(start=line, end=line, errors=[0])
+            target = _err(line, quote="x=0", section="计数", issue_id="ERR-0001")
+            new = _err(line+1, quote="相邻说明", section="计数", severity="A")
+            candidate = dict(review_status="ok", confirmed_errors=[new], patch=dict(regions=[unit]))
+            spans = list(CR._rejected_spans(scan, staged, candidate, [target]))
+            doc = {"candidate_reviews": [dict(rejected_spans=spans)]}
+            check = lambda body, issue=target: CR._repeated_contradiction(doc, issue, scan, body, [unit])
+            self.assertTrue(check(staged))
+            self.assertFalse(check(staged, dict(target, issue_id="ERR-0002")))
+            self.assertFalse(check(scan))  # 相邻算例中的同一句不能否定不同的修改。
+            staged["lines"][line] = "新说明"
+            self.assertFalse(check(staged))
+
+    def test_rebuilt_draft_must_pass_both_acceptance_and_review(self):
+        for mode, code in (("reject", 1), ("incomplete", 6), ("new_error", 1)):
+            # 乙节与甲节相邻，撤回乙节会改变甲的验收材料，必须重新双验。
+            with self.subTest(mode=mode), _Workdir(_notes(self.BODY.replace("说明。\n" * 20, ""))) as wd:
+                original = wd.notes.read_bytes()
+                rc, doc, calls = self._run(wd, mode)
+                self.assertEqual(rc, code)
+                self.assertEqual(calls["accept"][-2:], ["x=0", "x=0"])
+                self.assertEqual(len(calls["accept"]), 6)
+                self.assertFalse(doc["patch"]["committed"])
+                self.assertEqual(doc["compile_status"], "blocked")
+                self.assertEqual(wd.notes.read_bytes(), original)
+                self.assertEqual(len(doc["confirmed_errors"]), 2)
+                self.assertEqual(doc["candidate_reviews"][0]["findings"][0]["quote"], "y=1")
+                if mode == "new_error":
+                    self.assertEqual(len(doc["candidate_reviews"]), 2)
+                    self.assertEqual(doc["candidate_reviews"][1]["findings"][0]["quote"], "x=1")
+
+    def test_manual_patch_stays_atomic(self):
+        with _Workdir(_notes(self.BODY)) as wd:
+            original = wd.notes.read_bytes()
+            rc, doc, calls = self._run(wd, "manual")
+            self.assertEqual(rc, 1)
+            self.assertFalse(doc["patch"]["committed"])
+            self.assertEqual(doc["patch"]["re_review"]["scope"]["kind"], "full_document")
+            self.assertEqual(len(doc["attempts"]), 1)
+            self.assertEqual(wd.notes.read_bytes(), original)
+
+    def test_retry_preserves_real_rejection_and_targets_only_the_same_issue_id(self):
+        with _Workdir(_notes(self.BODY)) as wd, patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            rc, doc, calls = self._run(wd, "refusal")
+            self.assertEqual(rc, 1)
+            self.assertTrue(doc["patch"]["partial_commit"])
+            check = doc["patch"]["acceptance"][1]["acceptance"]
+            self.assertEqual([v["decision"] for v in check["votes"]], ["fixed", "open"])
+            self.assertNotEqual(check["candidate_sha256"], wd.sha())
+            guidance = CR._retry_guidance(doc, {"errors": [0]}, "别题的拒因")
+            self.assertIn("不满足给定的 y=2", guidance)
+            self.assertNotIn("别题的拒因", guidance)
+            doc["confirmed_errors"][0]["issue_id"] = "ERR-0099"
+            self.assertEqual(CR._retry_guidance(doc, {"errors": [0]}, "无法定位"), "无法定位")
+
+    def test_retry_reuses_only_unchanged_dual_checks_and_clean_review_blocks(self):
+        for mode, reused in (("retry-same", 2), ("retry-changed", 1)):
+            with self.subTest(mode=mode), _Workdir(_notes(self.BODY)) as wd:
+                rc, doc, calls = self._run(wd, mode)
+                self.assertEqual(rc, 0)
+                self.assertEqual(calls["patch"], ["x", "y", "x", "y"])
+                self.assertEqual(len(calls["accept"]), 8 - 2 * reused)
+                self.assertEqual(len(calls["review"]), 4 - reused)
+                self.assertEqual(doc["repair_rounds"][1]["reused_acceptances"], reused)
+                self.assertEqual(doc["attempts"][-1]["reused_blocks"], reused)
+
+    def test_repair_session_invalidated_on_endpoint_or_either_judge_change(self):
+        args = CR._parser().parse_args(["."])
+        cfg = dict(max_tokens=3000, second_judge="other")
+        endpoint = dict(base_url="http://127.0.0.1:1/v1", model="first")
+        session = {}
+        def make():
+            return CR._make_complete(args, cfg, repair_session=session)[0]
+        with patch.object(CR.PGL, "resolve_endpoint", return_value=endpoint), \
+                patch.object(CR.PGL, "openai_complete", side_effect=lambda *a, **k: lambda m: ""):
+            first = make()
+            self.assertIs(make(), first)
+            for target, key in ((endpoint, "model"), (cfg, "second_judge"), (endpoint, "base_url")):
+                session.update(verified={"old": {}}, votes={"old": {}})
+                target[key] += "-changed"
+                second = make()
+                self.assertIsNot(second, first)
+                self.assertNotIn("verified", session)
+                self.assertNotIn("votes", session)
+                first = second
+
+    def test_repair_votes_bind_scope_text_evidence_and_context_without_normalizing(self):
+        with _Workdir() as wd, patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            scan = CR.scan_notes(wd.notes)
+            blocks = CR.build_blocks(scan)
+            cfg = dict(_cli_cfg("http://127.0.0.1:1/v1", "mock"), workflow="repeat-and-aggregate", runs=2)
+            votes, calls = {}, []
+            def judge(messages):
+                calls.append(messages)
+                return '{"score":7,"findings":[]}'
+            def check(focus=blocks, evidence="原证据", context="L1 前提"):
+                ev = [dict(src="ocr:src", kind="text", text=evidence)]
+                with patch.object(CR, "attach_evidence", return_value=ev), \
+                        patch.object(CR, "_review_context", return_value=context):
+                    report = CR.run_review(scan, [], cfg=cfg, complete=judge, blocks=focus, repair_votes=votes)
+                self.assertEqual(report["review_status"], "ok")
+                return report["per_block"][0]["reused"]
+            self.assertFalse(check())
+            self.assertTrue(check())
+            self.assertFalse(check(focus=None))
+            self.assertFalse(check(evidence="改后证据"))
+            self.assertFalse(check(context="L2 前提"))
+            self.assertFalse(check(focus=[dict(blocks[0], section_line=99)]))
+            self.assertEqual(len(calls), 10)
+            judge.second_judge = lambda messages: judge(messages)
+            self.assertFalse(check())
+            self.assertTrue(check())
+            self.assertEqual(len(calls), 12)
+
+    def test_acceptance_keeps_distinct_evidence_and_hides_prior_verdict(self):
+        original = dict(_err(), check="计算甲", counterexample="反例乙", defense={"proof": "辩护丙"},
+                        arbitration={"proof": "仲裁丁"}, acceptance={"votes": [{"decision": "open"}]},
+                        independent_votes=2)
+        with patch.dict(os.environ, L2T_GPU_ECONOMY="1"):
+            target = CR._acceptance_issue(original)
+            for name in ("check", "counterexample", "defense", "arbitration", "evidence", "quote"):
+                self.assertEqual(target[name], original[name])
+            self.assertNotIn("acceptance", target)
+            self.assertNotIn("independent_votes", target)
+            self.assertNotIn("counterexample", CR._acceptance_issue(dict(original, counterexample="计算甲")))
+            self.assertIn("acceptance", original)
+
+    def test_rollback_closes_over_context_joint_transactions_and_shared_errors(self):
+        applied = [dict(start=n, end=n, replacement="x", tx_group=group, errors=errors)
+                   for n, group, errors in [(2, "", [0]), (6, "g", [1]), (30, "g", [2]),
+                                            (35, "", [3]), (60, "", [3, 4]), (90, "", [5])]]
+        prepared = dict(applied=applied, regions=LP.shifted_ranges(applied))
+        ranges = [dict(start=a, end=b) for a, b in [(1, 14), (22, 43), (52, 68), (82, 98)]]
+        self.assertEqual(CR._rollback_indices(prepared, ranges, [dict(tex_line=1)]), set(range(5)))
+        self.assertFalse(CR._rollback_indices(prepared, ranges, [dict(tex_line=15)]))
+        self.assertFalse(CR._rollback_indices(prepared, ranges[:-1], [dict(tex_line=1)]))
 
 
 class CliPatchFlowTest(unittest.TestCase):
@@ -1016,7 +1510,7 @@ class ReportScopeTest(unittest.TestCase):
                     # 故意漏写正确 quote 触发校验失败与重试
                     return json.dumps({
                         "start_line": l_bad, "end_line": l_bad,
-                        "quote": "写歪的引文",
+                        "quote": r"写歪的引文（含 10\% 的误差、%s 和 %d）",
                         "replacement": "由恒等式可得 $a^2 - b^2 = (a-b)(a+b)$。",
                         "why": "first try",
                     }, ensure_ascii=False)
@@ -1041,6 +1535,8 @@ class ReportScopeTest(unittest.TestCase):
             roles = [m["role"] for m in seen_msgs[1]]
             self.assertEqual(roles, ["system", "user"])
             self.assertIn("待修正的外部草稿", seen_msgs[1][-1]["content"])
+            self.assertIn("10", seen_msgs[1][-1]["content"])
+            self.assertIn("% 的误差、%s 和 %d", seen_msgs[1][-1]["content"])
 
     def test_validate_allows_quote_whitespace_normalization_and_boundary_env(self):
         """行号范围合法时，quote 允许细微空白差异；切片贴在 enumerate 结束边界时按全文配平校验。"""

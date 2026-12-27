@@ -15,7 +15,73 @@ if str(ROOT) not in sys.path:
 import tex_to_pdf
 
 
+class WideTableTest(unittest.TestCase):
+    def test_float_table_fit_preserves_labels_and_escaped_ampersands(self):
+        src = (r"\usepackage{graphicx}\begin{table}[htbp]\centering" + "\n"
+               r"\begin{tabular}{llcccc}甲 \& 乙 & 1920 & 1 & 2 & 3 & 4 \\" + "\n"
+               r"\end{tabular}\caption{数据}\label{tab:data}\end{table}")
+        result = tex_to_pdf._fit_centered_tables(src)
+        self.assertIn(r"\setlength{\tabcolsep}{3pt}", result)
+        self.assertIn(r"\endgroup\caption{数据}\label{tab:data}", result)
+        self.assertEqual(result.count(r"甲 \& 乙"),1)
+        self.assertEqual(result.count("\n"),src.count("\n"))
+        self.assertEqual(tex_to_pdf._fit_centered_tables(result),result)
+
+    def test_index_is_lossless_and_stable(self):
+        labels = ["第%d种实验条件" % n for n in range(13)]
+        lines = [r"\toprule","理论 & " + " & ".join(labels) + r" \\",r"\midrule"]
+        for n in range(6):
+            lines.append("模型%d & " % n + " & ".join(
+                [r"\(\checkmark\)",r"\(\times\)",r"\(\bigcirc\)"][(n+i)%3]
+                for i in range(13)) + r" \\")
+        lines.append(r"\bottomrule")
+        src = (r"\usepackage{graphicx}\begin{center}\small\begin{tabular}{lccccccccccccc}"
+               + "\n".join(lines) + r"\end{tabular}\end{center}")
+        result = tex_to_pdf._fit_centered_tables(src)
+        self.assertEqual(result, tex_to_pdf._fit_centered_tables(result))
+        for i,label in enumerate(labels,1):
+            self.assertIn(r"\textbf{"+str(i)+"}~"+label,result)
+        for row in lines[3:-1]:
+            self.assertEqual(result.count(row),1)
+        for change in (r"\multicolumn{2}{c}{A}",r"\&","未知"):
+            self.assertNotIn("minipage",tex_to_pdf._fit_centered_tables(
+                src.replace(r"\(\times\)",change,1)))
+
+
 class SanitizeLatexTest(unittest.TestCase):
+    def test_display_fence_in_legacy_timestamp(self):
+        head = r"\tsmarkcopy{14:37}{可得。}"
+        body = "\n" + r"P_b=\frac{184}{365}" + "\n"
+        old = head + r"\tsmarkcopy{14:37}{\[}" + body + r"\tsmark{a}{1:14:37}{\]}"
+        expected = head + r"\[" + body + r"\]"
+        clean = tex_to_pdf._sanitize_known_latex
+        self.assertEqual(clean(old), expected)
+        self.assertEqual(clean(expected), expected)
+        for sample in (r"% \tsmarkcopy{14:37}{\[}", r"\tsmarkcopy{14:37}{\(x+y\)}",
+                       r"\begin{verbatim}" + old + r"\end{verbatim}"):
+            self.assertEqual(clean(sample), sample)
+
+    def test_scientific_units_in_timed_text_keep_body_and_format(self):
+        line = (r"\tsmarkcopy{1:45:21}{氢分子约 8×10^9 s^{-1}，氮气约 9.4×10^3 s^{-1}。}"
+                r"\tsmarkcopy{1:45:21}{进入弹道区。}")
+        source = r"\textcolor{jxAccent}{\small " + line + "}"
+        expected = source.replace("8×10^9 s^{-1}", r"\ensuremath{8\times10^{9}\,\mathrm{s}^{-1}}")
+        expected = expected.replace("9.4×10^3 s^{-1}", r"\ensuremath{9.4\times10^{3}\,\mathrm{s}^{-1}}")
+        self.assertEqual(tex_to_pdf._sanitize_known_latex(source), expected)
+        self.assertEqual(tex_to_pdf._sanitize_known_latex(expected), expected)
+        self.assertEqual(tex_to_pdf._sanitize_known_latex("约−1.7 × 10^{−12} m。"),
+                         r"约\ensuremath{-1.7\times10^{-12}\,\mathrm{m}}。")
+
+    def test_scientific_notation_leaves_math_code_and_comments_intact(self):
+        literal = "8×10^9 s^{-1}"
+        for pattern in (r"$@$", r"$$@$$", r"\(@\)", r"\[@\]", r"\begin{align*}@\end{align*}",
+                        r"\texttt{@}", r"\ensuremath{@}", r"\verb|@|", r"% @",
+                        r"\begin{verbatim}@\end{verbatim}", r"\url{http://example/@}"):
+            with self.subTest(pattern=pattern):
+                src = pattern.replace("@", literal) + "\n" + r"下一行 3×10^2。"
+                self.assertEqual(tex_to_pdf._sanitize_known_latex(src),
+                                 src.replace("3×10^2", r"\ensuremath{3\times10^{2}}"))
+
     def test_width_guard_keeps_source_rows_and_ignores_other_tables(self):
         src = r"""\usepackage{graphicx}
 \begin{center}

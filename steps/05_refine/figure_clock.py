@@ -48,17 +48,17 @@ class ScanClockCache:
         self,
         *,
         t: np.ndarray,
-        ink: np.ndarray,
-        dark: np.ndarray,
-        occ: np.ndarray,
+        ink: np.ndarray | None,
+        dark: np.ndarray | None,
+        occ: np.ndarray | None,
         gray: np.ndarray | None,
         cal: dict[str, Any],
         board_rects: dict[str, list[int]] | None = None,
     ) -> None:
         self.t = np.asarray(t, dtype=np.float64)
-        self.ink = np.asarray(ink)
-        self.dark = np.asarray(dark)
-        self.occ = np.asarray(occ)
+        self.ink = None if ink is None else np.asarray(ink)
+        self.dark = None if dark is None else np.asarray(dark)
+        self.occ = None if occ is None else np.asarray(occ)
         self.gray = None if gray is None else np.asarray(gray)
         self.cal = cal
         self.board_rects: dict[str, list[int]] = board_rects or {}
@@ -66,22 +66,26 @@ class ScanClockCache:
         self.orig_w = max(1, int(size[0]))
         self.orig_h = max(1, int(size[1]))
         self.scale = WS / float(self.orig_w)
-        self.gh, self.gw = self.ink.shape[1], self.ink.shape[2]
+        grid = self.ink if self.ink is not None else self.dark
+        self.gh, self.gw = grid.shape[1:3]
 
     @classmethod
-    def from_workdir(cls, workdir: str | Path) -> "ScanClockCache | None":
+    def from_workdir(cls, workdir: str | Path, *, mode: str | None = None) -> "ScanClockCache | None":
         wd = Path(workdir)
         npz_path = wd / "scan.npz"
         if not npz_path.is_file():
             return None
         try:
-            z = np.load(npz_path, allow_pickle=False)
-            cal = json.loads(str(z["cal"]))
-            t = z["t"]
-            ink = z["ink"]
-            dark = z["dark"]
-            occ = z["occ"]
-            gray = z["gray"] if "gray" in z else None
+            # 两种定位算法使用互不重叠的数组。混合或未知模式保留全量加载。
+            with np.load(npz_path, allow_pickle=False) as z:
+                cal = json.loads(str(z["cal"]))
+                t = z["t"]
+                ink = occ = dark = gray = None
+                if mode != "ppt":
+                    ink, occ = z["ink"], z["occ"]
+                if mode != "classroom":
+                    dark = z["dark"]
+                    gray = z["gray"] if "gray" in z.files else None
         except Exception:
             return None
 
@@ -410,6 +414,8 @@ class ScanClockCache:
         board_mode: str | None = None,
     ) -> FigureClockResult:
         is_ppt = str(board_mode or "").lower() == "ppt"
+        if (is_ppt and self.dark is None) or (not is_ppt and (self.ink is None or self.occ is None)):
+            return FigureClockResult(None, None, "none", 0.0, "scan_mode_unavailable")
         rect = board_rect
         if not rect and board_image:
             key = str(board_image).replace("\\", "/").rsplit("/", 1)[-1].lower()

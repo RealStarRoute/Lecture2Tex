@@ -76,10 +76,11 @@ _ENV: dict[str, str] = {
 class APIError(RuntimeError):
     """HTTP/协议层错误，``status`` 为 None 表示网络层失败。"""
 
-    def __init__(self, message: str, status: int | None = None, body: str = ""):
+    def __init__(self, message: str, status: int | None = None, body: str = "", *, usage_handled=False):
         super().__init__(message)
         self.status = status
         self.body = body
+        self.usage_handled = usage_handled
 
 
 class APIConfigError(APIError):
@@ -310,8 +311,9 @@ def record_api_usage(
 class APIClient:
     """OpenAI 兼容客户端：chat / 视觉 chat / batch 全生命周期。"""
 
-    def __init__(self, cfg: dict[str, Any] | None = None):
+    def __init__(self, cfg: dict[str, Any] | None = None, *, board_ocr_pass1: bool = False):
         self.cfg = cfg if cfg is not None else load_api_config()
+        self._board_ocr_pass1 = board_ocr_pass1
         self.usage = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
         self.endpoints: dict[str, str] = self.cfg["endpoints"]
 
@@ -337,6 +339,26 @@ class APIClient:
             hdrs.setdefault("Content-Type", "application/json")
 
         n_retry = int(self.cfg["max_retries"])
+        chat = method == "POST" and path == self.endpoints.get("chat") and isinstance(payload, dict)
+
+        def failed_attempt(status=None, response=b""):
+            # 每次实际发出的 chat 都单独入账。批处理只在下载结果时按条计量。
+            if not chat:
+                return
+            try:
+                reply = json.loads(response) if response else {}
+            except (ValueError, RecursionError):
+                reply = {}
+            if not isinstance(reply, dict):
+                reply = {}
+            record_api_usage(
+                self.cfg["base_url"], str(reply.get("model") or payload.get("model") or ""),
+                reply["usage"] if isinstance(reply.get("usage"), dict) else {}, "3/7 板级 OCR",
+                latency_ms=int((time.monotonic()-started)*1000),
+                status="error", http_status=status, error=f"HTTP {status}" if status else "网络请求失败",
+                has_api_key=is_real_api_key(self.cfg.get("api_key")),
+            )
+
         last: Exception | None = None
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         opener = (
@@ -346,17 +368,21 @@ class APIClient:
         )
         for attempt in range(n_retry + 1):
             if getattr(self, "daily_limit", ""):
-                raise APIError(self.daily_limit, status=429, body=self.daily_limit)
+                # 同一客户端已确认额度耗尽，此次没有再次发起请求。
+                raise APIError(self.daily_limit, status=429, body=self.daily_limit, usage_handled=True)
+            started = time.monotonic()
             try:
                 req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
                 request_open = gateway_open if gateway_for(url) else opener
                 with request_open(req, timeout=float(self.cfg["timeout_s"])) as resp:
                     return resp.getcode(), resp.read()
             except urllib.error.HTTPError as exc:
-                detail = exc.read()[:2000].decode("utf-8", "replace")
+                raw = exc.read(1 << 20)
+                failed_attempt(exc.code, raw)
+                detail = raw[:2000].decode("utf-8", "replace")
                 if exc.code == 429 and ("本设备今日生成量较多" in detail or "今日团队模型调用次数已用完" in detail):
                     self.daily_limit = "今日模型额度已达上限，已停止识别，请待额度恢复后重试"
-                    raise APIError(self.daily_limit, status=429, body=detail) from exc
+                    raise APIError(self.daily_limit, status=429, body=detail, usage_handled=chat) from exc
                 # 限流/网关抖动才重试；400/401/404 这类是确定性失败
                 if exc.code in (429, 500, 502, 503, 504) and attempt < n_retry:
                     wait = float(exc.headers.get("Retry-After") or 0) or float(
@@ -365,14 +391,16 @@ class APIClient:
                     time.sleep(min(wait, 60.0))
                     last = exc
                     continue
-                raise APIError(f"HTTP {exc.code} {method} {path}: {detail}", status=exc.code, body=detail) from exc
+                raise APIError(f"HTTP {exc.code} {method} {path}: {detail}", status=exc.code,
+                               body=detail, usage_handled=chat) from exc
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                failed_attempt()
                 # 网络断/超时：重试（POST body 是幂等的 JSON/batch 文件）
                 if attempt < n_retry:
                     time.sleep(float(self.cfg["retry_backoff_s"]) * (2**attempt))
                     last = exc
                     continue
-                raise APIError(f"网络失败 {method} {path}: {exc}", status=None) from exc
+                raise APIError(f"网络失败 {method} {path}: {exc}", status=None, usage_handled=chat) from exc
         raise APIError(f"重试 {n_retry} 次仍失败 {method} {path}: {last}", status=None)
 
     def _json(self, method: str, path: str, *, payload: dict | None = None) -> dict:
@@ -406,12 +434,17 @@ class APIClient:
         # 实测 DeepSeek-V4.1-Flash 读一块板：思考模式 68s / 7.5k token（7.3k 是思考），
         # 关掉思考 5s / 0.2k token，输出几乎一样；且思考会把 max_tokens 吃光、回空串。
         body.update(self.cfg.get("extra_body") or {})
+        # 只给托管网关发送阶段标记，不改变第三方 OpenAI 兼容接口的请求格式。
+        if self._board_ocr_pass1 and gateway_for(self.cfg["base_url"].rstrip("/") + self.endpoints["chat"]):
+            body["purpose"] = "board_ocr_pass1"
         use_model = model or self.cfg["model"]
         has_key = is_real_api_key(self.cfg.get("api_key"))
         t0 = time.monotonic()
         try:
             data = self._json("POST", self.endpoints["chat"], payload=body)
         except APIError as exc:
+            if exc.usage_handled:
+                raise
             record_api_usage(
                 self.cfg["base_url"], use_model, {}, "3/7 板级 OCR",
                 latency_ms=int((time.monotonic() - t0) * 1000),
@@ -422,10 +455,11 @@ class APIClient:
         latency_ms = int((time.monotonic() - t0) * 1000)
         usage = data.get("usage") if isinstance(data, dict) else None
         usage = usage if isinstance(usage, dict) else {}
+        if isinstance(data, dict):
+            use_model = data.get("model") or use_model
         try:
             choices = data["choices"]
             text = _content_text(choices[0]["message"]["content"])
-            use_model = data.get("model") or use_model
         except (KeyError, IndexError, TypeError) as exc:
             record_api_usage(
                 self.cfg["base_url"], use_model, usage, "3/7 板级 OCR",

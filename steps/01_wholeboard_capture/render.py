@@ -40,7 +40,47 @@ def strokes(img: np.ndarray, valid: np.ndarray | None = None) -> np.ndarray:
     return m
 
 
-def lost_frac(sa: np.ndarray, sb: np.ndarray, dx: int = 0) -> float:
+def _vertical_offsets(a, b, dx):
+    """一次互相关求正反两个方向各自最先达到峰值的位移。"""
+    ha, wa = a.shape
+    hb, wb = b.shape
+    lo, hi = max(0, dx), min(wa, dx + wb)
+    if hi <= lo:
+        return 1 - hb, 1 - ha
+    size = cv2.getOptimalDFTSize(ha + hb - 1)
+    # 按列分批，限制 4K 源的临时内存。输入是二值掩码，双精度卷积后取最近整数。
+    freq = np.zeros(size, dtype=np.float64)
+    cols = min(256, hi-lo)
+    block = np.zeros((cols, size), np.float64)
+    for x in range(lo, hi, cols):
+        count = min(cols, hi-x)
+        col = block[:count]
+        col[:, :ha] = a[:, x:x+count].T
+        col[:, ha:] = 0
+        aa = cv2.dft(col, flags=cv2.DFT_ROWS)
+        col[:, :hb] = b[::-1, x-dx:x-dx+count].T
+        col[:, hb:] = 0
+        bb = cv2.dft(col, flags=cv2.DFT_ROWS)
+        freq += cv2.mulSpectrums(aa, bb, cv2.DFT_ROWS).sum(0)
+    scores = cv2.idft(freq.reshape(1, -1), flags=cv2.DFT_REAL_OUTPUT | cv2.DFT_SCALE)
+    # 交换两图并反转水平位移时，纵向交集序列恰好反序。并列峰值不能简单取负。
+    values = scores[0, :ha+hb-1]
+    count = np.rint(values)
+    if (not np.isfinite(values).all() or np.max(np.abs(values-count)) > 1e-4
+            or count.min() < 0 or count.max() > min(ha, hb) * (hi-lo)):
+        # 二值交集必须为整数。异常 FFT 输出不传播给另一方向，直接以整数核算。
+        count = np.zeros(ha+hb-1, dtype=np.int64)
+        for x in range(lo, hi):
+            count += np.correlate(a[:, x].astype(np.int64), b[:, x-dx].astype(np.int64), "full")
+    return int(np.argmax(count)) + 1 - hb, int(np.argmax(count[::-1])) + 1 - ha
+
+
+def _vertical_offset(a, b, dx):
+    return _vertical_offsets(a, b, dx)[0]
+
+
+def lost_frac(sa: np.ndarray, sb: np.ndarray, dx: int = 0, *, reject_above=None,
+              _offset=_vertical_offset) -> float | None:
     """a 的笔画有多大比例**不在** b 里（0 = a ⊆ b）。
 
     机位固定、都是原分辨率裁图：同一块板在两张图里只差一个纵向位移（板被推走/被遮住
@@ -68,8 +108,22 @@ def lost_frac(sa: np.ndarray, sb: np.ndarray, dx: int = 0) -> float:
     q = 2
     As = cv2.resize(sa.astype(np.uint8), (wa // q, ha // q), interpolation=cv2.INTER_AREA) > 0
     Bs = cv2.resize(sb.astype(np.uint8), (wb // q, hb // q), interpolation=cv2.INTER_AREA) > 0
-    best = q * max(range(-(Bs.shape[0] - 1), As.shape[0]),
-                   key=lambda dy: hits(dy, dx // q, As, Bs))
+    if min(As.size, Bs.size) >= 65536:
+        best = q * _offset(As, Bs, dx // q)
+    else:
+        best = q * max(range(-(Bs.shape[0] - 1), As.shape[0]),
+                       key=lambda dy: hits(dy, dx // q, As, Bs))
+    if reject_above is not None:
+        # 合并全部 ±8px 搜索窗口，只作命中数上界；连上界都不达标才提前拒绝。
+        union = cv2.dilate(bd, np.ones((17, 17), np.uint8))
+        # B 的边界外也能被平移后带入视野，不能把这些边缘算作必丢。
+        y0, y1 = max(0,best), min(ha,best+hb)
+        x0, x1 = max(0,dx), min(wa,dx+wb)
+        if y1 > y0 and x1 > x0:
+            missing = np.count_nonzero(sa[y0:y1,x0:x1] &
+                (union[y0-best:y1-best,x0-dx:x1-dx] == 0))
+            if 1.0 - (na - missing) / na > reject_above:
+                return None
     # 板上下移动后透视略有变化（横向比例差一点），整张图一个位移对不齐：
     # 分竖条，各自在全局位移附近 ±8px 微调
     B = bd > 0
@@ -113,32 +167,44 @@ def _dedup_core(
         if not keep[i]:
             pages[i]["dup_of"] = -1                                     # 空板
     cache: dict[tuple[int, int], float] = {}
+    offsets: dict[tuple[int, int, int], int] = {}
 
-    def lost(i: int, j: int) -> float:
+    def lost(i: int, j: int, reject_above=None) -> float:
         if (i, j) not in cache:
             if pages[i].get("cause") == "slide" or pages[j].get("cause") == "slide":
                 # 幻灯片没有黑板推拉造成的纵向位移；直接比较内容网格。
                 # 允许上下 ±2 格的小位移，容忍投影轻微抖动。
-                a, b = S[i].astype(bool), S[j].astype(bool)
-                if a.shape != b.shape:
+                a, b = S[i].astype(bool, copy=False), S[j].astype(bool, copy=False)
+                same_size = a.shape == b.shape
+                if not same_size:
                     b = cv2.resize(b.astype(np.uint8), (a.shape[1], a.shape[0]),
                                    interpolation=cv2.INTER_NEAREST) > 0
-                best = 1.0
-                for dy in range(-2, 3):
-                    shifted = np.zeros_like(b)
-                    if dy < 0:
-                        shifted[-dy:] = b[:dy]
-                    elif dy > 0:
-                        shifted[:-dy] = b[dy:]
-                    else:
-                        shifted = b
-                    inter = int((a & shifted).sum())
-                    best = min(best, 1.0 - inter / max(1, int(a.sum())))
-                cache[(i, j)] = best
+                # 零填充不产生交集。直接比较重叠行，避免反复分配整页位图和求和。
+                inter = np.count_nonzero(a & b)
+                for off in (1, 2):
+                    inter = max(inter, np.count_nonzero(a[off:] & b[:-off]),
+                                np.count_nonzero(a[:-off] & b[off:]))
+                cache[i, j] = 1.0 - inter / max(1, np.count_nonzero(a))
+                if same_size:
+                    cache[j, i] = 1.0 - inter / max(1, np.count_nonzero(b))
             else:
+                def offset(a, b, shift):
+                    # 按实际粗搜位移匹配。奇数像素下，反向整除得到的值未必等于 -shift。
+                    cached = offsets.pop((i, j, shift), None)
+                    if cached is not None:
+                        return cached
+                    forward, reverse = _vertical_offsets(a, b, shift)
+                    # 只保存待用的反向位置，长课限制额外内存。未命中时仍做完整搜索。
+                    if len(offsets) < 16384 and (j, i) not in cache:
+                        offsets[j, i, -shift] = reverse
+                    return forward
+
                 dx = int(round((pages[j]["rect"][0] - pages[i]["rect"][0]) * img_widths[i]
                                / max(1, pages[i]["rect"][2] - pages[i]["rect"][0])))
-                cache[(i, j)] = lost_frac(S[i], S[j], dx)
+                ratio = lost_frac(S[i], S[j], dx, reject_above=reject_above, _offset=offset)
+                if ratio is None:
+                    return 1.0  # 只对当前阈值有效，不能缓存为精确比例
+                cache[(i, j)] = ratio
         return cache[(i, j)]
 
     def better(j: int, i: int) -> bool:
@@ -148,10 +214,11 @@ def _dedup_core(
         老师挡着（只按看清的区域比，看不出来）。所以更早的 B 要吞掉更晚的 A，必须
         明显更全；拿不准就两份都留。
         """
-        lij = lost(i, j)
+        limit = MAX_LOST if seen[i] >= LOW_SEEN else LOW_SEEN_MAX_LOST
+        lij = lost(i, j, limit)
         # 大半被人挡着、填了底色的页：露出来的那点字只要基本都在别的页里就不留
         # （data/7：老师整段站在板前写，这一页几乎全是底色；完整版在板推走后另有一张）
-        if lij > (MAX_LOST if seen[i] >= LOW_SEEN else LOW_SEEN_MAX_LOST):
+        if lij > limit:
             return False
         lji = lost(j, i)
         if lji <= MAX_LOST:                                 # 互相包含 = 同一页（推拉前后）：
@@ -160,29 +227,26 @@ def _dedup_core(
             return lji > lij
         return lji >= lij + EARLIER_MARGIN
 
-    changed = True
-    while changed:
-        changed = False
-        for i in sorted(range(N), key=lambda k: n[k]):
-            if not keep[i]:
+    # better 只依赖原始页对。删除一页只会减少候选，幸存页之间的失败比较无需重做。
+    for i in sorted(range(N), key=lambda k: n[k]):
+        if not keep[i]:
+            continue
+        for j in range(N):
+            if i == j or not keep[j] or pages[i]["roi"] != pages[j]["roi"]:
                 continue
-            for j in range(N):
-                if i == j or not keep[j] or pages[i]["roi"] != pages[j]["roi"]:
-                    continue
-                if pages[i].get("mode") != pages[j].get("mode"):
-                    continue                      # PPT 页与全教室页互不去重
-                # 左右并排独立黑板（水平区间完全不重叠）互不去重
-                if (pages[i]["rect"][2] <= pages[j]["rect"][0]
-                        or pages[j]["rect"][2] <= pages[i]["rect"][0]):
-                    continue
-                if n[j] < 0.7 * n[i]:
-                    continue
-                if better(j, i):
-                    keep[i] = False
-                    pages[i]["dup_of"] = j
-                    pages[i]["dup_lost"] = round(lost(i, j), 3)
-                    changed = True
-                    break
+            if pages[i].get("mode") != pages[j].get("mode"):
+                continue                      # PPT 页与全教室页互不去重
+            # 左右并排独立黑板（水平区间完全不重叠）互不去重
+            if (pages[i]["rect"][2] <= pages[j]["rect"][0]
+                    or pages[j]["rect"][2] <= pages[i]["rect"][0]):
+                continue
+            if n[j] < 0.7 * n[i]:
+                continue
+            if better(j, i):
+                keep[i] = False
+                pages[i]["dup_of"] = j
+                pages[i]["dup_lost"] = round(lost(i, j), 3)
+                break
     kept = [i for i, k in enumerate(keep) if k]
     # 合并被去重归并页的时间窗口到最终保留页，避免下游 ⑤ 语音对齐丢失早先讲解时段
     grouped: dict[int, list[tuple[float, float]]] = {
@@ -581,9 +645,16 @@ def render_page(page: dict, views: list[int], frames: dict[int, np.ndarray], cal
     return out, filled
 
 
-def read_frames(video: str, cal: dict, t: np.ndarray, idx: list[int]) -> dict[int, np.ndarray]:
+def read_frames(video: str, cal: dict, t: np.ndarray, idx: list[int], *, threads=0) -> dict[int, np.ndarray]:
     """按时间顺序抽取关键帧：相邻间隔 <= 5s 时用 grab() 顺序步进，避免长 GOP 反复 seek 重解。"""
-    cap = cv2.VideoCapture(video)
+    cap = None
+    if threads and hasattr(cv2, "CAP_PROP_N_THREADS"):
+        cap = cv2.VideoCapture(video, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, threads])
+        if not cap.isOpened():
+            cap.release()
+            cap = None
+    if cap is None:
+        cap = cv2.VideoCapture(video)
     fps = float(cal["fps"])
     step_limit = max(1, int(round(5.0 * fps)))
     cur_pos = -1
@@ -705,6 +776,25 @@ def _frame_batches(video, cal, times, chunks, views, prefetch):
     """CPU 检测上一批时预读下一批。每次独立打开解码器，保留原始 seek 顺序。"""
     def read(chunk):
         ids = sorted({i for k in chunk for i in views[k]})
+        raw = os.environ.get("BOARDSCAN_READERS", "1")
+        readers = min(3, int(raw)) if raw in ("2", "3") else 1
+        if readers > 1 and len(ids) >= 8:
+            # 仅从原本就会 seek 的位置分割，保持每个 GOP 内的解码顺序。
+            fps = float(cal["fps"])
+            at = [round(float(times[i]) * fps) for i in ids]
+            cuts = [k for k in range(1, len(ids)) if at[k]-at[k-1]-1 > round(5*fps)]
+            if cuts:
+                bounds = [0] + sorted({min(cuts, key=lambda k: abs(k - len(ids)*j/readers))
+                                       for j in range(1, readers)}) + [len(ids)]
+                with ThreadPoolExecutor(max_workers=readers) as pool:
+                    parts = [pool.submit(read_frames, video, cal, times, ids[a:b], threads=3)
+                             for a, b in zip(bounds, bounds[1:])]
+                    try:
+                        frames = {i: frame for part in parts for i, frame in part.result().items()}
+                        if len(frames) == len(ids):
+                            return frames
+                    except cv2.error:
+                        pass
         return read_frames(video, cal, times, ids)
 
     if not prefetch or len(chunks) < 2:
@@ -733,6 +823,12 @@ def deliver(
     screen_cls_model: str | None = None,
 ) -> list[dict]:
     t0 = time.time()
+    # 扫描结束后只有 CPU 预处理可以提前。此标志不宣布任何板图已可用。
+    if preview_dir := os.getenv("L2T_CAPTURE_PREVIEW_DIR"):
+        try:
+            (Path(preview_dir) / "render.started").touch()
+        except OSError:
+            pass  # 启动优化不可用时仍可等正式清单
     pages = paginate(cal, sc)
     # rect 无序（x1<=x0 或 y1<=y0）的页渲染是空图，写盘会崩——在读帧前直接过滤
     pages = [p for p in pages if p["rect"][2] > p["rect"][0] and p["rect"][3] > p["rect"][1]]
@@ -765,7 +861,8 @@ def deliver(
         progress(0, len(pages))
     # 低内存档、超高清源不多驻留一组全分辨率帧。
     w, h = cal["size"]
-    parallel = (os.environ.get("L2T_CPU_ONLY") == "1" and (os.cpu_count() or 1) >= 8
+    parallel = ((os.environ.get("L2T_CPU_ONLY") == "1" or os.getenv("BOARDSCAN_READERS") in ("2", "3"))
+                and (os.cpu_count() or 1) >= 8
                 and max_chunk_frames >= 24 and w * h * max_chunk_frames <= 1920 * 1080 * 24)
     batches = _frame_batches(video, cal, sc["t"], chunks, views, parallel)
     for chunk_idxs, frames in batches:
@@ -885,8 +982,18 @@ def deliver(
     # 分开保留原始整板与同屏局部书写；增量图仍走既有的 OCR、插图和互证入口。
     if os.getenv("MIXED_BOARD_CAPTURE", "1") != "0":
         from mixed_capture import video_pages
+        # 同屏增量只会追加新图。把主图快照交给首轮识别，绝不提前发布正式清单。
+        if rows and (preview := os.getenv("L2T_CAPTURE_PREVIEW_DIR")):
+            from mixed_capture import layouts
+            if sc.get("gray") is not None and layouts(sc["gray"]):
+                try:
+                    _stage_preview(Path(preview), rows, kept_bufs)
+                except OSError as exc:
+                    print(f"[同屏] 预识别暂不可用，按完整清单继续：{exc}", flush=True)
+        panel_start = time.monotonic()
         extras = [(row, _encode_png_fast(img)) for row, img in
                   video_pages(video, sc, cal, rows)]
+        print(f"[同屏] 检查完成 {time.monotonic() - panel_start:.1f}s", flush=True)
         if extras:
             merged = sorted(list(zip(rows, kept_bufs)) + extras, key=lambda pair: pair[0]["t_done"])
             rows, kept_bufs = map(list, zip(*merged))
@@ -903,6 +1010,17 @@ def deliver(
     write_board_manifest(out, video, rows)
     print(f"[分页+精修] {time.time() - t0:.1f}s  {len(rows)} 页", flush=True)
     return rows
+
+
+def _stage_preview(folder, rows, buffers):
+    """仅工作流本次创建的私有临时目录。所有图写入后一次性提交清单。"""
+    primary, images = distinct_slides(rows, buffers)
+    (folder / "boards").mkdir()
+    for r, buf in zip(primary, images, strict=True):
+        (folder / r["image"]).write_bytes(buf)
+    tmp = folder / "preview.tmp"
+    tmp.write_text(json.dumps({"boards": primary}, ensure_ascii=False), "utf8")
+    tmp.replace(folder / "boards.json")
 
 
 def write_board_manifest(out: Path, video: str, rows: list[dict]) -> None:

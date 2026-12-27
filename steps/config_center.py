@@ -51,6 +51,8 @@ DEFAULTS: dict[str, Any] = {
         "qwen/qwen3.5-plus": {"prompt_per_1m": 0.8, "completion_per_1m": 4.8},
         "Qwen3.8-Max": {"prompt_per_1m": 6.0, "completion_per_1m": 18.0},
         "GLM-4.6V": {"prompt_per_1m": 4.0, "completion_per_1m": 12.0},
+        # 无收据 CLI 只能按非缓存价粗估。https://www.qiniu.com/ai/model/z-ai/glm-5.4
+        "z-ai/glm-5.4": {"prompt_per_1m": 8.0, "completion_per_1m": 28.0},
         "_default_text": {"prompt_per_1m": 2.0, "completion_per_1m": 8.0},
         "_image_per_call": 0.20,
     },
@@ -137,6 +139,8 @@ def get_judge_model(cfg: dict[str, Any] | None = None) -> str:
 def get_model_pricing(model_name: str, cfg: dict[str, Any] | None = None) -> tuple[float, float]:
     """返回 (prompt_cny_per_1m, completion_cny_per_1m)。"""
     pricing = (cfg or load_config()).get("pricing_cny") or {}
+    if model_name not in pricing and (model_name or "").strip().lower() in ("z-ai/glm-5.4", "glm-5.4"):
+        model_name = "z-ai/glm-5.4"
     entry = pricing.get(model_name) or pricing.get("_default_text") or {"prompt_per_1m": 2.0, "completion_per_1m": 8.0}
     return float(entry.get("prompt_per_1m", 2.0)), float(entry.get("completion_per_1m", 8.0))
 

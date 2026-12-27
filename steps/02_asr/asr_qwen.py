@@ -223,7 +223,7 @@ def ocr_boards(path: str | Path) -> list[BoardText]:
     return sorted(out, key=lambda x: x.t0)
 
 
-def local_ocr_text(boards: Sequence[BoardText], t0: float, t1: float) -> str:
+def local_ocr_text(boards: Sequence[BoardText], t0: float, t1: float, *, focused=False) -> str:
     """这一块语音 [t0,t1] 期间「在板上 / 刚写完」的那几块板的文字。
 
     全讲板书每块都塞同一份上下文，既拖慢推理（data/4：65s→245s）又稀释
@@ -235,6 +235,24 @@ def local_ocr_text(boards: Sequence[BoardText], t0: float, t1: float) -> str:
     if not hit and boards:
         mid = (t0 + t1) / 2
         hit = [min(boards, key=lambda b: min(abs(mid - b.t0), abs(mid - b.t1)))]
+    if focused:
+        # 十分钟窗口里可能有几十张课件。先给正在讲的页，再用最近的旧页补术语。
+        # 当前页即使很长也不在此处截断，让限批器降低批量；完整 OCR 仍独立供写稿使用。
+        def priority(b):
+            overlap = max(0., min(t1, b.t1) - max(t0, b.t0))
+            gap = max(0., b.t0-t1, t0-b.t1)
+            return (-overlap, gap, abs(t0-b.t0))
+
+        ordered, seen, used = [], set(), 0
+        for b in sorted(hit, key=priority):
+            if b.text in seen:
+                continue
+            seen.add(b.text)
+            if ordered and used + len(b.text) > 285 and (b.t1 < t0 or b.t0 > t1):
+                continue
+            ordered.append(b.text)
+            used += len(b.text) + 1
+        return "；".join(ordered)
     return "；".join(b.text for b in hit)
 
 
@@ -524,6 +542,18 @@ def _cuda_total_gib(device: str) -> float | None:
         return None
 
 
+def _available_batch_size(requested: int, free_bytes: int) -> int:
+    """以加载前可用显存限批。保留 Windows 桌面余量，长音频、长提示另逐批收紧。"""
+    free_gib = free_bytes / (2**30)
+    if free_gib < 5.75:
+        return min(requested, 4)
+    if free_gib < 6.25:
+        return min(requested, 8)
+    if free_gib < 6.75:
+        return min(requested, 12)
+    return requested
+
+
 def _effective_batch_size(requested: int, total_gib: float | None, *, strict: bool = False,
                           max_dur: float = 30.0, max_ctx_chars: int = 800) -> int:
     """按显存容量与本批音频/板书上下文负载动态限批，防止 8–10 GiB 卡触发 WDDM 共享内存换页。
@@ -536,8 +566,11 @@ def _effective_batch_size(requested: int, total_gib: float | None, *, strict: bo
     bs = max(1, int(requested))
     if strict or total_gib is None or total_gib > 10.0:
         return bs
-    if max_ctx_chars > 300 or max_dur > 22.0:
+    if max_ctx_chars > 450 or max_dur > 30.0:
         return min(bs, 8)
+    if max_ctx_chars > 300 or max_dur > 22.0:
+        # 高负载混合批仍限 8。单项偏长的批使用中间档，避免短提示的长句被拆太碎。
+        return min(bs, 8 if max_ctx_chars > 300 and max_dur > 22.0 else 12)
     return min(bs, 16)
 
 
@@ -631,12 +664,22 @@ class QwenASR:
             return self
         from qwen_asr import Qwen3ASRModel
 
+        _wait_for_capture()
         self._total_gib = _cuda_total_gib(self.device)
         strict_bs = os.environ.get("ASR_BATCH_STRICT", "").strip() == "1"
         self._eff_batch_size = max(1, int(self.batch_size))
+        if not strict_bs and self._total_gib is not None and self._eff_batch_size > 8:
+            # 安装检查与模型启动之间，浏览器或其它应用可能已经占用显存。
+            try:
+                import torch
+                free, _ = torch.cuda.mem_get_info(self.device)
+                self._eff_batch_size = _available_batch_size(self._eff_batch_size, free)
+                print(f"[Qwen3-ASR] 加载前可用显存 {free/2**30:.2f} GiB，批量上限 {self._eff_batch_size}")
+            except (AttributeError, RuntimeError, ValueError):
+                self._eff_batch_size = min(8, self._eff_batch_size)
         if not strict_bs and self._total_gib is not None and self._total_gib <= 10.0 and self._eff_batch_size > 8:
             print(f"[Qwen3-ASR] 检测到 {self._total_gib:.1f} GiB 显存，启用长上下文自适应限批 "
-                  f"（≤{min(self._eff_batch_size, 16)} / 重负载自动降为 8，设 ASR_BATCH_STRICT=1 可强制覆盖）")
+                  f"（≤{min(self._eff_batch_size, 16)} / 中长批 12、重负载 8，设 ASR_BATCH_STRICT=1 可强制覆盖）")
 
         kw, attn_impl = self._model_kwargs()
         attach_aligner = bool(self.aligner_name) and not self.staged_aligner
@@ -678,7 +721,8 @@ class QwenASR:
         self.unload()
 
     def transcribe(self, path: str | Path, context: "str | Callable[[Chunk], str]" = "",
-                   language: str | None = "auto", normalize: bool = True) -> Transcript:
+                   language: str | None = "auto", normalize: bool = True, *,
+                   prepare_context: Callable | None = None) -> Transcript:
         """``context`` 可以是一段固定文字，也可以是「块 → 文字」的函数（按时间给局部板书）。"""
         req_lang = _normalize_req_language(language)
         # 模型加载（读盘 + 上卡，2h 课冷启动 ~60s）与音频解码/响度归一/VAD（CPU，~80s）
@@ -693,6 +737,7 @@ class QwenASR:
                 load_err.append(e)
 
         loader = threading.Thread(target=_load, name="asr-load")
+        preparation = time.monotonic()
         loader.start()
         try:
             audio = _decode_audio(path)
@@ -703,12 +748,18 @@ class QwenASR:
                 audio, gain = _normalize_loudness(audio, speech_spans=spans)
                 print(f"[Qwen3-ASR] 响度归一 {gain:+.1f} dB")
             chunks = speech_chunks(audio, spans=spans)
+            audio_ready = time.monotonic()
         finally:
             loader.join()
         if load_err:
             raise load_err[0]
         m = self._model
         speech = sum(c.dur for c in chunks)
+        loaded = time.monotonic()
+        if prepare_context is not None:
+            context = prepare_context()
+        print(f"[Qwen3-ASR] 解码与分段 {audio_ready-preparation:.1f}s，另等模型 {loaded-audio_ready:.1f}s，"
+              f"准备板书上下文 {time.monotonic()-loaded:.1f}s", flush=True)
         ctxs = [context(c) for c in chunks] if callable(context) else [context] * len(chunks)
         avg = sum(map(len, ctxs)) / max(1, len(ctxs))
         print(f"[Qwen3-ASR] 时长 {duration:.0f}s，语音 {speech:.0f}s，{len(chunks)} 块；"
@@ -719,7 +770,13 @@ class QwenASR:
         t0 = time.time()
         # 按时长分批：同批块长相近，token 上限才能按本批收紧（混批时一个 30s 块
         # 会让同批的 1s 块也能跑满）。结果按原顺序放回。
-        order = sorted(range(len(chunks)), key=lambda i: chunks[i].dur)
+        def load_group(i):
+            # 同时长的轻、重上下文分开，避免一张长课件让整批限为 8。
+            tier = _effective_batch_size(self._eff_batch_size, self._total_gib,
+                                         max_dur=chunks[i].dur, max_ctx_chars=len(ctxs[i]))
+            return -tier, chunks[i].dur
+
+        order = sorted(range(len(chunks)), key=load_group)
         texts: list[str] = [""] * len(chunks)
         langs: list[str] = [req_lang or "Chinese"] * len(chunks)
 
@@ -745,22 +802,47 @@ class QwenASR:
         def run(idx: list[int], ctx_of: Callable[[int], str]) -> None:
             batches = _pack_batches(idx, chunks, ctx_of, eff_bs, self._total_gib, strict=strict_bs)
             done = 0
-            for b in batches:
-                for i, (t, det_lang) in zip(b, transcribe_batch(b, ctx_of)):
+            while batches:
+                b = batches.pop(0)
+                try:
+                    batch_start = time.monotonic()
+                    result = transcribe_batch(b, ctx_of)
+                except RuntimeError as exc:
+                    if strict_bs or len(b) <= 1 or "cuda out of memory" not in str(exc).lower():
+                        raise
+                    result = None
+                if result is None:
+                    # 离开 except 释放异常栈中引用的张量。保留已完成的块，只拆尚未运行的批。
+                    _release_cuda_memory()
+                    limit = max(1, len(b) // 2)
+                    batches = [part[i:i+limit] for part in [b, *batches]
+                               for i in range(0, len(part), limit)]
+                    print(f"  显存不足，剩余转写降至每批 {limit} 块", flush=True)
+                    continue
+                if len(result) != len(b):
+                    # 批返回丢项时无法知道从哪一项起错位。只拆当前批，不复用可疑的部分结果。
+                    if len(b) == 1:
+                        raise RuntimeError("语音识别未返回该音频块的唯一结果")
+                    batches[:0] = [[i] for i in b]
+                    continue
+                for i, (t, det_lang) in zip(b, result):
                     texts[i] = t
                     langs[i] = det_lang
                 done += len(b)
-                print(f"  转写 {done}/{len(idx)} 块", flush=True)
+                timing = (f" · 本批 {time.monotonic()-batch_start:.2f}s · 最长 {max(len(t) for t, _ in result)} 字"
+                          if os.environ.get("ASR_MEMLOG") else "")
+                print(f"  转写 {done}/{len(idx)} 块{timing}", flush=True)
 
         run(order, lambda i: ctxs[i])
         echo = [i for i in order if echoes_context(texts[i], ctxs[i])]
         if echo:
             # 复述上下文的块不带上下文重转一次；还复述（不可能，但兜底）或转不出就丢掉
+            echo_start = time.monotonic()
             run(echo, lambda i: "")
             for i in echo:
                 if echoes_context(texts[i], ctxs[i]):
                     texts[i] = ""
-            print(f"[Qwen3-ASR] {len(echo)} 块复述了上下文，已去掉上下文重转", flush=True)
+            print(f"[Qwen3-ASR] {len(echo)} 块复述了上下文，已去掉上下文重转 {time.monotonic()-echo_start:.1f}s", flush=True)
         self.last_echo_chunks = len(echo)
         m.max_new_tokens = TOKENS_MAX
         t_asr = time.time() - t0
@@ -794,12 +876,33 @@ class QwenASR:
                     key=lambda i: chunks[i].dur,
                 )
                 chunk_segs: dict[int, list[Segment]] = {}
-                for j in range(0, len(todo), align_bs):
-                    idx = todo[j:j + align_bs]
+                batches = [todo[j:j + align_bs] for j in range(0, len(todo), align_bs)]
+                while batches:
+                    idx = batches.pop(0)
                     batch_langs = [langs[i] for i in idx]
-                    aligned = aligner_obj.align(
-                        audio=[wavs[i] for i in idx], text=[texts[i] for i in idx],
-                        language=batch_langs)
+                    try:
+                        aligned = list(aligner_obj.align(
+                            audio=[wavs[i] for i in idx], text=[texts[i] for i in idx],
+                            language=batch_langs))
+                    except RuntimeError as exc:
+                        if strict_bs or len(idx) == 1 or "cuda out of memory" not in str(exc).lower():
+                            raise
+                        aligned = None
+                    if aligned is None:
+                        _release_cuda_memory()
+                        limit = max(1, len(idx) // 2)
+                        batches = [part[j:j+limit] for part in [idx, *batches]
+                                   for j in range(0, len(part), limit)]
+                        continue
+                    if len(aligned) != len(idx):
+                        if len(idx) == 1:
+                            # 保留有声段落原始时间和全文，不能把后一句的时间戳挪给这一句。
+                            i = idx[0]
+                            chunk_segs[i] = [Segment(start=chunks[i].start, end=chunks[i].end, text=texts[i].strip())]
+                            print(f"  对齐未返回唯一结果，第 {i+1} 块沿用音频段边界", flush=True)
+                        else:
+                            batches[:0] = [[i] for i in idx]
+                        continue
                     for i, al in zip(idx, aligned):
                         chunk_lang = langs[i]
                         chunk_segs[i] = sentences_with_times(
@@ -848,6 +951,64 @@ def to_dict(t: Transcript, meta: dict[str, Any]) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------ CLI
+def _wait_for_capture():
+    """允许先在 CPU 上切音频，直到采集进程释放显存才加载模型。"""
+    sync = os.environ.get("JIXUE_ASR_OCR_BARRIER")
+    if not sync:
+        return
+    path = Path(sync)
+    deadline = time.monotonic() + 900
+    while (path / "capture_pending").exists():
+        if (path / "failed").exists() or time.monotonic() >= deadline:
+            raise RuntimeError("板书采集未完成，停止加载语音模型")
+        time.sleep(.1)
+    if not path.is_dir() or (path / "failed").exists():
+        raise RuntimeError("本次采集已停止")
+
+
+def _prepare_context(args):
+    sync = os.environ.get("JIXUE_ASR_OCR_BARRIER")
+    if sync:
+        path = Path(sync)
+        deadline = time.monotonic() + 900
+        while not (path / "ready").is_file():
+            if not path.is_dir() or (path / "failed").exists() or time.monotonic() >= deadline:
+                raise RuntimeError("首轮板书未就绪，停止本次转写")
+            time.sleep(.1)
+        if not args.ocr or not Path(args.ocr).is_file():
+            raise RuntimeError("首轮板书文件缺失")
+    terms: list[str] = []
+    if args.hotwords_file:
+        terms += load_terms(args.hotwords_file)
+    if args.hotwords:
+        terms += [w.strip() for w in args.hotwords.split(",") if w.strip()]
+    terms = list(dict.fromkeys(terms))
+    have_ocr = bool(args.ocr and Path(args.ocr).is_file())
+    if have_ocr and args.no_terms_with_ocr:
+        terms = []
+    boards = ocr_boards(args.ocr) if have_ocr and args.ocr_scope == "local" else []
+    if boards and not args.no_lecture_terms:
+        # 本讲术语排在通用术语前面（build_context 按序拼、超长截尾）
+        terms = list(dict.fromkeys(lecture_terms(args.ocr) + terms))
+    if boards:
+        focused = os.environ.get("L2T_GPU_ECONOMY") == "1" and os.environ.get("ASR_BACKEND") == "local"
+        def context(c: Chunk) -> str:
+            near = local_ocr_text(boards, c.start, c.end, focused=focused)
+            out = build_context(terms, near, args.context)
+            if focused and len(out) > 300 and terms:
+                # 仅缩减追加的通用词表，不从词中间切断。
+                main = build_context((), near, args.context)
+                if len(main) <= 300:
+                    stop = out.rfind("、", len(main), 301)
+                    out = out[:stop] if stop > 0 else main
+            return out
+    else:
+        context = build_context(terms, ocr_context(args.ocr) if have_ocr else "", args.context)
+
+    return context, {"n_terms": len(terms),
+                     "ocr_context": (args.ocr_scope if boards else "global") if have_ocr else None}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Qwen3-ASR 中文讲课转写（带逐句时间戳）")
     ap.add_argument("audio", help="音频或视频文件")
@@ -873,29 +1034,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--quiet", action="store_true", help="只输出纯文本")
     args = ap.parse_args(argv)
 
-    terms: list[str] = []
-    if args.hotwords_file:
-        terms += load_terms(args.hotwords_file)
-    if args.hotwords:
-        terms += [w.strip() for w in args.hotwords.split(",") if w.strip()]
-    terms = list(dict.fromkeys(terms))
-    have_ocr = bool(args.ocr and Path(args.ocr).is_file())
-    if have_ocr and args.no_terms_with_ocr:
-        terms = []
-    boards = ocr_boards(args.ocr) if have_ocr and args.ocr_scope == "local" else []
-    if boards and not args.no_lecture_terms:
-        # 本讲术语排在通用术语前面（build_context 按序拼、超长截尾）
-        terms = list(dict.fromkeys(lecture_terms(args.ocr) + terms))
-    if boards:
-        def context(c: Chunk) -> str:
-            return build_context(terms, local_ocr_text(boards, c.start, c.end), args.context)
-    else:
-        context = build_context(terms, ocr_context(args.ocr) if have_ocr else "", args.context)
-
     aligner = None if str(args.aligner).lower() == "none" else args.aligner
-    with QwenASR(args.model, aligner, args.batch_size) as asr:
-        t = asr.transcribe(args.audio, context=context, language=args.language,
+    meta_ctx = {}
+
+    def prepare():
+        context, fields = _prepare_context(args)
+        meta_ctx.update(fields)
+        return context
+
+    # __enter__ 会同步加载整个模型，抵消 transcribe 内部解码和加载的并发。
+    asr = QwenASR(args.model, aligner, args.batch_size)
+    try:
+        t = asr.transcribe(args.audio, prepare_context=prepare, language=args.language,
                            normalize=not args.no_normalize)
+    finally:
+        asr.unload()
 
     if args.quiet:
         print(t.to_plain_text())
@@ -907,8 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     meta = {"backend": "qwen3-asr", "model": args.model, "aligner": aligner,
             "context_chars_avg": round(getattr(asr, "last_context_chars", 0.0)),
-            "n_terms": len(terms),
-            "ocr_context": (args.ocr_scope if boards else "global") if have_ocr else None}
+            **meta_ctx}
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(to_dict(t, meta), ensure_ascii=False, indent=2),
                                        encoding="utf-8")

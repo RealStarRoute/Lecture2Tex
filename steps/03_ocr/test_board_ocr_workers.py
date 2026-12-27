@@ -25,6 +25,83 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import board_ocr  # noqa: E402
 
+
+class BoardListRetryTest(unittest.TestCase):
+    def test_numbering_is_not_a_reason_to_repeat_paid_ocr(self):
+        text = "讨论：1) 第一种方法\n2) 第二种方法 $f(x)=g((x+1))$\n10) 总结"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("api_base.load_api_config", return_value={"endpoints": {}}), \
+                mock.patch("api_base.APIClient.chat_image", return_value=(text, {})) as read:
+            root = Path(tmp)
+            cv2.imwrite(str(root/"img.png"), np.zeros((48, 96, 3), np.uint8))
+            for dest in ("board_ocr_pass1", "board_ocr"):
+                rc = board_ocr.main([tmp, "--mode", "whole", "--task", "board",
+                                     "--ocr-backend", "api", "--outdir", str(root/dest)])
+                self.assertEqual(rc, 0)
+                doc = json.loads((root/dest/"img.board_ocr.json").read_text(encoding="utf-8"))
+                row = doc["regions"][0]
+                self.assertEqual((row["text"], row["attempts"]), (text, 1))
+                self.assertTrue(row["needs_review"])
+            self.assertEqual(read.call_count, 2)
+
+    def test_real_errors_and_other_modes_still_reread(self):
+        from board_structure import BoardRegion, recognize_region
+        image = np.zeros((48, 96, 3), np.uint8)
+        region = BoardRegion("test", (0, 0, 96, 48), "whole")
+        for text in ("1) 标题 $f(x))$", "1) 标题 $x^{2$", "1) 标题 $x$ +",
+                     "1) 标题 $f(x)", "1) 标题 $x)(y$", "1) 标题\n$x($\n$y)$",
+                     "1) 标题 $x($ 和 $y)$", "2) + x", "$x+1)$ 中文"):
+            with self.subTest(text=text):
+                model = mock.Mock()
+                model.recognize.return_value = text
+                row = recognize_region(model, image, region, task="board", whole_board_api=True)
+                self.assertEqual(row["attempts"], 2)
+        model = mock.Mock()
+        model.recognize.return_value = "1) 标题"
+        self.assertEqual(recognize_region(model, image, region, task="board")["attempts"], 2)
+
+
+class SlideViewTest(unittest.TestCase):
+    def test_editor_chart_edge_keeps_full_slide_and_rejects_unreliable_border(self):
+        frame = np.full((1064, 1920, 3), 212, dtype=np.uint8)
+        frame[:48] = (50, 60, 160)
+        frame[161:981, 533:1625] = 190
+        frame[162:980, 534:1624] = 235
+        frame[280:820, 1590] = 0  # 图表的边缘
+        np.testing.assert_array_equal(board_ocr.slide_view(frame), frame[156:986, 528:1630])
+        frame[161:981, 1631:1637] = 225  # 外侧灰底不一致
+        self.assertIs(board_ocr.slide_view(frame), frame)
+        frame[161:981, 1631:1637] = 212
+        frame[300:750, 1624:1643] = 235  # 图片溢出页面，右边框不完整
+        self.assertIs(board_ocr.slide_view(frame), frame)
+
+    def test_editor_notes_separator_stays_in_crop_and_ambiguous_frame_is_rejected(self):
+        frame = np.full((1064, 1920, 3), 212, dtype=np.uint8)
+        frame[:48] = (50, 60, 160)
+        frame[186:878, 656:1578] = 190
+        frame[187:877, 657:1577] = 235
+        frame[893, :] = 190
+        np.testing.assert_array_equal(board_ocr.slide_view(frame), frame[181:899, 651:1583])
+        frame[893, :] = 212
+        frame[186:878, 1579] = 190  # 两条竖线都符合 4:3 尺寸
+        self.assertIs(board_ocr.slide_view(frame), frame)
+
+    def test_only_editor_removes_chrome_and_preserves_pixels(self):
+        frame = np.full((1064, 1920, 3), 212, dtype=np.uint8)
+        frame[:48] = (50, 60, 160)
+        frame[161:981, 533:1625] = 190
+        frame[162:980, 534:1624] = 235
+        frame[600:651, 542:1618] = 0
+        np.testing.assert_array_equal(board_ocr.slide_view(frame), frame[156:986, 528:1630])
+        frame[:48] = 122
+        self.assertIs(board_ocr.slide_view(frame), frame)
+        frame[:48] = (50, 60, 160)
+        frame[161:980, 533] = 212
+        self.assertIs(board_ocr.slide_view(frame), frame)
+        small = frame[100:300]
+        self.assertIs(board_ocr.slide_view(small), small)
+
+
 _LOCK = threading.Lock()
 _STATE = {"inflight": 0, "peak": 0}
 

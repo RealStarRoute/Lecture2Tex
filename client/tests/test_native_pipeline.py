@@ -10,6 +10,40 @@ from app import pipeline
 
 
 class NativePipelineTest(unittest.TestCase):
+    def test_compile_resume_flag_only_on_ordinary_retry(self):
+        import worker
+        class Captured(Exception):
+            pass
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(pipeline.cfgmod, "load", return_value={}),
+              patch.object(pipeline.cfgmod, "gateway_url", return_value=""),
+              patch.object(pipeline.cfgmod, "notes_api_source", return_value="pipeline"),
+              patch.object(pipeline, "reuse_skip", return_value="1,2,3,4,5,7"),
+              patch.object(pipeline, "available", return_value=(True, "")),
+              patch.object(pipeline, "native_windows_python", return_value=Path("python.exe")),
+              patch.object(pipeline, "_native_tools_env", side_effect=lambda _: {
+                  "L2T_FORCE_REVIEW": "1", "L2T_RESUME_FAILED_COMPILE": "1"}),
+              patch.object(pipeline.ondemand, "ensure", return_value={}),
+              patch.object(pipeline.ondemand, "mac_enabled", return_value=False),
+              patch.object(pipeline.subprocess, "Popen", side_effect=Captured) as launch,
+              patch.object(pipeline, "os", wraps=os) as host,
+              patch.object(pipeline, "sys", executable="python") as platform):
+            host.environ = {}
+            (Path(tmp) / "notes.tex").touch()
+            for platform.platform, host.name in (("win32", "nt"), ("darwin", "posix")):
+                for attempt, changes, retry, force in (
+                        (1, {}, "0", "0"), (2, {}, "1", "0"),
+                        (2, {"review_edited": True}, "0", "1"),
+                        (2, {"ignore_review_block": True}, "0", "0")):
+                    job = dict(id="queue-1", attempt=attempt, media_path=str(Path(tmp)/"sample.mp4"))
+                    with self.assertRaises(Captured):
+                        worker._exec_notes(Mock(cancel_event=threading.Event()), job,
+                                           dict(work_dir=tmp, backend="api", **changes))
+                    env = launch.call_args.kwargs["env"]
+                    self.assertEqual(env["L2T_REVIEW_JOB_ID"], job["id"])
+                    self.assertEqual(env["L2T_RESUME_FAILED_COMPILE"], retry)
+                    self.assertEqual(env["L2T_FORCE_REVIEW"], force)
+
     def test_usage_receipt_counts_only_this_job_and_includes_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -88,7 +122,8 @@ class NativePipelineTest(unittest.TestCase):
                     pipeline.run_notes("sample.mp4", Path(tmp), "api", threading.Event(), Mock(), Mock())
                 env = launch.call_args.kwargs["env"]
                 self.assertEqual(env.get("L2T_GPU_ECONOMY"), expected)
-                self.assertEqual(env.get("OCR_WORKERS"), "6" if expected == "1" else None)
+                workers = "6" if asr == "filetrans" else "8"
+                self.assertEqual(env.get("OCR_WORKERS"), workers if expected == "1" else None)
             gateway.return_value = pipeline.cfgmod.STUDENT_GATEWAY
             os.environ["OCR_WORKERS"] = "2"
             with self.assertRaises(Captured):

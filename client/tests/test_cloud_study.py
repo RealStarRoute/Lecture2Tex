@@ -24,6 +24,70 @@ class CloudStudyTest(unittest.TestCase):
             ctx.start()
             self.addCleanup(ctx.stop)
 
+    def test_known_term_conflict_never_autolinks_same_teacher(self):
+        candidate = dict(pku_course_id="old", clean_name="物理学", teacher="唐老师", term="2025-2026-1")
+        with patch.object(cloud_sync, "load_bindings", return_value={}):
+            def match():
+                return cloud_sync.match_course("now", "物理学", {"old":candidate},
+                                               teacher="唐老师", term="26-27学年第1学期")
+            self.assertEqual(match()["reason"], "different_term")
+            candidate["term"] = "2026-2027-1"
+            self.assertEqual(match()["match_type"], "name_and_teacher")
+
+    def test_undated_title_cannot_override_recording_id(self):
+        video = dict(video_id="new", title="第一讲")
+        lectures = [dict(video_id="old", title="第一讲", pdf_url="/pdf")]
+        hit = lambda: pku_sync._match_cloud_lecture(video, lectures, {"new":video})
+        self.assertIsNone(hit())
+        video["previous_ids"] = ["old"]
+        self.assertEqual(hit(), lectures[0])
+        video["previous_ids"] = []
+        video["date"] = lectures[0]["date"] = "2026-12-17"
+        self.assertEqual(hit(), lectures[0])
+
+    def test_rebind_before_or_during_transfer_preserves_destination(self):
+        folder = self.root / "course" / "one"
+        folder.mkdir(parents=True)
+        (folder / "notes.tex").touch()
+        def bind(cid, vid):
+            cloud_sync._atomic_write_json(folder / "pku_meta.json",dict(pku_course_id=cid,video_id=vid))
+        source = self.root / "a.pdf"
+        source.write_bytes(b"old")
+        view = dict(cloud_note=dict(remote_course_id="c"),videos=[
+            dict(video_id="a",local_lecture=dict(id="course__one"),
+                 cloud_lecture=dict(sha256=hashlib.sha256(b"old").hexdigest(),lecture_key="a"))])
+        for cid, vid in (("d","a"), ("c","b")):
+            bind(cid,vid)
+            with patch.object(cloud_sync,"pull_lecture_pdf") as pull, self.assertRaises(ValueError):
+                cloud_study.prepare({}, "c", "a",snapshot=view)
+            pull.assert_not_called()
+            bind("c","a")
+            def transfer(*args):
+                bind(cid,vid)
+                return {"path":source}
+            with patch.object(cloud_sync,"pull_lecture_pdf",transfer),self.assertRaises(ValueError):
+                cloud_study.prepare({}, "c", "a",snapshot=view)
+            self.assertFalse(any(folder.glob("*cloud*")))
+        bind("c","old-id")
+        with patch.object(pku_sync, "load_course_record",
+                          return_value={"videos":[dict(video_id="a",previous_ids=["old-id"])]}):
+            self.assertEqual(cloud_study._verify_binding(folder,"c","a")["video_id"],"old-id")
+
+    def test_local_pdf_completed_while_waiting_for_shared_copy(self):
+        from app import generation_lease
+        folder = self.root / "course" / "one"
+        folder.mkdir(parents=True)
+        view = dict(videos=[dict(video_id="a",cloud_lecture=dict(sha256="x"))])
+        def local_result(*args, **kw):
+            (folder / "notes.pdf").write_bytes(b"%PDF-test")
+        with patch.object(pku_sync, "build_course_view",return_value=view), \
+                patch.object(cloud_sync,"fetch_catalog") as fetch, \
+                patch.object(cloud_study,"prepare",side_effect=local_result) as prepare:
+            self.assertFalse(generation_lease.reuse({},folder,"c","a"))
+            self.assertFalse(generation_lease.reuse({},folder,"c","a"))
+            fetch.assert_called_once()
+            prepare.assert_called_once()
+
     def test_other_lecture_can_open_while_sync_waits(self):
         cid = "course"
         a = self.root / cid / "a"

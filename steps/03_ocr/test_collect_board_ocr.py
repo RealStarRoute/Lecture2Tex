@@ -29,6 +29,25 @@ def ocr_doc(stem: str) -> dict:
 
 
 class PlaceholderTest(unittest.TestCase):
+    def test_question_is_content_in_both_text_and_latex_regions(self):
+        content = ["如图所示，初始状态由两个参数给出。试求末态？\n再说明理由。",
+                   "前面的条件相同，第二次测量会如何?", "是否相等？", "x=?", r"\(y=?\)"]
+        placeholders = ["[?]", "【？】", r"\[?\]", r"$\text{？}$", "[?] 片段", "？？？"]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "board_ocr").mkdir()
+            stem = "b00e00_s01"
+            (d / "boards.json").write_text(json.dumps({"boards":[board(stem)]}), encoding="utf-8")
+            doc = ocr_doc(stem)
+            original = doc["regions"][0]
+            doc["regions"] = [
+                dict(original, id=f"r{i}", text=value if i%2 == 0 else "", latex=value if i%2 else None)
+                for i,value in enumerate(content+placeholders)]
+            (d / "board_ocr" / f"{stem}.board_ocr.json").write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(collect_board_ocr.main([str(d)]), 0)
+            actual = json.loads((d / "ocr.json").read_text(encoding="utf-8"))
+            self.assertEqual([r["text"] for r in actual["lines"]], content)
+
     def test_placeholder_only_region_is_not_board_text(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td); (d / "board_ocr").mkdir()

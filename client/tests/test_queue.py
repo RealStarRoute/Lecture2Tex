@@ -28,6 +28,31 @@ import worker  # noqa: E402
 
 
 class StudentPublishTest(unittest.TestCase):
+    def test_personal_copy_precedes_sync_and_failure_does_not_skip_sync(self):
+        for error in (None, OSError("export failed")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as td:
+                work = Path(td)
+                pdf = work / "notes.pdf"
+                pdf.write_bytes(b"%PDF-original")
+                events = []
+
+                def export(*args):
+                    events.append("personal")
+                    if error:
+                        raise error
+
+                with (mock.patch.object(worker.cfgmod, "load", return_value={}),
+                      mock.patch.object(worker, "_report_reuse"),
+                      mock.patch.object(worker, "_additional_usage"),
+                      mock.patch("app.editions.export_personal", side_effect=export),
+                      mock.patch.object(worker, "_maybe_auto_publish_cloud",
+                                        side_effect=lambda *args: events.append("sync"))):
+                    status = worker._exec_notes(mock.Mock(), dict(id="one", media_path=str(work / "1.mp4")),
+                                                dict(work_dir=td, edition="brief-blue"))
+                self.assertEqual(status, ("succeeded", ""))
+                self.assertEqual(events, ["personal", "sync"])
+                self.assertEqual(pdf.read_bytes(), b"%PDF-original")
+
     def test_student_publication_includes_tex_and_retries(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
@@ -193,6 +218,54 @@ class ReuseSkipTest(unittest.TestCase):
             self.assertIsNone(worker.pipeline.reuse_skip(work, media, params))
             worker.pipeline.record_stage(work, media, params, 1)
             self.assertEqual(json.loads(path.read_text())["completed_steps"], 0)
+
+    def test_layout_retry_reuses_only_verified_complete_tex(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "build").mkdir()
+            media = work / "input.mp4"
+            media.write_bytes(b"movie")
+            params = {"mode":"notes","backend":"api"}
+            for name in ("boards.json","asr.json","ocr.json","pictures.json","fuse.json","notes.tex"):
+                (work / name).write_text("{}", encoding="utf8")
+            worker.pipeline.record_stage(work,media,params,6)
+            (work / "build/.quality-failed").touch()
+            audit = work / "build/pdf_check.json"
+            audit.write_text('{"severe_overfull_hboxes":[{"pt":130}]}')
+            skip = lambda: worker.pipeline.reuse_skip(work,media,params)
+            self.assertEqual(skip(),"1,2,3,4,5,7")
+            (work / ".writing-incomplete").touch()
+            self.assertEqual(skip(),"1,2,3,4,5")
+            (work / ".writing-incomplete").unlink()
+            (work / "notes.tex").write_text("edited")
+            (work / "content_review.json").write_text("{}")
+            self.assertEqual(skip(),"1,2,3,4,5")
+
+    def test_date_pdf_and_missing_draft_reuse_only_verified_inputs(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "2026-12-16"
+            (work / "build").mkdir(parents=True)
+            media = work / "2026-12-16.mp4"
+            media.write_bytes(b"movie")
+            params = {"mode": "notes", "backend": "api"}
+            for name in ("boards.json", "asr.json", "ocr.json", "pictures.json", "fuse.json", "notes.tex"):
+                (work / name).write_text("{}", encoding="utf8")
+            pdf = work / "build/2026-12-16.pdf"
+            pdf.write_bytes(b"%PDF")
+            worker.pipeline.record_stage(work, media, params, 7)
+            manifest = work / worker.pipeline.MANIFEST_NAME
+            meta = json.loads(manifest.read_text(encoding="utf8"))
+            self.assertEqual(meta["completed_steps"], 7)
+            self.assertEqual(meta["hashes"].pop("build/2026-12-16.pdf"), worker.pipeline._sha256(pdf))
+            manifest.write_text(json.dumps(meta), encoding="utf8")
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1,2,3,4,5,7")
+            pdf.unlink()
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1,2,3,4,5,7")
+            (work / "notes.tex").unlink()
+            self.assertEqual(worker.pipeline.reuse_skip(work, media, params), "1,2,3,4,5")
+            self.assertIsNone(worker.pipeline.reuse_skip(work, media, dict(params,backend="local")))
+            (work / "asr.json").write_text('{"invalid":true}', encoding="utf8")
+            self.assertIsNone(worker.pipeline.reuse_skip(work, media, params))
 
     def test_manifest_resumes_from_completed_stage(self):
         with tempfile.TemporaryDirectory() as td:

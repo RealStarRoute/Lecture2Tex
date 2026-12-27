@@ -679,10 +679,12 @@ def run(workdir: str | Path, video: str | None = None,
         if boards and docs:
             guard_dir = out / "board_ocr_guard"
             guard_dir.mkdir(parents=True, exist_ok=True)
-            for b, doc in zip(boards, docs):
-                image = str((b or {}).get("image") or "board.png")
+            for bi, (b, doc) in enumerate(zip(boards, docs), 1):
+                if doc is None:
+                    continue
+                image = str(b.get("image") or b.get("file") or b.get("name") or f"board_{bi}.png")
                 new_doc = guard_mod.apply_terms(doc, "ocr", lex["terms"], [])
-                p = guard_dir / (Path(image).stem + ".board_ocr.json")
+                p = guard_dir / (Path(image.replace("\\", "/")).stem + ".board_ocr.json")
                 _write_json(p, new_doc)
             derived["board_ocr"] = str(guard_dir)
         tune["derived"] = derived

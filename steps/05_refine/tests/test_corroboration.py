@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -32,6 +33,18 @@ class Picks:
 
 
 class MatchingRegressionTest(unittest.TestCase):
+    def test_overlapping_sections_reuse_corrected_asr_tokens(self):
+        units = [ingest.AsrUnit("u1", 5, 7, "wrong", [], match_text="alpha beta"),
+                 ingest.AsrUnit("u2", 170, 172, "wide evidence", [])]
+        sections = [section(line("alpha beta")), section(line("wide evidence"))]
+        sections[1].id = 2
+        bundle = SimpleNamespace(asr_units=units, asr_items=[], sections=sections)
+        baseline = [align.align_section(sec, units, [])[0] for sec in sections]
+        with patch.object(align, "tokens", wraps=align.tokens) as tokenize:
+            actual, _ = align.align_all(bundle)
+        self.assertEqual([rows for _, rows in actual], baseline)
+        self.assertEqual(tokenize.call_count, len(units) + len(sections))
+
     def test_complete_latex_commands(self):
         for latex, spoken in [(r"\leq", "小于等于"), (r"\geq", "大于等于"),
                               (r"\iint", "二重积分"), (r"\simeq", "约等于")]:

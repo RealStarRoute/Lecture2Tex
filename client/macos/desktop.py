@@ -19,7 +19,9 @@ def configure(repo: Path) -> Path:
     support.mkdir(mode=0o700, parents=True, exist_ok=True)
     # 在导入配置、队列和课程库模块前确定位置，所有子进程继承相同路径。
     env = os.environ
-    for key in ("L2T_GENERATED_HUB_URL", "L2T_GENERATED_HUB_TOKEN"):
+    # Finder 或终端继承的首轮完成标记不能代表本次任务，尤其不能复用旧板页的 OCR。
+    for key in ("L2T_GENERATED_HUB_URL", "L2T_GENERATED_HUB_TOKEN", "OCR_PASS1_READY",
+                "L2T_CAPTURE_PREVIEW_DIR", "JIXUE_ASR_OCR_BARRIER"):
         env.pop(key, None)
     import platform
     try:

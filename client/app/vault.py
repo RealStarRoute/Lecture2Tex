@@ -734,8 +734,8 @@ def _audio_notes_pdf(d: Path) -> Path | None:
     return None
 
 
-def writing_failed(d: Path) -> bool:
-    if (d / ".writing-incomplete").exists() or (d / "build/.quality-failed").exists():
+def writing_failed(d: Path, *, include_layout: bool = True) -> bool:
+    if (d / ".writing-incomplete").exists() or (include_layout and (d / "build/.quality-failed").exists()):
         return True
     tex = d / "notes.tex"
     if not tex.is_file():

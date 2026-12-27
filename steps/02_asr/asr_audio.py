@@ -120,7 +120,8 @@ def decode_audio(
     gc.collect()
 
     audio = np.frombuffer(raw_buffer.getbuffer(), dtype=dtype)
-    audio = audio.astype(np.float32) / 32768.0
+    audio = audio.astype(np.float32)
+    audio /= 32768.0
     if split_stereo:
         return audio[0::2], audio[1::2]
     return audio
@@ -173,18 +174,21 @@ class SileroVADModel:
         c = np.zeros((1, 1, 128), dtype="float32")
 
         batched_audio = audio.reshape(-1, num_samples)
-        context = batched_audio[..., -context_size_samples:].copy()
-        context[-1] = 0
-        context = np.roll(context, 1, 0)
-        batched_audio = np.concatenate([context, batched_audio], 1)
-        batched_audio = batched_audio.reshape(-1, num_samples + context_size_samples)
-
+        # Materialize only one encoder batch. Carry both the signal prefix
+        # and recurrent state across boundaries exactly as in full-file VAD.
         encoder_batch_size = 10000
         outputs = []
-        for i in range(0, batched_audio.shape[0], encoder_batch_size):
+        for i in range(0, len(batched_audio), encoder_batch_size):
+            chunk = batched_audio[i:i + encoder_batch_size]
+            inputs = np.empty((len(chunk), context_size_samples + num_samples), dtype=audio.dtype)
+            inputs[:, context_size_samples:] = chunk
+            if context_size_samples:
+                inputs[0, :context_size_samples] = (
+                    batched_audio[i-1, -context_size_samples:] if i else 0)
+                inputs[1:, :context_size_samples] = chunk[:-1, -context_size_samples:]
             output, h, c = self.session.run(
                 None,
-                {"input": batched_audio[i:i + encoder_batch_size], "h": h, "c": c},
+                {"input": inputs, "h": h, "c": c},
             )
             outputs.append(output)
         return np.concatenate(outputs, axis=0)

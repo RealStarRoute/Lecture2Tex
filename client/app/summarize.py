@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures as futures
 import re
 import time
+from contextvars import copy_context
 from pathlib import Path
 from typing import Callable
 
@@ -139,12 +140,48 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
         payload["max_tokens"] = int(cfg_llm["max_tokens"])
     timeout = int(cfg_llm.get("timeout", 600))
     retries = int(cfg_llm.get("max_retries", 3))
+
+    def post_once(req_kw):
+        # 每个请求只记一次，包括重试前已返回用量的错误响应和无法确认费用的网络异常。
+        started = time.monotonic()
+        code, data, text, error = None, {}, "", ""
+        try:
+            r = requests.post(url, **req_kw)
+            code = r.status_code
+            if code != 200:
+                error = r.text[:300]
+                try:
+                    data = r.json()
+                except ValueError:
+                    pass  # 网关错误也可能是纯文本。
+                return r, ""
+            data = r.json()
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            # Qwen3 等思考模型可能把 <think>…</think> 混在正文里
+            text = re.sub(r"<think>[\s\S]*?</think>", "", msg.get("content") or "").strip()
+            if not text:
+                text = (msg.get("reasoning_content") or "").strip()
+            if not text:
+                error = "大模型返回空内容"
+                raise RuntimeError(f"大模型返回空内容: {str(data)[:400]}")
+            return r, text
+        except requests.exceptions.RequestException as exc:
+            error = str(exc)[:300]
+            raise
+        finally:
+            data = data if isinstance(data, dict) else {}
+            usagemod.record(
+                base_url=base, model=str(data.get("model") or payload["model"]),
+                usage=data.get("usage"), job=usage_job, stage=usage_stage,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                status="ok" if text else "error", http_status=code, error=error,
+                has_api_key=has_key,
+            )
+
     last_err: Exception | None = None
-    last_status: int | None = None
     for attempt in range(1, retries + 1):
         if cancel is not None and cancel.is_set():
             raise RuntimeError("已取消")
-        t0 = time.monotonic()
         try:
             req_kw = {"headers": headers, "json": payload, "timeout": timeout}
             if local or _needs_direct(url):
@@ -158,62 +195,17 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
                 headers["X-L2T-Session"] = credentials(gateway)
                 req_kw["allow_redirects"] = False
                 req_kw["proxies"] = {"http": None, "https": None}
-            r = requests.post(url, **req_kw)
-            latency_ms = int((time.monotonic() - t0) * 1000)
+            r, text = post_once(req_kw)
             if r.status_code in (429, 500, 502, 503, 504) and attempt < retries:
-                wait = 5 * attempt
-                last_status = r.status_code
-                last_err = RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
-                time.sleep(wait)
+                time.sleep(5 * attempt)
                 continue
             if r.status_code == 401 and gateway and attempt < retries:
                 credentials(gateway, force=True)
                 continue
             if r.status_code == 401:
-                usagemod.record(
-                    base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
-                    latency_ms=latency_ms, status="error", http_status=401, error=r.text[:300],
-                    has_api_key=has_key,
-                )
                 raise LLMAuthError(f"API Key 无效 (401)：{r.text[:300]}")
             if r.status_code != 200:
-                usagemod.record(
-                    base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
-                    latency_ms=latency_ms, status="error", http_status=r.status_code, error=r.text[:300],
-                    has_api_key=has_key,
-                )
                 raise RuntimeError(f"大模型 API HTTP {r.status_code}: {r.text[:500]}")
-            data = r.json()
-            msg = (data.get("choices") or [{}])[0].get("message") or {}
-            # Qwen3 等思考模型可能把 <think>…</think> 混在正文里
-            text = re.sub(r"<think>[\s\S]*?</think>", "", msg.get("content") or "").strip()
-            if not text:
-                text = (msg.get("reasoning_content") or "").strip()
-            if not text:
-                usagemod.record(
-                    base_url=base,
-                    model=str(data.get("model") or payload["model"]),
-                    usage=data.get("usage"),
-                    job=usage_job,
-                    stage=usage_stage,
-                    latency_ms=latency_ms,
-                    status="error",
-                    http_status=200,
-                    error="大模型返回空内容",
-                    has_api_key=has_key,
-                )
-                raise RuntimeError(f"大模型返回空内容: {str(data)[:400]}")
-            usagemod.record(
-                base_url=base,
-                model=str(data.get("model") or payload["model"]),
-                usage=data.get("usage"),
-                job=usage_job,
-                stage=usage_stage,
-                latency_ms=latency_ms,
-                status="ok",
-                http_status=200,
-                has_api_key=has_key,
-            )
             return text
         except LLMAuthError:
             raise
@@ -221,11 +213,6 @@ def _chat_once(cfg_llm: dict, messages: list[dict], cancel: "futures.Event | Non
             last_err = e
             if attempt < retries:
                 time.sleep(5 * attempt)
-    usagemod.record(
-        base_url=base, model=payload["model"], job=usage_job, stage=usage_stage,
-        status="error", http_status=last_status, error=str(last_err or "")[:300],
-        has_api_key=has_key,
-    )
     raise RuntimeError(f"大模型 API 调用失败（重试 {retries} 次）: {last_err}")
 
 
@@ -427,7 +414,8 @@ def summarize_transcript(
     done = 0
     workers = max(1, int(llm_cfg.get("max_workers", 2)))
     with futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(do_block, i, c): i for i, c in enumerate(chunks)}
+        # 每个分块单独复制上下文，保留本任务收据，同时允许多个线程并发进入。
+        futs = {ex.submit(copy_context().run, do_block, i, c): i for i, c in enumerate(chunks)}
         for fut in futures.as_completed(futs):
             i = futs[fut]
             summaries[i] = fut.result()  # 异常向上抛

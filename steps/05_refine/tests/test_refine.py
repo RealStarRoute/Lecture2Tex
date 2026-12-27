@@ -5,6 +5,7 @@ import json
 import threading
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -209,6 +210,24 @@ class FuseBudgetTest(unittest.TestCase):
 
 
 class FuseTest(unittest.TestCase):
+    def test_single_ocr_read_keeps_board_indices_across_missing_and_damaged_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root / "asr.json", _asr())
+            _write(root / "boards.json", {"boards": [
+                {"image": "missing.png", "t_done": 2},
+                {"image": "broken.png", "t_done": 4},
+                {"image": r"boards\right.png", "t_done": 15}]})
+            good = root / "board_ocr" / "right.board_ocr.json"
+            _write(good, {"regions": [{"text": "说明映射"}]})
+            (good.parent / "broken.board_ocr.json").write_bytes(b"{")
+            with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+                fuse.run(root, profile="stub", apply=True, quiet=True)
+            self.assertEqual(sum(c.args[0] == good for c in read.call_args_list), 1)
+            derived = root / "board_ocr_guard"
+            self.assertEqual([p.name for p in derived.iterdir()], [good.name])
+            self.assertEqual(json.loads((derived / good.name).read_bytes()), json.loads(good.read_bytes()))
+
     def test_cli_entry_point(self):
         with tempfile.TemporaryDirectory() as td:
             root = _board_workdir(Path(td))

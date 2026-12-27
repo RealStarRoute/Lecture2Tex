@@ -34,3 +34,22 @@ def preferred_figure_image(item: dict[str, Any]) -> str:
         or item.get("image")
         or ""
     )
+
+
+def is_portal_screen(ocr_dir, source):
+    """Recognize campus access forms without storing their contents in logs."""
+    import json
+    from pathlib import Path
+
+    name = Path(str(source or "").replace("\\", "/")).stem
+    if not name:
+        return False
+    try:
+        data = json.loads((Path(ocr_dir) / (name+".board_ocr.json")).read_bytes())
+        text = "".join("".join(str(r.get("text") or r.get("latex") or "").split())
+                       for r in data["regions"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return "北京大学网络服务" in text and (
+        ("校园网" in text and "计算中心" in text and "通知" in text)
+        or ("密码" in text and "学号" in text and "连接" in text))

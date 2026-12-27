@@ -10,6 +10,76 @@ import api_base
 
 
 class UsageRecordingTest(unittest.TestCase):
+    def test_retry_metering_retains_first_response_and_terminal_attempt(self):
+        import io
+        import json
+        from urllib.error import HTTPError
+
+        class Reply(io.BytesIO):
+            def getcode(self):
+                return 200
+
+        url = "https://test.invalid/v1"
+        cfg = dict(api_base.DEFAULTS, api_key="test-only", base_url=url,
+                   model="lecture", max_retries=2, retry_backoff_s=0)
+        def failed():
+            data = {"error": "invalid answer", "model": "real-model",
+                    "usage": {"prompt_tokens": 60, "prompt_cache_hit_tokens": 20, "estimated_cost_cny": .003}}
+            return HTTPError(url, 502, "gateway", {}, io.BytesIO(json.dumps(data).encode()))
+        ok = Reply(b'{"model":"real-model","usage":{"prompt_tokens":40,"estimated_cost_cny":0.001},'
+                   b'"choices":[{"message":{"content":"ok"}}]}')
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, LECTURE_USAGE_DB=tmp+"/usage.sqlite3", LECTURE_API_USAGE_LOG=tmp+"/bridge.jsonl",
+                         LECTURE_USAGE_SKIP_SQLITE="0", LECTURE_API_JOB="retry-test"),
+              patch.object(api_base, "gateway_for", return_value=True),
+              patch.object(api_base, "gateway_open", side_effect=[
+                  failed(), TimeoutError(), ok, failed(), failed(), failed()]) as send):
+            client = api_base.APIClient(cfg)
+            self.assertEqual(client.chat([{}])[0], "ok")
+            with self.assertRaises(api_base.APIError):
+                client.chat([{}])
+            bridge = [json.loads(r) for r in (Path(tmp)/"bridge.jsonl").read_text("utf8").splitlines()]
+            self.assertEqual(len(bridge), send.call_count)
+            self.assertEqual([r["http_status"] for r in bridge], [502,None,200,502,502,502])
+            conn = sqlite3.connect(Path(tmp)/"usage.sqlite3")
+            try:
+                rows = conn.execute("SELECT model,status,prompt_tokens,cached_tokens,cost_cny FROM api_usage ORDER BY id").fetchall()
+            finally:
+                conn.close()
+            billed_error = ("real-model","error",60,20,.003)
+            self.assertEqual(rows, [billed_error,("lecture","error",0,0,None),
+                                    ("real-model","ok",40,0,.001)] + [billed_error]*3)
+
+    def test_cached_daily_limit_does_not_create_phantom_requests(self):
+        import io
+        from urllib.error import HTTPError
+        cfg = dict(api_base.DEFAULTS, api_key="test-only",base_url="https://test.invalid/v1")
+        fail = HTTPError(cfg["base_url"],429,"limited",{},io.BytesIO("今日团队模型调用次数已用完".encode()))
+        with (patch.object(api_base,"gateway_for",return_value=True),
+              patch.object(api_base,"gateway_open",side_effect=fail) as send,
+              patch.object(api_base,"record_api_usage") as log):
+            client = api_base.APIClient(cfg)
+            for _ in range(3):
+                with self.assertRaises(api_base.APIError):
+                    client.chat([{}])
+            self.assertEqual((send.call_count, log.call_count), (1,1))
+
+    def test_first_pass_marker_is_gateway_only_and_old_gateway_model_wins(self):
+        base = "https://students.example"
+        plus = "qwen/qwen3.5-plus"
+        reply = {"model": plus, "choices": [{"message": {"content": "abc"}}],
+                 "usage": {"prompt_tokens": 42}}
+        with (patch.dict(os.environ, L2T_GATEWAY_URL=base),
+              patch.object(api_base, "record_api_usage") as record,
+              patch.object(api_base.APIClient, "_json", return_value=reply) as send):
+            for url, expected in [(base + "/api/model/v1", "board_ocr_pass1"),
+                                  ("https://third-party.invalid/v1", None)]:
+                cfg = dict(api_base.DEFAULTS, base_url=url, model="lecture", api_key="no-key")
+                client = api_base.APIClient(cfg, board_ocr_pass1=True)
+                client.chat([{"role": "user", "content": "sample"}])
+                self.assertEqual(send.call_args.kwargs["payload"].get("purpose"), expected)
+                self.assertEqual(record.call_args.args[1:3], (plus, reply["usage"]))
+
     def test_concurrent_ledger_preserves_every_response(self):
         import json
         from concurrent.futures import ThreadPoolExecutor

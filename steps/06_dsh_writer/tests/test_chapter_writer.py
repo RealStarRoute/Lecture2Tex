@@ -14,6 +14,14 @@ import numeric_evidence as evidence
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_vision_workers_follow_bounded_local_chapter_pool(self):
+        with patch.dict("os.environ", L2T_GPU_ECONOMY="1", ASR_BACKEND="local", CHAPTER_WRITER_WORKERS="8"):
+            self.assertEqual(evidence._vision_workers(), 8)
+            with patch.dict("os.environ", ASR_BACKEND="filetrans"):
+                self.assertEqual(evidence._vision_workers(), 3)
+            with patch.dict("os.environ", CHAPTER_WRITER_WORKERS="80"):
+                self.assertEqual(evidence._vision_workers(), 3)
+
     def test_sequence_witnesses(self):
         def scan(a,b):
             return evidence.sequence_witnesses(f"0 formula ocr:B01L01 ${a}$\n1 text ocr:B02L01 ${b}$")
@@ -75,6 +83,25 @@ class EvidenceTest(unittest.TestCase):
             src.write_text(json.dumps(self.doc("不同内容")))
             self.assertIsNone(evidence.bound_request(root))
 
+    def test_duplicate_image_and_rendered_context_share_visual_read(self):
+        from unittest.mock import Mock
+        client = Mock()
+        client.chat_image.return_value = ("完整坐标轴", {})
+        figs = [{"image": "a.png", "image_clean": "a_context.png"}, {"image": "b.png"}]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
+                "api_base": SimpleNamespace(APIClient=lambda: client),
+                "figure_selection": SimpleNamespace(collect_candidate_figures=lambda _: (figs, []))}):
+            root = Path(tmp).resolve()
+            (root/"a.png").write_bytes(b"partial")
+            for name in ["a_context.png", "b.png"]:
+                (root/name).write_bytes(b"full")
+            self.assertEqual(evidence.describe(root, []), {"a.png":"完整坐标轴", "b.png":"完整坐标轴"})
+            client.chat_image.assert_called_once_with(evidence.VISION_PROMPT, root/"a_context.png", max_tokens=2200)
+            (root/"a_context.png").unlink()
+            evidence.describe(root, [])
+            self.assertEqual(client.chat_image.call_count, 2)
+            self.assertEqual(client.chat_image.call_args.args[1], root/"a.png")
+
     def test_visual_cache_keyed_by_image_not_file_name(self):
         from unittest.mock import Mock
         client = Mock()
@@ -96,7 +123,119 @@ class EvidenceTest(unittest.TestCase):
             self.assertEqual(client.chat_image.call_count, 2)
 
 
+class OralBalanceTest(unittest.TestCase):
+    material = """10 speech asr:u0013 微滴数按质量的分布。
+13 speech asr:u0014 每一组对应的微滴数是 n_i，单个质量 m_i。
+20 speech asr:u0015 n1 乘 m1 加 n2 乘 m2，依次相加。
+22 speech asr:u0016 总质量守恒。
+26 speech asr:u0017 n1 加 n2 再加其余各项，总微滴数是守恒的。
+30 speech asr:u0018 再看微滴数按直径的分布。
+31 text ocr:B051L001 例：微滴数按直径的分布"""
+    body = "\\section{雾滴统计}\n\n已有内容。\n\n\\subsection{微滴数按直径的分布}\n\n试验记录。"
+
+    def restore(self, material, body):
+        return chapters.recover_spoken_balance(body, list(chapters.spoken_balances(material)))
+
+    def test_missing_pair_is_restored_once_before_related_example(self):
+        result = self.restore(self.material, self.body)
+        self.assertIn(r"\sum_i n_i=N,\qquad \sum_i n_i m_i=M", result)
+        self.assertLess(result.index("微滴数按质量"), result.index("微滴数按直径"))
+        self.assertEqual(self.restore(self.material, result), result)
+        self.assertEqual(result[:result.index(r"\subsection{微滴数按质量")]
+                         + result[result.index(r"\subsection{微滴数按直径"):], self.body)
+
+    def test_never_fill_from_unconfirmed_operations_or_foreign_evidence(self):
+        for original, altered in (
+                ("质量守恒", "质量不守恒"), ("质量守恒", "质量未定"), ("n2 乘 m2", "n2 乘 m1"),
+                ("n1 加 n2", "n1 减 n2"), ("n_i", "p_i"), ("u0016", "u0015"),
+                ("31 text", "130 text"), ("26 speech", "15 text ocr:B01L07 另一个定义\n26 speech"),
+                ("微滴数是守恒", "微滴数不是守恒"), ("总质量", "假设不成立，总质量")):
+            with self.subTest(altered):
+                self.assertEqual(self.restore(self.material.replace(original, altered), self.body), self.body)
+
+    def test_no_second_version_of_existing_balance_or_unsafe_insertion(self):
+        for body in (self.body+self.body, self.body.replace("已有内容", "各组质量不同"),
+                     self.body.replace("已有内容", r"根据 \(\sum_i n_i m_i = M\)"),
+                     self.body.replace("已有内容", r"\begin{example}"), self.body.replace("直径", "数量")):
+            with self.subTest(body):
+                self.assertEqual(self.restore(self.material, body), body)
+
+
 class ChaptersTest(unittest.TestCase):
+    def test_vector_inference_removed_only_for_unlabeled_single_crop(self):
+        original = "PPT：局部电场矢量图，箭头长度不同说明场强增大。"
+        short = "PPT：局部电场矢量图。"
+        crop = "箭头方向各异，无坐标轴、无文字标签。"
+        self.assertEqual(chapters.grounded_caption(original, crop), short)
+        for detail in ("左图和右图比较。", "两组箭头。", "箭头变长。"):
+            self.assertEqual(chapters.grounded_caption(original, crop+detail), original)
+        for text in ("板书：局部电场矢量图，箭头长度不同说明场强增大。",
+                     "PPT：速度矢量图，箭头表示方向。", "PPT：矢量图，箭头长短不同表示大小不同。"):
+            self.assertEqual(chapters.grounded_caption(text, crop), text)
+        data = [dict(blocks=[dict(kind="figure", image=r"pictures\a.png", text=original),
+                             dict(kind="speech", text="提高电压时场强增大。"),
+                             dict(kind="figure", image="pictures/b.png", text=original)])]
+        out = chapters.packet(data, 0, 1, {("pictures/a.png",original):short})
+        self.assertEqual(out.count(short), 1)
+        self.assertEqual(out.count(original), 1)
+        self.assertIn("提高电压时场强增大。", out)
+        self.assertEqual(data[0]["blocks"][0]["text"], original)
+
+    def test_zoom_views_keep_labels_and_teaching_explanation(self):
+        fig = dict(id="FIG013", placeholder="%%FIG13%%", image="a.png",
+                   caption="PPT：转运示意图，图标带有 $A$ 和 $B$，右侧标签表示完成转运。")
+        reading = ("左侧放大图：\n左室的图标标有“A”和“B”，右室为空。\n"
+                   "右侧放大图：\n左室、右室的图标均标有“A”和“B”。\n两图用虚线相连。")
+        intro = "%%FIG13%%\n\n图中用图标说明转运："
+        extra = "左图的图标均位于左室，右图的图标分布于左右两室，"
+        tail = "右侧标签表示完成转运。\n完整结论。"
+        body = intro + extra + tail
+        rows = chapters.visual_rows([fig], {"a.png":reading}, "图示转运", {})
+        self.assertIn("A、B", rows[0]["evidence"])
+        self.assertIn("两图用虚线相连", rows[0]["evidence"])
+        self.assertNotIn("左室", rows[0]["evidence"])
+        self.assertEqual(chapters.ground_figure_prose(body, rows), intro+tail)
+        for text in (body.replace("右侧标签", "左侧标签"), body.replace("左图", r"左图\(V\)"),
+                     body.replace("\n\n", "\n别的主题。\n")):
+            self.assertEqual(chapters.ground_figure_prose(text, rows), text)
+        for material, detail in (("移去隔板",reading), ("双腔装置",reading),
+                                 ("",reading.replace("“A”","“C”",1)), ("",reading.replace("放大图","照片"))):
+            keep = chapters.visual_rows([fig], {"a.png":detail}, material, {})
+            self.assertEqual(keep[0]["evidence"], detail)
+            self.assertEqual(chapters.ground_figure_prose(body, keep), body)
+
+    def test_partial_chart_requires_corresponding_last_panel_and_same_axes(self):
+        first = dict(id="FIG009", placeholder="%%FIG9%%", image="a", caption="PPT：三个 $v-t$ 曲线图。")
+        last = dict(id="FIG011", placeholder="%%FIG11%%", image="b", caption="PPT：末态 $v$ 随 $t$ 保持恒定。")
+        raw = ("%%FIG9%%\n\n%%FIG11%%\n图9 展示三种速度变化。第一种上升；第二种下降；"
+               r"第三种在某一区间内取常数。末态 \(v\) 不随 \(t\) 变化。")
+        details = {"a":"最右子图部分可见，曲线仅见一小段水平线。", "b":"末段为水平直线。"}
+        def fix(text, cap=last["caption"], pairs=None):
+            rows = chapters.visual_rows([first,dict(last,caption=cap)], details, "",
+                                        {"a":"b"} if pairs is None else pairs)
+            return chapters.ground_figure_prose(text, rows)
+        changed = fix(raw)
+        self.assertIn("这组曲线图展示三种", changed)
+        self.assertIn("第三种保持恒定。", changed)
+        self.assertEqual(fix(changed), changed)
+        for cap in ("$v$ 随 $t$ 不均匀分布", "$w$ 随 $t$ 保持恒定"):
+            self.assertIn("区间内取常数", fix(raw, cap))
+        self.assertIn("区间内取常数", fix(raw, pairs={}))
+        self.assertIn("区间内取常数", fix(raw.replace("不随", "随")))
+        for text in (raw.replace("图9", "图11"), raw.replace("三种速度","四种速度"), raw+"另见图5。"):
+            self.assertEqual(fix(text), text)
+
+    def test_caption_requires_corresponding_crop(self):
+        fix = chapters.grounded_caption
+        a = "PPT：碰撞示意图，标注半径及截面公式。"
+        self.assertEqual(fix(a, "有半径标记，无公式、无坐标轴。"), "PPT：碰撞示意图，标注半径。")
+        self.assertEqual(fix(a, "有公式：A=πr²，无公式推导。"), a)
+        b = "PPT：分子间作用力与势能随原子间距变化的曲线图。"
+        detail = "纵轴（Y轴）：Force。图例为吸引力、斥力和合力。"
+        self.assertEqual(fix(b, detail), b.replace("与势能", ""))
+        self.assertEqual(fix(b, detail+"另一子图为Energy。"), b)
+        self.assertEqual(fix(b, ""), b)
+
     def test_coverage(self):
         for n in (1, 5, 71, 500):
             sections = [{"blocks":[{"text":"段"*470}]}]*n
@@ -105,6 +244,31 @@ class ChaptersTest(unittest.TestCase):
             self.assertLessEqual(len(plan), 12)
         with self.assertRaises(ValueError):
             chapters.plan([])
+
+    def test_cross_chapter_indexed_definitions(self):
+        prev = (r"91 text ocr:B020L001 定义 $u_n=(1+\frac1n)^n$" "\n"
+                r"92 text ocr:B020L002 引入 $v_{n}=(1+\frac1n)^{n+1}$")
+        expr = r"95 formula ocr:B021L001 $v_n=\frac{u_n}{(1-\frac1n)^n}\to e$"
+        hint = evidence.cross_chapter_conflicts(prev, expr)
+        self.assertIn("27/8 和 9", hint)
+        self.assertIn("B020L002", hint)
+        self.assertIn("B021L001", hint)
+        for line in (expr.replace("formula ocr:", "speech asr:"),
+                     r"99 formula ocr:B021L001 $v_n=u_n(1+\frac1n)$",
+                     r"99 formula ocr:B021L001 $v_n=w_n(1+\frac1n)$",
+                     r"99 formula ocr:B021L001 $v_n=\sin(n)$",
+                     r"93 text ocr:B021L002 另设 $u_n=n$" + "\n" + expr):
+            self.assertEqual(evidence.cross_chapter_conflicts(prev, line), "")
+
+    def test_display_with_text_mode_tag(self):
+        body = r"\section{标题}" + "正文"*60
+        for label in (r"\tag{\(*\)}", r"\tag* { \(\dagger\) }"):
+            result, _ = chapters.validate(body + r"\[x" + label + r"\]", [], [], "01", [])
+            self.assertIn(label, result)
+        for bad in (r"\[x\(*\)\]", r"\[x\tag{\(*}\]", r"\[x\tag{\(*\)}",
+                    r"\[x\tag{\[1\]}\]", r"\[x\tag{\(*\)}%\]"):
+            with self.assertRaisesRegex(ValueError, "数学分隔符"):
+                chapters.validate(body + bad, [], [], "01", [])
 
     def test_figure_and_labels(self):
         body = r"\section{标题}\label{x}\eqref{x}"+"正文"*60

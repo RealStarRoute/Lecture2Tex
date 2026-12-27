@@ -22,6 +22,23 @@ def edge_track(n, lines, H=240, val=60):
     return e
 
 
+class SidebarCaptureTest(unittest.TestCase):
+    def test_classroom_roi_does_not_crop_recorded_slides(self):
+        import paginate as pg
+        gray = np.full((80, 54, 96), 80, np.uint8)
+        gray[:40, :, :72] = 240
+        cal = dict(size=[1920,1080], med=[87,112,129], ppt_layout="sidebar",
+                   sidebar_width=1440, rois=[], has_blackboard=True)
+        sc = dict(t=np.arange(80), gray=gray, dark=np.zeros_like(gray),
+                  occ=np.zeros_like(gray))
+        def slides(slot, scan):
+            self.assertLessEqual(slot["i1"], 41)
+            self.assertEqual(slot["rect"][2], round(pg.WS * 0.75))
+            return [dict(slot, t1=39, cells=pg.MIN_PAGE_CELLS)]
+        with patch.object(pg, "slide_pages", side_effect=slides):
+            self.assertEqual(pg.paginate(cal, sc)[0]["mode"], "ppt")
+
+
 class ScanCacheTest(unittest.TestCase):
     def test_fast_npz_roundtrip_and_interrupted_replacement(self):
         import scanner
@@ -40,6 +57,52 @@ class ScanCacheTest(unittest.TestCase):
             self.assertEqual(actual, cal)
             for key, val in sc.items():
                 np.testing.assert_array_equal(val, fields[key])
+
+
+class GpuBatchesTest(unittest.TestCase):
+    def test_preserves_order_and_returns_short_tail(self):
+        import scanner
+        import threading
+        det = Mock()
+        det.detect_person_masks_batch.side_effect = lambda frames, batch_size: [v * 2 for v in frames]
+        batches = scanner._GpuBatches(det, threading.Lock(), 4)
+        try:
+            pending = [batches.submit(i) for i in range(9)]
+            self.assertEqual([f.result(timeout=3) for f in pending], [i * 2 for i in range(9)])
+            for args, kwargs in det.detect_person_masks_batch.call_args_list:
+                self.assertEqual(len(args[0]), kwargs["batch_size"])
+                self.assertLessEqual(len(args[0]), 4)
+        finally:
+            batches.close()
+        self.assertFalse(batches.thread.is_alive())
+
+    def test_missing_masks_wake_all_waiters_on_shutdown(self):
+        import scanner
+        import threading
+        det = Mock()
+        det.detect_person_masks_batch.return_value = []
+        batches = scanner._GpuBatches(det, threading.Lock(), 8)
+        pending = [batches.submit(i) for i in range(6)]
+        batches.close()
+        for f in pending:
+            with self.assertRaisesRegex(RuntimeError, "帧数"):
+                f.result(timeout=2)
+
+
+class NvidiaDecodeTest(unittest.TestCase):
+    def test_download_only_sampled_frames_and_fallback(self):
+        import scanner
+        first = [(0., {})] * 7
+        complete = [(0., {})] * 20
+        with patch.dict(scanner.os.environ, BOARDSCAN_NVDEC="1"), \
+                patch("shutil.which", return_value="ffmpeg"), \
+                patch.object(scanner, "_read_segment", side_effect=[first, complete]) as read:
+            self.assertIs(scanner._ffmpeg_decode_segment("video", 5, 25, 1., 960, 540, None), complete)
+        a, b = [call.args[0] for call in read.call_args_list]
+        self.assertIn("fps=1,hwdownload,format=nv12,scale=960:540", a)
+        self.assertIn("fps=1,scale=960:540", b)
+        self.assertNotIn("-hwaccel", b)
+        self.assertEqual(a[a.index("-ss"):a.index("-vf")], b[b.index("-ss"):b.index("-vf")])
 
 
 class MacDecodeTest(unittest.TestCase):
@@ -156,6 +219,50 @@ def page(rng, h=120, w=480, n=40):
 
 
 class LostFracTest(unittest.TestCase):
+    def test_all_offsets_match_exact_intersections_and_first_tie(self):
+        from render import _vertical_offset, _vertical_offsets
+        rng = np.random.default_rng(317)
+        for ha, hb in [(1,5), (16,32), (15,21), (267,190)]:
+            a = rng.random((ha, 275)) > .78
+            b = rng.random((hb, 279)) > .74
+            for dx in (0, -8, 27, 274, -299):
+                x = max(0,dx)
+                end = min(a.shape[1],dx+b.shape[1])
+                expected = np.zeros(ha+hb-1)
+                for col in range(x,end):
+                    expected += np.correlate(a[:,col].astype(int),b[:,col-dx].astype(int),"full")
+                first = int(np.argmax(expected))+1-hb
+                reverse = int(np.argmax(expected[::-1]))+1-ha
+                self.assertEqual(_vertical_offset(a,b,dx), first)
+                self.assertEqual(_vertical_offsets(a,b,dx), (first, reverse))
+                self.assertEqual(_vertical_offset(b,a,-dx), reverse)
+            self.assertEqual(_vertical_offset(a, np.zeros_like(b),0), 1-hb)
+            self.assertEqual(_vertical_offsets(a, np.zeros_like(b),0), (1-hb, 1-ha))
+
+    def test_repeated_peak_has_distinct_first_offsets(self):
+        from render import _vertical_offsets
+        a, b = np.zeros((15, 8), bool), np.zeros((9, 8), bool)
+        a[[1,10], 2] = True
+        b[3, 2] = True
+        self.assertEqual(_vertical_offsets(a, b, 0), (-2, -7))
+        for invalid in (np.nan, np.inf, -1., .50001, 1000.):
+            with patch.object(B.cv2, "idft", return_value=np.full((1, 24), invalid)):
+                self.assertEqual(_vertical_offsets(a, b, 0), (-2, -7))
+
+    def test_early_reject_never_hides_a_possible_match(self):
+        rng = np.random.default_rng(570)
+        for dy, dx in [(0,0), (5,-10), (-46,36), (30,4)]:
+            a = rng.random((92,120)) > .994
+            b = np.roll(a, (-dy,-dx), axis=(0,1))
+            exact = B.lost_frac(a,b,dx)
+            self.assertEqual(B.lost_frac(a,b,dx,reject_above=exact),exact)
+            for limit in (0.05,0.2):
+                checked = B.lost_frac(a,b,dx,reject_above=limit)
+                if checked is None:
+                    self.assertGreater(exact, limit)
+                else:
+                    self.assertEqual(checked,exact)
+
     def test_subset_and_superset(self):
         rng = np.random.default_rng(0)
         a = page(rng)
@@ -179,6 +286,64 @@ class LostFracTest(unittest.TestCase):
 
 
 class DedupTest(unittest.TestCase):
+    def test_shared_alignment_preserves_exact_scores_at_rejection_boundary(self):
+        import render
+        a = np.zeros((512, 512), bool)
+        for i in range(400):
+            y, x = (i//20)*24+12, (i%20)*24+12
+            a[y:y+2, x:x+2] = True
+        original = render.lost_frac
+        for removed in (19, 20, 21):
+            b = a.copy()
+            for i in range(removed):
+                y, x = (i//20)*24+12, (i%20)*24+12
+                b[y:y+2, x:x+2] = False
+            pages = [dict(roi=0, rect=[0, 0, 512, 512], t0=t, t1=t+1) for t in (1, 10)]
+            expected = 1.0 - (400-removed)/400
+            self.assertEqual(original(a, b), expected)
+            self.assertEqual(original(b, a), 0.)
+
+            def check_score(src, dst, dx, **kwargs):
+                shared = original(src, dst, dx, **kwargs)
+                kwargs.pop("_offset")
+                self.assertEqual(shared, original(src, dst, dx, **kwargs))
+                return shared
+
+            with patch.object(render, "lost_frac", side_effect=check_score):
+                kept = render._dedup_core(pages, [a, b], [.99, 1.], [512, 512])
+            # 保留历史浮点比较语义，包括恰好删去 20/400 时的舍入。
+            self.assertEqual(kept, [1] if expected <= render.MAX_LOST else [0])
+
+    def test_reverse_offset_reuse_requires_matching_coarse_shift(self):
+        import render
+        rng = np.random.default_rng(103)
+        masks = [rng.random((512, 512)) < .01 for _ in range(2)]
+        for shift, expected in ((0, 1), (2, 1), (1, 2), (-1, 2)):
+            with self.subTest(shift=shift):
+                pages = [dict(roi=0, rect=[x, 0, x+512, 512], t0=t, t1=t+1)
+                         for t, x in enumerate((0, shift))]
+                with patch.object(render, "_vertical_offsets", wraps=render._vertical_offsets) as search:
+                    kept = render._dedup_core(pages, masks, [1., 1.], [512, 512])
+                self.assertEqual(kept, [0, 1])
+                self.assertEqual(search.call_count, expected)
+
+    def test_deleting_a_page_does_not_retry_rejected_survivors(self):
+        import render
+        masks = [np.ones((20, 20), bool) for _ in range(3)]
+        masks[0][:4] = masks[1][:4] = masks[2][-4:] = False
+        pages = [dict(roi=0, rect=[0, 0, 20, 20], t0=t, t1=t+1) for t in (0, 10, 20)]
+
+        def compare(a, b, *args, **kwargs):
+            return 0. if np.array_equal(a, b) else None
+
+        with patch.object(render, "lost_frac", side_effect=compare) as search:
+            kept = render._dedup_core(pages, masks, [1.]*3, [20]*3)
+        self.assertEqual(search.call_count, 4)
+        self.assertEqual(kept, [1, 2])
+        self.assertEqual((pages[0]["dup_of"], pages[0]["dup_lost"]), (1, 0.0))
+        self.assertEqual(pages[1]["time_spans"], [[0., 1.], [10., 11.]])
+        self.assertEqual(pages[2]["time_spans"], [[20., 21.]])
+
     def _img(self, m):
         img = np.full(m.shape + (3,), (60, 90, 40), np.uint8)
         img[m] = (230, 230, 230)
@@ -704,6 +869,27 @@ class SpeedupTest(unittest.TestCase):
         self.assertEqual(calls[0][:2], (B.WS, feat_ref.hs))
         self.assertEqual(len(sc["t"]), 1)
 
+    def test_scan_tail_timing_does_not_change_frames_or_progress(self):
+        cal = self._sample_cal()
+        feat = B.Feat(cal)
+        dummy = feat(np.zeros((feat.hs, B.WS, 3), np.uint8))
+        updates = []
+
+        def decode(*args, **kwargs):
+            kwargs["progress"](4)
+            return [(i, dummy) for i in range(4)]
+
+        with patch("scanner._ffmpeg_decode_segment", side_effect=decode), \
+                patch("scanner._resolve_batch_size", return_value=4), \
+                patch("scanner.perf_counter", side_effect=(1, 2, 5, 6, 8, 12)), \
+                patch("builtins.print") as log:
+            sc = B.scan("dummy.mp4", cal, workers=1, progress=lambda *args: updates.append(args))
+        self.assertEqual(updates, [(0, 4), (4, 4)])
+        np.testing.assert_array_equal(sc["t"], np.arange(4, dtype=np.float32))
+        np.testing.assert_array_equal(sc["gray"], np.stack([dummy["gray"]]*4))
+        log.assert_called_once_with("[粗扫收尾] 末次进度回调 1.000s，分段结束 3.000s，"
+                                    "引擎关闭 1.000s，合并 2.000s，释放 4.000s", flush=True)
+
     def test_cpu_async_keeps_static_frame_across_batches_and_recovers(self):
         from concurrent.futures import Future
         cal = self._sample_cal()
@@ -745,6 +931,11 @@ class SpeedupTest(unittest.TestCase):
         np.testing.assert_array_equal(board, expected)
         for binary in (board, np.zeros_like(board), np.ones_like(board)):
             row = feat._finalize(board, ink, binary, g, dark, np.zeros_like(board))
+            arena = np.empty((5, feat.gh, feat.gw), np.uint8)
+            packed = feat._finalize(board, ink, binary, g, dark, np.zeros_like(board), arena)
+            for index, key in enumerate(("ink", "dark", "occ", "nb", "gray")):
+                self.assertTrue(np.shares_memory(arena[index], packed[key]))
+                np.testing.assert_array_equal(row[key], packed[key])
             cells = (feat.gh, B.GRID, feat.gw, B.GRID)
             for name, m in (("ink", ink & ~binary), ("dark", dark & ~binary),
                             ("occ", binary), ("nb", ~board)):
@@ -763,6 +954,21 @@ class SpeedupTest(unittest.TestCase):
                 for rect in ((0, 0, 103, 102), (67, 62, 209, 190), (200, 130, 407, 241)):
                     x0, y0, x1, y1 = rect
                     np.testing.assert_array_equal(_dilate_crop(mask, kernel, rect), expected[y0:y1, x0:x1])
+
+    def test_parallel_readers_split_only_at_existing_seek_and_retry_missing(self):
+        import os
+        from render import _frame_batches
+        times = np.array([0, 1, 2, 3, 14, 15, 16, 29, 30, 31])
+        ids = list(range(len(times)))
+        args = ("v", {"fps": 25}, times, [[0]], [ids], False)
+        def reader(v, cal, t, part, **kw):
+            return dict.fromkeys(part, 1)
+        with patch.dict(os.environ, BOARDSCAN_READERS="3"), patch("render.read_frames", side_effect=reader) as read:
+            result = list(_frame_batches(*args))[0][1]
+            self.assertEqual(list(result), ids)
+            self.assertEqual(sorted(c.args[3][0] for c in read.call_args_list), [0, 4, 7])
+            read.side_effect = lambda *a, **kw: {} if kw else reader(*a)
+            self.assertEqual(list(_frame_batches(*args))[0][1], result)
 
     def test_prefetch_preserves_chunk_order_and_unique_ids(self):
         from render import _frame_batches

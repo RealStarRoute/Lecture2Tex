@@ -98,7 +98,8 @@ class APIBoardModel:
     """Board recognizer that keeps local spotting and sends region OCR to API."""
 
     def __init__(self, *, mode: str, max_new_tokens: int, device: str | None,
-                 upscale: float = 1.0, think: bool = True, model: str | None = None):
+                 upscale: float = 1.0, think: bool = True, model: str | None = None,
+                 pass1: bool = False):
         from api_base import APIClient, load_api_config
 
         cfg = load_api_config()
@@ -109,7 +110,7 @@ class APIBoardModel:
             # 实测这家网关上各模型都忽略不认识的那个字段。
             cfg["extra_body"] = {**(cfg.get("extra_body") or {}),
                                  "thinking": {"type": "disabled"}, "enable_thinking": False}
-        self._client = APIClient(cfg)
+        self._client = APIClient(cfg, board_ocr_pass1=pass1)
         self._max_tokens = int(max_new_tokens)
         # 浅拷贝共享同一轮的请求。跨轮、跨任务不共享，保留独立复读。
         self._requests = {}
@@ -142,6 +143,8 @@ class APIBoardModel:
         prompt = _API_PROMPTS[task_name]
         if self.context and task_name == "board":
             prompt += _ASR_HINT + self.context
+        if task_name == "board" and getattr(self, "_slide", False):
+            image = slide_view(image)
         if self._upscale > 1.0:
             # 板页只有 ~990×210（1080p 画面里的一块板），粉笔的细横线、下标
             # 在 JPEG 压缩后只剩 1~2 像素；先放大再编码，模型更容易看清。
@@ -332,6 +335,63 @@ SPEECH_PAD_AFTER_S = 30.0
 SPEECH_MAX_CHARS = 1200
 
 
+def slide_view(image):
+    """仅当编辑器的标题栏、四边细框和外部灰底同时成立，才送原像素幻灯片。"""
+    h, w = image.shape[:2]
+    if h < 1000 or not 1.65 < w/h < 2 or image.ndim != 3 or image.shape[2] != 3:
+        return image
+    b, g, r = cv2.split(image[:h//30, :w*2//3])
+    if np.mean((r > 130) & (g < 120) & (b < 100)) < .55:
+        return image
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    def edges(a, start, stop):
+        # 中部跨越大部分画布的细框，比两边都暗。编辑区之外还有侧栏和状态栏。
+        inner = a[a.shape[0]*3//10:a.shape[0]*7//10:3].astype(np.int16)
+        peaks = ((inner[:, 1:-1]+7 < inner[:, :-2]) &
+                 (inner[:, 1:-1]+7 < inner[:, 2:])).mean(axis=0)
+        ix = np.flatnonzero(peaks > .78)+1
+        n = a.shape[1]
+        return ([i for i in ix if start[0]*n < i < start[1]*n],
+                [i for i in ix if stop[0]*n < i < stop[1]*n])
+
+    left, right = edges(gray, (.19, .36), (.76, .94))
+    top, bottom = edges(gray.T, (.14, .22), (.80, .93))
+    candidates = left, right, top, bottom
+    if not all(candidates) or sum(map(len, candidates)) > 5:
+        return image
+    # 图表竖线或备注栏也可能形成一条候选细框。存在多余线条或备注栏挤压画布时，
+    # 必须恰好有一组四边符合 4:3（允许边框取整误差），并核对外侧灰底的一致性。
+    strict = any(len(edge) > 1 for edge in candidates) or left[0] >= .34*w or bottom[0] <= .84*h
+    if strict:
+        from itertools import product
+        frames = [(x, x2, y, y2) for x, x2, y, y2 in product(*candidates)
+                  if abs((x2-x) - (y2-y)*4/3) <= 2]
+        if len(frames) != 1:
+            return image
+        x, x2, y, y2 = frames[0]
+    else:
+        x, x2, y, y2 = left[0], right[0], top[0], bottom[0]
+    if not 1.30 < (x2-x)/(y2-y) < 1.37:
+        return image
+    # 允许右上角有小窗。任何一边没有足够的灰底或连续边框就回退原图。
+    background = []
+    for a, k, direction, lo, hi in ((gray, x, -1, y, y2), (gray, x2, 1, y, y2),
+                                     (gray.T, y, -1, x, x2), (gray.T, y2, 1, x, x2)):
+        band = a[lo:hi, k+direction*7].astype(np.int16)
+        ink = a[lo:hi, k].astype(np.int16)
+        border = (band > 180) & (band < 238) & (band-ink > 7)
+        if strict:
+            background.append(np.median(band))
+            border &= (ink > 120) & (np.abs(band-background[-1]) <= 4)
+        if np.mean(border) < (.80 if strict else .72):
+            return image
+    if strict and max(background) - min(background) > 4:
+        return image
+    # 一律保留所有候选边界内的像素和外围余量。
+    return image[min(top)-5:max(bottom)+6, min(left)-5:max(right)+6]
+
+
 def native_slides(manifest_path):
     """仅识别明确标为课件的整页，缺失清单时沿用粉笔字放大策略。"""
     if not manifest_path or os.getenv("L2T_GPU_ECONOMY") != "1":
@@ -488,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
                 upscale=args.upscale,
                 think=not args.no_think,
                 model=args.api_model,
+                # 无语音上下文也可能是终稿，以流水线的首轮专用输出目录为准。
+                pass1=outdir.name == "board_ocr_pass1",
             )
         else:
             from ocr_paddle import PaddleOCRVL
@@ -521,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             model.context = speech.get(path.stem, "")
             if path.stem in slides and min(image.shape[:2]) >= 1000:
                 # 1080p 整页直接发送原始采样，不做先放大到 4K 再缩到 2048 的两次插值。
+                model._slide = True
                 model._upscale = 1.0
                 model._jpeg_quality = max(95, int(model._client.cfg["jpeg_quality"]))
         regions, spotting_raw = _make_regions(
@@ -562,6 +625,7 @@ def main(argv: list[str] | None = None) -> int:
                         task=args.task,
                         retry=not args.no_retry,
                         verbose=args.verbose,
+                        whole_board_api=args.ocr_backend == "api" and args.mode == "whole",
                     )
                 )
 

@@ -193,6 +193,8 @@ def _download_queue():
 
 
 def _needs_download(video):
+    if (video.get("cloud_lecture") or {}).get("needs_replacement"):
+        return False
     local = video.get("local_lecture") or {}
     if not local.get("has_pdf"):
         return True
@@ -201,6 +203,24 @@ def _needs_download(video):
         folder = vault.resolve_lecture_dir(local["id"])
         return bool(folder and vault._load_json(folder / "cloud_index.json").get("sha256") != cloud["sha256"])
     return False
+
+
+def _verify_binding(folder, cid, vid, *, allow_empty=False):
+    """目录可能在课程页快照生成后或传输途中被改绑。只认当前绑定及明确的历次实录 ID。"""
+    meta = vault._load_json(folder / "pku_meta.json")
+    bound_cid = meta.get("pku_course_id")
+    bound_vid = meta.get("video_id")
+    if bound_cid and bound_cid != cid:
+        raise ValueError("讲次已改绑其他课程，请刷新课程")
+    if not bound_vid:
+        if allow_empty:
+            return meta
+        raise ValueError("实录绑定已移除，请刷新课程")
+    if vid != bound_vid:
+        rows = pku_sync.load_course_record(cid).get("videos") or []
+        if pku_sync.canonical_video_id(rows, bound_vid) != pku_sync.canonical_video_id(rows, vid):
+            raise ValueError("讲次已改绑其他实录，请刷新课程")
+    return meta
 
 
 def prepare(cfg, cid, vid, *, snapshot=None):
@@ -216,6 +236,8 @@ def prepare(cfg, cid, vid, *, snapshot=None):
         if not video:
             raise ValueError("实录已变化，请刷新课程")
         cloud = video.get("cloud_lecture") or {}
+        if cloud.get("needs_replacement"):
+            cloud = {}
         local = video.get("local_lecture") or {}
         folder = vault.resolve_lecture_dir(local["id"]) if local else None
         if not cloud and not local.get("has_pdf"):
@@ -224,13 +246,13 @@ def prepare(cfg, cid, vid, *, snapshot=None):
             course = vault.sanitize_course_name(view["local_course"])
             folder, _ = pku_downloader._allocate_lecture_dir(
                 course, vid, course_id=cid, date=video["date"], title=video["title"])
+        meta = _verify_binding(folder, cid, vid, allow_empty=True)
         if snapshot:
             current = vault._find_pdf(folder)
             refresh = (local.get("cloud_copy") and cloud.get("replaces_sha256")
                        and current == folder / "cloud.pdf")
             if current and not refresh:
                 return
-        meta = vault._load_json(folder / "pku_meta.json")
         if not meta.get("video_id") and meta.get("pku_course_id", cid) == cid:
             match = {"pku_course_id": cid, "video_id": vid,
                      "title": video["title"], "date": video["date"]}
@@ -244,6 +266,7 @@ def prepare(cfg, cid, vid, *, snapshot=None):
     with _PDF_GUARD:
         pdf_lock = _PDF_LOCKS.setdefault(folder.resolve(), threading.Lock())
     with pdf_lock:
+        _verify_binding(folder, cid, vid)
         if cloud and (not local.get("has_pdf") or local.get("cloud_copy")):
             digest = cloud["sha256"]
             cached = folder / "cloud.pdf"
@@ -251,10 +274,16 @@ def prepare(cfg, cid, vid, *, snapshot=None):
                 result = cloud_sync.pull_lecture_pdf(cfg, view["cloud_note"]["remote_course_id"],
                                                      cloud["lecture_key"])
                 tmp = folder / ".cloud.pdf.part"
-                shutil.copyfile(result["path"], tmp)
-                if cloud_sync._sha256_file(tmp) != digest:
-                    raise ValueError("云端讲义版本已更新，请刷新后重试")
-                tmp.replace(cached)
+                try:
+                    _verify_binding(folder, cid, vid)
+                    shutil.copyfile(result["path"], tmp)
+                    if cloud_sync._sha256_file(tmp) != digest:
+                        raise ValueError("云端讲义版本已更新，请刷新后重试")
+                    _verify_binding(folder, cid, vid)
+                    tmp.replace(cached)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            _verify_binding(folder, cid, vid)
             cloud_sync._atomic_write_json(folder / "cloud_index.json",
                                           {"sha256": digest, "pages": cloud.get("pages", [])})
         if snapshot:

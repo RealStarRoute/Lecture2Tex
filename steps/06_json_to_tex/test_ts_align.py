@@ -58,6 +58,33 @@ def _strip_ts_marks(tex: str) -> str:
 
 
 class TsAlignTest(unittest.TestCase):
+    def test_sparse_scores_equal_exhaustive_window_scoring(self):
+        from collections import Counter
+        import text_match as tm
+        texts = ("同学们好", "热容热容分子运动", "分子平均速率", "", "x", "x", r"\alpha",
+                 "热容的物理含义", "热容的物理含义", "下课")
+        rows = [dict(start=4*i, end=4*i+3, text=t) for i,t in enumerate(texts)]
+        index = tm.ASRWindowIndex(rows, max_win=4, max_span_s=12)
+        for query in (*texts, "热容平均速率", "平均速度", "无关", "甲", "x 物理"):
+            q = tm.extract_features(query)
+            for lo, hi in ((0, len(rows)), (1, 5), (3, 3)):
+                expected = [(0.0, 0.0, i+1) for i in range(len(rows))]
+                for i in range(lo, hi):
+                    term, char = Counter(), Counter()
+                    for j in range(i, min(i+4, len(rows))):
+                        if rows[j]["end"] - rows[i]["start"] > 12:
+                            break
+                        term.update(index.row_terms[j])
+                        char.update(index.row_chars[j])
+                        score, cov = tm.weighted_similarity(*q, term, char, index.idf)
+                        if all(index.row_chitchat[i:j+1]):
+                            score *= 0.45
+                        score -= 0.008 * (j-i)
+                        if score > expected[i][0]:
+                            expected[i] = (score, cov, j+1)
+                self.assertEqual(index.score_query_all_starts(query, j_lo=lo, j_hi=hi), expected)
+
+
     def test_1_opening_chitchat_skipped_for_first_sentence(self):
         rows = [
             {"start": 0.0, "end": 30.0, "text": "大家好今天慢一点，少留点作业，大家可以开始复习了。"},
@@ -238,6 +265,43 @@ class TsAlignTest(unittest.TestCase):
         self.assertIn("\\tsmark{", marked_link)
         self.assertEqual(_strip_ts_marks(marked_copy), original_tex)
         self.assertEqual(_strip_ts_marks(marked_link), original_tex)
+
+    def test_attached_display_delimiters_stay_outside_timestamps(self):
+        seg = {"label": "1", "speech": [{"start": 11, "end": 15, "text": "说明。结论。"}]}
+        for mode, mark in (("copy", r"\tsmarkcopy{00:11}"), ("link", r"\tsmark{tsline-1}{00:11}")):
+            for formula in ("\\[\na+b=c\n\\]", "$$\na+b=c\n$$", r"\[x=y\]", "$$x=y$$"):
+                with self.subTest(mode=mode, formula=formula):
+                    source = "说明。" + formula + "\n结论。"
+                    actual = J.add_sentence_marks(source, seg, clock=lambda _: "00:11", mode=mode)
+                    self.assertEqual(actual, mark + "{说明。}" + formula + "\n" + mark + "{结论。}")
+                    self.assertEqual(_strip_ts_marks(actual), source)
+
+    def test_mixed_prose_and_formula_preserve_offsets_and_groups(self):
+        seg = {"label": "1", "speech": [{"start": 11, "end": 15, "text": "由此可得。结论。"}]}
+        formula = "\\[\nP_a=1,\\qquad P_b=\\frac{184}{365}.\n\\]"
+        source = "  由此可得：" + formula + "  结论。"
+        marked = J.add_sentence_marks(source, seg, clock=lambda _: "00:11")
+        self.assertEqual(marked, r"  \tsmarkcopy{00:11}{由此可得：}" + formula
+                         + r"  \tsmarkcopy{00:11}{结论。}")
+        self.assertEqual(_strip_ts_marks(marked), source)
+        grouped = r"\textbf{说明。\[a=b\]结论。}"
+        self.assertEqual(J.add_sentence_marks(grouped, seg), grouped)
+
+    def test_escaped_linebreak_and_comment_do_not_start_displays(self):
+        seg = {"label": "1", "speech": [{"start": 11, "end": 15, "text": "公式。结论。"}]}
+        source = (r"换行\\[2pt]说明。% 忽略 \[" + "\n"
+                  + r"公式 \(x。y\) 与 $a。b$。结论。")
+        marked = J.add_sentence_marks(source, seg, clock=lambda _: "00:11")
+        self.assertIn(r"\tsmarkcopy{00:11}{公式 \(x。y\) 与 $a。b$。}", marked)
+        self.assertIn(r"\tsmarkcopy{00:11}{结论。}", marked)
+        self.assertEqual(_strip_ts_marks(marked), source)
+
+    def test_unclosed_display_does_not_swallow_next_section(self):
+        seg = {"label": "1", "speech": [{"start": 11, "end": 15, "text": "下一节正文。"}]}
+        source = "说明。\\[\na+b=c\n\\section{下一节}\n下一节正文。"
+        marked = J.add_sentence_marks(source, seg, clock=lambda _: "00:11")
+        self.assertIn("\\[\na+b=c\n\\section{下一节}\n\\tsmarkcopy{00:11}{下一节正文。}", marked)
+        self.assertEqual(_strip_ts_marks(marked), source)
 
 
 if __name__ == "__main__":

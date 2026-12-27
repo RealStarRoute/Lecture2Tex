@@ -6,8 +6,10 @@ from collections import deque
 import os
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import queue
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter
 
 import cv2
 import numpy as np
@@ -16,6 +18,59 @@ from calibrate import _is_sidebar_ppt_frame
 from scan_config import EDGE_SEGS, GRID, INK_THR, OCC_OPEN, SCAN_SCHEMA, TOPHAT_K, WS
 
 # ───────────────────────────────────────────────────────────── 2. 粗扫
+class _GpuBatches:
+    """单个推理线程合并多路解码的小批量请求，各路按原帧序取结果。"""
+
+    def __init__(self, detector, lock, size):
+        self.detector, self.lock = detector, lock
+        self.size = size
+        # 每路最多两批在途，避免缓存整段视频。短尾也须及时返回，不能等满批。
+        self.depth = 2 * size
+        self.queue = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._run, name="board-gpu-batches")
+        self.thread.start()
+
+    def submit(self, frame):
+        future = Future()
+        self.queue.put((frame, future))
+        return future
+
+    def _run(self):
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            batch = [item]
+            closing = False
+            while len(batch) < self.size:
+                try:
+                    item = self.queue.get(timeout=.003)
+                except queue.Empty:
+                    break
+                if item is None:
+                    closing = True
+                    break
+                batch.append(item)
+            frames, futures = zip(*batch)
+            try:
+                with self.lock:
+                    masks = self.detector.detect_person_masks_batch(list(frames), batch_size=len(frames))
+                if len(masks) != len(frames):
+                    raise RuntimeError("遮挡掩码与输入帧数不符")
+            except Exception as exc:
+                for f in futures:
+                    f.set_exception(exc)
+            else:
+                for f, mask in zip(futures, masks):
+                    f.set_result(mask)
+            if closing:
+                return
+
+    def close(self):
+        self.queue.put(None)
+        self.thread.join()
+
+
 class Feat:
     """一帧的粗扫特征提取器（无状态，可多线程）。"""
 
@@ -105,7 +160,7 @@ class Feat:
         ]
 
     def _finalize(self, board: np.ndarray, ink: np.ndarray, blob: np.ndarray,
-                  g: np.ndarray, dark: np.ndarray, per_m: np.ndarray) -> dict:
+                  g: np.ndarray, dark: np.ndarray, per_m: np.ndarray, grids=None) -> dict:
         blob = blob | per_m
         nb = ~board
         sy = np.abs(cv2.Sobel(g, cv2.CV_16S, 0, 1, ksize=3))
@@ -124,23 +179,27 @@ class Feat:
             prof.append((sub.mean(1).astype(np.float32), sub.mean(0).astype(np.float32), edge))
         H4, W4 = self.gh * GRID, self.gw * GRID
 
-        def pool(m):
+        def pool(m, index):
             # 二值输入在 4×4 块的计数为 0..16，乘 16 再面积缩小与整数求和等价。
             return cv2.resize(m[:H4, :W4].view(np.uint8) * (GRID * GRID),
-                              (self.gw, self.gh), interpolation=cv2.INTER_AREA)
+                              (self.gw, self.gh), dst=None if grids is None else grids[index],
+                              interpolation=cv2.INTER_AREA)
 
         def pool_mean(m):
             # 用整数和再向下取整，不能直接对灰度做会四舍五入的 INTER_AREA。
             sums = cv2.boxFilter(m[:H4, :W4], cv2.CV_16U, (GRID, GRID),
                                  anchor=(0, 0), normalize=False)
+            if grids is not None:
+                # 每格只含 GRID² 个 uint8，整数平均值一定在 0..255。
+                return np.floor_divide(sums[::GRID, ::GRID], GRID * GRID, out=grids[4], casting="unsafe")
             return (sums[::GRID, ::GRID] // (GRID * GRID)).astype(np.uint8)
         # 墨迹 = 亮的细笔画（话筒等暗的固定物不算）
         # 画中画 PPT 混合课的 med/mad 按绿黑板标定，亮白 PPT 帧会被 ~board 全标成 blob；
         # PPT 录屏帧上不存在真人遮挡，因此暗色文字网格（dark）不能被 ~blob 抹零。
-        dark_eff = dark if (self.ppt_layout == "pip" and float((g > 175).mean()) >= 0.40) else (dark & ~blob)
+        dark_eff = dark if self._is_ppt_frame(g) else (dark & ~blob)
         gmean = [float(g[y0:y1, x0:x1].mean()) for x0, y0, x1, y1 in self.rois]
-        return {"prof": prof, "ink": pool(ink & ~blob), "dark": pool(dark_eff),
-                "occ": pool(blob), "nb": pool(nb), "gmean": gmean, "gray": pool_mean(g)}
+        return {"prof": prof, "ink": pool(ink & ~blob, 0), "dark": pool(dark_eff, 1),
+                "occ": pool(blob, 2), "nb": pool(nb, 3), "gmean": gmean, "gray": pool_mean(g)}
 
     def __call__(self, frame: np.ndarray) -> dict:
         small, board, ink, blob, g, dark = self.masks(frame)
@@ -210,13 +269,17 @@ class Feat:
                     det_masks.append(cv2.dilate(m.astype(np.uint8), self.k_pad) > 0 if m.any() else m)
             except Exception as exc:
                 self.accelerator = None
-                print(f"[粗扫] CPU 加速失败，回退原模型：{exc}", flush=True)
+                print(f"[粗扫] 批处理加速失败，回退原模型：{exc}", flush=True)
                 det_masks = self.person_batch(smalls)
         else:
             det_masks = self.person_batch(smalls) if smalls else []
         det_iter = iter(det_masks)
         last_mask = prev_state.get("mask")
         out: list[dict] = []
+        # Windows 上数万块小网格在跨线程集中释放时可能耗时十几秒。
+        # 每个批次独立持有一块连续内存，后续批次不能覆盖前面帧的特征。
+        arena = (np.empty((len(bases), 5, self.gh, self.gw), np.uint8)
+                 if os.name == "nt" and isinstance(self.accelerator, _GpuBatches) else None)
         for i, (small, board, ink, blob, g, dark) in enumerate(bases):
             if kinds[i] == "zero":
                 per_m = np.zeros(small.shape[:2], bool)
@@ -226,7 +289,8 @@ class Feat:
             else:
                 per_m = next(det_iter)
                 last_mask = per_m
-            out.append(self._finalize(board, ink, blob, g, dark, per_m))
+            out.append(self._finalize(board, ink, blob, g, dark, per_m,
+                                      None if arena is None else arena[i]))
         prev_state["mask"] = last_mask
         return out
 
@@ -273,7 +337,6 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
     thr = int(thr_env) if (thr_env.isdigit() and int(thr_env) > 0) else 2
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
-        *(["-hwaccel", "cuda"] if os.environ.get("BOARDSCAN_NVDEC") == "1" else []),
         "-threads", str(thr),
         "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(video),
         "-vf", f"fps={fps_expr},scale={w}:{h}",
@@ -282,15 +345,19 @@ def _ffmpeg_decode_segment(video: str, t0: float, t1: float, sample_s: float,
     ]
     frame_bytes = int(w) * int(h) * 3
     software = cmd
-    if (sys.platform == "darwin" and os.getenv("JIXUE_MAC_PREFETCH") == "1"
-            and dur >= 300 and 0.1 <= sample_s <= 2 and "-hwaccel" not in cmd):
+    if os.environ.get("BOARDSCAN_NVDEC") == "1":
+        # 在显存中先按原时钟抽帧，仅将入选帧传回内存。CPU 缩放、颜色和特征算法不变。
+        cmd = software[:4] + ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"] + software[4:]
+        cmd[cmd.index("-vf")+1] = f"fps={fps_expr},hwdownload,format=nv12,scale={w}:{h}"
+    elif (sys.platform == "darwin" and os.getenv("JIXUE_MAC_PREFETCH") == "1"
+            and dur >= 300 and 0.1 <= sample_s <= 2):
         cmd = _faster_mac_decoder(cmd, frame_bytes, sample_s)
     rows = _read_segment(cmd, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress)
     if cmd is software:
         return rows
     if rows is not None and len(rows) >= int(dur / sample_s) - 1:
         return rows
-    # VideoToolbox 可能在中途切码率/分辨率时退出。重新开管道并清空跨帧状态，
+    # 硬件解码可能遇到不支持的位深、切换分辨率或提前退出。重新开管道并清空跨帧状态，
     # 保留 fps 滤镜的采样时钟，软件管道也失败才走较慢的 OpenCV 回退。
     print("[粗扫] 硬件解码中断或帧数不足，使用软件解码同一片段", flush=True)
     return _read_segment(software, frame_bytes, w, h, t0, sample_s, feat, batch_size, progress)
@@ -335,7 +402,8 @@ def _read_segment(cmd, frame_bytes, w, h, t0, sample_s, feat, batch_size, progre
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         idx = 0
         assert proc.stdout is not None
-        if os.getenv("JIXUE_MAC_PREFETCH") == "1" and sys.platform == "darwin":
+        if ((os.getenv("JIXUE_MAC_PREFETCH") == "1" and sys.platform == "darwin")
+                or ("-hwaccel_output_format" in cmd and bs * frame_bytes <= 32 * 1024**2)):
             # 只预读下一批，保持单个推理线程、原批大小、原时间戳和跨批状态。
             with ThreadPoolExecutor(max_workers=1) as reader:
                 pending = reader.submit(proc.stdout.read, frame_bytes * bs)
@@ -371,7 +439,7 @@ def _read_segment(cmd, frame_bytes, w, h, t0, sample_s, feat, batch_size, progre
     except Exception:  # noqa: BLE001
         return None
     finally:
-        if proc is not None and sys.platform == "darwin":
+        if proc is not None:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
@@ -415,15 +483,19 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
 
     counts = [0] * workers
     count_lock = threading.Lock()
+    last_report = None
     if progress:
         progress(0, n_samp)
 
     def work(k: int):
         def report(count):
+            nonlocal last_report
             # 解码回退时同一段从头读，不能重复累计。
             with count_lock:
                 counts[k] = max(counts[k], min(count, j1 - j0))
+                start = perf_counter()
                 progress(sum(counts), n_samp)
+                last_report = start, perf_counter()
 
         j0, j1 = bounds[k], bounds[k + 1]
         if use_ffmpeg and j1 > j0:
@@ -476,7 +548,13 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
         return out
 
     engine = None
-    if (det is not None and os.environ.get("L2T_CPU_ONLY") == "1"
+    if (os.getenv("BOARDSCAN_GPU_BATCH") == "1" and workers > 1 and batch_size > 1
+            and hasattr(det, "detect_person_masks_batch")
+            and str(getattr(getattr(det, "model", None), "device", "")).startswith("cuda")):
+        engine = _GpuBatches(det, feat._lock, batch_size)
+        feat.accelerator = engine
+        print(f"[粗扫] CUDA 跨片段合批 · 上限 {batch_size} 帧", flush=True)
+    elif (det is not None and os.environ.get("L2T_CPU_ONLY") == "1"
             and os.environ.get("BOARDSCAN_OPENVINO", "1") != "0"):
         try:
             from cpu_scan import CpuScan
@@ -489,11 +567,13 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
         with ThreadPoolExecutor(max_workers=workers) as pool:
             parts = list(pool.map(work, range(workers)))
     finally:
+        joined = perf_counter()
         if engine is not None:
             engine.close()
+    closed = perf_counter()
     rows = [x for p in parts for x in p]
     T = np.array([t for t, _ in rows], np.float32)
-    return {
+    result = {
         "t": T,
         "ink": np.stack([f["ink"] for _, f in rows]),
         "dark": np.stack([f["dark"] for _, f in rows]),
@@ -505,6 +585,15 @@ def scan(video: str, cal: dict, sample_s: float = 1.0, workers: int = 4, det=Non
         "colp": [np.stack([f["prof"][i][1] for _, f in rows]) for i in range(len(feat.rois))],
         "edge": [np.stack([f["prof"][i][2] for _, f in rows]) for i in range(len(feat.rois))],
     }
+    if last_report:
+        # 单独计入逐帧字典及其数组的析构，避免把这段时间误判为缓存写盘。
+        merged = perf_counter()
+        del parts, rows
+        start, reported = last_report
+        print(f"[粗扫收尾] 末次进度回调 {reported-start:.3f}s，分段结束 {joined-reported:.3f}s，"
+              f"引擎关闭 {closed-joined:.3f}s，合并 {merged-closed:.3f}s，"
+              f"释放 {perf_counter()-merged:.3f}s", flush=True)
+    return result
 
 
 def save_scan(path: Path, cal: dict, sc: dict) -> None:

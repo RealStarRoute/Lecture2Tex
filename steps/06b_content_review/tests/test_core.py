@@ -97,6 +97,15 @@ class NormalizeBlockTest(unittest.TestCase):
 
 
 class ParseModelJsonTest(unittest.TestCase):
+    def test_escaped_equations_restored_only_in_review_comments(self):
+        raw = r'{"steps":[{"reason":"\bar v, \beta, \frac{1}{2}, \theta, \rho, \\theta"}],"replacement":"\beta"}'
+        report = PGL._call_json(lambda msgs: raw, [], stage="review")
+        self.assertEqual(report["steps"][0]["reason"], r"\bar v, \beta, \frac{1}{2}, \theta, \rho, \theta")
+        self.assertEqual(report["replacement"], "\x08eta")
+        self.assertEqual(PGL.parse_model_json(raw)["steps"][0]["reason"][:3], "\x08ar")
+        ordinary = {"proof": "条件\nextreme\timesheet\r\n保持换行", "check": r"\bar v"}
+        self.assertEqual(PGL.restore_comment_tex(ordinary), ordinary)
+
     def test_plain_and_fenced(self):
         self.assertEqual(PGL.parse_model_json('{"score": 3}'), {"score": 3})
         self.assertEqual(PGL.parse_model_json('```json\n{"score": 3}\n```'),
@@ -1322,17 +1331,18 @@ class UnreviewedAndPartialPatchTest(unittest.TestCase):
     def test_single_lane_failure_retries_only_failed_lane(self):
         """双路中仅 1 路失败时，仅补跑失败路线，保留已成功路线。"""
         calls = {"lane1": 0, "lane2": 0}
+
         def complete(msgs):
-            sys_p = msgs[0]["content"]
-            if "拆成" in sys_p:
-                return json.dumps({"steps": [{"line": 12, "claim": "展开", "gap": False, "uncertain": False, "note": ""}], "summary": "ok"}, ensure_ascii=False)
-            if "独立推导" in sys_p:
-                calls["lane1"] += 1
-                return json.dumps({"score": 6, "findings": [], "summary": "ok"}, ensure_ascii=False)
+            calls["lane1"] += 1
+            return json.dumps({"score": 6, "findings": [], "summary": "ok"}, ensure_ascii=False)
+
+        def second_judge(msgs):
             calls["lane2"] += 1
             if calls["lane2"] == 1:
                 raise PGL.OutputTruncated("lane2 truncated once", finish_reason="length")
             return json.dumps({"score": 6, "findings": [], "summary": "ok"}, ensure_ascii=False)
+
+        complete.second_judge = second_judge
         complete.is_remote_http = True
         res = PGL.review(BLOCK, complete=complete, workflow="repeat-and-aggregate", runs=2)
         self.assertEqual(res["status"], "ok")

@@ -31,10 +31,12 @@ r"""local_patch.py —— ⑥b 共识错误的**局部**改正（不做全文重
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
 import proofgrader_lite as PGL
+import review_policy as policy
 
 #: 一个补丁最多覆盖多少行（含多步推导/证明环境，段落一般远小于此）。
 MAX_PATCH_LINES = 40
@@ -325,6 +327,190 @@ def _should_cascade_merge(scan: dict, last: dict, cand: dict, *,
     return False
 
 
+def _linked_conversion(scan, unit, issue):
+    """紧邻显示式且只作同量换算的一行。中间至多留一个空行，结构行一律不跳过。"""
+    lines = scan["lines"]
+    lo, hi = unit["start"], unit["end"] + 1
+    if issue.get("category") != "formula_error" or not lines[lo-1].lstrip().startswith(r"\["):
+        return
+    if hi <= len(lines) and not lines[hi-1].strip():
+        hi += 1
+    if (hi > len(lines) or not _is_plain(scan["units"], hi)
+            or scan["section_at"](lo)["line"] != scan["section_at"](hi)["line"]
+            or any(lo <= h["line"] <= hi for h in scan["headings"])):
+        return
+    text = "\n".join(lines[lo-1:hi])
+    if policy.linked_conversion(text, str(issue.get("quote") or "")):
+        return lo, hi
+
+
+def _linked_premise(scan, unit, issue):
+    """只扩到本次审稿已逐字定位、紧邻显示式的条件引导句。题设和其他段落仍只读。"""
+    lo, hi = unit["start"] - 1, unit["end"]
+    refs = issue.get("review_refs") or []
+    line = _as_int(issue.get("tex_line"))
+    if (not refs or lo < scan["body_start"] or not policy.hypothesis_gap(issue)
+            or not _is_plain(scan["units"], lo) or scan["lines"][lo].strip() != r"\["
+            or scan["lines"][hi-1].strip() != r"\]" or not line or not lo < line <= hi
+            or any(lo <= h["line"] <= hi for h in scan["headings"])):
+        return
+    row = scan["lines"][lo-1]
+    if (re.search(r"\\(?:begin|end|item|includegraphics|label|[a-z]*section)|[%？?]", row)
+            or not re.search(r"(?:若|当|假设|只要|如果)[^。；\n]{1,100}(?:则|那么|可得)[：:]?\}?\s*$", row)):
+        return
+    digest = policy._reference_hash(scan, lo, line)
+    if digest and any(isinstance(ref, dict) and ref.get("line") == lo and ref.get("sha256") == digest
+                      for ref in refs):
+        return lo, hi
+
+
+def _limit_parts(line):
+    """只读完整单行公式的极限下标。限制语法，不把后面的函数或等号并入下标。"""
+    m = re.match(r"\s*\\lim_\{", line)
+    if not m or len(line) > 400 or line.count(r"\lim") != 1 or "%" in line:
+        return
+    depth = 1
+    for i in range(m.end(), len(line)):
+        if line[i] in "{}":
+            if line[i-1] == "\\":
+                return
+            depth += 1 if line[i] == "{" else -1
+            if not depth:
+                subscript = line[m.end():i]
+                if (r"\to" in subscript and "=" in line[i+1:]
+                        and not re.search(r"\\(?:begin|end|label|tag|tsmark)|[$#]", subscript)):
+                    return m[0], subscript, line[i:]
+                return
+
+
+def _linked_limits(scan, line, issue, errors, max_lines):
+    """定义句与同段中已有审校引用的重复极限下标，绑定为一个受限目标。"""
+    rows = scan["lines"]
+    quote = issue.get("quote") or ""
+    if (os.getenv("L2T_GPU_ECONOMY") != "1" or issue.get("category") != "missing_condition"
+            or not issue.get("review_refs") or not quote or rows[line-1].count(quote) != 1
+            or not re.search("极限|趋于", quote) or (issue.get("tex_line_end") or line) != line):
+        return
+    ends = []
+    for k in range(line+1, min(line+min(max_lines, 18)-1, len(rows))):
+        row = rows[k-1]
+        if re.search(r"\\(?:begin|end|item|includegraphics|label|[a-z]*section|paragraph)|"
+                     r"[%？?]|反例|另设|另取|换言之，若|下(?:一)?例|例题", row):
+            break
+        if row.strip() != r"\[":
+            if row.strip() and not _is_plain(scan["units"], k) and not any(k in (x, x+1) for x in ends):
+                break
+            continue
+        if k+2 > len(rows) or rows[k+1].strip() != r"\]":
+            break
+        display = _limit_parts(rows[k])
+        digest = policy._reference_hash(scan, k+1, line)
+        if (not display or not digest or not any(ref.get("line") == k+1 and ref.get("sha256") == digest
+                for ref in issue["review_refs"] if isinstance(ref, dict))):
+            break
+        if ends and display[1] != _limit_parts(rows[ends[0]-1])[1]:
+            break
+        ends.append(k+1)
+    if len(ends) < 2 or ends[-1]+2-line > max_lines:
+        return
+    if any(e is not issue and line <= (e.get("tex_line") or 0) <= ends[-1]+1 for e in errors):
+        return
+    return dict(start=line, end=ends[-1]+1, displays=ends, quote=quote)
+
+
+def _joint_claim(scan, issue, max_lines):
+    """被同一票明确指错的关联句和原单元一起返回，中间论证只读。"""
+    links = policy.linked_faults(issue, scan)
+    if not links:
+        return
+    unit = _unit_of(scan["units"], issue["tex_line"])
+    if not unit:
+        return
+    edits = [link for link in links if link["editable"]]
+    lo = min([unit["start"]] + [x["line"] for x in edits])
+    hi = max([unit["end"]] + [x["line"] for x in edits])
+    if hi-lo+1 > max_lines:
+        return
+    return dict(start=lo, end=hi, target=issue["tex_line"], unit=(unit["start"],unit["end"]), links=links)
+
+
+def derivation_issue(issue):
+    """只为有实证的代数变形、量纲或消元诊断提供额外的推导上下文。"""
+    if (os.getenv("L2T_GPU_ECONOMY") != "1" or not issue.get("confirmed")
+            or issue.get("severity") not in ("A","B") or issue.get("review_conflict")
+            or issue.get("category") not in ("formula_error","calculation_error","proof_gap")):
+        return False
+    diagnosis = " ".join(str(issue.get(k) or "") for k in ("reason","check","verification","conclusion"))
+    return bool(re.search(r"消元|消去|换元|代换|幂次|量纲|判别式|多项式|[一二三四]次(?:项|式|方程)", diagnosis))
+
+
+def retry_derivation(scan, cand, issue, prior):
+    """两路均指向下游同一推理时，第二轮才锁定原诊断窗口内的整条短推导。"""
+    if (not derivation_issue(issue) or not issue.get("issue_id") or not issue.get("review_refs")
+            or issue["issue_id"] != prior.get("issue_id") or policy.tag(issue) != policy.tag(prior)
+            or any(issue.get(k) != prior.get(k) for k in ("reason","tex_line","source_window","review_refs"))
+            or len(cand["errors"]) != 1 or cand["kind"] != "display"
+            or any(cand.get(k) for k in ("conversions","premises","limit_groups","joint_claims"))):
+        return
+    verdict = prior.get("acceptance") or {}
+    votes = verdict.get("votes") or []
+    if (verdict.get("accepted") is not False or not verdict.get("candidate_sha256")
+            or len(votes)!=2 or any(v.get("decision")!="open" for v in votes)):
+        return
+    # 旧候选行号可能已变，不能拿它直接授权。必须在当前原文重新找到相同的依赖关系。
+    terms = re.compile(r"判别式|[一二三四]次(?:方程|多项式)|极值|驻点|根的|通解|特征值|特征方程|量纲|单位换算")
+    common = set(terms.findall(votes[0].get("proof") or "")) & set(terms.findall(votes[1].get("proof") or ""))
+    n = issue["tex_line"]
+    rows = scan["lines"]
+    lo,hi = issue.get("source_window") or (n,n)
+    if (not common or not scan["body_start"] <= lo < cand["start"] <= n <= cand["end"] < hi <= len(rows)
+            or (issue.get("tex_line_end") or n) != n or not issue.get("quote")
+            or rows[n-1].count(issue["quote"]) != 1 or hi-lo+1 > MAX_PATCH_LINES):
+        return
+    refs = [ref["line"] for ref in issue["review_refs"] if lo <= ref["line"] < n
+            and ref.get("sha256") and ref["sha256"] == policy._reference_hash(scan,ref["line"],n)]
+    if not refs or not any(_unit_of(scan["units"],k) and not _is_plain(scan["units"],k) for k in refs):
+        return
+    later = [k for k in range(cand["end"]+1,hi+1) if any(term in rows[k-1] for term in common)]
+    if not later:
+        return
+    hi = max(later)
+    if hi < len(rows) and rows[hi].strip() == r"\[":
+        hi += 1
+    start,end = _snap_to_units(scan,lo,hi)
+    quote = "\n".join(rows[start-1:end])
+    if (start < lo or end > issue["source_window"][1] or end-start+1 > MAX_PATCH_LINES
+            or (start,end) != _clamp_body(scan,start,end)
+            or scan["heading_at"](start) != scan["heading_at"](end) or len(quote)>3600
+            or quote.count(r"\[") < 3 or _balanced(quote)
+            or re.search(r"\\(?:begin|end|item|includegraphics|label|[a-z]*section|paragraph)|"
+                         r"[%？?]|反例|另设|另取|下(?:一)?例|例题|习题|题目[：:]|已知",quote)):
+        return
+    return dict(cand,start=start,end=end,quote=quote,derivation_chain=True,**_context(scan,start,end))
+
+
+def _linked_definition(scan, issue, line, end):
+    """Include the cited symbol definition immediately after a display, never a new claim."""
+    rows = scan["lines"]
+    if end >= len(rows) or not re.search("文字|定义|量纲|释义|符号",str(issue.get("reason"))):
+        return False
+    lhs = re.fullmatch(r"\s*([a-zA-Z](?:_\{?\w\}?)?)\s*=\s*.+",rows[line-1])
+    if not lhs or not issue.get("quote") or issue["quote"] not in rows[line-1]:
+        return False
+    bounds = issue.get("source_window")
+    if not bounds or len(bounds)!=2 or not bounds[0]<=line<=end<bounds[1]:
+        return False
+    definition = rows[end].strip()
+    if not re.match(r"(?:\\tsmarkcopy\{[0-9:]+\}\{)?(?:这里|其中|式中)",definition):
+        return False
+    if (len(definition)>360 or re.search(r"\\(?:begin|end|item|label|section|includegraphics)|[?？%]|反例|下面|另设",definition)
+            or not re.search(r"\\\(\s*"+re.escape(lhs[1])+r"\s*\\\)\s*(?:是|为|表示|代表)",definition)):
+        return False
+    digest = policy._reference_hash(scan,end+1,line)
+    return bool(digest and any(isinstance(ref,dict) and ref.get("line")==end+1 and ref.get("sha256")==digest
+                               for ref in issue.get("review_refs") or []))
+
+
 def plan_ranges(scan: dict, errors: list[dict], *,
                 max_lines: int = MAX_PATCH_LINES,
                 max_patches: int | None = MAX_PATCHES) -> dict:
@@ -336,6 +522,10 @@ def plan_ranges(scan: dict, errors: list[dict], *,
     units = scan["units"]
     candidates: list[dict] = []
     refused: list[dict] = []
+    conversions = {}
+    premises = {}
+    limits = {}
+    claims = {}
 
     for idx, err in enumerate(errors):
         line = _as_int(err.get("tex_line"))
@@ -358,6 +548,26 @@ def plan_ranges(scan: dict, errors: list[dict], *,
         start, end = _clamp_body(scan, start, end)
         start, end = _snap_to_units(scan, start, end)
         start, end = _clamp_body(scan, start, end)
+        if (kind == "display" and end == unit["end"] and end-start+2 <= max_lines
+                and _linked_definition(scan,err,line,end)):
+            end += 1
+        linked = _linked_conversion(scan, unit, err)
+        if linked and start <= linked[0] and linked[1] - start + 1 <= max_lines:
+            conversions[idx] = linked
+            end = max(end, linked[1])
+        premise = _linked_premise(scan, unit, err)
+        if premise and end - premise[0] + 1 <= max_lines:
+            premises[idx] = premise
+            start = min(start, premise[0])
+        if start == line == end:
+            group = _linked_limits(scan, line, err, errors, max_lines)
+            if group:
+                limits[idx] = group
+                end = group["end"]
+        claim = _joint_claim(scan, err, max_lines)
+        if claim and min(start, claim["start"]) >= scan["body_start"]:
+            claims[idx] = claim
+            start, end = min(start, claim["start"]), max(end, claim["end"])
         if end - start + 1 > max_lines:
             refused.append({"error_index": idx, "tex_line": line,
                             "reason": "所在单元超过 %d 行，局部补丁不安全" % max_lines})
@@ -411,6 +621,16 @@ def plan_ranges(scan: dict, errors: list[dict], *,
         cand = {"start": cand["start"], "end": cand["end"], "kind": cand["kind"],
                 "errors": idxs, "quote": text,
                 "error_lines": [errors[i].get("tex_line") for i in idxs]}
+        linked = sorted({conversions[i] for i in idxs if i in conversions})
+        if linked:
+            cand["conversions"] = linked
+        related = sorted({premises[i] for i in idxs if i in premises})
+        if related:
+            cand["premises"] = related
+        if any(i in limits for i in idxs):
+            cand["limit_groups"] = [limits[i] for i in idxs if i in limits]
+        if any(i in claims for i in idxs):
+            cand["joint_claims"] = [claims[i] for i in idxs if i in claims]
         out.append(cand)
 
     deferred: list[dict] = []
@@ -511,6 +731,38 @@ def _category_repair_guidance(cand: dict, errors: list[dict]) -> list[str]:
     return tips
 
 
+def _repair_context(cand):
+    instructions = [
+        f"【联动换算】L{lo}–L{hi} 是同一量的公式和紧邻换算句，须整段返回。"
+        "从修正后的结果复算后句的每个换算值（如有周期也要重算），只改后句中的数值，保留原符号、单位和时间戳。"
+        for lo, hi in cand.get("conversions", ())]
+    instructions.extend(
+        f"【条件与结论】L{lo}–L{hi} 须整段返回。先核实反例与题设，在 L{lo} 原条件句内写明必要限制。"
+        "不得另设题目、凭空限制已知条件或修改无关语句。保留时间戳和仍成立的原式。"
+        for lo, hi in cand.get("premises", ()))
+    for group in cand.get("limit_groups", ()):
+        refs = "、".join(f"L{i}" for i in group["displays"])
+        instructions.append(f"【同一极限条件】整段逐行返回，只改 L{group['start']} 的被引定义句及 {refs} "
+                            "的极限下标，其余文字、空行及公式逐字保留。下标须同步。"
+                            "核对哪些参数趋于极限，哪些须固定，有限不等于固定。常量可为零，"
+                            "可依赖未取极限的参数。只补有依据的条件，不擅自改题。")
+    for group in cand.get("joint_claims", ()):
+        for link in group["links"]:
+            pair = f"L{group['target']} 与 L{link['line']}"
+            if link["editable"]:
+                instructions.append(f"【关联错误】{pair} 被同时指出有误。核对两处的对象、前提及推导，"
+                                    f"同步修正后一处「{link['quote']}」所在的断言及直接结论。"
+                                    "逐行返回，保留时间戳和行数，未被指错的中间行不得改动。"
+                                    "不能把等式改成不等式后仍沿用等式推出的结论。")
+            else:
+                instructions.append(f"【关联复核】{pair} 的结论须同时成立，独立核对，转述不能作为改动授权。")
+    rows = cand.get("review_context") or []
+    if not rows:
+        return instructions
+    return instructions + ["【同节补充原文，只读】核对定义和各自的成立条件。不同小节、例题的局部条件不能直接套用。",
+                           "\n".join(rows)]
+
+
 def build_messages(cand: dict, errors: list[dict], *,
                    evidence: list[dict] | None = None,
                    symbol_ledger: str | None = None) -> list[dict]:
@@ -546,7 +798,8 @@ def build_messages(cand: dict, errors: list[dict], *,
         "【只读上下文】（只用于理解前提与相邻推导，禁止修改，也不要出现在 replacement 里）",
         "\n".join(ctx) if ctx else "（无）",
         "",
-        "【已确认错误】",
+        *_repair_context(cand),
+        "【已确认错误】理由中的建议答案也需独立验证。根据定义复算，核对每个量的含义、单位及适用条件。",
         "\n".join(errs) if errs else "（无）",
     ]
     cat_tips = _category_repair_guidance(cand, errors)
@@ -623,6 +876,9 @@ def rewrite_ranges(scan: dict, errors: list[dict]) -> dict:
             **_context(scan, start, end)))
         cand["errors"].append(idx)
         cand["error_lines"].append(line)
+        claim = _joint_claim(scan, err, end-start+1)
+        if claim and start <= claim["start"] and claim["end"] <= end:
+            cand.setdefault("joint_claims", []).append(claim)
     return {"candidates": list(groups.values()), "refused": refused}
 
 
@@ -820,6 +1076,85 @@ def check_digit_example(line: str) -> str:
     return line
 
 
+def _check_linked_scope(scan, cand, start, end, replacement):
+    """紧邻条件或换算与公式整体复查，禁止截断、删改锚点或改坏换算。"""
+    linked = [(lo, hi) for lo, hi in cand.get("conversions", ()) if start <= hi and end >= lo]
+    premises = [(lo, hi) for lo, hi in cand.get("premises", ()) if start <= hi and end >= lo]
+    groups = [g for g in cand.get("limit_groups", ()) if start <= g["end"] and end >= g["start"]]
+    claims = [g for g in cand.get("joint_claims", ()) if start <= g["end"] and end >= g["start"]
+              and any(link["editable"] for link in g["links"])]
+    if not linked and not premises and not groups and not claims:
+        return
+    original = "\n".join(scan["lines"][start-1:end])
+    structure = re.compile(r"\\(?:begin|end)\{[^{}]*\}|\\[\[\]]")
+    if (_ANCHORS.findall(original) != _ANCHORS.findall(replacement)
+            or structure.findall(original) != structure.findall(replacement)):
+        raise PatchError("联动修改须按原序保留时间戳、插图和公式环境边界")
+    for g in claims:
+        if start > g["start"] or end < g["end"] or len(replacement.splitlines()) != end-start+1:
+            raise PatchError("请保持行数，完整返回被同时指错的原句和关联判断")
+        updated = replacement.splitlines()
+        editable = set(range(g["unit"][0],g["unit"][1]+1))
+        for link in g["links"]:
+            if not link["editable"]:
+                continue
+            n = link["line"]
+            editable.add(n)
+            row = updated[n-start]
+            if (not _ANCHORS.sub("",row).strip().strip("{}") or policy.compact(link["quote"]) in policy.compact(row)
+                    or _ANCHORS.findall(row) != _ANCHORS.findall(scan["lines"][n-1])):
+                raise PatchError(f"L{n} 关联错误必须同步修正且保留原定位，不可删行或只修改前文")
+        for n in range(g["start"],g["end"]+1):
+            if n not in editable and n not in cand["error_lines"] and updated[n-start] != scan["lines"][n-1]:
+                raise PatchError(f"L{n} 仅供复核，请保留两处关联判断之间的原文")
+    for g in groups:
+        before = original.splitlines()
+        after = replacement.splitlines()
+        if start != g["start"] or end != g["end"] or len(after) != len(before):
+            raise PatchError("请逐行返回定义及所有关联公式，勿合并、删减或增加行")
+        head, _, tail = before[0].partition(g["quote"])
+        if (before[0] == after[0] or not after[0].startswith(head) or not after[0].endswith(tail)
+                or len(after[0]) <= len(head)+len(tail)):
+            raise PatchError("首行只可补齐被引定义句内的必要条件")
+        shared = None
+        for i in range(1, len(before)):
+            if start+i not in g["displays"]:
+                if before[i] != after[i]:
+                    raise PatchError(f"L{start+i} 未被指控，请逐字保留")
+                continue
+            old, new = _limit_parts(before[i]), _limit_parts(after[i])
+            if (not old or not new or old[::2] != new[::2] or old[1] == new[1]
+                    or shared is not None and new[1] != shared):
+                raise PatchError("只允许同步补齐极限下标，保留其余原式及结论")
+            shared = new[1]
+    for lo, hi in premises:
+        if start > lo or end < hi:
+            raise PatchError(f"必须完整返回 L{lo}–L{hi} 的条件句和显示式")
+        # 同一物理行可能含多段时间戳。前面的定义、计算等均未获修改授权。
+        prefix = scan["lines"][lo-1].rpartition(r"\tsmarkcopy{")[0]
+        if prefix and prefix + r"\tsmarkcopy{" not in replacement:
+            raise PatchError(f"请保留 L{lo} 同行中条件句之前的原文")
+    if not linked:
+        return
+    def template(line):
+        # 允许把「两秒」改成小数。时间戳由上面的逐字锚点检查保护。
+        return re.sub(r"\d+(?:\.\d+)?|(?<=每)[一二两三四五六七八九十](?=秒)", "#", line.strip())
+    updated = policy.conversion_checks(replacement)
+    sentences = [template(line) for line in replacement.splitlines()]
+    for lo, hi in linked:
+        if start > lo or end < hi:
+            raise PatchError(f"必须完整返回 L{lo}–L{hi} 的公式和紧邻换算句")
+        expected = policy.conversion_checks("\n".join(scan["lines"][lo-1:hi]))
+        if template(scan["lines"][hi-1]) not in sentences or not expected:
+            raise PatchError(f"L{hi} 只允许同步更正换算数值，请保留原句及所有单位")
+        for key in expected:
+            check = updated.get(key)
+            if not check:
+                raise PatchError(f"L{lo}–L{hi} 请保留原符号、单位及紧邻的完整换算关系")
+            if not check[0]:
+                raise PatchError(check[1] + "。请同步复算并修正换算结果")
+
+
 def validate(scan: dict, cand: dict, patch: dict) -> dict:
     """校验一条模型补丁；不合法抛 :class:`PatchError`（调用方保留原稿）。"""
     if not isinstance(patch, dict):
@@ -854,6 +1189,7 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
     if is_sub and single_line_orig:
         _check_control_chars("replacement", replacement, original, inline_only=True)
     replacement = check_digit_example(effective)
+    _check_linked_scope(scan, cand, start, end, replacement)
     if replacement.rstrip("\n") == original:
         raise PatchError("替换内容与原文完全相同，未做实质修改")
     for rep_line in replacement.split("\n"):
@@ -1036,7 +1372,7 @@ def shifted_ranges(patches: list[dict]) -> list[dict]:
 
 
 def re_review_regions(scan: dict, ranges: list[dict], *,
-                      context: int = CONTEXT_LINES) -> list[dict]:
+                      context: int = CONTEXT_LINES, linked_lines=()) -> list[dict]:
     """复查范围：改动行 **± context 行同节上下文**（含未改动的邻近文字）。
 
     边界规则与 :func:`_context` 一致：不越过导言区、不越出正文、不跨节，
@@ -1051,8 +1387,9 @@ def re_review_regions(scan: dict, ranges: list[dict], *,
     for r in ranges:
         start, end = int(r["start"]), int(r["end"])
         section = scan["section_at"](start)["line"]
-        lo = max(scan["body_start"], start - context)
-        hi = min(last, end + context)
+        radius = max(context, 20) if any(start <= n <= end for n in linked_lines) else context
+        lo = max(scan["body_start"], start - radius)
+        hi = min(last, end + radius)
         lo = max(lo, section)                 # 不跨节：本节标题之前的内容不归这段
         while lo < start and lo in headings:
             lo += 1
@@ -1108,6 +1445,22 @@ def extract_patch_targets(scan: dict, cand: dict, errors: list[dict]) -> tuple[s
 
     units = scan.get("units") or []
     cand_err_idxs = list(cand.get("errors") or [])
+    if len(cand_err_idxs)==1 and 0 <= cand_err_idxs[0] < len(errors):
+        issue = errors[cand_err_idxs[0]]
+        line = _as_int(issue.get("tex_line"))
+        unit = _unit_of(units,line) if line else None
+        if (unit and unit["start"]==cand["start"] and unit["end"]+1==cand["end"]
+                and _linked_definition(scan,issue,line,unit["end"])):
+            src = "\n".join(scan["lines"][cand["start"]-1:cand["end"]])
+            return "tier1_locked", [dict(target_id="T1", start=cand["start"], end=cand["end"],
+                    original=src, sha256=hashlib.sha256(src.encode("utf8")).hexdigest(),
+                    is_math_env=False, errors=cand_err_idxs, linked_definition=True)]
+    if cand.get("derivation_chain"):
+        # 重试时已按同一条依赖链和双路否决范围校验过，不能再缩回被指控的孤立公式。
+        src = "\n".join(scan["lines"][cand["start"]-1:cand["end"]])
+        return "tier1_locked", [dict(target_id="T1", start=cand["start"], end=cand["end"],
+                 original=src, sha256=hashlib.sha256(src.encode("utf8")).hexdigest(),
+                 is_math_env=False, errors=cand_err_idxs)]
     # plan_ranges 已锁定重复公式所在的命题与证明。再次按报错行缩窄会遗漏另一处。
     for ei in cand_err_idxs:
         if not 0 <= ei < len(errors):
@@ -1140,6 +1493,17 @@ def extract_patch_targets(scan: dict, cand: dict, errors: list[dict]) -> tuple[s
                 u_span = (int(u["start"]), int(u["end"]))
                 matched_spans.setdefault(u_span, []).append(ei)
 
+    # 分级路径按报错行重新缩窗。把紧邻条件、换算句和显示式合为一个带哈希的目标，
+    # 两行独立报错时也只替换一次，验收和局部复查均按同一完整范围执行。
+    limits = [(g["start"], g["end"]) for g in cand.get("limit_groups", ())]
+    claims = [(g["start"], g["end"]) for g in cand.get("joint_claims", ())
+              if any(link["editable"] for link in g["links"])]
+    for lo, hi in (*cand.get("conversions", ()), *cand.get("premises", ()), *limits, *claims):
+        hits = [span for span in matched_spans if lo <= span[1] and span[0] <= hi]
+        if hits:
+            key = min(lo, min(s for s, _ in hits)), max(hi, max(e for _, e in hits))
+            matched_spans[key] = [ei for span in hits for ei in matched_spans.pop(span)]
+
     # 若未命中任何离散单元，退回整块 cand 作为单一目标
     if not matched_spans:
         matched_spans[(int(cand["start"]), int(cand["end"]))] = cand_err_idxs
@@ -1162,6 +1526,8 @@ def extract_patch_targets(scan: dict, cand: dict, errors: list[dict]) -> tuple[s
 
     if len(targets) >= 2:
         return "tier3_atomic_joint", targets
+    if cand.get("conversions") or cand.get("premises") or limits or claims:
+        return "tier1_locked", targets
     if len(targets) == 1 and targets[0]["is_math_env"]:
         return "tier2_math_env", targets
     return "tier1_local_quote", targets
@@ -1194,12 +1560,24 @@ def build_tiered_messages(cand: dict, targets: list[dict], errors: list[dict], *
     mode_label = "Tier 2（完整数学环境目标替换）" if tier == "tier2_math_env" else "Tier 3（多目标原子联合修补）"
     if tier == "tier1_locked":
         mode_label = "单段定位，按原顺序逐个保留所有时间戳、插图和引用，只修正错误语句"
+    if any(t.get("linked_definition") for t in targets):
+        mode_label = ("公式及紧随其后的符号定义是同一目标，须一起返回。"
+                      "逐项检查量纲。等号左边如有改名，释义必须同步说明新符号的物理含义，"
+                      "不要留下孤立的旧符号释义。保留原时间戳。")
+    if cand.get("derivation_chain"):
+        mode_label = ("同一推导的关联复算。原顺序保留全部时间戳和环境，核验上游等式、"
+                      "换元依据和下游结论，整段返回，只修改确有推导依赖的错处。")
     parts.append("【修补模式】%s" % mode_label)
     if symbol_ledger:
         parts.append("【前文符号与定理账本（只读，用于保持记号一致）】\n%s" % symbol_ledger)
     if cand.get("context_before"):
         parts.append("【前文只读上下文（严禁抄入输出）】\n" + "\n".join(
             "L%d: %s" % (x["line"], x["text"]) for x in cand["context_before"]))
+    # 分级目标常比规划范围小。前后文以规划边界截取，二者之间的条件与推导不得丢失。
+    interior = [f"L{n}: {s}" for n,s in enumerate((cand.get("quote") or "").split("\n"),cand.get("start",1))
+                if s.strip() and not any(t["start"] <= n <= t["end"] for t in targets)]
+    if interior:
+        parts.append("【目标之间及紧邻的只读原文，不得改动或抄入目标】\n" + "\n".join(interior))
     parts.append("【待修补目标列表（由程序精确锁定并做哈希校验）】")
     for t in targets:
         parts.append(
@@ -1209,13 +1587,19 @@ def build_tiered_messages(cand: dict, targets: list[dict], errors: list[dict], *
     if cand.get("context_after"):
         parts.append("【后文只读上下文（严禁抄入输出）】\n" + "\n".join(
             "L%d: %s" % (x["line"], x["text"]) for x in cand["context_after"]))
-    parts.append("【本组共识错误与参考建议】")
+    parts.extend(_repair_context(cand))
+    parts.append("【本组共识错误与参考建议】理由中的建议答案也需独立验证。"
+                 "根据定义复算，并核对各项含义、单位和适用条件。量纲相同不能推出相等。")
     for ei in cand.get("errors") or []:
         if not (0 <= ei < len(errors)):
             continue
         e = errors[ei]
         tid = next((t["target_id"] for t in targets if ei in t["errors"]), "T1")
         line_str = "- [%s] L%s (%s): %s" % (tid, e.get("tex_line"), e.get("category"), e.get("reason") or "")
+        if e.get("quote"):
+            line_str += "\n  原稿引文：" + _ws(e["quote"])[:180]
+        if e.get("check"):
+            line_str += "\n  待独立复算：" + _ws(e["check"])[:300]
         sfix = e.get("focus_suggested_fix") or e.get("suggested_fix") or e.get("first_review_suggested_fix") or ""
         if sfix:
             line_str += "\n  参考修改方向：%s" % str(sfix)[:400]
@@ -1329,6 +1713,7 @@ def validate_targeted_patches(scan: dict, cand: dict, targets: list[dict],
                 % (t["target_id"], start, end)
             )
         replacement = check_digit_example(item["replacement"].rstrip("\n"))
+        _check_linked_scope(scan, cand, start, end, replacement)
         if replacement == cur_orig:
             raise PatchError("目标 %s 替换内容与原文完全相同，未做实质修改" % t["target_id"])
         _check_control_chars("replacement", replacement, cur_orig, inline_only=False)
@@ -1346,6 +1731,8 @@ def validate_targeted_patches(scan: dict, cand: dict, targets: list[dict],
         # 禁止把只读上下文搬进替换内容
         own = {_ws(x) for x in cur_orig.split("\n")}
         ctx = {_ws(x["text"]) for x in (cand.get("context_before") or []) + (cand.get("context_after") or [])}
+        ctx.update(_ws(s) for n,s in enumerate((cand.get("quote") or "").split("\n"),cand.get("start",1))
+                   if not any(t["start"] <= n <= t["end"] for t in targets))
         ctx = {x for x in (ctx - own) if x and not _is_trivial_ctx_line(x)}
         for rep_line in replacement.split("\n"):
             if _ws(rep_line) in ctx:

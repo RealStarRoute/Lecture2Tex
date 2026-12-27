@@ -1,10 +1,30 @@
 import unittest
+from unittest.mock import patch, Mock
+import os
 import cv2
 import numpy as np
 import mixed_capture as mc
 
 
 class TestMixedCapture(unittest.TestCase):
+    def test_parallel_reads_preserve_order_retry_and_release(self):
+        captures = [Mock() for _ in range(4)]
+        for j, cap in enumerate(captures):
+            cap.isOpened.return_value = True
+            cap.read.return_value = (j != 2, j)
+        sc = dict(gray=np.zeros((6, 1, 1)), t=np.arange(6))
+        def collect(sc, cal, read, pages, read_many):
+            yield from read_many([1, 2, 3, 4, 5])
+        with patch.dict(os.environ, BOARDSCAN_READERS="3"), \
+             patch.object(cv2, "CAP_PROP_N_THREADS", 70, create=True), \
+             patch.object(cv2, "VideoCapture", side_effect=captures), \
+             patch.object(mc, "layouts", return_value=[True]), \
+             patch.object(mc, "extra_pages", side_effect=collect):
+            self.assertEqual(list(mc.video_pages("a.mp4", sc, {}, [])), [1, 0, 3, 1, 0])
+        self.assertEqual([v.args[1] for v in captures[0].set.call_args_list], [2000, 5000])
+        for cap in captures:
+            cap.release.assert_called_once()
+
     def test_layout_and_transition(self):
         g = np.full((24,135,240),70,np.uint8)
         g[:8,:,:130]=225

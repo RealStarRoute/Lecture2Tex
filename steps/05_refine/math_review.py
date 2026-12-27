@@ -16,7 +16,7 @@ from math_views import candidates, load, mode, signature
 
 def _recognitions(work, image, primary, views, directory):
     """首轮不含语音的读取与带语音终稿分开，避免把同一候选重复计票。"""
-    stem = Path(image).stem + ".board_ocr.json"
+    stem = Path(str(image).replace("\\", "/")).stem + ".board_ocr.json"
     readings = {"ocr": primary}
     backend = None
     for name, folder in [("ocr", directory), ("blind", work / "board_ocr_pass1")]:

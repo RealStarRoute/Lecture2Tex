@@ -53,6 +53,24 @@ class CloudMergeTest(unittest.TestCase):
             lecture.assert_called_once_with({},'course','1',catalog=catalog)
             self.assertNotIn('course',cloud_sync._PREFETCH_ACTIVE)
 
+    def test_quarantined_lecture_does_not_prevent_local_generation(self):
+        from app import cloud_study, generation_lease, pku_sync
+        bad = {"lecture_key": "key", "needs_replacement": True, "sha256": "old"}
+        catalog = {"online": True, "courses": {"course": {"lectures": {"key": bad}}}}
+        view = {"videos": [{"video_id": "vid", "cloud_lecture": bad}]}
+        with (patch.object(cloud_sync.threading, "Thread") as thread,
+              patch.object(cloud_sync, "_cached_lecture_state", return_value={"up_to_date": False}),
+              patch.object(cloud_sync, "fetch_catalog", return_value=catalog),
+              patch.object(pku_sync, "build_course_view", return_value=view)):
+            cloud_sync.prefetch_course({}, catalog, "course")
+            thread.assert_not_called()
+            self.assertFalse(cloud_study._needs_download(view["videos"][0]))
+            with self.assertRaisesRegex(ValueError, "没有匹配"):
+                cloud_study.prepare({}, "course", "vid", snapshot=view)
+            with patch.object(cloud_study, "prepare") as prepare:
+                self.assertFalse(generation_lease.reuse({}, Path("."), "course", "vid"))
+                prepare.assert_not_called()
+
     def test_offline_prefetch_is_quiet(self):
         with patch.object(cloud_sync.threading,'Thread') as thread:
             cloud_sync.prefetch_course({}, {'online':False,'courses':{'c':{}}},'c')

@@ -13,6 +13,44 @@ import tex_to_pdf as T  # noqa: E402
 
 
 class ReviewLayoutTest(unittest.TestCase):
+    def test_numeric_aligned_rows(self):
+        body = r"""\begin{aligned}
+&(12),\ (30),\ (6),
+&(1),\ (4),\ (9).
+\end{aligned}"""
+        self.assertIn(r"(6),\\",T._wrap_numeric_rows(body))
+        for bad in [body.replace("(1)","x"),body.replace("(6),","(6)"),body.replace("(6),",r"(6),\\")]:
+            self.assertEqual(T._wrap_numeric_rows(bad),bad)
+
+    def test_refit_wraps_only_chain_reported_at_display_end(self):
+        body = ("\nv=\\sqrt{\\overline{x^2}}\n"
+                "=\\sqrt{\\frac{\\sum_{i=1}^n a_i x_i^2}{\\sum_i a_i}}\n"
+                "=\\sqrt{\\frac{2\\times1^2+4\\times2^2+6\\times3^2}{12}}\n"
+                "=\\sqrt{\\frac{72}{12}}\n=\\sqrt{6}\\approx 2.45\\ \\text{m/s}.\n")
+        head = "\\usepackage{amsmath,graphicx}\n\\begin{document}\n"
+        display = r"\[" + body + "\\]\n"
+        src = head + display + display
+        line = len(src.splitlines())
+        out = T._fit_review_copy(src, {line})
+        self.assertEqual(out.count(r"\begin{aligned}{}&"), 1)
+        self.assertEqual(out.count(r"\\ &\quad{}="), 2)
+        self.assertEqual(out.count("\n"), src.count("\n"))
+        self.assertIn(body, out)
+        self.assertEqual(out.count(r"\sum_{i=1}^n"), 2)
+        self.assertEqual(out.count(r"\approx 2.45\ \text{m/s}."), 2)
+        self.assertNotIn(r"\begin{aligned}", T._fit_review_copy(src, {line - 1}))
+        self.assertNotIn(r"\begin{aligned}", T._fit_review_copy(src.replace("amsmath,", ""), {line}))
+
+    def test_chain_split_preserves_tokens_and_skips_nested_relations(self):
+        body = r"f(x)=g(x=0)=\frac{\sum_{i=1}^n a_i}{n}"
+        split = T._wrap_equality_chain(body)
+        self.assertEqual(split, r"\begin{aligned}{}&f(x)=g(x=0)\\ &\quad{}=\frac{\sum_{i=1}^n a_i}{n}\end{aligned}")
+        for body in (r"u=\sum_{k=1}^n u_k", r"x=f(a=b)", r"x=\left(a=b\right)=y",
+                     r"x=\begin{matrix}a=b\end{matrix}=y", r"u=v\not=w",
+                     r"a=b\stackrel{?}=c", r"x=y==z", r"x=\{a=b\}=z", r"x=y=z("):
+            with self.subTest(body=body):
+                self.assertEqual(T._wrap_equality_chain(body), body)
+
     def test_refit_preserves_markers_and_numbered_equations(self):
         src = (r"\usepackage{graphicx}" + "\n" + r"\begin{document}" + "\n" +
                r"\[a+b+c\]" + "\n" + r"\[x\tag{1}\]" + "\n" + r"\flag{2}")
@@ -178,3 +216,16 @@ class ResolvePdfNameTest(unittest.TestCase):
     def test_explicit_pdf_name_overrides(self):
         tex = Path("/tmp/course/2026-12-09/notes.tex")
         self.assertEqual(T.resolve_pdf_name(tex, "custom_out"), "custom_out.pdf")
+
+
+class ComparisonTableTests(unittest.TestCase):
+    def test_wrapped_column_titles(self):
+        header = " & 光行差" + " & 运动光源"*6 + r"\\"
+        sub = " & 现象" + " & 与反射镜"*6 + r"\\"
+        row = "理论" + r" & \(\times\)"*7 + r"\\"
+        body = "\n".join([r"\toprule", header, sub, r"\midrule", row, row, r"\bottomrule"])
+        result = T._comparison_table(body)
+        self.assertIn("光行差现象", result)
+        self.assertEqual(result.count("运动光源与反射镜"), 6)
+        self.assertEqual(result.count(row), 2)
+        self.assertFalse(T._comparison_table(body.replace(sub, "名字"+sub)))

@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -92,7 +93,9 @@ class Mixed(unittest.TestCase):
         doc = {"image_size": [960,540], "regions": [
             {"bbox": [0,0,960,540], "latex": "\\text{旧字}\n\n\\text{紧性}"}]}
         (self.root / "board.board_ocr.json").write_text(json.dumps(doc))
-        old, term = ingest.load_inputs(self.root).boards[-1].lines
+        with patch.object(teaching.ScanClockCache, "from_workdir") as load:
+            old, term = ingest.load_inputs(self.root).boards[-1].lines
+        load.assert_not_called()
         self.assertEqual(old.teaching["writing"], "unknown")
         self.assertEqual(term.teaching["role"], "spelling")
 

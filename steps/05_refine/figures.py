@@ -101,12 +101,16 @@ def _nearest_unit(units: list[Any], t: float | None, limit: float = 30.0) -> Any
 
 def _caption(pic: dict) -> str:
     prefix = "PPT：" if pic.get("board_mode") == "ppt" else "板书："
-    if str(pic.get("caption") or "").strip():      # ④b 看图写的说明
-        return prefix + str(pic["caption"]).strip()
-    # 没有模型说明时，用锚点板书行/图类型兜底，绝不再印“板书手绘图（other）”
-    anchor = str(pic.get("anchor_text") or "").strip()
-    if anchor:
-        return prefix + anchor[:40]
+    # 兼容旧版④b：仅在同图原始回答精确复现旧截断值时续回尾部，保留另行编辑过的说明。
+    audit = pic.get("refine")
+    answer = audit.get("answer") if isinstance(audit, dict) else None
+    for field, raw_key, cutoff in (("caption", "caption", 80), ("anchor_text", "anchor", 120)):
+        text = str(pic.get(field) or "").strip()
+        if text:
+            raw = str(answer.get(raw_key) or "").strip() if isinstance(answer, dict) else ""
+            if len(raw) > cutoff and raw[:cutoff].strip() == text:
+                text = raw
+            return prefix + " ".join(text.splitlines())
     kind = str(pic.get("type") or "diagram")
     label = {"diagram": "示意图", "plot": "函数图像", "chart": "图表",
              "table": "表格", "photo": "照片"}.get(kind, "示意图")
@@ -384,23 +388,13 @@ def _pic_time(pic: dict) -> float | None:
     return None
 
 
-def _thumb(path: Path) -> np.ndarray | None:
-    im = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
-    if im is None or im.size == 0:
-        return None
-    return cv2.resize(im, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
-
-
 def _board_group(pic: dict) -> str:
     """b01e01_s02/s03/s04 是同一块物理板的不同页，归为同一组。"""
     stem = _norm_image(pic.get("source_image"))
     return re.sub(r"_s\d+(?:\.\w+)?$", "", stem)
 
 
-def _dhash(path: Path) -> int | None:
-    im = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
-    if im is None or im.size == 0:
-        return None
+def _dhash(im: np.ndarray) -> int:
     im = cv2.resize(im, (9, 8), interpolation=cv2.INTER_AREA)
     bits = im[:, 1:] > im[:, :-1]
     out = 0
@@ -418,21 +412,41 @@ def _corr64(a: np.ndarray | None, b: np.ndarray | None) -> float:
     return float(np.corrcoef(fa, fb)[0, 1])
 
 
-def _orb_desc(path: Path) -> tuple[int, np.ndarray | None]:
-    im = cv_image_io.imread(str(path), cv2.IMREAD_GRAYSCALE)
-    if im is None or im.size == 0:
-        return 0, None
+_OrbFeatures = tuple[int, np.ndarray | None, np.ndarray | None] | tuple[int, np.ndarray | None]
+
+
+def _orb_desc(im: np.ndarray, slide: bool = False) -> _OrbFeatures:
     orb = cv2.ORB_create(500)
     kps, desc = orb.detectAndCompute(im, None)
-    return len(kps or ()), desc
+    xy = np.asarray([k.pt for k in kps], np.float32) if slide and kps else None
+    return len(kps or ()), desc, xy
 
 
-def _orb_match(a: tuple[int, np.ndarray | None] | None,
-               b: tuple[int, np.ndarray | None] | None) -> tuple[int, float]:
+def _orb_match(a: _OrbFeatures | None, b: _OrbFeatures | None) -> tuple[int, float]:
     if not a or not b or a[1] is None or b[1] is None or a[0] == 0 or b[0] == 0:
         return 0, 0.0
-    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-    good = sum(1 for m in bf.match(a[1], b[1]) if m.distance < 45)
+    # 互为最近邻且距离 < 45。仅合格的正向匹配可能通过交叉检查。
+    # 反向仍在完整的 a 中查找，不能先删去那些正向未达标的描述子。
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+    forward = [m for m in bf.match(a[1], b[1]) if m.distance < 45]
+    if not forward:
+        return 0, 0.0
+    reverse = bf.match(b[1][[m.trainIdx for m in forward]], a[1])
+    pairs = [forward[m.queryIdx] for m in reverse if m.trainIdx == forward[m.queryIdx].queryIdx]
+    good = len(pairs)
+    # 课件不同例题常共用符号、箭头等局部线条。只有原判据可能判重的图才检查几何，
+    # 要求同一变换在两图的横纵方向上都有足够覆盖，不能只对齐一个标签。
+    if (good >= 25 and good >= .22 * min(a[0], b[0]) and len(a) == len(b) == 3
+            and a[2] is not None and b[2] is not None):
+        x = a[2][[m.queryIdx for m in pairs]]
+        y = b[2][[m.trainIdx for m in pairs]]
+        transform, mask = cv2.estimateAffinePartial2D(x, y, ransacReprojThreshold=4, maxIters=500)
+        if transform is None or mask is None or mask.mean() < .5:
+            return 0, 0.0
+        inliers = mask.ravel().astype(bool)
+        for subset, points in ((x, a[2]), (y, b[2])):
+            if np.any(np.ptp(subset[inliers], axis=0) < .45 * np.ptp(points, axis=0)):
+                return 0, 0.0
     return good, good / max(1, min(a[0], b[0]))
 
 
@@ -445,57 +459,62 @@ def _dedup_pictures(pics: list[dict], workdir: Path) -> tuple[list[dict], list[d
     3. 同一块物理板 64×64 灰度 MAE ≤10；
     4. dHash ≤8（视觉接近）或 dHash ≤10 + 归一化相关 ≥0.65 + 图注相似 ≥0.45；
     5. ORB 局部特征交叉匹配（免疫裁剪偏移/缩放/翻拍色差）：
-       good ≥25 且 ratio ≥0.22 且图注相似 ≥0.45，或 good ≥80 且 ratio ≥0.35。
+       good ≥25 且 ratio ≥0.22 且图注相似 ≥0.38，或 good ≥80 且 ratio ≥0.35。
+    课件额外排除同页分栏，复核前景相关性与局部特征的空间分布。
     """
     ordered = sorted(pics, key=lambda x: (_pic_time(x) is None, _pic_time(x) or 0.0))
     kept: list[dict] = []
     dropped: list[dict] = []
     hashes: dict[int, int] = {}
     thumbs: dict[int, np.ndarray] = {}
-    orbs: dict[int, tuple[int, np.ndarray | None]] = {}
+    orbs: dict[int, _OrbFeatures] = {}
     for pic in ordered:
+        slide = pic.get("board_mode") == "ppt" or pic.get("figure_mode") == "ppt-direct"
         h = None
         th = None
         ob = None
-        img = workdir / str(pic.get("image") or "")
-        if img.is_file():
-            h = _dhash(img)
-            th = _thumb(img)
-            ob = _orb_desc(img)
+        img = workdir / str(pic.get("image") or "").replace("\\", "/")
+        im = cv_image_io.imread(str(img), cv2.IMREAD_GRAYSCALE) if img.is_file() else None
+        if im is not None and im.size:
+            h = _dhash(im)
+            th = cv2.resize(im, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+            ob = _orb_desc(im, slide)
         dup = None
         for j, old in enumerate(kept):
             same_board = (_norm_image(old.get("source_image"))
                           == _norm_image(pic.get("source_image")))
+            old_th = thumbs.get(id(old))
+            if same_board:
+                a, b = old.get("bbox_native"), pic.get("bbox_native")
+                if a and b:
+                    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+                    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+                    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+                    if small > 0 and ix * iy >= .5 * small:
+                        dup = j
+                        break
+                    # 同页分栏、前后状态可能共用整套坐标轴或器件。不同区域保留供写稿选用。
+                    if slide and small > 0 and pic.get("source_image") and not np.array_equal(th, old_th):
+                        continue
             same_board_group = _board_group(old) == _board_group(pic)
             old_cap = str(old.get("caption") or "").strip()
             new_cap = str(pic.get("caption") or "").strip()
             cap_sim = (SequenceMatcher(None, old_cap, new_cap).ratio()
                        if old_cap and new_cap else 0.0)
             # 图注只能辅助判重，不能把“同名但不同内容”的曲线误删。
-            visual_match = (th is not None and thumbs.get(id(old)) is not None
-                            and float(np.abs(th - thumbs[id(old)]).mean()) <= 10.0)
+            visual_match = (th is not None and old_th is not None
+                            and float(np.abs(th - old_th).mean()) <= 10.0)
+            # 白底稀疏曲线的背景可以占绝大多数像素，低 MAE 还须有前景相关性。
+            if slide and visual_match and not np.array_equal(th, old_th) and _corr64(th, old_th) < .55:
+                visual_match = False
             if visual_match and old_cap and new_cap and (old_cap == new_cap or cap_sim >= 0.75):
                 dup = j
                 break
             if visual_match and same_board and (old_cap == new_cap or cap_sim >= 0.45):
                 dup = j
                 break
-            # 同一块板上，一个框与另一个框大幅重叠 = 同一张图的不同裁法
-            if same_board:
-                a, b = old.get("bbox_native"), pic.get("bbox_native")
-                if a and b:
-                    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
-                    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
-                    inter = ix * iy
-                    small = min((a[2] - a[0]) * (a[3] - a[1]),
-                                (b[2] - b[0]) * (b[3] - b[1]))
-                    if small > 0 and inter / small >= 0.5:
-                        dup = j
-                        break
             # 低对比度黑板上 dHash 会失真；同一块物理板用 64×64 灰度 MAE
-            if th is not None and thumbs.get(id(old)) is not None and \
-                    same_board_group and \
-                    float(np.abs(th - thumbs[id(old)]).mean()) <= 10.0:
+            if same_board_group and visual_match:
                 dup = j
                 break
             if h is not None and hashes.get(id(old)) is not None:
@@ -574,13 +593,16 @@ def attach_figures(sections: list[dict], bundle: Any, pictures_path: Path,
     scan_cache = None
     try:
         from figure_clock import ScanClockCache  # noqa: PLC0415
-        scan_cache = ScanClockCache.from_workdir(p.parent)
+        modes = {str(pic.get("board_mode") or "").lower() for pic in pics if pic.get("image")}
+        if modes:
+            mode = next(iter(modes)) if len(modes) == 1 else None
+            scan_cache = ScanClockCache.from_workdir(p.parent, mode=mode)
     except Exception:
         scan_cache = None
     asr_index = None
     try:
         units_all = list(getattr(bundle, "asr_units", []) or [])
-        if units_all:
+        if units_all and pics:
             tm = _load_text_match()
             asr_index = tm.ASRWindowIndex([
                 {"start": float(u.start), "end": float(u.end), "text": str(getattr(u, "text", "") or "")}

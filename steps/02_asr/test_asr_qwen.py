@@ -16,6 +16,26 @@ import asr_qwen  # noqa: E402
 
 
 class AsrAudioTest(unittest.TestCase):
+    def test_vad_batch_preserves_context_and_state(self):
+        class Encoder:
+            def run(self, names, feed):
+                np.testing.assert_array_equal(feed["h"], np.full_like(feed["h"], len(chunks)))
+                np.testing.assert_array_equal(feed["c"], np.full_like(feed["c"], -len(chunks)))
+                chunks.append(feed["input"].copy())
+                return feed["input"][:, -1], feed["h"] + 1, feed["c"] - 1
+
+        model = object.__new__(asr_audio.SileroVADModel)
+        model.session = Encoder()
+        chunks = []
+        frames = np.arange(20001 * 8, dtype=np.float32).reshape(-1, 8)
+        result = model(frames.ravel(), num_samples=8, context_size_samples=2)
+        self.assertEqual([len(c) for c in chunks], [10000, 10000, 1])
+        prefixes = np.roll(frames[:, -2:], 1, axis=0)
+        prefixes[0] = 0
+        np.testing.assert_array_equal(np.concatenate(chunks), np.column_stack((prefixes,frames)))
+        np.testing.assert_array_equal(result, frames[:, -1])
+
+
     def test_silero_vad_asset_exists(self):
         self.assertTrue(asr_audio.SILERO_VAD_PATH.is_file())
         self.assertGreater(asr_audio.SILERO_VAD_PATH.stat().st_size, 500_000)
@@ -130,8 +150,110 @@ class AsrQwenHelpersTest(unittest.TestCase):
         self.assertEqual([s.text for s in tr.segments], ["长句。", "短句。"])
         self.assertLess(tr.segments[0].start, tr.segments[1].start)
 
+    def test_audio_preparation_waits_for_board_gpu_release(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import os
+        with TemporaryDirectory() as folder, patch.dict(os.environ, JIXUE_ASR_OCR_BARRIER=folder):
+            pending = Path(folder, "capture_pending")
+            pending.touch()
+            with patch.object(asr_qwen.time, "sleep", side_effect=lambda _: pending.unlink()) as sleep:
+                asr_qwen._wait_for_capture()
+            sleep.assert_called_once()
+            pending.touch()
+            Path(folder, "failed").touch()
+            with self.assertRaises(RuntimeError):
+                asr_qwen._wait_for_capture()
+
+    def test_preload_requires_current_ocr_and_rejects_old_copy(self):
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import os
+        with TemporaryDirectory() as folder, patch.dict(os.environ, JIXUE_ASR_OCR_BARRIER=folder):
+            root = Path(folder)
+            data = root / "first.json"
+            args = SimpleNamespace(ocr=str(data), ocr_scope="local", hotwords_file=None, hotwords=None,
+                                   no_terms_with_ocr=True, no_lecture_terms=True, context="")
+            data.write_text('{"lines":[]}', encoding="utf8")
+            (root/"failed").touch()
+            with self.assertRaises(RuntimeError):
+                asr_qwen._prepare_context(args)
+            (root/"failed").unlink()
+            data.write_text('{"lines":[{"image":"a","t_done":5,"text":"德拜模型"}]}', encoding="utf8")
+            (root/"ready").touch()
+            callback, info = asr_qwen._prepare_context(args)
+            self.assertEqual(info["ocr_context"], "local")
+            self.assertIn("德拜模型", callback(asr_qwen.Chunk(0, 3)))
+            data.unlink()
+            with self.assertRaises(RuntimeError):
+                asr_qwen._prepare_context(args)
+
+    def test_batch_oom_only_retries_unfinished_chunks_and_keeps_order(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        chunks = [asr_qwen.Chunk(i * 3, i * 3 + 2) for i in range(6)]
+        audio = np.zeros(19 * 16000, dtype=np.float32)
+        engine = asr_qwen.QwenASR(aligner=None, batch_size=2)
+        engine._model = Mock(forced_aligner=None)
+        calls = []
+        def fake(audio, context, language):
+            calls.append(context)
+            if len(calls) == 2:
+                raise RuntimeError("CUDA out of memory.")
+            return [SimpleNamespace(text="测试"+word+"。", language="Chinese") for word in context]
+        engine._model.transcribe.side_effect = fake
+        with patch.object(asr_qwen,"_decode_audio",return_value=audio), \
+             patch.object(asr_qwen,"_speech_spans",return_value=[]), \
+             patch.object(asr_qwen,"speech_chunks",return_value=chunks), \
+             patch.object(asr_qwen,"_release_cuda_memory"):
+            tr = engine.transcribe("dummy", normalize=False,
+                                   prepare_context=lambda: lambda c: str(c.start))
+        self.assertEqual(calls, [["0","3"],["6","9"],["6"],["9"],["12"],["15"]])
+        self.assertEqual(len(tr.segments), 6)
+
+    def test_partial_batch_and_alignment_oom_preserve_every_chunk(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        engine = asr_qwen.QwenASR(batch_size=2)
+        engine._model = Mock()
+        chunks = [asr_qwen.Chunk(i*3,i*3+2) for i in range(4)]
+        def transcribe(audio, context, language):
+            return [SimpleNamespace(text=f"句子{context[-1]}。", language="Chinese")]
+        engine._model.transcribe.side_effect = transcribe
+        align = engine._model.forced_aligner.align
+        align.side_effect = [RuntimeError("CUDA out of memory.")] + [[] for _ in range(6)]
+        with (patch.object(asr_qwen, "_decode_audio", return_value=np.zeros(13*16000, dtype=np.float32)),
+              patch.object(asr_qwen, "_speech_spans", return_value=[]),
+              patch.object(asr_qwen, "speech_chunks", return_value=chunks),
+              patch.object(asr_qwen, "_release_cuda_memory") as release,
+              patch.dict(asr_qwen.os.environ, ASR_ALIGN_BATCH="4", ASR_BATCH_STRICT="0")):
+            tr = engine.transcribe("dummy", normalize=False, context=lambda c: str(c.start))
+        release.assert_called_once()
+        self.assertEqual([len(c.kwargs["audio"]) for c in align.call_args_list], [4, 2, 1, 1, 2, 1, 1])
+        self.assertEqual([(s.start,s.end,s.text) for s in tr.segments],
+                         [(c.start,c.end,f"句子{c.start}。") for c in chunks])
+
+    def test_focused_context_prioritizes_current_and_preserves_long_pages(self):
+        old = asr_qwen.BoardText(0, 50, "过往课件" * 90)
+        now = asr_qwen.BoardText(302, 350, "等容热容量")
+        future = asr_qwen.BoardText(352, 366, "定压热容")
+        boards = [old, now, now, future]
+        self.assertEqual(asr_qwen.local_ocr_text(boards, 320, 340, focused=True), "等容热容量；定压热容")
+        self.assertTrue(asr_qwen.local_ocr_text(boards, 10, 20, focused=True).startswith(old.text))
+        self.assertIn(old.text, asr_qwen.local_ocr_text(boards, 320, 340))
+        self.assertEqual(asr_qwen.local_ocr_text([], 1, 2, focused=True), "")
+
+    def test_memory_before_loading_preserves_headroom(self):
+        for gib, limit in [(4.8, 4), (6.0, 8), (6.4, 12), (6.8, 16), (8, 16)]:
+            self.assertEqual(asr_qwen._available_batch_size(16, int(gib*2**30)), limit)
+            self.assertEqual(asr_qwen._available_batch_size(3, int(gib*2**30)), 3)
+
     def test_effective_batch_size_caps_on_8gb_gpu_only(self):
-        # 8–10 GiB 卡：长上下文或超长块降为 8，短上下文/短块可跑 16
+        # 8–10 GiB 卡：单项中长降至 12，长提示或两项均高降至 8。
+        self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, max_dur=28, max_ctx_chars=280), 12)
+        self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, max_dur=21, max_ctx_chars=400), 12)
+        self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, max_dur=28, max_ctx_chars=400), 8)
         self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, max_dur=28.0, max_ctx_chars=800), 8)
         self.assertEqual(asr_qwen._effective_batch_size(16, 10.0, max_dur=10.0, max_ctx_chars=500), 8)
         self.assertEqual(asr_qwen._effective_batch_size(16, 7.93, max_dur=15.0, max_ctx_chars=120), 16)

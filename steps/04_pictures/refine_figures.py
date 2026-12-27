@@ -165,23 +165,13 @@ REFINE_PROMPT = """第一张图是一整块黑板，红框标出了程序找到�
 {tikz_rule}
 只输出 JSON，不要解释。"""
 
-PPT_REFINE_PROMPT = """第一张图是一页 PPT/投影画面，红框标出了程序找到的一个「图」候选。
-第二张图是这个候选放大后的样子。
-
-这页 PPT 的文字（OCR，可能有错）：
+# 课件来源由本地分支固定为 ppt，无需模型再分类。保留图注、锚点和否决标准。
+PPT_REFINE_PROMPT = """图一是 PPT 红框定位，图二是特写。仅输出 JSON。
+"is_figure"：红框里是否为值得进讲义的图（坐标、曲线、几何、示意、流程图、图表等）。纯文字、表格、目录、二维码、界面截图、空白为 false。
+"caption"：仅描述图二可见内容。图一和 OCR 仅供定位，框外的公式、相邻子图、口头结论不得写进图注。待求量不等于图中已有标记，勿把指示光点当作固定标注。看清坐标轴、曲线再描述。箭头起止或两端主体不全、子图被切断或混入其他分组时只写主题，不推断方向或数量。中文一句≤30字，数学用 $...$。
+"anchor"：从以下 OCR 原样摘录所属标题或对应条目（10~40字），找不到填 ""。OCR 可能有错：
 {ocr}
-
-请判断并输出 JSON：
-1. "is_figure"：红框里是不是**值得进讲义的图**（坐标图、曲线、几何图、示意图、流程图、图表等）。
-   纯文字、表格、目录、二维码、界面截图、整页空白 → false。
-2. "caption"：一句中文说明图上画了什么（≤30 字）。只写看得见的内容，不推断、不评价。
-   数学记号用 $...$。不要说“板书手绘图”。
-3. "anchor"：从上面的 PPT 文字里**原样抄一段**（10~40 字），是这幅图所属的标题/那一条；
-   找不到就填 ""。
-4. "figure_source"：判断红框里图形的主体来源，填 "ppt" 或 "hand_drawn"：
-   - 主体是电子图/PPT插图/印刷图/照片（即使老师在上面圈画了几笔手写注释）→ "ppt"；
-   - 主体是老师在空白白板/平板上纯手绘的草图 → "hand_drawn"。
-只输出 JSON，不要解释。"""
+"""
 
 TIKZ_RULE = """4. "tikz"：用 TikZ 把这幅图**照原样**重画：`\\begin{tikzpicture}...\\end{tikzpicture}`，
    宽不超过 6cm。只画图上真有的东西（曲线形状、虚线、端点开闭、刻度与标签位置都照着画），
@@ -287,14 +277,26 @@ def grow_box(board: np.ndarray, box, pad: float = CROP_PAD) -> list[int]:
 
 
 def board_ocr_lines(v: Path, source_image: str) -> list[str]:
-    """该板的终稿 OCR 行（board_ocr/<stem>.board_ocr.json），去掉文档壳与 \\text{}。"""
-    stem = Path(str(source_image)).stem
-    p = v / "board_ocr" / (stem + ".board_ocr.json")
-    if not p.is_file():
-        return []
+    """并行精修时终稿可能还未写完。此时使用同一板图的首轮，忽略上次采集的旧记录。"""
+    board = v / source_image
+    name = board.stem + ".board_ocr.json"
+    first, final = v / "board_ocr_pass1" / name, v / "board_ocr" / name
     try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        minimum = board.stat().st_mtime_ns if board.is_file() else 0
+        if first.is_file():
+            minimum = max(minimum, first.stat().st_mtime_ns)
+    except OSError:
+        return []
+    for p in (final, first):
+        try:
+            if p.stat().st_mtime_ns < minimum:
+                continue
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and isinstance(doc.get("regions"), list):
+                break
+        except (OSError, ValueError):
+            continue
+    else:
         return []
     out = []
     for r in doc.get("regions") or []:
@@ -431,12 +433,32 @@ def cached_redraw(path, compute):
         return None, result
 
 
+def _slide_locator(board, ctx, box, ratio):
+    """识别到编辑器时只裁定位图的界面外框，保留完整幻灯片与红框的原有像素。"""
+    try:
+        from board_ocr import slide_view
+    except ImportError:  # 兼容未带编辑窗口检测的独立精修环境。
+        return ctx
+
+    slide = slide_view(board)
+    if slide is board or slide.strides != board.strides or not np.shares_memory(slide, board):
+        return ctx
+    # slide_view 返回原矩阵的切片。用行、列步长还原其左上角，避免在定位图重复检测。
+    top, offset = divmod(slide.ctypes.data - board.ctypes.data, board.strides[0])
+    left = offset // board.strides[1]
+    right, bottom = left + slide.shape[1], top + slide.shape[0]
+    if box[0] < left or box[1] < top or box[2] > right or box[3] > bottom:
+        return ctx
+    return ctx[max(0, round(top*ratio)-2):round(bottom*ratio)+2,
+               max(0, round(left*ratio)-2):round(right*ratio)+2]
+
+
 def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                max_tokens: int, tikz_k: int = 2, tikz_rounds: int = 2,
                tikz_mode: str = "critic", image_redraw: bool = False,
                redraw_mode: str = "hybrid", img_client=None,
                fallback_img_client=None, critic_vlm_client=None,
-               image_rounds: int = 2) -> dict:
+               image_rounds: int = 2, other_boxes=()) -> dict:
     """精修一张图，返回要并进 pic 的字段（失败的部分不出现）。"""
     board = cv_image_io.imread(str(v / pic["source_image"]))
     if board is None:
@@ -446,8 +468,6 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     audit: dict = {}
     out: dict = {}
 
-    ctx = board.copy()
-    cv2.rectangle(ctx, (ob[0], ob[1]), (ob[2] - 1, ob[3] - 1), (0, 0, 255), 2)
     is_ppt = pic.get("board_mode") == "ppt"
     hd_slide = is_ppt and os.getenv("L2T_GPU_ECONOMY") == "1" and min(W,H) >= 1000
     if hd_slide:
@@ -456,18 +476,25 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
         ctx = cv2.resize(board, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_AREA)
         x1, y1, x2, y2 = [round(c*ratio) for c in ob]
         cv2.rectangle(ctx, (x1, y1), (x2-1, y2-1), (0, 0, 255), 2)
+        ctx = _slide_locator(board, ctx, ob, ratio)
     else:
+        ctx = board.copy()
+        cv2.rectangle(ctx, (ob[0], ob[1]), (ob[2] - 1, ob[3] - 1), (0, 0, 255), 2)
         ctx = cv2.resize(ctx, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    pb = pad_box(ob, W, H)
+    # PPT 定位图已包含整页。特写严格使用实际插图范围，避免图注引用邻图或框外公式。
+    pb = ob if is_ppt else pad_box(ob, W, H)
     crop = board[pb[1]:pb[3], pb[0]:pb[2]]
     # 保留框选的全图与局部特写；课件大图不重复插值到超出原始整页。
-    scale = min(CROP_UPSCALE, max(1., 1600/max(crop.shape[:2]))) if hd_slide else CROP_UPSCALE
+    # 位图课件保留原始分辨率，小图仍放大，避免把整张大图插值到超过常规放映页。
+    scale = min(CROP_UPSCALE, max(1., 1120/max(crop.shape[:2]))) if hd_slide else CROP_UPSCALE
     if scale > 1:
         crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     ocr = board_ocr_lines(v, pic["source_image"])
     # TikZ 重绘已拆为独立 Critic 闭环（tikz_critic.py），避免与 is_figure/caption/anchor 争抢注意力
+    # 只在查找锚点的提示里消除完全相同的重复行，保留首现顺序和所有原文。下游仍用完整 OCR。
+    anchor_lines = dict.fromkeys(ocr[:60]) if is_ppt else ocr[:60]
     prompt = (PPT_REFINE_PROMPT if is_ppt else REFINE_PROMPT).format(
-        ocr="\n".join(ocr[:60]) or "（无）",
+        ocr="\n".join(anchor_lines) or "（无）",
         tikz_rule="")
     prompt += '\n若 is_figure 为 false，仅返回 {"is_figure":false}。数学公式中的反斜杠请按 JSON 规则双写。'
     box = grow_box(board, ob)
@@ -496,14 +523,17 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
             if again and again.get("is_figure") is False:
                 out["figure"] = False
                 audit["rejected"] = "两次都判为非图（遮挡/空板/纯文字）"
-            elif again:
+            elif again and again.get("is_figure") is True:
+                audit["initial_answer"] = audit["answer"]
                 ans = again
+                audit["answer"] = {k: ans.get(k) for k in ("is_figure", "caption", "anchor")}
         cap = str(ans.get("caption") or "").strip()
         if cap:
-            out["caption"] = cap[:80]
+            # 字数要求约束的是说明文字。按 TeX 源码长度截断会切掉单位、花括号或结束定界符。
+            out["caption"] = cap
         anc = str(ans.get("anchor") or "").strip()
         if anc:
-            out["anchor_text"] = anc[:120]
+            out["anchor_text"] = anc
 
     # 根据视觉判别结果确定 figure_source（不再盲信上游 board_mode）
     ans_src = str((ans or {}).get("figure_source") or "").strip().lower()
@@ -536,6 +566,26 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                 audit["tikz"] = "PPT 擦除 %d 处多余文字（%s）" % (len(clean_res.regions), clean_res.method)
             else:
                 audit["tikz"] = "PPT 原图保留（无多余文字）"
+        if (is_ppt and pic.get("source") == "trained-diagram" and not out.get("image_clean")
+                and (ans or {}).get("is_figure") is True):
+            # 保留原始检测框、裁片和证据链。只把原页上的完整取景作为优先插图。
+            from ppt_edge_clean import context_caption, context_crop, ppt_context_box, question_context
+            question = question_context(board, ob, out.get("caption"), out.get("anchor_text"), ocr, other_boxes)
+            clipped = []
+            rect = question[0] if question else ppt_context_box(board, ob, out.get("caption"), ocr, other_boxes,
+                                                                clipped=clipped)
+            if rect:
+                if not question:
+                    out["caption"] = context_caption(out["caption"], ocr, ob, rect)
+                rel = f"pictures/{stem}_context.png"
+                try:
+                    if cv_image_io.imwrite(str(v / rel), context_crop(board,rect,clipped)):
+                        out.update(image_clean=rel, bbox_refined=rect)
+                        if question:
+                            out["caption"] = question[1]
+                        audit["ppt_context"] = rect
+                except (OSError, cv2.error):
+                    audit["ppt_context_error"] = "补全图保存失败，沿用原始裁片"
         out["refine"] = audit
         return out
 
@@ -764,9 +814,14 @@ def main(argv=None) -> int:
     if skipped_dup_redraw > 0:
         print("④b 重绘前同板去重：跳过 %d 张重复手绘图（避免重复调生图 API）" % skipped_dup_redraw)
 
+    by_source = {}
+    for pic in pics:
+        by_source.setdefault(pic["source_image"], []).append(pic)
+
     def _one(idx_pic):
         idx, pic = idx_pic
         allow_redraw = idx in redraw_targets
+        others = [p["bbox_native"] for p in by_source[pic["source_image"]] if p is not pic]
         try:
             return pic, refine_one(
                 client, v, pic, tikz=(args.tikz and allow_redraw), tectonic=tectonic,
@@ -776,6 +831,7 @@ def main(argv=None) -> int:
                 redraw_mode=args.redraw_mode,
                 img_client=img_client, fallback_img_client=fallback_img_client,
                 critic_vlm_client=critic_vlm_client, image_rounds=args.image_rounds,
+                other_boxes=others,
             )
         except Exception as exc:                        # noqa: BLE001
             return pic, {"refine": {"error": "精修异常：%s" % exc}}

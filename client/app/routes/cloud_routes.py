@@ -183,20 +183,61 @@ def _receive_tex(handler, cfg, cid):
     return handler._json({"ok": True, "skipped_existing": False})
 
 
+def _pdf_range(value: str, size: int) -> tuple[int, int] | None:
+    """和 Hub 一样只支持单段字节范围，返回首尾下标（含）。"""
+    match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", value.strip(), re.I)
+    if not match or not size:
+        return None
+    first, last = match.groups()
+    if not first:
+        suffix = int(last or "0")
+        return (max(0, size - suffix), size - 1) if suffix else None
+    start = int(first)
+    end = min(int(last), size - 1) if last else size - 1
+    return (start, end) if start <= end else None
+
+
 def _serve_pdf_file(handler, pdf_path: Path, download_name: str = "course.pdf") -> None:
     if not pdf_path.is_file():
         handler._json({"error": "PDF 文件不存在"}, 404)
         return
     data = pdf_path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    etag = f'"{digest}"'
+    if handler.headers.get("If-None-Match") == etag:
+        handler.send_response(304)
+        handler.send_header("ETag", etag)
+        handler.end_headers()
+        return
+    size = len(data)
+    start, end = 0, size - 1
+    requested = handler.headers.get("Range")
+    validator = (handler.headers.get("If-Range") or "").strip()
+    # 续传必须来自同一版本。版本变化时返回整份，客户端会丢弃旧的部分文件。
+    partial = bool(requested) and validator in ("", etag, digest)
+    if partial:
+        bounds = _pdf_range(requested, size)
+        if bounds is None:
+            handler.send_response(416)
+            handler.send_header("Content-Range", f"bytes */{size}")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        start, end = bounds
     quoted = urllib.parse.quote(download_name)
-    handler.send_response(200)
+    handler.send_response(206 if partial else 200)
     handler.send_header("Content-Type", "application/pdf")
-    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("ETag", etag)
+    handler.send_header("X-Content-SHA256", digest)
+    if partial:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+    handler.send_header("Content-Length", str(end - start + 1))
     handler.send_header("Cache-Control", "no-cache")
     handler.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quoted}")
     handler.end_headers()
     if handler.command != "HEAD":
-        handler.wfile.write(data)
+        handler.wfile.write(memoryview(data)[start:end + 1])
 
 
 def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,

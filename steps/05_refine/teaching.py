@@ -96,7 +96,8 @@ def annotate(workdir, boards, raw, units):
         isinstance(r, dict) and r.get("cause") == "mixed_delta" for r in raw)
     if not mixed:
         return
-    cache = ScanClockCache.from_workdir(Path(workdir))
+    cache = None
+    scan_checked = False
     meta = {r.get("image"): r for r in raw if isinstance(r, dict)}
     for board in boards:
         if board.mode not in ("ppt", "classroom"):
@@ -123,7 +124,11 @@ def annotate(workdir, boards, raw, units):
                             visible_at=picked, change_window=row.get("change_window"))
                 if row.get("inset_motion"):
                     info["inset_motion"] = row["inset_motion"]
-            elif boxes[tuple(line.bbox or ())] == 1:
+            elif line.bbox and row.get("rect") and boxes[tuple(line.bbox)] == 1:
+                # 只有可单独定位的板书行需要观察笔画。纯课件和整板共享框不解压扫描矩阵。
+                if not scan_checked:
+                    cache = ScanClockCache.from_workdir(Path(workdir), mode="classroom")
+                    scan_checked = True
                 info.update(observe(cache, row.get("rect"), line.bbox, interval))
             role(line, units, interval, info)
             if info.get("evidence") == "mixed_delta":

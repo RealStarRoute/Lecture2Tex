@@ -25,6 +25,10 @@ steps/05_refine/prompts/align.md
 steps/05_refine/prompts/fuse.md
 steps/06_dsh_writer/AGENTS.md
 steps/06_dsh_writer/dsh_patch.yml
+steps/06_dsh_writer/keypoints.py
+steps/06_dsh_writer/slide_context.py
+steps/06_dsh_writer/energy_signs.py
+steps/06_dsh_writer/transport_consistency.py
 steps/06_json_to_tex/prompts/README.md
 steps/06_json_to_tex/prompts/notes.zh.txt
 steps/07_tex_to_pdf/warm_cache.tex

@@ -23,6 +23,121 @@ from app.routes import model_gateway
 
 
 class SharedBudgetTest(unittest.TestCase):
+    def test_glm54_hold_meter_failure_and_receipt(self):
+        from contextlib import closing
+        from types import SimpleNamespace
+        import sqlite3
+        from app import pipeline, usage
+
+        model = "z-ai/glm-5.4"
+        responses = []
+        handler = SimpleNamespace(headers={"Content-Length": "128"}, gateway_subject="test",
+            _body=lambda: dict(messages=[dict(role="user", content="mock")], purpose="content_review"),
+            _json=lambda data, code=200: responses.append((code, data)))
+        counts = dict(input_tokens=1000, output_tokens=100, input_tokens_details={"cached_tokens": 400})
+        replies = [
+            dict(choices=[dict(message=dict(content="ok"))], usage=counts),
+            dict(error="bad reply", usage=dict(counts, cost_cny=.0031)),
+            dict(choices=[dict(message=dict(content="ok"))], usage={}),
+        ]
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, L2T_MODEL_BASE_URL="https://mock.invalid/v1",
+                         L2T_MODEL_KEY="test-only", L2T_JUDGE_MODEL=model,
+                         L2T_MODEL_DAILY_CNY="8", L2T_MODEL_DAILY_REQUESTS="100"),
+              patch.object(config, "db_dir", return_value=Path(tmp)),
+              patch.object(usage, "db_path", return_value=Path(tmp) / "usage.sqlite3"),
+              patch.object(security, "consume", return_value=True),
+              patch.object(model_gateway, "upstream_open",
+                           side_effect=[io.BytesIO(json.dumps(r).encode()) for r in replies]) as upstream):
+            model_gateway.complete(handler)
+            self.assertEqual(responses.pop()[0], 429)
+            upstream.assert_not_called()
+            os.environ["L2T_MODEL_DAILY_CNY"] = "20"
+            for _ in replies:
+                model_gateway.complete(handler)
+            self.assertEqual([code for code, _ in responses], [200, 502, 200])
+            self.assertEqual(responses[0][1]["usage"]["estimated_cost_cny"], .0084)
+            self.assertNotIn("estimated_cost_cny", responses[1][1]["usage"])
+            self.assertNotIn("estimated_cost_cny", responses[2][1]["usage"])
+            with closing(sqlite3.connect(Path(tmp) / "model_budget.sqlite3")) as db:
+                totals = db.execute("SELECT sum(spent),sum(held),sum(settled) FROM model_spend").fetchone()
+                self.assertEqual(totals, (8400 + 3100 + 8 * (1 << 20) + 28 * 8192, 0, 3))
+            log = Path(tmp) / "usage.jsonl"
+            log.write_text("".join(json.dumps(dict(model=data["model"], stage="review", usage=data["usage"],
+                status="ok" if code == 200 else "error"))+"\n" for code, data in responses), "utf8")
+            rows = []
+            pipeline._drain_usage_log(log, rows=rows)
+            self.assertEqual([item["price_source"] for item in rows], ["gateway_estimate", "api", "unknown"])
+            doc = pipeline._usage_receipt(Path(tmp), "job", rows)
+            self.assertEqual((doc["estimated_cny"], doc["cached_tokens"], doc["calls"], doc["unpriced"]),
+                             (.0115, 800, 3, 1))
+
+    def test_failed_response_retains_only_usage_and_rounds_budget_once(self):
+        import sqlite3
+        from urllib.error import HTTPError
+        from types import SimpleNamespace
+        from contextlib import closing
+        responses = []
+        handler = SimpleNamespace(headers={"Content-Length":"256"}, gateway_subject="qa",
+                                  _body=lambda: {"messages":[{"role":"user","content":"sample"}]},
+                                  _json=lambda data,code=200: responses.append((code,data)))
+        def malformed(cost):
+            return io.BytesIO(json.dumps({"error":"private provider detail", "model":"untrusted",
+                        "usage":{"cost_cny":cost,"input_tokens":200,"output_tokens":30,
+                                 "input_tokens_details":{"cached_tokens":120},"secret":"unsafe"}}).encode())
+        replies = [malformed(.001975), HTTPError("https://upstream.invalid",503,"private",{},malformed(.002014)),
+                   malformed(.0000001), io.BytesIO(b"provider unavailable")]
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, L2T_MODEL_BASE_URL="https://upstream.invalid/v1",
+                         L2T_MODEL_KEY="test-only", L2T_TEXT_MODEL="qwen/qwen3.5-plus",
+                         L2T_MODEL_DAILY_CNY="20", L2T_MODEL_DAILY_REQUESTS="100"),
+              patch.object(config,"db_dir",return_value=Path(tmp)),
+              patch.object(security,"consume",return_value=True),
+              patch.object(model_gateway,"upstream_open",side_effect=replies)):
+            for _ in replies:
+                model_gateway.complete(handler)
+            for (code, item), cost in zip(responses[:3], (.001975,.002014,.0000001)):
+                self.assertEqual(code,502)
+                self.assertEqual(item["model"], "qwen/qwen3.5-plus")
+                self.assertEqual(item["usage"], dict(prompt_tokens=200, completion_tokens=30,
+                    total_tokens=230, prompt_cache_hit_tokens=120, cost_cny=cost))
+                self.assertNotIn("private", str(item))
+            self.assertEqual(responses[3], (502,{"error":"团队模型暂时无法响应"}))
+            with closing(sqlite3.connect(Path(tmp)/"model_budget.sqlite3")) as db:
+                totals = db.execute("SELECT sum(spent),sum(held),sum(settled) FROM model_spend").fetchone()
+                self.assertEqual(totals, (1975 + 2014 + 1 + 4 * (1 << 20) + 24 * 8192, 0, 4))
+
+    def test_alternate_usage_fields_settle_once_and_preserve_missing_usage_hold(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from contextlib import closing
+        responses = []
+        handler = SimpleNamespace(headers={"Content-Length": "256"}, gateway_subject="qa",
+                                  _body=lambda: {"messages": [{"role": "user", "content": "test"}]},
+                                  _json=lambda data, code=200: responses.append(data))
+        alt = dict(input_tokens=1000, output_tokens=500, input_tokens_details={"cached_tokens": 100})
+        replies = [alt, dict(alt, prompt_tokens=0, completion_tokens=1, cost_cny=.002345), {}]
+        def provider(*args, **kwargs):
+            result = {"choices": [{"message": {"content": "ok"}}], "usage": replies.pop(0)}
+            return io.BytesIO(json.dumps(result).encode())
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, L2T_MODEL_BASE_URL="https://provider.invalid/v1",
+                         L2T_MODEL_KEY="test-only-key", L2T_TEXT_MODEL="qwen/qwen3.5-plus",
+                         L2T_MODEL_DAILY_CNY="20", L2T_MODEL_DAILY_REQUESTS="100"),
+              patch.object(config, "db_dir", return_value=Path(tmp)),
+              patch.object(security, "consume", return_value=True),
+              patch.object(model_gateway, "upstream_open", side_effect=provider)):
+            for _ in range(3):
+                model_gateway.complete(handler)
+            self.assertEqual(responses[0]["usage"], dict(prompt_tokens=1000, completion_tokens=500, total_tokens=1500,
+                                                   prompt_cache_hit_tokens=100, estimated_cost_cny=.003136))
+            self.assertEqual(responses[1]["usage"], dict(prompt_tokens=0, completion_tokens=1, total_tokens=1,
+                                                   prompt_cache_hit_tokens=0, cost_cny=.002345))
+            self.assertNotIn("estimated_cost_cny", responses[2]["usage"])
+            with closing(sqlite3.connect(Path(tmp)/"model_budget.sqlite3")) as db:
+                spent, held, settled = db.execute("SELECT sum(spent),sum(held),sum(settled) FROM model_spend").fetchone()
+                self.assertEqual((spent, held, settled), (3136 + 2345 + 4 * (1 << 20) + 24 * 8192, 0, 3))
+
     def test_server_test_device_grant_is_scoped_and_expires(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
                 "L2T_MODEL_TEST_POLICY": str(Path(tmp)/"policy.json")}):
@@ -269,6 +384,16 @@ class GatewaySecurityTest(unittest.TestCase):
                 self.assertTrue(reused)
             self.assertEqual([c.args[-1] for c in request.call_args_list], ["acquire","acquire","release"])
 
+    def test_lease_rejects_missing_or_invalid_size(self):
+        from app import generation_lease
+        from unittest.mock import Mock
+        for bad in ({}, {"Content-Length": "1025"}, {"Content-Length": "9" * 5000}):
+            handler = Mock(headers=bad)
+            generation_lease.handle(handler)
+            self.assertTrue(handler.close_connection)
+            handler._body.assert_not_called()
+            self.assertEqual(handler._json.call_args.args[1], 413)
+
     def test_lease_endpoint(self):
         path = "/api/model/v1/lecture-lease"
         body = dict(key="a"*64, owner="b"*32, action="acquire")
@@ -307,6 +432,81 @@ class GatewaySecurityTest(unittest.TestCase):
             body["purpose"] = "content_review"
             self.assertEqual(model_gateway.select_model(body, False), "judge")
             self.assertEqual(model_gateway.select_model(body, True), "vision")
+
+    def test_first_pass_requires_server_opt_in_image_and_purpose(self):
+        flash = "qwen/qwen3.7-flash"
+        legacy = {"model": flash, "messages": [{"role": "user", "content": "首轮"}]}
+        first = dict(legacy, purpose="board_ocr_pass1")
+        for option in ("", "not-allowed", "qwen3.7-flash", flash):
+            with patch.dict(os.environ, L2T_OCR_PASS1_MODEL=option):
+                self.assertEqual(model_gateway.select_model(legacy, True), "vision")
+                self.assertEqual(model_gateway.select_model(first, False), "allowed")
+                self.assertEqual(model_gateway.select_model(first, True),
+                                 flash if option == flash else "vision")
+                self.assertEqual(model_gateway.select_model(dict(legacy, purpose="board_ocr"), True), "vision")
+        with patch.dict(os.environ, L2T_OCR_PASS1_MODEL=flash, L2T_VISION_MODEL=""):
+            self.assertEqual(model_gateway.select_model(first, True), "")
+
+    def test_first_pass_and_final_through_gateway_and_usage_ledger(self):
+        import importlib.util
+        import sqlite3
+        from app import pipeline
+        if not importlib.util.find_spec("cv2") or not importlib.util.find_spec("numpy"):
+            self.skipTest("运行完整 OCR 入口需要 OpenCV 和 NumPy")
+        with patch.object(sys, "path", [str(Path(server.__file__).parents[1] / "steps/03_ocr"), *sys.path]):
+            import api_base
+            import board_ocr
+
+        base = "https://students.example"
+        flash, plus = "qwen/qwen3.7-flash", "qwen/qwen3.5-plus"
+        cfg = dict(api_base.DEFAULTS, base_url=base + "/api/model/v1", model="lecture",
+                   api_key="no-key", max_retries=0)
+        log = self.root / "usage.jsonl"
+        img = self.root / "mock.png"
+        board_ocr.cv_image_io.imwrite(str(img), board_ocr.np.zeros((100, 200, 3), dtype="uint8"))
+        sent, selected = [], []
+
+        def transport(req, timeout):
+            body = json.loads(req.data)
+            sent.append(body.get("purpose"))
+            code, obj = self.request("POST", "/api/model/v1/chat/completions", body, self.token())
+            self.assertEqual(code, 200)
+            response = io.BytesIO(json.dumps(obj).encode())
+            response.getcode = lambda: code
+            return response
+
+        def provider(req, timeout):
+            body = json.loads(req.data)
+            self.assertNotIn("purpose", body)
+            selected.append(body["model"])
+            counts = dict(prompt_tokens=1000, completion_tokens=500,
+                          prompt_tokens_details={"cached_tokens": 100})
+            if len(selected) == 2:
+                counts["cost_cny"] = .002345
+            return io.BytesIO(json.dumps({"choices": [{"message": {"content": "a+b"}}],
+                                         "usage": counts}).encode())
+
+        with (patch.dict(os.environ, L2T_GATEWAY_URL=base, L2T_VISION_MODEL=plus,
+                         L2T_OCR_PASS1_MODEL=flash, L2T_MODEL_DAILY_CNY="20",
+                         LECTURE_API_USAGE_LOG=str(log), LECTURE_USAGE_SKIP_SQLITE="1",
+                         LECTURE_USAGE_DB=str(self.root / "usage.sqlite3")),
+              patch.object(api_base, "load_api_config", side_effect=lambda: dict(cfg)),
+              patch.object(api_base, "gateway_open", side_effect=transport),
+              patch.object(model_gateway, "upstream_open", side_effect=provider)):
+            for dest in ("board_ocr_pass1", "board_ocr"):
+                rc = board_ocr.main([str(img), "--mode", "whole", "--task", "board",
+                                     "--ocr-backend", "api", "--no-retry", "--outdir", str(self.root/dest)])
+                self.assertEqual(rc, 0)
+            rows = []
+            pipeline._drain_usage_log(log, rows=rows)
+        self.assertEqual(sent, ["board_ocr_pass1", None])
+        self.assertEqual(selected, [flash, plus])
+        self.assertEqual([(r["model"], r["price_source"], r["cost_cny"]) for r in rows],
+                         [(flash, "gateway_estimate", .000584), (plus, "api", .002345)])
+        db = sqlite3.connect(self.root / "db/model_budget.sqlite3")
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT sum(spent),sum(held),sum(settled) FROM model_spend").fetchone(),
+                         (2929, 0, 2))
 
     def test_one_device_cannot_spend_entire_team_budget(self):
         path = "/api/model/v1/chat/completions"

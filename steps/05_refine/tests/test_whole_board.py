@@ -12,6 +12,16 @@ import ingest  # noqa: E402
 
 
 class WholeBoardSplitTest(unittest.TestCase):
+    def test_real_questions_survive_ocr_placeholder_filter(self):
+        board = ingest.BoardInfo("B001", "boards/b00e00_s01.png", 0., 1.)
+        for text in ("是否相等？", "x=?", r"\(y=?\)", "由原题的两个条件能否确定其唯一解？"):
+            doc = {"regions": [{"text": text}]}
+            lines = ingest._region_lines(doc, board, 1., "board.t_done", "B001L")
+            self.assertEqual([line.text for line in lines], [text])
+        for unknown in ("[?]", "【？】", r"\[?\]", r"$\text{？}$", "[?] 片段", "？？？"):
+            doc = {"regions": [{"latex": unknown}]}
+            self.assertFalse(ingest._region_lines(doc, board, 1., "board.t_done", "B001L"))
+
     def test_document_wrapper_and_display_math(self):
         src = r"""\documentclass{article}
 \usepackage{amsmath}

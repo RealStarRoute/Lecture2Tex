@@ -16,9 +16,11 @@ import inspect
 import re
 import json
 import os
+import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -29,7 +31,7 @@ if __package__ in (None, ""):
 from app import cloud_sync
 from app import config as cfgmod
 from app import pipeline, pku_sync, store, transcribe
-from app import summarize, summary_pdf
+from app import summarize, summary_pdf, usage
 from app.utils import build_srt, build_txt, fmt_dur
 
 
@@ -242,6 +244,34 @@ class Execution:
         self.beat(stage=name, progress=progress)
 
 
+def _report_reuse(work: Path, job_id: str, on_log) -> None:
+    """复用不会产生调用。续跑累计同一任务，保留其他任务已有的有效结算记录。"""
+    if sys.platform not in ("win32", "darwin"):
+        return
+    try:
+        previous = json.loads((work / "logs/generation_usage.json").read_text("utf8"))
+    except (FileNotFoundError, ValueError):
+        previous = None
+    except OSError:
+        on_log("复用讲义新增 0 次调用，无法读取原有用量收据")
+        return
+    if usage.is_generation_receipt(previous) and previous["job_id"] != job_id and previous["calls"]:
+        on_log("复用讲义新增 0 次调用，保留原生成任务的用量收据")
+        return
+    pipeline.report_usage(work, job_id, [], on_log)
+
+
+@contextmanager
+def _additional_usage(work, job_id, job_name, on_log):
+    """宿主进程的附加排版、总结各结算一次，失败的已计费请求也要保留。"""
+    with usage.capture_job(job_name) as rows:
+        try:
+            yield
+        finally:
+            if rows:
+                pipeline.report_usage(work, job_id, rows, on_log)
+
+
 def execute(conn, job: dict, worker_id: str | None = None,
             db_path: str | Path | None = None,
             gpu_gate: GpuSlotGate | None = None) -> tuple[str, str]:
@@ -256,6 +286,8 @@ def execute(conn, job: dict, worker_id: str | None = None,
                 raise Cancelled("已取消")
             if reused:
                 ex.log("已下载并校验本讲共享 PDF，跳过重复生成")
+                if params.get("work_dir"):
+                    _report_reuse(cfgmod.project_path(params["work_dir"]), job["id"], ex.log)
                 ex.beat(stage="done", progress=1.0)
                 status, err = "succeeded", ""
             else:
@@ -289,6 +321,10 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
     work.mkdir(parents=True, exist_ok=True)
     backend = params.get("backend") or "local"
     audio_only = params.get("input_source") == "audio"
+    base_job_name = str(params.get("title") or job.get("title") or Path(media).stem).strip()
+    if audio_only and base_job_name and "语音" not in base_job_name:
+        base_job_name = f"{base_job_name}（仅语音）"
+    base_job_name = base_job_name[:120]
     ex.capture_log = work / "logs" / "wholeboard_capture.log"
     ex.stage("pipeline", 0.0)
     ex.log(f"任务开始：{job['media_path']}（backend={backend}）")
@@ -300,6 +336,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
             and not (work / ".publication-pending").exists()
             and pipeline.read_review(work).get("state") not in ("errors", "annotated")):
         ex.log(f"讲义已存在，跳过主流水线：{pdf}")
+        _report_reuse(work, job["id"], ex.log)
     else:
         skip = pipeline.reuse_skip(work, media, params)
         options = {"skip": skip}
@@ -333,9 +370,6 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                 if gpu_gate.release(ex.jid):
                     ex.log("GPU 阶段已完成，释放 GPU 槽位供下一讲并行预处理")
 
-        base_job_name = str(params.get("title") or job.get("title") or Path(media).stem).strip()
-        if audio_only and base_job_name and "语音" not in base_job_name:
-            base_job_name = f"{base_job_name}（仅语音）"
         target_fn = getattr(pipeline.run_notes, "side_effect", None)
         if not callable(target_fn):
             target_fn = pipeline.run_notes
@@ -345,6 +379,10 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
         )
         if "usage_job_id" in run_sig:
             options["usage_job_id"] = job["id"]
+        if "resume_failed_compile" in run_sig:
+            options["resume_failed_compile"] = not resume_review and int(job.get("attempt") or 1) > 1
+        if "force_review" in run_sig:
+            options["force_review"] = bool(params.get("review_edited"))
         if "requested_at" in run_sig:
             # 手动续跑从本轮开始计时，旧任务不能继承过期的审校窗口。
             created = float(job.get("created_at") or time.time())
@@ -355,7 +393,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
             options["requested_at"] = (time.time() if int(job.get("attempt") or 1) > 1
                                        else requested if 0 < requested <= created else created)
         if pass_job_kw:
-            options["job_name"] = base_job_name[:120]
+            options["job_name"] = base_job_name
 
         def _invoke_run(run_opts: dict) -> Path:
             if pass_job_kw:
@@ -363,7 +401,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                                           ex.cancel_event, ex.log, on_stage, **run_opts)
             with _ENV_JOB_LOCK:
                 prev_job_env = os.environ.get("LECTURE_API_JOB")
-                os.environ["LECTURE_API_JOB"] = base_job_name[:120]
+                os.environ["LECTURE_API_JOB"] = base_job_name
                 try:
                     return pipeline.run_notes(media, work, backend,
                                               ex.cancel_event, ex.log, on_stage, **run_opts)
@@ -415,10 +453,17 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
                 gpu_gate.release(ex.jid)
         pipeline.record_stage(work, media, params, 7)
     ex.log(f"讲义已生成：{pdf}")
-    _maybe_auto_publish_cloud(work, params, ex)
     if params.get("edition") and not audio_only:
-        from app.editions import export_personal
-        export_personal(work, params["edition"], ex.log)
+        # 个人版先交付，不等待云端合订。副本异常也不能阻止正式稿归档。
+        try:
+            from app.editions import export_personal
+            with _additional_usage(work, job["id"], base_job_name, ex.log):
+                export_personal(work, params["edition"], ex.log)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            ex.log(f"个人副本处理异常，完整讲义已保留，继续归档：{exc}", "warn")
+    _maybe_auto_publish_cloud(work, params, ex)
     if audio_only:
         pipeline.export_transcript(work)
     elif params.get("summarize"):
@@ -427,7 +472,8 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
             ex.log("复用讲义流水线转写生成总结")
         else:
             ex.log("流水线没有可用的 asr.json，改用 Qwen3-ASR 转写", "warn")
-        return _exec_summary(ex, job, params, transcript=transcript)
+        with _additional_usage(work, job["id"], base_job_name, ex.log):
+            return _exec_summary(ex, job, params, transcript=transcript)
     ex.beat(stage="done", progress=1.0)
     return "succeeded", ""
 

@@ -120,32 +120,67 @@ def _overlaps_any(s0: int, s1: int, spans: Sequence[tuple[int, int]]) -> bool:
     return False
 
 
+_TEX_TOKEN = re.compile(r"\\.|%|\$\$|\$")
+
+
+def _prose_ranges(line: str, closer: str) -> tuple[list[tuple[int, int]], str]:
+    r"""按原行偏移保留行间公式以外的正文，跨行传递闭符。整行掩码识别不到「说明。\[」。"""
+    if not closer and r"\[" not in line and "$$" not in line and "%" not in line:
+        return [(0, len(line))], ""
+    spans = []
+    start, end = 0, len(line)
+    inline = False
+    for token in _TEX_TOKEN.finditer(line):
+        value = token.group()
+        if value == "%":
+            end = token.start()
+            break
+        if closer:
+            if value == closer:
+                start = token.end()
+                closer = ""
+        elif value == "$":
+            inline = not inline
+        elif not inline and value in (r"\[", "$$"):
+            if token.start() > start:
+                spans.append((start, token.start()))
+            closer = r"\]" if value == r"\[" else "$$"
+    if not closer and start < end:
+        spans.append((start, end))
+    return spans, closer
+
+
 def _split_line_sentences_balanced(
     ln: str,
     sent_split: re.Pattern[str],
 ) -> list[tuple[int, int]]:
-    """在单行内按句末标点切分，但绝不在花括号 ``{...}`` 或行内数学 ``$...$`` 内部切开。"""
+    r"""在单行内按句末标点切分，保留花括号组与行内数学 $...$、\(...\)。"""
     n = len(ln)
-    # 预计算每个字符处的 (brace_depth, in_math)
     cut_points: list[int] = []
     depth = 0
-    in_math = False
+    math_close = ""
     escaped = False
     split_ends = {m.end() for m in sent_split.finditer(ln)}
     for i, ch in enumerate(ln):
         if escaped:
+            if ch == "(" and not math_close:
+                math_close = ")"
+            elif ch == ")" and math_close == ")":
+                math_close = ""
             escaped = False
         elif ch == "\\":
             escaped = True
-        elif ch == "$":
-            in_math = not in_math
-        elif not in_math:
+        elif ch == "$" and math_close in ("", "$"):
+            math_close = "" if math_close else "$"
+        elif not math_close:
             if ch == "{":
                 depth += 1
             elif ch == "}":
-                depth = max(0, depth - 1)
+                if not depth:
+                    return []  # 分组从上一行或行间公式之前开始，不可在中间插入链接。
+                depth -= 1
         pos_after = i + 1
-        if pos_after in split_ends and depth == 0 and not in_math:
+        if pos_after in split_ends and depth == 0 and not math_close:
             cut_points.append(pos_after)
 
     spans: list[tuple[int, int]] = []
@@ -158,7 +193,7 @@ def _split_line_sentences_balanced(
             spans.append((cursor + lpad, cp - rpad))
         cursor = cp
     tail = ln[cursor:]
-    if tail.strip():
+    if tail.strip() and not depth and not math_close:
         lpad = len(tail) - len(tail.lstrip())
         rpad = len(tail) - len(tail.rstrip())
         spans.append((cursor + lpad, n - rpad))
@@ -178,6 +213,7 @@ def extract_align_units(
     existing_marks = _find_tsmark_spans(tex)
     lines = tex.split("\n")
     env_stack: list[str] = []
+    display_closer = ""
     pos = 0
 
     for idx, ln in enumerate(lines):
@@ -186,18 +222,23 @@ def extract_align_units(
         disp = display_mask[idx] if idx < len(display_mask) else False
         st = ln.strip()
         depth = len(env_stack)
+        if display_closer and st.startswith((r"\section", r"\subsection", r"\paragraph")):
+            display_closer = ""  # 悬空的行间公式不能吞掉下一节。
+        ranges, display_closer = _prose_ranges(ln, display_closer)
 
         if depth == 0:
-            countable = not (
-                disp or not st or st.startswith("$$")
-                or st.startswith(line_skip) or looks_bare_latex(st)
-                or _is_pure_structure_command_line(st)
-            )
-            if countable:
+            if disp or (st.startswith(line_skip) and not st.startswith(r"\]")):
+                ranges = []
+            for start, end in ranges:
+                fragment = ln[start:end]
+                text = fragment.strip()
+                if (not text or text.startswith(line_skip) or looks_bare_latex(text)
+                        or _is_pure_structure_command_line(text)):
+                    continue
                 # 平衡括号切句：绝不在 \textbf{...。} 等花括号或数学式内部切开，且跳过已有 \tsmarkcopy
-                for rel0, rel1 in _split_line_sentences_balanced(ln, sent_split):
-                    s0 = line_start + rel0
-                    s1 = line_start + rel1
+                for rel0, rel1 in _split_line_sentences_balanced(fragment, sent_split):
+                    s0 = line_start + start + rel0
+                    s1 = line_start + start + rel1
                     if s0 >= s1 or _overlaps_any(s0, s1, existing_marks):
                         continue
                     units.append(AlignUnit(

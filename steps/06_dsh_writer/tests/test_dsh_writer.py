@@ -31,6 +31,7 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
             "headroomTokens: 8192",
             "retainRatio: 0.20",
             "compactionRetries: 1",
+            "- id: session-title-llm\n  disabled: true",
         ):
             self.assertIn(needle, patch_txt)
         self.assertEqual(DW.DEFAULT_TIMEOUT_S, 1800)
@@ -180,6 +181,65 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
 
 class DshFigureSelectionAndNoSummaryTest(unittest.TestCase):
     """覆盖全部 18 项选图复用、版本优选、排版兼容与取消小结自动化测试场景。"""
+
+    def test_question_does_not_prove_the_requested_label_is_on_an_empty_peer(self):
+        import cv2
+        import numpy as np
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root/"pictures").mkdir()
+            name = "pictures/fig_0001.png"
+            cap = r"PPT：薄片运动示意图，左图标注速度 $u$，右图标明交点位置。"
+            question = "如何确定交点的位置？"
+            block = dict(kind="figure", image=name, text=cap, anchor_text=question)
+            (root/"fuse.json").write_text(json.dumps({"sections":[{"blocks":[block]}]}))
+            page = np.full((310, 770, 3), 238, np.uint8)
+            for x in (160, 610):
+                cv2.circle(page, (x,155), 110, (5,5,5), 4)
+            cv2.arrowedLine(page, (160,155), (230,155), (0,0,0), 3)
+            def collect(img):
+                cv2.imencode(".png", img)[1].tofile(str(root/name))
+                return FS.collect_candidate_figures(root)[0][0]
+            cand = collect(page)
+            self.assertEqual(cand["caption"], cap.replace("标明交点位置", "给出相同的轮廓"))
+            self.assertFalse(FS._panel_check(root, dict(cand, caption=cap, anchor_text="实验说明")))
+            sel = root/"selected.json"
+            sel.write_text(json.dumps([dict(id="FIG001", selected=True, caption=cap)]))
+            prose = r"左图表示速度，右图标出相应的交点位置。可由 $u$ 求出交点。"
+            tex = prose+"\n%%FIG1%%\n\n"+prose+"\n"+prose
+            out, _ = FS.render_dsh_figures_in_tex(tex,[cand],sel,root)
+            self.assertEqual(out.count(prose), 2)
+            self.assertIn(r"右图给出相同的轮廓。可由 $u$ 求出交点。", out)
+            self.assertEqual(FS._panel_text("右图标注圆心位置。", cand["panel_check"]), "右图标注圆心位置。")
+            # 真正的内部标注、外部实点和引线均保留，不能把任何红点都当成光标。
+            for x, color in ((622,(20,20,20)), (602,(30,30,235)), (755,(0,0,255))):
+                marked = page.copy()
+                cv2.circle(marked, (x,120), 6, color, -1)
+                self.assertEqual(collect(marked)["caption"], cap)
+            cv2.line(page, (610,155), (720,155), (0,0,0), 3)
+            self.assertEqual(collect(page)["caption"], cap)
+
+    def test_cached_caption_is_recovered_before_selection_and_rendering(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            raw = "图例" + "、".join(rf"$r_{i}=\frac{{s_{i}}}{{t_{i}}}$" for i in range(7))
+            img = "pictures/fig_0001.png"
+            cut = "PPT：" + raw[:80]
+            pic = dict(image=img, caption=raw[:80], refine={"answer": {"caption": raw}})
+            (root/"pictures.json").write_text(json.dumps({"pictures": [pic]}))
+            block = dict(kind="figure", image=img, text=cut, src="figure:fig_0001")
+            (root/"fuse.json").write_text(json.dumps({"sections":[{"blocks":[block]}]}))
+            candidates, _ = FS.collect_candidate_figures(root)
+            self.assertEqual(candidates[0]["caption"], "PPT：" + raw)
+            self.assertEqual(candidates[0]["fuse_caption"], cut)
+            self.assertEqual(FS._restore_caption("PPT：改写后的题名", pic), "PPT：改写后的题名")
+            self.assertEqual(FS._restore_caption("板书：" + raw[:40], dict(anchor_text=raw)), "板书：" + raw)
+            sel = root/"selected_figures.json"
+            for caption in (cut, "另写的开头 $z_1", "简洁图注 $z_1$"):
+                sel.write_text(json.dumps([dict(id="FIG001", selected=True, caption=caption)]))
+                out, _ = FS.render_dsh_figures_in_tex("%%FIG1%%", candidates, sel, root)
+                self.assertNotIn(r"\$", out)
+                self.assertIn(caption if caption.startswith("简洁") else r"\frac{s_6}{t_6}", out)
 
     def _make_sample_lecture(self, root: pathlib.Path) -> pathlib.Path:
         lec = root / "lec"

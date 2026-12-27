@@ -478,6 +478,8 @@ def _compile_styled_tex(tex_path: Path, out_dir: Path) -> tuple[bool, str]:
     if cmd is None:
         return False, err_msg or "无法重排编译 PDF"
 
+    # 个人副本与生成时使用同一保留原文的容错路径，不能用会注释掉正文的 --autoheal。
+    env = dict(env, L2T_AUTO_PDF="1")
     try:
         r = subprocess.run(
             cmd,

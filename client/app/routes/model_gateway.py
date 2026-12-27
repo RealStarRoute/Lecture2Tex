@@ -1,7 +1,9 @@
 """托管入口仅转发本机讲义流水线的非流式文本与板书请求。"""
 import base64
+from decimal import Decimal
 import json
 import math
+import urllib.error
 import urllib.parse
 import os
 import sqlite3
@@ -34,11 +36,13 @@ def reserve_request(limit, *, images=False):
         db.close()
 
 
-def _reserve_model(limit, cap, budget):
+def _reserve_model(limit, cap, budget, model=""):
     """Reserve request and estimated maximum cost atomically. Unit: one millionth CNY."""
+    from app import usage as billing
     day = int(time.time() // 86400)
-    # Current routes: up to 1 Mi input tokens, highest configured rates 4/24.
-    hold = 4 * (1 << 20) + 24 * budget
+    # 保留旧路由的预留下限。按实际选中模型的最大输入、无缓存与输出预算覆盖更高单价。
+    estimate = billing.gateway_estimate(model, dict(prompt_tokens=1 << 20, completion_tokens=budget))
+    hold = max(4 * (1 << 20) + 24 * budget, round((estimate or 0) * 1_000_000))
     directory = config.db_dir()
     directory.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(directory / "model_budget.sqlite3", timeout=15)
@@ -65,7 +69,9 @@ def _reserve_model(limit, cap, budget):
 def _settle_model(ticket, cost):
     day, hold = ticket
     # Missing usage, transport failure or interrupted process retains the reservation.
-    amount = math.ceil(cost * 1_000_000) if cost is not None and math.isfinite(cost) and cost >= 0 else hold
+    # 用十进制金额向上取整。浮点数 0.001975 * 1e6 略大于 1975，直接 ceil 会多扣一单位。
+    amount = (math.ceil(Decimal(str(cost)) * 1_000_000)
+              if cost is not None and math.isfinite(cost) and cost >= 0 else hold)
     db = sqlite3.connect(config.db_dir() / "model_budget.sqlite3", timeout=15)
     try:
         with db:
@@ -86,7 +92,12 @@ _LEGACY_REVIEW = (
 
 def select_model(body, vision):
     if vision:
-        return os.environ.get("L2T_VISION_MODEL", "").strip()
+        default = os.environ.get("L2T_VISION_MODEL", "").strip()
+        # 旧客户端不标记轮次。只接受服务端显式启用的首轮模型，忽略客户端提供的模型名。
+        if (default and body.get("purpose") == "board_ocr_pass1"
+                and os.environ.get("L2T_OCR_PASS1_MODEL", "").strip() == "qwen/qwen3.7-flash"):
+            return "qwen/qwen3.7-flash"
+        return default
     first = body["messages"][0]
     legacy = ("purpose" not in body and first["role"] == "system"
               and isinstance(first["content"], str)
@@ -94,6 +105,27 @@ def select_model(body, vision):
     if body.get("purpose") == "content_review" or legacy:
         return os.environ.get("L2T_JUDGE_MODEL", "qwen/qwen3.5-plus").strip()
     return os.environ.get("L2T_TEXT_MODEL", "").strip()
+
+
+def _metered_usage(model, usage):
+    """只回传白名单中的计量数字。即使正文格式错误，已发生的用量仍应可核对。"""
+    from app import usage as billing
+    counts = {}
+    for field, alias in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+        value = usage.get(field)
+        counts[field] = int((usage.get(alias) if value is None else value) or 0)
+    counts["total_tokens"] = int(usage.get("total_tokens") or sum(counts.values()))
+    if any(v < 0 for v in counts.values()):
+        raise ValueError
+    counts["prompt_cache_hit_tokens"] = billing.tokens_of(usage)[2]
+    actual = billing._opt_float(usage.get("cost_cny"))
+    if actual is not None and math.isfinite(actual) and actual >= 0:
+        counts["cost_cny"] = actual
+    else:
+        estimate = billing.gateway_estimate(model, counts)
+        if estimate is not None:
+            counts["estimated_cost_cny"] = estimate
+    return counts
 
 
 def complete(handler):
@@ -155,7 +187,7 @@ def complete(handler):
     if raw_cap is not None:
         if not raw_cap.isascii() or not raw_cap.isdigit() or not 0 < int(raw_cap) <= 1000000:
             return handler._json({"error": "模型预算配置无效"}, 503)
-        ticket, reason = _reserve_model(limit, int(raw_cap) * 1_000_000, budget)
+        ticket, reason = _reserve_model(limit, int(raw_cap) * 1_000_000, budget, model)
         if not ticket:
             return handler._json({"error": reason}, 429)
     elif not reserve_request(limit):
@@ -166,30 +198,32 @@ def complete(handler):
                                      headers={"Content-Type": "application/json"})
     request.add_unredirected_header("Authorization", "Bearer " + key)
     cost = None
+    counts = {}
     try:
-        with upstream_open(request, timeout=150) as response:
-            raw = response.read(16*1024*1024+1)
+        try:
+            response = upstream_open(request, timeout=150)
+        except urllib.error.HTTPError as upstream_error:
+            response = upstream_error
+        with response as stream:
+            raw = stream.read(16*1024*1024+1)
             if len(raw) > 16*1024*1024:
                 raise ValueError
             result = json.loads(raw)
+        if not isinstance(result, dict) or (result.get("usage") is not None and not isinstance(result["usage"], dict)):
+            raise ValueError
+        counts = _metered_usage(model, result.get("usage") or {})
+        cost = counts.get("cost_cny", counts.get("estimated_cost_cny"))
+        if isinstance(response, urllib.error.HTTPError):
+            raise ValueError
         choice = result["choices"][0]
         content = choice["message"]["content"]
-        usage = result.get("usage") or {}
-        counts = {k: int(usage.get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
-        from app import usage as billing
-        counts["prompt_cache_hit_tokens"] = billing.tokens_of(usage)[2]
-        actual = billing._opt_float(usage.get("cost_cny"))
-        if actual is not None and math.isfinite(actual) and actual >= 0:
-            counts["cost_cny"] = actual
-        else:
-            estimate = billing.gateway_estimate(model, counts)
-            if estimate is not None:
-                counts["estimated_cost_cny"] = estimate
-        cost = counts.get("cost_cny", counts.get("estimated_cost_cny"))
         if not isinstance(content, str) or key in content or endpoint in content:
             raise ValueError
-    except (OSError, ValueError, TypeError, IndexError, KeyError):
-        return handler._json({"error": "团队模型暂时无法响应"}, 502)
+    except (OSError, ValueError, TypeError, IndexError, KeyError, OverflowError):
+        failure = {"error": "团队模型暂时无法响应"}
+        if cost is not None or counts.get("total_tokens"):
+            failure.update(model=model, usage=counts)
+        return handler._json(failure, 502)
     finally:
         if ticket:
             _settle_model(ticket, cost)

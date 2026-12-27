@@ -61,7 +61,7 @@ __all__ = [
     "AGGREGATORS", "DEFAULT_WORKFLOW", "DEFAULT_RUNS", "DEFAULT_AGGREGATE",
     "DEFAULT_TEMPERATURE", "validate_verdict", "reduce_scores", "aggregate_items",
     "ModelFormatError", "CallFailure", "Unavailable",
-    "review", "reduce_scores", "aggregate_items", "parse_model_json",
+    "review", "recall_context", "reduce_scores", "aggregate_items", "parse_model_json",
     "locate_quote", "openai_complete", "resolve_endpoint", "describe",
 ]
 
@@ -396,6 +396,64 @@ def _inline_tokens(text):
             yield _QUOTE_ALIAS.get(token[0], token[0]), token.start(), token.end()
 
 
+def simple_bound(text):
+    """复用引文词法规则比较同名两端的序关系，不求解或猜测复合表达式。"""
+    text = text.strip()
+    if text.startswith(r"\(") and text.endswith(r"\)"):
+        text = text[2:-2]
+    if r"\(" in text or r"\)" in text:
+        return None
+    text = "".join(t for t, _, _ in _inline_tokens(text) if t not in (r"\,", r"\;", r"\!"))
+    atom = r"([a-zA-Zα-ωΑ-Ω][a-zA-Zα-ωΑ-Ω0-9_]{0,24}|[0-9]{1,8})"
+    match = re.fullmatch(atom + r"(≤|≥|<=|>=|<|>)" + atom, text)
+    if match and match[1] != match[3]:
+        a, op, b = match.groups()
+        return (b, a, op == ">") if op[0] in "≥>" else (a, b, op == "<")
+
+
+def reversed_translation(verification, lower, upper):
+    """检验评语自身的移项。只认同一条前提界、显式等式和末步反向界，不跨句推测条件。"""
+    text = re.split(r"[，。]", verification, maxsplit=1)[0].replace("−", "-")
+    text = "".join(t for t, _, _ in _inline_tokens(text) if t not in (r"\,", r"\;", r"\!"))
+    steps = re.split("[；;]", text)
+    premise, definitions = None, {}
+    for i, step in enumerate(steps):
+        if i == len(steps)-1:
+            step = re.sub("^(?:故|所以|因此|得)", "", step)
+            sides = re.split(r"([≥≤<>])", step)
+            if len(sides) != 3:
+                return False
+            low, high = (sides[0], sides[2]) if sides[1] in "≥>" else (sides[2], sides[0])
+            if lower not in low.split("=") or upper not in high.split("="):
+                return False
+            equations = [s for s in (low, high) if "=" in s]
+        elif (bound := simple_bound(step)):
+            if premise:
+                return False
+            premise, equations = bound, []
+        else:
+            equations = [step]
+        for equation in equations:
+            pair = equation.split("=")
+            targets = set(pair) & {lower, upper}
+            if len(pair) != 2 or len(targets) != 1 or targets & definitions.keys():
+                return False
+            name = targets.pop()
+            pair.remove(name)
+            expr = pair[0]
+            if not re.fullmatch(r"[a-zA-Zα-ωΑ-Ω0-9_]+(?:[+-][a-zA-Zα-ωΑ-Ω0-9_]+){1,5}", expr):
+                return False
+            definitions[name] = re.findall(r"[+-][^+-]+", "+" + expr)
+    if not premise or len(definitions) != 2:
+        return False
+    # 两个端点分别减去前提的对应端点，剩余带符号项必须相同，不能有乘负数换向。
+    for name, original in zip((lower, upper), premise[:2]):
+        if "+" + original not in definitions[name]:
+            return False
+        definitions[name].remove("+" + original)
+    return sorted(definitions[lower]) == sorted(definitions[upper])
+
+
 def _recover_source_span(lines, line, quote):
     """只还原同一行唯一命中的原文片段，保留控制词、括号和运算符边界。"""
     source = next((x["text"] for x in lines if x["line"] == line), "")
@@ -417,6 +475,21 @@ def _recover_source_span(lines, line, quote):
 
 def _restore_inline_quote(lines, line, quote):
     """模型常把原文的行内数学定界符改成美元符。只接受能逐字匹配原稿的复原。"""
+    if (os.getenv("L2T_GPU_ECONOMY") == "1" and isinstance(quote, str)
+            and quote.strip() and not locate_quote(lines, line, quote)):
+        # 仅逐字唯一命中时，将跨联动标记的引文映射回原始 TeX，再执行常规定位校验。
+        source = next((x["text"] for x in lines if x["line"] == line), "")
+        if _CLOCK_MARK.search(source):
+            view = _CLOCK_MARK.sub("", source)
+            start = view.find(quote)
+            if start >= 0 and view.find(quote, start + 1) < 0:
+                positions = []
+                pos = 0
+                for marker in _CLOCK_MARK.finditer(source):
+                    positions.extend(range(pos, marker.start()))
+                    pos = marker.end()
+                positions.extend(range(pos, len(source)))
+                return source[positions[start]:positions[start + len(quote) - 1] + 1]
     if isinstance(quote, str) and "$" not in quote and not locate_quote(lines, line, quote):
         return _recover_source_span(lines, line, quote)
     if not isinstance(quote, str) or quote.count("$") < 2 or quote.count("$") % 2:
@@ -631,10 +704,237 @@ def validate_verdict(obj: dict, block: dict) -> dict:
 from pgl_prompts import (  # noqa: E402
     CRITIQUE_SYSTEM, CRITIQUE_USER, DECOMPOSE_SYSTEM, DECOMPOSE_USER,
     FINAL_SYSTEM, FINAL_USER, FOCUS_DEFEND_SYSTEM, FOCUS_SYSTEM, GPU_FOCUS,
-    JUDGE_SYSTEM, JUDGE_USER, _LANE_PERSPECTIVES, _body_text,
+    JUDGE_SYSTEM, JUDGE_USER, _LANE_PERSPECTIVES, _body_text, _CLOCK_MARK,
     _context_text, _evidence_text, _fill, _lane_system, _messages,
     _reference_text, _where,
 )
+
+# 跨块核对只补充原稿和验算方法。每次从同一份扫描快照计算，不依赖块处理顺序，
+# 不读取其他评审的输出，也不生成票、定点复核请求或可自动改写的规则。
+_RECALL_SCOPE = re.compile(
+    r"\\(?:chapter|section)\*?\{|\\begin\{(?:example|exercise|problem|question)\*?\}"
+    r"|\\(?:sub)*section\*?\{(?:例|习题|练习|问题|算例)|(?:另设|重新定义|改记为)")
+_RECALL_INLINE = re.compile(r"\\\(([^$\n]{1,240}?)\\\)|(?<!\\)\$([^$\n]{1,240})\$")
+_RECALL_NAME = r"(?:\\[a-zA-Z]+|[a-zA-Z])(?:_(?:\{[a-zA-Z0-9]+\}|[a-zA-Z0-9]))?"
+_RECALL_COLUMN = re.compile(
+    r"((?:(?:\\[a-zA-Z]+|[a-zA-Z])_\{?[1-9][0-9]?\}?=){1,4})"
+    r"\\begin\{([pbvB]?matrix)\}([01\\vdots.{}]{4,140})\\end\{\2\}")
+
+
+def _recall_clean(raw):
+    return _CLOCK_MARK.sub("", re.split(r"(?<!\\)%", raw, 1)[0]).strip()
+
+
+def _recall_math(text):
+    """仅在比对副本中去掉排版空白与伸缩定界符，保留大小写、下标及不等号方向。"""
+    text = re.sub(r"\s+|(?<!\\)\\(?:[!,; ]|(?:left|right|[bB]igg?[lr]?|q?quad)\b)", "", text)
+    return re.sub(r"_\{(\d)\}", r"_\1", text)
+
+
+def _recall_parts(row):
+    pieces = [a or b for a, b in _RECALL_INLINE.findall(row)]
+    if not pieces and not re.search(r"[\u4e00-\u9fff]", row):
+        pieces = [row]
+    return pieces
+
+
+def _recall_coordinates(prior, active):
+    """查找与当前乘法或基有关的单坐标列。只提示复算，编号未必按自然序。"""
+    body = "\n".join(active.values())
+    if not re.search(r"单位矩阵|循环基|基向量|是基|按列|标准基|线性无关", body):
+        return
+    data = {**prior, **active}
+    for i, line in reversed(list(data.items())):
+        if r"\begin{" not in line:
+            continue
+        match = _RECALL_COLUMN.search(_recall_math(line))
+        if not match:
+            continue
+        cells = match[3].split(r"\\")
+        if cells.count("1") != 1 or not all(c in ("0", "1", r"\vdots", "...") for c in cells):
+            continue
+        for name in match[1].split("=")[:-1]:
+            index = int(name.split("_")[1].strip("{}"))
+            # 省略号后的位置不猜，只核对能数清的前缀。
+            if index > len(cells) or any(c not in ("0", "1") for c in cells[:index]):
+                continue
+            if cells[index-1] == "1":
+                continue
+            for j, row in data.items():
+                if j <= i:
+                    continue
+                # 独立的新定义会遮蔽旧值，矩阵乘向量的等式不会。
+                if _RECALL_SCOPE.search(row) or any(
+                        _recall_math(part).startswith(name+"=") for part in _recall_parts(row)):
+                    break
+                if j in active and re.search(re.escape(name) + r"(?![0-9])", _recall_math(row)):
+                    yield i
+                    return
+
+
+def _recall_bounds(prior, active):
+    """同一对端点换向或从弱界变成严格界时，提示检查局部条件与取等可能。"""
+    bounds = {}
+    for i, row in {**prior, **active}.items():
+        if re.search(r"\\(?:sub)*section\*?\{|\\begin\{(?:example|exercise|problem)\*?\}|"
+                     r"反证|反之|反过来|假设|(?:左|右)极限|条件为|分情况", row):
+            bounds.clear()
+        if re.search(r"若|当|反证|假设|矛盾|这里|表示|不能推出|反过来", row):
+            continue
+        if not re.search(r"[<>≤≥]|\\[lg]e|\\m(?:in|ax)", row):
+            continue
+        for part in _recall_parts(row):
+            part = re.sub(r"\\(le|ge)(?:q(?:slant)?)?\b", lambda m: "≤" if m[1]=="le" else "≥", part)
+            math = _recall_math(part).rstrip(",.;")
+            if i in active and (r"\min" in math or r"\max" in math):
+                choice = re.fullmatch(r"("+_RECALL_NAME+r")=\\(min|max)\{([^,]+),([^,]+)\}",
+                                      math.replace(r"\{", "{").replace(r"\}", "}"))
+                if choice:
+                    name, kind, left, right = choice.groups()
+                    keys = [(name, a) if kind == "min" else (a, name) for a in (left, right)]
+                    if all(k in bounds and bounds[k][1] and i-bounds[k][0] <= 32 for k in keys):
+                        yield [bounds[k][0] for k in keys], i, "把极值代回两个严格界，逐一检查能否取等，区分端点和区间内部。"
+            tokens = re.split(r"([<>≤≥])", math)
+            for a, sign, b in zip(tokens[::2], tokens[1::2], tokens[2::2]):
+                if not a or not b or any(c in a+b for c in ",=;&") or a == b:
+                    continue
+                key = (b,a) if sign in ">≥" else (a,b)
+                strict = sign in "<>"
+                if i in active:
+                    reverse = bounds.get(key[::-1])
+                    weak = bounds.get(key)
+                    if reverse and (strict or reverse[1]) and i-reverse[0] <= 24:
+                        yield [reverse[0]], i, "同一对表达式的比较方向发生变化，核对分支条件能否与先前约束同时成立。"
+                    elif strict and weak and not weak[1] and i-weak[0] <= 24:
+                        yield [weak[0]], i, "同一对端点从弱界变为严格界，检验前提是否排除了取等，区分区间内部与端点。"
+                bounds[key] = (i,strict)
+
+
+def _recall_conservation(prior, active):
+    """同一题的守恒式和数值代入可能分到两块。至少匹配两项具名数据才带回原句。"""
+    lines = {}
+    for i, row in {**prior, **active}.items():
+        if _RECALL_SCOPE.search(row) or re.search(r"\\(?:sub)+section\*?\{", row):
+            lines.clear()
+        lines[i] = row
+        if i not in active or not re.search(r"\\approx|≈|约为", row):
+            continue
+        recent = {j: text for j, text in lines.items() if i-j <= 50}
+        if not any("守恒" in text for text in recent.values()):
+            continue
+        uses = set()
+        for j, text in reversed(list(recent.items())):
+            math = _recall_math(text)
+            names = set(re.findall("("+_RECALL_NAME+r")(?:=|\\approx|≈)[+-]?\d", math))
+            if len(uses & names) >= 2:
+                yield j
+                return
+            if j in active:
+                uses.update(re.findall(_RECALL_NAME, math))
+
+
+def _recall_continuation(body, following):
+    """截断提示之后若同样的数值题再次出现，只提醒核实缺失的范围，不倒用后文。"""
+    if not re.search(r"(?:题|计算|推导|解答).{0,18}(?:未完整给出|未给出|只保留|仅保留)", body):
+        return False
+
+    def givens(text):
+        return set(re.findall(_RECALL_NAME+r"=[+-]?\d+(?:\.\d+)?", _recall_math(text)))
+
+    current = givens(body)
+    return len(current) >= 2 and any(
+        len(current & givens(_recall_clean(line))) >= 2 for line in following if "=" in line)
+
+
+def recall_context(scan, rows, excerpt):
+    """在已有只读上下文内按需补回同节定义。既不改变受审行范围，也不更改判定规则。"""
+    if not rows or not scan.get("lines") or len(excerpt) >= 8800:
+        return excerpt
+    first = rows[0]["line"]
+    active = {r["line"]: _recall_clean(r["text"]) for r in rows}
+    data = scan["lines"]
+    start = max(1, int(scan.get("body_start") or 1), first-180)
+    prior = {}
+    for i in range(start, first):
+        text = _recall_clean(data[i-1])
+        if _RECALL_SCOPE.search(text):
+            prior.clear()
+        if text:
+            prior[i] = text
+    if _RECALL_SCOPE.search(active[first]):
+        prior.clear()
+    body = "\n".join(active.values())
+    notes, references = [], {}
+
+    def include(i):
+        if i in prior and not re.search(r"(?m)^(?:前接：|- )?L%d " % i, excerpt):
+            text = prior[i]
+            if len(text) <= 245:
+                references[i] = text
+
+    for i in _recall_coordinates(prior, active):
+        include(i)
+        notes.append("依坐标中 1 的实际位置取矩阵列，验算生成向量、列序和线性无关性。不能仅凭下标推定坐标。")
+    for origins, j, prompt in _recall_bounds(prior, active):
+        if j not in origins:
+            for i in origins:
+                include(i)
+            notes.append(prompt)
+            break
+    for i in _recall_conservation(prior, active):
+        include(i)
+        notes.append("将同题给定量代回守恒式两端，统一单位独立复算，并核对后续换算和近似精度。")
+    if "守恒" in body and re.search(r"碰撞|喷气|喷出|排出|流出|流入|啮合|摩擦", body):
+        notes.append("分阶段划定系统边界，列初末总量与跨界交换，分别检查各方向的冲量、对所选点的冲量矩和功。")
+    last = rows[-1]["line"]
+    if _recall_continuation(body, data[last:last+120]):
+        notes.append("后文另有相同数值条件，核对缺失声明指本段还是整堂课。不可倒用后文条件，不能据此推断课堂讲解情况。")
+    if re.search(r"(?:不在定义域|无定义).{0,24}不能讨论.{0,25}极限", body):
+        notes.append("分别核对点值、去心邻域及单侧定义域，区分能否讨论极限、极限是否存在和连续性。")
+    if ("多项式" in body and re.search(r"次数最小|极小多项式|最小次数", body)
+            and re.search(r"由循环基.{0,12}\\deg|(?:任意|任何).{0,60}相差.{0,12}常数倍", body)):
+        notes.append("区分任意多项式、代入为零者和次数最小者。逐步核对零值前提，把非零解乘非常数多项式检验次数断言。")
+    if re.search(r"相对(?:位移|速度)", body) and re.search(r"刚体|刚性|距离不变", body):
+        notes.append("用非零转动验算两点差向量及其模长的变化，分别判定相对运动与内力功。")
+    if re.search(r"方向相同|方向一致|同向", body) and re.search(r"投影|分量", body) and re.search(r"\\(?:sin|cos)", body):
+        notes.append("逐项标明夹角的两条边及投影方向，核对是否混用余角。不同项能否共用一个投影角，须看几何前提。")
+
+    # 没有匹配时保持字节不变。先前原句只作背景，限量以免挤掉已有证据。
+    if not notes:
+        return excerpt
+    addition = "\n核对方法（不预判错误，须核实同一对象和适用条件）：" + "".join(notes[:3])
+    for i, text in sorted(references.items(), reverse=True):
+        line = "\nL%d %s" % (i, text)
+        if len(addition + line) <= min(380, 9000-len(excerpt)):
+            addition += line
+    return excerpt + addition if len(excerpt + addition) <= 9000 else excerpt
+
+
+def _shared_judge_prefix(block, user):
+    """同讲不同块的只读前提放在公共前缀，供端点缓存。只移动整行，不复用评审结果。"""
+    context = _context_text(block).strip()
+    if not context:
+        return user
+    position, found, tail = user.partition(context)
+    if not found or not re.fullmatch(r"【片段位置】[^\n]*\n【就近标题】[^\n]*\n+", position):
+        return user
+    intro, sep, near = context.partition("\n前接：")
+    if not sep:
+        return user
+    # 只识别带节首定位的前文原句。相邻上下文、讲义正文和证据内的引用均不拆分。
+    heading = re.search(r"(?m)^L[1-9]\d{0,7} \[[^\n]*?，节起 L\d+\] ", near)
+    if not heading or "\n后接：" not in near[:heading.start()]:
+        return user
+    ledger = re.match(r"(?:L[1-9]\d{0,7} [^\n]*\n)+", near[heading.start():])
+    if not ledger or len(ledger[0]) < 512:
+        return user
+    numbers = [int(n) for n in re.findall(r"(?m)^L(\d+) ", ledger[0])]
+    if numbers != sorted(set(numbers)) or numbers[-1] >= block["lines"][0]["line"]:
+        return user
+    nearby = near[:heading.start()] + near[heading.start()+ledger.end():]
+    # 保持上下文的只读声明在前。把本块行号和标题移到紧邻受审正文的位置。
+    return intro + "\n" + ledger[0] + "前接：" + nearby + "\n" + position[:-1] + tail
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # 聚合
@@ -917,7 +1217,7 @@ def collect_clues(block: dict, *, consensus: list, pending: list,
 def build_focus_messages(block: dict, clues: list[dict], *,
                          evidence_text: str = "") -> list[dict]:
     """拼一次定点复核的提示：原文 + **本块全部候选**（一次问完，不逐条问）。"""
-    rows = "\n".join("L%d| %s" % (x["line"], x["text"]) for x in block["lines"])
+    rows = _body_text(block)
     lines = []
     for n, c in enumerate(clues, 1):
         head = "%d. [候选#%d] 第 %s 行" % (n, n, c["tex_line"])
@@ -948,11 +1248,18 @@ def build_focus_messages(block: dict, clues: list[dict], *,
         "",
         "请按系统提示的 JSON 格式作答。",
     ])
+    if os.getenv("L2T_GPU_ECONOMY") == "1":
+        user += ("\n依次裁决 1 至 %d。独立核实首审给的计算本身，分别算出两端，逐项核对指数。"
+                 "只在原题假设的范围内选取反例，不得改换对象定义。定义约定、仅条件更强或可补出的省略应 reject。"
+                 "uphold 的 check 必须含可代入的反例或具体计算。正确转义反斜杠。" % len(clues))
+        if any(re.search(r"\\[lg]eq?\b|[<>≤≥]", c["quote"]) for c in clues):
+            user += "不等式同加同减不换向。逐步写出两边的差，严格界蕴含同向弱界。举例满足原不等式不能作反例。"
+        return _messages(GPU_FOCUS, user)
     user += ("\n输出 judgements 必须一一对应编号 1 到 %d。若归因行与候选一致，省略 quote 和 line，"
              "程序将沿用已定位的原始引文。uphold 必须给出 category、reason 和含运算或反例的 check，"
              "check 至少给出一个可具体代入且满足前提的例子，或写出验证等式的运算。"
              "如果只是定义约定、条件更强或有合理教材省略，选 reject 并给出具体 why。用纯文本，不使用未转义的反斜杠。" % len(clues))
-    return _messages(GPU_FOCUS if os.getenv("L2T_GPU_ECONOMY") == "1" else FOCUS_SYSTEM, user)
+    return _messages(FOCUS_SYSTEM, user)
 
 
 def _meaningful_lines(block: dict) -> list[int]:
@@ -1187,6 +1494,27 @@ def _call(complete, messages, *, stage: str) -> str:
     return raw
 
 
+# 单写的 \beta、\frac 在 JSON 中合法，却会分别被读成退格、换页符。
+# 只恢复评语中的完整命令名，不解释普通空白、换行或任意转义。补丁仍按原始输出严格验收。
+_COMMENT_TEX = re.compile(
+    r"(?:\x08(?:ar|eta|egin|inom|oldsymbol|oxed|ig|igg|iggl|iggr)|"
+    r"\x0c(?:rac|orall)|\t(?:heta|imes|frac|ext|extbf|ilde|au)|"
+    r"\r(?:ight|ho|angle|ightarrow))(?![a-zA-Z])")
+_PREFIX = {"\x08": r"\b", "\x0c": r"\f", "\t": r"\t", "\r": r"\r"}
+
+
+def restore_comment_tex(value, field=""):
+    if isinstance(value, dict):
+        return {k: restore_comment_tex(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [restore_comment_tex(v, field) for v in value]
+    if isinstance(value, str) and (field in {
+            "quote", "reason", "proof", "check", "counterexample", "why", "claim"}
+            or (field in {"verification", "conclusion"} and os.getenv("L2T_GPU_ECONOMY") == "1")):
+        return _COMMENT_TEX.sub(lambda m: _PREFIX[m[0][0]] + m[0][1:], value)
+    return value
+
+
 def _call_json(complete, messages, *, stage: str, validate=None) -> dict:
     """调一次并解析成 JSON 对象，**同一阶段**最多做一次有界纠正重试。
 
@@ -1220,7 +1548,7 @@ def _call_json(complete, messages, *, stage: str, validate=None) -> dict:
     def _once(msgs):
         raw = _call(complete, msgs, stage=stage)
         finish = str(getattr(complete, "last_finish_reason", "") or "")
-        return _check(parse_model_json(raw, finish_reason=finish))
+        return _check(restore_comment_tex(parse_model_json(raw, finish_reason=finish)))
 
     try:
         first = None
@@ -1445,7 +1773,7 @@ def _defend_focus_upheld(complete, block: dict, judgements: list[dict], *,
             for j in judgements
         ]
 
-    rows = "\n".join("L%d| %s" % (x["line"], x["text"]) for x in block["lines"])
+    rows = _body_text(block)
     claims = []
     for j in to_defend:
         claim_lines = [
@@ -1764,11 +2092,27 @@ def review(block, *, complete=None, workflow: str = DEFAULT_WORKFLOW,
                 stage="judge")
 
         elif workflow == "repeat-and-aggregate":
-            math_ev_text = "" if getattr(complete, "is_remote_http", False) else ev_text
+            remote = getattr(complete, "is_remote_http", False)
+            user = _fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
+                         evidence="" if remote else ev_text, reference=ref_text, steps="")
+            comparison = ""
+            if remote and runs == 2 and os.getenv("L2T_GPU_ECONOMY") == "1":
+                if ctx_text:
+                    user = _shared_judge_prefix(blk, user)
+                # 保留一路全盲推导。另一路只追加同时间、同式而外层分组不同的转写，不能据此直接判错。
+                line_ids = {row["line"] for row in blk["lines"]}
+                refs = []
+                for ev in blk["evidence"]:
+                    span = ev.get("grouping_lines")
+                    if (isinstance(span, list) and len(span) == 2 and ev["src"].startswith("ocr:")
+                            and all(isinstance(n, int) and n in line_ids for n in span) and span[0] <= span[1]):
+                        refs.append(dict(ev, text=f"对照 L{span[0]}–L{span[1]} " + ev["text"]))
+                if refs:
+                    comparison = (_evidence_text({"evidence": refs[:2]})
+                                  + "\n仅作旁证，转写可能有误。按上游定义分别推出两支，核实括号作用域。"
+                                  "仅有转写差异不报错，有独立推导证明正文矛盾才报告并引用正文。")
             specs = [
-                ("judge-%d" % i, _lane_system(JUDGE_SYSTEM, i, runs),
-                 _fill(JUDGE_USER, where=where, title=title, context=ctx_text, body=body,
-                       evidence=math_ev_text, reference=ref_text, steps=""),
+                ("judge-%d" % i, _lane_system(JUDGE_SYSTEM, i, runs), user + (comparison if i == 2 else ""),
                  True, "judge", True)
                 for i in range(1, runs + 1)
             ]

@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 import tempfile
+import threading
+import weakref
 from pathlib import Path
 
 from . import config, summarize
@@ -54,7 +56,7 @@ HEADING = re.compile(r"^\\(?:sub)*section\*?\{")
 QUESTION = re.compile(r"例题|习题|练习|题目|思考题|作业|例\s*[\d一二三四五：:]|解[：:]|题\s*\d|\\begin\{(?:example|exercise|problem)\}")
 
 
-def paragraphs(body):
+def paragraphs(body, *, focus=False):
     rows = []
     start = level = 0
     in_question = False
@@ -66,7 +68,10 @@ def paragraphs(body):
         if QUESTION.search(line):
             in_question = True
         level += line.count(r"\begin{") - line.count(r"\end{")
-        level += line.count(r"\[") - line.count(r"\]")
+        # 图注的 \\[2pt] 是换行，不能把此后的整讲当作未闭合的陈列公式。
+        # 导读选题和高亮共用同一组边界。精简版的既有删节编号与缓存保持不变。
+        delimiters = line.replace(r"\\", "") if focus else line
+        level += delimiters.count(r"\[") - delimiters.count(r"\]")
         level += len(re.findall(r"(?<!\\)\{", line)) - len(re.findall(r"(?<!\\)\}", line))
         sentence = re.search(r"[。！？][}]*$", line)
         display = line.endswith(r"\]")
@@ -183,10 +188,23 @@ _FOCUS_PROMPT = """你在为学生编写考前自测。只选择读完一整讲�
 返回 JSON 对象 {"points":[{"id":原文段落的整数编号,"question":"问题？"}]}。全讲最多五个问题，最重要的优先，允许空数组。"""
 _STAMP = re.compile(r"\\tsmarkcopy\{[^{}]*\}|\\tsmark\{[^{}]*\}\{[^{}]*\}")
 _UNSAFE = re.compile(r"\\(?:begin|end|item|label|ref|input|includegraphics|maketitle|newcommand|vspace|pagebreak|par|footnote|verb)\b|[？?]")
+_FOCUS_LOCK = threading.Lock()
+_FOCUS_GATES = weakref.WeakValueDictionary()
+
+
+def _focus_context(text):
+    """只压缩标准插图的版式和跳转信息，保留原图号、图注、公式和其他正文。"""
+    if r"\includegraphics" not in text:
+        return text
+    text = re.sub(r"(?m)^\\includegraphics(?:\[[^\n\]]*\])?\{pictures/fig_[^{}\n]+\}[ \t]*$", "", text)
+    text = re.sub(r"(?m)^\\(?:begin|end)\{center\}[ \t]*$", "", text)
+    text = re.sub(r"\\tstamp\{[0-9:]+\}\{图 · [0-9:]+ · figure:fig\\_\d+\}\\allowbreak", "", text)
+    return re.sub(r"(?m)^\\\\\[2pt\]\{\\small\\textbf\{(图 \d+)\}\\quad (.+?)\s*\}\\label\{fig:\d+\}$",
+                  r"\1 \2", text).strip()
 
 
 def _select_focus(body):
-    rows = paragraphs(body)
+    rows = paragraphs(body, focus=True)
     if len(body) < 800:
         return {}
     sources = {}
@@ -203,7 +221,7 @@ def _select_focus(body):
         if QUESTION.search(t):
             exercise = True
         clean = _STAMP.sub("", t)
-        sources[i] = clean
+        sources[i] = _focus_context(clean)
         if (exercise or i == section or _UNSAFE.search(t) or not 18 <= len(clean) <= 340
                 or clean.count(r"\[") != clean.count(r"\]") or clean.count(r"\[") > 1
                 or clean.count("$") % 2 or not re.search(r"[。！]}\s*$|。$|\\\]$", clean)):
@@ -233,13 +251,24 @@ def card_questions(cards):
 def _focus_questions(sources, eligible):
     if not eligible:
         return {}
-    material = "\n".join(f"[{i}]{'★' if i in eligible else ''} {t}" for i,t in sources.items())
-    key = hashlib.sha256((_FOCUS_PROMPT + material).encode()).hexdigest()
+    # 缓存沿用逐段编号的完整格式。正文与可选位置没变的旧导读、卡片无需重新付费。
+    numbered = "\n".join(f"[{i}]{'★' if i in eligible else ''} {t}" for i,t in sources.items())
+    key = hashlib.sha256((_FOCUS_PROMPT + numbered).encode()).hexdigest()
     cache = config.runtime_dir() / "editions" / ("focus-" + key + ".json")
+    # 同一篇讲义并发导出多个配色/版式时，等待第一次选题落盘，不重发整讲。
+    with _FOCUS_LOCK:
+        gate = _FOCUS_GATES.setdefault(cache, threading.Lock())
+    with gate:
+        return _cached_focus_questions(cache, sources, eligible)
+
+
+def _cached_focus_questions(cache, sources, eligible):
     try:
         if cache.is_file():
             points = json.loads(cache.read_text(encoding="utf8"))
         else:
+            material = "\n".join(f"[{i}]★ {t}" if i in eligible else t for i,t in sources.items())
+            prompt = _FOCUS_PROMPT.replace("逐段编号", "分段")
             cfg = dict(config.llm_settings(config.load()), temperature=0, thinking=False,
                        json_output=True, max_tokens=1200, timeout=60, _usage_stage="讲义重点导读")
             # 长讲义只送可选段落与标题，按原顺序保留编号。
@@ -248,7 +277,7 @@ def _focus_questions(sources, eligible):
                                      if i in eligible or HEADING.match(t))
             if len(material) > 60000:
                 return {}
-            answer = summarize._chat(cfg, [{"role":"system", "content":_FOCUS_PROMPT},
+            answer = summarize._chat(cfg, [{"role":"system", "content":prompt},
                                            {"role":"user", "content":material}])
             points = json.loads(answer[answer.index("{"):answer.rindex("}")+1])["points"]
             if not isinstance(points, list):
@@ -283,7 +312,7 @@ def highlight_key_points(body, points, *, marker=False):
         return body
     remaining = dict(points)
     out = []
-    rows = iter(paragraphs(body))
+    rows = iter(paragraphs(body, focus=True))
     for text, _ in rows:
         question = remaining.pop(text.strip(), None)
         # 逗号结尾的公式连同紧接的短注释一起突出，避免丢掉限制条件。
@@ -502,7 +531,10 @@ def render(tex, style, *, layout=""):
 \ctexset{
  section={format=\raggedright\large\bfseries\color{jxAccent},numberformat=\colorbox{jxTint},beforeskip=9pt,afterskip=4pt},
  subsection={format=\raggedright\normalsize\bfseries\color{jxAccent},beforeskip=6pt,afterskip=3pt},
- subsubsection={format=\raggedright\normalsize\bfseries\color{jxAccent},beforeskip=5pt,afterskip=2pt}}
+ subsubsection={format=\raggedright\normalsize\bfseries\color{jxAccent},beforeskip=5pt,afterskip=2pt},
+ % Run-in headings plus a full-width highlight overflow the line.
+ paragraph={runin=false,beforeskip=4pt,afterskip=1pt},
+ subparagraph={runin=false,beforeskip=3pt,afterskip=1pt}}
 \makeatletter
 \renewcommand{\maketitle}{\begingroup\noindent{\Large\bfseries\@title}\par\vskip 3pt\endgroup}
 \makeatother

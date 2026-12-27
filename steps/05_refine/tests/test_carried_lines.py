@@ -51,6 +51,19 @@ class CarriedLinesTest(unittest.TestCase):
             b.panel = None
         self.assertEqual(ingest._drop_carried_lines(boards), [])
 
+    def test_similarity_upper_bounds_preserve_boundary_and_same_page(self):
+        def page(name, *texts):
+            return BoardInfo(name, name, 0, 1, panel="1", lines=[
+                _line(f"{name}{i}", text, 1) for i, text in enumerate(texts)])
+        first = "abcdefghijklmnopqrst"
+        second = first[:17] + "123"  # 17/20，恰好 0.85
+        a = page("a", first, first)
+        b = page("b", second, first[::-1], first)
+        b.lines[-1].teaching["writing"] = "new"
+        c = page("c", "456" + second[3:])  # 只与被去掉的 b0 相似
+        self.assertEqual([x.key for x in ingest._drop_carried_lines([a, b, c])], ["b0", "c0"])
+        self.assertEqual([x.key for x in a.lines + b.lines], ["a0", "a1", "b1", "b2"])
+
 
 if __name__ == "__main__":
     unittest.main()

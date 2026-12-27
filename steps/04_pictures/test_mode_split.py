@@ -69,7 +69,7 @@ class PptNoBeautifyTest(unittest.TestCase):
                 def __init__(self, _cfg):
                     self.usage = {"requests": 1}
 
-                def vision_chat(self, *args, **kwargs):
+                def chat(self, *args, **kwargs):
                     return ('{"is_figure": true, "caption": "测试示意图", "anchor": "图1"}', {})
 
             import api_base
@@ -80,6 +80,7 @@ class PptNoBeautifyTest(unittest.TestCase):
             pic = doc["pictures"][0]
             self.assertNotIn("image_clean", pic)
             self.assertEqual(pic.get("figure_mode"), "ppt-direct")
+            self.assertEqual(pic.get("caption"), "测试示意图")
         finally:
             td.cleanup()
 

@@ -206,6 +206,11 @@ def weighted_similarity(
     q_w_total = sum(idf.get(k, 1.5) for k in q_terms)
     d_w_total = sum(idf.get(k, 1.5) for k in d_terms)
     inter_w = sum(idf.get(k, 1.5) for k in q_terms if k in d_terms)
+    return _score_overlap(q_w_total, d_w_total, inter_w, len(q_chars), len(d_chars),
+                          sum(1 for c in q_chars if c in d_chars))
+
+
+def _score_overlap(q_w_total, d_w_total, inter_w, q_c_n, d_c_n, c_inter):
     if q_w_total > 0 and d_w_total > 0:
         cov_q = inter_w / q_w_total
         cov_d = inter_w / d_w_total
@@ -215,10 +220,7 @@ def weighted_similarity(
         term_score = 0.0
 
     # 2. 字符级交叠（缓解 ASR 同音错字，如「柯西」→「科西」、「导子」→「刀子」）
-    q_c_n = len(q_chars)
-    d_c_n = len(d_chars)
     if q_c_n > 0 and d_c_n > 0:
-        c_inter = sum(1 for c in q_chars if c in d_chars)
         char_cov = c_inter / q_c_n
         char_prec = c_inter / d_c_n
         char_score = 0.6 * char_cov + 0.4 * math.sqrt(char_cov * char_prec)
@@ -227,7 +229,7 @@ def weighted_similarity(
         char_score = 0.0
 
     # 2-gram 为主、单字为辅（query 太短无 2-gram 时退回单字）
-    if q_terms:
+    if q_w_total:
         combined = 0.78 * term_score + 0.22 * char_score
         coverage = cov_q
     else:
@@ -281,10 +283,12 @@ class ASRWindowIndex:
 
         self.idf = compute_idf(self.row_terms)
 
-        # 预构建合法多尺度窗口特征（每个起点 j 最多 max_win 个窗口）
-        self.windows: list[list[tuple[int, Counter[str], Counter[str], bool]]] = []
+        # 按术语和单字建立倒排索引，每个词在同一窗口只计一次。
+        # 预存分母以免每个正文句子再次遍历全部窗口的词表。
+        self._terms: dict[str, list[int]] = {}
+        self._chars: dict[str, list[int]] = {}
+        self._windows: list[tuple[int, int, float, int, bool]] = []
         for j in range(self.n):
-            w_list: list[tuple[int, Counter[str], Counter[str], bool]] = []
             acc_t: Counter[str] = Counter()
             acc_c: Counter[str] = Counter()
             all_chit = True
@@ -297,8 +301,12 @@ class ASRWindowIndex:
                 acc_t = acc_t + self.row_terms[end_j - 1]
                 acc_c = acc_c + self.row_chars[end_j - 1]
                 all_chit = all_chit and self.row_chitchat[end_j - 1]
-                w_list.append((end_j, acc_t, acc_c, all_chit))
-            self.windows.append(w_list)
+                idx = len(self._windows)
+                self._windows.append((j, end_j, sum(self.idf[k] for k in acc_t), len(acc_c), all_chit))
+                for k in acc_t:
+                    self._terms.setdefault(k, []).append(idx)
+                for k in acc_c:
+                    self._chars.setdefault(k, []).append(idx)
 
     def score_query_all_starts(
         self,
@@ -316,21 +324,27 @@ class ASRWindowIndex:
         out: list[tuple[float, float, int]] = [(0.0, 0.0, j + 1) for j in range(self.n)]
         if not q_t and not q_c:
             return out
-        for j in range(lo, hi):
-            best_s = 0.0
-            best_cov = 0.0
-            best_end = j + 1
-            for end_j, d_t, d_c, all_chit in self.windows[j]:
-                sc, cov = weighted_similarity(q_t, q_c, d_t, d_c, self.idf)
-                if all_chit:
-                    sc *= 0.45
-                # 轻微偏好更紧凑的窗口，避免把无关上下文吞进来拉高起点偏移
-                sc_adj = sc - 0.008 * (end_j - j - 1)
-                if sc_adj > best_s:
-                    best_s = sc_adj
-                    best_cov = cov
-                    best_end = end_j
-            out[j] = (max(0.0, best_s), best_cov, best_end)
+        weights = {}
+        hits = Counter()
+        q_total = sum(self.idf.get(k, 1.5) for k in q_t)
+        # 维持原查询顺序并仍使用 sum，避免浮点舍入改变并列时的选择。
+        for k in q_t:
+            for idx in self._terms.get(k, ()):
+                weights.setdefault(idx, []).append(self.idf[k])
+        for k in q_c:
+            hits.update(self._chars.get(k, ()))
+        # 无交集的窗口得分为零。先短后长处理，保留并列时原有的短窗优先。
+        for idx in sorted(weights.keys() | hits.keys()):
+            j, end_j, d_total, d_chars, all_chit = self._windows[idx]
+            if not lo <= j < hi:
+                continue
+            sc, cov = _score_overlap(q_total, d_total, sum(weights.get(idx, ())),
+                                     len(q_c), d_chars, hits[idx])
+            if all_chit:
+                sc *= 0.45
+            sc_adj = sc - 0.008 * (end_j - j - 1)
+            if sc_adj > out[j][0]:
+                out[j] = (sc_adj, cov, end_j)
         return out
 
     def best_match(

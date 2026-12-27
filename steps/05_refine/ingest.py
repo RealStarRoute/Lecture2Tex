@@ -545,9 +545,10 @@ def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
             continue
         if len(text) < 120 and _OCR_META.search(text):
             continue
-        compact = re.sub(r"[\s\[\]【】()（）{}<>?？,，。.;；:：]", "", text)
-        if not compact or (len(text) <= 12 and ("?" in text or "？" in text)):
-            continue                         # [?] 是“整块看不清”占位，不是板书
+        # 与 03 collect_board_ocr 保持一致，短题干和 x=? 也有教学含义。
+        compact = re.sub(r"\\(?:text|mathrm)\b|[\s\\$\[\]【】()（）{}<>?？,，。.;；:：]", "", text)
+        if not compact or (len(text) <= 12 and re.search(r"\[\s*[?？]\s*\]", text)):
+            continue
         if board.mode == "classroom" and _is_whole_board_region(r, doc) and latex:
             chunks = [(part, part, r.get("kind")) for part in _split_whole_board(text)]
         else:
@@ -569,6 +570,7 @@ def _region_lines(doc: Any, board: BoardInfo, board_t: float | None,
 
 def _find_board_ocr_file(workdir: Path, image: str,
                          board_ocr_dir: Path | None) -> Path | None:
+    image = image.replace("\\", "/")
     stem = Path(image).stem
     cands: list[Path] = []
     if board_ocr_dir is not None:
@@ -580,12 +582,14 @@ def _find_board_ocr_file(workdir: Path, image: str,
 
 
 def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
-                 warnings: list[dict]) -> tuple[list[BoardInfo], list[OcrLine]]:
+                 warnings: list[dict]) -> tuple[list[BoardInfo], list[OcrLine], list[Any]]:
     raw = boards_doc.get("boards") if isinstance(boards_doc, dict) else boards_doc
     if not isinstance(raw, list):
         raise InputError("boards.json has no boards list")
     boards: list[BoardInfo] = []
     lines: list[OcrLine] = []
+    # 保留原始板序。某板 OCR 缺失时，后续证据和 --apply 的派生文件不能错配到前一板。
+    docs = [None] * len(raw)
     for bi, b in enumerate(raw):
         if not isinstance(b, dict):
             continue
@@ -618,8 +622,8 @@ def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
             _warn(warnings, "board_ocr_missing", f"board {image} has no OCR result", board=image)
         else:
             try:
-                doc = json.loads(oc.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                docs[bi] = doc = json.loads(oc.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
                 _warn(warnings, "board_ocr_unreadable", f"{oc}: {exc}", board=image)
                 doc = {}
             board.raw_path = str(oc)
@@ -637,7 +641,7 @@ def _load_boards(workdir: Path, boards_doc: Any, board_ocr_dir: Path | None,
             _warn(warnings, "board_time_unknown", f"board {image} has no t_done", board=image)
         boards.append(board)
     boards.sort(key=lambda x: (x.t_done is None, x.t_done or 0.0, x.key))
-    return boards, lines
+    return boards, lines, docs
 
 
 _FP_DROP = re.compile(r"\\(?:text|mathrm|textbf)\b|[\s$\\{}，。,.、：:；;（）()]")
@@ -665,22 +669,36 @@ def _drop_carried_lines(boards: list[BoardInfo]) -> list[OcrLine]:
     """
     from difflib import SequenceMatcher
 
-    seen: dict[tuple[str | None, str], list[str]] = {}
+    # 每个历史指纹只建一次索引。固定旧行为第二参数，保持 SequenceMatcher 的方向。
+    seen: dict[tuple[str | None, str], dict[str, SequenceMatcher]] = {}
     dropped: list[OcrLine] = []
     for b in boards:
         if b.panel is None:
             continue
-        prior = seen.setdefault((b.mode, b.panel), [])
+        prior = seen.setdefault((b.mode, b.panel), {})
         kept: list[OcrLine] = []
+        page = []
         for ln in b.lines:
             fp = _fingerprint(ln.text)
-            dup = len(fp) >= CARRY_MIN_CHARS and any(
-                SequenceMatcher(None, fp, old, autojunk=False).ratio() >= CARRY_SIMILARITY
-                for old in prior)
-            if ln.teaching.get("writing") == "new":
-                dup = False
+            page.append(fp)
+            dup = False
+            if len(fp) >= CARRY_MIN_CHARS and ln.teaching.get("writing") != "new":
+                if fp in prior:
+                    dup = True
+                else:
+                    for matcher in prior.values():
+                        matcher.set_seq1(fp)
+                        # 长度、字符频次都是实际匹配率的上界，只有两者都达标才做完整比对。
+                        if (matcher.real_quick_ratio() >= CARRY_SIMILARITY
+                                and matcher.quick_ratio() >= CARRY_SIMILARITY
+                                and matcher.ratio() >= CARRY_SIMILARITY):
+                            dup = True
+                            break
             (dropped if dup else kept).append(ln)
-        prior.extend(_fingerprint(ln.text) for ln in b.lines)
+        # 同一页内仍允许重复，续页还要参考已丢弃的近似匹配和标为新写的行。
+        for fp in page:
+            if fp not in prior:
+                prior[fp] = SequenceMatcher(None, "", fp, autojunk=False)
         b.lines = kept
     return dropped
 
@@ -909,17 +927,9 @@ def load_inputs(workdir: str | Path, asr_path: str | Path | None = None,
     if bp.exists():
         raw_ocr = json.loads(bp.read_text(encoding="utf-8"))
         source_paths["boards"] = str(bp)
-        board_docs = []
-        for b in raw_ocr.get("boards", []) if isinstance(raw_ocr, dict) else []:
-            f = _find_board_ocr_file(wd, str(b.get("image", "")), bod)
-            if f is not None:
-                try:
-                    board_docs.append(json.loads(f.read_text(encoding="utf-8")))
-                except (OSError, json.JSONDecodeError):
-                    pass
-        raw_ocr = {"boards": raw_ocr.get("boards", []) if isinstance(raw_ocr, dict) else [],
+        boards, lines, board_docs = _load_boards(wd, raw_ocr, bod, warnings)
+        raw_ocr = {"boards": raw_ocr["boards"] if isinstance(raw_ocr, dict) else raw_ocr,
                    "board_ocr": board_docs}
-        boards, lines = _load_boards(wd, raw_ocr, bod, warnings)
         from teaching import annotate
         annotate(wd, boards, raw_ocr["boards"], units)
         carried = _drop_carried_lines(boards)

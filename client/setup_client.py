@@ -190,6 +190,15 @@ def vision(check):
             dest.rename(path)
 
 
+TOOLS_TEX = (r"\documentclass[11pt]{ctexart}\usepackage{amsmath,amssymb,tikz,geometry,fancyhdr}"
+             r"\begin{document}讲义 $x^2$\end{document}")
+
+
+def check_media_tools(ffmpeg, ffprobe):
+    for exe in (ffmpeg, ffprobe):
+        subprocess.run([exe, "-version"], stdout=subprocess.DEVNULL, check=True)
+
+
 def tools(check):
     search = [str(BIN)]
     if check and os.environ.get("LECTURE_FFMPEG"):
@@ -223,12 +232,10 @@ def tools(check):
                         shutil.copyfileobj(source, out)
                     verify_digest(dest, files[name])
                     dest.rename(BIN / name)
-    for name in ("ffmpeg.exe", "ffprobe.exe"):
-        subprocess.run([shutil.which(name), "-version"], stdout=subprocess.DEVNULL, check=True)
+    check_media_tools(shutil.which("ffmpeg.exe"), shutil.which("ffprobe.exe"))
     with tempfile.TemporaryDirectory() as tmp:
         tex = Path(tmp) / "test.tex"
-        tex.write_text(r"\documentclass[11pt]{ctexart}\usepackage{amsmath,amssymb,tikz,geometry,fancyhdr}"
-                       r"\begin{document}讲义 $x^2$\end{document}", encoding="utf-8")
+        tex.write_text(TOOLS_TEX, encoding="utf-8")
         run(shutil.which("tectonic.exe"), *(["--only-cached"] if check else []), tex)
         check_files(tex.parent, ["test.pdf"])
 

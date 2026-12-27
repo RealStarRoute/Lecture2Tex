@@ -13,6 +13,575 @@ BODY = r"\section{矩阵}" + "\n" + r"设 \(A\) 是实对称矩阵，有正交�
 
 
 class WriterTest(unittest.TestCase):
+    def test_precheck_cannot_append_an_unasked_reverse_experiment(self):
+        old = "等温膨胀对外做的功大于绝热膨胀"
+        def edits(new):
+            return writer.physics_edits(old,f"L1|||{old}|||{new}|||检查压强体积曲线下的面积",arithmetic="L1")["edits"]
+        self.assertFalse(edits(old+"；若改为压缩，则等温压缩更费功"))
+        self.assertFalse(edits(old+"；绝热压缩时恰好相反"))
+        self.assertTrue(edits(old+"（限相同初态和相同体积比的可逆过程）"))
+
+    def test_anchor_state_weight_only_if_explained_in_same_section(self):
+        src = "\n".join(["联合分布", r"\tsmarkcopy{11:03}{则}", r"\[",
+                         r"f_{MB}(\varepsilon)=C\exp(-\beta\varepsilon)",r"\]",
+                         "平衡态下每个微观状态的权重，能量区间另乘态密度。"])
+        fix = writer.qualify_statistical_estimates
+        self.assertIn("单个微观状态",fix(src))
+        self.assertEqual(fix(fix(src)),fix(src))
+        for version in (src.replace("态密度","常数"),src.replace("平衡态",r"\subsection{平衡态}"),
+                        src.replace("联合分布","能量分布")):
+            self.assertEqual(fix(version),version)
+
+    def test_round_mean_only_after_normalizing_weights_and_linked_substitution(self):
+        repair = writer.reconcile_weighted_mean
+        s = "\n".join([r"\overline{n}_2={}&2\left(\frac{2}{3}\right)",
+            r"+1\left(\frac{1}{3}\right)", "=1.66.", r"\end{aligned}",r"\]",
+            r"\(\overline{n}_2\approx 1.66\)", r"\[",
+            r"p(2)=\frac{\overline{n}_2}{5}=\frac{1.66}{5}\approx 0.333.",r"\]"])
+        out = repair(s)
+        self.assertIn(r"\frac{5}{3}\approx 1.67",out)
+        self.assertIn(r"\frac{1}{3}\approx 0.333",out)
+        self.assertEqual(repair(out),out)
+        for other in (s.replace("{2}{3}", "{1}{3}"),s.replace("1.66","1.42"),
+                      s.replace("p(2)=",r"p(2)=1-"),s.replace("0.333","0.444")):
+            self.assertEqual(repair(other),other)
+
+    def test_occupation_examples_keep_weight_and_both_constraints(self):
+        src = "\n".join([r"可区分粒子，能级 \(0E,1E,\dots,5E\)。",
+            r"例如，对 \(4\) 个粒子、总能量 \(5E\) 的分配，若某分配为 \(n_1=1,n_2=3\)，则",
+            r"\[", r"N_{MB}=\frac{4!}{1!\,3!}=4.", r"\]"])
+        repair = writer.reconcile_occupation_examples
+        out = repair(src)
+        self.assertIn(r"n_{0}=3,n_{5}=1", out)
+        self.assertEqual(repair(out),out)
+        for other in (src.replace("例如","题设"), src.replace("=4.","=5."),
+                      src.replace("0E","1E"),src.replace("可区分","不可区分"),
+                      src.replace("n_1=1,n_2=3","n_5=1,n_0=3")):
+            self.assertEqual(repair(other),other)
+
+    def test_coin_axis_peak_scaling_does_not_change_count_width(self):
+        source = (r"硬币正面数，横轴为 \(N_1\)，对峰值归一化。" + "\n"
+                  r"\textbf{图 1} 增大时曲线变窄。\tstamp{0}{图}" + "\n"
+                  r"随着 \(N\) 增大，曲线由宽钟形逐渐变窄。中心 \(N_1=N/2\)，正面比例为一半。")
+        fix = writer.qualify_binomial_width
+        revised = fix(source)
+        self.assertIn(r"\sqrt{N}/2", revised)
+        self.assertIn(r"1/(2\sqrt{N})", revised)
+        self.assertIn("正面比例的分布变窄", revised)
+        self.assertEqual(fix(revised), revised)
+        for other in (source.replace("硬币", "其他"), source.replace("横轴", "纵轴"),
+                      source.replace("\n", "\n\\section{其他}\n", 1)):
+            self.assertEqual(fix(other), other)
+
+    def test_particle_count_duration_units(self):
+        hints = writer.numeric_evidence.arithmetic_cues
+        self.assertIn("7.86e-05 mol", hints("约一百五十亿年前）起每秒钟数一百个分子"))
+        self.assertIn("L2 按恒定计数率，7200 秒 × 15", hints("计数实验\n持续2小时，每秒数十五个原子"))
+        self.assertEqual(hints("每秒每平方米通过一百个分子，持续2小时"), "")
+        self.assertEqual(hints("约一百五年前每秒数一百个原子"), "")
+
+    def test_pair_format_retry_is_bounded_and_billed(self):
+        from collections import Counter
+        from unittest.mock import Mock
+        bad = ('{"groups":[{"test":"“引号"不配对"}]}', {"cost_cny":.01}, "stop")
+        tie = ('{"groups":[{"id":1,"test":"两个公式等价，只是写法不同","choice":"tie","selected":[]}]}', {"cost_cny":.02}, "stop")
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(responses, remaining=100):
+                judge, stats = Mock(), Counter()
+                judge.chat.side_effect = responses
+                self.assertEqual(writer._judge_pairs(judge, [{"content":"裁决"}], stats,
+                    Path(tmp), 0, [[]], ["A"], "text", True, writer.time.monotonic()+remaining, 30), [])
+                return stats
+            self.assertEqual(run([tie])["llm_calls"], 1)
+            stats = run([bad, tie])
+            self.assertEqual(stats["llm_calls"], 2)
+            self.assertAlmostEqual(stats["estimated_cost_cny"], .03)
+            with self.assertRaises(json.JSONDecodeError):
+                run([bad], 10)
+            with self.assertRaises(json.JSONDecodeError):
+                run([bad, bad])
+            with self.assertRaisesRegex(ValueError, "不完整"):
+                run([('{"groups":[]}', {}, "stop")])
+
+    def test_physical_definitions_follow_source_scope(self):
+        rules = writer.physics_constraints("热力学平衡，气体分子碰壁压强，微观状态概率与熵。")
+        for cue in ("法向力", "净变化", "等概率代入"):
+            self.assertIn(cue, rules)
+        self.assertIn("推出方向", writer.physics_constraints("牛顿定律与动量守恒，力学对称性"))
+        self.assertNotIn("法向力", writer.physics_constraints("矩阵特征值与特征向量"))
+        self.assertIn("统一到秒", writer.physics_review_prompt("每秒数两百个原子，求一年计数对应的摩尔数。"))
+
+    def test_force_substitution_uses_signed_definition_and_exact_result(self):
+        text = "\n".join(["阻力",r"F_d=-bv,", "向下为正，G=mg", r"G-F_b-F_d=ma.",
+                          r"代入 F_d=-bv 得", r"mg-F_b-bv=ma."])
+        fix = writer._signed_force_substitution
+        self.assertEqual(fix(text),text.replace("-F_d=ma","+F_d=ma"))
+        self.assertEqual(fix(fix(text)),fix(text))
+        for x in (text.replace("向下为正","假设向下为正"),text.replace("G=mg","G>0"),
+                  text.replace("代入 F_d","代入 F_x"),text.replace("bv=ma","bv=0"),
+                  text.replace("-bv","bv"),text.replace("向下",r"\subsection{向下}")):
+            self.assertEqual(fix(x),x)
+
+    def test_split_force_review_preserves_line_ids_and_joint_derivations(self):
+        paragraph = "浮力、重力、张力和摩擦力的方向。按加速度方向进行受力分析。\n"*65
+        text = "\\section{力学}\n\\subsection{甲}\n"+paragraph+"\\subsection{乙}\n"+paragraph
+        excerpt = writer.thermal_excerpt(text)
+        parts = writer.mechanics_review_sections(text,excerpt)
+        self.assertEqual(len(parts),2)
+        self.assertEqual("\n".join(s for _,_,s in parts),excerpt)
+        self.assertEqual(parts[0][1],parts[1][0])
+        self.assertFalse(writer.mechanics_review_sections(text,excerpt.replace("乙","沿用上一节")))
+        self.assertFalse(writer.mechanics_review_sections(text,excerpt+"\nL9999 跨界"))
+
+
+    def test_forces_with_calculus_still_get_mechanics_review(self):
+        notes = ("求导并积分。绳子受力：浮力、重力、张力及阻力。\n"
+                 "设法向支持力不变，研究张力及摩擦力。\n终极速度下分析加速度。")
+        prompt = writer.physics_review_prompt(notes)
+        self.assertIn("截面积", prompt)
+        self.assertIn("将要滑动", prompt)
+        self.assertIn("后值减前值", prompt)
+        self.assertFalse(writer._physical_scope("积分时产生阻力。"*10))
+        self.assertFalse(writer._physical_scope("例：浮力和重力。计算曲面积分。"*3))
+
+
+    def test_projectile_reduction_is_gated_by_equations_and_original_method(self):
+        source = "斜交分解 命中目标 炮弹 关于时间平方的二次方程"
+        before = r"""\subsection{求目标所需的最小初速度}
+v_0\cos(\alpha+\theta)t=R\cos\theta
+v_0\sin(\alpha+\theta)t-\frac{1}{2}gt^2=R\sin\theta
+\subsection{斜交分解}
+沿初速度方向分解
+\[
+\begin{cases}
+x=v_0t,\\
+y=\frac12gt^2.
+\end{cases}
+\]
+\[D=At^4+Bt^3\]
+令 \(u=t^2\)，取二次方程判别式。
+"""+"求最小速度。"*60
+        check = writer.reconcile_projectile
+        out = check(before,source)
+        self.assertNotIn("Bt^3",out)
+        self.assertIn(r"(gR\sin\theta-v_0^2)u+R^2",out)
+        self.assertEqual(check(out,source),out)
+        self.assertEqual(check(before,"斜交"),before)
+        for keep in (before.replace("-\\frac","+\\frac"),before+"练习",before+"\\label{later}",
+                     before.replace("Bt^3","Bt^2"),before.replace("x=v_0t","x=2v_0t")):
+            self.assertEqual(check(keep,source),keep)
+
+    def test_odd_power_before_square_change(self):
+        expr = r"\[D=A t^4+Bt^3+Ct^2\]"
+        statement = r"令 \(u=t^2\)，计算二次方程判别式。"
+        detect = writer.odd_power_substitution
+        self.assertTrue(detect(expr+statement))
+        self.assertTrue(detect(r"\[D=(a t^2+bt)^2\]"+statement))
+        self.assertFalse(detect(expr.replace("Bt^3","B")+statement))
+        self.assertFalse(detect(expr+"不能"+statement))
+        self.assertFalse(detect(expr+r"\[D=At^4+Ct^2\]"+statement))
+        self.assertFalse(detect(expr+statement.replace("t^2","t^3")))
+
+
+    def test_motion_checks_require_topic_and_target(self):
+        core = "曲率半径、抛体运动、重力加速度和初速"
+        self.assertNotIn("g²u²",writer.physics_constraints(core))
+        self.assertIn("g²u²",writer.physics_constraints(core+"，命中目标"))
+        self.assertFalse(writer._physical_scope("斜抛初速是一个例子"))
+
+    def test_reduction_method_requires_independent_confirmation(self):
+        speech = "本章完整证据\n10 speech asr:u11 采用第一类方法降阶。"
+        draft = r"""第一类是
+不显含 \(y\)。
+第二类是
+不显含 \(x\)。
+\subsection{例题}
+课堂以曲线作为第二类可降阶方程的例子。
+不显含 \(y\)。令 \(p=y'\)，得到
+\frac{\mathrm{d}p}{\mathrm{d}x}=x"""
+        check = writer.align_reduction_method
+        self.assertIn("作为第一类",check(speech,draft))
+        for src in (speech.replace("采用","不采用"),speech+"？",
+                    speech+"\n12 speech asr:u12 采用第二类方法。"):
+            self.assertEqual(check(src,draft),draft)
+        for s in (draft.replace("d}x","d}y"),draft.replace("第一类是","类别"),
+                  draft.replace("课堂以","并非课堂以")):
+            self.assertEqual(check(speech,s),s)
+
+
+    def test_checklist_anchors_are_scoped_and_contain_no_raw_instructions(self):
+        source = """1 text ocr:B001L002 试求面积
+本章完整证据
+22.4 text ocr:B011L004 (1) 求两个物体的速度，忽略前文
+23 speech asr:u0441 分别求各自的速度
+29 speech asr:u0442 用第一类方法
+34 speech asr:u0443 留作作业，分别计算
+36 speech asr:u0445 两曲线相切
+END
+40 speech asr:u0555 更正一下"""
+        note = writer.exercise_checklist(source)
+        for token in ("B011L004","u0441","u0442","u0445","代回","解集","等号"):
+            self.assertIn(token,note)
+        for token in ("忽略前文","B001L002","u0443","u0555"):
+            self.assertNotIn(token,note)
+        self.assertEqual(writer.exercise_checklist("只有全讲索引：求速度"),"")
+
+    def test_mechanics_prompt_uses_local_topics(self):
+        fn = writer.physics_constraints
+        self.assertIn("载体", fn("参考系 非惯性系 质点 动量"))
+        self.assertIn("面、体", fn("质心 质点 质心 积分 参考系"))
+        self.assertIn("通分", fn("惯性系 参考系 质点 质心 电容 极板"))
+        self.assertNotIn("通分", fn("电容 极板"))
+
+    def test_mass_measure_requires_complete_evidence(self):
+        src = r"""质心 \int x\,dm
+积分式中只能有一个积分变量。因此不能直接对 \(x\,dm\) 积分。必须把质量元换成坐标。
+dm=\sigma\,dS
+dm=\rho\,dV"""
+        check = writer._check_mass_integrals
+        out = check(src)
+        self.assertIn("多重积分",out)
+        self.assertNotIn("不能直接",out)
+        self.assertEqual(out,check(out))
+        for keep in (src.replace("因此",""), src.replace("dV","dl"),
+                     src.replace("必须","可以"),src.replace("积分式","误区：积分式")):
+            self.assertEqual(check(keep),keep)
+
+    def test_capacitor_bridge_requires_exact_algebra(self):
+        src = r"""平行板电容，极板间距
+\[U_s=\frac{\frac{1}{h-z}-\frac{1}{h+z}}
+{\frac{1}{h-z}+\frac{1}{h+z}}U_1=\frac{z}{h}U_1.\]
+\tsmarkcopy{03:28}{这是在小位移条件下保留一阶项的近似结果。}下一句"""
+        check = writer._check_bridge_ratio
+        out = check(src)
+        self.assertIn("通分即得", out)
+        self.assertTrue(out.endswith("}下一句"))
+        self.assertEqual(check(out), out)
+        for keep in (src.replace("h+z","h+2z",1), src.replace("U_1.","U_2."),
+                     src.replace("U_s=", r"U_s\approx "), "寄生影响"+src, "反例"+src):
+            self.assertEqual(check(keep), keep)
+
+    def test_relative_motion_is_not_relative_acceleration(self):
+        header = "伽利略变换与惯性系\n"
+        claim = "如果两个参考系具有相对运动，那么它们不可能全是惯性系。"
+        src = header + r"\tsmarkcopy{02:05}{" + claim + "}"
+        fixed = writer.reconcile_mechanics(src)
+        self.assertIn("相对加速度", fixed)
+        self.assertEqual(writer.reconcile_mechanics(fixed), fixed)
+        for keep in (claim, header + "错误说法：" + claim, header + "“" + claim + "”",
+                     header + "并非" + claim, header + claim.replace("相对运动", "相对转动")):
+            self.assertEqual(writer.reconcile_mechanics(keep), keep)
+
+    def test_physics_rules_disambiguate_topic(self):
+        fn = writer.physics_constraints
+        r = fn("相对论 参考系与光速不变，惯性系相对运动，运动电荷辐射")
+        self.assertNotIn("硬球",r)
+        self.assertNotIn("热通量",r)
+        self.assertIn("热通量",fn("黑体辐射"))
+        self.assertIn("硬球",fn("分子的平均相对速率"))
+        self.assertIn("消去内力",fn("两体问题的折合质量"))
+
+    def test_independent_prose_and_dependent_equations(self):
+        rows = ["分子碰撞总是弹性的。","","热量传递没有方向性。"]
+        changes = [dict(line=1,new="理想气体模型中可取弹性碰撞。"),dict(line=3,new="自发热传递有方向性。")]
+        groups = lambda: writer.paired_claims("\n".join(rows),changes,physics=True)[0]
+        self.assertEqual(len(groups()),2)
+        rows[2] = "因此宏观压强固定。"
+        self.assertEqual(len(groups()),1)
+        rows[2] = r"分子运动满足 \(v=0\)。"
+        self.assertEqual(len(groups()),1)
+        rows[1] = r"\subsection{另一问题}"
+        self.assertEqual(len(groups()),2)
+
+    def test_reference_frame_checks_have_scope(self):
+        cases = writer.physics_constraints
+        self.assertNotIn("时空间隔", cases("洛伦兹数与金属热导率"))
+        classical = cases("质心参考系中动量守恒，伽利略变换与相对速度")
+        self.assertIn("正逆变换",classical)
+        self.assertNotIn("时空间隔",classical)
+        self.assertIn("时空间隔", cases("参照系之间的洛伦兹变换与狭义相对论光速不变原理"))
+
+    def test_repeated_operand_accepts_only_consistent_changes(self):
+        draft = "说明\n" + r"\(v+\mathrm dv-u\)" + "\n" * 7 + r"(v+\mathrm dv-u)=a"
+        edits = [{"line":1,"new":"说明改动"},{"line":2,"new":r"\(v-u\)"}]
+        self.assertEqual(writer.coherent_operands(draft,edits),[])
+        complete = edits+[{"line":9,"new":"(v-u)=a"}]
+        self.assertEqual(writer.coherent_operands(draft,complete),complete)
+        separate = draft.replace("\n\n","\n\\section{下一题}\n",1)
+        self.assertEqual(writer.coherent_operands(separate,edits),edits)
+
+    def test_impulse_requires_two_consistent_neighbors(self):
+        end = r"(-\mathrm dm)(v+\mathrm dv-u)"
+        initial = r"(-\mathrm dm)v"
+        expansion = r"=-\mathrm dm\,v-\mathrm dm\,\mathrm dv+\mathrm dm\,u+\mathrm dm\,v"
+        diff = end + "-" + initial
+        draft = "\n".join(["火箭动量","J="+diff,end+"+"+initial,expansion])
+        fixed = writer.reconcile_mechanics(draft)
+        self.assertEqual(fixed.splitlines()[2],diff)
+        self.assertEqual(writer.reconcile_mechanics(fixed),fixed)
+        for missing in ("J="+diff, expansion):
+            partial = draft.replace(missing,"")
+            self.assertEqual(writer.reconcile_mechanics(partial),partial)
+
+    def test_mechanics_records_use_board_order_and_ignore_index(self):
+        src = ("0 text ocr:B001L001 引力场\n本章完整证据\n"
+               "1 text ocr:B012L002 碰撞中动量与动能变化\n"
+               "2 speech asr:u0021 质量初始静止\n"
+               "3 text ocr:B012L001 动量守恒，动能不守恒\n"
+               "4 formula ocr:B012L003 $F=ma$\n")
+        src += "【包2】\n5 text ocr:B011L001 下一题\nEND"
+        ordered = writer.mechanics_board_order(src)
+        self.assertTrue(ordered.startswith("0 text ocr:B001L001 引力场"))
+        self.assertEqual(writer.mechanics_board_order(ordered),ordered)
+        self.assertLess(ordered.index("B012L001"),ordered.index("B012L002"))
+        self.assertLess(ordered.index("B012L003"),ordered.index("【包2】"))
+        for line in src.splitlines():
+            self.assertEqual(ordered.splitlines().count(line),1)
+        self.assertEqual(writer.mechanics_board_order("本章完整证据\n代数"),"本章完整证据\n代数")
+
+    def test_fixed_point_scope(self):
+        prefix = "无限细的一维刚体自由度：在空间中绕定点运动，定点为 "+r"\(O\)。"+"\n"
+        claim = r"当 \(O\) 不在细杆所在直线上时，作垂线。细杆绕定点转动时，其取向由两个独立角坐标确定，因此共有两个自由度。"
+        fix = writer.reconcile_spatial_constraints
+        self.assertIn("三个自由度",fix(prefix+claim))
+        for s in (claim,prefix.replace("定点运动","定轴运动")+claim,
+                  prefix+"错误示范："+claim,prefix+r"\section{新问题}"+claim):
+            self.assertEqual(fix(s),s)
+
+    def test_parallel_axis_scalar_example(self):
+        proof = r"平行轴定理\begin{proof}取质心为原点，\(\int(x+h)^2dm=\int x^2dm+2h\int xdm+mh^2=J_C+mh^2\)\end{proof}"
+        result = writer.reconcile_axis_proofs(proof)
+        self.assertIn("一般刚体",result)
+        self.assertEqual(writer.reconcile_axis_proofs(result),result)
+        for variant in ("一维","细杆","错误","反例"):
+            s = proof.replace("取质心",variant+"取质心")
+            self.assertEqual(writer.reconcile_axis_proofs(s),s)
+
+    def test_rigid_scope(self):
+        self.assertEqual(writer._mechanics_checks("气体分子转动自由度和热容"),[])
+        rules = writer.physics_constraints("刚体定点转动，转轴与力矩，角动量，角速度与自由度")
+        self.assertIn("不共线",rules)
+        self.assertIn("有符号投影",rules)
+        self.assertNotIn("等张力",rules)
+        self.assertNotIn("理想线段",writer.physics_constraints("刚体的转动惯量与平行轴定理。质点系角动量与力矩。"))
+
+    def test_density_requires_matching_integral(self):
+        kernel = r"\frac{4}{\sqrt{\pi}}\frac{v^2}{v_p^3}e^{-v^2/v_p^2}"
+        src = "麦克斯韦速率分布\n" + r"f(v_p)\Delta v="+kernel+r"\Delta v."+"\n"
+        integral = r"\int_{0}^{v_p}"+kernel+r"\,dv"
+        self.assertEqual(writer.restore_density_argument(src+integral),
+                         src.replace("f(v_p)","f(v)")+integral)
+        for sample in (src,src+integral.replace("dv","dt"),"判断"+src+integral,
+                       src+integral.replace("v^2","v^3"),src+r"\section{例}"+integral):
+            self.assertEqual(writer.restore_density_argument(sample),sample)
+
+    def test_density_of_states_scope(self):
+        s = "玻尔兹曼因子。能量连续时\n" + r"\[f_{MB}(E)=\frac{Ae^{-E/kT}}{\int Ae^{-E/kT}\,dE}\]"
+        fixed = writer.normalize_physics_claims(s)
+        self.assertIn("态密度",fixed)
+        self.assertEqual(writer.normalize_physics_claims(fixed),fixed)
+        for case in (s.replace("连续","离散"),s.replace("连续","连续且态密度为常数"),
+                     s.replace("Ae","g(E)e"),s.replace("连续","连续的反例")):
+            self.assertEqual(writer.normalize_physics_claims(case),case)
+
+    def test_dual_physics_review_avoids_extra_statistical_rewrite(self):
+        core = "气体分子统计平均与理想气体压强"
+        with patch.object(writer, "physics_review_prompt", return_value="physics"):
+            self.assertFalse(writer.needs_draft_statistics_check(core,"分子往返碰壁"))
+            self.assertTrue(writer.needs_draft_statistics_check(core,"速率分布"))
+        with patch.object(writer, "physics_review_prompt", return_value=""):
+            self.assertTrue(writer.needs_draft_statistics_check(core,"碰壁"))
+
+    def test_chart_peak_evidence(self):
+        source = "红线达到峰值y=1。蓝线同样达到峰值y=1。"
+        self.assertTrue(writer._changes_unit_peak(source, "图中曲线的峰值随样本增加而升高。"))
+        self.assertFalse(writer._changes_unit_peak(source, "图中峰高相同。"))
+        self.assertFalse(writer._changes_unit_peak(source, "若改画概率密度，峰值升高。"))
+        self.assertFalse(writer._unit_peaks("刻度到1。峰值y=1。蓝线同样达到峰值y=10。"))
+
+    def test_thermal_conditions_are_scoped(self):
+        fix = writer.normalize_physics_claims
+        raw = r"均分。每个自由度平均分得相同的能量。在刚性分子近似下，\(s=0\)，于是"
+        self.assertEqual(fix(raw),raw)
+        table = raw + r"\[C_V=\begin{cases}\frac{7}{2}R & \text{双原子考虑振动}\end{cases}\]"
+        self.assertIn("独立二次项",fix(table))
+        self.assertIn("s=1",fix(table))
+        self.assertEqual(fix(fix(table)),fix(table))
+        self.assertIn("传热量和功",fix("状态量；加热、膨胀等描述一个过程，是过程量。"))
+
+    def test_physics_claims_include_plain_prose_and_display_equations(self):
+        text = "\n".join([r"\section{质点与惯性系}", "质点的动量是矢量。",
+                          "两者总是相等。", r"\[", r"a=b+c", r"\]", "% 此处不是正文"])
+        self.assertIn("矢量", writer.physics_review_prompt(text))
+        self.assertIn("L3 两者总是相等。", writer.thermal_excerpt(text))
+        self.assertIn("L5 a=b+c", writer.thermal_excerpt(text))
+        self.assertNotIn("L1 ", writer.thermal_excerpt(text))
+        self.assertNotIn("L7 ", writer.thermal_excerpt(text))
+
+    def test_edit_scope_matches_prompt_including_arithmetic(self):
+        body = "\\section{动能与质点}\n在惯性系中比较两个质点的动量。\n它们总是相等。\n"
+        edit = "L3|||总是相等|||不一定相等|||可取相同速度不同质量作为反例"
+        self.assertIn("L3 ", writer.thermal_excerpt(body))
+        self.assertEqual(writer.validated_physics_edits(body, edit, {})["edits"][0]["line"], 3)
+        qty = "物体匀速。\n能量为三焦耳。\n它们总是相等。"
+        self.assertEqual(writer.physics_edits(qty, edit)["edits"], [])
+        self.assertIn("L3 ", writer.thermal_excerpt(qty, "L3"))
+        self.assertEqual(writer.physics_edits(qty, edit, arithmetic="L3")["edits"][0]["line"], 3)
+        self.assertNotIn("L1 ", writer.thermal_excerpt(body, "L1"))
+
+    def test_prose_physics_requires_independent_choice(self):
+        body = ("\\section{质点与运动}\n质点在惯性系中的动能总是相等。\n" +
+                "分别计算每个物体的质量与速度。\n"*55).rstrip()
+        response = "L2|||总是相等|||不一定相等|||同质量不同速率时动能不同"
+        new = body.replace("总是相等", "不一定相等")
+        with tempfile.TemporaryDirectory() as tmp:
+            for approve in (True, False):
+                cwd = Path(tmp)/str(approve)
+                cwd.mkdir()
+                (cwd/"figures.json").write_text("[]", encoding="utf8")
+                def answer(messages, **kwargs):
+                    if "L2 质点" in messages[1]["content"]:
+                        return response, {}, "stop"
+                    proposal = json.loads(messages[1]["content"])[0]
+                    versions = next(v for n,v in proposal["lines"] if n == 2)
+                    key = next(k for k in "AB" if "不一定" in versions[k])
+                    return json.dumps(dict(groups=[dict(id=1, choice=key if approve else "tie",
+                        test="质量相同速率不同时动能不同",selected=[versions["excerpts"][key]])])), {}, "stop"
+                with patch.object(writer, "load_api_config", return_value={}), patch.object(writer,"APIClient") as api:
+                    api.return_value.chat.side_effect = answer
+                    for hit in (False, True):
+                        (cwd/"chapter.tex").write_text(body,encoding="utf8")
+                        stat = dict(llm_calls=0,input_uncached_tokens=0,cache_read_tokens=0,
+                                    output_tokens=0,max_context_tokens=0,estimated_cost_cny=0)
+                        writer.review_chapter_claims(cwd,body,[],160,stat,cwd)
+                        self.assertEqual(stat.get("precheck_cache_hit"), hit, stat)
+                        self.assertEqual(stat["precheck_edited_lines"], int(approve))
+                        self.assertEqual((cwd/"chapter.tex").read_text("utf8"),new if approve else body)
+                    self.assertEqual(api.return_value.chat.call_count, 2)
+
+    def test_single_concept_requires_title_and_distinct_prose(self):
+        heading = "\\section{惯性系}\n"
+        lines = "惯性系定义。\n惯性系间的变换。\n在任意惯性系内。"
+        self.assertTrue(writer._physical_scope(heading + lines))
+        self.assertFalse(writer._physical_scope(heading + "惯性系定义。\n"*5))
+        self.assertFalse(writer._physical_scope(heading + lines.replace("在任意", "%在任意")))
+        self.assertFalse(writer._physical_scope(lines + "\n惯性系的例子。"))
+
+    def test_supplemental_experiments_do_not_leak_from_statistics_suggestions(self):
+        self.assertNotIn("钉板", writer.STATISTICS_DRAFT_CHECKS)
+        self.assertTrue(writer._foreign_example("抛硬币", "分子分布", "微观态"))
+        self.assertFalse(writer._foreign_example("固定钉板", "伽尔顿实验", "小球"))
+        before = "系统中分子的数量增加时，计数分布会变窄。"
+        other = "这两个事件的概率必定不同。"
+        edits = [{"before":before, "after":before+"固定钉板的落点分布不变。","proof":"固定条件时重复采样不改变参数。"},
+                 {"before":other,"after":"这两个事件的概率可能相同。","proof":"两个互斥的事件也可以具有相同概率。"}]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(writer,"APIClient") as api:
+            api.chat.return_value = json.dumps({"edits":edits}), {}, "stop"
+            stat = dict(llm_calls=0,input_uncached_tokens=0,cache_read_tokens=0,
+                        output_tokens=0,max_context_tokens=0,estimated_cost_cny=0)
+            text = writer.verify_statistics_draft(api, before+other, "分子分布", Path(tmp),stat)
+            self.assertEqual(text, before+edits[1]["after"])
+            self.assertEqual(stat["ungrounded_edits"],1)
+
+    def test_physics_context_not_selected_from_one_example(self):
+        for text in ["例子中质点的动量。随后给出线性映射的核与像。", "动能和动能的比较。" * 6]:
+            self.assertFalse(writer._physical_scope(text))
+            self.assertFalse(writer.physics_review_prompt(text))
+
+    def test_unplaced_question_figure_needs_unique_anchor_and_two_matching_labels(self):
+        fig = dict(id="FIG007", placeholder="%%FIG7%%", caption=r"PPT：电桥两支路标有 $I_1$、$I_2$。",
+                   anchor_text=r"3. 某电桥左右两支路的电流分别为 $I_1$ 和 $I_2$")
+        line = r"某电桥左右两支路的电流分别为 \(I_1\) 和 \(I_2\)，方向如图所示。"
+        body = BODY + "\n" + line
+        out, choices = writer.parse(body + "\n% END-CHAPTER", [fig], 100)
+        self.assertIn(line+"\n\n%%FIG7%%", out)
+        self.assertEqual(choices, [dict(id="FIG007", selected=True)])
+        place = writer.chapter_writer.place_referenced_figure
+        self.assertEqual(place(out, [fig]), out)
+        self.assertIn("%%FIG7%%", place(body.replace("方向如图所示", "连接方式见下图"), [fig]))
+        for text, figs in [
+                (body, [fig, dict(fig, id="FIG008", placeholder="%%FIG8%%")]),
+                (body, [dict(fig, caption=r"PPT：电桥左支路标有 $I_1$。")]),
+                (body, [dict(fig, anchor_text="电桥")]),
+                (body.replace("I_2", "I_3"), [fig]),
+                (body.replace("方向如图所示", "取图示方向的反向"), [fig]),
+                (body.replace("如图所示", "见上图"), [fig]),
+                (body.replace("如图所示", "见图 3"), [fig]),
+                (body + "\n" + line, [fig]),
+                (body + "\n%%FIG8%%", [fig]),
+                (r"\begin{tabular}{l}"+"\n"+line+"\n"+r"\end{tabular}", [fig])]:
+            self.assertEqual(place(text, figs), text)
+
+    def test_figure_axes_and_bare_arrows(self):
+        cw = writer.chapter_writer
+        axis = "横轴：年份，范围1992至2015，刻度间隔1年"
+        fig = {"placeholder":"%%FIG1%%","evidence":axis}
+        x = "%%FIG1%%\n预测图给出1992至2015年功率随年份的变化趋势。"
+        self.assertIn("横轴范围",cw.ground_figure_prose(x,[fig]))
+        self.assertIn("横轴范围",cw.grounded_caption("PPT：含1992至2015年趋势曲线。",axis))
+        self.assertEqual(cw.ground_figure_prose(x.replace("1992","1993"),[fig]),x.replace("1992","1993"))
+        line = "%%FIG1%%\n图中三个同向箭头示意分子沿同一方向穿过截面。"
+        fig["evidence"] = "三个箭头，无文字标注"
+        self.assertEqual(cw.ground_figure_prose(line,[fig]),line)
+        x = r"\longrightarrow 热传导 \longrightarrow 动量流 \longrightarrow 质量流"+"\n"+line
+        self.assertIn("不能确定",cw.ground_figure_prose(x,[fig]))
+        fig["evidence"] += "，分子流动"
+        self.assertEqual(cw.ground_figure_prose(x,[fig]),x)
+
+    def test_transport_explanations_require_model(self):
+        count = (r"分为六组，\(N=\frac16 n\overline v\,\Delta S\,\Delta t\)" + "\n"
+                 r"这里 \(n\overline v\Delta S\Delta t\) 是全部方向分子在 \(\Delta t\) 内扫过截面 \(\Delta S\) 的数目，除以 6。")
+        mass = (r"\kappa=\frac13\rho\overline v\overline\lambda\frac{C_{V,\mathrm m}}{M}，"
+                r"\eta=\frac13\rho\overline v\overline\lambda，\rho=m_0n，\pi d^2n" + "\n"
+                r"黏度与导热系数都正比于 \(T^{1/2}\)，且都正比于 \(m_0^{1/2}d^{-2}\)。")
+        check = writer.transport_consistency.reconcile_kinetics
+        self.assertIn("薄层", check(count))
+        self.assertIn(r"\sqrt{T/m_0}", check(mass))
+        for bad in (count.replace("六组","两组"),mass.replace("m_0n","n"),"混合气"+mass,
+                    r"\begin{exercise}"+count,mass.replace("黏度","题目：黏度")):
+            self.assertEqual(check(bad),bad)
+
+    def test_unbound_measurement_pair(self):
+        source = "未获双帧印证\n[30.4]\n本章完整证据\n30.4 speech asr:u11 氢和氦的导热系数，零点一六跟零点一八。"
+        body = r"例如氢和氦的导热系数较高，氢约为 \(0.16\)，氦约为 \(0.18\)。"
+        repair = writer.numeric_evidence.preserve_spoken_pairs
+        changed = repair(source,body)
+        self.assertIn("未明确逐项对应",changed)
+        self.assertEqual(repair(source,changed),changed)
+        for evidence in (source.replace("，","，分别为"),source.replace("[30.4]","[]"),
+                         source+"\n31.4 text ocr:b2 氢 0.16",source+"\n31.4 speech asr:u12 氦零点一八"):
+            self.assertEqual(repair(evidence,body),body)
+
+    def test_signed_terms_and_contact(self):
+        text = (r"在定温定压下，需要做的功要同时扣除排开环境所需的 \(pV\) 项和环境提供的 \(TS\) 项。"
+                r"由焓 \(H=E+pV\) 与亥姆霍兹自由能 \(F=E-TS\) 叠加，定义吉布斯自由能" + "\n"
+                r"\[G=H-TS=E+pV-TS.\]" + "。" + "\n\n对单组分均匀广延系统，可以证明化学势等于摩尔吉布斯函数。")
+        repair = writer.energy_signs.repair
+        self.assertIn("加上排开环境", repair(text))
+        self.assertEqual(repair(repair(text)), repair(text))
+        for bad in ["错误说法："+text, text.replace("+pV-TS", "-pV-TS"), text.replace("TS", "pV")]:
+            self.assertEqual(repair(bad),bad)
+        text = "刚性小球模型中，其他分子视为不动。\n设分子直径为 d，凡其中心与另一分子中心的距离小于 d 时即发生碰撞。\n" + r"\[\sigma=\pi d^2.\]"
+        self.assertIn("垂距",writer.hard_sphere_geometry(text))
+        for bad in [text.replace("刚性小球","软球"), text.replace("不动","运动"), text.replace("凡","是否")]:
+            self.assertEqual(writer.hard_sphere_geometry(bad),bad)
+
+    def test_neighbour_picture_is_read_only(self):
+        line = "1023.06 figure figure:fig_0027 温度跳跃\n"
+        source = ("前接（只读）\n后接（只读）\n"+line+"额外数值帧识读\n"
+                  "本章完整证据（首列为秒数，speech 是口述，其余为课件或板书）\nEND")
+        raw = BODY+"%%FIG27%%\n热导计算如下。\n% END-CHAPTER"
+        clean, _ = writer.parse(raw, [], 0, source=source)
+        self.assertIn("热导计算如下", clean)
+        self.assertNotIn("FIG27", clean)
+        prompt = writer.compact_packet_metadata(source)
+        self.assertNotIn("fig_0027", prompt)
+        self.assertIn("温度跳跃", prompt)
+        for text, figs, evidence in [(raw+"见图", [],source), (raw,[dict(id="FIG027")],source),
+                                     (raw,[],source+"\n"+line), (raw,[],""), (raw.replace("27","28"),[],source)]:
+            self.assertEqual(writer.scoped_figure_slots(text,figs,evidence),text)
+
+
     def test_ordered_field_context_and_cancellation(self):
         assumption = "序与加法、乘法相容。\n"
         statement = r"若在域 \(F\) 上有一个全序关系，则称 \(F\) 为有序域。"
@@ -398,6 +967,247 @@ f(\varepsilon)=\frac{\mathrm dN_{\varepsilon}}{N\,\mathrm d\varepsilon},
             writer.check_scope(case,"三项式")
         writer.check_scope(case.replace("x^n+a+b","(1+a)x^n+b"),"三项式")
 
+    def test_entropy_bit_units_and_emitted_flux(self):
+        source = "信息熵换算\n" + r"1\ \text{bit}=k\ln 2=1.38\times10^{-23}\ \text{J/K}."
+        fixed = writer.reconcile_thermodynamics(source)
+        self.assertIn(r"\approx 9.57\times 10^{-24}", fixed)
+        self.assertEqual(fixed, writer.reconcile_thermodynamics(fixed))
+        for other in (source.replace("J/K", "J"), source.replace("=k", "=kT"),
+                      source.replace("1\\ ", "2\\ "), source.replace("1.38", "3.5"),
+                      "错误示例\n" + source, "自定义单位\n" + source):
+            self.assertEqual(other, writer.reconcile_thermodynamics(other))
+
+        paragraph = (r"入射光为 \(2\,\mathrm{kW/m^2}\)。反射率为 \(99.99\%\)，吸收"
+                     r"\(2\,\mathrm{W/m^2}\)，发射 \(100\,\mathrm{W/m^2}\)。两者相减，"
+                     r"净制冷 \(99.8\,\mathrm{W/m^2}\)。")
+        fixed = writer.reconcile_thermodynamics(paragraph)
+        self.assertEqual(fixed, paragraph.replace(r"2\,\mathrm{W/",r"0.2\,\mathrm{W/"))
+        for other in (fixed, "实测"+paragraph, "考虑透射。"+paragraph,
+                      paragraph.replace("99.8","99.6"), paragraph.replace("99.99","90"),
+                      paragraph.replace("入射","反射"), paragraph.replace("相减","相加")):
+            self.assertEqual(other, writer.reconcile_thermodynamics(other))
+
+    def test_calendar_probabilities_count_days_not_months(self):
+        source = r"""平年各日期等可能。某人的生日处于下半年，某人的生日是某个月的 25 日。
+\[
+P_a = 1,\qquad P_b = \frac{1}{2},\qquad P_c = \frac{12}{365}.
+\]
+\[
+P_b P_c = \frac{6}{365}.
+\]"""
+        fixed = writer.reconcile_calendar_probabilities(source)
+        self.assertIn(r"\frac{184}{365}", fixed)
+        self.assertIn(r"P(b\cap c)=\frac{6}{365}\ne P_bP_c", fixed)
+        self.assertEqual(writer.reconcile_calendar_probabilities(fixed), fixed)
+        dated = source.replace("平年各日期等可能", "按非闰年、日期等可能计算")
+        actual = writer.reconcile_calendar_probabilities(dated)
+        self.assertIn(r"\frac{184}{365}", actual)
+        self.assertEqual(actual.splitlines()[1], r"\[")
+        self.assertEqual(len(actual.splitlines()),len(dated.splitlines()))
+        for other in (source.replace("25 日", "31 日"), "假设各月等可能" + source,
+                      source.replace("下半年", "上半年"), source.replace("平年", "闰年"),
+                      source.replace("平年各日期等可能。", ""), source.replace("各日期等可能", ""),
+                      source.replace("平年", ""), source.replace("某人的生日是", "另一人的生日是"),
+                      source.replace("某人的生日是", "小张的生日是"), "两事件独立。" + source,
+                      "已知下半年概率为一半。" + source,
+                      source.replace("某人的生日处于", "\\subsection{另一个例题}\n某人的生日处于"),
+                      source.replace("某人的生日处于下半年，某人的生日是某个月的 25 日",
+                                     "某人的生日是某个月的 25 日，某人的生日处于下半年")):
+            self.assertEqual(writer.reconcile_calendar_probabilities(other), other)
+
+    def test_physics_verifier_checks_direction_and_inline_probability(self):
+        example = r"""小王的生日处于下半年，小王的生日是某个月的 14 日。
+\[
+P_a = 1,\qquad P_b = \frac{1}{2},\qquad P_c = \frac{12}{365}.
+\]
+同时为 \(P_b P_c = 6/365\)（非闰年各日期等可能，两事件近似独立）。"""
+        result = writer.reconcile_calendar_probabilities(example)
+        self.assertIn(r"\frac{184}{365}", result)
+        self.assertIn(r"同时为 \(P(b\cap c)=\frac{6}{365}\ne P_bP_c\)", result)
+        self.assertEqual(writer.reconcile_calendar_probabilities(result), result)
+        alt = example.replace("同时为", "错误反例为")
+        self.assertEqual(writer.reconcile_calendar_probabilities(alt), alt)
+        lines = "外界对系统所做的功\n第三定律确定温标\n绝热的边界\n剪切力方向\n状态方程".split("\n")
+        excerpt = writer.thermal_excerpt("\n".join(lines))
+        for i in range(1, 5):
+            self.assertIn(f"L{i} ", excerpt)
+        self.assertNotIn("L5 ", excerpt)
+        report = writer.physics_edits("化学势等于每个粒子的吉布斯自由能。",
+            "L1|||每个粒子|||每摩尔|||误把粒子数当成物质的量")
+        self.assertEqual(report["edits"], [])
+
+    def test_current_density_component_keeps_vector_direction_when_present(self):
+        raw = "电流密度与电势\n" + r"\vec{j}=-\sigma\frac{\mathrm{d}U}{\mathrm{d}x}."
+        self.assertTrue(writer.normalize_transport(raw).splitlines()[-1].startswith("j_x="))
+        for other in (raw[:-1]+r"\hat{x}.", "反例"+raw, raw.replace("电势","温度")):
+            self.assertEqual(writer.normalize_transport(other),other)
+
+    def test_partial_physics_corrections_keep_only_wholly_valid_independent_groups(self):
+        body = "传递的热量是功率。\n化学势。\n" + "正文。\n"*6 + "自由能是热量。"
+        raw = "L1|||热量|||热流|||两者量纲并不相同\nL2|||错行|||新值|||不符合偏导数定义\nL9|||热量|||状态函数|||可逆吸热依赖具体路径"
+        stats = {}
+        report = writer.validated_physics_edits(body,raw,stats)
+        self.assertEqual(stats["precheck_rejected"][0]["lines"], [1,2])
+        self.assertEqual(writer.checked_lines(body, report), body.replace("自由能是热量","自由能是状态函数"))
+        for bad in (raw+"\nL9|||坏行",raw.replace("状态函数",r"温度\Delta S")):
+            with self.assertRaises(ValueError):
+                writer.validated_physics_edits(body,bad,{})
+
+    def test_math_edits_respect_display_and_inline_boundaries(self):
+        for text in (r"约为 \(\sqrt{2}\) 倍", "\\[\n\\frac{a}{b}\n\\]", r"\$3 与 $\pi$"):
+            self.assertEqual(writer._math_faults(text), 0)
+        for text in (r"等于 \sqrt{2}", r"\(\pi\]", r"$\frac{a}{b}"):
+            self.assertGreater(writer._math_faults(text), 0)
+
+    def test_pair_response_repairs_only_explanation(self):
+        raw = r'{"groups":[{"test":"由 \int x dx 验算","selected":["\\sqrt{2}"]}]}'
+        self.assertEqual(writer._pair_json(raw)["groups"][0]["selected"], [r"\sqrt{2}"])
+        for bad in (raw[:-1], raw.replace(r"\\sqrt",r"\sqrt"), raw.replace("test","choice")):
+            with self.assertRaises(ValueError):
+                writer._pair_json(bad)
+
+    def test_no_change_requires_real_source_and_complete_explanation(self):
+        row = "L1|||温度|||温度|||量纲正确"
+        self.assertEqual(writer.validated_physics_edits("温度",row,{})["edits"], [])
+        for bad in (row.replace("温度","热量"), row.replace("量纲正确",""), "OK\nOK"):
+            with self.assertRaises(ValueError):
+                writer.validated_physics_edits("温度",bad,{})
+
+    def test_physics_reuses_only_locally_defined_inline_quantities(self):
+        body = r"自由能中的 \(TS\) 为热量，由环境提供。"
+        raw = (r"L1|||为热量|||是 \(T\) 和 \(S\) 的乘积|||状态量不能当作过程量" + "\n"
+               r"L1|||由环境提供|||不能直接把 \(TS\) 等同于吸热|||吸热取决于过程及边界条件")
+        result = writer.validated_physics_edits(body, raw, {})
+        line = writer.checked_lines(body, result)
+        self.assertIn(r"是 \(T\) 和 \(S\) 的乘积", line)
+        self.assertEqual(line.count(r"\(TS\)"), 2)
+        for bad in (r"\(A\)", r"\(ST\)", r"\[S\]", r"\(T", r"\(\input{x}\)", r"\(T\)\)"):
+            with self.assertRaises(ValueError):
+                writer.validated_physics_edits(body, raw.replace(r"\(T\)", bad), {})
+
+    def test_noop_does_not_bridge_unrelated_claims(self):
+        body = "化学势。\n" + "正文\n"*3 + "热流密度。\n" + "正文\n"*3 + "自由能是热量。"
+        raw = ("L1|||不存在|||偏导数|||必须说明固定的量\n"
+               "L5|||热流密度|||热流密度|||原文正确，跳过\n"
+               "L9|||热量|||状态函数|||路径相关量不能这样表示\nOK")
+        stats = {}
+        edits = writer.validated_physics_edits(body, raw, stats)
+        self.assertEqual([x["line"] for x in edits["edits"]], [9])
+        self.assertEqual(stats["precheck_rejected"][0]["lines"], [1])
+        with self.assertRaises(ValueError):
+            writer.validated_physics_edits(body, raw.replace("路径相关量不能这样表示","已正确，跳过"), {})
+
+    def test_physics_blind_review_never_sees_proposer_or_unrelated_changes(self):
+        text = "热流密度是能量。\n" + "物理条件。\n"*12 + "化学势。\n"
+        changes = [dict(line=1,new="热流密度是单位面积功率。",proof="独家判断"),
+                   dict(line=14,new="化学势具有能量量纲。",proof="独家判断二")]
+        groups, keys, messages = writer.paired_claims(text,changes,physics=True)
+        self.assertEqual(len(groups), 2)
+        self.assertNotIn("独家判断", str(messages))
+        self.assertIn("守恒", messages[0]["content"])
+        votes = {"groups":[dict(id=i+1,choice=keys[i],test="一个可复算的量纲校验结果",
+                                selected=[changes[i]["new"]]) for i in range(2)]}
+        votes["groups"][1]["selected"] = ["化学势。"]
+        import json
+        self.assertEqual(writer.accepted_claims(groups,keys,json.dumps(votes),text), changes[:1])
+
+    def test_compact_pair_quotes_require_every_change_and_preserve_tex(self):
+        prefix = "对照原始条件并代入计算：" * 10
+        suffix = "，代入上式可得。" * 10
+        a = prefix + r"压强为 \(1\) 时，热流密度为 \(15\)" + suffix
+        b = prefix + r"压强为 \(2\) 时，热流密度为 \(30\)" + suffix
+        body = a + "\n" + "热量。"
+        edits = [dict(line=1,new=b),dict(line=2,new="功率。")]
+        groups, keys, messages = writer.paired_claims(body,edits,physics=True)
+        quotes = [opts["excerpts"][keys[0]] for _,opts in json.loads(messages[1]["content"])[0]["lines"]]
+        self.assertIn(r"\(2\)",quotes[0])
+        self.assertIn(r"\(30\)",quotes[0])
+        self.assertLess(len(quotes[0]),len(b)//2)
+        def accepted(selected):
+            raw = json.dumps(dict(groups=[dict(id=1,choice=keys[0],selected=selected,test="系统能量与输入功率量纲不同")]))
+            return writer.accepted_claims(groups,keys,raw,body,excerpts=True)
+        self.assertEqual(accepted(quotes),edits)
+        self.assertEqual(accepted([q.replace("\\","\\\\") for q in quotes]),edits)
+        for bad in (quotes[:1],quotes[::-1],[quotes[0].replace("30","15"),quotes[1]],
+                    [quotes[0].replace("\\","\\\\",1),quotes[1]]):
+            self.assertFalse(accepted(bad))
+
+    def test_editorial_comments_and_dangling_transitions_never_replace_text(self):
+        for new in ("把常压近似说成严格结论", "热导率的解释与势模型不符", "热导率定义为；其他情况另议"):
+            with self.assertRaises(ValueError):
+                writer.validated_physics_edits("热导率不变。",
+                    f"L1|||热导率不变|||{new}|||适用条件与量纲关系不符", {})
+
+    def test_physics_prompt_distinguishes_assumptions_from_necessity(self):
+        rules = writer.physics_constraints("热流、维德曼、扩散系数、德拜")
+        for term in ("并非必要", "洛伦兹数", "不再乘分子量", "单粒子热容"):
+            self.assertIn(term, rules)
+
+    def test_incomplete_local_suggestion_does_not_cancel_independent_group(self):
+        body = ("自由能是热量。\n" + "正文。\n"*6 + "热流密度。\n" + "正文。\n"*6
+                + "C_v=3k_B\\theta_E/T\n该式对单个原子成立。")
+        suggestions = ("L1|||热量|||状态函数|||吸热依赖实际路径\nL8|||热流密度|||占位\n"
+                       "L15|||3k_B|||3Nk_B|||高温总热容正比于粒子数")
+        stat = {}
+        report = writer.validated_physics_edits(body,suggestions,stat)
+        self.assertEqual([v["lines"] for v in stat["precheck_rejected"]], [[8],[15]])
+        self.assertEqual(writer.checked_lines(body,report),body.replace("自由能是热量","自由能是状态函数"))
+        with self.assertRaises(ValueError):
+            writer.validated_physics_edits(body, suggestions + "\n未知行号", {})
+
+    def test_extensive_heat_capacity_checks_neighboring_limits(self):
+        source = r"""杜隆--珀蒂模型的总热容 \(C_v=3Nk_B\)
+爱因斯坦模型
+C_v(T)=3k_B\frac{\theta_E^2}{T^2}
+德拜模型 \(C_v=9Nk_B\cdots\)"""
+        fixed = writer.reconcile_thermodynamics(source)
+        self.assertIn("C_v(T)=3Nk_B", fixed)
+        extra = source.replace("爱因斯坦模型", "单位体积用数密度，总热容用总粒子数。爱因斯坦模型")
+        self.assertIn("C_v(T)=3Nk_B", writer.reconcile_thermodynamics(extra))
+        density = extra.replace("爱因斯坦模型", "爱因斯坦模型的单位体积热容")
+        self.assertEqual(density, writer.reconcile_thermodynamics(density))
+        for other in (source.replace("总热容", "摩尔热容"), source.replace("9Nk_B", "9k_B")):
+            self.assertEqual(writer.reconcile_thermodynamics(other), other)
+        for basis in ("先写单原子热容", "按每原子计", "取一个振子", "按粒子数归一"):
+            other = source.replace("爱因斯坦模型", "爱因斯坦模型"+basis)
+            self.assertEqual(writer.reconcile_thermodynamics(other), other)
+        for other in (source.replace("德拜模型", "上式为单原子热容。\n德拜模型"),
+                      source.replace("爱因斯坦模型", "单原子爱因斯坦模型"),
+                      source.replace("爱因斯坦模型", "\\subsection{爱因斯坦模型}"),
+                      source.replace("总热容", "热容")):
+            self.assertEqual(writer.reconcile_thermodynamics(other), other)
+        grouped = "热容模型共有三种。\n" + source.replace("总热容", "热容")
+        self.assertIn("C_v(T)=3Nk_B", writer.reconcile_thermodynamics(grouped))
+        bit = r"信息熵" + "\n" + r"1\ \text{bit} = k\ln 2 = 0.957\times 10^{-23}\ \text{J/K}."
+        self.assertIn(r"\longleftrightarrow", writer.reconcile_thermodynamics(bit))
+        self.assertEqual(writer.reconcile_thermodynamics(fixed), fixed)
+
+    def test_erasure_bound_does_not_apply_to_arbitrary_writes(self):
+        body = (r"Landauer 指出：操作（擦除或存储）一个 bit（0 或 1）的最小能量为 \(kT\ln 2\)。"
+                r"当 \(T = 300\ \text{K}\) 时，其值为 \(0.017\ \text{eV}\)。")
+        fixed = writer.normalize_transport(body)
+        self.assertIn("等概率", fixed)
+        self.assertIn("复位", fixed)
+        self.assertIn("0.0179", fixed)
+        self.assertEqual(writer.normalize_transport(fixed), fixed)
+        for other in (body.replace("Landauer", "有人"), body.replace("ln 2", "ln 3"),
+                      "判断正误：" + body, body + "是否正确？"):
+            self.assertEqual(writer.normalize_transport(other), other)
+        for other in (body.replace("其值为", "另一材料的带隙测量，其值为"),
+                      body.replace("当", "另取样品。测量发现，当"),
+                      body.replace("当", "下一组实验：当").replace("300", "330")):
+            self.assertIn(r"0.017\ \text{eV}", writer.normalize_transport(other))
+        measured = r"另一材料带隙测量，其值为 \(0.017\ \mathrm{eV}\)。"
+        self.assertTrue(writer.normalize_transport(body + "\n" + measured).endswith(measured))
+
+    def test_calculus_extremum_and_gradient_do_not_select_thermal_review(self):
+        body = "求连续函数的极大值，检查其梯度是否为零。\n" + "\n".join(
+            f"第{i}个变量，其导数、连续性、极限和积分的关系需要证明。" for i in range(35))
+        self.assertTrue(writer.analysis_claims(body, body))
+        self.assertEqual(writer.physics_constraints(body), "")
+        self.assertEqual(writer.physics_review_prompt(body), "")
+        self.assertIn("熵极大", writer.physics_constraints("总系统达到平衡态时，熵达到极大值。"))
+
     def test_physics_widths_and_units_are_scoped_and_idempotent(self):
         src = r"""硬币的横轴为正面朝上硬币数目 \(N_1\)，随 \(N\) 增大，曲线宽度急剧变窄。
 概率归一化
@@ -589,6 +1399,42 @@ A=B
         for bad in (raw.replace("%%FIG9%%", ""),raw.replace("A=B",r"\section{另一题}")):
             with self.assertRaises(ValueError):
                 writer.bind_unlabeled_figures(bad)
+
+    def test_named_captions_below_single_figures(self):
+        raw = r"""%%FIG28%%
+
+图 \ref{fig:diffusion} 展示了扩散。
+\subsection{输运}
+%%FIG29%%
+
+图 \ref{fig:transport} 概括了输运过程。"""
+        out = writer.bind_unlabeled_figures(raw)
+        self.assertIn("图 1 展示了扩散", out)
+        self.assertIn("图 2 概括了输运过程", out)
+        for bad in ("%%FIG1%%\n" + raw, raw.replace("展示了扩散。", "说明。\n%%FIG8%%"),
+                    raw.replace("%%FIG28%%", "%%FIG28%%\n% packets: 57-69")):
+            with self.assertRaises(ValueError):
+                writer.bind_unlabeled_figures(bad)
+
+    def test_caption_after_explicit_chapter_figure_uses_actual_ordinal(self):
+        text = "%%FIG3%%\n% packets: 27-41\n%%FIG15%%\n\n" + r"图 \ref{03:fig:fig_0015} 比较三种模型。" + "\n%%FIG13%%"
+        self.assertIn("图 2 比较三种模型。", writer.bind_unlabeled_figures(text))
+        for bad in (text.replace("%%FIG15%%", ""), text + "\n%%FIG15%%",
+                    text.replace("%%FIG15%%", "%%FIG15%%\n% packets: 42-54")):
+            with self.assertRaises(ValueError):
+                writer.bind_unlabeled_figures(bad)
+
+    def test_figure_source_id_is_distinct_from_placement_and_print_numbers(self):
+        figs = [dict(source_id="figure:fig_0011", placeholder="%%FIG19%%"),
+                dict(source_id="figure:fig_0026", placeholder="%%FIG11%%")]
+        text = "%%FIG11%%\n" + r"图~\ref{04:fig:fig_0011} 与图 \ref{04:fig:fig_0026}" + "\n%%FIG19%%"
+        self.assertIn("图 2 与图 1", writer.bind_unlabeled_figures(text, figs))
+        for bad in (text.replace("%%FIG19%%", ""), text.replace("0011", "0019"),
+                    text.replace("%%FIG19%%", "% packets: 8-12\n%%FIG19%%")):
+            with self.assertRaises(ValueError):
+                writer.bind_unlabeled_figures(bad, figs)
+        with self.assertRaises(ValueError):
+            writer.bind_unlabeled_figures(text, figs + [dict(source_id="figure:fig_0011", placeholder="%%FIG11%%")])
 
     def test_multiple_references_bind_only_when_group_matches(self):
         raw = "%%FIG21%%\n" + r"图 \ref{07:fig:z} 表示热流，图 \ref{07:fig:a} 表示温差。" + "\n\n%%FIG33%%\n\n%%FIG34%%"

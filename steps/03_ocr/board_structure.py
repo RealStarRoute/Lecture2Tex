@@ -400,6 +400,29 @@ def _crop(image: np.ndarray, region: BoardRegion) -> np.ndarray:
     return image[r.y1 : r.y2, r.x1 : r.x2].copy()
 
 
+_BOARD_LIST_ITEM = re.compile(
+    r"^(?:[\u4e00-\u9fff]{1,8}：[ \t]*)?[1-9][0-9]?\)[ \t]+(?=[\u4e00-\u9fff])", re.M)
+
+
+def _only_list_parentheses(text: str) -> bool:
+    """仅排除中文枚举引起的误重读，保留原始证据及其复核标记。"""
+    cleaned, count = _BOARD_LIST_ITEM.subn("", text)
+    if not count or r"\begin{" in text or not latex_diagnostics(cleaned)["balanced"]:
+        return False
+    for line in cleaned.splitlines():
+        if line.count("$") % 2:
+            return False
+        for part in line.split("$"):
+            depth = 0
+            for char in part:
+                depth += (char == "(") - (char == ")")
+                if depth < 0:
+                    return False
+            if depth:
+                return False
+    return True
+
+
 def recognize_region(
     model: Any,
     image: np.ndarray,
@@ -409,6 +432,7 @@ def recognize_region(
     retry: bool = True,
     max_retries: int = 1,
     verbose: bool = False,
+    whole_board_api: bool = False,
 ) -> dict[str, object]:
     """Recognize one large region and return serializable diagnostics.
 
@@ -445,9 +469,12 @@ def recognize_region(
         if best is None:
             return True
         diag = latex_diagnostics(best.text)
+        unbalanced = not diag["balanced"]
+        if unbalanced and whole_board_api and first == "board" and _only_list_parentheses(best.text):
+            unbalanced = False
         return bool(
             diag["truncated"]
-            or not diag["balanced"]
+            or unbalanced
             or diag.get("repetition")
             or len(clean_text(best.text)) < 2
         )

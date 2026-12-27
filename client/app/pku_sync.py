@@ -831,7 +831,9 @@ def _match_cloud_lecture(video: dict, lectures: list, videos: dict) -> dict | No
                 return lec
     # 同日可能有多节课。已明确属于另一段实录的 PDF 不参与日期、标题兜底。
     candidates = [lec for lec in candidates if canonical_video_id(
-        videos.values(), str(lec.get("video_id") or "").strip()) not in videos]
+        videos.values(), str(lec.get("video_id") or "").strip()) not in videos
+        and (not str(lec.get("video_id") or "").strip() or not vid
+             or (_lecture_date(video) and _lecture_date(lec)))]
     matches = _candidates(video, candidates)
     if len(matches) != 1:
         return None
@@ -860,6 +862,7 @@ def has_cloud_lecture(cfg: dict, cid: str, vid: str, meta: dict) -> bool:
         "video_id": vid,
         "date": video.get("date") or meta.get("date"),
         "title": video.get("title") or meta.get("title"),
+        "teacher": video.get("teacher") or meta.get("teacher"),
     }, course.get("lectures") or [], videos)
     return bool(hit and not hit.get("needs_replacement"))
 
@@ -958,7 +961,7 @@ def build_course_view(
         videos_by_id = {_video_key(v): v for v in raw_videos}
         for vc in video_cards:
             hit = _match_cloud_lecture(vc, cloud_lecs_list, videos_by_id)
-            if hit is not None:
+            if hit is not None and not hit.get("needs_replacement"):
                 vc["cloud_lecture"] = hit
 
     return {

@@ -83,6 +83,27 @@ class FakeClient:
 
 
 class RefineOneTest(unittest.TestCase):
+    def test_parallel_ocr_uses_only_available_current_board(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            v = Path(folder)
+            first, final = [v / d / "a.board_ocr.json" for d in ("board_ocr_pass1", "board_ocr")]
+            first.parent.mkdir()
+            final.parent.mkdir()
+            def write(path, t, text):
+                path.write_text(text, encoding="utf8")
+                os.utime(path, (t, t))
+            write(v / "a.png", 100, "")
+            write(first, 200, '{"regions":[{"text":"首轮"}]}')
+            self.assertEqual(R.board_ocr_lines(v, "a.png"), ["首轮"])
+            for t, body in [(150, '{"regions":[{"text":"旧终稿"}]}'), (250, '{"regions":[')]:
+                write(final, t, body)
+                self.assertEqual(R.board_ocr_lines(v, "a.png"), ["首轮"])
+            write(final, 300, '{"regions":[{"text":"终稿"}]}')
+            self.assertEqual(R.board_ocr_lines(v, "a.png"), ["终稿"])
+            write(v / "a.png", 400, "")
+            self.assertEqual(R.board_ocr_lines(v, "a.png"), [])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.v = Path(self.tmp.name)
@@ -99,16 +120,17 @@ class RefineOneTest(unittest.TestCase):
         from unittest.mock import patch
         page = np.full((1080, 1432, 3), 250, dtype=np.uint8)
         cv2.imwrite(str(self.v / "boards" / "b1.png"), page)
-        pic = dict(self.pic, board_mode="ppt", bbox_native=[100,120,1200,800])
+        pic = dict(self.pic, board_mode="ppt", bbox_native=[100,120,1300,800])
         for flag, shape in (("1", (round(1080*960/1432),960,3)), ("0", (2160,2864,3))):
             with patch.dict(R.os.environ,L2T_GPU_ECONOMY=flag), patch.object(
                     R, "ask", return_value={"is_figure": True}) as ask:
                 R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
                 full, detail = ask.call_args.args[2]
                 self.assertEqual(full.shape,shape)
-                self.assertGreaterEqual(detail.shape[1],1100)
+                self.assertGreaterEqual(detail.shape[1],1200)
                 if flag=="1":
-                    self.assertLessEqual(max(detail.shape),1600)
+                    x, y, right, bottom = pic["bbox_native"]
+                    self.assertEqual(max(detail.shape), max(1120, right-x, bottom-y))
 
     def test_caption_anchor_and_clean_image(self):
         ans = json.dumps({"is_figure": True, "caption": "数轴示意图", "anchor": "例 (0,1)"})
@@ -119,12 +141,128 @@ class RefineOneTest(unittest.TestCase):
         self.assertTrue((self.v / out["image_clean"]).is_file())
         self.assertIn("bbox_refined", out)
 
+    def test_keep_complete_math_and_units_in_long_caption_and_anchor(self):
+        description = r"图中三个向量 " + "、".join(
+            rf"$\vec{{v}}_{i}={i}\,\mathrm{{m\,s^{{-1}}}}$" for i in range(1,4))
+        anchor = "求三个向量的模，已知" + description + r"，取 $t=1\,\mathrm{s}$。"
+        answer = {"is_figure": True, "caption": description, "anchor": anchor}
+        out = R.refine_one(FakeClient([json.dumps(answer)]), self.v, self.pic,
+                           tikz=False, tectonic=None, max_tokens=256)
+        self.assertGreater(len(description), 80)
+        self.assertGreater(len(anchor), 120)
+        self.assertEqual(out["caption"], description)
+        self.assertEqual(out["anchor_text"], anchor)
+
+    def test_question_caption_follows_saved_crop_and_preserves_original_answer(self):
+        from unittest.mock import patch
+        page = np.full((600, 920, 3), 237, np.uint8)
+        page[210:450, 140:144] = 25
+        page[430:434, 133:810] = 25
+        page[253:451, 333:721] = (190, 215, 201)
+        R.cv_image_io.imwrite(self.v / self.pic["source_image"], page)
+        anchor = "两条路线的长度如图，哪条更短？"
+        answer = dict(is_figure=True, caption="一条折线。", anchor=anchor)
+        pic = dict(self.pic, source="trained-diagram", board_mode="ppt", bbox_native=[120,250,380,455])
+        with patch.object(R, "board_ocr_lines", return_value=[anchor, "x=25, y=30"]), \
+                patch.object(R, "ask", return_value=answer) as ask:
+            out = R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
+            ask.assert_called_once()
+            self.assertEqual(out["caption"], "两条路线的长度及课件标注。")
+            self.assertEqual(out["anchor_text"], anchor)
+            self.assertEqual(out["refine"]["answer"], answer)
+            recovered = R.cv_image_io.imread(self.v / out["image_clean"])
+            np.testing.assert_array_equal(recovered, page[209:456, 120:815])
+            with patch.object(R.cv_image_io, "imwrite", return_value=False):
+                fallback = R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
+            self.assertEqual(fallback["caption"], answer["caption"])
+            self.assertNotIn("image_clean", fallback)
+
+    def test_cropped_endpoint_uses_verified_heading_and_keeps_raw_answer(self):
+        from unittest.mock import patch
+        page = np.full((650, 860, 3), 235, np.uint8)
+        page[85:215, 420:790] = 155
+        page[366:496, 420:790] = 135
+        page[195:419, 537:544] = 15
+        R.cv_image_io.imwrite(self.v / self.pic["source_image"], page)
+        caption = r"文件复制示意图：磁盘 $A$ 写入 $C$，再从 $B$ 读取。"
+        answer = {"is_figure": True, "caption": caption}
+        pic = dict(self.pic, source="trained-diagram", board_mode="ppt", bbox_native=[400,72,810,401])
+        with patch.object(R, "board_ocr_lines", return_value=["文件复制"]), \
+                patch.object(R, "ask", return_value=answer) as ask:
+            out = R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
+            ask.assert_called_once()
+            self.assertEqual(out["caption"], "文件复制示意图。")
+            self.assertEqual(out["refine"]["answer"]["caption"], caption)
+            recovered = R.cv_image_io.imread(self.v / out["image_clean"])
+            np.testing.assert_array_equal(recovered, page[72:501, 400:810])
+            pic["bbox_native"][3] = 510
+            out = R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
+            self.assertEqual(out["caption"], caption)
+            self.assertNotIn("image_clean", out)
+
+    def test_chart_context_derivative_preserves_source_and_recovers_axis(self):
+        from unittest.mock import patch
+        page = np.full((600, 860, 3), 235, np.uint8)
+        cv2.rectangle(page, (130, 110), (660, 395), (0, 0, 0), 2)
+        cv2.putText(page, "2014  2016", (280, 425), cv2.FONT_HERSHEY_SIMPLEX, .65, 0, 2)
+        page[430:448, 305:315] = 0
+        page[430:448, 330:340] = 0
+        page[462:475, 300:500] = 0
+        pic = dict(self.pic, source="trained-diagram", board_mode="ppt", bbox_native=[90, 80, 750, 440])
+        R.cv_image_io.imwrite(self.v / pic["source_image"], page)
+        raw = self.v / pic["image"]
+        raw.write_bytes(b"preserve")
+        with patch.object(R, "board_ocr_lines", return_value=["器件功耗演化"]), \
+                patch.object(R, "ask", return_value={"is_figure": True, "caption": "器件功耗演化折线图"}) as ask:
+            out = R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
+        ask.assert_called_once()
+        self.assertEqual(raw.read_bytes(), b"preserve")
+        self.assertEqual(pic["bbox_native"], [90, 80, 750, 440])
+        self.assertEqual(out["bbox_refined"], [90, 80, 750, 452])
+        recovered = R.cv_image_io.imread(self.v / out["image_clean"])
+        np.testing.assert_array_equal(recovered, page[80:452, 90:750])
+
+    def test_editor_locator_keeps_slide_and_detail_pixels_and_unique_anchor_lines(self):
+        from unittest.mock import patch
+        page = np.full((1064, 1920, 3), 212, np.uint8)
+        page[:48] = (50, 60, 160)
+        page[161:981, 533:1625] = 190
+        page[162:980, 534:1624] = 235
+        page[360:461, 542:1618] = 0
+        page[610:700, 790:960] = (188, 81, 2)
+        cv2.imwrite(str(self.v / "boards/b1.png"), page)
+        pic = dict(self.pic, board_mode="ppt", bbox_native=[568, 300, 1540, 815])
+        with patch.dict(R.os.environ, L2T_GPU_ECONOMY="1"), \
+                patch.object(R, "board_ocr_lines", return_value=["标题一", "标题一", "标题二"]), \
+                patch.object(R, "ask", return_value={"is_figure": True, "anchor": "标题一"}) as ask:
+            expected = R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100)
+            prompt = ask.call_args.args[1]
+            locator, detail = ask.call_args.args[2]
+            self.assertIn("仅描述图二可见内容", prompt)
+            self.assertEqual(prompt.count("标题一"), 1)
+            self.assertIn("标题二", prompt)
+            self.assertNotIn("figure_source", prompt)
+            self.assertEqual(expected["figure_source"], "ppt")
+            self.assertEqual(expected["anchor_text"], "标题一")
+            with patch.object(R, "_slide_locator", side_effect=lambda board, ctx, box, ratio: ctx):
+                self.assertEqual(R.refine_one(None, self.v, pic, tikz=False, tectonic=None, max_tokens=100), expected)
+            full, uncropped = ask.call_args.args[2]
+        np.testing.assert_array_equal(locator, full[76:495, 262:817])
+        np.testing.assert_array_equal(detail, uncropped)
+        expected_detail = cv2.resize(page[300:815, 568:1540], None, fx=1120/972, fy=1120/972, interpolation=cv2.INTER_CUBIC)
+        np.testing.assert_array_equal(detail, expected_detail)
+        self.assertIs(R._slide_locator(page, full, [45, 300, 600, 800], .5), full)
+        page[:48] = 122
+        self.assertIs(R._slide_locator(page, full, pic["bbox_native"], .5), full)
+
     def test_bad_json_retried_and_single_not_figure_is_rechecked(self):
         client = FakeClient(["思考到一半", json.dumps({"is_figure": False}),
                              json.dumps({"is_figure": True, "caption": "数轴"})])
         out = R.refine_one(client, self.v, self.pic, tikz=False, tectonic=None,
                            max_tokens=100)
         self.assertEqual(client.usage["requests"], 3)
+        self.assertTrue(out["refine"]["answer"]["is_figure"])
+        self.assertFalse(out["refine"]["initial_answer"]["is_figure"])
         self.assertNotIn("figure", out)                    # 复问说是图 → 保留
         self.assertEqual(out["caption"], "数轴")
         self.assertNotIn("error", out["refine"])

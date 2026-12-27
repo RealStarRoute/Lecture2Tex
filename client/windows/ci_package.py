@@ -1,4 +1,5 @@
 """Build launcher inputs and a verified update from a clean checkout."""
+import ast
 import datetime as dt
 import hashlib
 import json
@@ -15,6 +16,28 @@ SERVER = {"dsh_worker_server.py", "asr_gateway.py", "filetrans_api.py", "dsh_gat
 PRIVATE = re.compile(rb"10\.129\.80\.196|sk-[\w-]{24,}|l2t_a_[\w-]{16,}|BEGIN .*PRIVATE KEY-----")
 
 
+def check_step_imports(entries):
+    """两端共用的生成代码不允许缺少同目录的直接依赖。未跟踪文件只报错，不自动入包。"""
+    missing = []
+    for name, path in sorted(entries.items()):
+        if not name.startswith("steps/") or path.suffix != ".py":
+            continue
+        for node in ast.parse(path.read_bytes(), filename=name).body:
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level <= 1:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                sibling = path.with_name(module.split(".")[0] + ".py")
+                required = Path(name).with_name(sibling.name).as_posix()
+                if required not in entries and sibling.is_file():
+                    missing.append(f"{name} 缺少 {required}")
+    if missing:
+        raise ValueError("生成模块依赖不完整：" + "、".join(missing))
+
+
 def files():
     names = set((HERE / "release_files.txt").read_text().splitlines())
     tracked = subprocess.check_output(
@@ -28,7 +51,9 @@ def files():
             name.startswith("client/web/") and path.suffix in {".svg", ".woff2", ".bcmap", ".pfb", ".ttf"}
         ):
             names.add(name)
-    return {name: ROOT / name for name in names}
+    entries = {name: ROOT / name for name in names}
+    check_step_imports(entries)
+    return entries
 
 
 def pack(path, entries):

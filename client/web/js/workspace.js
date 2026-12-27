@@ -921,7 +921,7 @@ function applyJobDetail(j, jobId){
     const reviewEnabled=SYS?.content_review_enabled!==false;
     const hasReviewFiles=!!(rv&&(rv.has_json||rv.has_markdown));
     const showReview=isNotes&&hasReviewFiles;
-    const delivered=j.status==='done'&&j.files?.['notes.pdf'];
+    const delivered=rvDelivered(j);
     const backgroundReview=j.status==='running'||delivered;
     const rvPrev=rvIsPrev(j, rv);
     const rtab=$('tab-content_review.md');
@@ -1222,6 +1222,9 @@ function rvIsPrev(j, rv){
 }
 
 /* ---- 卡片：四个阶段 + 一句结论 ---- */
+function rvDelivered(j){
+  return (j?.status==='done'||j?.status==='succeeded')&&!!j.files?.['notes.pdf'];
+}
 function rvIsPartialCommit(rv, st){
   return !!(rv&&rv.committed&&(rv.partial_commit||RV_BLOCKING.has(st)||st==='errors'||rvNum(rv.errors)>0));
 }
@@ -1234,7 +1237,7 @@ function rvStageModel(j, rv, prev){
   const isCompile=step.indexOf('7/7')===0;
   const running=j&&j.status==='running', queued=j&&j.status==='queued';
   const isErr=j&&j.status==='error', cancelled=j&&j.status==='cancelled';
-  const done=j&&j.status==='done';
+  const done=j&&(j.status==='done'||j.status==='succeeded');
   const hasPdf=!!(j&&j.files&&j.files['notes.pdf']);
   const fresh=!!(rv&&!prev&&rv.state&&rv.state!=='missing'&&rv.state!=='unreadable');
   const st=(rv&&rv.state)||'missing';
@@ -1296,7 +1299,7 @@ function rvStageModel(j, rv, prev){
   if(done&&hasPdf) compile=s('编译','已完成','done');
   else if(running&&isCompile) compile=s('编译','进行中','run','正在本地编译 PDF');
   else if((isErr||cancelled)&&isCompile) compile=s('编译','已失败','bad','见上方错误');
-  else if(running&&isPatch) compile=s('编译','等待复查','wait','修补结束后按最终报告决定');
+  else if(running&&(isVerify||isPatch)) compile=s('编译','等待复查','wait','复查结束后自动编译 PDF');
   else if(blocked&&!prev) compile=s('编译','已阻断','bad','校验未通过，未进入编译');
   else if(done&&!hasPdf) compile=s('编译','无 PDF','warn');
   else compile=s('编译','待处理','wait');
@@ -1312,6 +1315,8 @@ function rvCardState(j, rv, prev){
   if(j&&j.status==='running'&&step.indexOf('6b/7 局部纠错')===0) return {cls:'run',text:'修补与复查中'};
   if(rv&&rv.stale) return {cls:'warn',text:'报告与讲义不一致'};
   if(st==='reused') return {cls:'ok',text:'已通过（复用报告）'};
+  if(rvDelivered(j)&&(RV_BLOCKING.has(st)||RV_UNCOVERED.has(st)||rvNum(rv?.errors)>0))
+    return {cls:'warn',text:'PDF 已生成，审校有待核实项'};
   if(rvIsPartialCommit(rv, st)) return {cls:'warn',text:'部分已提交（仍有共识问题）'};
   if(rv&&rv.committed) return {cls:'ok',text:'已通过（修补已提交）'};
   if(st==='pass') return {cls:'ok',text:'已通过（无需修补）'};
@@ -1331,6 +1336,8 @@ function rvCardNote(j, rv, prev){
   if(j&&j.status==='running'&&String(j.pipeline_step||'').indexOf('6b/7')===0)
     return '校验期间进度条照常推进，结论以报告为准。';
   if(st==='reused') return '本次复用已通过的校验报告，讲义和评审配置均未变化。';
+  if(rvDelivered(j)&&(RV_BLOCKING.has(st)||RV_UNCOVERED.has(st)||rvNum(rv?.errors)>0))
+    return '可直接阅读 PDF。未确认的修改没有写入讲义，详情见内容校验报告。';
   if(rvIsPartialCommit(rv, st))
     return rvTxt(rv&&rv.reason)||'已按区提交复查通过的补丁，但仍有未消除的共识问题，编译已阻断。';
   if(rv&&rv.committed) return '已按报告做局部修补，复查只覆盖改动范围；其余部分仍是第一次评审的结论。';
@@ -1587,19 +1594,20 @@ function renderReviewReport(doc, md, j, rv){
   if(rvNum(doc.attempt_count)) kv.push(['评审次数',rvNum(doc.attempt_count)+' 次'+
     (rvNum(doc.pending_truncated)?('（另有 '+rvNum(doc.pending_truncated)+' 条待复核未列出）'):'')]);
   if(rvObj(coverage.evidence).available===false) kv.push(['来源证据','无 fuse.json：只能按正文自检，来源一致性未覆盖']);
-  if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
+  const delivered=rvDelivered(j);
+  if(delivered) kv.push(['讲义','PDF 已生成，可直接阅读。']);
+  else if(j?.status==='running') kv.push(['讲义','自动处理并编译中，无需手动操作。']);
+  else if(rvTxt(doc.next_action)) kv.push(['下一步',rvTxt(doc.next_action)]);
   if(rvTxt(doc.generated_at)) kv.push(['报告时间',rvTxt(doc.generated_at)]);
 
   const canEdit=isTerminalJob(j)&&!stale&&rv?.has_json!==false;
   const hasErrors=status==='errors'&&confirmed.length>0;
-  if(hasErrors&&!isTerminalJob(j)){
-    kv.push(['人工处理','请等当前任务结束。复查后若仍有共识问题，可在此选择标红编译。']);
-  }else if(hasErrors&&stale){
+  if(hasErrors&&!delivered&&isTerminalJob(j)&&stale){
     kv.push(['人工处理','讲义已改变，请重新校验后再处理。']);
-  }else if(hasErrors&&prev&&canEdit){
+  }else if(hasErrors&&!delivered&&prev&&canEdit){
     kv.push(['人工处理','上轮报告与当前原稿一致，可保留疑点重新标红编译。']);
   }
-  const ignoreBtn=(canEdit&&hasErrors&&['errors','annotated'].includes(rv?.state))
+  const ignoreBtn=(!delivered&&canEdit&&hasErrors&&['errors','annotated'].includes(rv?.state))
     ?('<div class="rv-actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'+
       '<button type="button" class="rv-ignore-btn" onclick="rvIgnoreAndCompile(this)">保留疑点，标红编译并按设置上传</button>'+
       '</div>')

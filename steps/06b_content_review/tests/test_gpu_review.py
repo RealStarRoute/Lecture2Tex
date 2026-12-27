@@ -11,6 +11,37 @@ import review_policy as policy
 
 
 class ChangedReviewTests(unittest.TestCase):
+    def test_gpu_proposes_on_text_lane_and_keeps_both_reviewers(self):
+        from unittest.mock import patch
+        cfg = dict(runs=2, second_judge="text", patch_proposer="text")
+        def primary(messages):
+            return "primary"
+        def secondary(messages):
+            return "text"
+        with patch.dict(review.os.environ, L2T_GPU_ECONOMY="1"):
+            self.assertIs(review._patch_proposer(primary, cfg), primary)
+            primary.second_judge = secondary
+            self.assertIs(review._patch_proposer(primary, cfg), secondary)
+            self.assertIs(primary.second_judge, secondary)
+            self.assertIs(review._patch_proposer(primary, dict(cfg, runs=1)), primary)
+            self.assertIs(review._patch_proposer(primary, dict(cfg, patch_proposer="other")), primary)
+        with patch.dict(review.os.environ, L2T_GPU_ECONOMY="0"):
+            self.assertIs(review._patch_proposer(primary, cfg), primary)
+
+    def test_priority_preserves_source_order_and_failures(self):
+        class Pool:
+            map = staticmethod(map)
+        blocks = [dict(lines=[dict(text="x"*size)]) for size in (20, 90, 10, 90)]
+        for optimize, expected in ((False, [1, 2, 3, 4]), (True, [2, 4, 1, 3])):
+            called = []
+            def evaluate(pair):
+                called.append(pair[0])
+                return pair[0], pair[1], "failed" if pair[0] == 4 else "ok"
+            result = review._dispatch_review(Pool(), evaluate, blocks, longest_first=optimize)
+            self.assertEqual(called, expected)
+            self.assertEqual([row[1] for row in result], blocks)
+            self.assertEqual(result[-1][2], "failed")
+
     def test_subset_reuses_only_identical_complete_double_acceptance(self):
         cache, calls = {}, []
         def vote(messages):
@@ -32,6 +63,69 @@ class ChangedReviewTests(unittest.TestCase):
         for _ in range(2):
             self.assertFalse(check()["accepted"])
         self.assertEqual(len(calls),12)
+
+    def test_recompute_diffusion_power_only_under_stated_assumptions(self):
+        lines = ["刚球模型", r"\overline{\lambda}=\frac{1}{\sqrt{2}\,\pi d^2 n}",
+                 r"D=\frac{1}{3}\overline{v}\,\overline{\lambda}.", r"D\propto T^{3/2}.",
+                 r"其中 \(D\propto T^{3/2}\) 是在定压条件下得到的"]
+        item = dict(quote=lines[3], category="formula_error", reason="定压下 n∝1/T，v∝T^{1/2}，指数应改成5/2")
+        check = policy.diffusion_power_rebuttal
+        self.assertIn("3/2", check(item, lines, 4))
+        for old, new in (("刚球", "非理想"), ("定压", "定容"), ("3/2", "5/2"), ("d^2", "d")):
+            self.assertFalse(check(item, [s.replace(old,new) for s in lines], 4))
+        self.assertFalse(check(dict(item,quote="其他系数"), lines, 4))
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"L2T_GPU_ECONOMY": "1"}):
+            for prefix in ([], [r"\section{新模型}"], [r"现在 d(T)=a\sqrt T"]):
+                body = lines[:3] + prefix + lines[3:]
+                n = 4 + len(prefix)
+                scan = dict(lines=body, section_at=lambda _: dict(line=1))
+                # 即使命中条件性验算，仍须进入独立复核，不能直接撤销指控。
+                self.assertFalse(policy.contextual_rebuttal(dict(item, tex_line=n), scan))
+                if prefix:
+                    self.assertFalse(check(item, body, n))
+        self.assertFalse(check(item, lines[:4] + [r"\section{定压}"] + lines[4:], 4))
+
+    def test_remote_acceptance_overlaps_calls_preserves_order_and_rejects_dissent(self):
+        from threading import Barrier
+        from unittest.mock import patch
+        ready = Barrier(2, timeout=3)
+        def primary(messages):
+            ready.wait()
+            return '{"decision":"fixed","proof":"原先加法算错，复算 L1 已是 2。"}'
+        def secondary(messages):
+            ready.wait()
+            return '{"decision":"unknown","proof":"L1 上下文未给变量定义，未能确认。"}'
+        primary.second_judge = secondary
+        primary.is_remote_http = secondary.is_remote_http = True
+        with patch.dict("os.environ", {"L2T_GPU_ECONOMY": "1"}):
+            result = policy.acceptance({"quote": "1+1=1"}, {"lines": ["1+1=2"]}, 1, 1, primary)
+        self.assertFalse(result["accepted"])
+        self.assertEqual([v["decision"] for v in result["votes"]], ["fixed", "unknown"])
+
+    def test_missing_condition_needs_two_votes_and_a_real_new_hypothesis(self):
+        from unittest.mock import patch
+        issue = dict(quote="μ=G/N", category="missing_condition", reason="需限定为单组分")
+        previous = "化学势满足 μ=G/N"
+        fixed = "对于单组分均匀体系，" + previous
+        def check(body, second="fixed", item=issue):
+            votes = []
+            def judge(messages):
+                self.assertIn(previous, messages[1]["content"])
+                votes.append(1)
+                return json.dumps({"decision": "fixed", "proof": "L1 已明确是单组分均匀体系"})
+            def challenge(messages):
+                votes.append(2)
+                return json.dumps({"decision": second, "proof": "L1 单组分时有 G=μN，不能推广到混合物"})
+            judge.second_judge = challenge
+            result = policy.acceptance(item, {"lines": [body]}, 1, 1, judge, previous_body=previous)
+            return votes, result["accepted"]
+        with patch.dict("os.environ", {"L2T_GPU_ECONOMY": "1"}):
+            self.assertEqual(check(fixed), ([1, 2], True))
+            self.assertEqual(check(fixed, "unknown"), ([1, 2], False))
+            self.assertEqual(check(previous), ([], False))
+            self.assertEqual(check("由此可得" + previous), ([], False))
+            self.assertEqual(check(fixed, item=dict(issue, category="calculation")), ([], False))
 
     def test_unchanged_quote_is_only_a_locator_for_verified_single_decimal_fix(self):
         from unittest.mock import patch
@@ -222,6 +316,21 @@ class ChangedReviewTests(unittest.TestCase):
             self.assertEqual(review_one(other,block,clues,prefer_other=True,verify_upheld=False)["status"],"ok")
         broken.second_judge=fail
         self.assertEqual(review_one(broken,block,clues,verify_upheld=False)["status"],"failed")
+
+    def test_clock_elision_round_trips_verbatim_across_sentences(self):
+        from unittest.mock import patch
+        text = r"\tsmarkcopy{12:34}{温度固定。}\tsmarkcopy{1:13:04}{由 \(PV=nRT\) 可知}"
+        lines = [dict(line=17, text=text)]
+        with patch.dict("os.environ", L2T_GPU_ECONOMY="1"):
+            view = review.PGL._body_text(dict(lines=lines))
+            self.assertEqual(view, r"L17| {温度固定。}{由 \(PV=nRT\) 可知}")
+            quote = r"温度固定。}{由 \(PV=nRT\)"
+            restored = review.PGL._restore_inline_quote(lines, 17, quote)
+            self.assertIn(r"\tsmarkcopy{1:13:04}", restored)
+            self.assertIn(restored, text)
+            altered = quote.replace("nRT", "2nRT")
+            self.assertEqual(review.PGL._restore_inline_quote(lines, 17, altered), altered)
+            self.assertEqual(review.PGL._restore_inline_quote(lines, 19, quote), quote)
 
     def test_inline_quote_only_restores_verified_delimiters(self):
         quote = review.PGL._restore_inline_quote

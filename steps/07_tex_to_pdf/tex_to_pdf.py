@@ -194,6 +194,49 @@ def _rescue_display_tags(src: str) -> str:
 # 不改注释、转义符号、行内代码和逐字排印的代码示例。
 _LITERAL = (r"\\[\\%]|%[^\n]*|\\string\s*\\[A-Za-z@]+|\\verb\*?(?P<sep>[^a-zA-Z\s])[^\n]*?(?P=sep)"
             r"|\\begin\{(?P<env>verbatim\*?|Verbatim|lstlisting|minted|comment)\}.*?\\end\{(?P=env)\}")
+_POWER = r"(?:\{[+\-−]?[0-9]+\}|[+\-−]?[0-9]+)"
+_SCIENCE_TOKENS = re.compile(
+    _LITERAL
+    + r"|\\(?:ensuremath|texttt|url|path|href|label|includegraphics|ref)\s*\{(?:[^{}]|\{[^{}]*\})*\}"
+    + r"|\\(?:begin|end)\{(?:equation|align|alignat|gather|multline|displaymath|math|eqnarray)\*?\}"
+    + r"|\\[()[\]$]|\$\$?"
+    + r"|(?<![a-zA-Z0-9_.:/\\])(?P<value>[+\-−]?[0-9]+(?:\.[0-9]+)?)[ \t]*×[ \t]*10\^"
+    + rf"(?P<power>{_POWER})(?:[ \t]*(?P<unit>kg|cm|mm|nm|km|ms|s|m|K|Hz|Pa|W|J|V|A|N|C|mol)"
+    + rf"(?:\^(?P<unit_power>{_POWER}))?)?(?![a-zA-Z0-9_^])", re.S)
+
+
+def _repair_scientific_notation(src: str) -> str:
+    """把课件转写到行文里的 8×10^9 s^{-1} 放回行内数学，保留时间戳和版式。"""
+    if "×" not in src or "10^" not in src:
+        return src
+    closers = {"$": "$", "$$": "$$", r"\(": r"\)", r"\[": r"\]"}
+    end = ""
+
+    def power(value):
+        return "^{" + value.strip("{}").replace("−", "-") + "}"
+
+    def fix(m):
+        nonlocal end
+        token = m[0]
+        if end:
+            if token == end:
+                end = ""
+        elif token in closers:
+            end = closers[token]
+        elif token.startswith(r"\begin{") and not m["env"]:
+            end = token.replace(r"\begin", r"\end", 1)
+        elif m["value"]:
+            number = m["value"].replace("−", "-") + r"\times10" + power(m["power"])
+            if m["unit"]:
+                number += r"\,\mathrm{" + m["unit"] + "}"
+                if m["unit_power"]:
+                    number += power(m["unit_power"])
+            return r"\ensuremath{" + number + "}"
+        return token
+
+    return _SCIENCE_TOKENS.sub(fix, src)
+
+
 _TEXT_TOKENS = re.compile(_LITERAL + r"|\\texttt\s*\{|\\[a-zA-Z@]+|\\.|\$\$|[{}$]", re.S)
 _ARROWS = {r"\to", r"\rightarrow", r"\leftarrow", r"\leftrightarrow",
            r"\Rightarrow", r"\Leftarrow", r"\Leftrightarrow", r"\mapsto"}
@@ -243,10 +286,52 @@ def _repair_texttt_arrows(src: str) -> str:
 
 
 _CENTERED_TABLE = re.compile(
-    _LITERAL + r"|(?P<before>\\begin\{center\}\s*(?:\\(?:small|footnotesize)\s*)?)"
+    _LITERAL + r"|(?P<before>(?:(?P<float>\\centering\b)|\\begin\{center\})\s*(?:\\(?:small|footnotesize)\s*)?)"
     r"(?P<table>\\begin\{tabular\}(?:\[[tbc]\])?\s*\{[lcr| ]+\}"
     r"(?P<body>(?:(?!\\(?:begin|end)\{).)*?)\\end\{tabular\})"
-    r"(?P<after>\s*\\end\{center\})", re.S)
+    r"(?P<after>(?(float)(?=\s*\\(?:end\{table\*?\}|caption\b|label\b))|\s*\\end\{center\}))", re.S)
+
+
+def _comparison_table(body: str) -> str:
+    """Keep a wide symbol matrix in the original orientation, with numbered column keys."""
+    lines = [row.strip() for row in body.splitlines() if row.strip()]
+    if not (6 <= len(lines) <= 15 and lines[0] == r"\toprule"
+            and lines[-1] == r"\bottomrule"):
+        return ""
+    mid = 2 if lines[2] == r"\midrule" else 3
+    if lines[mid] != r"\midrule" or len(lines) < mid + 4:
+        return ""
+    data = lines[1:mid] + lines[mid+1:-1]
+    if any(not row.endswith(r"\\") or r"\&" in row or r"\\" in row[:-2] for row in data):
+        return ""
+    rows = [[cell.strip() for cell in row[:-2].split("&")] for row in data]
+    if mid == 3:
+        second = rows.pop(1)
+        if len(second) != len(rows[0]) or second[0] or not all(second[1:]):
+            return ""
+        rows[0] = [a + (" " if a.isascii() and b.isascii() and a and b else "") + b
+                   for a, b in zip(rows[0], second)]
+        del lines[2]
+    title, *labels = rows[0]
+    n = len(labels)
+    if (not 7 <= n <= 16 or sum(map(len,labels)) < 36
+            or any(not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9（）()、·—/ -]{1,26}",x)
+                   for x in [title or " ", *labels])
+            or any(len(row)!=n+1 or not row[0] or len(row[0])>60 for row in rows[1:])
+            or any(not re.fullmatch(r"\\\((?:\\(?:checkmark|times|bigcirc|circ)|[+0-9-])\\\)|[+0-9-]",x)
+                   for row in rows[1:] for x in row[1:])):
+        return ""
+    # A single minipage keeps the key and matrix together. Do not shrink the glyphs.
+    result = [r"\begin{minipage}{\linewidth}\centering\setlength{\tabcolsep}{0pt}",
+              r"\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}p{.36\linewidth}"+"c"*n+r"@{}}",
+              lines[0], " & ".join([title,*map(str,range(1,n+1))])+r" \\", *lines[2:],
+              r"\end{tabular*}\par\smallskip\raggedright\footnotesize"]
+    for i, label in enumerate(labels, 1):
+        item = r"\textbf{"+str(i)+r"}~"+label
+        if len(label) <= 16:
+            item = r"\mbox{"+item+"}"
+        result.append(item + (r"\hspace{1em}\allowbreak{}%" if i < n else ""))
+    return "\n".join(result+[r"\end{minipage}"])
 
 
 def _fit_centered_tables(src: str) -> str:
@@ -260,8 +345,12 @@ def _fit_centered_tables(src: str) -> str:
                 r"\\(?:resizebox|scalebox|adjustbox|label|footnote|caption|verb)\b|(?<!\\)%",
                 m["body"]):
             return m[0]
+        if matrix := _comparison_table(m["body"]):
+            return m["before"] + matrix + m["after"]
         # 只排印一次，保留原始行号。先进入水平模式以沿用 center 的居中对齐。
-        return (m["before"] + r"\leavevmode\begingroup\setbox0=\hbox{" + m["table"] + r"}"
+        compact = (r"\setlength{\tabcolsep}{3pt}" if m["float"]
+                   and re.search(r"\{[clr| ]{5,}\}", m["table"].splitlines()[0]) else "")
+        return (m["before"] + r"\leavevmode\begingroup" + compact + r"\setbox0=\hbox{" + m["table"] + r"}"
                 r"\ifdim\wd0>\linewidth\ifdim\wd0>1.35\linewidth\box0"
                 r"\else\resizebox{\linewidth}{!}{\copy0}\fi\else\box0\fi\endgroup" + m["after"])
 
@@ -295,6 +384,37 @@ def _ctex_symbols(src: str) -> str:
     return preamble + begin + body
 
 
+def _repair_stamped_scripts(src: str) -> str:
+    """恢复逐行校订丢失的行内定界符，只处理无其他标记的中文正文。"""
+    if r"\tsmarkcopy{" not in src:
+        return src
+    def prose(text):
+        if not re.search("[一-龥]", text) or any(c in text for c in "$%&~#"):
+            return text
+        if re.search(r"\\(?!((?:overline|mathrm|frac|dfrac|alpha|beta|Delta|pi|gamma|omega|sqrt)(?![a-zA-Z])))", text):
+            return text
+        def wrap(m):
+            expr = m[0].strip()
+            if not expr or not re.search(r"[_^\\]", expr):
+                return m[0]
+            if expr.count("{") != expr.count("}") or expr.count("(") != expr.count(")"):
+                return m[0]
+            return m[0].replace(expr, r"\(" + expr + r"\)")
+        return re.sub(r"[a-zA-Z0-9_\\^{}()=+*/., \-]+", wrap, text)
+
+    def repair(m):
+        if m["prefix"]:
+            return m["prefix"] + prose(m["prose"]) + "}"
+        if m["plain"]:
+            return prose(m["plain"])
+        return m[0]
+    return re.sub(_LITERAL + r"|\\\[.*?\\\]|\\\(.*?\\\)|\$\$.*?\$\$|\$[^$\n]*\$"
+                  r"|\\begin\{(?P<mathenv>align\*?|equation\*?|gather\*?|multline\*?)\}.*?\\end\{(?P=mathenv)\}"
+                  r"|(?P<prefix>\\tsmarkcopy\{\d+(?::\d{2}){1,2}\}\{)"
+                  r"(?P<prose>(?:[^{}\n]|\{[^{}\n]*\})*)\}"
+                  r"|^(?P<plain>(?:[一-龥]|\\overline\{)[^%\n]*)$", repair, src, flags=re.S | re.M)
+
+
 def _sanitize_known_latex(src: str) -> str:
     r"""无损修复已知的 LLM 生成 LaTeX 常见小缺陷（绝不删正文）：
     1. 未加载 textcomp 符号：\textcelsius / \textdegree / \textmu → \ensuremath{...}
@@ -303,7 +423,14 @@ def _sanitize_known_latex(src: str) -> str:
     """
     import re as _re
 
-    text = src
+    # 已生成的旧稿有时将行间公式定界符单独当成一句，导致两端不在同一组。
+    # 编译副本仅展开只含定界符的时间戳。保留正常句子、公式、代码块和源文件。
+    if r"\tsmark" in src:
+        src = re.sub(
+            _LITERAL + r"|\\(?:tsmarkcopy|tsmark\{[^{}\n]*\})\{\d+(?::\d{2}){1,2}\}"
+            r"\{(?P<delimiter>[ \t]*\\[\[\]][ \t]*)\}",
+            lambda m: m["delimiter"] or m[0], src, flags=re.S)
+    text = _repair_stamped_scripts(_repair_scientific_notation(src))
     for old, new in (
         (r"\textcelsius", r"\ensuremath{^{\circ}\mathrm{C}}"),
         (r"\textdegree", r"\ensuremath{^{\circ}}"),
@@ -452,19 +579,74 @@ def _can_hbox_display_math(body: str) -> tuple[bool, bool]:
     return True, has_inner_env
 
 
-def _fit_review_copy(src: str) -> str:
+def _wrap_equality_chain(body: str) -> str:
+    """只在普通等式链的顶层等号前换行，保留源码字符和物理行号。"""
+    if body.count("=") < 2 or re.search(
+        r"[&#]|\\(?:begin|end|left|right|middle|not|overset|underset|stackrel|mathrel|def|let)\b"
+        r"|\\[\\{}=]|[=<>:!]=|=[=>]", body
+    ):
+        return body
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack = []
+    equals = []
+    for i, ch in enumerate(body):
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in ")]}":
+            if not stack or stack.pop() != ch:
+                return body
+        elif ch == "=" and not stack:
+            equals.append(i)
+    if stack or len(equals) < 2 or any(
+        not body[a + 1:b].strip() for a, b in zip([-1] + equals, equals + [len(body)])
+    ):
+        return body
+    # 首个等式保持完整。按源码长度估计二至三行的断点，实际宽度仍由 TeX 测量和质检。
+    rows = 3 if len(equals) >= 4 else 2
+    cuts = {min(equals[1:], key=lambda i: abs(i * rows - len(body) * k))
+            for k in range(1, rows)}
+    for i in sorted(cuts, reverse=True):
+        body = body[:i] + r"\\ &\quad{}" + body[i:]
+    # 空组避免 mathtools 在探测 optional 参数时提前读入首个 &。
+    return r"\begin{aligned}{}&" + body + r"\end{aligned}"
+
+
+def _wrap_numeric_rows(body):
+    """Recover missing row breaks only for comma-separated parenthesized integers."""
+    rows = body.strip().splitlines()
+    if (len(rows)<4 or rows[0].strip()!=r"\begin{aligned}" or rows[-1].strip()!=r"\end{aligned}"):
+        return body
+    for i,row in enumerate(rows[1:-1],1):
+        if not re.fullmatch(r"\s*&\s*\(\d+\)(?:,\s*(?:\\[, ]\s*)?\(\d+\)){1,9}[,.]?\s*",row):
+            return body
+        if i<len(rows)-2:
+            if not row.rstrip().endswith(","):
+                return body
+            rows[i] = row.rstrip() + r"\\"
+    return "\n".join(rows)
+
+
+def _fit_review_copy(src: str, overflow_lines: set[int] | None = None) -> str:
     """只在编译稿出现严重越界时用于一次重排，保留原文、疑点及编号。"""
     if r"\begin{document}" not in src:
         return src
     src = src.replace(r"\begin{document}", r"\begin{document}\emergencystretch=3em ", 1)
     if not re.search(r"(?m)^[^%\n]*\\usepackage(?:\[[^]]*\])?\{[^}]*\bgraphicx\b", src):
         return src
+    can_align = re.search(r"(?m)^[^%\n]*\\usepackage(?:\[[^]]*\])?\{[^}]*\b(?:amsmath|mathtools)\b", src)
 
     def fit(m):
         body = m["body"]
         ok, has_inner_env = _can_hbox_display_math(body)
         if not ok:
             return m[0]
+        if (has_inner_env and overflow_lines and body.count("&") >= 2 and
+                any(src.count("\n", 0, m.start())+1 <= n <= src.count("\n", 0, m.start("right"))+1
+                    for n in overflow_lines)):
+            body = _wrap_numeric_rows(body)
+        if (can_align and overflow_lines and not has_inner_env and body.count("=") >= 2
+                and src.count("\n", 0, m.start("right")) + 1 in overflow_lines):
+            body = _wrap_equality_chain(body)
         # 普通展示公式维持 1.2 倍行宽上限；含矩阵/cases/aligned 等内部环境按 1.35 倍上限（同宽表）缩放。
         limit = "1.35" if has_inner_env else "1.2"
         return (m["left"] + r"\begingroup\setbox0=\hbox{$\displaystyle " + body +
@@ -536,7 +718,7 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
         src = arrows
     fitted = _fit_centered_tables(src)
     if fitted != src:
-        print("  🔧 按版心宽度检查居中表格，仅缩放适度超宽的表格")
+        print("  🔧 按版心宽度调整居中表格，宽符号表保留列序并附列名索引")
         src = fitted
 
     typeset = _ctex_symbols(_fit_text_flows(src))
@@ -599,12 +781,17 @@ def compile_tex(tex: Path, outdir: Path, engine: str | None = None,
                 break                  # 资源仍不可用：失败退出，不删内容
             if r.returncode == 0 and pdf.is_file():
                 log = outdir / (tex.stem + ".log")
-                if (tex.name in ("notes.tex", "notes.annotated.tex") and not in_place and not tried_layout
-                        and keep_logs and log.is_file() and any(
-                            float(n) >= 30 for n in re.findall(r"Overfull \\hbox \(([\d.]+)pt too wide\)",
-                                                              log.read_text("utf8", errors="ignore")))):
+                if ((tex.name in ("notes.tex", "notes.annotated.tex") or tex.name.startswith("_styled_"))
+                        and not in_place and not tried_layout
+                        and keep_logs and log.is_file()):
+                    overflows = re.findall(
+                        r"Overfull \\hbox \(([\d.]+)pt too wide\)(?: detected at line (\d+))?",
+                        log.read_text("utf8", errors="ignore"))
+                else:
+                    overflows = []
+                if any(float(n) >= 30 for n, _ in overflows):
                     tried_layout = True
-                    refit = _fit_review_copy(src)
+                    refit = _fit_review_copy(src, {int(line) for n, line in overflows if line and float(n) >= 30})
                     if refit != src:
                         print("  讲义存在严重越界，在副本上重新断行并适配独立公式，再次质检")
                         src = refit

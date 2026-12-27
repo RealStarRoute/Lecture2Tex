@@ -1103,8 +1103,9 @@ def main():
     if lan_ip and not lan_ip.startswith("127."):
         print(f"  WSL / 局域网访问: http://{lan_ip}:{port}", flush=True)
     if not cfgmod.hosted_service() and os.environ.get("LECTURE_LOCAL_CLIENT") == "1":
-        from app import cloud_study
+        from app import cloud_study, cloud_sync
         cloud_study.schedule_downloads(cfg)
+        cloud_sync.schedule_failed_publications(cfg)
     if os.name != "nt" and not cfgmod.hosted_service():
         try:
             parent_pid = int(os.environ.get("L2T_PARENT_PID") or "0")

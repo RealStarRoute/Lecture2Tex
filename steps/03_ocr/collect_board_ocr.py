@@ -81,8 +81,10 @@ def main(argv=None) -> int:
                           r"无法进行板书|无法看到板书|被大面积遮挡")
         def _placeholder(r) -> bool:
             t = str(r.get("latex") or r.get("text") or "").strip()
-            compact = re.sub(r"[\s\[\]【】()（）{}<>?？,，。.;；:：]", "", t)
-            return not compact or (len(t) <= 12 and "?" in t or "？" in t)
+            # 与 05 ingest._region_lines 保持一致。问号可以是题干或待求量，
+            # 只有纯占位或含明确 OCR 缺字标记的短残片才过滤。
+            compact = re.sub(r"\\(?:text|mathrm)\b|[\s\\$\[\]【】()（）{}<>?？,，。.;；:：]", "", t)
+            return not compact or (len(t) <= 12 and bool(re.search(r"\[\s*[?？]\s*\]", t)))
         regions = [r for r in regions if not _placeholder(r)]
         regions = [r for r in regions
                    if not (len(str(r.get("latex") or r.get("text") or "")) < 120

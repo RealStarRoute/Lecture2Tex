@@ -335,7 +335,7 @@ def ensure(name, log=lambda s: None, cancel=None):
         py = str(ROOT/"python/python.exe")
         try:
             index, gpu, mb, batch = detect()
-            batch = 12 if mb >= 12000 else 8 if mb >= 7600 else batch
+            batch = 16 if mb >= 7680 else 8 if mb >= 7168 else batch
             log(f"本地生成 · {gpu} · 显存预算 {mb} MiB · 批量 {batch}")
             env.update(PY=py, L2T_PYTHON=py, ASR_PY=py, CUDA_VISIBLE_DEVICES=index,
                        ASR_BATCH=str(batch), ASR_BACKEND="local", HF_HUB_OFFLINE="1", HF_HOME=str(ROOT/"hf"))

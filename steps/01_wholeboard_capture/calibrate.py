@@ -184,6 +184,7 @@ def calibrate(video: str, det, k: int = 16, *, progress=None) -> dict | None:
     all_pix: list[np.ndarray] = []
     bb_pix: list[np.ndarray] = []
     sidebar_frames: list[np.ndarray] = []
+    sidebar_edges = []
     pip_ppt_frames: list[np.ndarray] = []
     bb_frame_count = 0
 
@@ -194,9 +195,10 @@ def calibrate(video: str, det, k: int = 16, *, progress=None) -> dict | None:
 
     for f, dets in zip(frames, all_dets):
         g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
-        is_sb, _ = _is_sidebar_ppt_frame(g)
+        is_sb, edge = _is_sidebar_ppt_frame(g)
         if is_sb:
             sidebar_frames.append(f)
+            sidebar_edges.append(edge)
 
         m_all = np.zeros((H, W), bool)
         m_bb = np.zeros((H, W), bool)
@@ -351,5 +353,7 @@ def calibrate(video: str, det, k: int = 16, *, progress=None) -> dict | None:
         "ppt_layout": ("sidebar" if has_ppt_sb else None),
         "pip_box": None,
         "has_blackboard": bool(bb_frame_count),
+        "sidebar_width": (int(round(np.median(sidebar_edges) * orig_W / W))
+                          if has_ppt_sb and bb_frame_count >= 2 else None),
     }
 

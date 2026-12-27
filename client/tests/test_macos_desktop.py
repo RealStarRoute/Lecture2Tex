@@ -16,6 +16,20 @@ from app import student_storage
 from macos import desktop
 
 
+class OfflinePackageTests(unittest.TestCase):
+    def test_hosted_routes_excluded_and_client_transports_retained(self):
+        from macos import build
+        from windows import ci_package
+        hosted = {"client/app/routes/" + name for name in ci_package.SERVER}
+        hosted.add("steps/06_dsh_writer/dsh_worker_server.py")
+        clients = {"steps/02_asr/filetrans.py", "steps/06_dsh_writer/remote_dsh_client.py"}
+        paths = "\0".join(sorted(hosted | clients)).encode()
+        with patch.object(build.subprocess, "check_output", return_value=paths):
+            selected = build.source_names()
+        self.assertTrue(clients <= selected)
+        self.assertFalse(hosted & selected)
+
+
 class PlayerNavigationTests(unittest.TestCase):
     def test_bounded_same_video_retry(self):
         url = "https://example.invalid/video"
@@ -51,6 +65,20 @@ class MacDesktopTests(unittest.TestCase):
         self.support = self.home / "Library/Application Support/记学"
         self.enterContext(patch.multiple(student_storage, ROOT=self.support, PREFS=self.support / "folders.json"))
         self.enterContext(patch.object(sys, "platform", "darwin"))
+
+    def test_startup_ignores_stale_ocr_job_signals_and_keeps_arch_settings(self):
+        signals = {"OCR_PASS1_READY": "1", "L2T_CAPTURE_PREVIEW_DIR": "old",
+                   "JIXUE_ASR_OCR_BARRIER": "old"}
+        for arch, gib, prefetch in (("arm64", 16, "1"), ("arm64", 8, "0"), ("x86_64", 32, "0")):
+            with self.subTest(arch=arch, gib=gib), patch.dict(os.environ, signals, OCR_WORKERS="2"), \
+                    patch("platform.machine", return_value=arch), \
+                    patch.object(os, "sysconf", create=True, side_effect=[gib*1024**2, 1024]):
+                desktop.configure(self.home / "Resources")
+                self.assertFalse(signals.keys() & os.environ.keys())
+                self.assertEqual(os.environ["OCR_WORKERS"], "2")
+                self.assertEqual(os.environ["JIXUE_MAC_PREFETCH"], prefetch)
+                self.assertEqual(os.environ["SCAN_WORKERS"], "1")
+                self.assertEqual(os.environ["ASR_MODE"], "filetrans")
 
     def test_preferences_and_cache_live_outside_app(self):
         fake = self.home / "样例 记学.app/Contents/Resources"

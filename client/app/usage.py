@@ -28,6 +28,8 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,9 @@ PRICE_NOTE = (
     "优先采用接口返回的实际费用；若接口仅返回 token，则按「设置页自定义单价 > 内置模型参考价（元/百万 token）」计算。"
     "可在右上角「设置」中填写你的实际输入/输出单价。"
 )
+
+_QINIU_GLM54 = "z-ai/glm-5.4"
+_QINIU_GLM54_NAMES = (_QINIU_GLM54, "glm-5.4")
 
 # 元 / 百万 token。DeepSeek 含北京工作日高峰（9–12, 14–18）/ 闲时半价；其余按常见公开挂牌参考价。
 DEFAULT_PRICES: dict[str, dict[str, dict[str, float]]] = {
@@ -81,6 +86,10 @@ DEFAULT_PRICES: dict[str, dict[str, dict[str, float]]] = {
     },
     "GLM-5.3-Flash": {
         "flat": {"prompt": 0.5, "cached_prompt": 0.10, "completion": 2.0},
+    },
+    # 七牛按量刊例价 https://www.qiniu.com/ai/model/z-ai/glm-5.4
+    _QINIU_GLM54: {
+        "flat": {"prompt": 8.0, "cached_prompt": 2.0, "completion": 28.0},
     },
     "qwen-plus": {
         "flat": {"prompt": 0.8, "cached_prompt": 0.20, "completion": 2.0},
@@ -300,6 +309,8 @@ def tokens_of(usage: dict | None) -> tuple[int, int, int]:
         usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
     )
     details = usage.get("prompt_tokens_details")
+    if not isinstance(details, dict) or details.get("cached_tokens") is None:
+        details = usage.get("input_tokens_details")
     cached = _int(
         usage.get("prompt_cache_hit_tokens")
         if usage.get("prompt_cache_hit_tokens") is not None
@@ -340,6 +351,8 @@ def resolve_builtin_model(model: str, cfg: dict[str, Any] | None = None) -> tupl
     if lower in exact:
         canon = exact[lower]
         return canon, tbl[canon]
+    if lower in _QINIU_GLM54_NAMES:
+        return _QINIU_GLM54, tbl[_QINIU_GLM54]
     if lower in DEFAULT_ALIASES and DEFAULT_ALIASES[lower] in tbl:
         canon = DEFAULT_ALIASES[lower]
         return canon, tbl[canon]
@@ -354,6 +367,8 @@ def resolve_builtin_model(model: str, cfg: dict[str, Any] | None = None) -> tupl
             return canon, tbl[canon]
     # 前缀匹配（如 deepseek-v4.1-flash-20261101）
     for key_l in sorted(exact, key=len, reverse=True):
+        if key_l == _QINIU_GLM54:  # 未核价的 Flash、Turbo 等不同型号不可套用旗舰版单价。
+            continue
         if lower.startswith(key_l + "-") or lower.startswith(key_l + ":"):
             canon = exact[key_l]
             return canon, tbl[canon]
@@ -392,9 +407,17 @@ def gateway_estimate(model, usage, ts=None):
         return None
     if model in ("deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214"):
         rates = DEFAULT_PRICES["DeepSeek-V4.1-Flash"]["peak" if is_peak(ts) else "offpeak"]
+    elif (model or "").strip().lower() in _QINIU_GLM54_NAMES:
+        rates = DEFAULT_PRICES[_QINIU_GLM54]["flat"]
     elif model == "qwen/qwen3.5-plus":
         p, c, o = ((0.8, 0.16, 4.8) if prompt <= 128000 else
                    (2, 0.4, 12) if prompt <= 256000 else (4, 0.8, 24))
+        rates = dict(prompt=p, cached_prompt=c, completion=o)
+    elif model in ("qwen/qwen3.7-flash", "qwen3.7-flash"):
+        # 七牛普通缓存价，按单次请求的总输入长度分档。未启用显式缓存。
+        # https://www.qiniu.com/ai/model/qwen/qwen3.7-flash
+        p, c, o = ((0.2, 0.04, 0.8) if prompt <= 32000 else
+                   (0.6, 0.12, 2.4) if prompt <= 256000 else (1.2, 0.24, 4.8))
         rates = dict(prompt=p, cached_prompt=c, completion=o)
     else:
         return None
@@ -448,6 +471,10 @@ def estimate(
                     cached_tokens=cached, cost_cny=round(estimated, 6))
     loaded = cfg if cfg is not None else _load_client_config()
     raw_model = (model or "").strip()
+    if raw_model.lower() in _QINIU_GLM54_NAMES and not (prompt or completion):
+        # 网关缺失用量时保留未报价状态，避免把未知支出展示为免费调用。
+        return dict(model=raw_model, tier="", price_source="unknown", prompt_tokens=0,
+                    completion_tokens=0, cached_tokens=0, cost_cny=None)
     cfg_model, custom_rates = _settings_custom_rates(loaded)
 
     # 1) 设置页填写了自定义单价且匹配当前设置模型 → 优先覆盖内置价目表
@@ -508,6 +535,20 @@ def estimate(
 
 
 # ------------------------------------------------------------------ 写入记账 --
+_job_capture: ContextVar[tuple[str, list[dict]] | None] = ContextVar("usage_job", default=None)
+
+
+@contextlib.contextmanager
+def capture_job(job: str):
+    """收集本任务在宿主进程内的调用，收据复用同一份计价结果，不重复入库。"""
+    rows = []
+    token = _job_capture.set((job, rows))
+    try:
+        yield rows
+    finally:
+        _job_capture.reset(token)
+
+
 def _clean_label(raw: str | None, fallback: str) -> str:
     s = " ".join(str(raw or "").split()).strip()
     return s[:_LABEL_MAX] if s else fallback
@@ -532,6 +573,9 @@ def record(
     if should_skip_local(base_url, has_api_key=has_api_key, allow_local=allow_local):
         return None
     ts = time.time() if created_at is None else float(created_at)
+    capture = _job_capture.get()
+    if capture is not None:
+        job = capture[0]
     job_label = _clean_label(job or os.environ.get("LECTURE_API_JOB"), _UNLABELED_JOB)
     stage_label = _clean_label(stage or os.environ.get("LECTURE_API_STAGE"), _UNLABELED_STAGE)
 
@@ -572,6 +616,9 @@ def record(
         "error": str(error or "")[:300],
         "call_count": count if isinstance(count, int) and 1 <= count <= 1000000 else 1,
     }
+    if capture is not None:
+        # 即便看板数据库暂不可写，也保留已发生的费用。
+        capture[1].append(row)
     try:
         with _db() as conn:
             conn.execute(
@@ -584,6 +631,80 @@ def record(
     except Exception:
         return None
     return row
+
+
+# Windows 和 Mac 的桌面程序都包含本模块。Mac 的 eval 脚本则在单独展开的引擎里。
+def is_generation_receipt(doc) -> bool:
+    """兼容未记录 token 的旧收据，拒绝缺失或无法对账的阶段数据。"""
+    if not isinstance(doc, dict) or not doc.get("job_id") or not isinstance(doc.get("stages"), dict):
+        return False
+    stages = doc["stages"].values()
+    for unit in (doc, *stages):
+        if not isinstance(unit, dict) or not isinstance(unit.get("estimated_cny"), (int, float)):
+            return False
+        if not all(isinstance(unit.get(key), int) for key in ("calls", "unpriced")):
+            return False
+    return all(doc[key] == round(sum(s[key] for s in stages), 6)
+               for key in ("calls", "unpriced", "estimated_cny"))
+
+
+def receipt_report(work: Path, receipt: dict) -> dict:
+    """直接使用结算时的结果，不用当前价表对历史调用重新计费。"""
+    def stats(unit):
+        prompt = unit.get("prompt_tokens", 0)
+        completion = unit.get("completion_tokens", 0)
+        return dict(calls=unit["calls"], unpriced=unit["unpriced"], errors=unit.get("errors", 0),
+                    prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt+completion,
+                    cached_tokens=unit.get("cached_tokens", 0),
+                    missing_token_calls=unit.get("missing_token_calls",
+                                                 unit["calls"] if "prompt_tokens" not in unit else 0))
+
+    steps = [dict(step=name, label=name, model=" / ".join(unit.get("models", [])) or "未标注",
+                  estimated_tokens=False, cost_cny=unit["estimated_cny"], **stats(unit))
+             for name, unit in receipt["stages"].items()]
+    return dict(schema_version=2, source="generation_usage", job_id=receipt["job_id"],
+                lecture=str(work.resolve()), generated_at=_dt.datetime.now().isoformat(timespec="seconds"),
+                steps=steps, totals=dict(estimated_cost_cny=receipt["estimated_cny"], **stats(receipt)))
+
+
+def receipt_summary(report: dict) -> str:
+    t = report["totals"]
+    price = (f"已报价估算 ¥{t['estimated_cost_cny']:.6f}，另有 {t['unpriced']} 次未报价"
+             if not t["calls"] or t["unpriced"] < t["calls"] else f"全部 {t['unpriced']} 次未报价")
+    return (f"本任务累计 {t['calls']} 次调用，含 {t['errors']} 次失败，"
+            f"{price}。"
+            f"已记录 {t['total_tokens']:,} tokens，输入 {t['prompt_tokens']:,}（含缓存 {t['cached_tokens']:,}），"
+            f"输出 {t['completion_tokens']:,}，{t['missing_token_calls']} 次无 token 明细。")
+
+
+def receipt_markdown(report: dict) -> str:
+    lines = ["# 本次讲义生成费用", "", f"- 队列任务 `{report['job_id']}`",
+             f"- 收据 `logs/generation_usage.json`，汇总于 {report['generated_at']}",
+             "- " + receipt_summary(report), "",
+             "| 阶段 | 模型 | 调用 | 失败 | 输入 | 其中缓存 | 输出 | 未报价 | 已报价估算 |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for item in report["steps"]:
+        name = item["label"].replace("|", r"\|")
+        model = item["model"].replace("|", r"\|")
+        price = "未报价" if item["calls"] == item["unpriced"] else f"¥{item['cost_cny']:.6f}"
+        lines.append(f"| {name} | {model} | {item['calls']} | {item['errors']} | "
+                     f"{item['prompt_tokens']:,} | {item['cached_tokens']:,} | {item['completion_tokens']:,} | "
+                     f"{item['unpriced']} | {price} |")
+    return "\n".join(lines) + "\n"
+
+
+def write_receipt_reports(work: Path, report: dict) -> None:
+    for path, text in (
+        (work / "cost_report.json", json.dumps(report, ensure_ascii=False, indent=2)),
+        (work / "cost_report.md", receipt_markdown(report)),
+        (work / "logs/cost_report.log", receipt_summary(report) + "\n"),
+    ):
+        tmp = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+        try:
+            tmp.write_text(text, "utf8")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------------ 看板聚合 --
@@ -702,10 +823,11 @@ def _fetch_wsl_usage_rows(after_id: int, distro: str | None = None, limit: int =
         "p.is_file() or (print('[]'), sys.exit(0)); "
         "c = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=2.0); "
         "c.row_factory = sqlite3.Row; "
+        "count = 'call_count' if any(r[1]=='call_count' for r in c.execute('PRAGMA table_info(api_usage)')) else '1 AS call_count'; "
         "rows = [dict(r) for r in c.execute("
         "'SELECT id, created_at, base_url, model, tier, price_source, job, stage, "
         "prompt_tokens, completion_tokens, cached_tokens, cost_cny, latency_ms, "
-        "status, http_status, error FROM api_usage WHERE id > ? ORDER BY id ASC LIMIT ?', "
+        "status, http_status, error, ' + count + ' FROM api_usage WHERE id > ? ORDER BY id ASC LIMIT ?', "
         "(after, lim))]; "
         "c.close(); "
         "print(json.dumps(rows, ensure_ascii=False))"
@@ -757,22 +879,28 @@ def sync_from_wsl(*, force: bool = False, distro: str | None = None) -> int:
         rows = _fetch_wsl_usage_rows(last_id, distro=distro)
         if not rows:
             return 0
-        max_id = last_id
         inserted = 0
         try:
             with _db() as conn:
+                # 拉取期间另一客户端进程可能已同步该批。写锁内复核游标，避免重复入账或回退。
+                conn.execute("BEGIN IMMEDIATE")
+                current = conn.execute("SELECT value FROM sync_meta WHERE key='wsl_last_id'").fetchone()
+                last_id = max_id = max(last_id, int(current["value"]) if current else 0)
+                imported = set()
                 for item in rows:
                     try:
                         rid = int(item.get("id") or 0)
                     except (TypeError, ValueError):
                         continue
-                    if rid <= last_id:
+                    if rid <= last_id or rid in imported:
                         continue
+                    imported.add(rid)
                     max_id = max(max_id, rid)
+                    count = item.get("call_count")
                     conn.execute(
                         "INSERT INTO api_usage (created_at, base_url, model, tier, price_source, job, stage,"
-                        " prompt_tokens, completion_tokens, cached_tokens, cost_cny, latency_ms, status, http_status, error)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " prompt_tokens, completion_tokens, cached_tokens, cost_cny, latency_ms, status, http_status, error, call_count)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             float(item.get("created_at") or time.time()),
                             str(item.get("base_url") or "")[:240],
@@ -789,6 +917,7 @@ def sync_from_wsl(*, force: bool = False, distro: str | None = None) -> int:
                             str(item.get("status") or "ok"),
                             item.get("http_status"),
                             str(item.get("error") or "")[:300],
+                            count if type(count) is int and 1 <= count <= 1000000 else 1,
                         ),
                     )
                     inserted += 1

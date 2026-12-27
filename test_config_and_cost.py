@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import contextlib
+import io
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "steps"))
@@ -48,6 +51,82 @@ class ConfigCenterTest(unittest.TestCase):
 
 
 class CostReportTest(unittest.TestCase):
+    def test_fallback_keeps_qiniu_provider_in_glm54_model_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = CC.load_config()
+            self.assertEqual(CC.get_model_pricing("GLM-5.4", cfg), (8, 28))
+            log = Path(td) / "logs" / "tex.log"
+            log.parent.mkdir()
+            log.write_text("模型 z-ai/glm-5.4\n(prompt 1000 tok / completion 100 tok)", "utf8")
+            step = CR._step_tex(Path(td), cfg)
+            self.assertEqual((step["model"], step["cost_cny"]), ("z-ai/glm-5.4", .0108))
+
+    def test_receipt_totals_include_retry_unpriced_cache_and_batched_calls(self):
+        from app import pipeline
+        with tempfile.TemporaryDirectory() as td:
+            lec = Path(td)
+            logs = []
+            batch = dict(stage="写稿", model="m", call_count=4, prompt_tokens=300,
+                         cached_tokens=120, completion_tokens=40, cost_cny=.123456)
+            failed = dict(stage="审稿", status="error", cost_cny=None, error="private")
+            pipeline.report_usage(lec, "old", [batch], logs.append)
+            pipeline.report_usage(lec, "new", [batch, failed], logs.append)
+            pipeline.report_usage(lec, "new", [dict(stage="审稿", status="error", prompt_tokens=10,
+                                                   completion_tokens=2, cost_cny=.001002)], logs.append)
+            rep = json.loads((lec / "cost_report.json").read_text("utf8"))
+            self.assertEqual(rep["job_id"], "new")
+            self.assertEqual(rep["totals"], dict(calls=6, errors=2, unpriced=1, prompt_tokens=310,
+                completion_tokens=42, cached_tokens=120, total_tokens=352, missing_token_calls=1,
+                estimated_cost_cny=.124458))
+            self.assertEqual(rep["totals"], CR.build_cost_report(lec)["totals"])
+            self.assertNotIn("private", str(rep))
+            self.assertEqual((lec / "logs/cost_report.log").read_text("utf8").strip(), logs[-1])
+            self.assertIn("1 次未报价", logs[-1])
+            self.assertIn("¥0.124458", logs[-1])
+            self.assertEqual(CR.build_cost_report(lec, job_id="other")["source"], "artifact_estimate")
+            notes = lec / "notes.tex"
+            notes.touch()
+            receipt = lec / "logs/generation_usage.json"
+            os.utime(receipt, (1, 1))
+            self.assertEqual(CR.build_cost_report(lec)["source"], "artifact_estimate")
+            self.assertEqual(CR.write_cost_report(lec, job_id="new")["totals"], rep["totals"])
+            pipeline.report_usage(lec, "cached", [], logs.append)
+            self.assertEqual(CR.build_cost_report(lec, job_id="cached")["totals"]["calls"], 0)
+
+    def test_old_receipt_retains_cost_and_discloses_missing_tokens(self):
+        from app import pipeline
+        with tempfile.TemporaryDirectory() as td:
+            lec = Path(td)
+            path = lec / "logs/generation_usage.json"
+            path.parent.mkdir()
+            old = dict(calls=2, unpriced=1, estimated_cny=.1)
+            path.write_text(json.dumps(dict(job_id="resume", stages={"OCR": old}, **old)))
+            logs = []
+            pipeline.report_usage(lec, "resume", [dict(cost_cny=.01, prompt_tokens=9)], logs.append)
+            total = CR.build_cost_report(lec)["totals"]
+            self.assertEqual((total["calls"], total["missing_token_calls"], total["total_tokens"],
+                              total["estimated_cost_cny"]), (3, 2, 9, .11))
+            pipeline.report_usage(lec, "unknown", [dict(status="error", cost_cny=None)], logs.append)
+            self.assertIn("全部 1 次未报价", logs[-1])
+            self.assertNotIn("¥", (lec / "cost_report.md").read_text("utf8"))
+            for bad in ("{", json.dumps(dict(job_id="bad", stages={}, **old))):
+                path.write_text(bad)
+                self.assertEqual(CR.build_cost_report(lec)["source"], "artifact_estimate")
+
+    def test_desktop_defers_and_cli_labels_estimates(self):
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.dict(os.environ, L2T_CLIENT_COST_RECEIPT="1"):
+            lec = Path(td)
+            self.assertEqual(CR.main([td]), 0)
+            self.assertNotIn("¥", out.getvalue())
+            self.assertFalse((lec / "cost_report.json").exists())
+            os.environ["L2T_CLIENT_COST_RECEIPT"] = "0"
+            self.assertEqual(CR.main([td]), 0)
+            self.assertIn("按产物估算", out.getvalue())
+            self.assertIn("按产物和日志估算", (lec / "cost_report.md").read_text("utf8"))
+            self.assertEqual(json.loads((lec / "cost_report.json").read_text("utf8"))["source"],
+                             "artifact_estimate")
+
     def test_build_and_write_cost_report(self):
         with tempfile.TemporaryDirectory() as td:
             lec = Path(td)

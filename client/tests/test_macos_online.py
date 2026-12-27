@@ -25,7 +25,7 @@ class OnlineMacTest(unittest.TestCase):
         self.root.mkdir()
         (self.root / "steps").mkdir()
         for name in ("figure_schema.py", "config_center.py"):
-            (self.root / "steps" / name).write_text("# fixture\n")
+            (self.root / "steps" / name).write_bytes(b"# fixture\n")
         self.enterContext(patch.object(online, "_prepare_speech", return_value=None))
         self.home = self.root.parent / "应用支持"
         self.home.mkdir()
@@ -88,6 +88,49 @@ dest.mkdir(parents=True)
                 self.assertEqual((self.version / "vision").exists(), not audio)
             self.assertEqual([c.args[0] for c in prepare.call_args_list],
                              ["media", "tex", "engine", "core", "vision"])
+        self.download.assert_not_called()
+
+    def test_desktop_usage_update_reuses_components_and_rolls_back_engine(self):
+        online = self.online
+        usage, marker = self.root / online.USAGE, self.root / online.USAGE_DIGEST
+        usage.parent.mkdir(parents=True)
+        marker.parent.mkdir(parents=True)
+        old, new = b"# old\n", b"# new\n"
+        usage.write_bytes(old)
+        manifest = self.root / "online.json"
+        doc = json.loads(manifest.read_bytes())
+        doc["shared"]["local"] = {online.USAGE: hashlib.sha256(old).hexdigest()}
+        del doc["arm64"]["local"]
+        manifest.write_text(json.dumps(doc))
+        version = self.home / "组件" / online._manifest()[0]
+        tex = version / "tex"
+        tex.mkdir(parents=True)
+        (tex / "ok").write_bytes(b"ok")
+        (tex / ".installed").write_text('{"ok":2}')
+
+        def engine():
+            return Path(online.ensure("tex", Mock(), None)["JIXUE_ENGINE"])
+
+        first = engine()
+        self.assertEqual((first / online.USAGE).read_bytes(), old)
+        usage.write_bytes(new)
+        with self.assertRaisesRegex(RuntimeError, "用量模块"):
+            online._manifest()
+        marker.write_text("f" * 64)
+        with self.assertRaisesRegex(RuntimeError, "用量模块"):
+            online._manifest()
+        marker.write_text(hashlib.sha256(new).hexdigest())
+        second = engine()
+        self.assertEqual(first.parent, second.parent)
+        self.assertNotEqual(first, second)
+        self.assertEqual((second / online.USAGE).read_bytes(), new)
+        (second / online.USAGE).write_bytes(old)
+        self.assertEqual((engine() / online.USAGE).read_bytes(), new)
+        usage.write_bytes(old)
+        marker.unlink()
+        with patch.object(online, "_install", side_effect=AssertionError("缓存应可回退")):
+            self.assertEqual(engine(), first)
+        self.assertEqual((first / online.USAGE).read_bytes(), old)
         self.download.assert_not_called()
 
     def test_bad_scripts_never_committed(self):

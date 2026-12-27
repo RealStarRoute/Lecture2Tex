@@ -85,7 +85,9 @@ class ArchiveTest(unittest.TestCase):
     def test_native_remux_failure_does_not_launch_wsl(self):
         src = self.folder / "input.ts"
         src.write_bytes(b"video")
-        with (patch.dict(os.environ, L2T_RUNTIME="windows"),
+        # Avoid clearing unrelated empty environment variables on Windows
+        # when unittest restores the mapping (including Git configuration).
+        with (patch.object(os, "environ", dict(os.environ, L2T_RUNTIME="windows")),
               patch.object(vault, "_REMUX_CACHE_DIR", self.root / "cache"),
               patch.object(vault, "_find_ffmpeg", return_value="ffmpeg.exe"),
               patch.object(vault.subprocess, "run", return_value=Mock(returncode=1, stderr=b"failed")) as run):

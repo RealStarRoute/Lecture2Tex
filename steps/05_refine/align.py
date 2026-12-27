@@ -186,7 +186,10 @@ def _strong(t: str, formula: bool = False) -> bool:
 
 
 def build_idf(units: Iterable[AsrUnit]) -> dict[str, float]:
-    docs = [tokens(u.match_text or u.text) for u in units]
+    return _idf_from_tokens([tokens(u.match_text or u.text) for u in units])
+
+
+def _idf_from_tokens(docs: list[set[str]]) -> dict[str, float]:
     n = max(1, len(docs))
     df: dict[str, int] = {}
     for d in docs:
@@ -324,13 +327,15 @@ def _has_support(line_tokens: set[str], unit_tokens: set[str]) -> bool:
 
 def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
                   llm: Any | None = None, idf: dict[str, float] | None = None,
-                  min_score: float = 0.30) -> tuple[list[AlignedLine], list[dict]]:
+                  min_score: float = 0.30, *,
+                  token_index: dict[str, set[str]] | None = None) -> tuple[list[AlignedLine], list[dict]]:
     item_map = {x.idx: x for x in items}
     idf = idf or build_idf(units)
     cands = candidates_for(section, units)
     line_tokens = {ln.key: tokens(ln.match_text or ln.text, bool(ln.latex))
                    for ln in section.lines}
-    unit_tokens = {u.id: tokens(u.match_text or u.text) for u in cands}
+    unit_tokens = token_index if token_index is not None else {
+        u.id: tokens(u.match_text or u.text) for u in cands}
     scores: dict[str, list[tuple[float, AsrUnit]]] = {}
     for ln in section.lines:
         scores[ln.key] = sorted(
@@ -488,7 +493,8 @@ def align_section(section: Section, units: list[AsrUnit], items: list[AsrItem],
         wide_units = [u for u in units
                       if u.id not in local_ids and u.end >= wide_lo and u.start <= wide_hi]
         if wide_units:
-            wide_toks = {u.id: tokens(u.match_text or u.text) for u in wide_units}
+            wide_toks = token_index if token_index is not None else {
+                u.id: tokens(u.match_text or u.text) for u in wide_units}
             reanchor_thresh = max(min_score + 0.14, 0.48)
             for a in aligned:
                 if a.line.teaching.get("evidence") == "mixed_delta":
@@ -596,14 +602,17 @@ def align_all(bundle: Any, llm: Any | None = None,
               min_score: float = 0.30,
               sections: list[Section] | None = None
               ) -> tuple[list[tuple[Section, list[AlignedLine]]], list[dict]]:
-    idf = build_idf(bundle.asr_units)
+    # 词库纠正结束后，IDF、节内召回与跨窗重锚共用同一讲的只读分词结果。
+    token_index = {u.id: tokens(u.match_text or u.text) for u in bundle.asr_units}
+    idf = _idf_from_tokens(list(token_index.values()))
     out: list[tuple[Section, list[AlignedLine]]] = []
     warnings: list[dict] = []
     ordered = sorted((sections if sections is not None else bundle.sections),
                      key=lambda s: (s.t_start, s.t_end, s.id))
 
     def _one(sec: Section):
-        return align_section(sec, bundle.asr_units, bundle.asr_items, llm, idf, min_score)
+        return align_section(sec, bundle.asr_units, bundle.asr_items, llm, idf, min_score,
+                             token_index=token_index)
 
     # 节与节互不依赖：有真模型时并发调（结果仍按节序收集，产物与串行一致）。
     # data/1 实测 23 次调用串行 7 分钟。

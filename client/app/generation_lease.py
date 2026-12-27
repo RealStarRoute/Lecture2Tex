@@ -37,7 +37,9 @@ def transition(subject, key, owner, action):
 
 
 def handle(handler):
-    if not handler.headers["Content-Length"].isdigit() or not 0 < int(handler.headers["Content-Length"]) <= 1024:
+    length = handler.headers.get("Content-Length", "")
+    if not re.fullmatch(r"[0-9]{1,4}", length) or not 0 < int(length) <= 1024:
+        handler.close_connection = True
         return handler._json({"error": "请求大小无效"}, 413)
     try:
         body = handler._body()
@@ -63,6 +65,10 @@ def request(base, key, owner, action):
 
 def reuse(cfg, work, cid, vid):
     from . import cloud_sync, cloud_study, pku_sync
+    from .lecture_pdf import find_notes_pdf
+    if find_notes_pdf(work):
+        # 排队期间本机已完稿，交给 worker 处理本地缓存、个人版与发布。
+        return False
     try:
         cloud_sync.fetch_catalog(cfg, force=True)
         view = pku_sync.build_course_view(cid, cached_catalog=True)
@@ -70,13 +76,19 @@ def reuse(cfg, work, cid, vid):
         return False
     for video in view["videos"]:
         if video["video_id"] == vid and video.get("cloud_lecture"):
+            if video["cloud_lecture"].get("needs_replacement"):
+                return False
             try:
                 cloud_study.prepare(cfg, cid, vid, snapshot=view)
+                if find_notes_pdf(work):
+                    return False
                 pdf = work / "cloud.pdf"
                 if pdf.is_file() and cloud_sync._sha256_file(pdf) == video["cloud_lecture"]["sha256"]:
                     return True
             except (OSError, ValueError, RuntimeError):
                 pass
+            if find_notes_pdf(work):
+                return False
             raise RuntimeError("云端已有本讲，但下载或校验失败，请重试下载，已避免重复生成")
     return False
 

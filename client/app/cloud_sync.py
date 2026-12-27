@@ -90,10 +90,14 @@ def _bindings_path() -> Path:
     return cache_root() / "bindings.json"
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _atomic_write_json(path: Path, data: Any, *, durable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
+        if durable:
+            stream.flush()
+            os.fsync(stream.fileno())
     os.replace(tmp, path)
 
 
@@ -183,7 +187,12 @@ def _norm_course_name(name: str) -> str:
 
 
 def _norm_term(term: str) -> str:
-    return re.sub(r"\s+", "", (term or "").strip()).lower()
+    text = re.sub(r"\s+", "", (term or "").strip()).lower()
+    parsed = re.fullmatch(r"(\d{2}|\d{4})[-–—/](\d{2}|\d{4})(?:学年)?(?:[-–—/]|第)?([12一二])(?:学期)?", text)
+    if parsed:
+        start, end, semester = parsed.groups()
+        return f"{start[-2:]}-{end[-2:]}-" + {"一": "1", "二": "2"}.get(semester, semester)
+    return text
 
 
 def load_bindings() -> dict[str, str]:
@@ -467,6 +476,12 @@ def match_course(
         term_hits = [e for e in name_matches if _norm_term(str(e.get("term") or "")) == norm_t]
         if term_hits:
             name_matches = term_hits
+        else:
+            # 老目录可能没有学期，只允许缺失值兜底。明确的历史课程不能靠同名同教师自动绑定。
+            unknown = [e for e in name_matches if not _norm_term(str(e.get("term") or ""))]
+            if not unknown:
+                return _ambiguous(name_matches, reason="different_term")
+            name_matches = unknown
 
     # 4. 严格按任课老师过滤：绝不自动跨班匹配不同老师的平行班
     local_teacher = _norm_teacher(teacher)
@@ -494,12 +509,12 @@ def match_course(
 
 def _download_with_resume(
     url: str, target_path: Path, meta_path: Path, *, token: str,
-    expected_sha256: str, timeout: int,
+    expected_sha256: str, timeout: int, force: bool = False,
 ) -> dict[str, Any]:
     # 后台预取和用户点开同一讲时，共用的临时文件只能由一个下载者写入。
     with _DOWNLOAD_LOCKS[hash(target_path) % len(_DOWNLOAD_LOCKS)]:
         return _download_locked(url, target_path, meta_path, token=token,
-                                expected_sha256=expected_sha256, timeout=timeout)
+                                expected_sha256=expected_sha256, timeout=timeout, force=force)
 
 
 def _download_locked(
@@ -510,6 +525,7 @@ def _download_locked(
     token: str,
     expected_sha256: str,
     timeout: int,
+    force: bool = False,
 ) -> dict[str, Any]:
     """支持 ETag 增量检查 + Range 断点续传 + SHA-256 校验后原子替换旧缓存。"""
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -524,7 +540,8 @@ def _download_locked(
         valid_cache = bool(cached_sha and target_path.is_file() and _sha256_file(target_path) == cached_sha)
     except OSError:
         valid_cache = False
-    if valid_cache and expected_sha256 and cached_sha == expected_sha256:
+    expected_sha256 = expected_sha256.lower()
+    if not force and valid_cache and expected_sha256 and cached_sha == expected_sha256:
         return {"path": target_path, "sha256": cached_sha, "from_cache": True}
 
     part_path = target_path.with_suffix(".pdf.part")
@@ -545,7 +562,7 @@ def _download_locked(
     headers: dict[str, str] = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    if valid_cache and not resume_offset:
+    if valid_cache and not resume_offset and (not expected_sha256 or cached_sha == expected_sha256):
         headers["If-None-Match"] = f'"{cached_sha}"'
     if resume_offset > 0:
         headers["Range"] = f"bytes={resume_offset}-"
@@ -578,7 +595,7 @@ def _download_locked(
                     raise IOError("下载中断，已保留临时文件供续传")
     except urllib.error.HTTPError as exc:
         exc.close()
-        if exc.code == 304 and valid_cache:
+        if exc.code == 304 and valid_cache and (not expected_sha256 or cached_sha == expected_sha256):
             return {"path": target_path, "sha256": cached_sha, "from_cache": True}
         if exc.code == 416 and resume_offset:
             # Range 越界，清理 .part 退回整文件重下一次
@@ -586,7 +603,7 @@ def _download_locked(
             part_etag_path.unlink(missing_ok=True)
             return _download_locked(
                 url, target_path, meta_path,
-                token=token, expected_sha256=expected_sha256, timeout=timeout,
+                token=token, expected_sha256=expected_sha256, timeout=timeout, force=force,
             )
         if valid_cache:
             return {"path": target_path, "sha256": cached_sha, "from_cache": True, "stale_fallback": True, "error": f"HTTP {exc.code}"}
@@ -608,7 +625,8 @@ def _download_locked(
         raise RuntimeError("下载的云端文件不是有效的 PDF")
 
     actual_sha = _sha256_file(part_path)
-    want_sha = (remote_sha or expected_sha256).lower()
+    # 请求的版本由目录确定。网关返回的其他版本即使自带有效摘要，也不能替换本版。
+    want_sha = (expected_sha256 or remote_sha).lower()
     if want_sha and actual_sha.lower() != want_sha:
         part_path.unlink(missing_ok=True)
         part_etag_path.unlink(missing_ok=True)
@@ -646,7 +664,9 @@ def pull_course_pdf(
             continue
         try:
             lr = pull_lecture_pdf(cfg, remote_course_id, lkey, force=force, catalog=cat)
-            if lr.get("from_cache"):
+            if lr.get("stale_fallback"):
+                lecture_errors.append(f"{lkey}: 云端刷新失败，保留已有缓存")
+            elif lr.get("from_cache"):
                 cached_lectures += 1
             else:
                 synced_lectures += 1
@@ -700,11 +720,14 @@ def pull_lecture_pdf(
         ldir / f"{safe_lkey}.pdf",
         ldir / f"{safe_lkey}.meta.json",
         token=_auth_token(s, require_admin=False),
-        expected_sha256="" if force else expected_sha,
+        expected_sha256=expected_sha,
+        force=force,
         timeout=max(60, s["timeout"]),
     )
     return {
-        "ok": True,
+        "ok": not res.get("stale_fallback"),
+        "stale_fallback": bool(res.get("stale_fallback")),
+        **({"error": "云端刷新失败，保留已有缓存"} if res.get("stale_fallback") else {}),
         "remote_course_id": remote_course_id,
         "lecture_key": safe_lkey,
         "path": str(res["path"]),
@@ -714,8 +737,16 @@ def pull_lecture_pdf(
     }
 
 
-def _put_pdf_file(url: str, pdf_path: Path, *, admin_token: str, extra_headers: dict[str, str], timeout: int) -> dict[str, Any]:
-    return _put_pdf(url, pdf_path.read_bytes(), admin_token=admin_token, extra_headers=extra_headers, timeout=timeout)
+class _PublicationBlocked(RuntimeError):
+    """版本、归属或质量不合格，重发同一文件也无法修复。"""
+
+
+def _put_pdf_file(url: str, pdf_path: Path, *, admin_token: str, extra_headers: dict[str, str],
+                  timeout: int, expected_sha: str = "") -> dict[str, Any]:
+    data = pdf_path.read_bytes()
+    if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+        raise _PublicationBlocked("本地 PDF 已变化，停止补传")
+    return _put_pdf(url, data, admin_token=admin_token, extra_headers=extra_headers, timeout=timeout)
 
 
 def _put_pdf(url: str, data: bytes, *, admin_token: str, extra_headers: dict[str, str], timeout: int) -> dict[str, Any]:
@@ -794,13 +825,13 @@ def fetch_tex(pdf):
         return ""
 
 
-def _publish_sources(lecs, bindings, course, url, timeout):
+def _publish_sources(lecs, bindings, course, url, timeout, *, retry=None):
     rows = {r.get("video_id"): r for r in (course.get("lectures") or {}).values()}
     uploaded = failed = 0
     for lec in lecs:
         vid = bindings[lec["id"]]
         row = rows.get(vid)
-        if not row or row.get("has_tex"):
+        if not row or row.get("has_tex") or row.get("needs_replacement"):
             continue
         folder = vault.resolve_lecture_dir(lec["id"])
         if not folder or not (folder / "notes.tex").is_file():
@@ -809,17 +840,104 @@ def _publish_sources(lecs, bindings, course, url, timeout):
             pdf = vault.find_built_pdf(folder)
             if not pdf or _sha256_file(pdf) != row.get("sha256"):
                 continue
-            data = clean_tex((folder / "notes.tex").read_text(encoding="utf8")).encode()
+            raw = (folder / "notes.tex").read_bytes()
+            if retry and (hashlib.sha256(raw).hexdigest() != retry["tex"]
+                          or row.get("sha256") != retry["pdf"] or vid != retry["video"]):
+                raise _PublicationBlocked("本地源码或版本已变化，停止补传")
+            data = clean_tex(raw.decode("utf8")).encode()
             if not 0 < len(data) <= TEX_LIMIT:
                 raise ValueError
             result = _put_pdf(url + "/tex", data, admin_token="", timeout=timeout, extra_headers={
                 "Content-Type": "application/x-tex", "X-Video-Id": urllib.parse.quote(vid),
                 "X-PDF-SHA256": row["sha256"]})
+            if not result.get("ok"):
+                raise RuntimeError("讲义源码未确认接收")
             uploaded += int(not result.get("skipped_existing"))
+        except _PublicationBlocked:
+            raise
         except (RuntimeError, OSError, ValueError):
             failed += 1
             print("[cloud] 讲义源码未上传，下次同步重试", flush=True)
     return uploaded, failed
+
+
+def _retry_identity(folder: Path, cid: str, gateway: str) -> dict | None:
+    """仅为库内已绑定的本地成稿创建凭据。记录讲次 ID 和摘要，不保存正文或认证信息。"""
+    from . import pku_sync
+
+    if not gateway or not re.fullmatch(r"_[0-9]{1,28}_[0-9]{1,12}", cid):
+        return None
+    folder = folder.resolve()
+    if folder.parent.parent != vault.vault_root().resolve():
+        return None
+    lid = f"{folder.parent.name}__{folder.name}"
+    if vault.resolve_lecture_dir(lid) != folder:
+        return None
+    rec = pku_sync.load_course_record(cid)
+    if rec.get("local_course") != folder.parent.name:
+        return None
+    vid = pku_sync.publishable_lectures(cid, rec, [{"id": lid, "has_pdf": True}]).get(lid)
+    if not vid or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", vid):
+        return None
+    meta_path = folder / "pku_meta.json"
+    if not meta_path.is_file() or meta_path.resolve().parent != folder:
+        return None
+    meta = json.loads(meta_path.read_text("utf8"))
+    if not isinstance(meta, dict) or meta.get("video_id") != vid or meta.get("pku_course_id") != cid:
+        return None
+    pdf = vault.find_built_pdf(folder)
+    tex = folder / "notes.tex"
+    if (not pdf or vault._find_pdf(folder) != pdf or not pdf.resolve().is_relative_to(folder)
+            or not 5 <= pdf.stat().st_size <= 32 * 1024 * 1024
+            or tex.resolve().parent != folder or vault.writing_failed(folder)
+            or (folder / ".publication-pending").exists()):
+        return None
+    return {"gateway": hashlib.sha256(gateway.encode()).hexdigest(), "course": cid,
+            "lecture": lid, "video": vid, "pdf": _sha256_file(pdf),
+            "tex": _sha256_file(tex) if tex.is_file() else ""}
+
+
+def _retry_path(identity: dict) -> Path:
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return cache_root() / "failed_publications" / (key + ".json")
+
+
+def _retry_failed_publications(cfg: dict) -> None:
+    """每次启动只重试一次有失败记录的单讲。正常退出或断网不会丢失待补传记录。"""
+    settings = cloud_settings(cfg)
+    if not settings["student"] or not settings["auto_publish"]:
+        return
+    try:
+        markers = list((cache_root() / "failed_publications").glob("*.json"))
+    except OSError:
+        _LOG.warning("无法读取本机补传记录")
+        return
+    for marker in markers:
+        try:
+            saved = json.loads(marker.read_text("utf8"))
+            if not isinstance(saved, dict) or _retry_path(saved) != marker:
+                continue
+            folder = vault.resolve_lecture_dir(saved["lecture"])
+            if not folder or _retry_identity(folder, saved["course"], settings["base_url"]) != saved:
+                marker.unlink(missing_ok=True)
+                continue
+            try:
+                result = publish_course(cfg, pku_course_id=saved["course"], clean_name=folder.parent.name,
+                                        local_course=folder.parent.name, generated_lecture_dir=folder,
+                                        include_tex=True, _retry=saved)
+            except _PublicationBlocked as exc:
+                _LOG.warning("停止补传：%s", exc)
+                marker.unlink(missing_ok=True)
+            else:
+                if not result.get("failed_tex"):
+                    marker.unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            _LOG.warning("讲义补传未完成（%s）", type(exc).__name__)
+
+
+def schedule_failed_publications(cfg: dict) -> None:
+    threading.Thread(target=_retry_failed_publications, args=(cfg,), daemon=True,
+                     name="retry-failed-publications").start()
 
 
 def schedule_course_archive(cfg: dict, record: dict) -> None:
@@ -860,11 +978,14 @@ def publish_course(
     generated_lecture_dir: Path | None = None,
     service_publish: bool = False,
     include_tex: bool = False,
+    _retry: dict | None = None,
 ) -> dict[str, Any]:
     """按课程串行发布已绑定实录的单讲 PDF。"""
     s = cloud_settings(cfg, use_public_gateway=not service_publish)
     if not s["enabled"]:
         raise RuntimeError("请先在设置中启用并填写云主机地址")
+    if _retry is not None and (not _retry or not s["student"] or generated_lecture_dir is None):
+        raise _PublicationBlocked("无法核对待补传讲次，请确认实录绑定")
     publish_token = "" if s["student"] else _admin_auth_token(s)
     skip_existing = s["student"] or generated_lecture_dir is not None
     from . import pku_sync
@@ -875,6 +996,9 @@ def publish_course(
     rec = pku_sync.load_course_record(cid)
     if rec.get("pku_course_id") != cid or not rec.get("videos"):
         raise RuntimeError("请先同步该课程的教学网课堂实录")
+    if _retry:
+        raw_name = rec.get("raw_name") or ""
+        term = rec.get("term") or ""
 
     # 快速预检云主机连通性（5s 超时，避免云端未启动时长时间卡死）
     try:
@@ -915,12 +1039,16 @@ def publish_course(
         uploaded_lectures = 0
         existing_lectures = 0
         candidates = conflicts = 0
-        rejected = 0
+        rejected = quarantined = 0
+        expected = {}
+        concurrent_match = False
         catalog = fetch_catalog(cfg, force=True, use_public_gateway=False) if service_publish else fetch_catalog(cfg, force=True)
         if s["student"] and not catalog.get("online"):
             raise RuntimeError("云端目录暂不可用，下次同步将重试")
         cur_cat = (catalog.get("courses") or {}) if catalog.get("online") else {}
         remote_lecs = (cur_cat.get(cid) or {}).get("lectures") or {}
+        quarantined_hashes = {r["sha256"] for r in remote_lecs.values()
+                              if r.get("needs_replacement") and r.get("sha256")}
         repairs = {row["video_id"]: row["sha256"] for row in remote_lecs.values()
                    if row.get("video_id") and row.get("needs_replacement") and row.get("sha256")}
         remote_by_video = {row["video_id"]: row for row in remote_lecs.values()
@@ -939,8 +1067,21 @@ def publish_course(
             lsha = _sha256_file(lpdf)
             remote = remote_by_video.get(vid_id) or {}
             previous_sha = remote.get("sha256")
+            if lsha in quarantined_hashes:
+                if generated_lecture_dir is not None:
+                    raise _PublicationBlocked("本讲已被隔离，无法共享，请重新生成。")
+                quarantined += 1
+                continue
+            if _retry:
+                if (vid_id != _retry["video"] or lsha != _retry["pdf"]
+                        or _retry_identity(ldir, cid, s["base_url"]) != _retry):
+                    raise _PublicationBlocked("讲次归属或本地版本已变化，停止补传")
+                if vid_id in repairs or (remote and previous_sha != lsha):
+                    raise _PublicationBlocked("云端已有其他版本，停止补传")
             # 旧目录可能还没有实录 ID，完全相同的 PDF 不重复建讲。
             if skip_existing and (previous_sha == lsha or (not remote and lsha in legacy_hashes)):
+                if previous_sha == lsha:
+                    expected[vid_id] = lsha
                 existing_lectures += 1
                 continue
             # 不把冲突稿当成已发布。仅对云端确认保存的同一版本组合去重。
@@ -948,9 +1089,6 @@ def publish_course(
             receipt = _local_course_cache_dir(cid) / "candidates" / (key + ".json")
             if skip_existing and remote and vid_id not in repairs and receipt.is_file():
                 candidates += 1
-                continue
-            if repairs.get(vid_id) == lsha:
-                existing_lectures += 1
                 continue
             previous = remote_lecs.get(lkey) or {}
             if previous.get("sha256") == lsha and previous.get("video_id") == vid_id:
@@ -979,6 +1117,7 @@ def publish_course(
                         **({"X-Skip-Existing-Video": "1"} if skip_existing else {}),
                     },
                     timeout=s["timeout"],
+                    expected_sha=lsha,
                 )
             except RuntimeError as exc:
                 if not isinstance(exc.__cause__, urllib.error.HTTPError) or exc.__cause__.code != 422:
@@ -995,28 +1134,44 @@ def publish_course(
                         _atomic_write_json(receipt, {"candidate": lsha, "published": previous_sha})
                 elif result.get("sha256") == lsha or result.get("identical"):
                     existing_lectures += 1
+                    # 在读取目录和 PUT 之间，另一位同学可能已提交同版 PDF。
+                    concurrent_match = True
+                    expected[vid_id] = lsha
                 else:
                     conflicts += 1
             else:
                 uploaded_lectures += 1
+                expected[vid_id] = lsha
 
         pending = (cur_cat.get(cid) or {}).get("booklet_pending")
-        if s["student"] and (uploaded_lectures or pending):
+        if s["student"] and (uploaded_lectures or pending or concurrent_match):
             finish = urllib.request.Request(contribution_url + "/finish", data=b"", method="POST")
             with _http_open(finish, timeout=180) as response:
                 if not json.load(response).get("ok"):
                     raise RuntimeError("云端合订未完成")
-            entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
+            refreshed = fetch_catalog(cfg, force=True)
+            entry = (refreshed.get("courses") or {}).get(cid) or {}
+            if not refreshed.get("online") or not entry or entry.get("booklet_pending"):
+                raise RuntimeError("合订后未取得最新目录，稍后重试")
+            visible = {row.get("video_id"): row.get("sha256")
+                       for row in (entry.get("lectures") or {}).values()
+                       if row.get("file") and not row.get("needs_replacement")}
+            if any(visible.get(vid) != sha for vid, sha in expected.items()):
+                raise RuntimeError("目录尚未确认讲次的版本，稍后重试")
         elif s["student"]:
             entry = cur_cat.get(cid) or {}
         elif service_publish:
             entry = _rebuild_booklet(s["base_url"], cid, publish_token, s["timeout"])
         else:
             entry = (fetch_catalog(cfg, force=True).get("courses") or {}).get(cid) or {}
-        sources = (_publish_sources(lecs, bindings, entry, contribution_url, s["timeout"])
+        if _retry and _retry_identity(generated_lecture_dir, cid, s["base_url"]) != _retry:
+            raise _PublicationBlocked("讲次归属或本地版本已变化，停止补传")
+        sources = (_publish_sources(lecs, bindings, entry, contribution_url, s["timeout"], retry=_retry)
                    if s["student"] and include_tex else (0, 0))
+        if quarantined:
+            raise _PublicationBlocked(f"{quarantined} 份讲义已被隔离，无法共享，请重新生成。")
         if rejected:
-            raise RuntimeError(f"{rejected} 份讲义未通过云端质量检查，请重新生成。其他讲义已处理。")
+            raise _PublicationBlocked(f"{rejected} 份讲义未通过云端质量检查，请重新生成。其他讲义已处理。")
         return {
             "ok": True,
             "course": entry,
@@ -1038,7 +1193,7 @@ def prefetch_course(cfg: dict[str, Any] | None, catalog: dict[str, Any], course_
         return
     course_stale = bool(entry.get('booklet_signature'))
     lectures = [lec for lec in _pack_lecture_list(course_id, entry.get("lectures") or {})
-                if not lec["up_to_date"]]
+                if not lec["up_to_date"] and not lec.get("needs_replacement")]
     if not course_stale and not lectures:
         return
 
@@ -1113,6 +1268,25 @@ def publish_generated_notes(work: Path, params: dict, on_log=print, *, wait: boo
         raw_name = str(rec.get("raw_name") or "")
         term = str(rec.get("term") or "")
 
+    identity = None
+    if cs["student"] and pku_course_id and local_course.removeprefix("vault-") == work.parent.name:
+        try:
+            identity = _retry_identity(work, pku_course_id, cs.get("base_url", ""))
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+            _LOG.warning("无法核实补传凭据，仍尝试本次发布")
+
+    def remember_failure(pending):
+        if not identity:
+            return
+        try:
+            marker = _retry_path(identity)
+            if pending:
+                _atomic_write_json(marker, identity, durable=True)
+            else:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            on_log("无法更新本机补传记录，本地 PDF 已保留")
+
     def _run(retry=True):
         try:
             res = publish_course(
@@ -1125,12 +1299,14 @@ def publish_generated_notes(work: Path, params: dict, on_log=print, *, wait: boo
                 generated_lecture_dir=work,
                 include_tex=cs["student"],
                 service_publish=service_publish,
+                _retry=None if retry else (identity or {}),
             )
             if cs["student"]:
                 if not res.get("total_lectures"):
-                    raise RuntimeError("本讲未绑定实录或找不到可发布的 PDF")
+                    raise _PublicationBlocked("本讲未绑定实录或找不到可发布的 PDF")
                 if res.get("failed_tex"):
                     raise RuntimeError("讲义源码上传失败")
+                remember_failure(False)
                 if res.get("candidate_lectures") or res.get("conflicting_lectures"):
                     on_log("本讲存在其他云端版本，未覆盖")
                     return
@@ -1143,14 +1319,20 @@ def publish_generated_notes(work: Path, params: dict, on_log=print, *, wait: boo
                 on_log("云端已有本讲讲义，已跳过自动发布")
             else:
                 on_log("本讲讲义已自动发布")
+        except _PublicationBlocked as exc:
+            remember_failure(False)
+            on_log(f"本地 PDF 已保留，未共享：{exc}")
         except Exception as exc:
             if cs["student"] and retry:
+                remember_failure(True)
                 on_log("云端同步未完成，自动重试一次")
                 time.sleep(2)
                 return _run(False)
             on_log(f"本地 PDF 已保留，自动发布未完成（{type(exc).__name__}），下次同步重试")
             print(f"[cloud_sync] 自动发布失败（{local_course}）：{exc}", flush=True)
 
+    # 首次网络请求前落盘。若进程在上传或合订中退出，启动补传仍会核实绑定和摘要。
+    remember_failure(True)
     on_log(f"正在检查本讲是否需要自动发布：{local_course}")
     # CLI 返回后进程立即结束，必须等待上传；常驻 Worker 仍可后台执行。
     if wait or cs["student"]:

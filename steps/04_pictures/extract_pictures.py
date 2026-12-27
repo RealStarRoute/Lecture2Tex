@@ -927,6 +927,87 @@ def _contains(a, b, frac: float = 0.75) -> bool:
     return area_b > 0 and inter / area_b >= frac
 
 
+def _aligned_symbol_panels(image, candidates):
+    """横轴两侧的成组圆形标记及其标签属于同一幅图，即使检测框互不相交。"""
+    if image is None or not candidates or any(c.source != "trained-diagram" for c in candidates):
+        return candidates
+    h, w = image.shape[:2]
+    if (h < 360 or not 1.2 < w/h < 2 or
+            not any((r-x) >= .45*w and .25*h < b-y < .6*h for x,y,r,b in (c.box for c in candidates))):
+        return candidates
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    if np.mean(gray[::8, ::8] < 175) > .16:
+        return candidates
+    mask = (gray < 145).astype(np.uint8)
+    axes, marks = [], []
+    for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x,y,a,b = cv2.boundingRect(contour)
+        if a > .55*w and b < .08*h:
+            # 投影图上的长直线两端可能相差几个像素。
+            stripe = cv2.dilate(mask[y:y+b,x:x+a],np.ones((max(3,h//200),1), np.uint8))
+            if stripe.sum(axis=1).max() > .9*a:
+                axes.append((x, y+b/2, x+a))
+        elif (.065*h < a < .17*h and .90 < a/b < 1.1
+              and .72 < cv2.contourArea(contour)/(a*b) < .84
+              and mask[y:y+b,x:x+a].mean() < .28):
+            marks.append((x+a/2, y+b/2, a))
+    if len(axes) not in (1,2) or len(marks) < 3*len(axes) or (len(axes)==1 and len(candidates)<2):
+        return candidates
+    size = float(np.median([a for _,_,a in marks]))
+    if any(abs(a-size) > .09*size for _,_,a in marks):
+        return candidates
+    axes.sort(key=lambda a: a[1])
+    if len(axes)==2 and any(abs(axes[0][k]-axes[1][k]) > .12*size for k in (0,2)):
+        return candidates
+    # 每一行都与轴相邻，至少一列上下对齐。两幅对照图的列位置和行数也须吻合。
+    panels = []
+    for left, mid, right in axes:
+        rows = [sorted(x for x,y,_ in marks if left < x < right and .64*size < sign*(y-mid) < 1.13*size)
+                for sign in (-1,1)]
+        if not any(abs(x-z) < .12*size for x in rows[0] for z in rows[1]):
+            return candidates
+        panels.append(rows)
+    if sum(len(row) for panel in panels for row in panel) != len(marks):
+        return candidates
+    if not any(sum(x < u < r and y < v < b for u,v,_ in marks) >= 2
+               and any(y < mid < b for _,mid,_ in axes) for x,y,r,b in (c.box for c in candidates)):
+        return candidates
+    if len(panels)==2:
+        if (list(map(len,panels[0])) != list(map(len,panels[1]))
+                or not 3.1*size < axes[1][1]-axes[0][1] < 5*size
+                or not any(all(abs(x-z)<.12*size for x,z in zip(a,b)) and len(a)>=2
+                           for a,b in zip(*panels))):
+            return candidates
+    # 独立照片、相邻例题、其它图框均不能被吸收。小框须定位到具体标记。
+    for c in candidates:
+        x,y,r,b = c.box
+        hit = sum(x < u < r and y < v < b for u,v,_ in marks)
+        if not hit or (hit == 1 and max(r-x,b-y) > 1.6*size):
+            return candidates
+    # 留白带界定题图外沿。保留同一行的文字和数值，避开页眉、页脚和投影控制栏。
+    ink = mask.any(axis=1)
+    def gap(edge, direction):
+        start = max(0, int(edge-.75*size)) if direction < 0 else int(edge)
+        end = int(edge) if direction < 0 else min(h, int(edge+.45*size))
+        white = np.flatnonzero(~ink[start:end])
+        gaps = np.split(white, np.flatnonzero(np.diff(white)>1)+1)
+        band = max(gaps, key=len)
+        if len(band) >= .05*size:
+            return start + int((band[0]+band[-1])//2)
+
+    top = gap(min(y-a/2 for _,y,a in marks), -1)
+    bottom = gap(max(y+a/2 for _,y,a in marks), 1)
+    if top is None or bottom is None or any(c.box[1]<top-.2*size or c.box[3]>bottom+.2*size for c in candidates):
+        return candidates
+    xs = np.flatnonzero(mask[top:bottom].any(axis=0))
+    pad = round(.12*size)
+    box = (max(0,int(xs[0])-pad), top, min(w,int(xs[-1])+pad+1), bottom)
+    if (box[2]-box[0])*(bottom-top) >= .88*w*h:
+        return candidates  # 与下游整页判据留出余量，保留原框。
+    base = max(candidates,key=lambda c:c.score)
+    return [Candidate(box,base.score,base.board_state,base.source,base.label,base.image_path)]
+
+
 def merge_overlapping_ppt_candidates(
     candidates: list[Candidate],
     image_modes: dict[Path, str],
@@ -982,7 +1063,7 @@ def merge_overlapping_ppt_candidates(
                     break
                 if changed:
                     break
-        merged_all.extend(cur)
+        merged_all.extend(_aligned_symbol_panels(img, cur))
     return merged_all
 
 

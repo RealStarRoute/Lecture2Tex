@@ -18,11 +18,11 @@ CONFIG = "client/app/config.py"
 
 class MacPackageTests(unittest.TestCase):
     def setUp(self):
-        names = mac.MAC | mac.COMMON | mac.MODULES | {CONFIG, TABLE, FIGURE, TEX, CHECK}
+        names = mac.MAC | mac.COMMON | mac.MODULES | {CONFIG, TABLE, FIGURE, TEX, CHECK, mac.USAGE}
         files = dict.fromkeys(names, b"# original\r\n")
         pub = "client/macos/teammate_pub.pem"
         files[pub] = (Path(__file__).resolve().parents[1] / pub).read_bytes()
-        local = {TEX, CHECK, CONFIG, "gateway_access.py", "client/app/l2t-edge.pem",
+        local = {TEX, CHECK, CONFIG, mac.USAGE, "gateway_access.py", "client/app/l2t-edge.pem",
                  "steps/02_asr/hotwords-default.txt", "steps/07_tex_to_pdf/warm_cache.tex"}
         self.scripts = {n: files[n] for n in names - local - mac.MODULES if not n.startswith("client/")}
         self.shared = {k: {n: mac.digest(files[n]) for n in group}
@@ -53,6 +53,31 @@ class MacPackageTests(unittest.TestCase):
         self.assertEqual(out[mac.OVERLAY + extra], self.src[extra])
         self.assertEqual(out["client/web/hub.js"], b"new")
 
+    def test_usage_update_keeps_component_manifest_and_matches_manual_build(self):
+        from client.macos import build_online
+        self.assertNotIn(mac.USAGE_DIGEST, mac.unpack(self.assemble()))
+        self.src[mac.USAGE] = b"# new receipt logic\n"
+        out = mac.unpack(self.assemble())
+        self.assertEqual(out[mac.USAGE], b"# new receipt logic\r\n")
+        self.assertEqual(out[mac.USAGE_DIGEST], mac.digest(out[mac.USAGE]).encode("ascii"))
+        unchanged = {"online.json", "scripts.zip", "tex-extra.zip"} | (self.shared["local"].keys() - {mac.USAGE})
+        for name in unchanged:
+            self.assertEqual(out[name], self.base[name], name)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mac, "build_sources", return_value=self.src):
+            root = Path(tmp)
+            for name in self.shared["local"]:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(self.base[name])
+            build_online.install_sources(root, self.shared, self.scripts)
+            for name in (mac.USAGE, mac.USAGE_DIGEST):
+                self.assertEqual((root / name).read_bytes(), out[name])
+        for invalid in ({mac.USAGE: b""}, {mac.USAGE_DIGEST: b"f" * 64}):
+            with patch.dict(self.src, invalid), self.assertRaises(ValueError):
+                self.assemble()
+        with patch.dict(self.base, {mac.USAGE: b"# broken"}), self.assertRaisesRegex(ValueError, "damaged engine"):
+            self.assemble()
+
     def test_rebuild_drops_obsolete_overlay_and_preserves_raw_bytes(self):
         original = mac.pack(self.base)
         self.assertEqual(self.assemble(), original)
@@ -63,6 +88,27 @@ class MacPackageTests(unittest.TestCase):
         self.assertEqual(self.assemble(), original)
         self.src[FONT] = b"\xff\n\x00"
         self.assertEqual(mac.unpack(self.assemble())[FONT], self.src[FONT])
+
+    def test_manual_release_includes_desktop_and_engine_dependencies(self):
+        from client.macos import build_online
+        desktop = {"client/app/" + name + ".py" for name in
+                   ("lecture_pdf", "editions", "generation_lease", "cloud_study")}
+        modules = {"steps/common/text_match.py", "steps/03_ocr/arbitrate.py",
+                   "steps/06b_content_review/pgl_prompts.py"}
+        self.src.update(dict.fromkeys(desktop | modules | {TEX}, b"# new\n"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mac, "build_sources", return_value=self.src):
+            root = Path(tmp)
+            for name in self.shared["local"]:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(self.base[name])
+            build_online.install_sources(root, self.shared, self.scripts)
+            for name in desktop | modules | {TEX}:
+                path = root / name if name in desktop else root / mac.OVERLAY / name
+                self.assertEqual(path.read_bytes().replace(b"\r\n", b"\n"), self.src[name])
+            for name in self.shared["local"]:
+                self.assertEqual((root / name).read_bytes(), self.base[name])
+            self.assertFalse((root / mac.OVERLAY / TABLE).exists())
 
     def test_reject_wrong_base_and_damaged_engine(self):
         with self.assertRaisesRegex(ValueError, "wrong Mac base"):
@@ -78,7 +124,7 @@ class MacPackageTests(unittest.TestCase):
                     self.assemble()
 
     def test_reject_missing_pinned_or_unsafe_inputs(self):
-        for name in (TABLE, FIGURE, TEX, CHECK, FONT):
+        for name in (TABLE, FIGURE, TEX, CHECK, FONT, mac.USAGE):
             with self.subTest(name=name), patch.dict(self.src), self.assertRaises(ValueError):
                 del self.src[name]
                 self.assemble()

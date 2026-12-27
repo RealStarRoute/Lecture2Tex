@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """逐讲全链路成本账单生成器（cost_report.json + cost_report.md）。
 
-从单讲工作目录中已落盘的各步骤产物与日志汇总真实 API 调用次数、Token 消耗与估算人民币成本：
+桌面端由宿主在收到当次收据后结算。独立调用优先使用有效收据，
+没有当次收据时从产物和日志粗估（可能不含重试、缓存、个人版等）：
   - ③ 板级 OCR（board_ocr/*.board_ocr.json + ocr.json）
   - ④b 手绘图精修与重绘（pictures.json + logs/pictures.log）
   - ⑤ OCR × ASR 互证（fuse.audit.json）
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -24,6 +26,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "steps"))
+sys.path.insert(0, str(ROOT / "client"))
 
 from config_center import get_image_unit_price, get_model_pricing, load_config  # noqa: E402
 
@@ -37,7 +40,7 @@ def _load_json(path: Path) -> dict[str, Any]:
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
         return d if isinstance(d, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
 
 
@@ -141,7 +144,7 @@ def _step_tex(lec: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     model = str(cfg["models"].get("athlete") or "DeepSeek-V4.1-Flash")
     if log_p.is_file():
         txt = log_p.read_text(encoding="utf-8", errors="replace")
-        m_mod = re.search(r"模型\s+([A-Za-z0-9._-]+)", txt)
+        m_mod = re.search(r"模型\s+([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)", txt)
         if m_mod:
             model = m_mod.group(1)
         for pm, cm in _TEX_TOK_RE.findall(txt):
@@ -189,9 +192,35 @@ def _step_review(lec: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_cost_report(lecture_dir: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    c = cfg or load_config()
+def _current_receipt(lec: Path, job_id: str | None):
+    path = lec / "logs/generation_usage.json"
+    doc = _load_json(path)
+    if not doc or not (ROOT / "client/app/usage.py").is_file():
+        return None
+    from app.usage import is_generation_receipt
+    if not is_generation_receipt(doc):
+        return None
+    if job_id is not None:
+        return doc if doc["job_id"] == job_id else None
+    # 独立 CLI 可能在学生端用过的目录重新跑了其他任务。新产物或新流水线日志使旧收据失效。
+    when = path.stat().st_mtime_ns
+    for name in ("notes.tex", "asr.json", "ocr.json", "pictures.json", "fuse.json", "fuse.audit.json",
+                 "content_review.json", "logs/quality_scorecard.log", "logs/tex_to_pdf.log",
+                 "logs/board_ocr.log", "logs/board_ocr_pass1.log", "logs/pictures.log", "logs/tex.log",
+                 "logs/json_to_tex.log", "logs/dsh_writer.log", "logs/content_review.log"):
+        artifact = lec / name
+        if artifact.is_file() and artifact.stat().st_mtime_ns > when:
+            return None
+    return doc
+
+
+def build_cost_report(lecture_dir: Path, cfg: dict[str, Any] | None = None, *, job_id=None) -> dict[str, Any]:
     lec = Path(lecture_dir).resolve()
+    receipt = _current_receipt(lec, job_id)
+    if receipt:
+        from app.usage import receipt_report
+        return receipt_report(lec, receipt)
+    c = cfg or load_config()
     steps = [
         _step_ocr(lec, c),
         _step_pictures(lec, c),
@@ -212,6 +241,7 @@ def build_cost_report(lecture_dir: Path, cfg: dict[str, Any] | None = None) -> d
     tot_cny = round(sum(s["cost_cny"] for s in steps), 4)
     return {
         "schema_version": 1,
+        "source": "artifact_estimate",
         "lecture": str(lec),
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "steps": steps,
@@ -226,8 +256,13 @@ def build_cost_report(lecture_dir: Path, cfg: dict[str, Any] | None = None) -> d
 
 
 def render_markdown(report: dict[str, Any]) -> str:
+    if report.get("source") == "generation_usage":
+        from app.usage import receipt_markdown
+        return receipt_markdown(report)
     lines = [
-        f"# 单讲全链路成本账单",
+        "# 单讲费用估算",
+        "",
+        "缺少匹配的当次收据。以下按产物和日志估算，可能遗漏失败重试、缓存折扣或个人版费用。",
         "",
         f"- 讲次目录：`{report['lecture']}`",
         f"- 生成时间：{report['generated_at']}",
@@ -245,9 +280,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def write_cost_report(lecture_dir: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def write_cost_report(lecture_dir: Path, cfg: dict[str, Any] | None = None, *, job_id=None) -> dict[str, Any]:
     lec = Path(lecture_dir).resolve()
-    rep = build_cost_report(lec, cfg)
+    rep = build_cost_report(lec, cfg, job_id=job_id)
+    if rep["source"] == "generation_usage":
+        from app.usage import write_receipt_reports
+        write_receipt_reports(lec, rep)
+        return rep
     (lec / "cost_report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
     (lec / "cost_report.md").write_text(render_markdown(rep), encoding="utf-8")
     return rep
@@ -257,20 +296,29 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="生成逐讲全链路成本账单（cost_report.json / .md）")
     ap.add_argument("lectures", nargs="+", help="讲次工作目录")
     ap.add_argument("--config", default=None, help="统一配置路径（默认 lecture2tex.json）")
+    ap.add_argument("--job-id", help="仅使用与该队列任务 ID 匹配的收据")
     ap.add_argument("--dry-run", action="store_true", help="只打印不写文件")
     args = ap.parse_args(argv)
 
-    cfg = load_config(args.config)
+    if os.environ.get("L2T_CLIENT_COST_RECEIPT") == "1":
+        print("等待桌面端汇总本次调用收据")
+        return 0
+    cfg = load_config(args.config) if args.config else None
     grand = 0.0
     for item in args.lectures:
         p = Path(item)
         if not p.is_dir():
             print(f"[skip] 不存在目录：{p}")
             continue
-        rep = build_cost_report(p, cfg) if args.dry_run else write_cost_report(p, cfg)
+        rep = (build_cost_report if args.dry_run else write_cost_report)(p, cfg, job_id=args.job_id)
         cny = rep["totals"]["estimated_cost_cny"]
         grand += cny
-        print(f"  💰 {p}: ¥{cny:.4f} ({rep['totals']['calls']} calls, {rep['totals']['total_tokens']:,} tok)")
+        if rep["source"] == "generation_usage":
+            from app.usage import receipt_summary
+            print(f"{p}  " + receipt_summary(rep))
+        else:
+            print(f"{p}  无匹配收据，按产物估算 ¥{cny:.4f}，约 {rep['totals']['calls']} 次调用，"
+                  f"{rep['totals']['total_tokens']:,} tokens")
     if len(args.lectures) > 1:
         print(f"合计 {len(args.lectures)} 讲估算总成本：¥{grand:.4f}")
     return 0

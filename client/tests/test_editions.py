@@ -9,6 +9,27 @@ from app.routes import pku_routes
 
 
 class EditionTests(unittest.TestCase):
+    def test_headings_cannot_run_into_full_width_highlights(self):
+        tex = r"\begin{document}\paragraph{数量}大于某速率的分子数。\end{document}"
+        with patch.object(ed, "_select_focus", return_value={}):
+            for style in ed.LECTURE_EDITIONS:
+                out = ed.render(tex,style)
+                self.assertIn(r"paragraph={runin=false,beforeskip=4pt,afterskip=1pt}",out)
+                self.assertIn(r"\paragraph{数量}",out)
+
+    def test_styled_compile_uses_desktop_content_preserving_retries(self):
+        source = self.root / "_styled_full-blue_test.tex"
+        original_env = {"TECTONIC": "local"}
+        command = ["python", "tex_to_pdf.py", str(source)]
+        with patch.object(pdf_tools.pipeline, "build_tex_compile_cmd",
+                          return_value=(command, original_env, "")), \
+                patch.object(pdf_tools.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            source.with_suffix(".pdf").write_bytes(b"%PDF-test")
+            self.assertEqual(pdf_tools._compile_styled_tex(source, self.root), (True, ""))
+        self.assertEqual(run.call_args.kwargs["env"], {"TECTONIC": "local", "L2T_AUTO_PDF": "1"})
+        self.assertNotIn("--autoheal", run.call_args.args[0])
+        self.assertNotIn("L2T_AUTO_PDF", original_env)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -170,6 +191,71 @@ f(x)=1
         warning = "这里不能默认等于矩阵阶数。\n"
         result = ed.highlight_key_points(text+warning, {text.strip():"维数由什么决定？"})
         self.assertIn(text+warning+"\n\\jxFinish",result)
+
+    def test_focus_keeps_context_and_can_select_after_figure_spacing(self):
+        import re
+        figure = r"""\begin{center}
+\includegraphics[width=.55\linewidth]{pictures/fig_0047.png}
+\\[2pt]{\small\textbf{图 7}\quad 示意图：函数 $f(x)=x^2$ 的图像。 \tstamp{09:18}{图 · 09:18 · figure:fig\_0047}\allowbreak}\label{fig:7}
+\end{center}
+
+"""
+        target = r"\tsmarkcopy{12:10}{对于可导函数，内点取得局部极值的必要条件是该点导数为零。}"
+        body = ("\\section{图像}\n" + "这段原有上下文保持不变。\n" * 80 + figure +
+                "\\section{极值}\n" + target + "\n")
+        question = "可导函数内点取极值的必要条件是什么？"
+        def reply(cfg, messages):
+            material = messages[-1]["content"]
+            self.assertIn("图 7 示意图：函数 $f(x)=x^2$ 的图像。", material)
+            self.assertNotIn("includegraphics", material)
+            self.assertNotIn("tstamp", material)
+            self.assertEqual(material.count("这段原有上下文保持不变。"), 80)
+            selected = re.search(r"\[(\d+)\]★ \{对于可导函数", material)
+            return json.dumps({"points": [{"id": int(selected[1]), "question": question}]})
+        with patch.object(ed.summarize, "_chat", side_effect=reply) as chat:
+            points = ed._select_focus(body)
+            self.assertEqual(points, {target: question})
+            self.assertEqual(ed._select_focus(body.replace("0047", "0087")), points)
+            self.assertEqual(chat.call_count, 1)
+        marked = ed.highlight_key_points(body, points)
+        self.assertIn(figure, marked)
+        self.assertIn(target, marked)
+        self.assertGreater(marked.index(question), marked.index(r"\section{极值}"))
+
+    def test_focus_reuses_numbered_cache_only_with_matching_sources_and_choices(self):
+        import hashlib
+        old = "[0] 上下文\n[1]★ 内点取得极值的必要条件。"
+        key = hashlib.sha256((ed._FOCUS_PROMPT + old).encode()).hexdigest()
+        cache = self.root / "editions" / ("focus-" + key + ".json")
+        cache.parent.mkdir()
+        question = "内点极值的必要条件是什么？"
+        cache.write_text(json.dumps([{"id": 1, "question": question}]), "utf8")
+        rows = {0: "上下文", 1: "内点取得极值的必要条件。"}
+        with patch.object(ed.summarize, "_chat", return_value='{"points":[]}') as chat:
+            self.assertEqual(ed._focus_questions(rows, {1: 0}), {1: question})
+            chat.assert_not_called()
+            self.assertEqual(ed._focus_questions(rows, {0: 0, 1: 0}), {})
+            self.assertEqual(ed._focus_questions({**rows, 0: "不同上下文"}, {1: 0}), {})
+            self.assertEqual(chat.call_count, 2)
+
+    def test_concurrent_focus_calls_bill_once_and_release_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        import time
+        start = Barrier(4)
+        question = "充分条件如何判断？"
+        def reply(*args):
+            time.sleep(.05)
+            return json.dumps({"points": [{"id": 0, "question": question}]})
+        def select(_):
+            start.wait(timeout=5)
+            return ed._focus_questions({0: "只有必要条件时不可判定充分性。"}, {0: 1})
+        with patch.object(ed.summarize, "_chat", side_effect=reply) as chat:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                self.assertEqual(list(pool.map(select, range(4))), [{0: question}] * 4)
+            self.assertEqual(chat.call_count, 1)
+            ed._focus_questions({0: "其他独立内容。"}, {0: 1})
+            self.assertEqual(chat.call_count, 2)
 
     def test_guided_sheet_shares_questions_not_colors(self):
         card = dict(topic="分析", title="极限", body="极限存在则数列有界。", priority=5)

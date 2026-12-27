@@ -30,13 +30,16 @@ r"""arbitrate.py —— ③c 两轮 OCR 不一致的行，看图仲裁。
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
+from threading import Lock
 
 _COMMON = str(Path(__file__).resolve().parents[1] / "common")
 if _COMMON not in sys.path:
@@ -61,7 +64,7 @@ PROMPT = """图片是一块黑板。下面每一处给了同一行板书的两�
 def _lines(doc: dict) -> list[str]:
     out: list[str] = []
     for r in doc.get("regions") or []:
-        t = r.get("text") or r.get("latex") or ""
+        t = r.get("text") if r.get("text") is not None else r.get("latex") or ""
         out.extend(ln for ln in t.split("\n"))
     return out
 
@@ -98,8 +101,70 @@ SIBLING_SIMILARITY = 0.8   # 兄弟板上的行混着别的内容，配对门槛
 
 
 def _best(cand: list[str], ln: str) -> tuple[str, float]:
-    best = max(cand, key=lambda x: SequenceMatcher(None, _fp(x), _fp(ln)).ratio())
-    return best, SequenceMatcher(None, _fp(best), _fp(ln)).ratio()
+    # 固定右串复用索引。两个上界均不会排除更好的候选，平分仍取首个。
+    target = _fp(ln)
+    matcher = SequenceMatcher(None, "", target)
+    best, score = cand[0], 0.
+    for line in cand:
+        value = _fp(line)
+        if value == target:
+            return line, 1.
+        matcher.set_seq1(value)
+        if matcher.real_quick_ratio() > score and matcher.quick_ratio() > score:
+            ratio = matcher.ratio()
+            if ratio > score:
+                best, score = line, ratio
+    return best, score
+
+
+def _same_notation(a: str, b: str) -> bool:
+    """只消除能逐字符对上的排版差异，不把公式中的 >、- 或竖线当作列表符。"""
+    def normalized(line):
+        line = re.sub(r"^\s*[-•➤>]\s*(?=\*?[\u4e00-\u9fff])", "•", line)
+        line = re.sub(r"\\(?:Longrightarrow|implies)\b", r"\\Rightarrow", line)
+        # 单个带横线的变量。复合表达式和上下极限的作用范围不在这里归并。
+        line = re.sub(r"\\overline\{([a-zA-Z]|\\[a-zA-Z]+)\}", r"\\bar{\1}", line)
+        return re.findall(r"\\[A-Za-z]+|\S", line)
+    return normalized(a) == normalized(b)
+
+
+def _label_rows(lines: list[str]) -> dict[str, tuple[str, ...]]:
+    """图轴标签、并排公式有时被读成多行。运算符或正文连接的片段不能拆。"""
+    rows = {}
+    for line in lines:
+        value = _fp(line)
+        if re.fullmatch(r"(?:\(\d+\))?\$[^$]+\$(?:(?:——)?\$[^$]+\$)*", value):
+            parts = re.findall(r"(?:\(\d+\))?\$[^$]+\$", value)
+            rows[line] = tuple(parts)
+    return rows
+
+
+def _regrouped(lines: list[str], other: list[str]) -> set[str]:
+    """只有各子式两边都唯一、字面一致、确实换了分组才免仲裁。"""
+    left, right = _label_rows(lines), _label_rows(other)
+    counts = Counter(item for line in lines for item in left.get(line, ()))
+    sizes = {}
+    for line in other:
+        parts = right.get(line, ())
+        for item in parts:
+            sizes[item] = len(parts) if item not in sizes else 0
+    return {line for line, parts in left.items()
+            if all(counts[x] == 1 and sizes.get(x) and sizes[x] != len(parts) for x in parts)}
+
+
+def _same_label_group(a: str, b: str) -> bool:
+    """不同数量的并排短标签不能整行互换。保留同一标签内数字或符号的争议。"""
+    def labels(line):
+        if not re.fullmatch(r"\s*(?:0\s+)?(?:\$[^$\n]{1,48}\$\s*)+", line):
+            return ()
+        return tuple(_fp(v) for v in re.findall(r"\$([^$\n]+)\$", line))
+
+    left, right = labels(a), labels(b)
+    if not left or not right:
+        return True
+    if left == right and a.lstrip().startswith("0") != b.lstrip().startswith("0"):
+        return False
+    return len(left) == len(right) or not set(left).intersection(right)
 
 
 def disputes(pass1: list[str], final: list[str],
@@ -111,22 +176,63 @@ def disputes(pass1: list[str], final: list[str],
     data/1 端到端实测：b01e01_s01 两轮都把上下极限读反（没有分歧可查），
     同一行在 b01e01_s02 上读对了——只比首轮就放过了。
     """
-    cand = [x for x in pass1 if x.strip()]
-    sib = [x for x in (siblings or []) if x.strip()]
-    out: list[tuple[int, str, str]] = []
-    for i, ln in enumerate(final):
-        if not ln.strip():
+    final_counts = Counter(_fp(x) for x in final if x.strip())
+    out = {}
+    for source, threshold in ((pass1, PAIR_SIMILARITY), (siblings or [], SIBLING_SIMILARITY)):
+        cand = [x for x in source if x.strip()]
+        if not cand:
             continue
-        if cand:
-            best, r = _best(cand, ln)
-            if r >= PAIR_SIMILARITY and math_tokens(best) != math_tokens(ln):
-                out.append((i, ln, best))
+        counts = Counter(map(_fp, cand))
+        if counts == final_counts or (source is pass1 and
+                re.findall(r"\\[A-Za-z]+|\S", "\n".join(cand)) ==
+                re.findall(r"\\[A-Za-z]+|\S", "\n".join(final))):
+            continue
+        split = _regrouped(final, cand)
+        joined = _regrouped(cand, final)
+        for i, ln in enumerate(final):
+            if i in out or not ln.strip() or _fp(ln) in counts or ln in split:
                 continue
-        if sib:
-            best, r = _best(sib, ln)
-            if r >= SIBLING_SIMILARITY and math_tokens(best) != math_tokens(ln):
-                out.append((i, ln, best))
-    return out
+            best, r = _best(cand, ln)
+            if r < threshold or best in joined:
+                continue
+            # 另一行已被逐字匹配，不再把它借来顶替本行。确有多份的例外。
+            if counts[_fp(best)] <= final_counts[_fp(best)]:
+                continue
+            if (math_tokens(best) != math_tokens(ln) and _same_label_group(ln, best)
+                    and not _same_notation(ln, best)):
+                out[i] = (i, ln, best)
+    return [out[i] for i in sorted(out)]
+
+
+def _sibling_lines(snapshot: dict[str, list[str]], manifest: Path) -> dict[str, list[str]]:
+    """PPT 的同一投影面可连续显示完全不同的课件，不能凭板号互证。"""
+    try:
+        boards = json.loads(manifest.read_text(encoding="utf-8-sig"))["boards"]
+        modes = {b["stem"] + ".board_ocr.json": str(b.get("mode")) for b in boards}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        modes = {}
+    ppt = {name: {x for x in map(_fp, lines) if len(x) >= 8}
+           for name, lines in snapshot.items() if modes.get(name) == "ppt"}
+    compact = {name: _fp("".join(snapshot[name])) for name in ppt}
+    result = {name: [] for name in snapshot}
+    for name in snapshot:
+        panel = name.rsplit("_s", 1)[0]
+        for other, alternatives in snapshot.items():
+            if other == name or other.rsplit("_s", 1)[0] != panel:
+                continue
+            if name in ppt and other in ppt:
+                # 渐显页保留较短页的大段原文。仅复用标题/图例不足以证明同页。
+                left, right = compact[name], compact[other]
+                common = sum(map(len, ppt[name] & ppt[other]))
+                if common < .4 * min(len(left), len(right)):
+                    match = SequenceMatcher(None, left, right, autojunk=False)
+                    # 异常长的 OCR 结果免做二次方逐字比较，存疑仍保留候选。
+                    if match.quick_ratio() < .8 or (max(len(left), len(right)) <= 2048 and match.ratio() < .8):
+                        continue
+            elif {modes.get(name), modes.get(other)} == {"ppt", "classroom"}:
+                continue
+            result[name].extend(alternatives)
+    return result
 
 
 def _parse(text: str) -> dict:
@@ -142,9 +248,35 @@ def _parse(text: str) -> dict:
     return d if isinstance(d, dict) else {}
 
 
+class _VoteCache:
+    """仅在同一轮、同一个客户端内共享完全相同的看图请求。"""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._gates = {}
+        self._votes = {}
+
+    def get(self, prompt, image, limit, opts, count, request):
+        import numpy as np
+
+        key = (prompt, count, limit, opts.get("jpeg_quality"), image.shape, image.dtype.str,
+               hashlib.sha256(np.ascontiguousarray(image)).digest())
+        with self._lock:
+            gate = self._gates.setdefault(key, Lock())
+        # 只串行化同一条请求。异常或漏答时下一个板页仍能自己读图。
+        with gate:
+            if key not in self._votes:
+                votes = request()
+                if len(votes) == count:
+                    self._votes[key] = votes
+                return votes
+            return self._votes[key]
+
+
 def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
                     upscale: float = 2.0, max_tokens: int = 2048,
-                    siblings: list[str] | None = None, *, native_slide: bool = False) -> list[dict]:
+                    siblings: list[str] | None = None, *, native_slide: bool = False,
+                    cache: _VoteCache | None = None) -> list[dict]:
     """仲裁一块板；就地改 final_doc，返回仲裁记录。"""
     import cv2
 
@@ -157,7 +289,6 @@ def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
     for k, (i, fin, p1) in enumerate(items, 1):
         a, b = (fin, p1) if k % 2 else (p1, fin)
         shown.append((k, i, a, b))
-    listing = "\n\n".join("第 %d 处\nA: %s\nB: %s" % (k, a, b) for k, _, a, b in shown)
     img = cv_image_io.imread(str(image))
     if img is None:
         return []
@@ -175,16 +306,45 @@ def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
                     pass
     opts = {}
     if native_slide and min(img.shape[:2]) >= 1000:
+        from board_ocr import slide_view
+        img = slide_view(img)
         # 全高清课件和两次转写一样保持原生采样，避免先插值放大再缩回传输上限。
         opts["jpeg_quality"] = max(95, int(client.cfg["jpeg_quality"]))
     elif upscale > 1.0:
         img = cv2.resize(img, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
-    try:
-        text, _ = client.chat_image(PROMPT.format(items=listing), img,
-                                    max_tokens=max_tokens, **opts)
-    except Exception as exc:                            # noqa: BLE001
-        return [{"error": "%s: %s" % (type(exc).__name__, exc)}]
-    answer = _parse(text)
+    # 一处只需一个键和 A/B。短答防止复述图片耗尽 2048 个 token；显式思考模式不变。
+    short = max_tokens == 2048 and os.getenv("L2T_GPU_ECONOMY") == "1"
+    pending = shown
+    answer = {}
+    for attempt in range(2 if short else 1):
+        listing = "\n\n".join("第 %d 处\nA: %s\nB: %s" % (k, a, b) for k, _, a, b in pending)
+        prompt = PROMPT.format(items=listing)
+        limit = max_tokens
+        if short:
+            limit = min(max_tokens, 144 + 16 * len(pending))
+            prompt += "\n只回答编号 " + ",".join(str(t[0]) for t in pending) + "。保持原编号，不解释、不抄题。"
+        def request():
+            text, _ = client.chat_image(prompt, img, max_tokens=limit, **opts)
+            reply = _parse(text)
+            votes = {}
+            for k, *_ in pending:
+                choice = str(reply.get(str(k), "")).strip().upper()
+                if choice in ("A", "B"):
+                    votes[str(k)] = choice
+            return votes
+
+        try:
+            if cache is not None and not attempt:
+                answer.update(cache.get(prompt, img, limit, opts, len(pending), request))
+            else:
+                answer.update(request())
+        except Exception as exc:
+            if not attempt:
+                return [{"error": "%s: %s" % (type(exc).__name__, exc)}]
+            break  # 追问失败保留已完成的独立判定，缺失项继续使用终稿
+        pending = [t for t in pending if str(t[0]) not in answer]
+        if not pending:
+            break
     records: list[dict] = []
     for k, i, a, b in shown:
         pick = str(answer.get(str(k), "")).strip()
@@ -240,6 +400,8 @@ def main(argv=None) -> int:
                              "thinking": {"type": "disabled"}, "enable_thinking": False}
     client = APIClient(cfg)
     max_tokens = 8192 if args.think else 2048
+    sampling = (cfg.get("extra_body") or {}).get("temperature", 0)
+    cache = None if args.think or sampling else _VoteCache()
 
     p1_dir, fin_dir, img_dir = Path(args.pass1_dir), Path(args.final_dir), Path(args.images)
     slides = set()
@@ -259,17 +421,15 @@ def main(argv=None) -> int:
     snapshot = {fin.name: _lines(json.loads(fin.read_text(encoding="utf-8")))
                 for fin, _, _ in jobs}
 
-    def _siblings(name: str) -> list[str]:
-        panel = name.rsplit("_s", 1)[0]
-        return [ln for other, lines in snapshot.items()
-                if other != name and other.rsplit("_s", 1)[0] == panel for ln in lines]
+    siblings = _sibling_lines(snapshot, img_dir.parent / "boards.json")
 
     def _one(job):
         fin, p1, img = job
         fdoc = json.loads(fin.read_text(encoding="utf-8"))
         pdoc = json.loads(p1.read_text(encoding="utf-8"))
         recs = arbitrate_board(client, img, pdoc, fdoc, args.upscale, max_tokens,
-                               siblings=_siblings(fin.name), native_slide=img.stem in slides)
+                               siblings=siblings[fin.name], native_slide=img.stem in slides,
+                               cache=cache)
         if any(r.get("changed") or ("line" in r and fdoc.get("arbitration_view")) for r in recs):
             fin.write_text(json.dumps(fdoc, ensure_ascii=False, indent=2), encoding="utf-8")
         return fin.name, recs

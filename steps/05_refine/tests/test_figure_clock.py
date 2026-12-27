@@ -29,6 +29,24 @@ def _make_cache(n=600, gh=135, gw=240, *, dt=1.0):
 
 
 class FigureClockTest(unittest.TestCase):
+    def test_mode_specific_load_matches_full_scan(self):
+        base = _make_cache(30, 50, 50)
+        base.ink[12:, 10:30, 20:40] = INK_STRONG
+        base.dark[20:, 10:30, 20:40] = INK_STRONG
+        base.gray[20:, 10:30, 20:40] = 210
+        with tempfile.TemporaryDirectory() as td:
+            np.savez(Path(td) / "scan.npz", cal=json.dumps(base.cal), t=base.t, ink=base.ink,
+                     dark=base.dark, occ=base.occ, gray=base.gray)
+            full = ScanClockCache.from_workdir(td)
+            for mode, unused in (("ppt", ("ink", "occ")), ("classroom", ("dark", "gray"))):
+                part = ScanClockCache.from_workdir(td, mode=mode)
+                for key in unused:
+                    self.assertIsNone(getattr(part, key))
+                args = dict(board_image="board.png", board_rect=[0, 0, 960, 540],
+                            bbox_native=[160, 80, 320, 240], time_spans=[[0, 29]],
+                            t_picked=28, board_mode=mode)
+                self.assertEqual(part.locate(**args), full.locate(**args))
+
     def test_1_blank_board_then_draw_at_320s(self):
         cache = _make_cache(600)
         # 区域对应 grid [20:40, 10:30]（rect=[0,0,960,540], bbox_native=[160,80,320,240]）

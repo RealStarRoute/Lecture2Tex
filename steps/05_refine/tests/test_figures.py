@@ -127,6 +127,14 @@ class FigureTimingTest(unittest.TestCase):
 class FigureAnchorTest(unittest.TestCase):
     """④b 给了锚点（所配板书行）时：跟着那一行走，带上说明与纸面图。"""
 
+    def test_caption_respects_edits_and_preserves_whole_anchor(self):
+        raw = "测量结果" + "、".join(rf"$k_{i}=\frac{{a_{i}}}{{b_{i}}}$" for i in range(7))
+        pic = {"caption": raw[:80], "refine": {"answer": {"caption": raw}}}
+        self.assertEqual(F._caption(pic), "板书：" + raw)
+        self.assertEqual(F._caption(dict(pic, caption="另一张图")), "板书：另一张图")
+        self.assertEqual(F._caption(dict(anchor_text=raw)), "板书：" + raw)
+        self.assertEqual(F._caption(dict(anchor_text=raw[:120], refine={"answer":{"anchor":raw}})), "板书：" + raw)
+
     def _fuse_with_line(self):
         fuse = _fuse()
         # 板 b2 的例题行被 ⑤ 分进了第一节（板窗口时间会把图猜到第二节）

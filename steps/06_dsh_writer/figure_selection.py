@@ -26,7 +26,7 @@ for _p in (str(ROOT / "steps"), str(ROOT / "steps/06_json_to_tex")):
 
 import figure_numbering as FN  # noqa: E402
 import figure_render as FR  # noqa: E402
-from figure_schema import FIGURE_PASSTHROUGH_FIELDS  # noqa: E402
+from figure_schema import FIGURE_PASSTHROUGH_FIELDS, is_portal_screen  # noqa: E402
 
 _DELTA_SRC_RE = re.compile(r"^figure:delta_\d+$", re.I)
 _BOARD_PATH_RE = re.compile(r"^(?:\.\./source/)?boards/", re.I)
@@ -77,6 +77,111 @@ def _load_pictures_index(lecture_dir: pathlib.Path) -> dict[str, dict[str, Any]]
     return idx
 
 
+def _restore_caption(text: str, pic: dict) -> str:
+    """兼容跳过④⑤、直接用旧 fuse 写稿。只认同图原始回答和旧版截断位置。"""
+    prefix = re.match(r"^(?:PPT|板书)：", text)
+    head = prefix[0] if prefix else ""
+    title = text[len(head):]
+    audit = pic.get("refine")
+    answer = audit.get("answer") if isinstance(audit, dict) else None
+    field = "caption" if pic.get("caption") else "anchor"
+    saved = str(pic.get("caption") or pic.get("anchor_text") or "").strip()
+    raw = str(answer.get(field) or "").strip() if isinstance(answer, dict) else ""
+    limit = 80 if field == "caption" else 40
+    for full in (raw, saved):
+        if (len(full) > limit and title == full[:limit].strip()
+                and saved and full.startswith(saved)):
+            return head + " ".join(full.splitlines())
+    return text
+
+
+_PANEL_CLAIM = re.compile(
+    r"(?P<side>[左右])(?:侧|边|图|子图)(?:中|上)?(?:标示|标明|标注|标出|画出|给出|显示)(?:了)?"
+    r"(?:相应|对应|待求|所求)?的?(?P<label>[一-鿿]{1,10}(?:位置|坐标|方向|轨迹|交点))(?=[。；]|$)")
+
+
+def _unmarked_peer(path: pathlib.Path, side: str) -> bool:
+    """同一轮廓出现两次，待求侧只能有空轮廓。保留独立标记或从轮廓伸出的引线。"""
+    import cv2
+    import numpy as np
+
+    try:
+        img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except (OSError, cv2.error):
+        return False
+    if img is None:
+        return False
+    h, w = img.shape[:2]
+    if h < 160 or not 1.5 < w/h < 3.8:
+        return False
+    if side == "左":
+        img = cv2.flip(img, 1)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    bg = float(np.median(gray[::5, ::5]))
+    if bg < 205 or np.mean(np.abs(gray[::5, ::5].astype(float)-bg) < 10) < .78:
+        return False
+    mask = ((gray < bg-42) | (np.ptp(img, axis=2) > 65)).astype(np.uint8)
+    contours, tree = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    # 比对封闭区域，避免旁边的标注和穿过外边界的箭头改变整体尺寸。
+    holes = sorted((cv2.boundingRect(c), j) for j,c in enumerate(contours)
+                   if tree[0,j,3] >= 0 and cv2.contourArea(c) > .09*w*h)
+    if len(holes) != 2:
+        return False
+    ((x,y,a,b),i), ((u,v,s,t),j) = holes
+    if (x+a > .45*w or u < .55*w or abs(v-y) > .04*h or abs(b-t) > .04*h or abs(a-s) > .03*w
+            or tree[0,j,2] >= 0 or cv2.matchShapes(contours[i], contours[j], cv2.CONTOURS_MATCH_I1, 0.) > .05):
+        return False
+    outline = contours[tree[0,j,3]]
+    # 只忽略轮廓线本身。内外两条边长度相差过大时可能连有箭头，不能判作留白。
+    if not .9 < cv2.arcLength(outline, True)/cv2.arcLength(contours[j], True) < 1.1:
+        return False
+    cv2.drawContours(mask, [outline], 0, 0, max(6, round(.04*h)))
+    mask[:, :round(.56*w)] = 0
+    marks = [c for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+             if cv2.contourArea(c) > 3]
+    if not marks:
+        return True
+    if len(marks) != 1:
+        return False
+    # 轮廓外带弥散红光晕的小光点可以是演示指针。普通彩色实点、轮廓内的点均保留。
+    x,y,a,b = cv2.boundingRect(marks[0])
+    if not (4 <= a < .06*h and .75*a <= b <= 1.3*a
+            and cv2.pointPolygonTest(outline, (x+a/2, y+b/2), True) < -a/2):
+        return False
+    region = img[max(0,y-b):y+2*b, max(0,x-a):x+2*a].astype(np.int16)
+    red = region[:,:,2] - np.maximum(region[:,:,0], region[:,:,1])
+    return np.count_nonzero(red > 110) > .12*a*b and np.count_nonzero(red > 18) > 1.7*a*b
+
+
+def _panel_check(lecture_dir, rec):
+    caption = rec["caption"]
+    anchor = str(rec.get("anchor_text") or "")
+    if (not caption.startswith("PPT：") or not re.search(r"思考|求|如何|怎样|[?？]", anchor)
+            or any(rec.get(k) for k in ("image_clean", "image_vec", "image_redraw", "tikz"))
+            or not re.fullmatch(r"pictures/fig_\d+\.png", rec["image"])):
+        return None
+    match = _PANEL_CLAIM.search(caption)
+    if not match:
+        return None
+    side, label = match["side"], match["label"].replace("的", "")
+    opposite = "左" if side == "右" else "右"
+    if label not in anchor.replace("的", "") or opposite not in caption:
+        return None
+    path = (lecture_dir / rec["image"]).resolve()
+    if path.is_relative_to(lecture_dir.resolve()) and _unmarked_peer(path, side):
+        return [side, label]
+    return None
+
+
+def _panel_text(text, check):
+    """只替换已核实为待求量的标注断言，保留主题、另一幅图的标注和求解过程。"""
+    def replace(m):
+        if [m["side"], m["label"].replace("的", "")] == check:
+            return m["side"] + "图给出相同的轮廓"
+        return m[0]
+    return _PANEL_CLAIM.sub(replace, text)
+
+
 def collect_candidate_figures(
     lecture_dir: pathlib.Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -105,6 +210,11 @@ def collect_candidate_figures(
             if not img:
                 continue
 
+            extra = pic_idx.get(img) or pic_idx.get(pathlib.Path(img).name) or {}
+            source = extra.get("source_image") or b.get("board") or img
+            if any(is_portal_screen(lecture_dir / folder, source)
+                   for folder in ("board_ocr_pass1", "board_ocr")):
+                continue
             if is_auxiliary_board_crop(b):
                 if img in seen_ref_imgs:
                     continue
@@ -124,7 +234,6 @@ def collect_candidate_figures(
             seen_cand_imgs.add(img)
 
             # 结合 pictures.json 补齐可能缺省的派生字段（不覆盖 fuse.json 已有值）
-            extra = pic_idx.get(img) or pic_idx.get(pathlib.Path(img).name) or {}
             k_num = len(candidates) + 1
             rec: dict[str, Any] = {
                 "id": f"FIG{k_num:03d}",
@@ -135,13 +244,19 @@ def collect_candidate_figures(
                 "caption": str(b.get("text") or extra.get("caption") or "").strip(),
                 "timestamp": b.get("t"),
             }
-            # 兼容旧 OCR 缓存中误按 JSON 控制字符解码的数学符号。
-            rec["caption"] = rec["caption"].replace("$\theta$", r"$\theta$")
+            # 保留原始索引，令同一图在材料包和候选清单里的说明一致。
+            original = rec["caption"]
+            rec["caption"] = _restore_caption(original, extra).replace("$\theta$", r"$\theta$")
             for fkey in FIGURE_PASSTHROUGH_FIELDS:
                 val = b.get(fkey)
                 if val is None and fkey in extra:
                     val = extra.get(fkey)
                 rec[fkey] = val
+            if check := _panel_check(lecture_dir, rec):
+                rec["panel_check"] = check
+                rec["caption"] = _panel_text(rec["caption"], check)
+            if rec["caption"] != original:
+                rec["fuse_caption"] = original
             if b.get("verified_blocks"):
                 rec["verified_blocks"] = b["verified_blocks"]
             candidates.append(rec)
@@ -259,10 +374,14 @@ def load_selected_figures(
         cand = by_id[fid]
         if bool(entry.get("selected")):
             merged = dict(cand)
-            if entry.get("caption"):
-                merged["text"] = str(entry["caption"]).strip()
-            else:
-                merged["text"] = cand.get("caption") or ""
+            caption = str(entry.get("caption") or "").strip()
+            source = cand.get("caption") or ""
+            # 一些旧选图记录复制了截断前缀。畸形改写不能覆盖已有的完整公式。
+            if (not caption or caption == cand.get("fuse_caption")
+                    or (len(re.findall(r"(?<!\\)\$", caption)) % 2 and source
+                        and not len(re.findall(r"(?<!\\)\$", source)) % 2)):
+                caption = source
+            merged["text"] = caption
             merged["t"] = cand.get("timestamp")
             merged["src"] = cand.get("source_id") or ""
             merged["_n"] = cand["index"]
@@ -384,6 +503,11 @@ def render_dsh_figures_in_tex(
     for new_i, orig_k in enumerate(used_orig_k, 1):
         fg = dict(allowed_slots[orig_k])
         preserve_graph_evidence(fg, lecture_dir)
+        if check := fg.get("panel_check"):
+            fg["text"] = _panel_text(fg["text"], check)
+            # 旧稿也可能照抄原图注。只核对独立槽位后紧接的首句，不扫描整段推导。
+            marker = rf"(?m)(^%%FIG{new_i}%%[ \t]*\n(?:[ \t]*\n)*)([^\n。]{{1,180}}。)"
+            remapped_tex = re.sub(marker, lambda m: m[1] + _panel_text(m[2], check), remapped_tex)
         fg["_n"] = new_i
         ordered_figs.append(fg)
 

@@ -135,6 +135,47 @@ class PkuIntegrationTest(unittest.TestCase):
             pku_sync.bind_video_to_lecture("classA", "b", card()["local_lecture"]["id"])
             self.assertTrue(card()["reuse_video"])
 
+    def test_bound_video_desktop_action_queues_one_styled_job(self):
+        course = self._recordings()
+        name = "高等代数 - 2026-12-07第3至4节 - 李老师.mp4"
+        path, info = system_routes._course_allocator(Mock(cfgmod=cfgmod), course)(name)
+        path.write_bytes(b"x"*2048)
+        system_routes._finish_upload(Mock(cfgmod=cfgmod), dict(info, path=str(path), orig_name=name))
+        db = self.root / "queues.sqlite3"
+        srv = Mock()
+        srv._queue_enabled.return_value = True
+        srv._qconn.side_effect = lambda: store.connect(db)
+        srv._queue_view.side_effect = server._queue_view
+
+        def local_post(base, route, payload):
+            handler = Mock()
+            handler._body.return_value = payload
+            self.assertTrue(pku_routes.dispatch(srv, handler, "POST", route, {}, cfgmod.DEFAULTS, "local", True))
+            return handler._json.call_args.args[0]
+
+        with (patch.object(launch_client, "_post_local_json", side_effect=local_post),
+              patch.object(pipeline, "available", return_value=(True, "")),
+              patch.object(cfgmod, "notes_api_source", return_value="settings"),
+              patch.object(pku_sync, "has_cloud_lecture", return_value=False)):
+            api = launch_client.DesktopActions()
+            meta = dict(pku_course_id="classA", video_id="b", reuse_video=True, edition="full-blue")
+            first = api.pku_capture_stream("", meta)
+            self.assertTrue(first["ok"], first)
+            again = api.pku_capture_stream("", meta)
+            self.assertEqual(first["download"]["job_id"], again["download"]["job_id"])
+        conn = store.connect(db)
+        try:
+            job = store.claim_next(conn, "qa")
+            self.assertEqual(job["id"], first["download"]["job_id"])
+            self.assertIsNone(store.claim_next(conn, "qa2"))
+            params = store.params_of(job)
+            self.assertEqual((params["mode"], params["backend"], params["edition"]),
+                             ("notes", "api", "full-blue"))
+            self.assertEqual(cfgmod.project_path(params["work_dir"]), path.parent)
+            self.assertEqual(cfgmod.project_path(job["media_path"]), path)
+        finally:
+            conn.close()
+
     def test_import_period_and_reuse(self):
         course = self._recordings()
         srv = Mock(cfgmod=cfgmod)
