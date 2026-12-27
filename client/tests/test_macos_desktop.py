@@ -116,7 +116,8 @@ class MacDesktopTests(unittest.TestCase):
             window.get_current_url.return_value = url
             with self.assertRaises(PermissionError):
                 api.pku_get_last_videolist()
-        self.assertFalse(hasattr(api, "pku_save_cred"))
+        with self.assertRaises(PermissionError):
+            api.pku_save_cred("u", "p")
         self.assertFalse(actions.pku_save_cred("u", "p")["ok"])
         self.assertFalse(actions.pku_load_saved_cred()["saved"])
         self.assertEqual(list(vars(desktop.bridge(actions, lambda: window, player=True))),

@@ -426,6 +426,8 @@ def enqueue_bound_video(cid: str, vid: str, enqueue_fn) -> dict:
     path = vault._find_video(folder)
     if not path or path.resolve().parent != folder.resolve():
         raise ValueError("已下载的视频不存在，请刷新课堂实录")
+    if not pku_sync.reusable_media(path, video, meta):
+        raise ValueError("本地视频与实录不一致，请刷新后重新下载")
     with _LOCK:
         prev = _TASKS.get(key)
         if prev and prev.get("status") in ("downloading", "enqueued"):
@@ -455,6 +457,7 @@ def start_stream_download_and_enqueue(
     jwt: str,
     is_hls: bool,
     enqueue_fn,
+    player_identity: dict | None = None,
     aes_keys: dict[str, str] | None = None,
     playlist_text: str = "",
     playlist_base_url: str = "",
@@ -472,6 +475,14 @@ def start_stream_download_and_enqueue(
     course_teacher = pku_sync.extract_course_teacher(rec) or pku_sync.clean_teacher_name(teacher)
     course_name = pku_sync.format_local_course_name(base_clean, course_teacher)
     recording = next((v for v in rec.get("videos") or [] if v.get("video_id") == video_id), {})
+    if recording:
+        title = recording.get("title") or title
+        date = recording.get("date") or date
+        play_url = recording.get("play_url") or play_url
+    player_identity = player_identity or {}
+    if not isinstance(player_identity, dict):
+        raise ValueError("播放器标识格式错误")
+    pku_sync.verify_player(dict(title=title, date=date, play_url=play_url), player_identity)
     ldir, lec_tag = _allocate_lecture_dir(course_name, video_id, date=date, title=title,
                                           course_id=pku_course_id,
                                           previous_ids=tuple(recording.get("previous_ids") or []))
@@ -479,9 +490,9 @@ def start_stream_download_and_enqueue(
     vault_lid = f"{course_name}__{lec_tag}"
     lecture_date = vault.extract_date_from_name(str(date or "")) or vault.extract_date_from_name(str(title or "")) or ""
 
-    # 写入绑定元数据
-    (ldir / "pku_meta.json").write_text(
-        json.dumps({
+    # Only commit the new binding after a successful transfer.
+    old = pku_sync._read_meta(ldir)
+    binding = {**old,
             "pku_course_id": pku_course_id,
             "video_id": video_id,
             "title": title,
@@ -491,10 +502,11 @@ def start_stream_download_and_enqueue(
             "lecture_date": lecture_date,
             "lecture_tag": lec_tag,
             "synced_at": round(time.time(), 1),
-        }, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    pku_sync.bind_video_to_lecture(pku_course_id, video_id, vault_lid)
+    }
+    can_reuse = (video_path.is_file() and video_path.stat().st_size >= 1024
+                 and bool(old.get("player_identity"))
+                 and pku_sync.reusable_media(video_path, binding, old)
+                 and old["player_identity"].get("sub_id") == player_identity.get("sub_id"))
 
     state = _update_task(
         key,
@@ -511,7 +523,7 @@ def start_stream_download_and_enqueue(
     def _worker():
         try:
             # 下载完成才会从临时文件原子替换为正式文件，短视频也可以复用。
-            if not (video_path.is_file() and video_path.stat().st_size >= 1024):
+            if not can_reuse:
                 if is_hls or re.search(r"\.m3u8(?:$|\?)", stream_url, re.I):
                     _download_hls_ffmpeg(
                         stream_url,
@@ -525,6 +537,10 @@ def start_stream_download_and_enqueue(
                     )
                 else:
                     _download_mp4(stream_url, video_path, jwt, key)
+            binding.update(player_identity=player_identity,
+                           media_fingerprint=pku_sync.media_fingerprint(video_path))
+            pku_sync.cloud_sync._atomic_write_json(ldir / "pku_meta.json", binding)
+            pku_sync.bind_video_to_lecture(pku_course_id, video_id, vault_lid)
             if enqueue_fn is None:
                 _update_task(key, status="ready", progress=1.0, msg="视频已下载")
                 return

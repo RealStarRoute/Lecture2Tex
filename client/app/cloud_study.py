@@ -199,7 +199,7 @@ def _needs_download(video):
     if not local.get("has_pdf"):
         return True
     cloud = video["cloud_lecture"]
-    if local.get("cloud_copy") and cloud.get("replaces_sha256"):
+    if local.get("cloud_copy") and cloud.get("sha256"):
         folder = vault.resolve_lecture_dir(local["id"])
         return bool(folder and vault._load_json(folder / "cloud_index.json").get("sha256") != cloud["sha256"])
     return False
@@ -249,8 +249,9 @@ def prepare(cfg, cid, vid, *, snapshot=None):
         meta = _verify_binding(folder, cid, vid, allow_empty=True)
         if snapshot:
             current = vault._find_pdf(folder)
-            refresh = (local.get("cloud_copy") and cloud.get("replaces_sha256")
-                       and current == folder / "cloud.pdf")
+            refresh = (local.get("cloud_copy") and cloud.get("sha256")
+                       and current == folder / "cloud.pdf"
+                       and vault._load_json(folder / "cloud_index.json").get("sha256") != cloud["sha256"])
             if current and not refresh:
                 return
         if not meta.get("video_id") and meta.get("pku_course_id", cid) == cid:
@@ -293,7 +294,8 @@ def prepare(cfg, cid, vid, *, snapshot=None):
         if alerts is None and "alerts" in cloud and (
                 not local.get("has_pdf") or local.get("cloud_copy")):
             alerts = cloud["alerts"]
-        return {"id": lid, "course": folder.parent.name, "has_video": bool(vault._find_video(folder)),
+        return {"id": lid, "course": folder.parent.name, "has_video": pku_sync.reusable_media(
+                    vault._find_video(folder), video, pku_sync._read_meta(folder)),
                 "has_asr": bool(lecture_alerts._load_asr_segments(folder / "asr.json")),
                 "alerts": alerts}
 

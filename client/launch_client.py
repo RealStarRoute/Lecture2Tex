@@ -368,6 +368,9 @@ def _wait_for_player(open_player, player_url, ready):
                 return True
             window.load_url(player_url)
             if ready.wait(timeout=25.0):
+                # Allow pywebview to return the bridge response before disposing WebView2.
+                if sys.platform == "win32":
+                    time.sleep(0.3)
                 return True
         finally:
             try:
@@ -375,6 +378,24 @@ def _wait_for_player(open_player, player_url, ready):
             except Exception:
                 pass
     return ready.is_set()
+
+
+class _PlayerCapture:
+    """Each hidden player owns exactly one completion event, even after timeout."""
+    def __init__(self, owner, event):
+        self._base = owner._base
+        self._owner = owner
+        self._event = event
+
+    def pku_stream_captured(self, info):
+        owner = self._owner
+        with owner._cap_lock:
+            if (owner._cap_event is not self._event or self._event.is_set()
+                    or not isinstance(info, dict) or not info.get("stream_url")):
+                return {"ok": False}
+            owner._cap_result = dict(info)
+            self._event.set()
+            return {"ok": True}
 
 
 class DesktopActions:
@@ -385,6 +406,8 @@ class DesktopActions:
     def __init__(self, base: str = "http://127.0.0.1:8322"):
         self._base = base
         self._last_videolist_url = PKU_HOME_URL
+        self._login_lock = threading.Lock()
+        self._login_redirected = self._login_attempted = False
         self._cap_lock = threading.Lock()
         self._cap_serial = threading.Lock()
         self._cap_event: threading.Event | None = None
@@ -631,19 +654,35 @@ class DesktopActions:
         try:
             url = self._window.get_current_url() if self._window is not None else ""
             page = urllib.parse.urlparse(url or "")
-            # Mac 只使用 WebKit 的会话，不启用非 Windows 的明文口令文件。
-            return (sys.platform != "darwin" and page.scheme == "https"
+            return (page.scheme == "https" and page.path == "/iaaa/oauth.jsp"
                     and page.hostname == "iaaa.pku.edu.cn" and page.port in (443, None))
         except Exception:
             return False
 
+    def pku_start_saved_login(self):
+        """One SSO redirect per launch. Never send credentials to Blackboard."""
+        page = urllib.parse.urlsplit(self._window.get_current_url())
+        if (page.scheme != "https" or page.hostname != "course.pku.edu.cn"
+                or page.port not in (443, None) or page.path != "/webapps/login/"):
+            return False
+        with self._login_lock:
+            if self._login_redirected or self._login_attempted:
+                return False
+            self._login_redirected = True
+        from app import cred_vault
+        return bool(cred_vault.load_cred().get("saved"))
+
     def pku_load_saved_cred(self):
-        """仅在北大 IAAA 登录页返回本机 DPAPI 加密保存的学号与密码，其他域名一律拒绝。"""
+        """仅在北大 IAAA 登录页返回本机加密保存的学号与密码，其他域名一律拒绝。"""
         if not self._is_iaaa_page():
             return {"saved": False, "username": "", "password": ""}
         try:
             from app import cred_vault
-            return cred_vault.load_cred()
+            saved = cred_vault.load_cred()
+            with self._login_lock:
+                saved["auto_submit"] = bool(saved.get("saved") and not self._login_attempted)
+                self._login_attempted = True
+            return saved
         except Exception:
             return {"saved": False, "username": "", "password": ""}
 
@@ -669,11 +708,6 @@ class DesktopActions:
         """接收 onlineroomse 播放器页捕获到的视频流直链与 JWT。"""
         if not isinstance(info, dict):
             return {"ok": False}
-        with self._cap_lock:
-            if self._cap_event is not None:
-                self._cap_result = dict(info)
-                self._cap_event.set()
-                return {"ok": True}
         # 若用户在真实播放器页面直接点击了「一键生成讲义 PDF」
         if info.get("trigger_direct") and info.get("stream_url"):
             try:
@@ -732,10 +766,10 @@ class DesktopActions:
                 cap_win = None
                 # 子窗口在 create_window() 内即同步触发首次加载，绝不能等 events.loaded 才注册/跳转；
                 # 必须立刻轮询 CoreWebView2 用非阻塞 BeginInvoke 注册 document-start 钩子，再直接 load_url。
-                cap_api = self
+                cap_api = _PlayerCapture(self, ev)
                 if sys.platform == "darwin":
                     from macos.desktop import bridge
-                    cap_api = bridge(self, lambda: cap_win, player=True)
+                    cap_api = bridge(cap_api, lambda: cap_win, player=True)
                 cap_win = webview.create_window(
                     "正在解析教学网视频流…",
                     html="<!doctype html><html><body></body></html>",
@@ -807,7 +841,14 @@ class DesktopActions:
         if not got or not res or not res.get("stream_url"):
             return {"ok": False, "error": "未能自动解析到视频流地址，请先点击「观看原视频」加载一次"}
 
+        from app.pku_sync import verify_player
+        identity = {k: str(res.get(k) or "") for k in ("sub_id", "course_id", "sub_title")}
+        try:
+            verify_player({**meta, "play_url": player_url}, identity)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         payload = {
+            "player_identity": identity,
             "pku_course_id": (meta or {}).get("pku_course_id") or "",
             "video_id": (meta or {}).get("video_id") or "",
             "title": (meta or {}).get("title") or res.get("sub_title") or "",

@@ -437,6 +437,34 @@ def _digest(*fields) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def recording_identity(url):
+    """只把教学网链接中的课次信息用于交叉比对，不将其视为授权。"""
+    import base64
+    import urllib.parse
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        token = urllib.parse.parse_qs(parsed.query)["token"][0].split(".")[1]
+        data = json.loads(base64.urlsafe_b64decode(token + "==="))
+        return tuple(str(data.get(k) or "") for k in ("hqyCourseId", "hqySubId", "recordTime"))
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        return "", "", ""
+
+
+def verify_player(row, source):
+    course, sub, when = recording_identity(row.get("play_url"))
+    expected = str(row.get("date") or row.get("title") or "")[:10]
+    if sub and (str(source.get("sub_id") or "") != sub or
+                course and str(source.get("course_id") or "") != course):
+        raise ValueError("播放器返回了其他实录，已阻止下载，请重新打开本讲")
+    title = str(source.get("sub_title") or "")
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", expected):
+        if any(x and x != expected for x in (when[:10], vault.extract_date_from_name(title))):
+            raise ValueError("播放器日期与所选课次不一致")
+    a, b = _period(title), _period(str(row.get("title") or ""))
+    if a and b and a != b:
+        raise ValueError("播放器节次与所选课次不一致")
+
+
 def _slot_id(cid: str, v: dict) -> str:
     date = _lecture_date(v)
     period = _period(str(v.get("title") or "")) or _period(str(v.get("date") or ""))
@@ -631,6 +659,41 @@ def _read_meta(folder: Path) -> dict:
     if not isinstance(meta, dict):
         raise ValueError("讲次元数据格式错误")
     return meta
+
+
+def media_fingerprint(path):
+    """Bounded reads at three offsets, including the length, for local cache identity."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        size = stream.seek(0, 2)
+        digest.update(str(size).encode())
+        for position in (0, size // 2, max(0, size - 65536)):
+            stream.seek(position)
+            digest.update(stream.read(65536))
+    return digest.hexdigest()
+
+
+def reusable_media(path, row, meta):
+    if not path or not path.is_file():
+        return False
+    try:
+        recorded = meta.get("player_identity")
+        if recorded:
+            verify_player(row, recorded)
+            return media_fingerprint(path) == meta.get("media_fingerprint")
+        old = recording_identity(meta.get("play_url"))
+        current = recording_identity(row.get("play_url"))
+        if old[1] and current[1] and old[:2] != current[:2]:
+            return False
+        # Legacy files have no player attestation. Never silently reuse a cross-slot copy.
+        if path.stat().st_size >= 1024:
+            for other in path.parent.parent.glob("*/*.mp4"):
+                if (other.parent != path.parent and other.stat().st_size == path.stat().st_size
+                        and media_fingerprint(other) == media_fingerprint(path)):
+                    return False
+        return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def _scan_local_pku_bindings(cid: str, videos: list, lectures: list) -> dict:
@@ -903,6 +966,10 @@ def build_course_view(
         lec = by_vid.get(vk)
         if lec is not None:
             matched_local_ids.add(lec["id"])
+            if lec.get("has_video"):
+                folder = vault.resolve_lecture_dir(lec["id"])
+                if folder and not reusable_media(vault._find_video(folder), v, _read_meta(folder)):
+                    lec = dict(lec, has_video=False, video_conflict=True)
 
         dl_state = dl_map.get(f"{pku_course_id}:{vk}")
         jid = (dl_state or {}).get("job_id") or v.get("job_id") or ""

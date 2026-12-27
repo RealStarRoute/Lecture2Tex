@@ -80,6 +80,10 @@ def bridge(actions, get_window, *, player=False):
     def checked(method):
         def invoke(*args, **kwargs):
             window = get_window()
+            if method.__name__.endswith("_cred"):
+                if window is actions._window and actions._is_iaaa_page():
+                    return method(*args, **kwargs)
+                raise PermissionError("仅允许统一认证页面操作钥匙串")
             if not window or not allow_bridge(window.get_current_url(), actions._base):
                 raise PermissionError("此页面没有记学桌面权限")
             return method(*args, **kwargs)
@@ -89,7 +93,7 @@ def bridge(actions, get_window, *, player=False):
 
     api = SimpleNamespace()
     for name, method in inspect.getmembers(actions, inspect.ismethod):
-        if name.startswith("_") or name.endswith("_cred"):
+        if name.startswith("_"):
             continue
         if player and name != "pku_stream_captured":
             continue

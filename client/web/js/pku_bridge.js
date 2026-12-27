@@ -267,6 +267,7 @@
           is_hls: isHls,
           course_name: item.title || '',
           sub_title: item.sub_title || '',
+          sub_id: String(item.sub_id || ''), course_id: String(item.id || ''),
           lecturer_name: item.lecturer_name || '',
           aes_keys: {},
           playlist_text: '',
@@ -285,7 +286,7 @@
         }
         // 既支持顶层播放器窗口直接回调 pywebview.api，也支持 iframe 嵌套播放器经 top frame 中继转发
         if (window !== window.top) {
-          try { window.top.postMessage({ type: '__l2t_stream_captured__', payload: captured }, '*'); } catch (_) {}
+          try { window.top.postMessage({ type: '__l2t_stream_captured__', payload: captured }, 'https://course.pku.edu.cn'); } catch (_) {}
         }
         const api = await waitPyApi(3000);
         if (api && typeof api.pku_stream_captured === 'function') {
@@ -369,7 +370,7 @@
 
   // ======================== 2b. 北大 IAAA 登录页本机加密记住密码 ========================
   if (/^iaaa\.pku\.edu\.cn$/i.test(HOST)) {
-    if (window.__L2T_MAC__) return;
+    if (window !== window.top || location.origin !== "https://iaaa.pku.edu.cn" || location.pathname !== "/iaaa/oauth.jsp") return;
     const findInputs = () => {
       const passEl = document.querySelector('#password, input[name="password"], input[type="password"]');
       let userEl = document.querySelector('#user_name, input[name="userName"], input[name="user_name"], input[name="username"]');
@@ -403,7 +404,7 @@
       bar.innerHTML = `
         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:#8c1d24;margin:0;user-select:none">
           <input type="checkbox" id="l2tRememberPwd" style="width:15px;height:15px;accent-color:#8c1d24;cursor:pointer;margin:0">
-          <span>记住学号与密码（本机加密）</span>
+          <span>记住密码并自动登录（本机加密）</span>
         </label>
         <button type="button" id="l2tClearPwdBtn" hidden
           style="border:1px solid #d6d2cc;background:#fff;color:#6b7280;border-radius:6px;padding:2px 8px;font-size:11.5px;cursor:pointer">
@@ -435,21 +436,39 @@
         hint.style.display = msg ? 'block' : 'none';
       };
 
-      const api = await waitPyApi(4000);
+      const api = await waitPyApi(15000);
       if (!api || typeof api.pku_load_saved_cred !== 'function') return;
 
+      let submitted = false, automatic = false;
       try {
         const saved = await api.pku_load_saved_cred();
-        if (saved && saved.saved && saved.username && saved.password) {
+        if (saved && saved.saved && saved.username && saved.password &&
+            !passEl.value && (!userEl.value || userEl.value === saved.username)) {
           setInputVal(userEl, saved.username);
           setInputVal(passEl, saved.password);
           chk.checked = true;
           clrBtn.hidden = false;
-          setHint('✓ 已自动填入本机 DPAPI 加密保存的账号密码，点击登录即可');
+          setHint('已填入本机保存的账号密码');
+          if (saved.auto_submit && submitBtn) {
+            setTimeout(() => {
+              if (submitted || !chk.checked || !submitBtn.isConnected || submitBtn.disabled ||
+                  userEl.value !== saved.username || passEl.value !== saved.password ||
+                  !submitBtn.getClientRects().length) return;
+              const challenge = [...document.querySelectorAll(
+                '#valid_code,#sms_code,#otp_code,#captcha,input[autocomplete="one-time-code"]'
+              )].some(el => el.getClientRects().length > 0);
+              if (challenge) return setHint('请完成学校要求的验证');
+              setHint('正在自动登录，如需验证请按页面提示操作');
+              automatic = true;
+              try { submitBtn.click(); } finally { automatic = false; }
+            }, 450);
+          }
         }
       } catch (_) {}
 
       const persistCurrent = () => {
+        submitted = true;
+        if (automatic) return;
         const u = (userEl.value || '').trim();
         const p = passEl.value || '';
         if (chk.checked && u && p) {
@@ -478,7 +497,7 @@
           api.pku_save_cred(userEl.value.trim(), passEl.value).then((r) => {
             if (r && r.ok) {
               clrBtn.hidden = false;
-              setHint('✓ 已使用 Windows 本机密钥加密保存');
+              setHint('已加密保存，下次启动自动登录');
             }
           }).catch(() => {});
         }
@@ -507,6 +526,23 @@
   }
 
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
+  if (window === window.top && location.origin === 'https://course.pku.edu.cn' &&
+      location.pathname === '/webapps/login/') {
+    const campusLogin = async () => {
+      const link = document.querySelector('a.login_stu_a[href="/webapps/bb-sso-BBLEARN/login.html"]');
+      if (!link) return;
+      try {
+        const api = await waitPyApi(15000);
+        if (api && typeof api.pku_start_saved_login === 'function' &&
+            await api.pku_start_saved_login() && link.isConnected &&
+            !document.querySelector('#password')?.value) location.assign(link.href);
+      } catch (_) { /* Keep the standard sign-in page available. */ }
+    };
+    window.addEventListener('pywebviewready', campusLogin, {once: true});
+    if (document.readyState === 'complete') campusLogin();
+    else window.addEventListener('load', campusLogin, {once: true});
+    return;
+  }
   if (window.name === 'jx-replay-paging' && window !== window.top) return;
 
   // 子框架（包括后台翻页）保留原生页面，工具栏和课程增强仅挂载一次。
@@ -518,7 +554,7 @@
         ev.source && ev.source.top === window) {
       return returnToVideoList();
     }
-    if (ev.data && ev.data.type === '__l2t_stream_captured__' && ev.data.payload) {
+    if (ev.origin === 'https://onlineroomse.pku.edu.cn' && ev.source && ev.source.top === window && ev.data && ev.data.type === '__l2t_stream_captured__' && ev.data.payload) {
       const api = await waitPyApi(3000);
       if (api && typeof api.pku_stream_captured === 'function') {
         api.pku_stream_captured(ev.data.payload);

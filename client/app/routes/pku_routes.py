@@ -263,6 +263,7 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
                 playlist_text=str(body.get("playlist_text") or ""),
                 playlist_base_url=str(body.get("playlist_base_url") or ""),
                 key_prefetch_error=str(body.get("key_prefetch_error") or ""),
+                player_identity=body.get("player_identity") or {},
                 enqueue_fn=None if download_only else _make_enqueue_fn(srv, cfg, username, edition),
             )
             handler._json({"ok": True, "download": state})
