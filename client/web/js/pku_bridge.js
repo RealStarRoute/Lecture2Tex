@@ -442,6 +442,7 @@
       let submitted = false, automatic = false;
       try {
         const saved = await api.pku_load_saved_cred();
+        if (!saved?.auto_submit) window.__jxManualLogin = true;
         if (saved && saved.saved && saved.username && saved.password &&
             !passEl.value && (!userEl.value || userEl.value === saved.username)) {
           setInputVal(userEl, saved.username);
@@ -528,14 +529,17 @@
   if (!/course\.pku\.edu\.cn$/i.test(HOST)) return;
   if (window === window.top && location.origin === 'https://course.pku.edu.cn' &&
       location.pathname === '/webapps/login/') {
+    let pendingLogin = false;
     const campusLogin = async () => {
       const link = document.querySelector('a.login_stu_a[href="/webapps/bb-sso-BBLEARN/login.html"]');
-      if (!link) return;
+      if (!link || pendingLogin) return;
+      pendingLogin = true;
       try {
         const api = await waitPyApi(15000);
         if (api && typeof api.pku_start_saved_login === 'function' &&
             await api.pku_start_saved_login() && link.isConnected &&
             !document.querySelector('#password')?.value) location.assign(link.href);
+        else window.__jxManualLogin = true;
       } catch (_) { /* Keep the standard sign-in page available. */ }
     };
     window.addEventListener('pywebviewready', campusLogin, {once: true});

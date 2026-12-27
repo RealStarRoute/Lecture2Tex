@@ -24,13 +24,129 @@ CLIENT = Path(__file__).resolve().parent
 REPO = CLIENT.parent
 EXPECTED_API_REV = 5
 PKU_HOME_URL = "https://course.pku.edu.cn/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"
-_PKU_BOOT_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
-html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:#faf8f5;
-font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#8c1d24}
-.box{text-align:center}.t{font-size:20px;font-weight:700;letter-spacing:1px}
-.s{margin-top:8px;font-size:13px;color:#6b7280}
-</style></head><body><div class="box"><div class="t">记学 × 北大教学网</div>
-<div class="s">正在载入 PKU-Art 增强内核并直达个人课程页…</div></div></body></html>"""
+_PORTAL_SIZE = dict(width=1400, height=880, min_size=(960, 640))
+_PKU_BOOT_HTML = """<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><style>
+body{margin:0;height:100vh;overflow:hidden;background:linear-gradient(#fffcf7,#f9f4ec);
+font:15px -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#736562}
+main{position:absolute;left:50%;top:43%;transform:translate(-50%,-50%);width:clamp(340px,34vw,520px);text-align:center}
+h1{margin:0;color:#8e1b25;font:700 clamp(80px,11vh,124px)/1.25 'Songti SC','STSong','SimSun',serif;letter-spacing:.18em;text-indent:.18em}
+.sub{font-size:16px;letter-spacing:.45em;text-indent:.45em;color:#79484a;margin:18px 0 7vh}
+.track{height:4px;overflow:hidden;border-radius:5px;background:#e8dcd5}
+#bar{height:100%;width:12%;background:linear-gradient(90deg,#871621,#ca5250);border-radius:inherit;transition:width .35s}
+p{margin:20px 0 0;letter-spacing:.08em}
+button{position:absolute;right:3vw;bottom:4vh;border:0;background:none;color:#86222b;cursor:pointer;font:inherit}
+button:hover{text-decoration:underline}
+svg{position:absolute;width:100%;height:54vh;bottom:0;pointer-events:none}
+</style><svg viewBox="0 0 1440 480" preserveAspectRatio="none" aria-hidden="true">
+<circle cx="1190" cy="164" r="88" fill="#df7d61" opacity=".13"/>
+<path fill="#eee5dc" d="M0 228Q100 160 185 222T440 285T780 314Q920 310 1040 251T1220 228Q1320 245 1440 169V334H0Z"/>
+<path fill="#e5d8ce" d="M0 258Q62 238 180 275T445 330L0 350M1440 213Q1390 210 1290 255T1060 308L866 344H1440Z"/>
+<g fill="#a4645b" opacity=".66" transform="translate(1160 314)">
+<path d="M-22 16L-10 -195H10L22 16Z M-16 -195L0 -213L16 -195Z M-2 -205L0 -238L2 -205Z"/>
+<path transform="translate(0 -10) scale(1.000 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -25) scale(0.967 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -40) scale(0.934 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -55) scale(0.901 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -70) scale(0.868 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -85) scale(0.835 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -100) scale(0.802 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -115) scale(0.769 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -130) scale(0.736 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -145) scale(0.703 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -160) scale(0.670 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -175) scale(0.637 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/><path transform="translate(0 -190) scale(0.604 1)" d="M-39 0Q-27 0 -19 -9H19Q27 0 39 0L28 4H-28Z"/>
+</g>
+<path fill="#c8aaa0" d="M1440 269Q1320 305 1250 300T1110 310T932 334H1440ZM0 289Q72 288 146 312T362 334H0Z"/>
+<g stroke="#b28a80" opacity=".46"><path d="M0 334H1440M58 351H325M148 364H410M1030 345H1360M1080 354H1220M1120 365H1190M1100 374H1160M1130 389H1180M1132 402H1152"/></g>
+</svg><main><h1>记学</h1><div class="sub">北大教学网</div>
+<div class="track"><div id="bar"></div></div>
+<p id="status" role="status">正在连接北大教学网…</p></main>
+<button hidden onclick="window.manual=true">直接显示教学网 →</button>
+<script>setTimeout(()=>document.querySelector('button').hidden=false,4000)</script></html>"""
+
+
+def _show_portal(win, splash):
+    """Keep redirects in the real, hidden browser. Never proxy the sign-in form."""
+    finished = threading.Event()
+    lock = threading.Lock()
+
+    maximized = threading.Event()
+    splash.events.maximized += maximized.set
+    splash.events.restored += maximized.clear
+
+    def reveal():
+        with lock:
+            if finished.is_set():
+                return
+            finished.set()
+        try:
+            try:
+                if not maximized.is_set():
+                    win.resize(splash.width, splash.height)
+                    win.move(splash.x, splash.y)
+            except Exception:
+                pass  # Some window managers do not expose geometry.
+            win.show()
+            if maximized.is_set():
+                win.maximize()
+        finally:
+            splash.destroy()
+
+    def close():
+        if not finished.is_set():
+            finished.set()
+            win.destroy()
+
+    splash.events.closed += close
+    win.events.closed += lambda: None if finished.is_set() else splash.destroy()
+
+    def monitor():
+        deadline = time.monotonic() + 90
+        last, since, progress = "", time.monotonic(), 12
+        while not finished.wait(.18) and time.monotonic() < deadline:
+            try:
+                if splash.evaluate_js("Boolean(window.manual)"):
+                    break
+                if not win.events.loaded.is_set():
+                    continue
+                url = urllib.parse.urlsplit(win.get_current_url() or "")
+                if url.scheme != "https":
+                    continue
+                if url.path != last:
+                    last, since = url.path, time.monotonic()
+                state = win.evaluate_js("""(() => {
+                    if (document.readyState === 'loading') return 'loading';
+                    if (window.__jxManualLogin) return 'manual';
+                    if (location.hostname === 'iaaa.pku.edu.cn' &&
+                        [...document.querySelectorAll('#valid_code,#sms_code,#otp_code,#captcha,input[autocomplete="one-time-code"]')]
+                        .some(e=>e.getClientRects().length && (e.matches('input,img') || e.textContent.trim()))) return 'manual';
+                    if (location.hostname === 'iaaa.pku.edu.cn' &&
+                        [...document.querySelectorAll('#msg,.error')].some(e=>e.getClientRects().length &&
+                        /错误|失败|不正确|已锁定|已过期/.test(e.textContent))) return 'manual';
+                    if (location.hostname === 'course.pku.edu.cn' &&
+                        location.pathname.includes('/portal/') && document.readyState === 'complete') return 'home';
+                    return 'waiting';
+                })()""")
+                if state == "manual":
+                    break
+                if state == "home":
+                    stage, label = 100, "正在打开我的课程…"
+                elif url.hostname == "iaaa.pku.edu.cn":
+                    stage, label = 68, "正在验证身份…"
+                elif "/portal/" in url.path:
+                    stage, label = 88, "正在加载课程…"
+                else:
+                    stage, label = 36, "正在检查登录状态…"
+                if stage > progress:
+                    splash.evaluate_js(f"document.getElementById('bar').style.width='{stage}%';"
+                                       f"document.getElementById('status').textContent='{label}'")
+                    progress = stage
+                if state == "home":
+                    finished.wait(.38)
+                    break
+                if (state == "waiting" and url.path in ("/webapps/login/", "/iaaa/oauth.jsp")
+                        and win.events.loaded.is_set() and time.monotonic() - since > 18):
+                    break
+            except Exception:
+                # A navigation may have destroyed the previous JavaScript context.
+                continue
+        reveal()
+
+    splash.events.shown += lambda: threading.Thread(target=monitor, daemon=True).start()
+    watchdog = threading.Timer(92, reveal)
+    watchdog.daemon = True
+    splash.events.shown += watchdog.start
+
+
 OPENER = build_opener(ProxyHandler({}))
 _LOCAL_HTTP_TLS = threading.local()
 _REQUESTS_MOD = None
@@ -985,7 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
             if not shutil.which("ffmpeg", path=env.get("PATH")):
                 print("缺少 FFmpeg。阅读原生 MP4/PDF 可用，抽取音频/拉取 HLS 视频流需要安装 FFmpeg。", file=sys.stderr)
 
-            use_classic = bool(mac or args.classic or args.page)
+            use_classic = bool(args.classic or args.page)
             actions = DesktopActions(base=base)
             if use_classic:
                 actions._window = webview.create_window(
@@ -998,9 +1114,12 @@ def main(argv: list[str] | None = None) -> int:
                 # 先用 5ms 本地启动页初始化 CoreWebView2 并注册 document-start 脚本，再立刻直跳已登录课程首页，
                 # 彻底跳过旧版登录欢迎页的漫长等待与老界面闪烁。
                 actions._window = webview.create_window(
-                    "记学 × 北大教学网", html=_PKU_BOOT_HTML, js_api=actions,
-                    width=1400, height=880, min_size=(960, 640),
+                    "记学 × 北大教学网", html=_PKU_BOOT_HTML, hidden=True,
+                    js_api=desktop.bridge(actions, lambda: actions._window) if mac else actions,
+                    **_PORTAL_SIZE,
                 )
+                splash = webview.create_window("记学 × 北大教学网", html=_PKU_BOOT_HTML, **_PORTAL_SIZE)
+                _show_portal(actions._window, splash)
                 reg_state = _attach_pku_injector(actions._window, base, include_art=True)
                 booted = {"done": False}
 
