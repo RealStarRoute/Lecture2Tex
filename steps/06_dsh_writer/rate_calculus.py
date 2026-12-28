@@ -1,4 +1,4 @@
-"""Conservative corrections to Maxwell speed-density examples."""
+"""Check speed-density examples and standard relativistic transformations."""
 import re
 
 
@@ -123,5 +123,142 @@ def _signal_solution(section: str) -> str:
     return revised if re.findall(r"\\ts\w+\{[^{}]*\}", section) == re.findall(r"\\ts\w+\{[^{}]*\}", revised) else section
 
 
+
+def _inverse_transform(section):
+    """Recover the standard-configuration derivation when v reversal was applied to x."""
+    if (_SKIP.search(section) or not all(x in section for x in (
+            "洛伦兹变换的推导", "坐标轴平行", "原点重合", "光速不变",
+            r"t'=a_{21}(-x)+a_{22}t",
+            r"x'=\gamma(x-vt)", r"1+a_{11}^2+a_{12}a_{21}=0"))):
+        return section
+    a = section.find(r"\[")
+    b = section.find(r"\tsmarkcopy", section.index(r"x'=\gamma(x-vt)"))
+    if a < 0 or b < a or re.search(r"\\(?:begin|end|includegraphics|label|input)", section[a:b]):
+        return section
+    marks = list(dict.fromkeys(re.findall(r"\\tsmarkcopy\{[\d:]+\}", section[a:b])))
+    if len(marks) < 4:
+        return section
+    return section[:a] + rf"""\[
+x'=a_{{11}}x+a_{{12}}t,\qquad t'=a_{{21}}x+a_{{22}}t .
+\]
+{marks[0]}{{沿 \(K'\) 原点的世界线 \(x=vt\) 有 \(x'=0\)，故 \(a_{{12}}=-va_{{11}}\)。}}
+{marks[len(marks)//3]}{{沿正、负两个方向发出的光均满足 \(x=\pm ct,\ x'=\pm ct'\)。分别代入得}}
+\[
+a_{{11}}(c-v)=c(a_{{22}}+ca_{{21}}),\qquad
+a_{{11}}(c+v)=c(a_{{22}}-ca_{{21}}).
+\]
+{marks[len(marks)*2//3]}{{两式相加、相减得到 \(a_{{22}}=a_{{11}}\)，\(a_{{21}}=-va_{{11}}/c^2\)。由空间各向同性，系数 \(a_{{11}}\) 对 \(v\) 为偶函数。逆变换将 \(v\) 换为 \(-v\)，故}}
+\[
+x=a_{{11}}(x'+vt')=a_{{11}}^2(1-v^2/c^2)x .
+\]
+{marks[-1]}{{取 \(v\to0\) 时趋于 \(1\) 的正根，得到 \(a_{{11}}=\gamma=(1-v^2/c^2)^{{-1/2}}\)，从而}}
+\[
+x'=\gamma(x-vt),\qquad y'=y,\qquad z'=z,\qquad t'=\gamma(t-vx/c^2).
+\]
+""" + section[b:]
+
+
+def _round_trip(section):
+    """Resolve a contradictory two-method solution for a single inertial signal problem."""
+    stem, sep, solution = section.partition(r"\end{problem}")
+    if (not sep or stem.count(r"\item") != 2 or r"\begin{" in solution
+            or re.search(r"\\(?:includegraphics|input|label|paragraph|end\{)", solution)
+            or not all(x in solution for x in ("对称性", "追及", "回电"))
+            or not re.search(r"ct_2\s*=\s*v\s*\([^)]*\+\s*t_2\s*\)", solution)):
+        return section
+    flat = re.sub(r"\\[()]|[\s$]", "", stem)
+    # Restrict to a single unambiguous problem. No extra assumptions after the questions.
+    m = re.search(
+        r"\\begin\{problem\}双胞胎兄弟均为(\d{1,2}|[一二三四五六七八九]?十)岁。"
+        r"哥哥以v=(0\.\d{1,6})c相对地球上的弟弟匀速远离，弟弟留在地球。"
+        r"两人约定：各自在自己(\d{1,2}|[一二三四五六七八九]?十)岁时向对方发出电报，"
+        r"收到对方电报后立即回电。(?:设哥哥寿命足够长，)?电报以光速传播。求："
+        r"\\begin\{enumerate\}(?:\[[^\]]+\])?\\item弟弟收到哥哥电报时，弟弟多少岁？"
+        r"(?:弟弟回电中写自己多少岁？)?\\item哥哥收到弟弟回电时，哥哥自己多少岁？\\end\{enumerate\}$", flat)
+    if not m:
+        return section
+
+    def years(s):
+        if s.isdecimal():
+            return int(s)
+        return 10 if s == "十" else 10 * "零一二三四五六七八九".index(s[0])
+
+    initial, sent = years(m[1]), years(m[3])
+    beta = float(m[2])
+    if not (0 < initial < sent and 0 < beta < 1):
+        return section
+    dt = sent - initial
+    gamma = (1 - beta**2)**-.5
+    receive = gamma * dt * (1 + beta)
+    catch = receive / (1 - beta)
+    leg = beta * dt / (1 - beta)
+    age = initial + catch / gamma
+    if abs(age - (sent + 2 * leg)) > 1e-7:
+        return section
+
+    def mark(part, text):
+        tag = re.search(r"\\tsmarkcopy\{[\d:]+\}", part)
+        return tag[0] + "{" + text + "}" if tag else text
+
+    # Keep the original problem and attach each argument to its audio cue.
+    def cue(word):
+        pos = solution.find(word)
+        start = solution.rfind(r"\tsmarkcopy", 0, pos)
+        return solution[start:] if pos >= 0 and start >= 0 else ""
+
+    parts = [
+        mark(solution, rf"\noindent\textbf{{解：}}以分离为时间零点，时间用年计。令 \(\beta={m[2]}\)，"
+             rf"\(\gamma=1/\sqrt{{1-\beta^2}}\)。哥哥发报时自身经过 \({dt}\) 年，地球系中经过 \({dt}\gamma\) 年。"),
+        mark(cue("收到电报"), "电报返回地球还需走完发报时的距离，因此弟弟收到电报时的地球时间和年龄为"),
+        rf"\[ t_0={dt}\gamma(1+\beta)\approx {receive:.2f},\qquad {initial}+t_0\approx {initial+receive:.2f}\ \text{{岁}}. \]",
+        "弟弟立即回电，写的就是此时的年龄。以下计算保留未舍入的时间。",
+        mark(cue("对称性"), rf"\textbf{{对称性验算。}}在哥哥的惯性系中，发报时弟弟已远离 \({dt}\beta\) 光年。"
+             rf"设信号追上弟弟需 \(u\) 年，则 \(cu=v({dt}+u)\)。回电返回发信点，走过相同距离，故返回也用 \(u\) 年。"),
+        rf"\[ u=\frac{{{dt}\beta}}{{1-\beta}}\approx {leg:.2f},\qquad {sent}+2u\approx {age:.2f}\ \text{{岁}}. \]",
+        mark(cue("追及"), r"\textbf{地球系复核。}设回电追上哥哥时距分离已过 \(T\) 年，则 \(c(T-t_0)=vT\)。"
+             rf"换算成哥哥自己的年龄为 \({initial}+T/\gamma={initial}+t_0/[\gamma(1-\beta)]\approx {age:.2f}\) 岁。"),
+    ]
+    return stem + sep + "\n\n" + "\n".join(parts) + "\n\n"
+
+
+def _clock_scope(section):
+    """Qualify ambiguous clock comparisons; keep the original timing cues."""
+    if _SKIP.search(section):
+        return section
+    if "哥哥" in section and "弟弟" in section and "变速运动" in section:
+        section = section.replace(
+            "变速运动等效为引力场作用，引力场导致时间变慢，故哥哥的时间变慢。",
+            r"忽略引力，在弟弟的惯性系中比较两次相遇间的固有时：哥哥经历的时间为"
+            r" \(\int\sqrt{1-v(t)^2/c^2}\,\mathrm{d}t\)，小于弟弟经历的坐标时间。")
+        section = section.replace("结论：谁做变速运动，谁的时间相对变慢。",
+                                  "年龄差由整段世界线决定，不能只比较加速度。")
+        section = section.replace("若改为弟弟乘飞船追赶哥哥并与之相遇",
+                                  "若哥哥始终惯性运动，改由弟弟乘飞船追赶并与哥哥再次相遇")
+        section = section.replace("关键在于谁的参考系发生变化：参考系一旦变化，就引入引力效应，谁参考系变了谁就变慢。",
+                                  "在平直时空中，连接这两个相遇事件的惯性世界线具有最长的固有时。")
+    if "外星人" in section and "回光" in section:
+        section = section.replace(r"对应弟弟时间 \(1\) 小时，两者对齐。",
+                                  r"对应弟弟时间 \(1\) 小时，故外星人的钟还需拨快 \(1\) 小时才能对齐。")
+    if "相对论" in section:
+        section = section.replace("仍满足牛顿力学的动量定理和能量定理。",
+                                  r"动量定理和动能定理仍可写成 \(\mathrm d\mathbf p=\mathbf F\,\mathrm dt\)"
+                                  r" 和 \(\mathrm dE_k=\mathbf F\cdot\mathrm d\mathbf x\)，其中须使用相对论动量和动能。")
+        section = section.replace("非惯性运动（变速运动）可等效为引力场，引力场导致时空弯曲，例如时间变慢。",
+                                  "加速系中的惯性效应与均匀引力局部等效，单纯改变参考系不会产生时空曲率。")
+    if "与动尺收缩矛盾" in section and "同一时刻" in section:
+        section = section.replace(r"由洛伦兹变换}" + "\n" + r"\[" + "\n" + r"x'_1=(x_1-vt)",
+                                  r"先看一个误区：若错误地选取原系同时的两个事件，由洛伦兹变换得到}" + "\n" + r"\[" + "\n" + r"x'_1=(x_1-vt)")
+    return section
+
 def repair_signal_times(tex: str) -> str:
-    return "".join(_signal_solution(part) for part in _SPLIT.split(tex))
+    parts = []
+    for section in _SPLIT.split(tex):
+        if not _SKIP.search(section):
+            section = _inverse_transform(section)
+            section = _clock_scope(_round_trip(section))
+            if "曳引系数" in section and r"u'_x=\pm c/n" in section:
+                section = section.replace(
+                    r"=\pm\left[\frac{c}{n}\pm v\left(1-\frac{1}{n^2}\right)\right]",
+                    r"\simeq \pm\frac{c}{n}+v\left(1-\frac{1}{n^2}\right)")
+        parts.append(_signal_solution(section))
+    return "".join(parts)

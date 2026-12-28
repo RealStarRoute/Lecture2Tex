@@ -131,6 +131,19 @@ def _booklet_signature(rows: list, *, legacy: bool = False) -> str:
     return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
 
+def _restore_timestamp_layers(booklet):
+    """insert_pdf copies optional content objects but drops the catalog's OFF list."""
+    hidden = []
+    for i in range(1, booklet.xref_length()):
+        if (booklet.xref_get_key(i, "Type") == ("name", "/OCG")
+                and re.fullmatch(r"ts-\d+", booklet.xref_get_key(i, "Name")[1])):
+            hidden.append(f"{i} 0 R")
+    if hidden:
+        refs = "[" + " ".join(hidden) + "]"
+        booklet.xref_set_key(booklet.pdf_catalog(), "OCProperties",
+                             f"<</OCGs {refs}/D<</BaseState/ON/OFF {refs}>>>>")
+
+
 class HubStore:
     """磁盘存储与原子索引管理（线程安全，以 catalog.json 为唯一提交点）。"""
 
@@ -408,7 +421,7 @@ class HubStore:
             # 书签标题也是合订本内容。重传相同单讲时可直接确认完成，无须再次合订。
             signature = _booklet_signature(rows)
             prior = entry.get("file") or ""
-            if (prior and entry.get("booklet_signature") == signature and (directory / prior).is_file()
+            if (prior and entry.get("booklet_layers") == 1 and entry.get("booklet_signature") == signature and (directory / prior).is_file()
                     and (directory / prior).stat().st_size == entry.get("size_bytes")):
                 if entry.get("booklet_pending"):
                     entry.update(booklet_pending=False, updated_at=round(time.time(), 1))
@@ -426,6 +439,7 @@ class HubStore:
                         toc.append([1, row.get("title") or row["lecture_key"], len(booklet) + 1])
                         with fitz.open(directory / "lectures" / row["file"]) as source:
                             booklet.insert_pdf(source)
+                    _restore_timestamp_layers(booklet)
                     booklet.set_toc(toc)
                     booklet.save(temp, garbage=3, deflate=True)
                     pages = len(booklet)
@@ -436,7 +450,7 @@ class HubStore:
                 size = temp.stat().st_size
                 os.replace(temp, directory / filename)
                 entry.update(file=filename, page_count=pages, size_bytes=size, sha256=digest.hexdigest(),
-                             booklet_signature=signature, booklet_pending=False, booklet_version=version, updated_at=round(time.time(), 1))
+                             booklet_layers=1, booklet_signature=signature, booklet_pending=False, booklet_version=version, updated_at=round(time.time(), 1))
                 _atomic_write_json(directory / "meta.json", entry)
                 self._save_catalog(doc)
                 self._prune_old_versions(directory, "course", {filename, prior})

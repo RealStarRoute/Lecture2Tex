@@ -47,3 +47,22 @@ class SignalTimes(unittest.TestCase):
                          ("光通信", "返航光通信"), ("均为", "一人为"), ("12", "22"), ("光通信", "反例")]:
             src = EXAMPLE.replace(old, new)
             self.assertEqual(src, repair_signal_times(src))
+
+    def test_reflected_signal_uses_fixed_return_distance(self):
+        src = r"""\subsection{通信}
+\begin{problem}
+双胞胎兄弟均为十岁。哥哥以 \(v=0.6c\) 相对地球上的弟弟匀速远离，弟弟留在地球。
+两人约定：各自在自己二十岁时向对方发出电报，收到对方电报后立即回电。电报以光速传播。求：
+\begin{enumerate}\item 弟弟收到哥哥电报时，弟弟多少岁？
+\item 哥哥收到弟弟回电时，哥哥自己多少岁？\end{enumerate}
+\end{problem}
+\tsmarkcopy{10:01}{对称性}\[ct_2=v(t_1+10+t_2)\]
+\tsmarkcopy{10:03}{追及回电。}"""
+        out = repair_signal_times(src)
+        self.assertIn(r"\approx 30.00", out)
+        self.assertIn(r"\approx 50.00", out)
+        self.assertNotIn("ct_2", out)
+        self.assertEqual(out, repair_signal_times(out))
+        for old, new in (("立即", "稍后"), ("光速", "声速"), ("匀速", "加速"), ("十岁", "四十岁"), ("通信", "反例")):
+            other = src.replace(old, new, 1)
+            self.assertEqual(other, repair_signal_times(other))

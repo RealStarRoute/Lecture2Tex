@@ -28,6 +28,21 @@ NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class LectureArchiveTest(unittest.TestCase):
+    def test_booklet_timestamp_layer_stays_hidden(self):
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            self.skipTest("requires PyMuPDF")
+        with fitz.open() as src, fitz.open() as book:
+            layer = src.add_ocg("ts-1", on=False)
+            page = src.new_page()
+            page.insert_text((60, 60), "visible")
+            page.insert_text((60, 60), "hidden", oc=layer)
+            book.insert_pdf(src)
+            hub._restore_timestamp_layers(book)
+            with fitz.open(stream=book.tobytes(), filetype="pdf") as result:
+                self.assertEqual(result[0].get_text().strip(), "visible")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
