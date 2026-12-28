@@ -208,6 +208,30 @@ class PptContextTest(unittest.TestCase):
 
 
 class PptEdgeCleanTest(unittest.TestCase):
+    def test_clipped_sentence_only_with_separate_hollow_stop(self):
+        img = np.full((480, 560, 3), 236, np.uint8)
+        img[201:241, :4] = 15
+        for y in (200, 210, 220, 230, 240):
+            img[y:y+2, 10:53] = 15
+        img[201:241, 21:24] = 15
+        cv2.circle(img, (66, 234), 5, (15,)*3, 2)
+        img[80:350, 120:140] = 30
+        expected = img.copy()
+        expected[:, :90] = 236
+        for direction in (1, -1):
+            out, n = clean_ppt_edge_text(img[:, ::direction])
+            self.assertEqual(n, 3)
+            np.testing.assert_array_equal(out, expected[:, ::direction])
+        for rows, cols, value in [
+                (slice(None), slice(4), 236),    # 完整标注无断笔
+                (slice(None), slice(58, 78), 236),  # 无句号
+                (slice(229,240), slice(61,72), 15),  # 实心点
+                (slice(230,232), slice(33,50), (200,0,0)),  # 彩色曲线
+                (slice(220,222), slice(80,150), 15)]:  # 主体紧邻
+            other = img.copy()
+            other[rows, cols] = value
+            self.assertEqual(clean_ppt_edge_text(other)[1], 0)
+
     def test_erases_top_truncated_chars_but_preserves_main_shape(self):
         img = np.full((300, 400, 3), 240, dtype=np.uint8)
         # 模拟顶部被截断的 3 个孤立字符块（y=0..18）

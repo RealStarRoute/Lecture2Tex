@@ -525,6 +525,7 @@ try:
         def forward(self, x: Any) -> Any:
             return self.head(x[:, -1:, :])
 except ImportError:                                     # 纯 CPU 单测环境
+    _torch = None
     _LastPositionHead = object  # type: ignore[misc,assignment]
 
 
@@ -664,7 +665,10 @@ class QwenASR:
             return self
         from qwen_asr import Qwen3ASRModel
 
+        capture_wait = time.monotonic()
         _wait_for_capture()
+        if os.environ.get("JIXUE_ASR_OCR_BARRIER"):
+            print(f"[Qwen3-ASR] 等采集释放显存 {time.monotonic()-capture_wait:.1f}s（与音频准备并行）", flush=True)
         self._total_gib = _cuda_total_gib(self.device)
         strict_bs = os.environ.get("ASR_BATCH_STRICT", "").strip() == "1"
         self._eff_batch_size = max(1, int(self.batch_size))
@@ -780,10 +784,28 @@ class QwenASR:
         texts: list[str] = [""] * len(chunks)
         langs: list[str] = [req_lang or "Chinese"] * len(chunks)
 
+        # Qwen 的 transcribe 已用 no_grad。纯推理再关闭视图追踪和版本计数，
+        # 只包模型调用，不改 dtype、注意力、分段、词表、上下文和对齐器。
+        gpu_mode = os.environ.get("L2T_GPU_ECONOMY") == "1" and str(self.device).startswith("cuda")
+        inference = getattr(_torch, "inference_mode", None) if gpu_mode else None
+
         def transcribe_batch(b: list[int], ctx_of: Callable[[int], str]) -> list[tuple[str, str]]:
+            nonlocal inference
             m.max_new_tokens = token_budget(max(chunks[i].dur for i in b))
-            res = m.transcribe(audio=[wavs[i] for i in b],
-                               context=[ctx_of(i) for i in b], language=req_lang)
+            inputs = dict(audio=[wavs[i] for i in b], context=[ctx_of(i) for i in b], language=req_lang)
+            if inference is not None:
+                try:
+                    with inference():
+                        res = m.transcribe(**inputs)
+                except RuntimeError as exc:
+                    # 老版本算子可能依赖张量版本计数。仅该兼容性问题回退，OOM 仍走原有拆批。
+                    message = str(exc).lower()
+                    if "inference tensor" not in message or "cuda out of memory" in message:
+                        raise
+                    inference = None
+                    print("[Qwen3-ASR] 当前算子需要张量版本追踪，恢复默认推理模式", flush=True)
+            if inference is None:
+                res = m.transcribe(**inputs)
             if os.environ.get("ASR_MEMLOG"):
                 import torch
                 print(f"    mem {torch.cuda.max_memory_allocated() / 2**30:.2f}G "
@@ -829,20 +851,33 @@ class QwenASR:
                     texts[i] = t
                     langs[i] = det_lang
                 done += len(b)
-                timing = (f" · 本批 {time.monotonic()-batch_start:.2f}s · 最长 {max(len(t) for t, _ in result)} 字"
-                          if os.environ.get("ASR_MEMLOG") else "")
-                print(f"  转写 {done}/{len(idx)} 块{timing}", flush=True)
+                if gpu_mode or os.environ.get("ASR_MEMLOG"):
+                    print(f"    本批 {len(b)} 块，耗时 {time.monotonic()-batch_start:.2f}s，"
+                          f"最长音频 {max(chunks[i].dur for i in b):.1f}s，最长转写 {max(len(t) for t, _ in result)} 字")
+                # 客户端用整行匹配提取进度，诊断信息必须另起一行。
+                print(f"  转写 {done}/{len(idx)} 块", flush=True)
 
-        run(order, lambda i: ctxs[i])
-        echo = [i for i in order if echoes_context(texts[i], ctxs[i])]
-        if echo:
-            # 复述上下文的块不带上下文重转一次；还复述（不可能，但兜底）或转不出就丢掉
-            echo_start = time.monotonic()
-            run(echo, lambda i: "")
-            for i in echo:
-                if echoes_context(texts[i], ctxs[i]):
-                    texts[i] = ""
-            print(f"[Qwen3-ASR] {len(echo)} 块复述了上下文，已去掉上下文重转 {time.monotonic()-echo_start:.1f}s", flush=True)
+        from contextlib import nullcontext
+        decoding = nullcontext()
+        if (gpu_mode and inference is not None and sys.platform == "win32"
+                and self._total_gib and self._total_gib >= 7.75 and eff_bs >= 12
+                and os.getenv("L2T_ASR_CUDA_GRAPH", "1") == "1"):
+            try:
+                from asr_cuda_graph import accelerated
+                decoding = accelerated(m)
+            except ImportError:
+                pass  # 兼容缺少新模块的旧版运行库。
+        with decoding:
+            run(order, lambda i: ctxs[i])
+            echo = [i for i in order if echoes_context(texts[i], ctxs[i])]
+            if echo:
+                # 复述上下文的块不带上下文重转一次；还复述（不可能，但兜底）或转不出就丢掉
+                echo_start = time.monotonic()
+                run(echo, lambda i: "")
+                for i in echo:
+                    if echoes_context(texts[i], ctxs[i]):
+                        texts[i] = ""
+                print(f"[Qwen3-ASR] {len(echo)} 块复述了上下文，已去掉上下文重转 {time.monotonic()-echo_start:.1f}s", flush=True)
         self.last_echo_chunks = len(echo)
         m.max_new_tokens = TOKENS_MAX
         t_asr = time.time() - t0

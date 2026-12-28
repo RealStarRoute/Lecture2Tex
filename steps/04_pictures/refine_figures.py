@@ -56,6 +56,8 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "03_ocr"))
+sys.path.insert(0, str(HERE.parent / "06_dsh_writer"))
+from slide_context import chart_row_box, complete_diagram_box, framed_plot_box, overlaps_neighbor
 
 CROP_PAD = 0.25          # 候选框四周多看一圈（相对边长），标签常在框外
 CROP_UPSCALE = 3.0       # 给模型看的裁片放大倍数
@@ -239,6 +241,20 @@ def parse_json(text: str) -> dict | None:
     return v if isinstance(v, dict) else None
 
 
+def full_figure_box(values, original, width, height, neighbors=()):
+    """Accept only nearby expansions containing the detected figure."""
+    if not isinstance(values, list) or len(values) != 4 or not all(
+            type(x) in (float, int) and 0 <= x <= 1000 for x in values):
+        return None
+    x, y, r, b = original
+    a, c, d, e = [round(u * size / 1000) for u, size in zip(values, (width, height)*2)]
+    if (a > x+6 or c > y+6 or d < r-6 or e < b-6 or
+            max(x-a, y-c, d-r, e-b) < 3 or d-a > 1.8*(r-x) or e-c > 1.8*(b-y)):
+        return None
+    rect = [max(0,min(x,a)-5), max(0,min(y,c)-5), min(width,max(r,d)+5), min(height,max(b,e)+5)]
+    return None if overlaps_neighbor(original, rect, neighbors) else rect
+
+
 def grow_box(board: np.ndarray, box, pad: float = CROP_PAD) -> list[int]:
     """把穿过框边的粉笔笔画整个收进来（只在 pad_box 的余量里长），返回新框。
 
@@ -287,7 +303,8 @@ def board_ocr_lines(v: Path, source_image: str) -> list[str]:
             minimum = max(minimum, first.stat().st_mtime_ns)
     except OSError:
         return []
-    for p in (final, first):
+    # 提图提前时，终稿目录里可能是上一轮的识别结果。
+    for p in ((first,) if os.getenv("L2T_FIGURE_FIRST_ONLY") == "1" else (final, first)):
         try:
             if p.stat().st_mtime_ns < minimum:
                 continue
@@ -453,6 +470,37 @@ def _slide_locator(board, ctx, box, ratio):
                max(0, round(left*ratio)-2):round(right*ratio)+2]
 
 
+def _retry_locator(board, ctx, box, padded, ocr, pic, v):
+    """复问空板候选时，仅省去与三倍特写重复的定位图插值。始终保留两张图和第二次判断。"""
+    if (os.getenv("L2T_GPU_ECONOMY") != "1" or pic.get("board_mode") != "classroom"
+            or pic.get("source") != "window+merge" or ocr != ["[?]"]):
+        return ctx
+    h, w = board.shape[:2]
+    x, y, r, b = box
+    if (not (180 <= h <= 480 and 2*h <= w <= 5*h and w >= 480 and 0 <= x < r <= w and 0 <= y < b <= h)
+            or (r-x)*(b-y) < .55*w*h or (padded[2]-padded[0])*(padded[3]-padded[1]) < .97*w*h):
+        return ctx
+    # 不拿 [?] 单独当证据。核对本轮板图像素，旧记录或首轮缺失时保留原有放大定位图。
+    try:
+        import hashlib
+        first = v / "board_ocr_pass1" / (Path(pic["source_image"]).stem + ".board_ocr.json")
+        doc = json.loads(first.read_bytes())
+        if (doc.get("classroom_bgr_sha256") != hashlib.sha256(board.tobytes()).hexdigest()
+                or [s.get("text") for s in doc["regions"]] != ["[?]"]):
+            return ctx
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return ctx
+    blue, green, red = cv2.split(board[y:b, x:r].astype(np.int16))
+    if np.mean((green-red >= 8) & (green-blue >= 1) & (green <= 80)) < .85:
+        return ctx
+    gradient = cv2.morphologyEx(green, cv2.MORPH_GRADIENT, np.ones((7, 7), np.uint8))
+    if gradient[20:-20, 30:-30].max() > 28:
+        return ctx
+    locator = board.copy()
+    cv2.rectangle(locator, (x, y), (r-1, b-1), (0, 0, 255), 2)
+    return locator
+
+
 def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                max_tokens: int, tikz_k: int = 2, tikz_rounds: int = 2,
                tikz_mode: str = "critic", image_redraw: bool = False,
@@ -469,6 +517,23 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     out: dict = {}
 
     is_ppt = pic.get("board_mode") == "ppt"
+    verified_plot = None
+    if is_ppt and pic.get("source") == "trained-diagram":
+        from editor_panels import editor_obstruction, recover_pip_plot
+        obstacle = editor_obstruction(board, ob)
+        if obstacle == "pip":
+            try:
+                verified_plot = recover_pip_plot(board, ob)
+            except (ImportError, ValueError, cv2.error):
+                verified_plot = None
+        if verified_plot is not None:
+            view,ob = verified_plot
+            board = board.copy()
+            board[ob[1]:ob[3],ob[0]:ob[2]][view[:,:,3]==0] = 255
+        elif obstacle:
+            # 仍保留整页和原始框供检索，不把编辑器侧栏或视频浮窗当作可印的图。
+            return {"figure": False, "refine": {"reference_only": True,
+                    "editor_obstruction": obstacle, "rejected": "课件编辑器缩略栏或视频小窗侵入"}}
     hd_slide = is_ppt and os.getenv("L2T_GPU_ECONOMY") == "1" and min(W,H) >= 1000
     if hd_slide:
         # 仅缩略定位图。特写、OCR 行、原始坐标和最终嵌入的图仍使用原图。
@@ -476,7 +541,10 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
         ctx = cv2.resize(board, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_AREA)
         x1, y1, x2, y2 = [round(c*ratio) for c in ob]
         cv2.rectangle(ctx, (x1, y1), (x2-1, y2-1), (0, 0, 255), 2)
-        ctx = _slide_locator(board, ctx, ob, ratio)
+        locator = _slide_locator(board, ctx, ob, ratio)
+        dy, dx = divmod(locator.ctypes.data - ctx.ctypes.data, ctx.strides[0])
+        origin = (dx // ctx.strides[1], dy)
+        ctx = locator
     else:
         ctx = board.copy()
         cv2.rectangle(ctx, (ob[0], ob[1]), (ob[2] - 1, ob[3] - 1), (0, 0, 255), 2)
@@ -496,6 +564,9 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     prompt = (PPT_REFINE_PROMPT if is_ppt else REFINE_PROMPT).format(
         ocr="\n".join(anchor_lines) or "（无）",
         tikz_rule="")
+    prompt += ('\n只描述图中能确定的关系，不将可见刻度当成坐标范围或函数极限。若为图，另给 role（题设、结构、数据、装饰四选一，纯背景、头像或标志才算装饰），'
+               'complete（布尔，原框是否包含必要的轴、标签和连线），不完整时给 full_box '
+               '（第一张全图上完整图形的最小外框 [左,上,右,下]，宽高各归一至1000，含必要标注，不含周围正文）。')
     prompt += '\n若 is_figure 为 false，仅返回 {"is_figure":false}。数学公式中的反斜杠请按 JSON 规则双写。'
     box = grow_box(board, ob)
     if box != ob:
@@ -516,8 +587,11 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
         # 不否决就会印出一团看不懂的笔画
         if ans.get("is_figure") is False:
             audit["model_says_not_figure"] = True
+            retry_ctx = _retry_locator(board, ctx, ob, pb, ocr, pic, v)
+            if retry_ctx is not ctx:
+                audit["retry_locator"] = "native"
             try:
-                again = ask(client, prompt, [ctx, crop], max_tokens)
+                again = ask(client, prompt, [retry_ctx, crop], max_tokens)
             except Exception:                           # noqa: BLE001
                 again = None
             if again and again.get("is_figure") is False:
@@ -535,6 +609,49 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
         if anc:
             out["anchor_text"] = anc
 
+    if verified_plot is not None:
+        # 必须同时通过原页几何和实际特写的完整性核验。失败时不回退到含视频的原裁片。
+        if (ans and ans.get("is_figure") is True and ans.get("complete") is True
+                and ans.get("role")!="装饰" and out.get("caption")):
+            rel = f"pictures/{Path(pic['image']).stem}_context.png"
+            try:
+                if cv_image_io.imwrite(str(v / rel),view):
+                    audit.update(complete=True,role=ans.get("role"),pip_blank_verified=True)
+                    out.update(figure=True,bbox_refined=ob,image_clean=rel,figure_source="ppt",
+                               figure_mode="ppt-direct",refine=audit)
+                    return out
+            except (OSError,cv2.error):
+                pass
+        audit.update(reference_only=True,editor_obstruction="pip",rejected="小窗遮挡图未通过完整性复核或保存失败")
+        return {"figure":False,"refine":audit}
+    if ans and ans.get("is_figure") is True:
+        audit["role"] = ans.get("role")
+        audit["complete"] = ans.get("complete")
+        if ans.get("role") == "装饰":
+            audit["rejected"] = "仅装饰，无教学信息"
+            out.update(figure=False, refine=audit)
+            return out
+        if ans.get("complete") is False:
+            values = ans.get("full_box")
+            if hd_slide and isinstance(values, list) and len(values) == 4 and all(
+                    type(x) in (float, int) and 0 <= x <= 1000 for x in values):
+                values = [min(1000, (u * dim + 1000 * off) / (ratio * size))
+                          for u, dim, off, size in zip(values, (ctx.shape[1],ctx.shape[0])*2,
+                                                      origin*2, (W,H)*2)]
+            # A model can correctly report a severed curve yet omit its coordinates.
+            rect = chart_row_box(board, ob, out.get("caption")) if is_ppt else None
+            if is_ppt and not rect:
+                rect = complete_diagram_box(board, ob, other_boxes)
+            if not rect:
+                rect = full_figure_box(values, ob, W, H, other_boxes)
+            if is_ppt and rect:
+                rect = framed_plot_box(board, rect, out.get("caption")) or rect
+            if rect:
+                box = rect
+                out["bbox_refined"] = rect
+                audit["restored"] = rect
+            else:
+                audit["reference_only"] = True
     # 根据视觉判别结果确定 figure_source（不再盲信上游 board_mode）
     ans_src = str((ans or {}).get("figure_source") or "").strip().lower()
     if is_ppt:
@@ -549,7 +666,33 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
     if figure_source == "ppt":
         # PPT 截图绝不做手绘重建；开启 image_redraw/ppt 清理时，按方案 C 仅抹除边缘多余文字
         out["figure_mode"] = "ppt-direct"
-        if image_redraw and os.environ.get("L2T_PPT_CLEAN") == "1" and out.get("figure") is not False:
+        trim = []
+        if (is_ppt and pic.get("source") == "trained-diagram"
+                and (ans or {}).get("is_figure") is True and other_boxes):
+            from ppt_edge_clean import distinct_panel
+            panel = distinct_panel(board, ob, out.get("caption"), other_boxes, clipped=trim)
+            if panel:
+                box = panel
+                audit["panel"] = panel
+                audit.pop("restored", None)
+                out["bbox_refined"] = panel
+        if audit.get("restored") or audit.get("panel"):
+            from ppt_edge_clean import context_crop
+            rel = f"pictures/{stem}_context.png"
+            try:
+                written = cv_image_io.imwrite(str(v / rel), context_crop(board, box, trim))
+            except (OSError, cv2.error):
+                written = False
+            if written:
+                if audit.get("panel"):
+                    audit.pop("reference_only", None)
+                out.update(image_clean=rel, refine=audit)
+                return out
+            audit["reference_only"] = True
+        # Axis ticks, formulae and legend entries are evidence even at the edges.
+        chart = re.search("分布|曲线|坐标|横轴|纵轴|公式|函数|图例|刻度", str(out.get("caption")))
+        if (not chart and image_redraw and os.environ.get("L2T_PPT_CLEAN") == "1"
+                and out.get("figure") is not False):
             import ppt_cleaner
 
             ppt_crop = board[ob[1]:ob[3], ob[0]:ob[2]]
@@ -584,9 +727,14 @@ def refine_one(client, v: Path, pic: dict, *, tikz: bool, tectonic: str | None,
                         if question:
                             out["caption"] = question[1]
                         audit["ppt_context"] = rect
+                        audit.pop("reference_only", None)
                 except (OSError, cv2.error):
                     audit["ppt_context_error"] = "补全图保存失败，沿用原始裁片"
         out["refine"] = audit
+        return out
+
+    if audit.get("reference_only"):
+        out.update(refine=audit)
         return out
 
     # 纸面图：按（收紧后的）框裁，四周留 4px
@@ -858,6 +1006,17 @@ def main(argv=None) -> int:
             upd.get("caption") or "（无说明）",
             "已补全" if upd.get("bbox_refined") else "原样",
             a.get("tikz", "—"), ("  ⚠️ " + a["error"]) if a.get("error") else ""))
+    # 主画布与缩略图的判定需要同页所有候选的精修结果，不能在线程内提前丢弃。
+    from editor_panels import reconcile_editor_plots
+    for group in by_source.values():
+        if len(group)<2:
+            continue
+        before = sum(p.get("figure") is False for p in group)
+        try:
+            reconcile_editor_plots(v, group)
+        except (OSError, cv2.error, ValueError) as exc:
+            print("  ⚠️ 课件缩略图复核失败，沿用原裁片：%s" % exc)
+        n_rej += sum(p.get("figure") is False for p in group) - before
     doc["refined"] = True
     pj.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
     print("④b 精修 %d 张：补全框 %d、去掉非图 %d、TikZ 通过 %d、生图重绘通过 %d（VLM %d 次 / Image API %d 次）"

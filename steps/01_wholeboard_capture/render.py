@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import gc
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 import json
 import os
@@ -811,24 +811,7 @@ def _frame_batches(video, cal, times, chunks, views, prefetch):
             del frames
 
 
-def deliver(
-    video: str,
-    cal: dict,
-    sc: dict,
-    out: Path,
-    det=None,
-    *,
-    progress=None,
-    filter_screen: bool | None = None,
-    screen_cls_model: str | None = None,
-) -> list[dict]:
-    t0 = time.time()
-    # 扫描结束后只有 CPU 预处理可以提前。此标志不宣布任何板图已可用。
-    if preview_dir := os.getenv("L2T_CAPTURE_PREVIEW_DIR"):
-        try:
-            (Path(preview_dir) / "render.started").touch()
-        except OSError:
-            pass  # 启动优化不可用时仍可等正式清单
+def _render_primary(video, cal, sc, out, det, progress, filter_screen, screen_cls_model):
     pages = paginate(cal, sc)
     # rect 无序（x1<=x0 或 y1<=y0）的页渲染是空图，写盘会崩——在读帧前直接过滤
     pages = [p for p in pages if p["rect"][2] > p["rect"][0] and p["rect"][3] > p["rect"][1]]
@@ -979,25 +962,192 @@ def deliver(
             rows = [rows[i] for i in keep_idx]
             kept_bufs = [kept_bufs[i] for i in keep_idx]
 
-    # 分开保留原始整板与同屏局部书写；增量图仍走既有的 OCR、插图和互证入口。
-    if os.getenv("MIXED_BOARD_CAPTURE", "1") != "0":
-        from mixed_capture import video_pages
-        # 同屏增量只会追加新图。把主图快照交给首轮识别，绝不提前发布正式清单。
-        if rows and (preview := os.getenv("L2T_CAPTURE_PREVIEW_DIR")):
-            from mixed_capture import layouts
-            if sc.get("gray") is not None and layouts(sc["gray"]):
-                try:
-                    _stage_preview(Path(preview), rows, kept_bufs)
-                except OSError as exc:
-                    print(f"[同屏] 预识别暂不可用，按完整清单继续：{exc}", flush=True)
-        panel_start = time.monotonic()
-        extras = [(row, _encode_png_fast(img)) for row, img in
-                  video_pages(video, sc, cal, rows)]
-        print(f"[同屏] 检查完成 {time.monotonic() - panel_start:.1f}s", flush=True)
-        if extras:
-            merged = sorted(list(zip(rows, kept_bufs)) + extras, key=lambda pair: pair[0]["t_done"])
-            rows, kept_bufs = map(list, zip(*merged))
-            print(f"[同屏] 新增 {len(extras)} 个板书局部或课件页面", flush=True)
+    return rows, kept_bufs
+
+
+def _short_slide_ink(img):
+    gray = cv2.cvtColor(cv2.resize(img, (640, 360), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    ink = gray < 150
+    ink[335:] = False  # ignore slide footers
+    return ink
+
+
+def _short_slide(previous, early, late, *, exit_to_editor=False):
+    """Require stable, sparse new text on paper, never a fade, repeat or blank."""
+    if not previous.shape == early.shape == late.shape:
+        return False
+    a, b = _short_slide_ink(early), _short_slide_ink(late)
+    size = int(b.sum())
+    if not 150 <= size <= .035*b.size or (a ^ b).sum() > .12*size:
+        return False
+    old = _short_slide_ink(previous)
+    if exit_to_editor:
+        if old.sum()<150 or (b & ~old).sum()<.70*size or (old & ~b).sum()<.65*old.sum():
+            return False
+    elif old.sum() < 2*size or (b & ~old).sum() < .55*size:
+        return False
+    # Two separated rows of glyphs, including at least one away from the header.
+    active = np.flatnonzero(b.sum(axis=1) >= 5)
+    groups = np.split(active, np.where(np.diff(active) > 5)[0]+1)
+    return sum(len(g) >= 5 for g in groups) >= 2 and active[-1] >= 65
+
+
+def _before_editor(video, cal, sc, rows, buffers):
+    """Catch a brief last exercise when a sidebar presentation exits to a bright desktop."""
+    gray, times = sc.get("gray"), sc.get("t")
+    if gray is None or times is None or len(times)<3:
+        return []
+    extra = []
+    height, width = gray.shape[1:]
+    for row, buf in zip(rows, buffers):
+        if row.get("mode")!="ppt" or row.get("cause")!="slide" or not row.get("rect"):
+            continue
+        x,y,r,b = row["rect"]
+        if x or y or not .65*width <= r/GRID <= .82*width or b/GRID < .9*height:
+            continue
+        j = int(np.searchsorted(times,row["t_done"],side="right"))
+        for k in range(max(j+1,1), min(len(times)-1,j+12)):
+            if not (1.5 < times[k]-row["t_done"] <= 12 and .8 <= times[k]-times[k-1] <= 1.2):
+                continue
+            # A side panel must actually disappear, not merely change its camera view.
+            side = gray[k-1:k+2, height//3:,r//GRID+2:]
+            if (side[0].mean()>80 or min(side[1].mean(),side[2].mean())<155
+                    or gray[k-1,:,:r//GRID].mean()<180):
+                continue
+            if any(other.get("mode")=="ppt" and row["t_done"] < other["t_picked"] <= times[k]
+                   for other in rows):
+                break
+            t = float(times[k])-.52
+            try:
+                pair = read_frames(video,cal,np.array([t-.24,t]),[0,1])
+                if len(pair)!=2:
+                    break
+                scale = pair[1].shape[1]/(width*GRID)
+                early, late = (pair[i][:round(b*scale),:round(r*scale)] for i in (0,1))
+                if _short_slide(_decode_png(buf),early,late,exit_to_editor=True):
+                    data = dict(row,t_start=t-.24,t_picked=t,t_done=t,time_spans=[[t-.24,t]],
+                                views=1,cells=int(_short_slide_ink(late).sum()))
+                    extra.append((data,_encode_png_fast(late)))
+            except (cv2.error,OSError):
+                pass
+            break
+    return extra
+
+
+def _before_blackout(video, cal, sc, rows, buffers):
+    """The fps filter samples near mid-second. Probe the native clock before a cut to black."""
+    gray, times = sc.get("gray"), sc.get("t")
+    if gray is None or times is None or len(times) < 3:
+        return rows, buffers
+    extra = _before_editor(video, cal, sc, rows, buffers)
+    for row, buf in zip(rows, buffers):
+        if row.get("mode") != "ppt" or row.get("cause") != "slide" or not row.get("rect"):
+            continue
+        j = int(np.searchsorted(times, row["t_done"], side="right"))
+        if not 0 < j < len(times)-1 or not .8 <= times[j]-row["t_done"] <= 1.2:
+            continue
+        x,y,r,b = row["rect"]
+        if r-x < gray.shape[2]*GRID*.5 or b-y < gray.shape[1]*GRID*.6:
+            continue
+        frames = gray[j-1:j+2, y//GRID:b//GRID, x//GRID:r//GRID]
+        if frames[0].mean() < 185 or max(frames[1].mean(), frames[2].mean()) > 38:
+            continue
+        t = float(times[j])
+        if any(other.get("mode") == "ppt" and abs(other["t_picked"]-t) < .5 for other in rows):
+            continue
+        try:
+            pair = read_frames(video, cal, np.array([t-.16, t]), [0,1])
+            if len(pair) != 2:
+                continue
+            scale = pair[1].shape[1] / (gray.shape[2]*GRID)
+            left, top, right, bottom = [round(u*scale) for u in row["rect"]]
+            early, late = (pair[i][top:bottom,left:right] for i in [0,1])
+            if not _short_slide(_decode_png(buf), early, late):
+                continue
+            data = dict(row, t_start=t-.16,
+                        t_picked=t, t_done=t, time_spans=[[t-.16,t]], views=1,
+                        cells=int(_short_slide_ink(late).sum()))
+            extra.append((data, _encode_png_fast(late)))
+        except (cv2.error, OSError):
+            continue
+    if not extra:
+        return rows, buffers
+    merged = sorted(list(zip(rows, buffers))+extra, key=lambda pair: pair[0]["t_done"])
+    # Preserve the bXXeYY_sZZ namespace consumed by OCR, figures and chapter references.
+    counters = {}
+    ordered = []
+    for row, _ in merged:
+        group = row["stem"].rsplit("_s", 1)[0]
+        index = counters.get(group, 0)
+        counters[group] = index+1
+        stem = f"{group}_s{index:02d}"
+        ordered.append(dict(row, stem=stem, image=f"boards/{stem}.png"))
+    return ordered, [buf for _,buf in merged]
+
+
+def _render_panels(video, sc, cal, pages):
+    from mixed_capture import video_pages
+    return [(row, _encode_png_fast(img)) for row, img in video_pages(video, sc, cal, pages)]
+
+
+def deliver(
+    video: str,
+    cal: dict,
+    sc: dict,
+    out: Path,
+    det=None,
+    *,
+    progress=None,
+    filter_screen: bool | None = None,
+    screen_cls_model: str | None = None,
+) -> list[dict]:
+    t0 = time.time()
+    # 扫描结束后只有 CPU 预处理可以提前。此标志不宣布任何板图已可用。
+    if preview_dir := os.getenv("L2T_CAPTURE_PREVIEW_DIR"):
+        try:
+            (Path(preview_dir) / "render.started").touch()
+        except OSError:
+            pass  # 启动优化不可用时仍可等正式清单
+    mixed = os.getenv("MIXED_BOARD_CAPTURE", "1") != "0"
+    # 仅在大内存六路解码配置上让同屏 CPU 处理与分页精修重叠。
+    # 遇到第一张需要配对的增量时等待最终的主图，避免缓存整段全分辨率帧。
+    w, h = cal["size"]
+    overlap = (mixed and os.getenv("BOARDSCAN_PANEL_READERS") == "6"
+               and os.getenv("BOARDSCAN_READERS") == "3" and 0 < w*h <= 1920*1080
+               and _resolve_render_max_frames() >= 24 and sc.get("gray") is not None)
+    with (ThreadPoolExecutor(max_workers=1) if overlap else nullcontext()) as pool:
+        if overlap:
+            ready = Future()
+            pending = pool.submit(_render_panels, video, sc, cal, ready)
+        try:
+            rows, kept_bufs = _render_primary(video, cal, sc, out, det, progress,
+                                              filter_screen, screen_cls_model)
+            rows, kept_bufs = _before_blackout(video, cal, sc, rows, kept_bufs)
+            if overlap:
+                ready.set_result(rows)
+        except BaseException:
+            # 主图处理异常时释放等待配对的工作线程，避免关闭线程池时互相等待。
+            if overlap:
+                ready.cancel()
+            raise
+
+        if mixed:
+            # 只提前提交本次主图快照，最终清单仍等待同屏结果。
+            if rows and (preview := os.getenv("L2T_CAPTURE_PREVIEW_DIR")):
+                from mixed_capture import layouts
+                if sc.get("gray") is not None and layouts(sc["gray"]):
+                    try:
+                        _stage_preview(Path(preview), rows, kept_bufs)
+                    except OSError as exc:
+                        print(f"[同屏] 预识别暂不可用，按完整清单继续：{exc}", flush=True)
+            panel_start = time.monotonic()
+            extras = pending.result() if overlap else _render_panels(video, sc, cal, rows)
+            label = "并行处理后等待" if overlap else "检查完成"
+            print(f"[同屏] {label} {time.monotonic() - panel_start:.1f}s", flush=True)
+    if mixed and extras:
+        merged = sorted(list(zip(rows, kept_bufs)) + extras, key=lambda pair: pair[0]["t_done"])
+        rows, kept_bufs = map(list, zip(*merged))
+        print(f"[同屏] 新增 {len(extras)} 个板书局部或课件页面", flush=True)
     before = len(rows)
     rows, kept_bufs = distinct_slides(rows, kept_bufs)
     if len(rows) < before:

@@ -753,7 +753,7 @@ def _find_pdf(d: Path, *, audio_only: bool = False) -> Path | None:
 
 
 def lecture_content_dir(d: Path, *, audio_only: bool = False) -> Path:
-    """优先使用完整讲义。仅语音是唯一成稿时，用它的结构化内容。"""
+    """优先使用高密度讲义。仅语音是唯一成稿时，用它的结构化内容。"""
     if audio_only or (_full_notes_pdf(d) is None and _audio_notes_pdf(d) is not None):
         return d / AUDIO_NOTES_DIR
     return d

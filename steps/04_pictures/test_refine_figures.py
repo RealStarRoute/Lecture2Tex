@@ -41,6 +41,41 @@ class ParseMathTest(unittest.TestCase):
 
 
 class GrowBoxTest(unittest.TestCase):
+    def test_bounded_restoration(self):
+        box = [120, 80, 300, 250]
+        self.assertEqual(R.full_figure_box([100, 160, 320, 550], box, 1000, 500),
+                         [95, 75, 325, 280])
+        for bad in (None, [0, 0, 1000, 1000], [500, 200, 550, 300], [120,160,300,500]):
+            self.assertIsNone(R.full_figure_box(bad, box, 1000, 500))
+
+    def test_model_rect_cannot_absorb_sibling(self):
+        self.assertIsNone(R.full_figure_box([100,160,380,550], [120,80,300,250],1000,500,
+                                            [[310,100,380,240]]))
+
+    def test_sibling_fragment_can_only_be_removed_across_full_gutter(self):
+        page=np.full((300,500,3),240,np.uint8)
+        cv2.rectangle(page,(50,80),(180,240),(0,0,0),2)
+        cv2.rectangle(page,(250,80),(420,240),(0,0,0),2)
+        original=[30,60,270,260]
+        siblings=[[220,60,440,260]]
+        rect=R.complete_diagram_box(page, original, siblings)
+        self.assertIsNotNone(rect)
+        self.assertLess(rect[2],250)
+        self.assertGreater(rect[2],180)
+        cv2.line(page,(180,140),(250,140),(0,0,0),2)
+        # A joining line is evidence against splitting.
+        self.assertIsNone(R.complete_diagram_box(page, original, siblings))
+
+    def test_repeated_projection_cannot_cross_first_blank_gutter(self):
+        page=np.full((500,600,3),240,np.uint8)
+        cv2.rectangle(page,(130,90),(420,440),(0,0,0),2)
+        cv2.rectangle(page,(210,446),(240,462),(0,0,0),-1)
+        cv2.rectangle(page,(0,471),(599,498),(0,0,0),-1)
+        rect=R.complete_diagram_box(page,[105,75,380,405])
+        self.assertGreater(rect[3],462)
+        self.assertLessEqual(rect[3],471)
+        self.assertGreater(rect[0],0)
+
     def test_stroke_cut_by_box_edge_is_pulled_in(self):
         box = R.grow_box(_board(), [30, 40, 170, 72])
         self.assertGreaterEqual(box[3], 80)               # 刻度被收进来
@@ -101,6 +136,9 @@ class RefineOneTest(unittest.TestCase):
                 self.assertEqual(R.board_ocr_lines(v, "a.png"), ["首轮"])
             write(final, 300, '{"regions":[{"text":"终稿"}]}')
             self.assertEqual(R.board_ocr_lines(v, "a.png"), ["终稿"])
+            from unittest.mock import patch
+            with patch.dict(os.environ, L2T_FIGURE_FIRST_ONLY="1"):
+                self.assertEqual(R.board_ocr_lines(v, "a.png"), ["首轮"])
             write(v / "a.png", 400, "")
             self.assertEqual(R.board_ocr_lines(v, "a.png"), [])
 
@@ -115,6 +153,24 @@ class RefineOneTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_severed_axis_and_bad_locator(self):
+        page = np.full((400,640,3),245,np.uint8)
+        cv2.line(page,(65,50),(65,300),(0,0,0),2)
+        cv2.line(page,(65,300),(505,300),(0,0,0),2)
+        cv2.putText(page,"1000",(480,323),cv2.FONT_HERSHEY_SIMPLEX,.6,(0,0,0),2)
+        cv2.imwrite(str(self.v/"boards"/"b1.png"),page)
+        pic = dict(self.pic,board_mode="ppt",bbox_native=[40,60,350,335])
+        answer = {"is_figure":True,"complete":False,"role":"数据"}
+        result = R.refine_one(FakeClient([json.dumps(answer)]),self.v,pic,tikz=False,tectonic=None,max_tokens=300)
+        l,t,r,b = result["bbox_refined"]
+        self.assertGreater(r,521)
+        self.assertLess(t,50)
+        np.testing.assert_array_equal(cv2.imread(str(self.v/result["image_clean"])),page[t:b,l:r])
+        self.assertIsNone(R.complete_diagram_box(page,pic["bbox_native"],[[360,65,525,340]]))
+        answer["role"]="装饰"
+        result=R.refine_one(FakeClient([json.dumps(answer)]),self.v,pic,tikz=False,tectonic=None,max_tokens=300)
+        self.assertFalse(result["figure"])
 
     def test_hd_slide_not_upsampled_twice(self):
         from unittest.mock import patch

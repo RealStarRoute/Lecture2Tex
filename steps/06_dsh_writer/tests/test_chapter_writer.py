@@ -14,6 +14,57 @@ import numeric_evidence as evidence
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_unmatchable_prefix_retains_visual_reference_without_api(self):
+        doc = self.doc("三点一六，")
+        hits = list(evidence.candidates(doc))
+        self.assertTrue(hits)
+        self.assertEqual(evidence.verify(doc, lambda _: self.fail("unmatchable")),
+                         dict(verified=[], pending=hits))
+        for flag in ("0", "1"):
+            with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ",L2T_GPU_ECONOMY=flag), patch("cv2.VideoCapture") as cap:
+                work = Path(temp)
+                (work/"fuse.json").write_text(json.dumps(doc),"utf8")
+                (work/"sample.mp4").touch()
+                evidence.generate(work,work/"sample.mp4")
+                cap.assert_not_called()
+                report=json.loads((work/evidence.NAME).read_bytes())
+                self.assertEqual(report["pending"],hits)
+                self.assertEqual(report["frames"],0)
+        self.assertTrue(evidence._can_match({"prefix":"气体，"}))
+        self.assertTrue(evidence._can_match({"prefix":"H₂"}))
+        self.assertFalse(evidence._can_match({"prefix":"。 甲、"}))
+
+    def test_parallel_vision_rechecks_derived_references_with_shared_limit(self):
+        from threading import Event
+        started, done = Event(), Event()
+        gates = []
+        def visual(work, refs, *, gate=None):
+            if gate is not None:
+                gates.append(gate)
+                started.set()
+                self.assertTrue(done.wait(3))
+                return {"picture": "first"}
+            self.assertEqual(refs, [{"path":"frame"}])
+            return {"picture": "verified", "frame":"full"}
+        def numbers(work, media, *, gate=None):
+            self.assertTrue(started.wait(3))
+            gates.append(gate)
+            done.set()
+            key = [1, hashlib.sha256(b"{}").hexdigest()]
+            (work/evidence.NAME).write_text(json.dumps(dict(key=key,verified=[],pending=[])), "utf8")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(evidence, "_vision_workers", return_value=5), \
+                patch.object(evidence, "describe", side_effect=visual), patch.object(evidence, "generate", side_effect=numbers), \
+                patch.object(evidence, "references", return_value=[{"path":"frame"}]), \
+                patch.object(evidence, "overlay", return_value={}), patch.dict("os.environ", L2T_OVERLAP_VISION="1"):
+            root = Path(tmp)
+            for name in ("fuse.json","pictures.json"):
+                (root/name).write_bytes(b"{}")
+            evidence.prepare(root,root/"video.mp4")
+            self.assertIs(gates[0], gates[1])
+            req = json.loads((root/"chapter_request.json").read_text("utf8"))
+            self.assertEqual(req["visuals"], {"picture":"verified","frame":"full"})
+
     def test_vision_workers_follow_bounded_local_chapter_pool(self):
         with patch.dict("os.environ", L2T_GPU_ECONOMY="1", ASR_BACKEND="local", CHAPTER_WRITER_WORKERS="8"):
             self.assertEqual(evidence._vision_workers(), 8)
@@ -63,6 +114,54 @@ class EvidenceTest(unittest.TestCase):
         evidence.check_anchors(r"CH$_4$ & 3.160", hits)
         evidence.check_anchors("甲烷 3.16，乙烷 3.6", hits)
 
+
+    def test_cut_legend_recovery(self):
+        import numpy as np
+        from slide_context import _legend_margin
+        a = np.full((600,800,3),240,dtype=np.uint8)
+        rect = (70,50,605,400)
+        a[160:200,562:680] = [0,175,235]
+        self.assertIsNone(_legend_margin(a,rect,"分布图"))
+        a[260:300,562:712] = [255,140,0]
+        a[443:458,235:410] = 15
+        self.assertIsNone(_legend_margin(a,rect,"流程图"))
+        fixed = _legend_margin(a,rect,"概率分布图")
+        self.assertTrue(np.array_equal(fixed,a[42:468,62:724]))
+
+    def test_confirmed_power_shift(self):
+        source = r"""解：
+\[
+V=\frac{mRT}{Mp}
+=\frac{0.20\times8\times(270+30)}{0.04\times10^{6}}
+\approx 1.2\times10^{-1}\,\mathrm{m^{3}}.
+\]
+后续计算
+\[
+m'=\frac{Mp'V}{RT'}
+=\frac{0.04\times1.2\times10^{-2}}{8}
+\]"""
+        fix = evidence.repair_scientific_chains
+        expected = source.replace("10^{-1}", "10^{-2}")
+        self.assertEqual(fix(source)[0], expected)
+        for case in [expected, source.replace("解：", "错误解："),
+                     source.replace("10^{-2}", "10^{-3}"), source.replace("0.20", "0.25"),
+                     source.replace("Mp'V", "Mp'U")]:
+            self.assertEqual(fix(case)[0], case)
+
+    def test_numeric_table_column_binding(self):
+        hits = evidence.verify(self.doc(), lambda t: [self.row])["verified"]
+        table = (r"\begin{tabular}{lll}\toprule 气体 & \(\mathrm{CH_4}\) & CO_2\\"
+                 "\n" r"\midrule & 3.16 & 3.24\\ \bottomrule\end{tabular}")
+        evidence.check_anchors(table, hits)
+        evidence.check_anchors(r"\(\mathrm{CH_4}\) 3.16", hits)
+        for wrong in [table.replace("3.16 & 3.24", "3.24 & 3.16"),
+                      table.replace("& 3.16", "3.16"),
+                      table.replace("3.16 & 3.24", "3.6 & 3.16") + "\n甲烷 3.16",
+                      table.replace("midrule", "midrule 其他 &")]:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                evidence.check_anchors(wrong, hits)
+        with self.assertRaises(ValueError):
+            evidence.check_anchors("CO_2 & 3.16", [dict(hits[0], name="一氧化碳", symbol="CO")])
 
     def test_stale_or_changed_evidence_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as td:

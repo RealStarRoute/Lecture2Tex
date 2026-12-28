@@ -208,7 +208,23 @@ def slide_pages(slot: dict, sc: dict) -> list[dict]:
     bounds = [0]
     for i in range(1, n - 1):
         if dist[i] >= SLIDE_CUT and dist[i + 1] <= SLIDE_CUT * 0.5:
-            bounds.append(i)
+            # A new slide can show just its title for one frame, then reveal
+            # its body. Taking i-1 as the old page loses all its contents.
+            # Shift only if the intervening ink belongs to the new page and
+            # the settled views are distinct (not a blink of the same slide).
+            cut = i
+            if (i >= bounds[-1] + 3 and dist[i-1] >= SLIDE_CUT
+                    and dist[i-2] <= SLIDE_CUT * .5
+                    and t[i] - t[i-1] <= 2 and t[i-2] - t[bounds[-1]] >= SLIDE_MIN_PAGE_S):
+                old, title, new = dark[i-2:i+1]
+                size, prior = int(title.sum()), int(old.sum())
+                if (size >= MIN_PAGE_CELLS and prior >= MIN_PAGE_CELLS
+                        and size <= .5 * new.sum()
+                        and (title & ~new).sum() <= .05 * size
+                        and (old & ~new).sum() >= .5 * prior
+                        and (old & ~title).sum() >= .5 * prior):
+                    cut -= 1
+            bounds.append(cut)
     bounds.append(n)
 
     pages: list[dict] = []
@@ -653,6 +669,60 @@ def is_blank_split_panel(page: dict, sc: dict) -> bool:
     return int(np.count_nonzero(contrast >= 6)) < 2
 
 
+def _dark_editor_slide(p: dict, sc: dict) -> bool:
+    """编辑器中的深底图会像上下两块黑板；用两侧灰色画布和工具栏辨认。"""
+    gray = sc.get("gray")
+    if (p.get("cause") != "slide" or p["roi"] != 0 or gray is None
+            or not 0 <= p["i0"] < p["i1"] < len(gray)):
+        return False
+    _, h, w = gray.shape
+    if h < 48 or w < 96:
+        return False
+    for i in (p["i0"], p["i1"]):
+        img = gray[i]
+        # 取画布内侧，避开左侧缩略图、右上小窗、底部任务栏。
+        body = img[h//3:9*h//10]
+        left = body[:, w//5:w//4]
+        right = body[:, 9*w//10:19*w//20]
+        if not (175 < left.mean() < 235 and abs(left.mean()-right.mean()) < 4
+                and max(left.std(), right.std()) < 3):
+            return False
+        title = img[:h//20, :2*w//3]
+        ribbon = img[h//12:h//7, :2*w//3]
+        center = body[:, 2*w//5:7*w//10]
+        if not (title.mean() < 150 and ribbon.mean() > 180 and ribbon.std() > 4
+                and (center < 100).mean() > .5):
+            return False
+    return True
+
+
+def _full_slide_sections(page, box, sc):
+    """Recheck long narrow tracking bands against both halves of the actual slide."""
+    if page.get("cause")!="slide" or sc.get("gray") is None or sc.get("dark") is None:
+        return []
+    start,end = page["i0"],page["i1"]
+    x,y,r,b = box
+    left,top,right,bottom = page["rect"]
+    if (end-start<32 or bottom-top>.72*(b-y) or x or y
+            or r < .54*sc["gray"].shape[2]*GRID):
+        return []
+    cuts = slide_pages(dict(i0=start,i1=end+1,rect=box,roi=page["roi"],band=page["band"]),sc)
+    stable = [q for q in cuts if q["t1"]-q["t0"]>=12]
+    if len(stable)<2 or stable[0]["i0"]!=start or stable[-1]["i1"]!=end:
+        return []
+    for prev,cur in zip(stable,stable[1:]):
+        if cur["t0"]-prev["t1"]>12:
+            return []
+        a,c = prev["grid"],cur["grid"]
+        if min(a.sum(),c.sum())<.018*a.size or (a & c).sum()>.52*min(a.sum(),c.sum()):
+            return []
+        for q in (prev,cur):
+            view = sc["gray"][q["i1"]-2:q["i1"]+1,:b//GRID,:r//GRID]
+            if view.mean()<178 or np.mean(np.abs(view[0].astype(np.int16)-view[-1])>36)>.026:
+                return []
+    return [dict(page,**q,mode="ppt") for q in stable]
+
+
 def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
     """按布局模式过滤页面：PPT 页只留左侧投影幕，丢掉右侧栏目。"""
     A = layout_modes(cal, sc)
@@ -665,11 +735,21 @@ def apply_layout_modes(cal: dict, sc: dict, pages: list[dict]) -> list[dict]:
         if i1 < i0:
             continue
         frac = float(A[i0:i1 + 1].mean())
-        if frac >= 0.5:                  # PPT 模式
+        if frac < 0.5 and _dark_editor_slide(p, sc):
+            # 编辑器可以跨过侧栏模式下的录屏分界线，保留整帧给后续画布提取。
+            h, w = sc["gray"].shape[1:]
+            p["rect"] = [0, 0, w * GRID, h * GRID]
+            p["mode"] = "ppt"
+        elif frac >= 0.5:                  # PPT 模式
             if p["roi"] != 0:
                 continue                 # 右侧栏目整列裁掉
             box = slide_bbox(p, sc, cal)
             if box is not None:
+                if cal.get("ppt_layout")=="sidebar" and frac>=.9:
+                    segments = _full_slide_sections(p,box,sc)
+                    if segments:
+                        out.extend(segments)
+                        continue
                 p["rect"] = box
             p["mode"] = "ppt"
         else:
@@ -935,6 +1015,56 @@ def paginate_pip_video(cal: dict, sc: dict) -> list[dict]:
     return pages
 
 
+def _sidebar_gaps(cal, sc, pages):
+    """亮底分栏课的黑板轨迹可能中断。只在未覆盖的稳定投影段重做全页分页。"""
+    if (cal.get("ppt_layout") != "sidebar" or not cal.get("sidebar_width")
+            or sc.get("gray") is None or not any(p.get("mode") == "ppt" for p in pages)):
+        return []
+    t = sc["t"]
+    gaps = layout_modes(cal, sc)
+    if gaps is None or gaps.mean() < .25:
+        return []
+    for p in pages:
+        gaps[p["i0"]:p["i1"] + 1] = False
+    w, h = cal["size"]
+    width, height = round(cal["sidebar_width"] * WS / w), round(h * WS / w)
+    cols = min(sc["gray"].shape[2], (width + GRID - 1) // GRID)
+    rows = int(sc["gray"].shape[1] * .95)
+    found = []
+    for a, b in _runs(gaps):
+        if t[b - 1] - t[a] < SLIDE_MIN_PAGE_S:
+            continue
+        # 只复制缺口，忽略任务栏、右侧教室视频以及不适用于课件的遮挡掩码。
+        dark = sc["dark"][a:b, :rows, :cols]
+        gray = sc["gray"][a:b, :rows, :cols]
+        local = dict(t=t[a:b], gray=gray, dark=dark, occ=np.zeros_like(dark))
+        slot = dict(roi=len(cal["rois"]) + 10, band=0, i0=0, i1=b-a, rect=[0,0,width,height])
+        for p in slide_pages(slot, local):
+            # 末帧可能已翻页。取翻页前最后一个稳定状态，避开瞬时过渡。
+            lo, hi = p["i0"], p["i1"] + 1
+            ink = (dark[lo:hi] >= INK_STRONG).sum(axis=(1,2))
+            if len(ink) < 3 or np.median(ink) < MIN_PAGE_CELLS:
+                continue
+            stable = np.flatnonzero((ink[1:-1] >= .8 * np.median(ink))
+                                    & (np.abs(ink[2:] - ink[1:-1]) <= .08 * ink[1:-1])
+                                    & (np.abs(ink[:-2] - ink[1:-1]) <= .08 * ink[1:-1]))
+            if not len(stable):
+                continue
+            pick = lo + int(stable[-1]) + 1
+            sig = dark[pick] >= INK_STRONG
+            if (t[a+pick] - t[a+lo] < SLIDE_MIN_PAGE_S or gray[pick].mean() < SLIDE_BRIGHT
+                    or sig.sum() < MIN_PAGE_CELLS):
+                continue
+            # 轨迹抖动造成的同页短缺口不用补，返讲仍保留。
+            if any(0 <= k < len(t) and (sig & (sc["dark"][k, :rows, :cols] < INK_STRONG)).sum()
+                   <= .03 * sig.sum() for k in (a-1,b)):
+                continue
+            p.update(i0=a+lo, i1=a+pick, t1=float(t[a+pick]), mode="ppt",
+                     grid=sig, cells=int(sig.sum()))
+            found.append(p)
+    return found
+
+
 def paginate(cal: dict, sc: dict) -> list[dict]:
     mixed = (cal.get("ppt_layout") == "sidebar" and cal.get("sidebar_width")
              and cal["med"][0] < 160 and sc.get("gray") is not None)
@@ -949,6 +1079,7 @@ def paginate(cal: dict, sc: dict) -> list[dict]:
     for slot in slots_of(cal, sc):
         pages += paginate_slot(dict(slot, mixed=bool(cal.get("has_ppt"))), sc)
     pages = apply_layout_modes(cal, sc, pages)
+    pages.extend(_sidebar_gaps(cal, sc, pages))
     pages.sort(key=lambda p: (p["roi"], p["t1"], p["band"]))
     return pages
 

@@ -402,11 +402,19 @@ def _crop(image: np.ndarray, region: BoardRegion) -> np.ndarray:
 
 _BOARD_LIST_ITEM = re.compile(
     r"^(?:[\u4e00-\u9fff]{1,8}：[ \t]*)?[1-9][0-9]?\)[ \t]+(?=[\u4e00-\u9fff])", re.M)
+_SYMBOL_ITEM = re.compile(
+    r"^(?:[\u4e00-\u9fff]{1,8}：[ \t]*)?([1-9][0-9]?)\)[ \t]+"
+    r"(?=(?:\$[A-Za-z]\$[ \t]*)?[\u4e00-\u9fff])", re.M)
 
 
 def _only_list_parentheses(text: str) -> bool:
     """仅排除中文枚举引起的误重读，保留原始证据及其复核标记。"""
     cleaned, count = _BOARD_LIST_ITEM.subn("", text)
+    # 单符号开头的说明也可以是条目，但只信连续、从 1 起且至少三条的编号。
+    if "$" in text and re.search(r"\)[ \t]+\$[A-Za-z]\$", text):
+        numbers = [int(x) for x in _SYMBOL_ITEM.findall(text)]
+        if len(numbers) >= 3 and numbers == list(range(1, len(numbers) + 1)):
+            cleaned, count = _SYMBOL_ITEM.subn("", text)
     if not count or r"\begin{" in text or not latex_diagnostics(cleaned)["balanced"]:
         return False
     for line in cleaned.splitlines():

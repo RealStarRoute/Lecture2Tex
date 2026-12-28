@@ -26,7 +26,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import board_ocr  # noqa: E402
 
 
+class SchedulingTest(unittest.TestCase):
+    def test_priority_keeps_every_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first = root/"board_ocr_pass1"
+            first.mkdir()
+            paths = [root/f"board{i}.png" for i in range(4)]
+            for p, size in zip(paths,[20,80,40,20]):
+                p.write_bytes(bytes(size))
+            for p, value in zip(paths, ["{}", '{"recognition_seconds":2}', '{"recognition_seconds":8}', "{"]):
+                (first/f"{p.stem}.board_ocr.json").write_text(value)
+            self.assertEqual(board_ocr._parallel_order(paths,first), [paths[i] for i in [1,2,0,3]])
+            self.assertEqual(board_ocr._parallel_order(paths,root/"board_ocr"), [paths[i] for i in [2,1,0,3]])
+            self.assertEqual(board_ocr._parallel_order(paths,root/"custom"), paths)
+
+
 class BoardListRetryTest(unittest.TestCase):
+    def test_contiguous_numbered_symbol_explanations(self):
+        from board_structure import BoardRegion, recognize_region
+        image = np.zeros((48, 96, 3), np.uint8)
+        region = BoardRegion("test", (0, 0, 96, 48), "whole")
+        full = "讨论：1) $T$ 表示温度\n2) $E$ 是内能\n3) 保持体积不变 $S(E)$"
+        for text, attempts in [(full, 1), (full.replace("3)", "5)"), 2),
+                               (full.splitlines()[0], 2), (full + " $x)$", 2),
+                               (full + " $x^{2$", 2), (full + " +", 2)]:
+            model = mock.Mock()
+            model.recognize.return_value = text
+            row = recognize_region(model, image, region, task="board", whole_board_api=True)
+            self.assertEqual(row["attempts"], attempts, text)
+            self.assertEqual(row["text"], text)
+            self.assertTrue(row["needs_review"])
+
     def test_numbering_is_not_a_reason_to_repeat_paid_ocr(self):
         text = "讨论：1) 第一种方法\n2) 第二种方法 $f(x)=g((x+1))$\n10) 总结"
         with tempfile.TemporaryDirectory() as tmp, \

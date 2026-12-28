@@ -357,7 +357,7 @@ def available(backend: str | None = None) -> tuple[bool, str]:
             return True, str(RUN_PY)
         if not RUN_PY.is_file():
             return False, f"找不到原生主流水线 {RUN_PY}，请从完整 Lecture2TeX 仓库启动客户端"
-        return False, "完整讲义需要 Windows 原生 Python 环境（D:\\venvs\\scinote）"
+        return False, "高密度讲义需要 Windows 原生 Python 环境（D:\\venvs\\scinote）"
     if not RUN_SH.is_file():
         return False, f"找不到主流水线 {RUN_SH}，请从完整 Lecture2TeX 仓库启动客户端"
     return True, str(RUN_SH)
@@ -888,6 +888,7 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
                 if not filetrans and "OCR_WORKERS" not in env:
                     # 首轮没有并行提图，可以利用空闲请求槽。显式设置的低并发始终优先。
                     env.setdefault("OCR_PASS1_WORKERS", "10")
+                    env.setdefault("OCR_SOLO_WORKERS", "10")
                 env.setdefault("OCR_WORKERS", "6" if filetrans else "8")
         cmd = [str(native_py), "-u", str(RUN_PY), str(work_resolved), str(media)]
     elif macos:
@@ -925,6 +926,10 @@ def run_notes(media_path: str, work: Path, backend: str, cancel, on_log, on_stag
             # 8B 模型加载（~30 s）；接管后由 release_idle() 关，失败/取消时这里直接关
             env["KEEP_LLM"] = "1"
     if cfgmod.gateway_url() == cfgmod.STUDENT_GATEWAY:
+        # Never let inherited developer review endpoints override the managed student gateway.
+        if backend == "api" and not cfgmod.hosted_service():
+            env.pop("TIER2_API", None)
+            env.pop("TIER2_API_KEY", None)
         cert = str(cfgmod.GATEWAY_CERT)
         env["SSL_CERT_FILE"] = cert
         env["REQUESTS_CA_BUNDLE"] = cert

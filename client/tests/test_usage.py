@@ -317,6 +317,8 @@ class PersonalUsageTest(unittest.TestCase):
         params = dict(work_dir=str(work), backend="api", edition="brief-blue")
         ex = mock.Mock(cancel_event=threading.Event())
         tex = (r"\begin{document}\section{导数}" + "\n" +
+               # 旧版讲稿只有独立闲话会触发精简请求，保留计费与缓存覆盖。
+               "我们先闲聊几句。\n" +
                "变化率可以帮助我们描述曲线的局部性质。\n" * 60 + r"\end{document}")
 
         def launch(*args, env, **kwargs):
@@ -641,7 +643,7 @@ class UsageHttpTest(unittest.TestCase):
         self.assertIn('brand-logo-lg', html)
         self.assertIn('id="sidebarQuote"', html)
         self.assertIn('/assets/img/pku_seal.svg', html)
-        self.assertIn('<option value="notes">完整讲义 PDF</option>', html)
+        self.assertIn('<option value="notes">讲义 PDF</option>', html)
         self.assertNotIn("（Lecture2Tex 流水线）", html)
         self.assertNotIn('<a href="#/usage" data-route="usage">用量看板</a>', html)
         self.assertIn('id="navUsageBtn"', html)

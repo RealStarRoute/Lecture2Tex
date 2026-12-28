@@ -679,5 +679,89 @@ class MicroEnergyTest(unittest.TestCase):
             self.assertEqual(restore_micro(text, EVIDENCE), text)
 
 
+class ThermalEvidenceTest(unittest.TestCase):
+    helmholtz = r"""\subsection{亥姆霍兹自由能}
+将空系统放入定温环境，这个热量为 \(T\Delta S=TS\)。
+\[F=U-TS.\]
+\tsmarkcopy{03:02}{将系统置于恒温环境，所需的输入功最大。}"""
+    entropy = r"""\subsection{绝对熵}
+由 \(dS=\delta Q/T\)，以零温为零熵基准，得到绝对熵
+\[S_{\text{绝对}}=\int_{T=0}^{T_f}\frac{\delta Q}{T}.\]
+可逆积分适用于基态非简并的完美晶体。"""
+    definition = r"""\subsection{吉布斯自由能}
+定温定压下定义
+\[G=U+PV-TS.\]
+\subsection{关于“自由能”的名称}
+\begin{itemize}
+\item 术语。
+\item \(TS\) 是系统吸收的热量和熵的乘积。
+\item 等容下的用途。
+\end{itemize}"""
+    solid = r"""\subsection{固体热容}
+\[C_V=3Nk_B\frac{\theta_E^2}{T^2}\frac{e^{\theta_E/T}}{(e^{\theta_E/T}-1)^2}\]
+\[C_V=9Nk_B(\frac{T}{\theta_D})^3\int_0^{\theta_D/T}\frac{x^4e^x}{(e^x-1)^2}\,dx\]
+%%FIG1%%
+低温下，德拜曲线在爱因斯坦曲线之下。"""
+
+    def test_thermal_relations_keep_tex_structure_and_are_idempotent(self):
+        for source, terms in ((self.helmholtz, [r"\tsmarkcopy{03:02}", r"W_{\mathrm{in}}\geq\Delta F",
+                                               "最小值", "等温可逆", "初态熵为零"]),
+                              (self.entropy, [r"T\to0^+", "一级相变", r"Q_{\mathrm{rev,tr}}", "吸热为正"]),
+                              (self.definition, [r"热力学温度 \(T\)和熵的乘积"]),
+                              (self.solid, [r"充分低温", "指数衰减", "%%FIG1%%"])):
+            for sep in ("\n", "\r\n"):
+                raw = source.replace("\n", sep)
+                result = repair(raw)
+                for term in terms:
+                    self.assertIn(term, result)
+                self.assertEqual(result.count(sep), raw.count(sep))
+                self.assertEqual(repair(result), result)
+
+    def test_protected_discussions_and_quotes(self):
+        for source in (self.helmholtz, self.entropy, self.definition, self.solid):
+            for text in (source.replace("section{", "section{辨析："),
+                         "\\section{判断题}\n" + source,
+                         "\\begin{exercise}\n" + source + "\n\\end{exercise}",
+                         "\\begin{quotation}\n" + source + "\n\\end{quotation}"):
+                self.assertEqual(repair(text), text)
+
+    def test_helmholtz_input_only(self):
+        text = self.helmholtz.replace("这个热量为", "可逆时热量为")
+        for orig, new in (("最大", "最小"), ("最大", "最大为三焦耳"), ("输入功", "输出功"),
+                          ("最大。", "最大吗？"), ("最大。", "最大。\n此说法错误。"),
+                          ("将系统", "老师说将系统"), ("恒温", "非等温"),
+                          ("F=U-TS", "F=U+TS"), ("将系统", r"\subsection{其他情况}" + "\n将系统")):
+            other = text.replace(orig, new)
+            self.assertEqual(repair(other), other)
+
+    def test_entropy_requires_supported_origin_and_path(self):
+        for orig, new in (("T=0", "T=T_1"), ("非简并", "简并"), ("可逆积分", "一级相变潜热加入可逆积分"),
+                          ("可逆积分", "积分"), ("可逆积分", "不可逆积分"), ("由 ", "反例：由 ")):
+            text = self.entropy.replace(orig, new)
+            self.assertEqual(repair(text), text)
+
+    def test_dimension_requires_definition_and_non_question(self):
+        for old, new in (("G=U+PV-TS", "G=U+PV"), ("术语。", "判断是否正确。"),
+                         ("吸收的热量", "的温度"), ("的乘积。", "的乘积？"),
+                         ("关于“自由能”的名称", "其他内容"), ("是系统", "不是系统")):
+            text = self.definition.replace(old, new)
+            self.assertEqual(repair(text), text)
+
+    def test_no_inference_from_finite_temperature_or_partial_formula(self):
+        for old, new in ((r"\theta_E", r"\theta"), (r"\theta_D", r"\theta"), ("热容", "态密度"),
+                         ("低温下", "在 500 K 的低温下"), ("低温下", "若低温下"),
+                         ("之下。", "之下，指 500 K 的测量值。"), ("之下。", "之上。")):
+            text = self.solid.replace(old, new)
+            self.assertEqual(repair(text), text)
+
+    def test_prefix_and_suffix_signs_correct_inconsistent_summary(self):
+        for clause in (r"既加上 \(pV\)，又减去 \(TS\)。", r"\(TS\) 要减去，\(pV\) 功要加上。"):
+            raw = SOURCE.replace(PAIR, "所需功要减去两项：" + clause) + "这是定义。\n可以证明，化学势满足另一个关系。"
+            self.assertEqual(repair(raw), raw.replace("要减去两项", "涉及两项修正"))
+            for other in ("反例：" + raw, raw.replace("E+pV", "E-pV"), raw.replace("所需功", "输出功"),
+                          raw.replace("减去两项", "减去三项"), raw.replace("这是定义", "上述错误")):
+                self.assertEqual(repair(other), other)
+
+
 if __name__ == "__main__":
     unittest.main()

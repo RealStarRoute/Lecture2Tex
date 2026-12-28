@@ -9,6 +9,48 @@ from app.routes import pku_routes
 
 
 class EditionTests(unittest.TestCase):
+    def test_stamp_stays_with_sentence(self):
+        source = r"""\documentclass{ctexart}
+\newcommand{\tsmarkcopy}[2]{\href{javascript:app.clipboard.setString('#1')}{#2\,\,{\textcolor{blue!55!black}{\scriptsize[#1]}}}
+\begin{document}
+\tsmarkcopy{01:23}{连续。}
+\end{document}"""
+        out = ed.render(source, "brief-blue")
+        self.assertIn(r"#2\mbox{#3\,\,", out)
+        self.assertIn(r"\jxTimedEnd{01:23}{}{连续。}", out)
+
+    def test_efficiency_highlight_uses_same_section_conclusion(self):
+        step = "气体先绝热膨胀，再等温压缩并向低温热源放出热量。"
+        answer = "卡诺循环的效率仅由两个热源的温度决定，与工作物质无关。"
+        question = "卡诺循环效率由什么决定？"
+        def choose(sources,eligible):
+            return {next(i for i in eligible if step in sources[i]):question}
+        with patch.object(ed,"_focus_questions",side_effect=choose):
+            body = "无关的介绍。"*150+"\n\n"+step+"\n\n"
+            self.assertEqual(ed._select_focus(body+answer),{answer:question})
+            self.assertFalse(ed._select_focus(body+r"\section{其他}"+ "\n\n"+answer))
+
+    def test_mean_speed_question_tracks_answer_not_count(self):
+        count = "速率大于给定值的分子数为总体分子数与该概率的乘积。"
+        answer = "这些分子的平均速率是速率之和除以满足条件的分子数。"
+        question = "如何计算平均速率？"
+        def choose(sources,eligible):
+            return {next(i for i in eligible if count in sources[i]):question}
+        with patch.object(ed,"_focus_questions",side_effect=choose):
+            body = "无关的介绍。"*150+"\n\n"+count+"\n\n"
+            self.assertEqual(ed._select_focus(body+answer),{answer:question})
+            self.assertFalse(ed._select_focus(body+r"\section{其他}"+ "\n\n"+answer))
+
+    def test_single_image_caption_follows_file_not_order(self):
+        raw = r"""\includegraphics{pictures/fig_0015_page.png}
+\\[2pt]{\small\textbf{图 6}\quad 重复图注 \tstamp{10:20}{图 · 10:20 · figure:fig\_0010}\allowbreak 氧气曲线 \tstamp{10:20}{图 · 10:20 · figure:fig\_0015}\allowbreak}\label{fig:6}"""
+        result = ed._single_image_caption(raw)
+        self.assertNotIn("重复图注", result)
+        self.assertIn("氧气曲线", result)
+        self.assertEqual(result.count("tstamp"), 1)
+        for other in (raw.replace("0015_page","0018_page"),raw.replace("10:20","10:30",2)):
+            self.assertEqual(ed._single_image_caption(other),other)
+
     def test_headings_cannot_run_into_full_width_highlights(self):
         tex = r"\begin{document}\paragraph{数量}大于某速率的分子数。\end{document}"
         with patch.object(ed, "_select_focus", return_value={}):
@@ -60,8 +102,81 @@ f(x)=1
                 for v in ["定义", "f(x)=1", "例题", "第一步", "再代入"]:
                     self.assertIn(v, out)
                 self.assertIn(ed.PALETTES[color][1], out)
-                self.assertIn(body, ed.render(tex, "full-"+color))
+                self.assertEqual(out, ed.render(tex, "full-"+color))
             self.assertEqual(1, chat.call_count)
+
+    def test_no_loss_of_variant_derivations(self):
+        a = r"\[f(x)=x^{10}+y^{20}+z^{30}=100\]"
+        b = r"\[a_{11}+b_{22}+c_{33}=200\]"
+        lines = [r"\section{求值}",a,b,r"\subsection{求值}", "另一种情况。",
+                 a.replace("+y", "-y"),b,"重新整理。","重复一次。","因此成立。"]
+        self.assertFalse(list(ed.repeated_steps([(t,True) for t in lines],set(range(5,9)))))
+        lines[5],lines[7]=a,"两侧取负数，不等号反向。"
+        self.assertFalse(list(ed.repeated_steps([(t,True) for t in lines],set(range(5,9)))))
+        text = "复习：代入上式得到新的结果。\n"+a+"\n下次讨论的条件为正定。"
+        with patch.object(ed.summarize, "_chat", return_value='{"drop":[{"id":0,"reason":"重复"}]}'):
+            self.assertEqual(text, ed.shorten(text))
+
+    def test_editor_never_removes_physical_laws_or_mixed_prose(self):
+        lines = [
+            r"\section{规律}",
+            r"\tsmarkcopy{12:01}{先聊几句昨天的天气。}",
+            r"\tsmarkcopy{12:10}{这一效率只取决于两个热源的温度，与工作物质无关。}",
+            "背景场在介质中分布不均匀。",
+            "转动参考系属于非惯性系，后面会进一步展开。",
+            r"\tsmarkcopy{12:20}{课堂指出，若 \(a>0\)，不等号方向不变。}",
+            r"\begin{proof}", "先聊几句昨天的天气。", r"\end{proof}",
+            "（一）求最小值。",
+            "先聊几句昨天的天气。",
+        ]
+        drop = json.dumps({"drop":[{"id":i,"reason":"冗余"} for i in range(20)]})
+        with patch.object(ed.summarize,"_chat",return_value=drop):
+            out = ed.shorten("\n".join(lines))
+        self.assertNotIn("12:01",out)
+        self.assertIn(lines[2],out)
+        self.assertIn(lines[3],out)
+        self.assertIn("转动参考系属于非惯性系。",out)
+        self.assertIn(r"\tsmarkcopy{12:20}{若 \(a>0\)，不等号方向不变。}",out)
+        self.assertEqual(out.count("昨天的天气"),2)
+
+    def test_brief_trims_framing_without_billing_or_breaking_focus(self):
+        sentence = r"\tsmarkcopy{02:00}{课堂指出，当 \(a>0\) 时不等号方向不变。}"
+        tex = r"\begin{document}"+"\n"+sentence+"\n"+r"\end{document}"
+        with patch.object(ed,"_select_focus",return_value={sentence:"方向何时不变？"}), \
+             patch.object(ed.summarize,"_chat",side_effect=AssertionError):
+            out = ed.render(tex,"brief-blue")
+        self.assertIn("方向何时不变？",out)
+        self.assertIn(sentence.replace("课堂指出，",""),out)
+
+    def test_legacy_recap_keeps_text_and_time(self):
+        sentence = r"\tsmarkcopy{02:00}{本节结论为 $a>0$。}"
+        title = r"\paragraph{本节小结}"
+        tex = "\n".join([r"\begin{document}", title, sentence, r"\end{document}"])
+        with patch.object(ed, "_select_focus", return_value={}):
+            rendered = ed.render(tex,"brief-red")
+            self.assertIn(r"\par " + sentence, rendered)
+            self.assertNotIn("本节小结",rendered)
+            self.assertIn(title, ed.render("% jixue:dense\n"+tex,"brief-red"))
+
+    def test_repeated_legacy_recaps_in_dense_import(self):
+        block = "\\paragraph{本节小结}\n" + r"\tsmarkcopy{02:00}{本节结论为正。}" + "\n"
+        tex = "% jixue:dense\n\\begin{document}\n" + block * 2 + r"\end{document}"
+        with patch.object(ed, "_select_focus", return_value={}):
+            result = ed.render(tex, "brief-blue")
+        self.assertNotIn("本节小结", result)
+        self.assertEqual(2, result.count("本节结论为正。"))
+
+    def test_personal_contents_is_unique_and_kept_out_of_highlights(self):
+        body = "\\maketitle\n% \\tableofcontents\n\\section{规律}\n\\subsection{证明}\n正文。\n"
+        for item in (body, ed._with_contents(body)):
+            with patch.object(ed,"_select_focus", return_value={}):
+                for mode in ("full-blue","brief-blue"):
+                    tex = ed.render(r"\begin{document}"+item+r"\end{document}",mode)
+                    active = "\n".join(l for l in tex.splitlines() if not l.startswith("%"))
+                    self.assertEqual(active.count(r"\tableofcontents"),1)
+                    self.assertLess(active.rindex(r"\maketitle"),active.index(r"\tableofcontents"))
+                    self.assertLess(active.index(r"\tableofcontents"),active.index(r"\section{"))
+        self.assertEqual(ed._with_contents(r"\section*{无编号}"),r"\section*{无编号}")
 
     def test_invalid_response_is_not_applied(self):
         with patch.object(ed.summarize, "_chat", return_value='{"drop":[1]}'):
@@ -93,7 +208,7 @@ f(x)=1
             self.assertEqual(path.read_bytes(), pdf.read_bytes())
 
     def test_lecture_editions_combine_with_layout(self):
-        (self.root / "notes.tex").write_text(r"\begin{document}原文\end{document}", encoding="utf8")
+        (self.root / "notes.tex").write_text("% jixue:dense\n" + r"\begin{document}原文\end{document}", encoding="utf8")
         with patch.object(pdf_tools.vault, "list_lectures", return_value=[dict(id="abc", title="高代")]), \
              patch.object(pdf_tools.vault, "resolve_lecture_dir", return_value=self.root), \
              patch.object(pdf_tools, "STYLED_DIR", self.root / "out"), \
@@ -106,13 +221,48 @@ f(x)=1
                     ids.add(result["id"])
                     src = Path(result["tex_path"]).read_text(encoding="utf8")
                     self.assertIn(label, result["filename"])
-                    self.assertIn("精简正文" if edition.startswith("brief") else "原文", src)
-                    self.assertIn(ed.FONT_TEX[edition.split("-")[1]], src)
+                    self.assertIn("原文", src)
+                    self.assertNotIn("精简正文", src)
                     self.assertIn("right=68mm" if layout == "ipad" else "right=10mm", src)
-            self.assertEqual(len(ids), 12)
+            self.assertEqual(len(ids), 6)
             self.assertEqual(ed.last_edition("abc"), "")
             with self.assertRaises(ValueError):
                 pdf_tools.build_styled_pdf("abc", "print", edition="sheet-blue")
+
+    def test_only_brief_lectures_and_independent_cards(self):
+        self.assertEqual(set(ed.LECTURE_EDITIONS), {"brief-red", "brief-blue", "brief-yellow"})
+        self.assertEqual(set(ed.EDITIONS), set(ed.LECTURE_EDITIONS) |
+                         {"sheet-red", "sheet-blue", "sheet-yellow"})
+        for value in ("", None, "standard", "print", "ipad", "sheet-blue", "full-unknown", "full-blue-x"):
+            self.assertEqual(ed.normalize_edition(value), value)
+        with self.assertRaisesRegex(ValueError, "速查卡"):
+            ed.render("x", "sheet-blue")
+
+    def test_old_color_preferences_read_and_written_as_brief(self):
+        path = ed._preference("abc")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for color in ed.PALETTES:
+            legacy, current = "full-"+color, "brief-"+color
+            path.write_text(legacy, encoding="utf8")
+            self.assertEqual(ed.last_edition("abc"), current)
+            ed.remember_edition("abc", legacy)
+            self.assertEqual(path.read_text(encoding="utf8"), current)
+
+    def test_old_lecture_offline_keeps_proof_and_contents(self):
+        tex = r"""\begin{document}
+\maketitle
+\section{证明}
+先聊几句天气。
+\begin{proof}
+逐项代入，得 \(a=b\)。
+\end{proof}
+\end{document}"""
+        with patch.object(ed, "shorten", side_effect=ValueError):
+            rendered = ed.render(tex, "full-red")
+        self.assertNotIn("精简讲义·北大红", rendered)
+        self.assertNotIn("完整讲义", rendered)
+        self.assertIn(r"逐项代入，得 \(a=b\)。", rendered)
+        self.assertEqual(rendered.count(r"\tableofcontents"), 1)
 
     def test_lecture_preference_is_isolated(self):
         ed.remember_edition("abc", "brief-yellow")
@@ -178,6 +328,16 @@ f(x)=1
         self.assertNotIn("错误陈述", marked)
         self.assertEqual(marked.count(r"\jxStart"),1)
         self.assertNotIn(question, ed.highlight_key_points(body.replace(original,""),pts))
+
+    def test_focus_excludes_remote_unselectable_material(self):
+        with patch.object(ed.summarize,"_chat",return_value='{"points":[]}') as chat:
+            ed._cached_focus_questions(self.root/"ctx.json", {
+                1:r"\section{背景}", 2:"无关远段"*1600, 4:"前提甲", 8:"前提乙",
+                9:"核心内容",10:"下一步"}, {9:1})
+            material = chat.call_args.args[1][-1]["content"]
+            for value in ("背景","前提甲","前提乙","[9]★ 核心内容","下一步"):
+                self.assertIn(value,material)
+            self.assertNotIn("无关远段",material)
 
     def test_invalid_focus_and_network_failure_keep_text(self):
         body = "\\section{知识}\n" + "对任意实数，其平方都大于或等于零。\n"*100
@@ -290,11 +450,10 @@ f(x)=1
         tex = r"\begin{document}" + body + r"\end{document}"
         with patch.object(ed, "_select_focus", return_value={}), \
              patch.object(ed, "shorten", side_effect=lambda text: text):
-            for color, font in (("red", "STSong"), ("yellow", "KaiTi"), ("blue", "Microsoft YaHei")):
+            for color in ed.PALETTES:
                 for edition in ("full", "brief"):
                     pre, content = ed.render(tex, edition + "-" + color).split(r"\begin{document}")
-                    self.assertIn(r"\IfFontExistsTF{" + font + "}", pre)
-                    self.assertIn(ed.FONT_TEX[color], pre)
+                    self.assertNotIn(r"\setCJKmainfont", pre)
                     self.assertIn(body, content)
 
     def test_marker_is_yellow_only(self):

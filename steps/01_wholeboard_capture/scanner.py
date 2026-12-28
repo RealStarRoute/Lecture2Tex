@@ -71,6 +71,35 @@ class _GpuBatches:
         self.thread.join()
 
 
+def _sidebar_present(gray: np.ndarray) -> bool:
+    """扫描只需要分栏与否。边界或候选判断有歧义时使用校准的逐列判定。"""
+    w = gray.shape[1]
+    if w != 960 or gray.dtype != np.uint8:
+        return _is_sidebar_ppt_frame(gray)[0]
+    # 列均值沿用原 float32 值。用 float64 前缀和估算各候选，右侧最多 384 列，
+    # float32 逐项求和的最大均值误差 < 255 * 385 * 2**-24 / (1 - 385 * 2**-24)
+    # 即 0.006，左 5 列误差 < 0.0001。用 0.02 覆盖两侧误差和除法舍入。
+    col = gray.mean(axis=0).astype(np.float32)
+    prefix = np.empty(w + 1, np.float64)
+    prefix[0] = 0
+    np.cumsum(col, dtype=np.float64, out=prefix[1:])
+    x = np.arange(int(w * .60), int(w * .85))
+    left = (prefix[x] - prefix[x - 5]) / 5
+    right = (prefix[-1] - prefix[x]) / (w - x)
+    drop = left - right
+    best = drop.max()
+    margin = .02
+    if best < 70 - margin:
+        return False
+    # 原计算的最优位置必在此集合中。并列候选跨过亮度阈值时仍按原顺序选。
+    possible = right[drop >= best - 2 * margin]
+    if np.all(possible > 120 + margin):
+        return False
+    if best > 70 + margin and np.all(possible < 120 - margin):
+        return True
+    return _is_sidebar_ppt_frame(gray)[0]
+
+
 class Feat:
     """一帧的粗扫特征提取器（无状态，可多线程）。"""
 
@@ -122,7 +151,7 @@ class Feat:
         """明确属于 PPT 录屏帧（无真人遮挡黑板）时返回 True，用于跳过冗余人形检测。"""
         if self.ppt_layout == "pip" and float((g > 175).mean()) >= 0.40:
             return True
-        if self.ppt_layout == "sidebar" and _is_sidebar_ppt_frame(g)[0]:
+        if self.ppt_layout == "sidebar" and _sidebar_present(g):
             return True
         return False
 
@@ -160,7 +189,7 @@ class Feat:
         ]
 
     def _finalize(self, board: np.ndarray, ink: np.ndarray, blob: np.ndarray,
-                  g: np.ndarray, dark: np.ndarray, per_m: np.ndarray, grids=None) -> dict:
+                  g: np.ndarray, dark: np.ndarray, per_m: np.ndarray, grids=None, *, ppt=None) -> dict:
         blob = blob | per_m
         nb = ~board
         sy = np.abs(cv2.Sobel(g, cv2.CV_16S, 0, 1, ksize=3))
@@ -196,7 +225,9 @@ class Feat:
         # 墨迹 = 亮的细笔画（话筒等暗的固定物不算）
         # 画中画 PPT 混合课的 med/mad 按绿黑板标定，亮白 PPT 帧会被 ~board 全标成 blob；
         # PPT 录屏帧上不存在真人遮挡，因此暗色文字网格（dark）不能被 ~blob 抹零。
-        dark_eff = dark if self._is_ppt_frame(g) else (dark & ~blob)
+        if ppt is None:
+            ppt = self._is_ppt_frame(g)
+        dark_eff = dark if ppt else (dark & ~blob)
         gmean = [float(g[y0:y1, x0:x1].mean()) for x0, y0, x1, y1 in self.rois]
         return {"prof": prof, "ink": pool(ink & ~blob, 0), "dark": pool(dark_eff, 1),
                 "occ": pool(blob, 2), "nb": pool(nb, 3), "gmean": gmean, "gray": pool_mean(g)}
@@ -204,11 +235,12 @@ class Feat:
     def __call__(self, frame: np.ndarray) -> dict:
         small, board, ink, blob, g, dark = self.masks(frame)
         skip_ppt = os.environ.get("BOARDSCAN_SKIP_PPT_PERSON", "1") != "0"
-        if skip_ppt and self._is_ppt_frame(g):
+        ppt = self._is_ppt_frame(g)
+        if skip_ppt and ppt:
             per_m = np.zeros(small.shape[:2], bool)
         else:
             per_m = self.person(small)
-        return self._finalize(board, ink, blob, g, dark, per_m)
+        return self._finalize(board, ink, blob, g, dark, per_m, ppt=ppt)
 
     def process_batch(self, frames: list[np.ndarray], prev_state: dict) -> list[dict]:
         """批量提取特征 + 批量人形检测（自动跳过 PPT 帧与相邻静止帧的冗余 YOLO 推理）。"""
@@ -225,6 +257,7 @@ class Feat:
             static_thr = 1.5
 
         bases = [self.masks(fr) for fr in frames]
+        ppt = [self._is_ppt_frame(base[4]) for base in bases]
         n = len(bases)
         kinds: list[str] = ["zero"] * n
         need_idx: list[int] = []
@@ -233,7 +266,7 @@ class Feat:
             ref_g = prev_state.get("g")
             streak = int(prev_state.get("streak", 0))
             for i, (_small, _board, _ink, _blob, g, _dark) in enumerate(bases):
-                if skip_ppt and self._is_ppt_frame(g):
+                if skip_ppt and ppt[i]:
                     kinds[i] = "zero"
                     ref_g = None
                     streak = 0
@@ -256,11 +289,11 @@ class Feat:
         smalls = [bases[i][0] for i in need_idx]
         engine = self.accelerator
         pending = [engine.submit(fr) for fr in smalls] if engine is not None else []
-        return bases, kinds, smalls, pending
+        return bases, kinds, smalls, pending, ppt
 
     def finish_batch(self, batch, prev_state):
         """即使推理乱序完成，掩码复用和写入特征也必须保持原帧序。"""
-        bases, kinds, smalls, pending = batch
+        bases, kinds, smalls, pending, ppt = batch
         if pending:
             try:
                 det_masks = []
@@ -290,7 +323,7 @@ class Feat:
                 per_m = next(det_iter)
                 last_mask = per_m
             out.append(self._finalize(board, ink, blob, g, dark, per_m,
-                                      None if arena is None else arena[i]))
+                                      None if arena is None else arena[i], ppt=ppt[i]))
         prev_state["mask"] = last_mask
         return out
 

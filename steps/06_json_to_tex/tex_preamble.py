@@ -19,7 +19,17 @@ PREAMBLE = r"""\documentclass[11pt]{ctexart}
 \usepackage{adjustbox}
 \setlength{\emergencystretch}{3em}
 \sloppy
-\geometry{margin=2.5cm}
+\geometry{a4paper,left=17mm,right=17mm,top=18mm,bottom=18mm,headheight=15pt}
+\setlist{nosep}
+\setlength{\parskip}{1.5pt}
+\ctexset{section={beforeskip=9pt,afterskip=4pt},
+ subsection={beforeskip=7pt,afterskip=3pt},
+ subsubsection={beforeskip=5pt,afterskip=2pt}}
+\AtBeginDocument{%%
+  \setlength{\abovedisplayskip}{4pt plus 1pt}
+  \setlength{\belowdisplayskip}{4pt plus 1pt}
+  \setlength{\abovedisplayshortskip}{2pt}
+  \setlength{\belowdisplayshortskip}{3pt}}
 \usepackage{xcolor}
 %(ts_macros)s
 \usepackage{fancyhdr}
@@ -62,6 +72,11 @@ def render_preamble(
         "ts_macros": ts_macros,
     }
     inject: list[str] = []
+    if not author:
+        # The default article title reserves two blank lines for author/date.
+        inject.extend((r"\makeatletter",
+                       r"\renewcommand{\maketitle}{\noindent{\Large\bfseries\@title}\par\smallskip}",
+                       r"\makeatother"))
     if r"\begin{tikzpicture}" in (body or ""):
         inject.append(r"\usepackage{tikz}")
     for ln in extra_lines:

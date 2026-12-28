@@ -14,6 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "steps/06_json_to_tex"))
 sys.path.insert(0, str(ROOT / "steps/06_dsh_writer"))
 import figure_selection as FS  # noqa: E402
+from build_tex import _esc_text  # noqa: E402
 from tex_preamble import render_preamble  # noqa: E402
 
 C_GROUP_TASK = (
@@ -79,7 +80,7 @@ def prepare(lecture_dir: pathlib.Path, work_dir: pathlib.Path, group: str = "D")
 
     # 写入排版模板（复用生产 tex_preamble.render_preamble）
     preamble = render_preamble(
-        title=lecture_dir.name,
+        title=_esc_text(lecture_dir.name),
         author="",
         provenance="Lecture2Tex DSH Experiment",
         ts_macros="",

@@ -48,6 +48,9 @@ INITIAL_TASK = (
     "保留必要的数学推理、Python/SymPy 公式核实和原始板书查看。"
     "关于插图：必须先查看 workspace/candidate_figures.json，并用 read_image 查看候选图片的真实视觉内容"
     "（候选图 >= 5 张时先看 workspace/thumbnails/ 中的缩略图集，不确定时再看原图），"
+    "由图确定角度、空间位置、受力方向、装置连接、函数趋势的题目保留完整题图；排除装饰、重复、截断图和孤立公式。"
+    "删旁白、课外扩展、复述和单独过渡句。短式随文，连续计算串成等式链，仅重点和长式居中。"
+    "题干只写一次，保留全部小问、知识点、条件、每步推导依据、不同解法和验算。"
     "将全部候选图的取舍决策写入 workspace/selected_figures.json，正文中仅用 %%FIGk%% 占位符插入选中图片，"
     "严禁自行编写 \\includegraphics、\\begin{figure} 或 \\begin{minipage}；"
     "workspace/reference_crops.json 仅供 read_image 核对板书与公式，严禁作为插图嵌入，但不得丢弃其中的重要数学内容。"
@@ -241,7 +244,7 @@ def prepare_dsh_workspace(
     build_evidence_packets(src_out, ws_out)
     # 始终更新模板与 AGENTS.md（含联动阅读时间戳宏 TS_MACROS）
     preamble = render_preamble(
-        title=lecture_dir.name,
+        title=J2T._esc_text(lecture_dir.name),
         author="",
         provenance="Lecture2Tex DSH Agent",
         ts_macros=J2T.TS_MACROS,
@@ -316,6 +319,120 @@ def _load_speech_rows(lecture_dir: pathlib.Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _recover_stalled_tail(marked, raw, speech, clock, mode):
+    """Retry a collapsed final chapter only with two independent slide times.
+
+    Re-align the unmodified prose after each slide within its own audio window.
+    Accept only timestamp changes and only when the next section actually stalls.
+    """
+    if mode != "copy":
+        return marked
+    def seconds(label):
+        total = 0
+        for value in label.split(":"):
+            total = 60*total + int(value)
+        return total
+
+    clock_re = r"(?:\d+:)?[0-5]?\d:[0-5]\d"
+    stamp = re.compile(r"\\tsmarkcopy\{("+clock_re+r")\}")
+    slide = re.compile(r"\\tstamp\{("+clock_re+r")\}\{图 · \1 · figure:fig\\?_\d+\}")
+    section = re.compile(r"(?m)^\\section\*?\{")
+    # Do not infer time from a single illustration or from a repeated panel.
+    def boundaries(text):
+        last = list(section.finditer(text))
+        if not last:
+            return []
+        found = []
+        for match in slide.finditer(text, last[-1].start()):
+            t = seconds(match[1])
+            if found and found[-1][0] == t:
+                found.pop()
+            found.append((t, match.end()))
+        out = []
+        for i,(t, start) in enumerate(found):
+            end = found[i+1][1] if i+1<len(found) else len(text)
+            heading = re.search(r"(?m)^\\subsection\*?\{", text[start:end])
+            if heading:
+                out.append((t, start+heading.start()))
+        return out
+
+    bounds = boundaries(marked)
+    if len(bounds)<2 or any(b[0]-a[0]<90 for a,b in zip(bounds,bounds[1:])):
+        return marked
+    if not speech or not 20 <= speech[-1]["start"]-bounds[-1][0] <= 600:
+        return marked
+    previous = [seconds(x) for x in stamp.findall(marked[:bounds[0][1]])]
+    if len(previous)<10 or previous[-1]-previous[-10]>10:
+        return marked
+    original = boundaries(raw)
+    if [t for t,_ in original] != [t for t,_ in bounds]:
+        return marked
+    revised = [marked[:bounds[0][1]]]
+    for i,(t,start) in enumerate(bounds):
+        stop = bounds[i+1][1] if i+1<len(bounds) else len(marked)
+        upper = bounds[i+1][0] if i+1<len(bounds) else speech[-1]["start"]+1
+        segment = marked[start:stop]
+        times = [seconds(x) for x in stamp.findall(segment)]
+        if len(times)<3 or times[-1] > t-90:
+            return marked
+        window = [s for s in speech if t <= s["start"] < upper]
+        if len(window)<3 or window[0]["start"]-t>30:
+            return marked
+        chunk = raw[original[i][1]:original[i+1][1] if i+1<len(original) else None]
+        fresh = J2T.add_sentence_marks(chunk, {"label":"dsh","speech":window}, clock=clock,mode=mode)
+        if stamp.sub("",fresh) != stamp.sub("",segment):
+            return marked
+        revised.append(fresh)
+    # A worked example before the first slide may be stuck as well. Its
+    # question isn't spoken prose for the aligner. Locate it only when two
+    # distinct count+classifier pairs recur in a unique short window.
+    def example_start(body, end):
+        headings = list(re.finditer(r"(?m)^\\subsection\*?\{",body[:end]))
+        if not headings:
+            return None
+        start = headings[-1].start()
+        intro = body[start:end]
+        problem = re.search(r"\\begin\{example\}(.{1,900}?)\\end\{example\}",intro,re.S)
+        if not problem:
+            return None
+        pairs = re.findall(r"\\\(([2-9])\\\)\s*([排张个行列次枚组颗根页种台份])",problem[1])
+        if len(set(pairs))<2:
+            return None
+        table = str.maketrans("二三四五六七八九两","234567892")
+        cues = {d+u for d,u in pairs}
+        matches = []
+        for j,row in enumerate(speech):
+            if not previous[-1]+20 <= row["start"] < bounds[0][0]-30:
+                continue
+            def used(s):
+                return set(re.findall(r"(?<![0-9十百千万点.])[2-9][排张个行列次枚组颗根页种台份]",s.translate(table))) & cues
+            found = used(row["text"])
+            if not found:
+                continue
+            for other in speech[j+1:j+4]:
+                if other["start"]-row["start"]<=20:
+                    found.update(used(other["text"]))
+            if len(found)>=2:
+                matches.append(row["start"])
+        if not matches or matches[-1]-matches[0]>20:
+            return None
+        return start,matches[0]
+
+    raw_example = example_start(raw,original[0][1])
+    marked_example = example_start(marked,bounds[0][1])
+    if raw_example and marked_example and raw_example[1]==marked_example[1]:
+        pos,lo = marked_example
+        prefix = marked[pos:bounds[0][1]]
+        times = [seconds(x) for x in stamp.findall(prefix)]
+        if times and max(times)-min(times)<=10:
+            window = [s for s in speech if lo<=s["start"]<bounds[0][0]]
+            piece = raw[raw_example[0]:original[0][1]]
+            fresh = J2T.add_sentence_marks(piece, {"label":"dsh","speech":window}, clock=clock,mode=mode)
+            if stamp.sub("",fresh)==stamp.sub("",prefix):
+                revised[0] = marked[:pos]+fresh
+    return "".join(revised)
+
+
 def inject_linked_timestamps(tex: str, lecture_dir: pathlib.Path, *, mark_mode: str = "copy") -> tuple[str, int]:
     """为 DSH 生成的完整 TeX 注入联动阅读时间戳宏（TS_MACROS）与句级 \\tsmarkcopy/\\tsmark。"""
     if not tex:
@@ -364,6 +481,7 @@ def inject_linked_timestamps(tex: str, lecture_dir: pathlib.Path, *, mark_mode: 
         clock=_fmt_clock,
         mode=mark_mode,
     )
+    marked_teaching = _recover_stalled_tail(marked_teaching, teaching_body, speech_rows, _fmt_clock, mark_mode)
     marked_body = front_matter + marked_teaching
     injected = len(re.findall(r"\\tsmark(?:copy)?\{", marked_body))
     return preamble + m_beg.group(0) + marked_body + tail, injected
@@ -393,6 +511,93 @@ def _ensure_tikz_package(tex: str) -> tuple[str, bool]:
     return preamble.rstrip() + "\n\\usepackage{tikz}\n" + tex[m_beg.start():], True
 
 
+_BRIEF_WORDS = (
+    ("由此可以得到", "由此得"), ("由上面的推导可知", "故"),
+    ("根据上述分析可知", "故"), ("由此可以看出", "可见"),
+    ("将其代入上式可以得到", "代回上式得"), ("把两点坐标分别代入轨迹方程", "两点代入轨迹方程"),
+    ("在这种情况下", "此时"), ("在此条件下", "此时"),
+    ("分别代入上述公式", "分别代入"), ("写成如下形式", "写为"),
+    ("可以表示为", "可写为"), ("可以写成", "可写为"),
+    ("对时间求导得两个方向的速度分量", "对时间求导"),
+    ("的物理意义是", "的含义是"), ("把各时间元内的路程元叠加，得到", "积分得"),
+    ("计算，代入上下限得", "代入上下限得"), ("这就是所求的积分形式。", ""),
+    ("这就是我们所要证明的结论。", ""), ("这也是本题所要求的结果。", ""),
+    ("将上面两式联立起来", "联立两式"), ("将以上各式代入并整理", "代入整理"),
+    ("在前面已经得到", "前已得"), ("两种方法最终都归结为同一个积分。", "两法积分相同。"),
+)
+
+
+def _tight_prose(line):
+    # Leave quotations, formula contents and labels byte-identical.
+    if any(c in line for c in "？?“”「」%$") or re.search(
+            r"\\(?:begin|end|item|(?:sub)*section|paragraph|label|text|verb|newcommand|def)\b",line):
+        return line
+    parts = re.split(r"(\\\(.*?\\\)|\\\[.*?\\\])", line)
+    for i in range(0,len(parts),2):
+        if any(c in parts[i] for c in "\\{}"):
+            continue
+        for old,new in _BRIEF_WORDS:
+            parts[i] = parts[i].replace(old,new)
+    return "".join(parts)
+
+
+def concise_lecture(tex: str) -> str:
+    """Only shorten presentation cues, before generating reading anchors."""
+    head, sep, body = tex.partition(r"\begin{document}")
+    if not sep:
+        return tex
+    # Do not rewrite examples, proofs, quoted speech, comments or formula lines.
+    depth = 0
+    lines = body.splitlines(keepends=True)
+    cue = re.compile(r"^([ \t]*)(?:在这里需要特别指出的是，|值得注意的是，|需要强调的是，|我们可以看到，|从上面的推导可以看出，|也就是说，|课堂上老师指出，|在这里我们可以看到，)+(?=[一-鿿])")
+    # Whole, bounded sentences only. Never remove an explanation attached to a cue.
+    aside = re.compile(
+        r"(?:^|(?<=。))(?:"
+        r"(?:这一|这个|该)(?:知识点|部分)(?:目前|暂时)?不要求(?:大家)?掌握"
+        r"(?:，只需(?:要)?(?:了解|知道)(?:存在|有)?这样(?:一种|的)?(?:直观)?(?:理解方式|看法|理解))?"
+        r"|(?:这[一里]|以上|下面)(?:点|部分|内容)?(?:我们)?(?:就)?不再(?:重复|赘述|展开)(?:了|讨论|介绍)?"
+        r"|(?:好[了的]，)?(?:接下来|下面)(?:就)?(?:让)?我们(?:再)?(?:来看|看一下|进入)(?:下一个问题|下一部分|下一道题)"
+        r")。")
+    for i, line in enumerate(lines):
+        visible = re.split(r"(?<!\\)%", line)[0]
+        if not depth and not any(c in line for c in "？?“”「」"):
+            if visible == line:
+                lines[i] = _tight_prose(cue.sub(r"\1", aside.sub("", line)))
+        depth = max(0, depth + len(re.findall(r"\\(?:begin\{|\[|\()", visible))
+                    - len(re.findall(r"\\(?:end\{|\]|\))", visible)))
+    body = "".join(lines)
+    active = re.sub(r"(?m)(?<!\\)%.*", "", body)
+    sections = len(re.findall(r"\\section\s*\{", active))
+    subs = len(re.findall(r"\\subsection\s*\{", active))
+    if (sections or subs) and r"\tableofcontents" not in active:
+        level = 2 if sections < 2 or sections + subs <= 14 else 1
+        toc = (r"\begingroup\setcounter{tocdepth}{" + str(level)
+               + r"}\small\tableofcontents\endgroup\medskip" + "\n")
+        title = re.search(r"(?m)^[ \t]*\\maketitle\b", body)
+        pos = title.end() if title else 0
+        body = body[:pos] + "\n" + toc + body[pos:]
+    if "% jixue:dense" not in head:
+        head += "\n% jixue:dense\n"
+    return head + sep + body
+
+
+def separate_heading_prose(tex: str, *, fragment=False) -> str:
+    """将行内标题和紧随的正文分成两个可定位的源行，不在 TeX 中另起一段。"""
+    pre, start, rest = tex.partition(r"\begin{document}")
+    if fragment and not start:
+        pre, rest = "", tex
+    if (not fragment and not start) or re.search(r"\\begin\{(?:verbatim\*?|Verbatim|lstlisting|minted)\}",rest):
+        return tex
+    body, stop, tail = rest.partition(r"\end{document}")
+    # 只认首行可完整解析的标题。保留 \label 的绑定、原本独占一行的标题和注释。
+    heading = re.compile(
+        r"(?m)^([ \t]*\\(?:paragraph|(?:sub){0,2}section)\*?[ \t]*"
+        r"\{(?:[^{}%\r\n\\]|\\[^\r\n]|\{[^{}%\r\n]*\})+\}"
+        r"(?:[ \t]*\\label\{[A-Za-z0-9:_.-]+\})?)[ \t]*"
+        r"(?=(?:[一-鿿A-Za-z0-9]|\\(?:tsmarkcopy|tsmark|textbf|emph)\{)[^\r\n]{5,})")
+    return pre + start + heading.sub(r"\1\n", body) + stop + tail
+
+
 def finalize_dsh_tex(
     raw_tex: str,
     lecture_dir: pathlib.Path,
@@ -405,7 +610,7 @@ def finalize_dsh_tex(
     顺序：路径重写 → table_safety → figure_selection/figure_render(append_unused=False) + figure_numbering
          → tikz 宏包补齐 → 联动阅读时间戳注入。
     """
-    tex = rewrite_tex_for_lecture_dir(raw_tex)
+    tex = concise_lecture(rewrite_tex_for_lecture_dir(raw_tex))
     tex = repair_tabular_columns(tex)
 
     candidates, _ = FS.collect_candidate_figures(lecture_dir)
@@ -414,6 +619,7 @@ def finalize_dsh_tex(
 
     tex, tikz_injected = _ensure_tikz_package(tex)
     tex, ts_count = inject_linked_timestamps(tex, lecture_dir, mark_mode=mark_mode)
+    tex = separate_heading_prose(tex)
 
     report = {
         "figure_report": fig_report,

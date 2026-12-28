@@ -24,7 +24,7 @@ STAGE_LABEL = {
 # 断点续传判断依赖的中间产物
 _F = ["audio.wav", "transcript.json", "transcript.srt", "transcript.txt",
       "summary.md", "summary.tex", "summary.pdf"]
-#: mode=notes（完整讲义）任务额外的产物：名字 → work/ 下的相对路径
+#: mode=notes（高密度讲义）任务额外的产物：名字 → work/ 下的相对路径
 NOTES_FILES = pipeline.RESULT_FILES
 
 
@@ -51,7 +51,7 @@ class Job:
         self.started = 0.0
         self.finished = 0.0
         self.thread: threading.Thread | None = None
-        self.pipeline_step = ""         # 完整讲义任务：当前在主流水线的第几步
+        self.pipeline_step = ""         # 高密度讲义任务：当前在主流水线的第几步
 
     def to_dict(self, brief=False):
         d = {
@@ -313,7 +313,7 @@ class JobManager:
 
             transcript = None
             if notes_mode:
-                # 0) 完整讲义：跑主流水线（采集→ASR→OCR→提图→互证→写稿→PDF）
+                # 0) 高密度讲义：跑主流水线（采集→ASR→OCR→提图→互证→写稿→PDF）
                 set_stage("pipeline", 0.0)
                 j.pipeline_step = ""
 

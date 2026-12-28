@@ -13,7 +13,7 @@
 
 ## 功能
 
-「仅语音讲义 PDF」通过主流水线按 0 块板处理，跳过画面采集、板级 OCR 和提图，使用语音转写分节生成讲义 PDF、TeX、转写全文和 SRT。要处理板书和课件时选择「完整讲义 PDF」。
+「仅语音讲义 PDF」通过主流水线按 0 块板处理，跳过画面采集、板级 OCR 和提图，使用语音转写分节生成讲义 PDF、TeX、转写全文和 SRT。要处理板书和课件时选择「讲义 PDF」。
 
 - 🎬 支持常见音视频格式（mp4 / mkv / ts / flv / mp3 …），自动用 ffmpeg 抽取 16kHz 单声道音频
 - 🎧 本地 ASR：Qwen3-ASR 1.7B + ForcedAligner（独立 ASR 环境）
@@ -33,7 +33,7 @@ cd client
 ```
 
 - 队列数据库默认 `~/lecture2tex-webui/queue.sqlite3`（放 Linux 文件系统，避免 drvfs 上的 WAL 锁问题），可用 `WEBUI_QUEUE_DB` 覆盖。
-- `mode=notes`（完整讲义）和 `mode=summary`（转写/总结）都走同一队列；Worker 直接复用现有 `_exec_notes` / `_exec_summary`。
+- `mode=notes`（高密度讲义）和 `mode=summary`（转写/总结）都走同一队列；Worker 直接复用现有 `_exec_notes` / `_exec_summary`。
 - 任务事件用数据库自增 ID 游标，刷新页面后用 `/api/jobs/{id}?after=...` 续读；任务详情包含 `stages`。
 - 支持原始字节分块续传：`POST /api/upload/chunk`，请求头 `X-Upload-Id / X-Upload-Name / X-Upload-Offset / X-Upload-Total`；offset 不匹配返回 409 和当前 `offset`。前端对大于 8 MB 的文件自动走分块上传，失败按原 offset 重试 3 次。
 - Worker 在每次进入下一步时写 `work/.pipeline_manifest.json`（已完成步骤 + 视频指纹 + backend/mode + 关键产物 SHA-256）；任一哈希不符则整条重跑。重试时按清单选择 SKIP：例如采集后失败从 ASR 续跑、OCR 后失败从提图续跑、TeX 后失败只编译。视频或 backend/mode 改变时清单失效，整条重跑。
@@ -96,7 +96,7 @@ cd client
 
 VidSum 作为 `client/` 并入讲义项目（`git subtree`，保留原提交历史），多了这些：
 
-- **任务类型「完整讲义 PDF」**：在网页里选视频，后台跑仓库根目录的 `run.sh`
+- **任务类型「讲义 PDF」**：在网页里选视频，后台跑仓库根目录的 `run.sh`
   （① 整板采集 → ② ASR → ③ OCR → ④ 手绘图 → ⑤ 互证 → ⑥ 写稿 → ⑦ PDF），
   任务详情显示当前在第几步，完成后可下载 `notes.pdf` / `notes.tex`。
   - 产物在 `outputs/<任务id>/work/`（视频以软链放进去，不复制）；流水线各步日志在 `work/logs/`。
@@ -188,7 +188,7 @@ python server.py --host 0.0.0.0 --port 8399 # WSL2 本机预览；不需要局�
 
 用量看板直接统计通过「设置」（`client/config.json`）或流水线 `steps/03_ocr/api_config.json` 发起的全部云端 API 直连调用（不再需要中转 Key 与积分系统）。
 
-- **覆盖范围**：完整讲义流水线（③ 板级 OCR、④ 手绘图提取与精修、⑤ 互证融合、⑥ JSON→TeX 写稿，含命令行 `./run.sh`）以及网页端所有直连功能（纯语音总结、有问必答、刷题出题、AI 考点提取、考前速览、连接测试）。本地离线 `llama-server` 调用不计入费用。
+- **覆盖范围**：高密度讲义流水线（③ 板级 OCR、④ 手绘图提取与精修、⑤ 互证融合、⑥ JSON→TeX 写稿，含命令行 `./run.sh`）以及网页端所有直连功能（纯语音总结、有问必答、刷题出题、AI 考点提取、考前速览、连接测试）。本地离线 `llama-server` 调用不计入费用。
 - **计费优先级**：
   1. 响应 `usage` 自带 `cost_cny` / `cost` / `total_cost` 时优先采用；
   2. 设置页填写了自定义输入/输出单价（`llm.price_prompt` / `llm.price_completion`，元 / 百万 token）且匹配当前设置模型时优先覆盖内置价目表；
@@ -270,7 +270,7 @@ client/
 │   ├── transcribe.py   FFmpeg 抽音频 + Qwen3-ASR 转写
 │   ├── summarize.py    GLM 调用 + 分块 map-reduce 总结
 │   ├── jobs.py         任务线程、进度事件、断点续传
-│   ├── pipeline.py     完整讲义流水线（7 步）
+│   ├── pipeline.py     高密度讲义流水线（7 步）
 │   ├── readonly.py     课程/考点/资料库/搜索/健康度
 │   ├── knowledge.py    知识库、术语、公式、真题、图谱、导图、对比、时间线、大纲
 │   ├── generate.py     7 类资料生成、多格式导出、版本对比

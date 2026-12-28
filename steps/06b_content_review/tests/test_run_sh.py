@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 STEP06B = ROOT / "steps" / "06b_content_review"
-PY = sys.executable
+PY = Path(sys.executable).as_posix()
 if str(STEP06B) not in sys.path:
     sys.path.insert(0, str(STEP06B))
 import content_review as CR          # noqa: E402  （版本常量以本版为准）
@@ -217,6 +217,17 @@ class MockWriter(BaseHTTPRequestHandler):
 
 
 def bash_bin() -> str:
+    if os.name == "nt":
+        # Windows 的系统 bash.exe 会启动 WSL，无法使用原生 Python 和盘符。
+        git = shutil.which("git.exe")
+        roots = [Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git"]
+        if git:
+            roots.insert(0, Path(git).parents[1])
+        for root in roots:
+            shell = root / "bin/bash.exe"
+            if shell.is_file():
+                return str(shell)
+        raise unittest.SkipTest("需要 Git for Windows 自带的 Bash")
     b = shutil.which("bash")
     if not b:
         raise unittest.SkipTest("no bash")
@@ -291,7 +302,7 @@ class RunShBase(unittest.TestCase):
     def run_sh(self, *args, env=None, skip="1,2,3,4,5"):
         e = env or self.env()
         e.setdefault("SKIP", skip)
-        return _run([bash_bin(), str(ROOT / "run.sh"), str(self.work),
+        return _run([bash_bin(), (ROOT / "run.sh").as_posix(), self.work.as_posix(),
                      "synthetic.mp4", *args], cwd=ROOT, env=e)
 
     def report(self) -> dict:
@@ -310,7 +321,7 @@ class RunShBase(unittest.TestCase):
 
 class BashSyntaxTest(unittest.TestCase):
     def test_run_sh_syntax(self):
-        res = _run([bash_bin(), "-n", str(ROOT / "run.sh")])
+        res = _run([bash_bin(), "-n", (ROOT / "run.sh").as_posix()])
         self.assertEqual(res.returncode, 0, res.stderr)
 
 

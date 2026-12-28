@@ -1,4 +1,6 @@
 """投影幕与黑板同屏时，独立跟踪深色板面。仅用清晰可见的空白建立基线。"""
+from concurrent.futures import Future
+
 import cv2
 import numpy as np
 
@@ -214,6 +216,9 @@ def extra_pages(sc, cal, read, pages, read_many=None):
         row["keep"] = True
         if motion:
             row["inset_motion"] = [m for m in motion if row["t_start"]-30 <= m[1] <= t]
+        # 同屏几何和书写增量不依赖初版页。仅在首次配对时等到去重及幕布过滤结束。
+        if isinstance(pages, Future):
+            pages = pages.result()
         slide = next((p for p in pages if p.get("mode")=="ppt" and any(
             a<=t<=b for a,b in (p.get("time_spans") or [[p["t_start"],p["t_done"]]]))), None)
         if not slide:

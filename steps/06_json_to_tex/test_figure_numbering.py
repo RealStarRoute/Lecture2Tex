@@ -8,6 +8,39 @@ import figure_numbering as fn
 
 
 class FigureNumberingTest(unittest.TestCase):
+    def test_local_plot_keeps_exercise_id(self):
+        src = r"""\begin{problem}
+分布曲线如习题 7-3 图所示。
+\end{problem}
+
+\begin{center}
+\includegraphics{pictures/x.png}
+{\small\textbf{图 1}\quad 分布曲线}\label{fig:1}
+\end{center}"""
+        out = fn.renumber_and_sync_figures(src)
+        self.assertIn("如本讲图 1 所示（习题 7-3）",out)
+        self.assertEqual(fn.renumber_and_sync_figures(out),out)
+        for text in [src.replace("分布曲线如", "相图如"),src.replace("\n\n", "\n新内容\n")]:
+            self.assertEqual(fn.renumber_and_sync_figures(text), text)
+
+    def test_generated_figure_in_redundant_float(self):
+        src = r"""\begin{figure}[htbp]
+\centering
+\begin{center}
+\includegraphics[width=.55\linewidth]{pictures/f.png}
+\\[2pt]{\small\textbf{图 1}\quad $PPT$：速率分布图 \tstamp{25:40}{图 · 25:40}\allowbreak}\label{fig:1}
+\end{center}
+\caption{速率分布}
+\end{figure}"""
+        out = fn.renumber_and_sync_figures(src)
+        self.assertNotIn(r"\begin{figure}", out)
+        self.assertEqual(out.count("\n"), src.count("\n"))
+        self.assertEqual(out.count(r"\label{fig:1}"), 1)
+        self.assertIn(r"\tstamp{25:40}", out)
+        self.assertEqual(out, fn.renumber_and_sync_figures(out))
+        other = src.replace("{速率分布}", "{温度不同时的实验测量}")
+        self.assertEqual(fn.renumber_and_sync_figures(other), other)
+
     def test_renumber_out_of_order_and_sync_adjacent_refs(self):
         src = "\n".join([
             r"\section{弹簧系统}",

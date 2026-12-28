@@ -555,6 +555,7 @@ function chooseRecording(choices, path){
 async function createJobForPath(p, course, offpeak=false){
   const audio=$('mode').value==='audio';
   const payload={path:p,offpeak_batch:offpeak,mode:'notes',backend:$('backend').value,
+                         edition:audio?undefined:$('lecturePalette')?.querySelector('select')?.value,
                          input_source:audio?'audio':undefined,
                          course:course||selectedCourseName(),
                          summarize:!audio&&$('alsoSum').checked,
@@ -706,6 +707,14 @@ async function startJob(){
 }
 function syncMode(){
   const notes=$('mode').value==='notes';
+  const palette=$('lecturePalette');
+  if(palette && window.JixueEditions){
+    palette.hidden=!notes;
+    if(!palette.firstChild){
+      palette.innerHTML=window.JixueEditions.picker(window.JixueEditions.preferred('workspace'));
+      palette.onchange=e=>window.JixueEditions.remember('workspace',e.target.value);
+    }
+  }
   $('sumBox').style.display=notes?'block':'none';
   $('summaryInputHint').hidden=notes;
   const summarize=notes&&$('alsoSum').checked;
@@ -952,7 +961,7 @@ function applyJobDetail(j, jobId){
     }else if(refreshReview&&curRes==='content_review.md'){
       ensureRes('content_review.md');     // 报告被重写：按新键重取，旧正文不留在屏上
     }
-    let dmetaPrefix=isAudioNotes?'仅语音讲义':(isNotes?'完整讲义':'仅语音');
+    let dmetaPrefix=isAudioNotes?'仅语音讲义':(isNotes?'讲义':'仅语音');
     if(j.started) dmetaPrefix+=' · 开始 '+fmtTime(j.started);
     let dur=null;
     if((j.status==='running'||j.status==='queued')&&j.started){

@@ -65,6 +65,32 @@ v=\sqrt{A-x^2}
         other = src.replace("g(x).", "h(x).")
         self.assertEqual(check(other), other)
 
+    def test_one_line_proportion_preserves_distinct_tex_tokens(self):
+        from efficient_writer import reconcile_scaled_equations as check
+        src=r"""\[
+f(x)\propto 2\pi x e^{-x}=C\cdot2\pi x e^{-x}.
+\]"""
+        fixed=check(src)
+        self.assertIn(r",\qquad f(x)=C\cdot",fixed)
+        for other in (fixed,"错误写法\n"+src,src.replace("cdot2","cdot3"),
+                      src.replace(r"cdot2\pi x",r"cdot2\pix")):
+            self.assertEqual(check(other),other)
+
+    def test_log_leading_order_exercise_retains_question(self):
+        from efficient_writer import qualify_statistical_limits as check
+        src=r"""斯特林公式
+\begin{exercise}
+硬币的 \(W=\frac{N!}{N_1!(N-N_1)!}\)，当 \(N_1=N/2\) 时，
+求证 \(W_{\max}\approx e^{N\ln 2}\)。
+\end{exercise}"""
+        out=check(src)
+        self.assertTrue(out.startswith(src))
+        self.assertIn("对数主项",out)
+        self.assertIn(r"\sqrt{2/(\pi N)}",out)
+        for other in (out,src.replace("求证","判断是否正确"),src.replace("N/2","N/3"),
+                      src.replace("N!","M!"),src.replace("硬币","分子")):
+            self.assertEqual(check(other),other)
+
     def test_chain_rule_with_fixed_scale(self):
         from efficient_writer import reconcile_scaled_equations as check
         src = r"""y=\frac{U}{M\alpha},
@@ -133,6 +159,26 @@ N=10^{12}，\overline{|\delta|}=10^{-5}
             self.assertIn(r"微观态总数为 \(15\)",fixed)
             self.assertIn("(2,1,1)",fixed)
             self.assertEqual(restore_particle_counts(fixed,root),fixed)
+
+    def test_partial_particle_list_needs_the_complete_matching_slide(self):
+        import json, tempfile
+        from efficient_writer import restore_particle_counts
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            cache=root/"board_ocr_pass1"
+            cache.mkdir()
+            src=r"三个可分辨粒子分布在 \(4E\) 上的例子给出各分配对应的微观态数\[3,\quad 6,\quad 3.\]"
+            def slide(weights):
+                (cache/"a.board_ocr.json").write_text(json.dumps(
+                    {"regions":[{"text":"3个可分辨粒子分布在4E\n"+weights}]}),"utf8")
+            slide("(3) (6) (3)")
+            self.assertEqual(restore_particle_counts(src,root),src)
+            slide("(3) (6) (3) (3)")
+            out=restore_particle_counts(src,root)
+            self.assertIn(r"\binom{6}{2}=15",out)
+            self.assertIn(r"3,\;6,\;3,\;3",out)
+            for other in (out,"十"+src,src.replace("quad 6","quad 5"),"错误："+src,src+"另有一项"):
+                self.assertEqual(restore_particle_counts(other,root),other)
 
     def test_entropy_direction(self):
         from efficient_writer import reconcile_entropy_slopes as fix

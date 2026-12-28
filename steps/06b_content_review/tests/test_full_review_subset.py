@@ -27,6 +27,9 @@ class FullReviewSubset(unittest.TestCase):
         errors = [_err(6, quote="a=3", section="数列"), _err(43, quote="b=5", section="几何")]
         edits = [dict(start=n, end=n, quote=src.splitlines()[n-1], errors=[i], replacement=s)
                  for i,(n,s) in enumerate(((6,"分步求和。\n代入。\n算得 a=4。"),(43,"取半径。\n算得 b=6。")))]
+        if mode=="already_independent":
+            edits[0]["replacement"]="a=4."
+            edits[1]["replacement"]="算得 b=6。"
         if mode == "group":
             for edit in edits:
                 edit["tx_group"] = "pair"
@@ -61,15 +64,22 @@ class FullReviewSubset(unittest.TestCase):
             findings = []
             for row in payload["lines"]:
                 quote = next((s for s in ("q=1=2","p=2=3") if s in row["text"]), None)
+                if mode.startswith("introduced"):
+                    quote = "a=4" if "a=4" in row["text"] else None
+                    if mode=="introduced_mixed" and "p=2=3" in row["text"]:
+                        quote = "p=2=3"
+                    if mode=="introduced_fresh" and second and "b=6" in row["text"]:
+                        quote = "b=6"
                 if mode=="silent" and second:
                     quote = None
                 if mode=="new" and second and "b=6" in row["text"]:
                     quote = row["text"]
                 if quote:
                     findings.append(dict(tex_line=row["line"],quote=quote,category="formula_error",
-                          reason="数值矛盾", check="L46 与本行协同，1≠2" if mode=="linked" else "1≠2",rule="calculation"))
+                          reason="数值矛盾", check="L46 与本行协同，1≠2" if mode in ("linked","introduced_link") else "1≠2",rule="calculation"))
             return dict(status="ok",consensus=findings,pending=[],failures=[],
-                        score=dict(value=7,per_run=[7,7],n_valid=1 if mode==("single2" if second else "single") else 2,n_failed=0))
+                        score=dict(value=7,per_run=[7,7],n_valid=1 if mode==("single2" if second else "single")
+                                   or (second and mode=="introduced_single") else 2,n_failed=0))
         args = cr._parser().parse_args([str(wd.path)])
         write = cr._write_report
         with patch.object(cr,"_make_complete",return_value=(object(),"")),\
@@ -103,6 +113,40 @@ class FullReviewSubset(unittest.TestCase):
             self.assertEqual(old["candidate_tex_line"],10)
             self.assertEqual(old["candidate_sha256"],doc["candidate_reviews"][0]["sha256"])
             self.assertNotIn("block",old)
+
+    def test_rejected_new_sentence_stays_in_candidate_only(self):
+        for mode in ("introduced","introduced_mixed"):
+            with self.subTest(mode=mode), _Workdir(_notes(self.body)) as wd:
+                doc,checks = self.simulate(wd,mode)
+                self.assertEqual(checks,[(6,8),(45,46),(43,44)])
+                self.assertEqual(wd.notes.read_text("utf-8"),_notes(self.body).replace("算得 b=5。","取半径。\n算得 b=6。"))
+                self.assertEqual(doc["compile_status"],"blocked")
+                self.assertEqual([x["tex_line"] for x in doc["confirmed_errors"]],
+                                 [6,8] if mode=="introduced_mixed" else [6])
+                self.assertEqual(doc["candidate_reviews"][0]["findings"][0]["quote"],"a=4")
+                self.assertFalse(any(x["quote"]=="a=4" for x in doc["pending"]))
+
+    def test_no_second_full_pass_if_both_fixes_are_independent(self):
+        body = (r"\section{数列}" + "\n即得\n\\[\na=3.\n\\]\n"
+                + r"\section{矩阵}" + "\n" + "继续讨论矩阵。\n"*16
+                + "另有 p=2=3。\n" + "继续讨论矩阵。\n"*15
+                + r"\section{几何}" + "\n另设一圆。\n算得 b=5。\n")
+        with _Workdir(_notes(body)) as wd:
+            doc,checks = self.simulate(wd,"already_independent")
+            self.assertEqual(checks,[(6,6),(43,43)])
+            self.assertTrue(doc["patch"]["partial_commit"])
+            self.assertEqual(doc["patch"]["retained_findings"],[25])
+            self.assertEqual(wd.notes.read_text("utf-8"),_notes(body).replace("a=3","a=4").replace("b=5","b=6"))
+            self.assertEqual(doc["compile_status"],"blocked")
+
+    def test_introduced_sentence_cannot_hide_dependencies_or_incomplete_recheck(self):
+        for mode in ("introduced_link","introduced_fresh","introduced_single"):
+            with self.subTest(mode=mode), _Workdir(_notes(self.body)) as wd:
+                before = wd.sha()
+                doc,checks = self.simulate(wd,mode)
+                self.assertFalse(doc["patch"]["committed"])
+                self.assertEqual(wd.sha(),before)
+                self.assertEqual(len(checks),2 if mode=="introduced_link" else 3)
 
     def test_no_commit_if_not_isolated_or_reverified(self):
         for mode in ("group","definition","linked","heading","outside","drift","single","single2","new","veto"):

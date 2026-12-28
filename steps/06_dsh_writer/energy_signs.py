@@ -5,6 +5,7 @@ import re
 from fractions import Fraction
 
 from keypoints import _ROW
+from thermal_evidence import repair_signs
 
 
 _DISPLAY = re.compile(r"\\\[(?P<body>[^\[\]%]{1,120})\\\]|\$\$(?P<dollars>[^$%]{1,120})\$\$")
@@ -29,9 +30,9 @@ _WORK = r"(?:(?:需要|所需|所要)(?:做|作|付出)的(?:功|能量)|所需�
 _PAIR = re.compile(
     rf"(?P<noun>{_WORK}|吉布斯自由能)"
     rf"(?P<both>(?:还?要|需|应)?(?:同时|一并)?{_OP}(?:两项[：:]|(?=排开|挤开|热浴|热源|环境)))?"
-    rf"(?P<label1>一是|第一项是|(?:其中)?一项[是为]|既要|先要|要|需|应)?(?P<op1>{_OP})?(?P<first>{_PART})"
+    rf"(?P<label1>一是|第一项是|(?:其中)?一项[是为]|既要|既|先要|要|需|应)?(?P<op1>{_OP})?(?P<first>{_PART})(?P<suffix1>(?:要|需|应)?{_OP})?"
     r"(?P<sep>[，,；;和与][ \t]*)"
-    rf"(?P<label2>二是|第二项是|另一项[是为]|又要|还要|再|然后)?(?P<op2>{_OP})?(?P<second>{_PART})"
+    rf"(?P<label2>二是|第二项是|另一项[是为]|又要|又|还要|再|然后)?(?P<op2>{_OP})?(?P<second>{_PART})(?P<suffix2>(?:要|需|应)?{_OP})?"
     r"(?=[。．.，,；;：:}\s]|$)"
 )
 _INTERNAL = re.compile(r"(?:(?:系统|体系)(?:自身|本身|固有)?的?)?内能[ \t]*"
@@ -77,6 +78,13 @@ def _correct(pair: re.Match) -> str:
         if (("排" in part or "挤" in part) and not pv) or (("供" in part or "予" in part) and pv):
             return pair[0]
     ops = [pair["op1"], pair["op2"]]
+    suffixes = [pair["suffix1"], pair["suffix2"]]
+    if any(suffixes):
+        # 后置的两个动词已正确，只将冲突的总述改成中性措辞。
+        if (pair["both"] and pair["both"][-1] in "：:" and not any(ops) and all(suffixes)
+                and all(op.endswith(("加上", "加进", "计入")) == pv for op, pv in zip(suffixes, pressure))):
+            return pair[0].replace(pair["both"], "涉及两项修正" + pair["both"][-1], 1)
+        return pair[0]
     if not pair["both"] and not all(ops):
         return pair[0]
     if not pair["both"] and all((op in ("加上", "加进", "计入")) == pv
@@ -174,6 +182,131 @@ def _dimension_edits(text, start):
                 or _NOTE_GUARD.search(previous.rstrip().rpartition("\n")[2])):
             continue
         yield start + m.start("heat"), start + m.end("heat"), r"热力学温度 \(T\)"
+
+
+# 只有独立陈述和邻接的定义、积分或极限能互证时才改，不能从裸关键词猜方向。
+_BUILD_WORK = re.compile(
+    rf"(?:{_WORK}|所需的?输入功|需要的?输入功)(?:是|为)?(?:最多|最大)(?=。)"
+)
+_ZERO_ENTROPY = re.compile(
+    r"由[ \t]*\\\(\s*dS\s*=\s*\\delta\s*Q\s*/\s*T\s*\\\)[，,]"
+    r"(?:取|以)零温为零熵基准[，,](?:可得|得到?|求得)绝对熵"
+)
+_LOW_T = re.compile(
+    r"(?:充分)?低温(?:区|下|时|极限下)[，,]?德拜(?:模型的?)?曲线(?:位于|在)"
+    r"爱因斯坦(?:模型的?)?曲线(?:下方|之下)(?=[，,。])"
+)
+_QUESTION = re.compile(
+    r"辨别|反驳|命题判断|反证|待核实|不妥|不成立|不合理|正确与否|正确吗|说法|如下观点|请问|能否|指出问题|"
+    r"若说|如果说|并非|不能说|不应|不该|不是说|误认为|举例|题解|请选择|原题|错误选项|^\\item\[|\\verb\b"
+)
+
+
+def _preceding_gibbs(context):
+    """仅允许同一自由能定义延续到名称、用途等子标题，遇到其他 G 定义即停。"""
+    for eq in reversed(list(_DISPLAY.finditer(context))):
+        body = re.sub(r"\s+|\\[,!; ]", "", eq["body"] or eq["dollars"])
+        if not body.startswith("G="):
+            continue
+        between = context[eq.end():]
+        return (_DEFINITION.fullmatch(body)
+                and all("自由能" in h[0] for h in _HEADING.finditer(between))
+                and not _PROTECTED.search(between)
+                and not re.search(r"辨析|反例|错误|误区|题干|引用|练习|判断|例题|作业|质疑", between))
+    return False
+
+
+def _thermo_relations(text):
+    """保留行数、时间戳、公式和图注。定义只在同节生效，列举 TS 时另查最近的 G 定义。"""
+    if not any(key in text for key in ("自由能", "绝对熵", "德拜")):
+        return text
+    edits = []
+    active = []
+    heading, section = "", 0
+    titles = {}
+    for line in re.finditer(r"[^\r\n]+", text):
+        row, start, end = line[0], line.start(), line.end()
+        if _PROTECTED.search(row):
+            for env in _PROTECTED.finditer(row):
+                if env[1] == "begin":
+                    active.append(env[2])
+                elif active and active[-1] == env[2]:
+                    active.pop()
+            continue
+        if active:
+            continue
+        title = _HEADING.search(row)
+        if title:
+            heading, section = row, end
+            kind = title[0].partition("{")[0].rstrip("*")
+            level = {r"\chapter": -1, r"\paragraph": 10}.get(kind, kind.count("sub"))
+            titles = {k: v for k, v in titles.items() if k < level}
+            titles[level] = row
+            continue
+        if not any(key in row for key in ("乘积", "熵的积", "最多", "最大", "热量为", "零熵基准", "德拜")):
+            continue
+        before = text[max(section, start-2000):start]
+        after = text[end:end+480]
+        stop = _HEADING.search(after)
+        if stop:
+            after = after[:stop.start()]
+        # 标题标明辨析、前一行引述、后一行提出反驳时均须保留原话。
+        nearby = before.rstrip().rpartition("\n")[2] + "\n" + after.lstrip().partition("\n")[0]
+        nearby = re.sub(r"(?m)^\s*%%FIG\d+%%\s*$", "", nearby)
+        if re.match(r"\s*\\item\s", row):
+            nearby = re.sub(r"绝热|[等定恒]容", "", nearby)
+        guard = "\n".join(titles.values()) + "\n" + nearby + "\n" + row
+        guard = re.sub(r"“(?:免费|自由能)”|(?m:^[ \t]*\\item(?=\s))", "", guard)
+        if _NOTE_GUARD.search(guard) or _QUESTION.search(guard):
+            continue
+        if ("熵的" in row and re.match(r"\s*\\item\s", row) and "自由能" in heading
+                and re.search(r"\\begin\{(?:enumerate|itemize)\}", before)
+                and not re.search(r"\\end\{", before)
+                and _preceding_gibbs(text[max(0, start-1400):start])):
+            for m in _DIMENSION.finditer(row):
+                prefix = re.split(r"[。：；]", row[:m.start()])[-1]
+                if not re.search("假如|假定|如果|若|假说|不|可能|猜测|并非", prefix):
+                    edits.append((start+m.start("heat"), start+m.end("heat"), r"热力学温度 \(T\)"))
+        if "亥姆霍兹" in heading + before:
+            formula = r"\\\[\s*F\s*=\s*[EU]\s*-\s*T\s*S\s*[,，.。]?\s*\\\]"
+            if re.search(formula, before) and not re.search("逆过程|输出|对外|非等温|不等温|比较|相比|开放|不可逆", row):
+                for m in _BUILD_WORK.finditer(row):
+                    clause = re.split(r"[。；：{]", row[:m.start()])[-1]
+                    if (re.fullmatch(r"(?:将|把|制备|建立|形成)[^，,。]{0,42}(?:系统|体系)[^，,。]{0,32}[，,]", clause)
+                            and re.search(r"[等恒定]温", clause) and not re.search(r"假|若|如果|不|消灭|移出|取出", clause)):
+                        edits.append((start+m.start(), start+m.end(),
+                                      r"按封闭系统只与单一恒温热浴换热的模型，给定与热浴等温的始末态时，外界输入的总功满足"
+                                      r" \(W_{\mathrm{in}}\geq\Delta F\)，可逆时取最小值"))
+            if (re.match(formula, after.lstrip()) and re.search(r"什么也没有|空系统|初态熵为零", row)
+                    and not re.search("不可逆|可逆|初态熵不为零", row)):
+                heat = re.search(r"这个热量为(?=\s*\\\(\s*T\s*\\Delta\s*S\s*=\s*T\s*S\s*\\\))", row)
+                if heat and not re.search(r"若|假如|不是|不一定", row[:heat.start()]):
+                    edits.append((start+heat.start(), start+heat.end(),
+                                  "按等温可逆过程计算并取初态熵为零，系统的吸热量为"))
+        zero = _ZERO_ENTROPY.search(row)
+        if zero and not re.search("一级相变|潜热|取极限|下限|残余熵", before[-250:] + row + after):
+            compact = re.sub(r"\s+", "", after)
+            if (compact.startswith(r"\[S_{\text{绝对}}=\int_{T=0}^{")
+                    and r"\frac{\deltaQ}{T}" in compact.partition(r"\]")[0]
+                    and "完美晶体" in after and "非简并" in after and re.search("(?<!不)可逆", after)):
+                edits.append((start+zero.start(), start+zero.end(),
+                              r"对基态非简并的完美晶体取零温熵为零。沿可逆路径由 \(dS=\delta Q_{\mathrm{rev}}/T\) 积分，"
+                              r"下限按 \(T\to0^+\) 取极限。若经过一级相变，积分中须包括相变熵"
+                              r" \(Q_{\mathrm{rev,tr}}/T_{\mathrm{tr}}\)（系统吸热为正）。由此得绝对熵"))
+        low = _LOW_T.search(row)
+        if low and "热容" in heading + row and not re.search("态密度|频谱|归一化|经缩放|画反|误差", row):
+            # 比较 T→0+ 的渐近阶，不把结论外推到给定的有限温区。
+            compact = re.sub(r"\s+|\\(?:left|right)", "", before)
+            if (re.search(r"C_[vV](?:\(T\))?=3(?:N?k_B|R)", compact)
+                    and r"\frac{\theta_E^2}{T^2}\frac{e^{\theta_E/T}}{(e^{\theta_E/T}-1)^2}" in compact
+                    and r"(\frac{T}{\theta_D})^3\int_0^{\theta_D/T}\frac{x^4e^x}{(e^x-1)^2}" in compact
+                    and re.search(r"(?:^|[。；]|\{)$", row[:low.start()])
+                    and not re.search(r"\d+\s*(?:\\\s*)?(?:K|\\mathrm\{K\})|温区|若|如果|可能", row[low.end():].partition("。")[0])):
+                edits.append((start+low.start(), start+low.end(),
+                              r"充分低温时，德拜热容按 \(T^3\) 趋零，高于指数衰减的爱因斯坦热容"))
+    for start, end, value in sorted(edits, reverse=True):
+        text = text[:start] + value + text[end:]
+    return text
 
 
 _MECH_FORMULA = re.compile(r"\\\[([^\[\]%]{1,420})\\\]")
@@ -942,9 +1075,85 @@ def _force_units(text):
     return text
 
 
+def _thermal_boundaries(text):
+    """Cross-check stated constraints and adjacent equations without changing disputed claims."""
+    if not re.search("绝热|热库|热导|热传|热容|热平衡|热力学|熵变", text):
+        return text
+    units = re.split(r"(?=\\(?:sub)*section\{)",text)
+    for i,unit in enumerate(units):
+        if re.search("判断正误|错误示范|找出错误|以下说法|辨析|以下哪项|反例",unit):
+            continue
+        if "第一定律" in unit and "可逆体积功" in unit:
+            unit = unit.replace("第一定律还指出过程量如何由状态量写出，例如可逆体积功",
+                                "仅凭第一定律不能分别确定热和功。另由力学关系可得可逆体积功")
+            unit = unit.replace("第二定律通过热平衡定义温度这一状态量",
+                                "热力学第零定律为建立经验温标提供依据")
+        if "绝热" in unit:
+            unit = unit.replace("对孤立系统或绝热系统，系统与外界没有能量交换。",
+                                "孤立系统不与外界交换能量或物质。绝热只排除传热，仍可通过做功交换能量。")
+            unit = unit.replace("孤立或绝热系统内部发生不可逆过程时，熵增加",
+                                "孤立系统或封闭绝热系统内发生不可逆过程时，熵增加")
+            unit = unit.replace("但绝热自由膨胀中温度不变", "但理想气体绝热自由膨胀时内能不变，故温度不变")
+            unit = re.sub(r"(?<!可逆)绝热过程满足(?= \\\(pV\^\\gamma=\\text\{常量\}\\\)，等温过程满足)",
+                          "对定量、热容比恒定的理想气体，可逆绝热过程满足",unit)
+        if "热库" in unit and "T_A" in unit and "T_B" in unit:
+            # Preserve the adopted direction of Q. Repair only if the evaluated
+            # integral uses the opposite sign to the integrand in the same chain.
+            unit = re.sub(r"(\\Delta S_\{\\text\{热库\}\}\s*=\s*\\int_i\^f\\frac\{\\delta Q\}\{T\}\s*"
+                          r"=\s*\\int_i\^f\\frac\{)(C_p\\,(?:\\mathrm )?dT\}\{T_B\})"
+                          r"(?=\s*=\\frac\{1\}\{T_B\}\\bigl\[-C_p\(T_B-T_A\))",r"\1-\2",unit)
+        if "界面热导" in unit and r"J=(G/A)\Delta T" in unit and "热流密度" in unit:
+            unit = re.sub(r"(?m)^J=G(?=\\Delta T,\\qquad Q=\\frac\{\\Delta T\}\{R\}=G\\Delta T,)",
+                          r"J=(G/A)",unit)
+            unit = unit.replace(r"\(G\) 为界面热导，", r"\(G\) 为界面总热导，")
+        if "导热系数" in unit and "线性变化" in unit and "内热源" not in unit:
+            unit = unit.replace(r"若 \(k\) 为常数，则一维传热下物体内部温度线性变化。",
+                                r"等截面平板内一维稳态导热时，若无内热源且 \(k\) 为常数，则温度沿厚度线性变化。")
+            unit = unit.replace("一维稳态导热中，若导热系数","无内热源的一维稳态导热中，若导热系数")
+        if (r"\left(n+\frac12\right)\hbar\omega" in unit
+                and r"\bar\varepsilon=\frac{\hbar\omega}{e^{\hbar\omega/(k_BT)}-1}" in unit
+                and "零点能" not in unit):
+            unit = unit.replace("单个振子的平均能量为",
+                                r"以下能量均扣除与温度无关的零点能 \(\hbar\omega/2\)（每个振子），这不改变热容。单个振子的平均热激发能为")
+        units[i] = unit
+    return "".join(units)
+
+
+def _statistical_scope(text):
+    """Keep volume-dependent weights distinct from probabilities; check binomial modes."""
+    if "分子" not in text:
+        return text
+    parts = re.split(r"(?=\\(?:sub)*section\{)", text)
+    for i, part in enumerate(parts):
+        if re.search("辨析|判断正误|错误示范|反例|找出错误|是否成立|下列说法|不等体积|体积不等",part):
+            continue
+        math = re.sub(r"\s|\\[,;!]", "", part).replace(r"\dfrac", r"\frac")
+        if (all(k in math for k in (r"W_1=cV",r"W=(W_1)^N=(cV)^N",r"S=k\lnW"))
+                and "理想气体" in part and "等温" in part and "比例系数" in part):
+            part = re.sub(r"1\s*个分子出现的热力学概率(?=\s*\\\(W_1\\\))",
+                          "单分子的统计权重（热力学概率）",part)
+            part = re.sub(r"(\\\(N\\\)\s*个分子)同时在体积\s*\\\(V\\\)\s*中出现的概率为",
+                          r"\1在体积 \\(V\\) 中的统计权重（未归一化）为",part)
+        if ("两室" in part and "全退回" in part and r"\frac{1}{2^N}" in math
+                and "N-n" in math and not re.search("不等概|不等可能|非独立|相互作用",part)):
+            part = re.sub(r"最概然分布对应\s*\\\(n=N/2\\\)。",
+                          lambda _: r"在独立、等可能分配下，\(P(n)=\binom{N}{n}2^{-N}\)。"
+                          r"由 \(P(n+1)/P(n)=(N-n)/(n+1)\)，偶数 \(N\) 时峰在 \(N/2\)，"
+                          r"奇数 \(N\) 时 \((N-1)/2\) 与 \((N+1)/2\) 并列。",part)
+            part = re.sub(r"关系曲线在\s*\\\(n=N/2\\\)\s*处呈现极尖锐的峰值；"
+                          r"\\\(N\\\)\s*越大，峰越窄，偏离最概然分布的概率越小。",
+                          lambda _: r"曲线在中心附近达到峰值。分子数涨落的标准差为 \(\sqrt{N}/2\)，"
+                          r"占比 \(n/N\) 的标准差为 \(1/(2\sqrt N)\)，随 \(N\) 增大变窄的是相对分布。",part)
+            part = part.replace("系统内部发生的过程总是由概率小的宏观状态向概率大的宏观状态进行",
+                                "孤立宏观系统从低概率状态出发，极可能转向高概率的宏观状态")
+        parts[i] = part
+    return "".join(parts)
+
+
 def repair(text: str) -> str:
     """核对机械能和自由能中的符号，保留引语和题设。"""
-    text = _mechanical_energy(_force_units(text))
+    text = repair_signs(text)
+    text = _thermal_boundaries(_statistical_scope(_thermo_relations(_mechanical_energy(_force_units(text)))))
     if "G" not in text or "V" not in text:
         return text
     edits = []
@@ -999,7 +1208,8 @@ def repair(text: str) -> str:
                 continue
         # 下段推导新物理量的“可以证明”不限定已经结束的定义句，仍保留反驳类保护。
         later = re.sub(r"^(\s*\n\s*对[^。？\n]{1,24}，)可以证明(?=化学势|熵|热容|压强|温度)", r"\1", later)
-        if (_GUARD.search(scope) or _HEADING.search(row)
+        later = re.sub(r"(\n\s*)可以证明[，,](?=[^。？\n]{0,24}化学势)", r"\1", later)
+        if (_GUARD.search(scope) or _NOTE_GUARD.search(row) or _QUESTION.search(scope) or _HEADING.search(row)
                 or any(token not in ("输出功", "不能") for token in _GUARD.findall(later))):
             continue
         corrected = _three_costs(pair, body) if triple else _correct(pair)
@@ -1103,3 +1313,44 @@ def restore_micro(text: str, source: str) -> str:
     if not re.search(r"热量|传热", previous) or _SKIP.search(previous) or _PROTECTED.search(previous):
         return text
     return text[:pos] + paragraph + "\n\n" + text[pos:]
+
+
+def restore_spoken_derivation(tex, gaps):
+    """仅对语音已明确给出乘积、两项含义及方向的缺口做乘积求导，并保留联动时间。"""
+    matches = [g for g in gaps if {"内能", "统计分布", "能级"} <= set(g["terms"])]
+    if len(matches) != 1 or r"\tsmarkcopy{" not in tex:
+        return tex
+    g = matches[0]
+    speech = re.sub(r"[\s，,。]", "", "".join(g["evidence"]))
+    # A spoken check-in after a statement is not a negation of the following explanation.
+    speech = re.sub(r"(?:是不是|等于什么)[?？]", "", speech)
+    if (not g["after_line"] or _SKIP.search(speech) or re.search(r"相反|反过来|并非|并不|没有|不一定|错误", speech)
+            or not re.search(r"内能.{0,14}(?:[eEε]i[nN]i|能级.{0,6}(?:占据数|粒子数))", speech)
+            or not re.search(r"相乘|乘积", speech)
+            or not re.search(r"热量流入系统.{0,16}(?:统计|占据)分布.{0,6}变化", speech)
+            or not re.search(r"外界对系统[做作]功.{0,24}能级.{0,6}变化", speech)):
+        return tex
+    lines = tex.split("\n")
+    pos = g["after_line"]
+    if not 0 < pos < len(lines):
+        return tex
+    # Do not splice a display, a caption, a list or an example. Require the next section boundary.
+    while pos < len(lines) and (not lines[pos].strip() or lines[pos].strip() == r"\end{center}"):
+        pos += 1
+    if pos >= len(lines) or not re.match(r"\\(?:sub)*section\{", lines[pos]):
+        return tex
+    prior = "\n".join(lines[:pos])
+    if re.search(r"\\sum.{0,60}(?:epsilon|ε)|能级|占据数", prior[-1500:]):
+        return tex
+    environments = re.findall(r"\\(begin|end)\{([^{}]+)\}", prior)
+    if sum((1 if k == "begin" else -1) for k,e in environments if e != "document") != 0:
+        return tex
+    h, sec = divmod(int(g["t_span"][0]), 3600)
+    minute, sec = divmod(sec, 60)
+    stamp = (f"{h}:" if h else "") + f"{minute:02d}:{sec:02d}"
+    paragraph = rf"""\tsmarkcopy{{{stamp}}}{{从微观看，记能级 \(\varepsilon_i\) 上的平均占据数为 \(n_i\)。内能 \(E=\sum_i n_i\varepsilon_i\)，由乘积法则}}
+\[
+ dE=\sum_i\varepsilon_i\,dn_i+\sum_i n_i\,d\varepsilon_i .
+\]
+在这里讨论的准静态模型中，吸热使统计分布改变，对应第一项；外界做功改变能级，对应第二项。"""
+    return "\n".join(lines[:pos]+[paragraph, ""]+lines[pos:])

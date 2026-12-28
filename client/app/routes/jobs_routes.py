@@ -375,6 +375,11 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
             }
             if audio_only:
                 params = storemod.audio_notes_params(params)
+            elif mode == "notes" and local_client and body.get("edition") and not srv._queue_enabled():
+                from app.editions import LECTURE_EDITIONS, normalize_edition
+                edition = normalize_edition(str(body["edition"]))
+                if edition in LECTURE_EDITIONS:
+                    params["edition"] = edition
 
             if srv._queue_enabled():
                 conn = srv._qconn()

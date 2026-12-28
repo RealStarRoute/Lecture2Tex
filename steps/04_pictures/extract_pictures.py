@@ -1008,6 +1008,79 @@ def _aligned_symbol_panels(image, candidates):
     return [Candidate(box,base.score,base.board_state,base.source,base.label,base.image_path)]
 
 
+def _linked_box_sequence(image: np.ndarray, candidates: list[Candidate]) -> list[Candidate]:
+    """Join repeated pairs of labelled boxes only with visible connecting bars.
+
+    Detectors can return just the endpoints, losing the transition arrows and
+    captions. Keep the original unscaled region, including the detached first
+    state. Reject incomplete grids and unrelated neighbouring figures.
+    """
+    if image is None or len(candidates) < 6:
+        return candidates
+    height, width = image.shape[:2]
+    ink = (cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) < 145).astype(np.uint8)
+    frames = []
+    for contour in cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not (.08 * height < h < .26 * height and .9 * h < w < 1.1 * h):
+            continue
+        if cv2.contourArea(contour, oriented=True) < .92 * w * h:
+            continue  # inner border of a closed frame
+        if not .005 < ink[y+5:y+h-5, x+5:x+w-5].mean() < .25:
+            continue
+        matches = []
+        for i, c in enumerate(candidates):
+            a, b, r, d = c.box
+            if (c.source == "trained-diagram" and .85*w < r-a < 1.6*w
+                    and .85*h < d-b < 1.6*h and abs(a+r-2*x-w) < .4*w
+                    and abs(b+d-2*y-h) < .4*h):
+                matches.append(i)
+        if len(matches) == 1:
+            frames.append((x, y, w, h, matches[0]))
+    if len(frames) < 6:
+        return candidates
+    size = float(np.median([f[3] for f in frames]))
+    frames = [f for f in frames if abs(f[3]-size) < .1*size]
+    ids = {f[-1] for f in frames}
+    if len(frames) < 6 or len(frames) % 2 or len(ids) != len(frames):
+        return candidates
+    frames.sort(key=lambda f: f[1])
+    rows = [sorted(frames[i:i+2]) for i in range(0, len(frames), 2)]
+    pitch = rows[1][0][1] - rows[0][0][1]
+    if not 1.3*size < pitch < 2.8*size:
+        return candidates
+    for k, pair in enumerate(rows):
+        for (x, y, w, h, _), (x0, y0, *_) in zip(pair, rows[0]):
+            if max(abs(x-x0), abs(y-y0-k*pitch), abs(w-size), abs(h-size)) > size*.08:
+                return candidates
+        (x, y, w, h, _), (u, v, *_) = pair
+        if abs(y-v) > size*.05 or not .5*size < u-x-w < 2.5*size:
+            return candidates
+        gap = ink[y+h//3:y+2*h//3, x+w:u]
+        if k == 0:
+            if gap[:, 5:-5].any():
+                return candidates
+        elif gap.all(axis=1).sum() < .05*size:
+            return candidates
+    left = min(min(x-10, candidates[i].box[0]) for x,y,w,h,i in frames)
+    top = min(min(y-10, candidates[i].box[1]) for x,y,w,h,i in frames)
+    right = max(max(x+w+10, candidates[i].box[2]) for x,y,w,h,i in frames)
+    bottom = max(max(y+h+10, candidates[i].box[3]) for x,y,w,h,i in frames)
+    if min(left, top, width-right, height-bottom) < 0:
+        return candidates
+    region = ink[top:bottom, left:right]
+    if region[:4].any() or region[-4:].any() or region[:, :4].any() or region[:, -4:].any():
+        return candidates
+    for i, c in enumerate(candidates):
+        a, b, r, d = c.box
+        if i not in ids and a < right and r > left and b < bottom and d > top:
+            return candidates
+    best = max((candidates[i] for i in ids), key=lambda c:c.score)
+    panel = Candidate((left,top,right,bottom), best.score, best.board_state,
+                      best.source, best.label, best.image_path)
+    return [panel if i in ids else c for i,c in enumerate(candidates) if i not in ids or i == min(ids)]
+
+
 def merge_overlapping_ppt_candidates(
     candidates: list[Candidate],
     image_modes: dict[Path, str],
@@ -1063,7 +1136,7 @@ def merge_overlapping_ppt_candidates(
                     break
                 if changed:
                     break
-        merged_all.extend(_aligned_symbol_panels(img, cur))
+        merged_all.extend(_linked_box_sequence(img, _aligned_symbol_panels(img, cur)))
     return merged_all
 
 

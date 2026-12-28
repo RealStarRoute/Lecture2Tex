@@ -92,6 +92,25 @@ class CompileRetryTest(unittest.TestCase):
                         candidate_reviews=[dict(sha256="discarded", status="errors", scope=dict(kind="changed_regions"))])
         self.report.write_text(json.dumps(self.doc), "utf8")
 
+    def test_compile_retry_for_accepted_local_patch(self):
+        doc = deepcopy(self.doc)
+        doc.update(status="pass", compile_status="allowed", repair_status="repaired_all",
+                   confirmed_errors=[], attempt_count=2, attempts=doc["attempts"][:2],
+                   repair_rounds=[dict(round=1,code=0)],
+                   patch=dict(committed=True, applied=[1], before_sha256="initial",
+                              after_sha256=self.inputs["notes_sha"],
+                              re_review=dict(status="pass",scope=dict(kind="changed_regions"))))
+        check = self.review._compile_retry_state
+        self.assertEqual(check(doc,**self.inputs),"patched")
+        self.assertFalse(self.review.verdict(doc,**self.inputs)["reusable"])
+        for field, value in (("committed",False), ("before_sha256","stale"), ("applied",[]),
+                             ("after_sha256","stale"), ("re_review",{})):
+            self.assertFalse(check(dict(doc,patch=dict(doc["patch"],**{field:value})),**self.inputs))
+        for key, value in (("notes_sha","edit"), ("fuse_sha","edit"), ("fuse_found",False)):
+            self.assertFalse(check(doc,**dict(self.inputs,**{key:value})))
+        doc["attempts"][0]["failures"] = 1
+        self.assertFalse(check(doc,**self.inputs))
+
     def test_proof_needs_complete_dual_review_and_three_rounds(self):
         check = self.review._compile_retry_state
         self.assertEqual(check(self.doc, **self.inputs), "errors_after_patch")
@@ -185,7 +204,29 @@ class CompileRetryTest(unittest.TestCase):
 
 
 class PipelineDagTest(unittest.TestCase):
+    def test_asr_preparation_requires_fresh_work_and_memory_headroom(self):
+        from unittest.mock import patch
+        import run_pipeline as pipeline
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline.os, "cpu_count", return_value=32), \
+                patch.object(pipeline, "_physical_ram_mb") as ram:
+            work = Path(tmp)
+            for stats in [(0, 0), (16384, 12288), (32768, 8191)]:
+                ram.return_value = stats
+                self.assertFalse(pipeline._can_prepare_asr_during_scan(work, {}))
+            ram.return_value = (32768, 8192)
+            self.assertTrue(pipeline._can_prepare_asr_during_scan(work, {}))
+            self.assertFalse(pipeline._can_prepare_asr_during_scan(work, {"L2T_ASR_SCAN_PRELOAD": "0"}))
+            for filename in ("scan.npz", "boards.json", "ocr.pass1.json", "asr.json"):
+                (work / filename).touch()
+                self.assertFalse(pipeline._can_prepare_asr_during_scan(work, {}))
+                (work / filename).unlink()
+
     def test_primary_ocr_overlaps_capture_then_supplements_changed_and_new_boards(self):
+        self._check_primary_ocr_overlap("render.started")
+        self._check_primary_ocr_overlap("asr.prepare")
+
+    def _check_primary_ocr_overlap(self, marker):
         import threading
         import time
         from unittest.mock import patch
@@ -214,7 +255,7 @@ class PipelineDagTest(unittest.TestCase):
                 if log.name == "wholeboard_capture.log":
                     folder = Path(child["L2T_CAPTURE_PREVIEW_DIR"])
                     original = [("a","ppt",b"A"), ("b","ppt",b"B"), ("c","ppt",b"C")]
-                    (folder / "render.started").touch()
+                    (folder / marker).touch()
                     self.assertTrue(audio.wait(4))
                     self.assertFalse(started.is_set())
                     write_boards(folder, original)
@@ -239,12 +280,16 @@ class PipelineDagTest(unittest.TestCase):
                             break
                         time.sleep(.01)
                     self.assertTrue((gate / "ready").is_file())
+                    self.assertFalse((gate / "capture_pending").exists())
+                    self.assertTrue((work / "ocr.pass1.json").is_file())
                     (work / "asr.json").write_text("{}")
                 elif log.name == "collect_ocr.log":
                     Path(cmd[cmd.index("--out")+1]).write_text("{}")
                 return 0
 
             with (patch.object(pipeline, "_prepare_base_env", return_value=env),
+                  patch.object(pipeline.os, "cpu_count", return_value=32),
+                  patch.object(pipeline, "_physical_ram_mb", return_value=(32768, 12288)),
                   patch.object(pipeline, "IS_WIN", True),
                   patch.object(pipeline, "_configure_stdio"),
                   patch.object(pipeline, "_run_to_log", side_effect=fake)):

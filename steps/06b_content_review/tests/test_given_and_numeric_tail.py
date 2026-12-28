@@ -63,6 +63,21 @@ Q\approx 3.2\times 10^2+\frac{1.8\times 10^2}{0.5}
 
 @patch.dict(os.environ, L2T_GPU_ECONOMY="1")
 class GivenNumberTests(unittest.TestCase):
+    def test_external_example_requires_a_link_or_a_shared_symbol(self):
+        given = r"设随机变量 \(\xi\) 的可能值为 \(\xi_1,\ldots,\xi_n\)。"
+        def context(body, gap=90, heading=True, legacy=False, premise=given):
+            data = [r"\begin{document}",r"\section{离散变量}",premise]+[""]*gap
+            data += [r"\section{热力学}" if heading else "",body]
+            s = scan("\n".join(data))
+            rows = [dict(line=len(data), text=body)] if not legacy else None
+            return policy.context(s,len(data),rows=rows)
+        self.assertNotIn(given,context("讨论气体温度。"))
+        for opts in (dict(heading=False),dict(gap=10),dict(legacy=True)):
+            self.assertIn(given,context("讨论气体温度。",**opts))
+        for line in ("沿用前述结果。", r"改以 \(\xi_i\) 表示该态能量。","对随机变量作变换。"):
+            self.assertIn(given,context(line))
+        self.assertIn(given,context("讨论气体温度。",premise="下文均约定"+given))
+
     given = r"\tsmarkcopy{01:23}{已给出时间，设为 \(t=12\text{ s}\)。}"
     result = r"D=2.5t=2.5\times 12\approx 30\text{ m}."
     data = [r"\begin{document}",r"\section{应用}",r"\subsection{问题一}",

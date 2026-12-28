@@ -51,6 +51,34 @@ TAIL = r"""因此各分布的概率应按权重计算。
 
 
 class OccupancyRecoveryTest(unittest.TestCase):
+    def test_quantum_counts_have_separate_ensemble_weights(self):
+        source = """本章完整证据
+1 text ocr:B001L001 前面的例子：3个粒子分布在3E
+1 text ocr:B001L002 量子粒子不可分辨
+1 text ocr:B001L003 玻色子
+1 text ocr:B001L004 费米子
+1 text ocr:B001L005 每个能级上最多允许有2个粒子"""
+        proof = writer.quantum_count_evidence(source)
+        # (3,0,0), (2,1,0), (1,1,1). Last violates cap. Spin weights 2 and 8.
+        self.assertIn('3态，各层总人数[3, 4, 1, 1]',proof)
+        self.assertIn('2态，各层总人数[3, 1, 1, 1]',proof)
+        self.assertIn('10态，各层总人数[12, 8, 8, 2]',proof)
+        self.assertIn(proof,writer.writing_checks(source))
+        for alt in [source.replace('B001L003','B002L003'),source.replace('3E','80E'),
+                    source.replace('2个','1个'),source.replace('3E','3E，不等距'),source+'\n'+source]:
+            self.assertFalse(writer.quantum_count_evidence(alt))
+
+    def test_packet_title_echo_and_editor_spacing(self):
+        heading = "【包1】例：5排，3个人，4张票，规则：一张票向上挪…  板书 ['boards/b00e00_s01.png']\n"
+        echoed = EVIDENCE.replace("2.5 text", heading+"2.5 text")
+        for text in (echoed, echoed.replace("，", ", ").replace("规则：", "规则: ")):
+            self.assertEqual(writer._occupancy_args(text), (3, 4))
+        for bad in (echoed.replace("5排", "6排", 1),
+                    echoed.replace("挪…", "挪一排，允许留票…"),
+                    echoed.replace("2.5 text", "【包2】其他\n2.5 text"),
+                    echoed.replace("票得", "票得全部留着")):
+            self.assertIsNone(writer._occupancy_args(bad))
+
     def test_clipped_rule_needs_all_weights_and_both_counts(self):
         table = writer.occupancy_check(EVIDENCE, render=True)
         self.assertEqual(table, writer.occupancy_table(3, 4))

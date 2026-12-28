@@ -19,40 +19,66 @@ DEFAULT_TEMPERATURE = 0.6
 # ═══════════════════════════════════════════════════════════════════════
 # OpenAI 兼容适配器（可选；核心不依赖它）
 # ═══════════════════════════════════════════════════════════════════════
+_CLIENT_CONFIG = Path(__file__).resolve().parents[2] / "client/config.json"
+
+
+def _client_endpoint():
+    """Read a complete developer profile only. Never attach its key to another URL."""
+    try:
+        doc = json.loads(_CLIENT_CONFIG.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    llm = doc.get("llm") if isinstance(doc, dict) else None
+    if not isinstance(llm, dict):
+        return None
+    url, key, model = (str(llm.get(k) or "").strip() for k in ("base_url", "api_key", "model"))
+    if not url or not key or key == "no-key" or gateway_for(url.rstrip("/") + "/chat/completions"):
+        return None
+    return url, key, model
+
+
 def resolve_endpoint(api: str = "shared", model: str | None = None,
                      api_key: str | None = None) -> dict:
-    """解析端点：``shared`` 读 ``steps/03_ocr/api_config.json``（含环境变量覆盖）。
-
-    密钥来源优先级：``api_key`` 参数 → 共享配置 → ``TIER2_API_KEY`` 环境变量。
-    环境变量这条路是给 ``run.sh`` 用的：它不把密钥放命令行（``ps`` 可见），
-    ``--api-key`` 只留给直接调 CLI 的场景。
-
-    返回 ``{"base_url","model","api_key"}``。**不打印密钥**；配不上时抛
-    :class:`Unavailable`，调用方据此报「审阅不可用」而不是崩溃。
-    """
-    from pathlib import Path
-    base, key = api, api_key
-    mdl = model
+    """学生版走会话网关；独立运行时按端点匹配凭据，不跨服务拼接。"""
+    base, key, mdl = api, api_key, model
+    tier_url = os.environ.get("TIER2_API", "").strip().rstrip("/")
+    tier_key = os.environ.get("TIER2_API_KEY", "").strip()
     if api in ("", None, "shared"):
-        ocr = Path(__file__).resolve().parents[1] / "03_ocr"
-        import sys
-        if str(ocr) not in sys.path:
-            sys.path.insert(0, str(ocr))
-        try:
-            from api_base import load_api_config
-            cfg = load_api_config(require_key=False)
-        except Exception as exc:                        # noqa: BLE001
-            raise Unavailable("读不到共享 API 配置：%s: %s"
-                              % (type(exc).__name__, str(exc)[:200])) from exc
-        base = str(cfg.get("base_url") or "")
-        key = key or str(cfg.get("api_key") or "")
-        mdl = mdl or str(cfg.get("model") or "")
-    if not key:
-        # run.sh 不把密钥写进 argv；显式端点这里补一次环境变量
-        key = os.environ.get("TIER2_API_KEY") or ""
+        gateway = os.environ.get("L2T_GATEWAY_URL", "").strip().rstrip("/")
+        if gateway:
+            base = gateway + "/api/model/v1"
+        elif tier_url and tier_url != "shared":
+            base = tier_url
+            mdl = mdl or os.environ.get("TIER2_MODEL")
+        else:
+            ocr = Path(__file__).resolve().parents[1] / "03_ocr"
+            if str(ocr) not in sys.path:
+                sys.path.insert(0, str(ocr))
+            try:
+                from api_base import load_api_config
+                cfg = load_api_config(require_key=False)
+            except Exception as exc:
+                raise Unavailable("读不到共享 API 配置：" + type(exc).__name__) from exc
+            base = str(cfg.get("base_url") or "")
+            # A URL override alone must not forward an unrelated key from api_config.json.
+            inherited = (os.environ.get("DEEPSEEK_API_KEY") if os.environ.get("DEEPSEEK_BASE_URL")
+                         else cfg.get("api_key"))
+            key = key or tier_key or str(inherited or "")
+            default_model = cfg.get("model")
+            if not key and not os.environ.get("DEEPSEEK_BASE_URL"):
+                profile = _client_endpoint()
+                if profile:
+                    base, key, default_model = profile
+            mdl = mdl or str(default_model or "")
+    if not key and (not tier_url or tier_url == str(base).rstrip("/")):
+        key = tier_key
+    if not key and base and base.rstrip("/") == os.environ.get("DEEPSEEK_BASE_URL", "").rstrip("/"):
+        key = os.environ.get("DEEPSEEK_API_KEY")
     if not base:
         raise Unavailable("没有可用的审阅端点（--api shared 无配置且未显式指定）")
     if gateway_for(str(base).rstrip("/") + "/chat/completions"):
+        # The managed gateway uses gateway_open's session, never a developer bearer key.
+        key = None
         mdl = "qwen/qwen3.5-plus"
     if not mdl:
         raise Unavailable("没有可用的审阅模型（--model 未指定，共享配置里也没有）")
@@ -226,6 +252,9 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                 _record(detail["usage"] if isinstance(detail.get("usage"), dict) else {},
                         latency_ms=latency, status="error", resolved_model=detail.get("model"),
                         http_status=exc.code, error="HTTP %s" % exc.code)
+                if exc.code in (401, 403):
+                    # Some providers echo the submitted token in their error body.
+                    raise Unavailable(f"审阅端点返回 HTTP {exc.code}，请检查认证状态及模型权限") from None
                 if daily_limit.is_set():
                     raise Unavailable(exhausted) from exc
                 if (exc.code == 400 and "response_format" in payload
@@ -250,7 +279,7 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
                     time.sleep(retry_wait * attempt)
                     last_error = "%s: %s" % (type(exc).__name__, str(exc)[:160])
                     continue
-                raise Unavailable("审阅端点连不上：%s" % last_error) from exc
+                raise Unavailable("审阅端点连不上：%s" % type(exc).__name__) from exc
             try:
                 doc = json.loads(raw)
             except ValueError as exc:
@@ -306,6 +335,8 @@ def openai_complete(base_url: str, model: str, *, api_key: str | None = None,
     class _OpenAIComplete:
         budget_cap = _budget_cap
         is_remote_http = _is_remote
+        # 第二路文字端点对相同前缀计缓存价；不改变工具、补丁和主评端点的协议。
+        share_review_input = _is_remote and purpose == "text"
 
         @property
         def quota_exhausted(self):

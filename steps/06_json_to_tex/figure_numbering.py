@@ -52,8 +52,50 @@ def _find_figure_blocks(lines: list[str]) -> list[tuple[int, int, int, int]]:
     return blocks
 
 
+# Some legacy writers surrounded the renderer (which supplies its own
+# number, caption and anchor) with a second floating figure and caption.
+_WRAPPED = re.compile(
+    r"(?m)^\\begin\{figure\}(?:\[[htbpH!]+\])?\s*(?:\\centering\s*)?"
+    r"(?P<block>\\begin\{center\}\s*\\includegraphics[^\n]*\n"
+    r"[^\n]*?\\textbf\{图 \d+\}\\quad (?P<caption>[^\n]*?)\s*"
+    r"(?:\\tstamp\{[^\n]+)?\}(?:\\label\{fig:\d+\})?\s*\\end\{center\})"
+    r"\s*(?:\\caption\{(?P<outer>[^{}\n]+)\}\s*)?\\end\{figure\}[ \t]*$")
+
+
+def _unfloat_duplicate(m):
+    def key(caption):
+        return re.sub(r"^(?:\$?PPT\$?|板书)[：:]\s*", "", caption).rstrip("。 图")
+    if m["outer"] and key(m["outer"]) != key(m["caption"]):
+        return m[0]
+    return ("\n" * (m[0][:m.start("block")-m.start()].count("\n"))
+            + m["block"] + "\n" * m[0][m.end("block")-m.start():].count("\n"))
+
+
+def _link_exercise(lines, start, caption, number):
+    """Only resolve a single matching plot immediately following its problem."""
+    end = start - 1
+    while end >= 0 and not lines[end].strip():
+        end -= 1
+    if end < 0 or lines[end].strip() != r"\end{problem}":
+        return
+    pattern = re.compile(r"(分布曲线|受力图|相图|电路图|函数图像)如(习题\s*\d+[-–]\d+)\s*图所示")
+    refs = []
+    for i in range(end-1,max(-1,end-40),-1):
+        row = lines[i]
+        if row.strip() == r"\begin{problem}":
+            if len(refs) == 1:
+                j, m = refs[0]
+                if m[1] in caption:
+                    lines[j] = lines[j][:m.start()] + f"{m[1]}如本讲图 {number} 所示（{m[2]}）" + lines[j][m.end():]
+            break
+        if "%" in row or re.search(r"\\(?:includegraphics|(?:sub)*section|end\{problem\}|begin\{center\})",row):
+            return
+        refs.extend((i,m) for m in pattern.finditer(row))
+
+
 def renumber_and_sync_figures(src: str) -> str:
     """按文档出现顺序重编图号、注入 ``\\label{fig:K}`` 锚点，并同步紧邻前/后文中的「如图/见图/由图 X」。"""
+    src = _WRAPPED.sub(_unfloat_duplicate, src)
     lines = src.split("\n")
     blocks = _find_figure_blocks(lines)
     if not blocks:
@@ -70,6 +112,7 @@ def renumber_and_sync_figures(src: str) -> str:
         if r"\label{fig:" not in cap_ln:
             cap_ln = cap_ln.rstrip() + f"\\label{{fig:{new_num}}}"
         lines[cap_idx] = cap_ln
+        _link_exercise(lines, start_idx, cap_ln, new_num)
 
         # 向上回溯最多 3 行非空正文，同步紧邻的「如图/见图/由图 M」
         seen_nonempty = 0

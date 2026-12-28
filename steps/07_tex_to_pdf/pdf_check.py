@@ -44,6 +44,60 @@ _SUMMARY_RE = re.compile(
 _OVERFULL_RE = re.compile(r"Overfull \\hbox \((\d+(?:\.\d+)?)pt too wide\)(?:[^\n]*?\blines?\s+(\d+(?:--\d+)?))?")
 
 
+def _layout_metrics(page):
+    """从成品坐标核对图文关系。图外上下两点容差，页眉与页码不计入正文。"""
+    try:
+        height, width = float(page.rect.height), float(page.rect.width)
+        words = [word for word in page.get_text("words")
+                 if word[4].strip() and word[1] > 39 and word[3] < height - 16]
+        images = [entry["bbox"] for entry in page.get_image_info()
+                  if entry["bbox"][1] > 35 and entry["bbox"][2]-entry["bbox"][0] > 32
+                  and entry["bbox"][3]-entry["bbox"][1] > 22]
+        # 独立矢量 PDF 也能把版面填满。只纳入顶层对象，坐标由 PDF 转换成页面坐标。
+        vectors = [tuple(rect * page.transformation_matrix)
+                   for _, _, parent, rect in page.get_xobjects() if not parent]
+    except (AttributeError, ValueError, RuntimeError, TypeError, NotImplementedError):
+        return None
+    hits, holes = [], []
+    for x,y,r,b in images:
+        if r-x >= .86 * width:
+            continue
+        # 只统计字框中心落入图片内部者，避免相切、图下基线及公式上标误报。
+        n = sum(x+2 < (u+w)/2 < r-2 and y+2 < (v+z)/2 < b-2
+                for u,v,w,z,*_ in words)
+        if n:
+            hits.append([round(y,1),round(b,1),n])
+        if b-y < 76 or (x < .42*width and r > .58*width):
+            continue
+        # 并排图、独立居中图不要求邻接正文。仅报告确有多行正文又出现大块断层的环绕图。
+        if any(min(b,q)-max(y,t) > 12 and (s >= r-2 or e <= x+2)
+               for s,t,e,q in images+vectors):
+            continue
+        rows = [(v,z) for u,v,w,z,*_ in words if y < (v+z)/2 < b and (w < x or u > r)]
+        if len({round(v/4) for v,z in rows}) >= 3:
+            gap = _largest_gap(rows, y, b)
+            if gap > max(50, (b-y)*.40):
+                holes.append([round(y,1),round(b,1),round(gap,1)])
+    gap = _largest_gap([(a[1],a[3]) for a in words+images+vectors], 45, height-32)
+    return dict(overlap=hits, beside_image=holes, largest_gap_pt=round(gap,1))
+
+
+def _largest_gap(intervals, start, end):
+    biggest = 0
+    for top, bottom in sorted(intervals):
+        if bottom <= start or top >= end:
+            continue
+        biggest = max(biggest, top-start)
+        start = max(start, bottom)
+    return max(biggest,end-start)
+
+
+def wrap_collision(pdf):
+    """两字框中心落图内才自动撤销环绕。测不到坐标时沿用原有 TeX 日志检查。"""
+    return any(hit[2] >= 2 for page in _extract_pdf_pages(pdf)
+               for hit in page.get("layout", {}).get("overlap", []))
+
+
 def _extract_pdf_pages(pdf_path: Path) -> list[dict[str, Any]]:
     """提取 PDF 每页文本与图片计数（优先 fitz/pypdf，退回 pdftotext）。"""
     if not pdf_path.is_file():
@@ -63,6 +117,9 @@ def _extract_pdf_pages(pdf_path: Path) -> list[dict[str, Any]]:
                     "text": page.get_text("text") or "",
                     "images": len(page.get_images(full=False)),
                 })
+                metrics = _layout_metrics(page)
+                if metrics is not None:
+                    pages[-1]["layout"] = metrics
         return pages
     except Exception:
         pass
@@ -187,6 +244,10 @@ def check_compiled_pdf(
                 seen_ov.add(key)
                 severe_overfulls.append({"pt": pt, "lines": m.group(2) or ""})
 
+    layout = [dict(page=p["page"], **p["layout"]) for p in pages if "layout" in p]
+    # 没有结构越界的空白只供核查，不应打断学生自动出稿。
+    inspect_pages = [p["page"] for p in layout if p["overlap"] or p["beside_image"]
+                     or (1 < p["page"] < len(pages) and p["largest_gap_pt"] >= 118)]
     warnings: list[str] = []
     if not pages:
         warnings.append("未能读取 PDF 页面，请检查 PDF 文件和本机 PDF 读取组件")
@@ -216,6 +277,8 @@ def check_compiled_pdf(
         "page_count": len(pages),
         "first_page_blank": first_page_blank,
         "blank_pages": blank_pages,
+        "layout": layout,
+        "inspect_layout_pages": inspect_pages,
         "figure_count": len(incs),
         "missing_figures": missing_figures,
         "duplicate_figures": duplicate_figures,

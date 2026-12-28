@@ -109,6 +109,7 @@ ALL_STAGES: tuple[StageSpec, ...] = (
             "steps/04_pictures/tikz_critic.py",
             "steps/04_pictures/ppt_cleaner.py",
             "steps/04_pictures/ppt_edge_clean.py",
+            "steps/04_pictures/editor_panels.py",
             "steps/04_pictures/textdet_paddle.py",
         ),
     ),

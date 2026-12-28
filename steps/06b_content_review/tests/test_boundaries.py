@@ -260,6 +260,33 @@ class BoundariesTest(unittest.TestCase):
         self.assertTrue(all(len(b["lines"]) <= 6 for b in blocks))
         self.assertEqual([r["text"] for b in blocks for r in b["lines"]], lines)
 
+    def test_tail_preserves_its_own_evidence_even_when_first_part_is_full(self):
+        source = [f"formula{n:04d}" for n in range(cr.MAX_EVIDENCE + 1)]
+        index = [dict(kind="formula", norm=cr._norm(t), src=t, text=t, t=1, clock="00:01") for t in source]
+        rows = [dict(line=i+1,text=t) for i,t in enumerate(source)]
+        self.assertEqual(len(cr.attach_evidence(dict(lines=rows), index)), cr.MAX_EVIDENCE)
+        evidence = cr.attach_evidence(dict(lines=rows, continuation_line=len(rows)), index)
+        self.assertEqual([ev["src"] for ev in evidence], source)
+
+    def test_short_conclusion_stays_with_derivation_only_within_budget(self):
+        from unittest.mock import patch
+        start = [r"\begin{example}", "求和", r"\end{example}"] + ["中间推导"]*47
+        def split(tail, **limits):
+            source = start + tail
+            scan = self.scan("\n".join(source))
+            blocks = cr.build_blocks(scan, **limits)
+            self.assertEqual([r["line"] for b in blocks for r in b["lines"]], list(range(1,len(source)+1)))
+            return [len(b["lines"]) for b in blocks]
+        ending = [r"\tsmarkcopy{03:24}{故}", r"\[", "S=4.", r"\]"]
+        with patch.dict("os.environ", {"L2T_AUTO_PDF":"1","L2T_GPU_ECONOMY":"1"}):
+            self.assertEqual(split(ending), [54])
+            self.assertEqual(split(ending, max_lines=50), [50,4])
+            self.assertEqual(split(["因此得证。",r"\subsection{另一个问题}"]), [50,2])
+            self.assertEqual(split(["从而得证。",r"\begin{problem}", "求证", r"\end{problem}"]), [50,4])
+            self.assertEqual(split(["因此" + "x"*3300]), [50,1])
+        with patch.dict("os.environ", {"L2T_GPU_ECONOMY":"0"}):
+            self.assertEqual(split(ending), [50,4])
+
     def test_gpu_review_units_and_implication_hypothesis(self):
         from unittest.mock import patch
         s = self.scan("多项式\n不可约幂整除\n概率密度")

@@ -21,6 +21,43 @@ import figure_render as FR  # noqa: E402
 import figure_selection as FS  # noqa: E402
 
 
+class ConciseTest(unittest.TestCase):
+    def test_only_distinct_teaching_diagrams_become_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=pathlib.Path(tmp)
+            (d/"pictures").mkdir()
+            roles=[{},{"role":"装饰"},{"reference_only":True},{},{}]
+            blocks=[]
+            pics=[]
+            for i,role in enumerate(roles):
+                name=f"pictures/fig_{i:04}.png"
+                (d/name).write_bytes(b"same" if i<4 else b"new")
+                blocks.append(dict(kind="figure",image=name,text="坐标图"))
+                pics.append(dict(id=i,image=name,source_image="boards/1.png",refine=role))
+            (d/"pictures.json").write_text(json.dumps(dict(pictures=pics)),"utf8")
+            (d/"fuse.json").write_text(json.dumps(dict(sections=[dict(blocks=blocks)])),"utf8")
+            selected, refs = FS.collect_candidate_figures(d)
+            self.assertEqual([f["image"] for f in selected],[pics[0]["image"],pics[4]["image"]])
+            self.assertEqual([f["image"] for f in refs],[pics[2]["image"]])
+
+    def test_preserves_proof_and_questions(self):
+        s = r"""\begin{document}
+\maketitle
+\section{条件}
+我们可以看到，变量为 \(x_1\)。
+\begin{proof}
+我们可以看到，变量为 \(x_1\)。
+\end{proof}
+也就是说，能否约分？
+\end{document}"""
+        out = DW.concise_lecture(s)
+        self.assertIn('% jixue:dense', out)
+        self.assertEqual(out.count(r"\tableofcontents"), 1)
+        self.assertEqual(out.count("我们可以看到"), 1)
+        self.assertEqual(out.split(r"\begin{proof}")[1], s.split(r"\begin{proof}")[1])
+        self.assertEqual(DW.concise_lecture(out), out)
+
+
 class DshWriterConfigAndUtilsTest(unittest.TestCase):
     def test_fixed_default_patch_parameters(self):
         patch_txt = (ROOT / "steps/06_dsh_writer/dsh_patch.yml").read_text(encoding="utf-8")
@@ -116,6 +153,28 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
             DW._apply_node_tls_env(env)
             self.assertEqual(env["NODE_OPTIONS"].count("--use-system-ca"), 1)
 
+    def test_stalled_tail_requires_ordered_distinct_slides_and_matching_prose(self):
+        text = "\\section{计数}\n"+"原句。\n"*11
+        for i,time in enumerate(("08:00","11:00")):
+            text += rf"\tstamp{{{time}}}{{图 · {time} · figure:fig\_00{i}}}"+"\n"
+            text += "\\subsection{推导}\n"+"原句。\n"*4
+        marked=text.replace("原句。",r"\tsmarkcopy{01:00}{原句。}")
+        speech=[{"start":s,"text":"原句。"} for s in range(0,780,10)]
+        def align(txt,seg,clock,mode):
+            time=clock(seg["speech"][0]["start"])
+            return txt.replace("原句。",rf"\tsmarkcopy{{{time}}}{{原句。}}")
+        def recover(source,tagged):
+            return DW._recover_stalled_tail(tagged,source,speech,lambda n:f"{n//60:02}:00","copy")
+        with mock.patch.object(DW.J2T,"add_sentence_marks",side_effect=align):
+            out=recover(text,marked)
+            for t,n in (("01:00",11),("08:00",4),("11:00",4)):
+                self.assertEqual(out.count(r"\tsmarkcopy{"+t+"}"),n)
+            for other in ("08:00","06:00","08:15"):
+                old=marked.replace("11:00",other)
+                self.assertEqual(recover(text.replace("11:00",other),old),old)
+            self.assertEqual(recover(text+"额外内容",marked),marked)
+            self.assertEqual(recover(text,out),out)
+
     def test_inject_linked_timestamps_adds_macros_and_marks(self):
         with tempfile.TemporaryDirectory() as td:
             lec = pathlib.Path(td)
@@ -180,6 +239,41 @@ class DshWriterConfigAndUtilsTest(unittest.TestCase):
 
 
 class DshFigureSelectionAndNoSummaryTest(unittest.TestCase):
+    def test_missing_picture_time_uses_proven_ppt_frame_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            page = dict(image="boards/p.png",mode="ppt",t_start=151,t_done=190.7,t_picked=190.7,
+                        time_spans=[[151,190.7]])
+            pic = dict(id=4,figure_mode="ppt-direct",source_image=r"boards\p.png")
+            label = r"\tstamp{02:35}{图 · 02:35 · figure:fig\_0004}"
+            speech = r"\tsmarkcopy{02:35}{话语}"
+            for pages, photos, expected in [
+                    ([page],[pic],"03:10"),
+                    ([dict(page,t_start=180,time_spans=[[150,160],[180,190.7]])],[pic],"03:10"),
+                    ([page,page],[pic],"02:35"), ([page],[pic,pic],"02:35"),
+                    ([dict(page,t_picked=191)],[pic],"02:35"),
+                    ([dict(page,mode="classroom")],[pic],"02:35"),
+                    ([dict(page,time_spans=[[151,160],[180,190.7]])],[pic],"02:35"),
+                    ([dict(page,time_spans=[None])],[pic],"02:35"),
+                    ([page],[dict(pic,t_start=153,t_done=170)],"02:35")]:
+                (root/"pictures.json").write_text(json.dumps(dict(pictures=photos)),"utf8")
+                (root/"boards.json").write_text(json.dumps(dict(boards=pages)),"utf8")
+                result = FS.align_captured_frames(root,label+speech)
+                self.assertEqual(result,label.replace("02:35",expected)+speech)
+                self.assertEqual(FS.align_captured_frames(root,result),result)
+
+    def test_slide_time_requires_matching_source_and_time_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            page = dict(image="boards/b.png", mode="ppt", t_picked=17)
+            pic = dict(image="pictures/f.png", source_image=page["image"], t_start=11, t_done=20)
+            (root / "pictures.json").write_text(json.dumps(dict(pictures=[pic])), "utf8")
+            for changes, expected in [({},17), (dict(mode="classroom"),None),
+                                      (dict(t_picked=25),None), (dict(image="other.png"),None)]:
+                data = dict(boards=[dict(page, **changes)])
+                (root / "boards.json").write_text(json.dumps(data), "utf8")
+                self.assertEqual(FS._load_pictures_index(root)["f.png"].get("_slide_time"), expected)
+
     """覆盖全部 18 项选图复用、版本优选、排版兼容与取消小结自动化测试场景。"""
 
     def test_question_does_not_prove_the_requested_label_is_on_an_empty_peer(self):

@@ -28,6 +28,30 @@ class ChangedReviewTests(unittest.TestCase):
         with patch.dict(review.os.environ, L2T_GPU_ECONOMY="0"):
             self.assertIs(review._patch_proposer(primary, cfg), primary)
 
+    def test_parallel_challenges_bound_concurrency_and_propagate_failure(self):
+        from threading import Barrier, Lock
+        claims = [dict(line=n) for n in range(4)]
+        pair = Barrier(2,timeout=4)
+        lock = Lock()
+        busy = peak = 0
+        def verify(item):
+            nonlocal busy, peak
+            with lock:
+                busy += 1
+                peak = max(busy,peak)
+            pair.wait()
+            item["proof"] = item["line"]
+            with lock:
+                busy -= 1
+        review._challenge_claims(claims,verify,parallel=True)
+        self.assertEqual(peak,2)
+        self.assertEqual([x["proof"] for x in claims],list(range(4)))
+        def fail(item):
+            if item["line"]==2:
+                raise ValueError("invalid review")
+        with self.assertRaises(ValueError):
+            review._challenge_claims(claims,fail,parallel=True)
+
     def test_priority_preserves_source_order_and_failures(self):
         class Pool:
             map = staticmethod(map)

@@ -462,7 +462,7 @@ def _exec_notes(ex: Execution, job: dict, params: dict,
         except Cancelled:
             raise
         except Exception as exc:
-            ex.log(f"个人副本处理异常，完整讲义已保留，继续归档：{exc}", "warn")
+            ex.log(f"个人副本处理异常，高密度讲义已保留，继续归档：{exc}", "warn")
     _maybe_auto_publish_cloud(work, params, ex)
     if audio_only:
         pipeline.export_transcript(work)

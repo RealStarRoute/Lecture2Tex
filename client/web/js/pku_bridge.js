@@ -1477,16 +1477,11 @@
 
     const cacheKey = '__l2t_view_cache_' + cid;
 
-    let selectedEdition = window.JixueEditions?.defaultEdition || '';
-    const editionKey = '__l2t_edition_' + cid;
-    try {
-      const saved = localStorage.getItem(editionKey);
-      if (/^(full|brief)-(red|blue|yellow)$/.test(saved)) selectedEdition = saved;
-    } catch (_) {}
+    const editions = window.JixueEditions;
+    let selectedEdition = editions?.preferred(cid) || 'brief-red';
     panel.addEventListener('change', event => {
       if (!event.target.matches('[data-edition]')) return;
-      selectedEdition = event.target.value;
-      try { localStorage.setItem(editionKey, selectedEdition); } catch (_) {}
+      selectedEdition = editions?.remember(cid, event.target.value) || 'brief-red';
     });
 
     function renderViewObject(view) {
@@ -1523,7 +1518,7 @@
               ${chub.managed ? '<p class="l2t-sub">自动分享讲义 PDF 和清理后的 TeX 正文，自动下载本机缺少的 PDF。</p>' : ''}
             </div>
             <div class="l2t-actions">
-              ${window.JixueEditions?.picker(selectedEdition) || ''}
+              ${editions?.picker(selectedEdition) || ''}
               ${cloudBtnHtml}
               ${cloudPubHtml}
               ${sync.running ? `<button type="button" class="l2t-btn" disabled>正在同步讲义${sync.total ? ' ' + sync.done + '/' + sync.total : '…'}</button>` :
@@ -2051,7 +2046,7 @@
             play_url: playUrl,
           });
           if (res && res.ok) showToast((res.msg || '已开始后台下载并生成讲义 PDF') +
-            (edition ? '。完整讲义会保留，所选副本完成后另存到导出目录。' : ''));
+            (edition ? '。所选配色的讲义完成后另存到导出目录。' : ''));
           else showToast((res && res.error) || '请先点击一次「观看原视频」');
         } catch (err) {
           showToast('提交生成任务失败：' + err.message);

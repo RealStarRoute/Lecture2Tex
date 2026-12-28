@@ -158,3 +158,17 @@ class VisualImpactTest(unittest.TestCase):
                        dict(areas=[[1,89,None,0]]),dict(areas=[[1,89,102,False]])):
             with self.assertRaises(ValueError):
                 measure(self.pdf,dict(r,**change))
+
+    def test_gpu_reader_limit_strictly_below_three_percent(self):
+        rows = [(90,100+20*i,"line") for i in range(25)]
+        review = self.make([rows]*4, areas=[[1,89,142,0]])
+        result = measure(self.pdf, review, gpu_local=True)
+        self.assertEqual(result["reading_impact_pct"], 3)
+        self.assertEqual(result["reading_limit_pct"], 3)
+        self.assertFalse(result["reading_ok"])
+        self.assertTrue(measure(self.pdf, review)["reading_ok"])
+        review["areas"] = [[1,89,122,0]]
+        self.assertTrue(measure(self.pdf, review, gpu_local=True)["reading_ok"])
+        for change in (dict(omissions=["omission"]), dict(serious_errors=["error"]),
+                       dict(coverage_verified=False)):
+            self.assertFalse(measure(self.pdf, dict(review, **change), gpu_local=True)["reading_ok"])

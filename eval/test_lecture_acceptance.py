@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lecture_acceptance import both_judges_logged, measure, score
-from desktop_acceptance import timing, reconcile, review_chain_ok
+from desktop_acceptance import timing, reconcile, review_chain_ok, costs
 
 
 class TestDesktopAcceptance(unittest.TestCase):
@@ -23,15 +23,76 @@ class TestDesktopAcceptance(unittest.TestCase):
             timing(job,120000)
 
     def test_local_video_target_counts_install_queue_and_retries(self):
-        job = dict(params_json='{}', created_at=35, started_at=305, finished_at=1235, attempt=2)
+        job = dict(params_json='{}', created_at=35, started_at=305, finished_at=754, attempt=2)
         result = timing(job, None, gpu_local=True)
         self.assertTrue(result["time_ok"])
         self.assertFalse(result["first_attempt"])
         self.assertTrue(timing(dict(job,attempt=1),None,gpu_local=True)["first_attempt"])
         self.assertFalse(result["from_click"])
-        self.assertEqual(result["seconds"], 1200)
+        self.assertEqual(result["seconds"], 719)
+        self.assertFalse(timing(dict(job, finished_at=755), None, gpu_local=True)["time_ok"])
         job["params_json"] = '{"requested_at":33}'
         self.assertFalse(timing(job, None, gpu_local=True)["time_ok"])
+
+    def test_peak_cost_includes_cached_tokens_retries_and_unlabeled_edition(self):
+        batch = dict(stage="write", status="ok", price_source="gateway_estimate",
+                     model="deepseek/deepseek-v4.1-flash-1214", cost_cny=.502, call_count=4,
+                     prompt_tokens=200000, cached_tokens=100000, completion_tokens=100000)
+        retry = dict(batch, status="error", call_count=1, cost_cny=.1, prompt_tokens=100000,
+                     cached_tokens=0, completion_tokens=0)
+        summary = dict(calls=5, estimated_cny=.602, unpriced=0, prompt_tokens=300000,
+                       cached_tokens=100000, completion_tokens=100000)
+        receipt = dict(summary, job_id="a", stages={"write": summary})
+        focus = dict(retry, stage="讲义重点导读", model="qwen/qwen3.5-plus",
+                     cost_cny=.096, completion_tokens=5000, prompt_tokens=90000)
+        result = costs(receipt, "a", [batch, retry], [focus], gpu_local=True)
+        self.assertTrue(result["receipt_ok"])
+        self.assertEqual(result["e2e_cny"], .698)
+        self.assertEqual(result["peak_stage_cny"]["write"], 1.204)
+        self.assertEqual(result["peak_cny"], 1.3)
+        self.assertFalse(result["cost_ok"])
+        self.assertTrue(costs(receipt, "a", [batch, retry], [focus])["cost_ok"])
+        self.assertTrue(costs(receipt, "a", [batch, retry], [], gpu_local=True)["cost_ok"])
+        for change in (dict(model="unknown"), dict(cached_tokens=None), dict(cached_tokens=200001),
+                       dict(prompt_tokens=0, cached_tokens=0, completion_tokens=0), dict(cached_tokens=99999),
+                       dict(price_source=None), dict(cost_cny=None)):
+            result = costs(receipt, "a", [dict(batch, **change), retry], [], gpu_local=True)
+            self.assertFalse(result["cost_ok"])
+            self.assertIsNone(result["peak_cny"])
+        self.assertFalse(costs(receipt, "a", [batch], [], gpu_local=True)["cost_ok"])
+        self.assertFalse(costs(dict(receipt, missing_token_calls=1), "a", [batch, retry],
+                               [], gpu_local=True)["cost_ok"])
+        self.assertFalse(costs(receipt, "a", [batch, retry],
+                              [dict(focus, price_source="unknown")], gpu_local=True)["cost_ok"])
+
+    def test_actual_billing_stages_not_a_fixed_number_of_ocr_calls(self):
+        from desktop_acceptance import gpu_coverage
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            def bill(stage):
+                return dict(stage=stage, status="ok", cost_cny=.01,
+                            price_source="gateway_estimate", prompt_tokens=1)
+            base = [bill("6/7 云端分章写稿"), bill("6/7 内容校验")]
+            speech = "1/7 2/7 5/7 语音分节 6/7 6b/7 7/7"
+            (work/"boards.json").write_text('{"boards":[]}', encoding="utf8")
+            result = gpu_coverage(work, base, speech)
+            self.assertTrue(result["stages_ok"] and result["billing_coverage_ok"])
+            (work/"boards.json").write_text('{"boards":[{}]}', encoding="utf8")
+            done = "1/7 3/7 首轮 2/7 4/7 3/7 终稿 5/7 6/7 6b/7 7/7"
+            for filename in ("ocr.json", "ocr.pass1.json"):
+                (work/filename).write_text('{"model":"OpenAI-compatible API"}', encoding="utf8")
+            first = bill("3/7 板级 OCR · 首轮 ‖ ASR 转写（并行）")
+            for label in ("3/7 板级 OCR · 终稿 ‖ 4/7 板书手绘图提取（并行）",
+                          "3/7 板级 OCR · 终稿（讲话上下文）"):
+                bills = [*base, first, bill(label)]
+                self.assertTrue(gpu_coverage(work, bills, done)["billing_coverage_ok"])
+                for i in range(len(bills)):
+                    partial = bills[:i] + bills[i+1:]
+                    self.assertFalse(gpu_coverage(work, partial, done)["billing_coverage_ok"])
+            (work/"ocr.pass1.json").unlink()
+            (work/"ocr.json").write_text('{"model":"PaddleOCR-VL-1.6"}', encoding="utf8")
+            self.assertTrue(gpu_coverage(work, base, done.replace("首轮",""))["billing_coverage_ok"])
 
     def test_committed_full_candidate_requires_proof(self):
         last = dict(scope="candidate_full_document", review_config_id="cfg", review_status="ok",
@@ -87,6 +148,50 @@ class TestDesktopAcceptance(unittest.TestCase):
                 doc.new_page().insert_text((35,40), "完整讲义·北大红", fontname="china-s")
                 doc.save(pdf)
             self.assertFalse(verify())
+
+    def test_dense_header_uses_real_ink_links_and_lecture_identity(self):
+        from desktop_acceptance import check_personal_pdf
+        import tempfile
+        import time
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("需要 PyMuPDF")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            master = root / "build" / "2026-12-16.pdf"
+            master.parent.mkdir()
+            master.write_bytes(b"%PDF-original")
+            (root / "pku_meta.json").write_text(
+                '{"course_name":"数分","date":"2026-12-16 08:00"}', encoding="utf8")
+            pdf = root / "数分_讲义·湖水蓝.pdf"
+            events = ["正在生成个人副本：讲义·湖水蓝", f"个人副本已保存至 {pdf}"]
+            url = "http://59.110.126.113/"
+            def check(ink="134F90", uri=url, title="数分", hour="08:00", edition="brief-blue"):
+                with pymupdf.open() as doc:
+                    for i in (1, 2):
+                        page = doc.new_page()
+                        color = tuple(c/255 for c in bytes.fromhex(ink))
+                        page.insert_text((40,33), "记学", fontname="china-s", color=color)
+                        page.insert_text((200,33), "下载记学", fontname="china-s")
+                        page.insert_text((248,33), url)
+                        page.insert_text((530,33), str(i), color=color)
+                        if uri:
+                            page.insert_link(dict(kind=pymupdf.LINK_URI, uri=uri,
+                                             **{"from": pymupdf.Rect(200,20,370,36)}))
+                        page.insert_text((40,64), title if i==1 else "正文", fontname="china-s")
+                        if i==1:
+                            page.insert_text((40,90), "2026年12月16日"+hour, fontname="china-s")
+                            page.insert_text((40,120), "目录 第一节", fontname="china-s")
+                    doc.save(pdf)
+                return check_personal_pdf(pdf, master, edition, events, 0, time.time()+1)["personal_pdf_ok"]
+            self.assertTrue(check())
+            self.assertTrue(check(edition="full-blue"))
+            self.assertFalse(check(ink="941F2B"))
+            self.assertFalse(check(uri=""))
+            self.assertFalse(check(uri="https://example.com/"))
+            self.assertFalse(check(title="高代"))
+            self.assertFalse(check(hour="10:10"))
 
     def test_personal_delivery_requires_final_attempt_not_an_older_copy(self):
         import json

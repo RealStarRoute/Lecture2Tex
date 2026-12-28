@@ -18,7 +18,7 @@ r"""beautify.py —— ④c 手绘图美化：剔掉混进来的正文字 → �
    写 ``fig_XXXX_vec.pdf``（矢量，任意缩放不糊），同时出一张预览 ``fig_XXXX_vec.png``。
 
 全部是确定性的本地计算（DBNet 推理 + OpenCV + PyMuPDF），不调云端。
-文字检测不可用（没有 paddle 环境）时跳过第 1 步，照样平滑矢量化。
+文字检测不可用时，只对有明确坐标轴的单幅函数图识别跨框字行，其他图照常平滑矢量化。
 
 用法
 ====
@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from refine_figures import CROP_PAD, chalk_to_paper, pad_box  # noqa: E402
+from slide_context import chalk_axis_box  # noqa: E402
 
 VEC_SCALE = 6            # 矢量化前放大倍数：板面 1 px → 6 px，轮廓够平滑
 PROSE_SHARE = 0.6        # 一条笔画 ≥60% 落在正文框里才删
@@ -291,6 +293,119 @@ def write_vector(mask: np.ndarray, scale: int, pdf_path: Path, png_path: Path,
 
 # ─────────────────────────────────────────────── 一张图
 
+def _axis_region(board, box, pic):
+    """Return a crop + native-scale mask of proven outside writing, or abstain.
+
+    A single crossing pair of strokes must occupy most of the plot. Inspect
+    *beyond* the crop to distinguish a severed line of prose from a tick label.
+    Never trim a stroke attached to the graph, including a touched annotation.
+    """
+    refine = pic.get("refine")
+    answer = refine.get("answer") if isinstance(refine, dict) else None
+    caption = answer.get("caption") if isinstance(answer, dict) else None
+    if (not isinstance(caption, str) or not re.search("函数|曲线|坐标系", caption) or "=" not in caption
+            or re.search("多条|两条|两幅|分段|跳跃|间断|数轴|关系|二分|辅助|交点|切线|对比|比较|"
+                         "阴影|几何|单位圆|空心|实心|面积|向量|Heaviside", caption)
+            or pic.get("board_mode") != "classroom"):
+        return None
+    left, top, right, bottom = box
+    h, w = board.shape[:2]
+    if not (0 <= left < right <= w and 0 <= top < bottom <= h) or min(bottom-top, right-left) < 80:
+        return None
+    wide = right-left >= 2.25*(bottom-top)
+    if wide:
+        narrow = chalk_axis_box(board, box)
+        if not narrow:
+            return None
+        left, top, right, bottom = narrow
+    bw, bh = right-left, bottom-top
+    if max(bw, bh) > 550:
+        return None
+    xl, xr = max(0,left-bw//2), min(w,right+bw//2)
+    yt, yb = max(0,top-bh//5), min(h,bottom+bh//5)
+    crop = board[yt:yb,xl:xr]
+    if np.mean(crop[:,:,1].astype(np.int16)-crop[:,:,2] > 8) < .55:
+        return None
+    # Work at 2x: one-pixel chalk strokes may not be connected at 1x.
+    fg = (soft_ink(crop,2) > .2).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(fg)
+    main = []
+    for i,(x,y,dx,dy,_) in enumerate(stats[1:],1):
+        x,y,dx,dy = map(int, (x,y,dx,dy))
+        if not (.45*bw <= dx/2 <= 1.1*bw and .55*bh <= dy/2 <= 1.05*bh
+                and left < xl+x/2+dx/4 < right and top < yt+y/2+dy/4 < bottom):
+            continue
+        component = (labels[y:y+dy,x:x+dx] == i).astype(np.uint8)
+        cols = cv2.dilate(component, np.ones((1,11),np.uint8)).sum(0)
+        rows = cv2.dilate(component, np.ones((11,1),np.uint8)).sum(1)
+        if cols.max() < .67*dy or rows.max() < .64*dx:
+            continue
+        main.append((i, xl+x/2, yt+y/2, dx/2, dy/2, yt+(y+int(rows.argmax()))/2))
+    if len(main) != 1:
+        return None
+    axis, a, c, length, height, baseline = main[0]
+    b = a + length
+    if not (top-3 <= c and c+height <= bottom+3 and left-.1*bw <= a and b <= right+.1*bw):
+        return None
+    # Individual glyphs outside a protected cross. Require a row of other
+    # glyphs extending substantially past the crop, with no large gaps.
+    glyphs, omit = [], set()
+    for i,(x,y,dx,dy,mass) in enumerate(stats[1:],1):
+        if i == axis or mass < 8:
+            continue
+        X,Y,U,V = xl+x/2, yt+y/2, xl+(x+dx)/2, yt+(y+dy)/2
+        if wide and U-X > .8*bw and V <= c+3 and V-Y < .16*bh:
+            omit.add(i)   # top board rail
+        # A large cut-off enclosure beside the axis. Keep the x label in
+        # the gap; only strokes wholly inside that enclosure can follow it.
+        if (X > b+.07*length and X < right < U-.2*length and
+                U-X > .45*length and V-Y > .3*height and
+                np.count_nonzero((stats[1:,0] >= x) & (stats[1:,1] >= y)
+                                 & (stats[1:,0] < x+dx) & (stats[1:,1] < y+dy)) >= 4):
+            omit.add(i)
+            for j,(sx,sy,sw,sh,_) in enumerate(stats[1:],1):
+                if x+dx*.10 <= sx and sx+sw <= x+dx and y <= sy and sy+sh <= y+dy*1.4:
+                    omit.add(j)
+        exterior = wide and (U < a or X > b+.15*length)
+        if (((wide and U <= a+.08*length) or X >= b-.32*length)
+                and (exterior or V < baseline-.08*height or Y > baseline+.15*height)
+                and U-X < .27*length and V-Y < (.32 if exterior else .25)*height):
+            glyphs.append((X,Y,U,V,i))
+    for X,Y,U,V,i in glyphs:
+        if not (X < right and U > left and Y < bottom and V > top):
+            continue
+        side = 1 if X >= b-.32*length else -1
+        edge = right if side == 1 else -left
+        # No erasing within the plot except text above the curve that
+        # demonstrably belongs to the neighbouring column.
+        if side == 1 and X < b-.04*length and V > c+.13*height:
+            continue
+        run = sorted((min(side*x,side*u), max(side*x,side*u)) for x,y,u,v,j in glyphs
+                     if side*(x+u-X-U)>0 and abs(y+v-Y-V) < .24*height)
+        end = max(side*X,side*U)
+        count = 0
+        for lo, hi in run:
+            if lo-end > (.23 if end >= edge or count >= 2 else .15)*height:
+                break
+            end = max(hi,end)
+            count += 1
+        if count >= 3 and end > edge+.17*length:
+            omit.add(i)
+    if not omit:
+        return None
+    # Tiny detached dots in the same written glyph.
+    for x,y,u,v,j in glyphs:
+        if j not in omit and (v-y) < .06*height and any(
+                k in omit and X-1 <= x <= U+1 and Y-2 < y < V+2 for X,Y,U,V,k in glyphs):
+            omit.add(j)
+    removed = np.isin(labels, list(omit)).astype(np.uint8)
+    removed = cv2.dilate(removed, np.ones((5,5),np.uint8))
+    removed[cv2.dilate((labels == axis).astype(np.uint8),np.ones((5,5),np.uint8)) > 0] = 0
+    rect = [min(left,int(a)),top,max(right,int(np.ceil(b))),bottom]
+    x,y,r,t = rect
+    return rect, removed[2*(y-yt):2*(t-yt),2*(x-xl):2*(r-xl)]
+
+
 def beautify_one(v: Path, pic: dict, polys: list | None, ink: str = INK_DEFAULT) -> dict:
     board = cv_image_io.imread(str(v / pic["source_image"]))
     if board is None:
@@ -298,6 +413,10 @@ def beautify_one(v: Path, pic: dict, polys: list | None, ink: str = INK_DEFAULT)
     H, W = board.shape[:2]
     box = [int(x) for x in (pic.get("bbox_refined") or pic["bbox_native"])]
     audit: dict = {}
+    axis_region = _axis_region(board, box, pic) if polys is None else None
+    if axis_region:
+        box, removal = axis_region
+        audit["plot_box"] = box
     # 在补全后的框外再留一圈，再按剔完正文的墨迹收紧
     pb = pad_box(box, W, H, pad=0.08)
     region = board[pb[1]:pb[3], pb[0]:pb[2]]
@@ -309,12 +428,15 @@ def beautify_one(v: Path, pic: dict, polys: list | None, ink: str = INK_DEFAULT)
         audit.update({"prose_boxes": len(prose), "inner_text_boxes": len(inner),
                       "strokes_dropped": n_drop})
     else:
-        audit["textdet"] = "不可用，未剔正文"
+        audit["textdet"] = "不可用，按坐标轴与跨框字行净化" if axis_region else "不可用，未剔正文"
     # 图框外（余量区）的墨迹不要：只在原图框里取紧框
     keep = np.zeros_like(ink_hi)
     bx0, by0 = (box[0] - pb[0]) * s, (box[1] - pb[1]) * s
     bx1, by1 = (box[2] - pb[0]) * s, (box[3] - pb[1]) * s
     keep[by0:by1, bx0:bx1] = ink_hi[by0:by1, bx0:bx1]
+    if axis_region:
+        keep[by0:by1,bx0:bx1][cv2.resize(removal, (bx1-bx0, by1-by0),
+                                        interpolation=cv2.INTER_NEAREST) > 0] = 0
     tb = tight_box(keep)
     if tb is None:
         audit["error"] = "剔完正文没有墨迹了，保留纸面图"

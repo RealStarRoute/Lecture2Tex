@@ -14,6 +14,32 @@ import pdf_check as PC  # noqa: E402
 
 
 class PdfCheckTest(unittest.TestCase):
+    def test_flow_geometry_does_not_confuse_gallery_or_centered_figure_with_hole(self):
+        page = mock.Mock()
+        page.rect.width, page.rect.height = 600, 840
+        page.get_xobjects.return_value = []
+        page.get_text.return_value = [(42,y,156,y+10,"正文") for y in (70,84,98,112)]
+        page.get_image_info.return_value = [{"bbox": (390,70,560,245)}]
+        self.assertTrue(PC._layout_metrics(page)["beside_image"])
+        page.get_image_info.return_value.append({"bbox": (35,140,300,242)})
+        self.assertFalse(PC._layout_metrics(page)["beside_image"])
+        page.get_image_info.return_value = [{"bbox": (200,70,400,245)}]
+        self.assertFalse(PC._layout_metrics(page)["beside_image"])
+        self.assertEqual(PC._layout_metrics(page)["largest_gap_pt"],563)
+
+    def test_collision_needs_two_word_centers_and_ignores_touching_caption(self):
+        page = mock.Mock()
+        page.rect.width, page.rect.height = 600, 840
+        page.get_xobjects.return_value = []
+        page.get_image_info.return_value = [{"bbox": (390,70,560,245)}]
+        page.get_text.return_value = [(400,243,530,258,"图注"),(372,75,392,88,"正文")]
+        self.assertFalse(PC._layout_metrics(page)["overlap"])
+        with mock.patch.object(PC,"_extract_pdf_pages") as extract:
+            for count in (1,2):
+                page.get_text.return_value.append((401,90+count*14,456,100+count*14,"重叠"))
+                extract.return_value = [{"layout":PC._layout_metrics(page)}]
+                self.assertEqual(PC.wrap_collision(None),count == 2)
+
     def test_dense_chemistry_table_wraps_only_between_formulas(self):
         from tex_to_pdf import _wrap_formula_lists
         cell = r"\(\mathrm{H^{+},\, Li^{+},\, Sn^{4+}}\)"

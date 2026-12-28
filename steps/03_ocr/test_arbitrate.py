@@ -44,6 +44,40 @@ class MathTokensTest(unittest.TestCase):
 
 
 class DisputesTest(unittest.TestCase):
+    def test_same_printed_notation_needs_no_third_image(self):
+        for left, right in [
+                ("注（$B=1$）", "注 ($B=1$)"), ("– 统计规律", "- 统计规律"),
+                (r"$v_p \bar{v} \sqrt{\overline{v^2}}$",
+                 r"$v_p \quad \overline{v} \quad \sqrt{\overline{v^2}}$"),
+                (r"$\begin{array}{c}x_{1}\\x_{2}\end{array}$",
+                 r"$\begin{matrix}x_1\\x_2\end{matrix}$")]:
+            self.assertFalse(A.disputes([left], [right]))
+        for left, right in [
+                (r"$1\quad 2$", "$12$"), ("$a-b$", "$a+b$"),
+                (r"$\begin{array}{c}x_{1}\\x_{2}\end{array}$",
+                 r"$\begin{matrix}x_1\\x_3\end{matrix}$")]:
+            self.assertFalse(A._same_notation(left, right))
+        self.assertTrue(A.disputes(["注（$B=1$）"], ["注 ($B=0$)"]))
+
+    def test_local_wrap_needs_all_fragments_and_still_checks_siblings(self):
+        row = "液体的质量为$1$千克，温度为$300$开尔文。"
+        wrap = ["液体的质量", "为$1$千克，温度为$300$", "开尔文。"]
+        self.assertFalse(A.disputes([row, "标签甲"], wrap + ["标签乙"]))
+        self.assertFalse(A.disputes(wrap + ["标签乙"], [row, "标签甲"]))
+        self.assertTrue(A.disputes(wrap, [row.replace("300", "310")]))
+        self.assertTrue(A.disputes(wrap, [row], [row.replace("300", "310")]))
+        self.assertFalse(A._reflowed([row], wrap * 2))
+        self.assertFalse(A._reflowed([row], wrap[:-1]))
+        self.assertFalse(A._reflowed([row], wrap[::-1]))
+
+    def test_identical_equation_moved_between_numbered_descriptions(self):
+        one, two = "1) 能量", "2) 约束"
+        eq = r" $\frac{1}{T}=\left(\frac{\partial S}{\partial E}\right)_{V,N}$"
+        self.assertFalse(A.disputes([one + eq, two], [one, two + eq]))
+        self.assertTrue(A.disputes([one + eq, two], [one, two + eq.replace("T", "V")]))
+        self.assertTrue(A.disputes([one + eq], [one, two + eq]))
+        self.assertTrue(A.disputes([one + eq, two], [two + eq]))
+
     def test_notation_only_and_real_changes(self):
         for a, b in [(r"$\bar{y} \implies B$", r"$\overline{y} \Longrightarrow B$"),
                      (r"$\bar{\alpha}$", r"$\overline{\alpha}$"),
@@ -54,6 +88,21 @@ class DisputesTest(unittest.TestCase):
                      ("$u > v$", "$u < v$"), ("$x-y$", "$x+y$"),
                      ("$p_1$", "$p_2$"), (r"$\Rightarrow x$", r"$\rightarrow x$")]:
             self.assertEqual(A.disputes([a], [b]), [(0, b, a)])
+
+    def test_decimal_derivative_exponent_and_interval_boundaries(self):
+        for left, right in [(r"$x^{n+1}=a$", r"$x^n+1=a$"),
+                            (r"$f'(x)=2x$", r"$f(x)=2x$"),
+                            (r"$v=0.735R$", r"$v=0735R$"),
+                            (r"$I=[0,1)$", r"$I=[0,1]$"),
+                            (r"$a_{i+j}+k$", r"$a_{i+j+k}$")]:
+            self.assertEqual(A.disputes([left], [right]), [(0, right, left)])
+        for left, right in [("（1）热机效率", "(1) 热机效率"),
+                            ("（框内文字）给定 $x$ 与 $y$", "给定 $x$ 与 $y$"),
+                            (r"$N_{\text{A}}$", r"$N_A$"),
+                            (r"$a_{\alpha}x$", r"$a_\alpha x$"),
+                            (r"$E_{0}=0$", r"$E_0=0$"),
+                            (r"$T_1 \longrightarrow T_2$", r"$T_1 \rightarrow T_2$")]:
+            self.assertFalse(A.disputes([left], [right]))
 
     def test_exact_row_is_reserved_but_duplicate_still_available(self):
         first, second = "$F_1=ma$", "$F_2=ma$"

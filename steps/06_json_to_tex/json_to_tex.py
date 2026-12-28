@@ -2958,7 +2958,7 @@ def main(argv=None) -> int:
         body=full_body_for_preamble,
     )]
     # 分节按教学逻辑重排后，节标题本身就是一份提纲：放个目录
-    if len(bodies) >= 3:
+    if bodies:
         L.append(r"{\small\tableofcontents}\medskip")
         L.append("")
     L.append(r"\noindent\colorbox{yellow!20}{\parbox{\dimexpr\linewidth-2\fboxsep}{"

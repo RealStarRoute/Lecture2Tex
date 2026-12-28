@@ -85,7 +85,7 @@ _LAYOUT = re.compile(r"\\(?:left|right|limits|displaystyle|quad|qquad|[,;:!]|tex
 def math_tokens(s: str) -> list[str]:
     """一行里决定数学含义的记号序列：命令、字母、数字、运算/关系符。
 
-    汉字、标点、花括号、空白、排版命令一律不算——两轮只差这些的不值得仲裁
+    忽略普通文字标点、空白和排版命令，保留小数点、导数撇号与数学分组——两轮只差这些的不值得仲裁
     （首版连 ``\\leq``/``\\le``、句号都拿去问，31 处分歧里大半是这种，模型
     反而趁机改坏了 ``$\\square$`` 这类本来对的地方，TER 2.0% → 2.2~2.6%）。
     """
@@ -94,7 +94,28 @@ def math_tokens(s: str) -> list[str]:
     # 证毕记号（□ / \\square / \\boxed{…}）不影响数学含义，模型又最爱在这里乱选
     s = re.sub(r"\\boxed\{[^{}]*\}|\\(?:square|Box|blacksquare)(?![A-Za-z])", " ", s)
     s = _LAYOUT.sub(" ", s)
-    return re.findall(r"\\[A-Za-z]+|[A-Za-z0-9]|[=<>+\-|^_/]", s)
+    s = re.sub(r"\\longrightarrow\b", lambda _: r"\to", s)
+    s = re.sub(r"\\longleftarrow\b", lambda _: r"\leftarrow", s)
+    s = re.sub(r"[（(]([\u4e00-\u9fff，、。 ]+)[）)]", r"\1", s)
+    s = re.sub(r"（(?=[\u4e00-\u9fff])|(?<=\$)）(?=[\u4e00-\u9fff])", "", s)
+    s = s.replace("（", "(").replace("）", ")").replace("$", "")
+    s = re.sub(r"\{\s*\{\s*([a-zA-Z0-9]|\\[a-zA-Z]+)\s*\}\s*\}", r"{\1}", s)
+    # 先分词再归并单符号上下标，避免将 {\alpha}x 拼成命令 \alphax。
+    # 保留复合上下标边界、导数阶数、小数点与区间端点。
+    parts = re.findall(r"\\[A-Za-z]+|[A-Za-z0-9]|[=<>+\-|^_/′'×÷±≤≥≠∓{}]|(?<=\d)\.(?=\d)"
+                       r"|[()\[\]]", s)
+    result, groups = [], []
+    for i, token in enumerate(parts):
+        if token == "{":
+            scoped = bool(i and parts[i-1] in ("_", "^")
+                          and not (i+2 < len(parts) and parts[i+2] == "}"))
+            groups.append(scoped)
+            if not scoped:
+                continue
+        if token == "}" and not (groups and groups.pop()):
+            continue
+        result.append(token)
+    return result
 
 
 SIBLING_SIMILARITY = 0.8   # 兄弟板上的行混着别的内容，配对门槛更高
@@ -117,15 +138,52 @@ def _best(cand: list[str], ln: str) -> tuple[str, float]:
     return best, score
 
 
-def _same_notation(a: str, b: str) -> bool:
+def _notation_tokens(line: str) -> tuple[str, ...]:
     """只消除能逐字符对上的排版差异，不把公式中的 >、- 或竖线当作列表符。"""
-    def normalized(line):
-        line = re.sub(r"^\s*[-•➤>]\s*(?=\*?[\u4e00-\u9fff])", "•", line)
-        line = re.sub(r"\\(?:Longrightarrow|implies)\b", r"\\Rightarrow", line)
-        # 单个带横线的变量。复合表达式和上下极限的作用范围不在这里归并。
-        line = re.sub(r"\\overline\{([a-zA-Z]|\\[a-zA-Z]+)\}", r"\\bar{\1}", line)
-        return re.findall(r"\\[A-Za-z]+|\S", line)
-    return normalized(a) == normalized(b)
+    line = line.replace("（", "(").replace("）", ")")
+    line = re.sub(r"^\s*[-–•➤>]\s*(?=\*?[\u4e00-\u9fff])", "•", line)
+    line = re.sub(r"\\(?:Longrightarrow|implies)\b", r"\\Rightarrow", line)
+    # 单个带横线的变量。复合表达式和上下极限的作用范围不在这里归并。
+    line = re.sub(r"\\overline\{([a-zA-Z]|\\[a-zA-Z]+)\}", r"\\bar{\1}", line)
+    # 单列居中的 array 与 matrix。保留行分隔、外括号、所有单元格及复合上下标。
+    line = re.sub(r"\\begin\{array\}\{c\}((?:(?!\\(?:begin|end)\b|&).)*)\\end\{array\}",
+                  r"\\begin{matrix}\1\\end{matrix}", line)
+    line = re.sub(r"([_^])\{([a-zA-Z0-9])\}", r"\1\2", line)
+    # 完整数字按一个 token 比较，1\quad 2 与 12 不能视为同一读数。
+    return tuple(x for x in re.findall(r"\\[A-Za-z]+|\\.|\d+(?:\.\d+)?|\S", line)
+                 if x not in (r"\quad", r"\qquad"))
+
+
+def _same_notation(a: str, b: str) -> bool:
+    return _notation_tokens(a) == _notation_tokens(b)
+
+
+def _reflowed(lines: list[str], other: list[str]) -> set[str]:
+    """同一板上，完整的唯一长行能与另一轮的连续 2–3 行逐字互证。"""
+    rows = [_notation_tokens(x) for x in other if x.strip()]
+    runs = Counter(rows)
+    for i in range(1, len(rows)):
+        runs[rows[i-1] + rows[i]] += 1
+        if i >= 2:
+            runs[rows[i-2] + rows[i-1] + rows[i]] += 1
+    single = set(rows)
+    keys = [(line, _notation_tokens(line)) for line in lines if line.strip()]
+    counts = Counter(t for _, t in keys)
+    return {line for line, t in keys
+            if len(t) >= 10 and t not in single and counts[t] == runs[t] == 1}
+
+
+def _moved_formula(a: str, b: str, current: list[str], previous: list[str]) -> bool:
+    """同一独立公式在两轮附到不同编号的条目，不可用另一条目覆盖当前正文。"""
+    item = r"(\d{1,2}\)\s*.*?[\u4e00-\u9fff].*?)\s*(\$[^$=]+=[^$]+\$)"
+    left, right = re.fullmatch(item, a), re.fullmatch(item, b)
+    if not left or not right or not _same_notation(left[2], right[2]):
+        return False
+    if left[1].split(")", 1)[0] == right[1].split(")", 1)[0]:
+        return False
+    # 另一个编号的正文也必须分别在两版原文中完整出现，不能只凭公式相似。
+    return (sum(_same_notation(x, right[1]) for x in current) == 1
+            and sum(_same_notation(x, left[1]) for x in previous) == 1)
 
 
 def _label_rows(lines: list[str]) -> dict[str, tuple[str, ...]]:
@@ -167,6 +225,88 @@ def _same_label_group(a: str, b: str) -> bool:
     return len(left) == len(right) or not set(left).intersection(right)
 
 
+def _display_tokens(expr: str) -> tuple[str, ...]:
+    """只比较独立数学段的排版。保留数字边界、命令、复合下标及每个撇号。"""
+    # 两种单列文字分类表，不能推广到有对齐列、条件或嵌套环境的公式。
+    table = re.fullmatch(r"\\left\s*\\\{\s*\\begin\{array\}\{l\}"
+                         r"([\s\S]*?)\\end\{array\}\s*\\right\.", expr.strip())
+    if table and all(re.fullmatch(r"\s*\\text\s*\{\s*[\u4e00-\u9fff]+\s*\}\s*", row)
+                     or ("=" in row and re.fullmatch(r"(?:[a-zA-Z0-9_+\-=()\s]|\\[a-zA-Z]+)+", row))
+                     for row in table[1].split(r"\\")):
+        expr = r"\begin{cases}" + table[1] + r"\end{cases}"
+    expr = re.sub(r"\\Bigg(?=\s*\|\s*_)", r"\\bigg", expr)
+    # Only dotted list continuations after a comma, never decimal points.
+    expr = re.sub(r"(?<=,)\s*\.\.\.(?=\s*(?:,|\\rightarrow\b|$))", r"\\dots ", expr)
+    expr = re.sub(r"(?<!\\)\\ ", " ", expr)
+    expr = re.sub(r"_\{\\text\{([A-Z])\}\}", r"_{\\mathrm{\1}}", expr)
+    expr = re.sub(r"\^\s*\{\s*\\prime\s*\}", "'", expr)
+    expr = re.sub(r"([_^])\s*\{\s*([A-Za-z0-9])\s*\}", r"\1\2 ", expr)
+    # x_1' 与 x'_1 都给 x 加撇，x_{1'} 中的撇却属于下标。
+    expr = re.sub(r"([A-Za-z])\s*_\s*([A-Za-z0-9])\s*'(?!')", r"\1'_\2 ", expr)
+    return tuple(t for t in re.findall(r"\\[A-Za-z]+|\\.|\d+(?:\.\d+)?|\S", expr)
+                 if t not in (r"\quad", r"\qquad"))
+
+
+def _display_equivalent(a: str, b: str) -> bool:
+    """整行逐段一致才免第三次看图，不参与两轮 OCR、配对或相邻板页匹配。"""
+    if "$" not in a + b:
+        if not re.fullmatch(r"[\u4e00-\u9fff（）(),，;；0-9\s]+", a + b) or not re.search(
+                r"[\u4e00-\u9fff]", a):
+            return False
+        widths = str.maketrans("（），；", "(),;")
+        return (re.findall(r"\d+|\S", a.translate(widths)) ==
+                re.findall(r"\d+|\S", b.translate(widths)))
+    # 文本段中的空格可能分隔单词，只支持单字母标号与完整的中文标签。
+    if any("$$" in line or re.search(
+            r"\\[$^_'%]|\\(?:mbox|verb|hbox)\b|\\text(?!\s*\{\s*(?:[A-Z]|[\u4e00-\u9fff]+)\s*\})",
+            line) for line in (a, b)):
+        return False
+    left, right = a.split("$"), b.split("$")
+    def prose(parts):
+        # Distinguish words and digit groups while folding full-width punctuation.
+        return [re.findall(r"[A-Za-z]+|\d+|\S", s.translate(str.maketrans("（），：", "(),:")))
+                for s in parts]
+    return (len(left) == len(right) and len(left) % 2 == 1 and
+            prose(left[::2]) == prose(right[::2]) and
+            all(_display_tokens(x) == _display_tokens(y)
+                for x, y in zip(left[1::2], right[1::2])))
+
+
+def _other_equation(line, candidate, current, previous):
+    """A vote can replace only one row. Do not import a neighbouring equation."""
+    # A single aligned system is sometimes emitted as a full first formula
+    # followed by indented variants. Require BOTH row labels on BOTH reads.
+    def tag(value):
+        m = re.search(r"\(\s*(?:\\(?:text|mathrm)\{([A-Z]{2,5})\}|([A-Z]{2,5}))\s*\)\s*\$?\s*$", value)
+        return (m[1] or m[2]) if m else None
+
+    if r"\phantom" in line and r"\frac" in candidate:
+        a, b = tag(line), tag(candidate)
+        if a and b and a != b and all(
+                sum(tag(v) == key for v in rows) == 1
+                for rows in (current, previous) for key in (a,b)):
+            return True
+    match = re.fullmatch(r"\s*\$([^$]+?)\\q?quad\b([^$]+)\$\s*", line)
+    if match and all(re.search(r"=|\\propto\b", x) for x in match.groups()):
+        parts = [_notation_tokens("$"+x+"$") for x in match.groups()]
+        rows = [_notation_tokens(x) for x in previous if x.strip()]
+        if (_notation_tokens(candidate) in parts and all(rows.count(p) == 1 for p in parts)
+                and rows.index(parts[1]) == rows.index(parts[0])+1):
+            return True
+    # A joined pair of full equations cannot replace just one of its two
+    # matching lines. Check both left and right sides in order, not substrings.
+    if candidate.count("=") == 2 and line.count("=") == 1 and r"\frac" in line:
+        match = re.fullmatch(r"\s*\$([^$=]+=[^$=]+?)\\q?quad\b([^$=]+=[^$=]+)\$\s*", candidate)
+        if match:
+            def key(value):
+                return re.sub(r"_\{([A-Za-z])\}", r"_\1", _fp(value))
+            pair = tuple(key("$"+x+"$") for x in match.groups())
+            if key(line) in pair and pair[0] != pair[1]:
+                rows = [key(x) for x in current if x.strip()]
+                return all(rows.count(v) == 1 for v in pair) and rows.index(pair[1]) == rows.index(pair[0])+1
+    return False
+
+
 def disputes(pass1: list[str], final: list[str],
              siblings: list[str] | None = None) -> list[tuple[int, str, str]]:
     """终稿每一行的「另一种读法」；数学记号不同的列为分歧 (终稿行号, 终稿, 另一种)。
@@ -189,6 +329,9 @@ def disputes(pass1: list[str], final: list[str],
             continue
         split = _regrouped(final, cand)
         joined = _regrouped(cand, final)
+        if source is pass1:
+            split.update(_reflowed(final, cand))
+            joined.update(_reflowed(cand, final))
         for i, ln in enumerate(final):
             if i in out or not ln.strip() or _fp(ln) in counts or ln in split:
                 continue
@@ -198,9 +341,15 @@ def disputes(pass1: list[str], final: list[str],
             # 另一行已被逐字匹配，不再把它借来顶替本行。确有多份的例外。
             if counts[_fp(best)] <= final_counts[_fp(best)]:
                 continue
+            if source is pass1 and (_moved_formula(ln, best, final, cand)
+                                    or _other_equation(ln, best, final, cand)):
+                continue
             if (math_tokens(best) != math_tokens(ln) and _same_label_group(ln, best)
                     and not _same_notation(ln, best)):
                 out[i] = (i, ln, best)
+    # 保留混合争议整批原始上下文、编号与 A/B 次序，不改变有实质差异的投票。
+    if out and all(_display_equivalent(a, b) for _, a, b in out.values()):
+        return []
     return [out[i] for i in sorted(out)]
 
 
@@ -306,8 +455,8 @@ def arbitrate_board(client, image, pass1_doc: dict, final_doc: dict,
                     pass
     opts = {}
     if native_slide and min(img.shape[:2]) >= 1000:
-        from board_ocr import slide_view
-        img = slide_view(img)
+        from board_ocr import slide_request_view
+        img = slide_request_view(img)
         # 全高清课件和两次转写一样保持原生采样，避免先插值放大再缩回传输上限。
         opts["jpeg_quality"] = max(95, int(client.cfg["jpeg_quality"]))
     elif upscale > 1.0:

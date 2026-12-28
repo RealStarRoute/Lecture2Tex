@@ -76,7 +76,7 @@ def _reading_units(page, lines):
     return units
 
 
-def _measure(pdf, review):
+def _measure(pdf, review, *, gpu_local=False):
     import pymupdf
     data = pdf.read_bytes()
     if review["pdf_sha256"] != sha256(data).hexdigest():
@@ -153,9 +153,10 @@ def _measure(pdf, review):
         raise ValueError("缺少正文或未定位的错误")
     fraction = affected / total
     pct = round(100*fraction, 3)
+    limit = 3 if gpu_local else 5
     omissions, serious = review.get("omissions"), review.get("serious_errors")
     complete = review.get("coverage_verified") is True and omissions == [] and not unmeasurable
-    return dict(reading_impact_pct=pct, reading_issues=len(issues),
+    return dict(reading_impact_pct=pct, reading_limit_pct=limit, reading_issues=len(issues),
                 line_center_impact_pct=round(100*center_affected/total, 3),
                 reading_impact_scope="已排版正文的受影响高度并集占比，图另审，未排版的缺漏单列",
                 reading_omissions=len(omissions) if isinstance(omissions, list) else None,
@@ -165,17 +166,17 @@ def _measure(pdf, review):
                 # 共用段落分别计入各问题，总占比跨问题去重。
                 issue_impact=[dict(issue=name, pct=round(100*h/total,3))
                               for name, h in zip(issues, impact)],
-                reading_ok=(fraction < .05 and pct < 5 and complete and serious == [])), rectangles
+                reading_ok=(fraction < limit/100 and pct < limit and complete and serious == [])), rectangles
 
 
-def measure(pdf, review):
-    return _measure(pdf, review)[0]
+def measure(pdf, review, *, gpu_local=False):
+    return _measure(pdf, review, gpu_local=gpu_local)[0]
 
 
-def annotate(pdf, review, output):
+def annotate(pdf, review, output, *, gpu_local=False):
     """Save an independent, annotated audit copy. Never touch the published file."""
     import pymupdf
-    result, rectangles = _measure(pdf, review)
+    result, rectangles = _measure(pdf, review, gpu_local=gpu_local)
     data = pdf.read_bytes()
     if sha256(data).hexdigest() != review["pdf_sha256"]:
         raise ValueError("复核期间 PDF 已变更")

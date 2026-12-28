@@ -58,6 +58,7 @@ import os
 
 import argparse
 import datetime as _dt
+import copy
 import hashlib
 import json
 import re
@@ -113,7 +114,12 @@ SCHEMA_VERSION = 3
 #: pgl-43：限无移行、独立分块的末尾完整小节，在前区撤回后按实际稿件重新双验、双审。
 #: pgl-44：刚体运动符号和角动量分解核对。
 #: pgl-45：加权分配验算、定义联动及物理量上下文复核。
-REPORT_VERSION = "pgl-45" if os.getenv("L2T_GPU_ECONOMY") == "1" else "pgl-18"
+#: pgl-46：第二路与同块仲裁共享只读输入前缀，各自独立判定。
+#: pgl-47：整段重写时可回传未改行的范围，原文展开后照常双验与复审。
+#: pgl-49：按章节和符号筛除无关联的远处局部赋值，检查越垒概率前因子一致性。
+#: pgl-50：同一小节的短结论随推导复核，保留原始定位与两路评审。
+#: pgl-51：分开核验单态与能级、瞬时量与统计平均、熵的斜率与曲率。
+REPORT_VERSION = "pgl-51" if os.getenv("L2T_GPU_ECONOMY") == "1" else "pgl-18"
 
 #: 分块预算：块太大容易超上下文，太小会把一段推导切碎。
 DEFAULT_BLOCK_LINES = 80
@@ -352,10 +358,13 @@ def _review_context(scan, rows):
         return ""
     first, last = rows[0]["line"], rows[-1]["line"]
     left, right = policy.neighbors(scan, first, last, radius=10)
+    # 保留跨节原句供显式引用，不把别题中同名量的赋值或坐标约定作为本题已知条件。
+    gpu = os.getenv("L2T_GPU_ECONOMY") == "1"
     excerpt = "\n".join((
-        "相邻原文仅用于核对条件和公式衔接，不在此处报错。下节条件不得倒用。",
+        ("下节条件不得倒用。局部赋值与坐标约定不跨题套用，明确沿用时回查原题。"
+         if gpu else "相邻原文仅用于核对条件和公式衔接，不在此处报错。下节条件不得倒用。"),
         "前接：" + left[-1800:], "后接：" + right[:1800],
-        build_symbol_ledger(scan, first), policy.context(scan, first),
+        build_symbol_ledger(scan, first), policy.context(scan, first, rows=rows if gpu else None),
     ))
     material = "".join(r["text"] for r in rows)
     if re.search("聚点|导集|去心邻域|孤立点",material):
@@ -365,12 +374,26 @@ def _review_context(scan, rows):
         excerpt += ("\n上下极限分开核验，注意仅单侧无界的数列。二分逼近时按每种分支分别检查"
                     "上下端点的单调性及逼近目标。区别性质本身与证明该性质时允许引用的定理。")
     excerpt = PGL.recall_context(scan, rows, excerpt)
-    if os.getenv("L2T_GPU_ECONOMY") != "1":
+    if not gpu:
         return excerpt
     # 相邻上下文不参与逐字 quote 定位。
     excerpt = re.sub(r"\\tsmarkcopy\{[0-9:]+\}(?=\{)", "", excerpt)
     excerpt += "\n展示公式前后可能是同一句话，跨行读至句号再判断主语、谓语、修饰语和限定条件。"
     target = "\n".join(r["text"] for r in rows)
+    if "熵" in target or "微观态" in target:
+        nearby = "\n".join(scan.get("lines", [])[max(0,first-60):last+60])
+        excerpt += policy.occupation_evidence(nearby)
+        if "可分辨粒子" in target and "总能量" in target:
+            import math
+            pairs = set(re.findall(
+                r"(?<!\d)([2-9])\s*个可分辨粒子分布在总能量\s*\\\((\d{1,2})E\\\)",target))
+            if len(pairs) == 1:
+                n,q = map(int,next(iter(pairs)))
+                if 0 < q <= 18:
+                    excerpt += (f"\n核查下列模型是否适用：{n}个可分辨粒子作为有标签的槽，"
+                                f"{q}个同质能量单位分入各槽。若层从零起、等距、无额外限制和简并，"
+                                f"隔板法计有序分配 C({n+q-1},{n-1})={math.comb(n+q-1,n-1)}。"
+                                "不要把能量单位同质误当成粒子不可分辨，另核对题设与能级权重。")
     # 同块同式只提供真实定位。各处条件可能不同，仍须逐行指控、复核与验收。
     repetitions = {}
     for row in rows:
@@ -396,6 +419,14 @@ def _review_context(scan, rows):
                     "A 与 B 同为假不构成反例。对不可约幂 p^k 整除 gh，先分开处理零因子情形，再比较"
                     " g 和 h 中 p 的次数之和与 k，若前者少于 k 则核算后者至少为几、取幂后是否足够。"
                     "分清整个全称命题换名与只交换结论中的一部分，不能仅因不对称否定命题。")
+    if re.search(r"费米|玻色|\bFD\b|\bBE\b",target) and re.search(r"占据|分布|简并",target):
+        excerpt += ("\n区分单态和整个能级。费米单态取值0或1，均值恰等于被占概率；玻色单态均值可超1。"
+                    "按原式分别代入三种符号，核对指数前系数、图示参数和经典极限。")
+    if re.search("负温|负热容|熵能曲线",target):
+        excerpt += ("\n固定体积和粒子数时，熵对能量的一阶导数是1/T。"
+                    "负温看斜率，负热容看曲率；先分清类比、瞬态与内部平衡再核验。")
+    if re.search("动能|热运动",target) and re.search("均分|不确定|等温|平均值",target):
+        excerpt += "\n检查瞬时量与统计平均是否混同，先核对符号是否已定义为均方根或均值。"
     if re.search("热容|热量|热导|熵变|热流|态密度", target):
         excerpt += ("\n热学核算：先按物体编号列出各自交换量的正方向再代入。"
                     "区分总量、密度、速率与通量，核算描述曲线的极限和斜率，阶乘等式代小整数验证。"
@@ -541,6 +572,30 @@ def build_blocks(scan: dict, *, max_lines: int = DEFAULT_BLOCK_LINES,
         if in_env_depth == 0 and (len(cur) >= eff_max_lines or n_chars >= eff_max_chars):
             flush()
     flush()
+    if batch_prose:
+        # 例题环境结束后沿用 50 行软界限，常把同一小节的最后一式或附图单独送审。
+        # 只收回节尾短续文，不能跨标题、并入新题或增加独立命题数量。
+        for i in range(len(blocks)-1, 0, -1):
+            prev, tail = blocks[i-1], blocks[i]
+            if (tail["section_line"] != prev["section_line"] or len(tail["lines"]) > 14
+                    or (i+1 < len(blocks) and blocks[i+1]["section_line"] == tail["section_line"])):
+                continue
+            joined = prev["lines"] + tail["lines"]
+            if len(joined) > min(max_lines, 64) or sum(len(r["text"])+8 for r in joined) > sem_max_chars:
+                continue
+            text = "\n".join(r["text"] for r in tail["lines"])
+            if (re.search(r"\\(?:(?:sub)*section|paragraph|item|begin\{(?:problem|exercise)|chapter)\b|"
+                          r"(?m:^\s*(?:习题|例题|例\s*\d|问题))", text)
+                    or _SEMANTIC_HEAD_ENV_RE.search(text) or _SEMANTIC_BODY_ENV_RE.search(text)):
+                continue
+            lead = re.sub(r"^\\tsmarkcopy\{[\d:]+\}\{", "", text.lstrip())
+            if not re.match(r"(?:故|因此|从而|于是|代入|即得|由此|所以|\\begin\{center\})", lead):
+                continue
+            prev["continuation_line"] = tail["lines"][0]["line"]
+            prev["lines"] = joined
+            prev["headings"] = [h for h in scan["headings"]
+                                if joined[0]["line"] <= h["line"] <= joined[-1]["line"]+3]
+            blocks.pop(i)
     return blocks
 
 
@@ -709,6 +764,17 @@ def _nearby_equations(rows, index):
 
 def attach_evidence(block: dict, index: list[dict]) -> list[dict]:
     """给一块配证据：先按文本对齐（板书原文=讲义原文），再退回本节讲解。"""
+    if block.get("continuation_line"):
+        # 分别选取题干和结尾的证据，避免合并后共享的名额挤掉结果行的原始板书。
+        boundary = block["continuation_line"]
+        sources = []
+        for before in (True, False):
+            rows = [r for r in block["lines"] if (r["line"] < boundary) == before]
+            if rows:
+                for ev in attach_evidence({"title": block.get("title"), "lines": rows}, index):
+                    if ev not in sources:
+                        sources.append(ev)
+        return sources
     body = _norm("".join(x["text"] for x in block["lines"]))
     picked: list[dict] = []
     seen = set()
@@ -1182,6 +1248,82 @@ def reusable_votes(report, cfg):
     return votes
 
 
+def _complete_pair(result):
+    score = result.get("score") or {}
+    lanes = result.get("lanes") or []
+    return bool(
+        result.get("status") == "ok" and result.get("checked") is True and not result["failures"]
+        and score.get("n_valid") == 2 and score.get("n_failed") == 0
+        and (result.get("coverage") or {}).get("independent_lanes") == 2
+        and [lane.get("id") for lane in lanes] == ["judge-1", "judge-2"]
+        and all(lane.get("official") and lane.get("independent")
+                and lane.get("status") == "ok" and not lane.get("rejected") for lane in lanes)
+    )
+
+
+def _unanimous_findings(result):
+    """只保存两路同时指出的原始问题，不缓存依赖完整候选稿的辩护或裁决。"""
+    claims = result.get("consensus")
+    focus = result.get("focus") or {}
+    return bool(
+        claims and _complete_pair(result) and not result["pending"] and result.get("items") == claims
+        and focus.get("enabled") and focus.get("candidates") == 0 and focus.get("status") != "failed"
+        and all(item.get("confirmed") and item.get("independent_votes") == 2
+                and set(item.get("independent_lanes") or ()) == {"judge-1", "judge-2"}
+                and item.get("provenance") != "focus_review" and not item.get("invalid")
+                for item in claims)
+    )
+
+
+def _all_clues_refuted(result):
+    """双路都完成且每条疑点都已被定点复核明确否决。仍保留所有待核记录。"""
+    pending = result.get("pending")
+    focus = result.get("focus") or {}
+    return bool(
+        pending and _complete_pair(result) and not result["consensus"] and result.get("items") == pending
+        and focus.get("enabled") and focus.get("status") == "ok"
+        and focus.get("upheld") == focus.get("promoted") == 0
+        and focus.get("candidates") == focus.get("refused") == len(pending)
+        and all(not entry.get("invalid") and entry.get("focus_verdict") == "reject"
+                and str(entry.get("focus_why") or "").strip() for entry in pending)
+    )
+
+
+def _challenge_claims(claims, check, *, parallel):
+    """独立指控并行，结果原位记录，任何子任务异常均交给原分块失败路径。"""
+    if parallel and len(claims) > 1 and len({id(item) for item in claims}) == len(claims):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(check, claims))
+    else:
+        for item in claims:
+            check(item)
+
+
+def _generated_metadata(block):
+    """Only two exact forms emitted by the writer, never arbitrary TeX/comments."""
+    rows = block["lines"]
+    toc = r"\begingroup\setcounter{tocdepth}{1}\small\tableofcontents\endgroup\medskip"
+    return bool(rows) and all(
+        r["text"].strip() == toc or re.fullmatch(r"% packets: [0-9]+-[0-9]+", r["text"].strip())
+        for r in rows)
+
+
+def _model_scope(rule_hits, *, local_scope):
+    metadata_lines = []
+    if (not local_scope and os.environ.get("L2T_GPU_ECONOMY") == "1"
+            and os.environ.get("L2T_AUTO_PDF") == "1"):
+        # A preface consisting solely of the generated TOC, or an isolated
+        # packet marker after a full block, has no mathematical proposition.
+        # Keep any rule hit, never turn an empty lecture into a successful pass.
+        substantive = [(b,h) for b,h in rule_hits if h or not _generated_metadata(b)]
+        if substantive and len(substantive) < len(rule_hits):
+            metadata_lines = [r["line"] for b,h in rule_hits if not h and _generated_metadata(b)
+                              for r in b["lines"]]
+            rule_hits = substantive
+    return rule_hits, metadata_lines
+
+
 def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                reference=None, rubric=None, progress=None,
                blocks: list[dict] | None = None, previous=None, repair_votes=None) -> dict:
@@ -1205,17 +1347,27 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     store_votes = (os.environ.get("L2T_GPU_ECONOMY") == "1" and cfg.get("id")
                    and cfg.get("workflow") == "repeat-and-aggregate" and cfg.get("runs") == 2)
     votes = reusable_votes(previous, cfg) if store_votes else {}
+    refuted = None
+    unanimous = None
     if repair_votes is not None:
-        # 连续纠错只复用本任务内相同作用域的干净双票，包括原始行号、完整证据及前后文。
+        # 连续纠错只复用本任务内相同作用域的双票，包括原始行号、完整证据及前后文。
         other = getattr(complete, "__dict__", {}).get("second_judge")
         if repair_votes.get("primary") is not complete or repair_votes.get("secondary") is not other:
             repair_votes.clear()
             repair_votes.update(primary=complete, secondary=other)
         votes = repair_votes.setdefault("records", {})
-    fingerprints = [""] * len(blocks)
+        if (store_votes and cfg.get("focus_review", True)
+                and callable(other) and other is not complete):
+            # 定点否决与干净双票严格隔离，既不写入 clean_votes 也不从报告读取。
+            refuted = repair_votes.setdefault("refuted", {})
+            unanimous = repair_votes.setdefault("unanimous", {})
     # 先独立计算确定性证据，检查失败也不会被模型的沉默抵消。
     rule_hits = [(block, list(policy.rule_findings(block))) for block in blocks]
 
+    rule_hits, metadata_lines = _model_scope(rule_hits, local_scope=local_scope)
+    blocks = [b for b,_ in rule_hits]
+    new_findings = [None] * len(blocks)
+    fingerprints = [""] * len(blocks)
     # 对真实远端 HTTP 端点（complete.is_remote_http=True）启用分块并发，把长讲义耗时压缩 ~4×；
     # 测试里的假回调与本地 127.0.0.1 假端点保持严格串行以维持顺序确定性。
     workers = int(cfg.get("workers") or os.environ.get("CONTENT_REVIEW_WORKERS") or 8)
@@ -1234,7 +1386,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
         if repair_votes is None:
             return review_fingerprint(payload, cfg, reference, rubric)
         data = [REPORT_VERSION, cfg, local_scope, block, payload["evidence"],
-                payload["context"], reference, rubric]
+                payload["context"], reference, rubric, bool(getattr(complete, "is_remote_http", False))]
         return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     def _eval_one(pair: tuple[int, dict]):
@@ -1244,13 +1396,23 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
         payload = {"title": block["title"], "lines": block["lines"],
                    "evidence": evidence, "context": ctx_ledger}
         try:
+            res = None
             if store_votes and not rule_hits[i-1][1]:
                 fp = fingerprints[i-1] = fingerprint(block, payload)
+                if refuted is not None and fp in refuted:
+                    # 复原原判、两路打分和定点轨迹，再走正常分级和汇总；不跳过确定性规则。
+                    res = copy.deepcopy(refuted[fp])
+                    res["reused"] = True
+                    return i, block, evidence, res, None
                 rec = votes.get(fp)
                 if rec:
                     res = dict(status="ok", consensus=[], pending=[], failures=[], reused=True,
-                               score=dict(value=rec["value"], per_run=rec["scores"], n_valid=2, n_failed=0))
+                               score=dict(value=rec["value"], per_run=list(rec["scores"]), n_valid=2, n_failed=0))
                     return i, block, evidence, res, None
+                if unanimous is not None and fp in unanimous:
+                    # 只跳过盲评请求，下面的全文语境反证、分级和裁决仍用当前稿执行。
+                    res = copy.deepcopy(unanimous[fp])
+                    res["reused"] = True
             # 普通块双路快筛；重点块、抽检块和任何疑点均走完整精审。
             if (getattr(complete, "is_remote_http", False)
                     and cfg["workflow"] == "decompose-then-judge"
@@ -1265,11 +1427,14 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                 if (fast["status"] == "ok" and fast["score"]["n_valid"] >= 2
                         and not any(fast.get(k) for k in ("items", "consensus", "pending"))):
                     return i, block, evidence, fast, None
-            res = PGL.review(payload, complete=complete,
-                             workflow=cfg["workflow"], runs=cfg["runs"],
-                             aggregate=cfg["aggregate"],
-                             reference=reference, rubric=rubric,
-                             focus=cfg.get("focus_review", True), verify_upheld=False)
+            if res is None:
+                res = PGL.review(payload, complete=complete,
+                                 workflow=cfg["workflow"], runs=cfg["runs"],
+                                 aggregate=cfg["aggregate"],
+                                 reference=reference, rubric=rubric,
+                                 focus=cfg.get("focus_review", True), verify_upheld=False)
+                if unanimous is not None and fingerprints[i-1] and _unanimous_findings(res):
+                    new_findings[i-1] = copy.deepcopy(res)
             # 远端单块截断/失败导致非 ok 时：_call_json 已做过单次扩容（8192→16384）重试，
             # 若仍未完成且块行数 >= 20，直接拆分为两半重审；仍未完成则标记 unreviewed，绝不静默放行。
             if (getattr(complete, "is_remote_http", False) and res.get("status") != "ok"
@@ -1322,7 +1487,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                 else:
                     res = dict(res)
                     res["status"] = "unreviewed"
-            for item in res["consensus"]:
+            def challenge_one(item):
                 if policy.contextual_rebuttal(item, scan):
                     item["severity"] = "E"
                 else:
@@ -1331,6 +1496,8 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
                             and (res.get("focus") or {}).get("attempts") == 1):
                         item["focus_reviewer"] = res["focus"].get("reviewer")
                     item["severity"] = policy.challenge(item, payload, complete, scan=scan)
+            # 两票完成后，该块的两个请求槽可用于独立核查。每条争议内部仍先辩护再仲裁。
+            _challenge_claims(res["consensus"], challenge_one, parallel=use_parallel and http_backend and store_votes)
             return i, block, evidence, res, None
         except Exception as exc:                       # noqa: BLE001
             return i, block, evidence, None, exc
@@ -1416,7 +1583,15 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
     if repair_votes is not None and status == "ok":
         for row in per_block:
             if row.get("fingerprint"):
-                votes[row["fingerprint"]] = dict(scores=row["per_run"], value=row["score"])
+                votes[row["fingerprint"]] = dict(scores=list(row["per_run"]), value=row["score"])
+        if refuted is not None:
+            # 等所有线程完成才发布，失败、拆块合并、无效引文及任何未决项均重审。
+            for i, _, _, res, _ in evaluated:
+                fp = fingerprints[i-1]
+                if fp and not res.get("reused") and _all_clues_refuted(res):
+                    refuted[fp] = copy.deepcopy(res)
+                elif fp and new_findings[i-1] is not None:
+                    unanimous[fp] = new_findings[i-1]
 
     telemetry = complete.get_stats() if callable(getattr(complete, "get_stats", None)) else {}
     other = getattr(complete, "__dict__", {}).get("second_judge")
@@ -1428,7 +1603,7 @@ def run_review(scan: dict, index: list[dict], *, complete, cfg: dict,
         "blocks": blocks, "rule_hits": rule_hits, "per_block": per_block, "confirmed": confirmed,
         "pending": pending, "pending_truncated": max(0, total_pending - len(pending)),
         "failures": failures, "review_status": status, "review_status_reason": reason,
-        "n_lines": n_lines, "block_scores": scores, "telemetry": telemetry,
+        "n_lines": n_lines, "generated_metadata_lines": metadata_lines, "block_scores": scores, "telemetry": telemetry,
     }
 
 
@@ -1632,6 +1807,7 @@ def build_report(*, notes_path: Path, fuse_path: Path | None, scan: dict,
             "unreviewed_block_pct": unreviewed_block_pct,
             "unreviewed_ranges": unreviewed_ranges,
             "lines": total_body_lines,
+            "generated_metadata_lines": result.get("generated_metadata_lines", []),
             "reviewed_lines": reviewed_lines,
             "line_coverage_pct": line_cov_pct,
             "propositions": prop_cov,
@@ -2281,6 +2457,62 @@ def _rollback_guidance(report, issue, scan):
     return []
 
 
+def _retry_neighbor(report, issue, scan):
+    """复查在修补区旁发现同一推导的另一处错误，须用正式稿的原有引用重新定位。"""
+    n = issue.get("tex_line")
+    if (not issue.get("confirmed") or issue.get("severity") not in ("A", "B")
+            or issue.get("category") != "formula_error" or issue.get("rule")
+            or not n or (issue.get("tex_line_end") or n) != n or not issue.get("review_refs")
+            or not 1 <= n <= len(scan["lines"]) or not issue.get("quote")
+            or scan["lines"][n-1].count(issue["quote"]) != 1 or policy.linked_faults(issue, scan)):
+        return []
+    anchor = _issue_anchor(issue, scan)
+    if not anchor:
+        return []
+    refs = {ref["line"] for ref in issue["review_refs"]
+            if ref.get("line") and ref.get("sha256")
+            and ref["sha256"] == policy._reference_hash(scan, ref["line"], n)}
+    for record in reversed(report.get("candidate_reviews") or []):
+        spans = [s for s in record.get("rejected_spans", ()) if s.get("anchor") == anchor]
+        if not spans:
+            continue
+        # 只处理上次已双验通过而在同一区域复查被否决的单一邻句。
+        findings = record.get("findings", [])
+        if (len(spans) != 1 or record.get("status") != "errors"
+                or (record.get("scope") or {}).get("kind") != "changed_regions"
+                or not any(_issue_anchor(old, scan) == anchor and _dual_acceptance(old)
+                           for old in record.get("acceptance", []))):
+            return []
+        at = spans[0].get("finding_index")
+        if not isinstance(at, int) or not 0 <= at < len(findings):
+            return []
+        finding = findings[at]
+        quote = finding.get("quote") or ""
+        j = finding.get("tex_line")
+        if (not finding.get("confirmed") or finding.get("severity") not in ("A","B")
+                or finding.get("category") != issue["category"] or finding.get("rule")
+                or not finding.get("reason") or finding["reason"] != spans[0].get("reason")
+                or not (finding.get("check") or finding.get("counterexample") or finding.get("verification"))
+                or j not in refs or not 0 < abs(j-n) <= LPATCH.CONTEXT_LINES
+                or (finding.get("tex_line_end") or j) != j or not 3 <= len(quote) <= 100
+                or not re.search(r"[\u4e00-\u9fff]", quote)
+                or scan["heading_at"](n) != scan["heading_at"](j)
+                or scan["lines"][j-1].count(quote) != 1
+                or sum(quote in row for row in scan["lines"]) != 1
+                or not all(LPATCH._is_plain(scan["units"], k) for k in (n,j))):
+            return []
+        # 仅限明确的语义复现，不能授权改题干、公式、下一例或改动后才有的句子。
+        lo, hi = sorted((n, j))
+        if (not any(term in issue["quote"] and term in (issue.get("reason") or "") and term in finding["reason"]
+                    for term in re.findall(r"(?=([\u4e00-\u9fff]{2}))", quote))
+                or any(re.search(r"\\(?:begin|end|item|label|includegraphics|caption|ref|cite|hypertarget|"
+                                 r"[a-z]*section|[a-z]*paragraph)\b|[%？?]|另设|另取|已知|题设|下一例|例题|反例",
+                                 row) for row in scan["lines"][lo-1:hi])):
+            return []
+        return [dict(line=j,quote=quote,editable=True)]
+    return []
+
+
 def _proof_excerpt(proof, limit):
     """并列复核常先肯定前几项，末项才说明真正的否决原因。"""
     if len(proof) <= limit:
@@ -2350,7 +2582,15 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
     errors = list(report.get("confirmed_errors") or [])
     wide = repair_round_no == 3
     calculation_pairs = _calculation_pairs(scan, errors)
-    plan = LPATCH.rewrite_ranges(scan, errors) if wide else LPATCH.plan_ranges(scan, errors)
+    retry_links = {}
+    if (repair_round_no == 2 and os.getenv("L2T_AUTO_PDF") == "1" and os.getenv("L2T_GPU_ECONOMY") == "1"
+            and (report.get("notes") or {}).get("sha256") == hashlib.sha256(before_raw).hexdigest()):
+        for idx, issue in enumerate(errors):
+            links = _retry_neighbor(report, issue, scan)
+            if links:
+                retry_links[idx] = links
+    plan = (LPATCH.rewrite_ranges(scan, errors) if wide else
+            LPATCH.plan_ranges(scan, errors, **({"retry_links": retry_links} if retry_links else {})))
     applied: list[dict] = []
     refused: list[dict] = list(plan["refused"])
     deferred: list[dict] = list(plan.get("deferred") or [])
@@ -2610,7 +2850,7 @@ def prepare_local_patches(*, notes_path: Path, report: dict, scan: dict,
 
     base = {"scope": "local_patch", "candidates": len(plan["candidates"]),
             "errors": len(errors), "applied": applied, "refused": refused,
-            "calculation_pairs": calculation_pairs,
+            "calculation_pairs": calculation_pairs, "retry_links": retry_links,
             "deferred": deferred,
             "before_sha256": hashlib.sha256(before_raw).hexdigest(),
             "before_text": before_text, "before_raw": before_raw}
@@ -2924,20 +3164,34 @@ def report_status_word(doc: dict, *, cfg: dict, notes_sha: str, fuse_sha: str,
 # CLI
 # ═══════════════════════════════════════════════════════════════════════
 def _compile_retry_state(doc, *, cfg, notes_sha, fuse_sha, fuse_found):
-    """只还原三轮纠错用尽后的错误结论，不改变通过判据，也不把局部复查当作初审。"""
+    """同任务编译失败时还原已完成的审校结论，局部复查仍不可跨任务复用。"""
     try:
         if (not fuse_found or not fuse_sha or cfg["mode"] != "model" or cfg.get("endpoint_error")
                 or cfg["runs"] != 2 or cfg["workflow"] not in ("repeat-and-aggregate", "decompose-then-judge")
                 or doc["schema_version"] != SCHEMA_VERSION or doc["review"]["engine"] != PGL.SCHEMA
                 or doc["review"]["config"] != cfg or not doc["fuse"]["found"]
-                or doc["review_status"] != "ok" or doc["compile_status"] != "blocked"
-                or not doc["confirmed_errors"] or any(e.get("needs_relocation") for e in doc["confirmed_errors"])
-                or report_status_word(doc, cfg=cfg, notes_sha=notes_sha, fuse_sha=fuse_sha,
-                                      fuse_found=fuse_found) != "errors"):
+                or doc["review_status"] != "ok"):
             return ""
+        status = report_status_word(doc, cfg=cfg, notes_sha=notes_sha, fuse_sha=fuse_sha,
+                                    fuse_found=fuse_found)
         rounds = doc["repair_rounds"]
-        if ([r["round"] for r in rounds] != [1, 2, 3]
-                or any(r["code"] not in (1, 5) for r in rounds)):
+        if status == "pass":
+            patch = doc["patch"]
+            if (doc["compile_status"] != "allowed" or doc["confirmed_errors"]
+                    or doc["repair_status"] != "repaired_all" or patch["committed"] is not True
+                    or patch["after_sha256"] != notes_sha or not patch["applied"]
+                    or patch["re_review"]["status"] != "pass"
+                    or patch["re_review"]["scope"]["kind"] != "changed_regions"
+                    or doc["coverage"]["scope"]["kind"] != "changed_regions"
+                    or not 1 <= len(rounds) <= 3 or rounds[-1]["code"] != 0
+                    or any(r["round"] != n or r["code"] not in (1, 5)
+                           for n,r in enumerate(rounds[:-1],1))
+                    or rounds[-1]["round"] != len(rounds)):
+                return ""
+        elif (status != "errors" or doc["compile_status"] != "blocked"
+              or not doc["confirmed_errors"] or any(e.get("needs_relocation") for e in doc["confirmed_errors"])
+              or [r["round"] for r in rounds] != [1, 2, 3]
+              or any(r["code"] not in (1, 5) for r in rounds)):
             return ""
         cov = doc["coverage"]
         review, blocks = cov["review"], cov["blocks"]
@@ -2977,6 +3231,13 @@ def _compile_retry_state(doc, *, cfg, notes_sha, fuse_sha, fuse_found):
                 scope = "full_document" if a["scope"] == "candidate_full_document" else a["scope"]
                 if (a["notes_sha256"], scope, a["status"]) not in rejected:
                     return ""
+        if status == "pass":
+            if (current < 1 or current != len(chain)-1 or chain[0]["status"] != "errors"
+                    or chain[current]["status"] != "pass" or not patch["before_sha256"]
+                    or patch["before_sha256"] == notes_sha
+                    or not any(a["notes_sha256"] == patch["before_sha256"] for a in chain[:-1])):
+                return ""
+            return "patched"
         return "errors_after_patch" if rounds[-1]["code"] == 1 else "patch_refused"
     except (KeyError, TypeError, ValueError, AttributeError):
         return ""
@@ -3444,12 +3705,17 @@ def _calculation_checks(pairs, issues, idx, regions):
 
 def _accepted_subset(prepared, checks, *, excluded=()):
     """仅重建同一单元内全部问题都验收通过的补丁，稍后再复核重建稿。"""
+    dirty = set(excluded) | {n for n, check in enumerate(checks) if not _dual_acceptance(check)}
+    return _rebuild_excluding(prepared, checks, dirty)
+
+
+def _rebuild_excluding(prepared, checks, dirty):
+    """由原文重建，不代表通过验收。任何被拒绝的单元都须连带撤回其关联修改。"""
     groups = {}
     for idx, p in enumerate(prepared["applied"]):
         if not p.get("errors") or any(type(n) is not int or not 0 <= n < len(checks) for n in p["errors"]):
             return None
         groups.setdefault(p.get("tx_group") or ("patch", idx), set()).update(p["errors"])
-    dirty = set(excluded) | {n for n, check in enumerate(checks) if not _dual_acceptance(check)}
     # 未通过的问题即使遗漏在重写单元的索引中，其原文也不能被该单元覆盖。
     for group in groups.values():
         for p in prepared["applied"]:
@@ -3485,9 +3751,9 @@ def _moved_refs(issue, regions):
     return refs
 
 
-def _linked_checks(issue, scan, staged, regions, units):
+def _linked_checks(issue, scan, staged, regions, units, retry_links=()):
     """将正式稿关联引文映射到当前候选。修订发生行漂移时不能猜测新位置。"""
-    links = policy.linked_faults(issue, scan)
+    links = policy.linked_faults(issue, scan) + list(retry_links)
     if not links:
         return {}
     lines = []
@@ -3540,6 +3806,15 @@ def _full_dual_coverage(staged, result, cfg):
         return False
     opts = dict(max_lines=cfg["block_lines"], max_chars=cfg["block_chars"])
     after = build_blocks(staged, **opts)
+    # Recompute omitted rows from the staged TeX, never trust a submitted
+    # list of line numbers to excuse missing votes on a substantive block.
+    if result.get("generated_metadata_lines"):
+        hits, omitted = _model_scope(
+            [(b, list(policy.rule_findings(b)) if _generated_metadata(b) else []) for b in after],
+            local_scope=False)
+        if omitted != result["generated_metadata_lines"]:
+            return False
+        after = [b for b,_ in hits]
     records = result.get("per_block", [])
     if not after or after != result.get("blocks") or len(records) != len(after):
         return False
@@ -3650,22 +3925,38 @@ def _full_review_split(scan, staged, prepared, checks, result, cfg, findings):
     if len(regions) < 2 or not findings or not _full_dual_coverage(staged,result,cfg):
         return set(), []
     mapping = _untouched_rows(scan,staged,prepared)
+    if not mapping:
+        return set(), []
     anchors = []
     boundary = 0
     for issue in findings:
         n, quote = issue.get("tex_line"), issue.get("quote")
-        if (n not in mapping or not issue.get("confirmed") or issue.get("severity") not in ("A","B")
+        if (type(n) is not int or not 1 <= n <= len(staged["lines"])
+                or not issue.get("confirmed") or issue.get("severity") not in ("A","B")
                 or (issue.get("tex_line_end") or n) != n or not quote
-                or scan["lines"][mapping[n]-1].count(quote) != 1):
+                or staged["lines"][n-1].count(quote) != 1):
             return set(), []
         refs = _issue_rows(issue)
         lo,hi = issue.get("source_window") or (n,n)
-        if (not refs.issubset(mapping) or not lo <= n <= hi or mapping[hi]-mapping[lo] != hi-lo):
+        if not 1 <= lo <= n <= hi <= len(staged["lines"]):
             return set(), []
         block = next((b for b in result["blocks"] if any(x["line"]==n for x in b["lines"])),None)
         if not block:
             return set(), []
         boundary = max(boundary,max(refs),block["lines"][-1]["line"])
+        if n not in mapping:
+            # 补丁引入的新句只在撤回稿上成立。保留候选档案，不能伪造原稿锚点。
+            # 仅限可向前整体回滚的独立章节，不能跨章引用后续保留的修改。
+            key = policy.compact(quote)
+            if (not key or key in policy.compact("\n".join(scan["lines"]))
+                    or min(refs) < 1 or max(refs) > len(staged["lines"])
+                    or not any(r["start"] <= n <= r["end"] for r in regions)):
+                return set(), []
+            anchors.append(dict(candidate_only=True))
+            continue
+        if (not refs.issubset(mapping) or mapping[hi]-mapping[lo] != hi-lo
+                or scan["lines"][mapping[n]-1].count(quote) != 1):
+            return set(), []
         # 仅作重建稿的独立性检查。原候选的证据全文仍按其自身哈希、行号归档。
         anchors.append(dict(tex_line=mapping[n],quote=quote,confirmed=True,severity=issue["severity"],
                             source_window=[mapping[lo],mapping[hi]],
@@ -3674,6 +3965,8 @@ def _full_review_split(scan, staged, prepared, checks, result, cfg, findings):
     if not prior:
         return set(), []
     if len(prior) == len(regions):
+        if any(a.get("candidate_only") for a in anchors):
+            return set(), []
         split = _terminal_subsection(scan,staged,prepared,checks,result)
         if split <= boundary+LPATCH.CONTEXT_LINES:
             return set(), []
@@ -3682,6 +3975,8 @@ def _full_review_split(scan, staged, prepared, checks, result, cfg, findings):
             anchor["terminal_subsection"] = split
     else:
         split = staged["section_at"](regions[len(prior)]["start"])["line"]
+    if split not in mapping or any(r["end"] >= split for r in prior):
+        return set(), []
     old_split = mapping[split]
     # 不可让原诊断或关联引用跨过切点，亦不可调换归属错误的补丁。
     for idx,check in enumerate(checks):
@@ -3864,6 +4159,71 @@ def _rejected_spans(scan, staged, candidate, checks):
                                digest=hashlib.sha256("\n".join(rows).encode()).hexdigest())
 
 
+def _reversed_transfer(body):
+    """只认明确的正向能量转移与紧邻的总熵微分，不对热流方向作温度假设。"""
+    if "流向" not in body or "能量" not in body:
+        return ""
+    text = policy.compact(body)
+    if re.search(r"错误|错例|误写|反例|反证|辨析|判断|正误|假设下式|不应写|是否|[?？]|%", text):
+        return ""
+    text = re.sub(r"\\[()]|\$", "", text)
+    text = re.sub(r"_\{([A-Za-z0-9])\}", r"_\1", text)
+    match = re.search(
+        r"能量(?P<q>\\(?:delta|Delta)E)>0(?:由|从)系统(?P<a>[A-Za-z0-9])流向系统(?P<b>[A-Za-z0-9])"
+        r"时[，,:：]?\\\[(?:dS_(?:\{(?:\\text\{tot\}|tot|总)\})=)?"
+        r"dS_(?P=a)\+dS_(?P=b)="
+        r"\(\\frac\{\\partialS_(?P=a)\}\{\\partialE_(?P=a)\}-"
+        r"\\frac\{\\partialS_(?P=b)\}\{\\partialE_(?P=b)\}\)(?P=q)"
+        r"=\(\\frac\{1\}\{T_(?P=a)\}-\\frac\{1\}\{T_(?P=b)\}\)(?P=q)(?=[<>=,，.。]|\\\])",
+        text)
+    if not match or match["a"] == match["b"]:
+        return ""
+    a, b, q = match["a"], match["b"], match["q"][:-1]+" E"
+    return (f"能量 {q}>0 从系统 {a} 流向 {b}，故 dE_{a}=-{q}、dE_{b}=+{q}。"
+            f"按原式 dS=dE/T，总熵变应为 (1/T_{b}-1/T_{a}){q}，候选稿符号相反。")
+
+
+def _patch_regression(scan, staged, region):
+    """只拦本次新引入且能单独核实的硬错。原稿已有的问题仍走双审和原问题追踪。"""
+    def inspect(scan, first, last):
+        rows = scan["lines"][first-1:last]
+        margin = "\n".join(scan["lines"][max(0,first-4):first-1] + scan["lines"][last:last+3])
+        if re.search("错误写法|错例|反例|反证|辨析|正误|误写|不应写|假设下式|是否成立", margin):
+            return
+        # A local edit must not specialise the tail probability to A=1
+        # while the same derivation still uses the general prefactor.
+        def normal(text):
+            return (re.sub(r"\s+|\\(?:left|right|!|,)", "", text)
+                    .replace(r"k_{\mathrmB}", "k").replace("k_B", "k")
+                    .replace(r"\text{Probability}", "P"))
+        expo = r"\exp(-\frac{E_A}{kT})"
+        start = max(0, first-20)
+        nearby = normal("\n".join(scan["lines"][start:last+20]))
+        tails = re.findall(r"P\(E>E_A\)(?:=[^=。；$]{1,140}){0,3}?=(A?"+re.escape(expo)+r")", nearby)
+        if (expo in tails and "A"+expo in tails and "="+expo in normal("\n".join(rows))
+                and not re.search(r"A=1(?![\d.])|A取1|特例|特例下|近似取|反例|错误写法", nearby)):
+            yield "activation_prefactor", "\n".join(rows), "同一越垒概率仍含前因子 A，不能只在一处消去且不注明条件。"
+        hit = _reversed_transfer("\n".join(rows))
+        if hit:
+            yield "transfer_direction", "\n".join(rows), hit
+        block = {"lines": [{"line": i, "text": s} for i, s in enumerate(rows, 1)]}
+        for issue in policy.rule_findings(block):
+            if (issue.get("severity") == "A" and issue.get("provenance") == "deterministic_check"
+                    and issue.get("quote") and issue.get("check")):
+                yield issue["rule"], issue["quote"], issue["check"]
+    after = list(inspect(staged, region["start"], region["end"]))
+    if after:
+        before = list(inspect(scan, region["old_start"], region["old_end"]))
+        for hit in after:
+            old = next((v for v in before if v[0] == hit[0] and v[2] == hit[2]
+                        and (v[0] == "transfer_direction" or v[1] == hit[1])), None)
+            if old is None:
+                return dict(accepted=False, reason=hit[2], regression_rule=hit[0], evidence=hit[1],
+                            candidate_lines=[region["start"], region["end"]])
+            before.remove(old)
+    return None
+
+
 def _repeated_contradiction(doc, issue, scan, staged, units):
     key = _issue_anchor(issue, scan)
     for record in reversed(doc.get("candidate_reviews", [])):
@@ -3893,6 +4253,8 @@ def _record_rollback(doc, scan, candidate, checks, staged_scan, *, anchors=()):
                 "rejected_spans": list(_rejected_spans(scan, staged_scan, candidate, checks))}
     for index,issue in enumerate(findings):
         if index < len(anchors):
+            if anchors[index].get("candidate_only"):
+                continue
             # 已按未改区逐行对齐。旧稿块号、辩护和证据中的 Lxxx 只留在原候选档案，
             # 不复制成重建稿证据。重审未复现时保留可追溯的待核对条目。
             n = anchors[index]["tex_line"]
@@ -4020,10 +4382,28 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
         if session.get("scope") != scope:
             session.update(scope=scope, verified={}, votes={})
 
+        # 先剔除确定错误的整笔修改，避免其移行和错误上下文使其余单元白做一次双验。
+        # 不生成任何通过票。重建后的存活单元仍需正常验收及复查。
+        issues = doc["confirmed_errors"]
+        subset = None
+        denied = {}
+        if auto_pdf and repair_round_no and os.getenv("L2T_GPU_ECONOMY") == "1":
+            for region in prepared["regions"]:
+                fault = _patch_regression(scan, staged_scan, region)
+                if fault:
+                    for idx in region["errors"]:
+                        denied[idx] = dict(fault, candidate_sha256=prepared["after_sha256"])
+            if denied and allow_subset:
+                clean = _rebuild_excluding(prepared, issues, set(denied))
+                if clean:
+                    prepared = subset = clean
+                    staged_scan = scan_notes(staged)
+
         def verify_units(prior=None):
-            issues = doc["confirmed_errors"]
             def verify_one(pair):
                 idx, issue = pair
+                if idx in denied:
+                    return {**issue, "acceptance": denied[idx]}
                 units = [r for r in prepared["regions"] if idx in r["errors"]]
                 rejected = _repeated_contradiction(doc, issue, scan, staged_scan, units) if units else ""
                 if rejected:
@@ -4039,7 +4419,8 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
                             target["plot_dispute"] = plot
                     if issue.get("review_refs"):
                         target["review_refs"] = _moved_refs(issue, prepared["regions"])
-                        linked = _linked_checks(issue, scan, staged_scan, prepared["regions"], units)
+                        linked = _linked_checks(issue, scan, staged_scan, prepared["regions"], units,
+                                                prepared.get("retry_links", {}).get(idx, ()))
                         if linked:
                             target["linked_checks"] = linked
                     pairs = prepared.get("calculation_pairs", ())
@@ -4093,13 +4474,15 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
             return list(map(verify_one, enumerate(issues)))
 
         checks = verify_units()
-        subset = None
         if allow_subset and not all(c["acceptance"]["accepted"] for c in checks):
             # 重建稿的行号和上下文可能变化，使一项原先通过的修复重新被否决。
             # 只保留独立通过的事务，每次必须严格缩小。最终仍要逐条验收、双路复查。
             for _ in range(len(prepared["applied"]) if auto_pdf else 1):
                 clean = _accepted_subset(prepared, checks)
                 if not clean:
+                    subset = None
+                    break
+                if subset and clean["applied"] == prepared["applied"] and clean["after_sha256"] == prepared["after_sha256"]:
                     break
                 subset = prepared = clean
                 staged_scan = scan_notes(staged)
@@ -4149,8 +4532,10 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
                         any(not any(lo <= r["start"] <= r["end"] <= hi for lo, hi in reviewed)
                             for r in prepared["regions"])):
                     result.update(review_status="partial", review_status_reason="改动区双路复查覆盖不完整")
-            if split_anchors and not _independent_original_findings(
-                    scan, staged_scan, prepared, result, cfg, split_anchors, checks):
+            original_anchors = [a for a in split_anchors if not a.get("candidate_only")]
+            if split_anchors and not (_independent_original_findings(
+                    scan, staged_scan, prepared, result, cfg, original_anchors, checks)
+                    if original_anchors else _full_dual_coverage(staged_scan, result, cfg)):
                 result.update(review_status="partial", review_status_reason="重建稿全文双审或原文独立性核验不完整")
             history.append(_attempt_record(len(history)+1, notes_sha=prepared["after_sha256"],
                                            result=result, cfg=cfg, fuse_found=fuse_found))
@@ -4166,7 +4551,8 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
                 # 同一句在正式稿已是待核项时，回滚记录不会再建副本。按原稿坐标和身份
                 # 一并迁移，不能因为旧条目没有本次候选哈希、复查恰好没再提及就消失。
                 anchored = {(policy.tag(e),a["tex_line"]) for e,a in
-                            zip(previous["confirmed_errors"],split_anchors,strict=True)}
+                            zip(previous["confirmed_errors"],split_anchors,strict=True)
+                            if not a.get("candidate_only")}
                 _carry_pending({"pending":[e for e in doc["pending"]
                                           if (policy.tag(e),e["tex_line"]) in anchored]},
                                candidate,prepared["regions"])
@@ -4186,6 +4572,13 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
             if local:
                 excluded = _rollback_indices(prepared, ranges, candidate["confirmed_errors"])
             elif candidate["coverage"]["scope"]["kind"] == "full_document":
+                # 若新增问题已经逐条证明独立，沿用本轮完整双审和下方相同的提交门槛。
+                # 拆分会徒增一次全文复查，且可能误撤已验收的前部修改。
+                extra = [e for e in candidate["confirmed_errors"]
+                         if (policy.tag(e), e["tex_line"]) not in known]
+                if (len(remaining) + sum(c["acceptance"]["accepted"] for c in checks) == len(checks)
+                        and _independent_original_findings(scan, staged_scan, prepared, result, cfg, extra, checks)):
+                    break
                 excluded, anchors = _full_review_split(scan,staged_scan,prepared,checks,result,cfg,
                                                         candidate["confirmed_errors"])
             else:
@@ -4207,7 +4600,7 @@ def _patch_main(args, *, repair_round_no=0, feedback="", private_draft=False, no
             _write_report(doc, out_path)
             rebuilt["rolled_back"] = [p for p in prepared["applied"] if p not in rebuilt["applied"]]
             print(f"  复查撤回 {len(rebuilt['rolled_back'])} 处关联修改，重新验收并复查其余 {len(rebuilt['applied'])} 处。")
-            # 仅完整匹配复查输入指纹的干净双票可复用；复核范围和验收材料按新行号重建。
+            # 只有完整匹配复查输入的双票可复用，保留原定点否决轨迹。验收按新行号重建。
             previous = candidate
             prepared = subset = rebuilt
             staged_scan = scan_notes(staged)

@@ -418,9 +418,9 @@ def _linked_limits(scan, line, issue, errors, max_lines):
     return dict(start=line, end=ends[-1]+1, displays=ends, quote=quote)
 
 
-def _joint_claim(scan, issue, max_lines):
+def _joint_claim(scan, issue, max_lines, retry_links=()):
     """被同一票明确指错的关联句和原单元一起返回，中间论证只读。"""
-    links = policy.linked_faults(issue, scan)
+    links = policy.linked_faults(issue, scan) + list(retry_links)
     if not links:
         return
     unit = _unit_of(scan["units"], issue["tex_line"])
@@ -511,7 +511,94 @@ def _linked_definition(scan, issue, line, end):
                                for ref in issue.get("review_refs") or []))
 
 
-def plan_ranges(scan: dict, errors: list[dict], *,
+def _sum_key(formula):
+    """忽略排版空格和单字符下标括号，保留求和指标、乘数、微分对象。"""
+    text = re.sub(r"\\(?:mathrm|text)\{d\}|\\mathrm\s+d\b", "d", formula)
+    text = re.sub(r"\s+|\\[,!;:]|\\(?:cdot|times|quad)\b", "", text)
+    return re.sub(r"_\{([a-zA-Z])\}", r"_\1", text).rstrip("，。,.")
+
+
+def _sum_product(rows, i):
+    """仅识别前后两个独立公式和显式微分提示，i 为上式的零基行号。"""
+    if not 1 <= i < len(rows)-5 or r"\sum" not in rows[i]:
+        return None
+    if [rows[i+k].strip() for k in (-1,1,3,5)] != [r"\[",r"\]",r"\[",r"\]"]:
+        return None
+    bridge = rows[i+2]
+    if (len(bridge)>360 or not re.search("求微分|取微分|作微分|全微分", bridge)
+            or re.search(r"若|假设|反例|不成立|错误|忽略|另设|下例|[?？%]|\\(?:begin|end|item|label|[a-z]*section|paragraph)", bridge)):
+        return None
+    # U = [Σ_j x_j y_j =] Σ_j x_j f_j . 允许分布名下标在下式中简写。
+    key = _sum_key(rows[i])
+    match = re.fullmatch(
+        r"(?P<lhs>[A-Za-z])=(?P<sum>\\sum_(?P<index>[a-zA-Z]))"
+        r"(?P<x>(?:[a-zA-Z]|\\[a-zA-Z]+)_(?P=index))"
+        r"(?:(?P<alias>(?:[a-zA-Z]|\\(?:bar|overline)\{[a-zA-Z]\})_(?P=index))=(?P=sum)(?P=x))?"
+        r"(?P<f>[a-zA-Z](?:_(?P=index)|_\{[A-Z]+(?:/[A-Z]+)+\})?)", key)
+    if not match:
+        return None
+    total, summation, x, f = match["lhs"], match["sum"], match["x"], match["f"]
+    if "/" in f:
+        f = f[0]
+    derivative = f"d{total}={summation}{x}d{f}+{summation}{f}d{x}"
+    if _sum_key(rows[i+4]) == derivative:
+        return match
+
+
+def _sync_sum_product(scan, start, end, replacement):
+    """防止在求和式引入权重后仍沿用无权重的导数。只在获准的范围内修复。"""
+    lines = scan["lines"]
+    proposed = replacement.splitlines()
+    for i in range(start-1, end):
+        match = _sum_product(lines, i)
+        if not match:
+            continue
+        # 只拦截在相同位置增加一个同指标因子的明确改动，不推断新变量是否常量。
+        summation, x, f = match["sum"], match["x"], match["f"]
+        prefix = match[0][:match.start("f")-len(x)]
+        factor = r"[a-zA-Z]_" + match["index"]
+        x_key, f_key = re.escape(x), re.escape(f)
+        if len(f) == 1 or "/" in f:
+            f_key = rf"(?:{f_key}|{f[0]}_{match['index']})"
+        weighted = re.compile(re.escape(prefix) + rf"(?:{x_key}{factor}{f_key}|{factor}{x_key}{f_key}|{x_key}{f_key}{factor})")
+        hits = [k for k, line in enumerate(proposed) if weighted.fullmatch(_sum_key(line))]
+        if not hits:
+            continue
+        if end < i+6:
+            raise PatchError(f"L{i+1} 引入权重，须同时核对 L{i+5} 的乘积微分，不能仅改上式")
+        if (start == i and end == i+6 and len(proposed)==3 and hits==[1]
+                and proposed[0] == lines[i-1] and proposed[2] == lines[i+1]):
+            # 旧式响应只回了上式。下式也必须在已授权、有哈希的目标内，才可补齐。
+            proposed.extend(lines[i+2:i+6])
+        old = _sum_key(lines[i+4])
+        for k in hits:
+            if start == i and end == i+6:
+                if (k != 1 or len(proposed) != 7
+                        or _ANCHORS.findall(lines[i+2]) != _ANCHORS.findall(proposed[3])
+                        or any(proposed[j].strip() != lines[i-1+j].strip() for j in (0,2,4,6))
+                        or not proposed[5].strip()):
+                    raise PatchError("请整段返回求和式、原释义和微分式，保持时间戳和公式环境")
+            if k+4 >= len(proposed) or _sum_key(proposed[k+4]) != old:
+                # 改动了微分式时，若任一整项仍原样保留，不能只给另一项乘权重。
+                lhs, rhs = old.split("=")
+                for line in proposed[k+1:k+7]:
+                    key = _sum_key(line)
+                    if key.startswith(lhs+"=") and set(key[len(lhs)+1:].split("+")) & set(rhs.split("+")):
+                        raise PatchError("求和式新增权重后，微分式仍沿用原来的无权重项，请逐项复算")
+                continue
+            alias = match["alias"]
+            if not alias or proposed[k+1:k+4] != lines[i+1:i+4]:
+                raise PatchError("求和式新增权重后未同步修改乘积微分，请按同一组变量重算")
+            # 两个版本都明示同一个未改变的中间等式，直接对它用乘积法则。
+            # 不假设权重恒定，也不改动对「第一项、第二项」的文字说明。
+            punct = re.search(r"[，。,.]?\s*$", proposed[k+4])[0]
+            proposed[k+4] = (rf"\mathrm{{d}}{match['lhs']}={summation} {x}\,\mathrm{{d}}{alias}"
+                             rf"+{summation} {alias}\,\mathrm{{d}}{x}" + punct)
+            replacement = "\n".join(proposed)
+    return replacement
+
+
+def plan_ranges(scan: dict, errors: list[dict], *, retry_links=None,
                 max_lines: int = MAX_PATCH_LINES,
                 max_patches: int | None = MAX_PATCHES) -> dict:
     """按确认错误切出**互不重叠**的补丁范围；返回 ``{candidates, refused}``。
@@ -526,6 +613,7 @@ def plan_ranges(scan: dict, errors: list[dict], *,
     premises = {}
     limits = {}
     claims = {}
+    products = {}
 
     for idx, err in enumerate(errors):
         line = _as_int(err.get("tex_line"))
@@ -548,6 +636,10 @@ def plan_ranges(scan: dict, errors: list[dict], *,
         start, end = _clamp_body(scan, start, end)
         start, end = _snap_to_units(scan, start, end)
         start, end = _clamp_body(scan, start, end)
+        if (_sum_product(scan["lines"], line-1) and line+5-start+1 <= max_lines
+                and _unit_of(units, line+4) == {"start": line+3, "end": line+5}):
+            products[idx] = (line-1, line+5)
+            end = max(end, line+5)
         if (kind == "display" and end == unit["end"] and end-start+2 <= max_lines
                 and _linked_definition(scan,err,line,end)):
             end += 1
@@ -564,7 +656,7 @@ def plan_ranges(scan: dict, errors: list[dict], *,
             if group:
                 limits[idx] = group
                 end = group["end"]
-        claim = _joint_claim(scan, err, max_lines)
+        claim = _joint_claim(scan, err, max_lines, (retry_links or {}).get(idx, ()))
         if claim and min(start, claim["start"]) >= scan["body_start"]:
             claims[idx] = claim
             start, end = min(start, claim["start"]), max(end, claim["end"])
@@ -631,6 +723,8 @@ def plan_ranges(scan: dict, errors: list[dict], *,
             cand["limit_groups"] = [limits[i] for i in idxs if i in limits]
         if any(i in claims for i in idxs):
             cand["joint_claims"] = [claims[i] for i in idxs if i in claims]
+        if any(i in products for i in idxs):
+            cand["sum_products"] = sorted({products[i] for i in idxs if i in products})
         out.append(cand)
 
     deferred: list[dict] = []
@@ -722,7 +816,8 @@ def _category_repair_guidance(cand: dict, errors: list[dict]) -> list[str]:
     if "missing_condition" in cats:
         tips.append(
             "- [missing_condition 专修] 仅做最小化前提补齐（如分母非零、次数/定义域/收敛/可导条件），"
-            "不要改动原本正确的结论表述。"
+            "在原结论前紧邻写明适用条件。若原题允许多种情形，须一并给出其余情形的正确结果，"
+            "不能仅限制题设来排除反例。不要改动原本正确的结论表述。"
         )
     if "proof_gap" in cats:
         tips.append(
@@ -736,6 +831,10 @@ def _repair_context(cand):
         f"【联动换算】L{lo}–L{hi} 是同一量的公式和紧邻换算句，须整段返回。"
         "从修正后的结果复算后句的每个换算值（如有周期也要重算），只改后句中的数值，保留原符号、单位和时间戳。"
         for lo, hi in cand.get("conversions", ())]
+    instructions.extend(
+        f"【乘积微分】L{lo}–L{hi} 的求和、释义与微分须完整逐行保留。新增因子须同步核对两项，"
+        "注明新因子含义，优先直接对原式中已定义的变量作乘积微分，不假定新因子恒定。"
+        for lo, hi in cand.get("sum_products", ()))
     instructions.extend(
         f"【条件与结论】L{lo}–L{hi} 须整段返回。先核实反例与题设，在 L{lo} 原条件句内写明必要限制。"
         "不得另设题目、凭空限制已知条件或修改无关语句。保留时间戳和仍成立的原式。"
@@ -885,6 +984,41 @@ def rewrite_ranges(scan: dict, errors: list[dict]) -> dict:
 _ANCHORS = re.compile(r"\\(?:tsmarkcopy|tsmark|hypertarget|label|includegraphics\*?(?:\[[^\]]*\])?)\{[^{}]*\}|\\(?:begin|end)\{example\*?\}")
 
 
+_KEEP_LINE = re.compile(r"@@KEEP L([1-9]\d{0,6})-L([1-9]\d{0,6})@@")
+_KEEP_HINT = re.compile(r"@@\s*KEEP|@\s*KEEP\s+L?\d", re.IGNORECASE)
+
+
+def _allow_keep(cand):
+    """仅压缩大段重写的回传，不改变原稿、评审窗口和最终验收对象。"""
+    return (os.getenv("L2T_GPU_ECONOMY") == "1" and len(cand["quote"]) >= 500
+            and not _KEEP_HINT.search(cand["quote"])
+            and cand["quote"].count("\n") == cand["end"] - cand["start"])
+
+
+def _restore_kept_rows(cand, rows):
+    """在任何结构校验和复审前，从同一份锁定原文取连续整行。禁止递归、跨区或重复。"""
+    if not any(_KEEP_HINT.search(row) for row in rows):
+        return rows
+    if not _allow_keep(cand):
+        raise PatchError("当前单元不支持 @@KEEP，须逐字写出完整正文")
+    original = cand["quote"].split("\n")
+    restored = []
+    previous = cand["start"] - 1
+    for row in rows:
+        if not _KEEP_HINT.search(row):
+            restored.append(row)
+            continue
+        match = _KEEP_LINE.fullmatch(row.strip())
+        if not match:
+            raise PatchError("保留指令必须单独成行，格式为 @@KEEP L起行-L止行@@")
+        lo, hi = map(int, match.groups())
+        if not previous < lo <= hi <= cand["end"]:
+            raise PatchError("保留行必须来自待改区域，按原序且不得重叠")
+        restored.extend(original[lo-cand["start"]:hi-cand["start"]+1])
+        previous = hi
+    return restored
+
+
 def rewrite_messages(cand, errors, **context):
     user = build_messages(cand, errors, **context)[1]["content"].split("【输出】")[0]
     anchors = _ANCHORS.findall(cand["quote"])
@@ -892,6 +1026,11 @@ def rewrite_messages(cand, errors, **context):
         user += ("\n【必须逐一保留的 LaTeX 标记，顺序及出现次数不可变化】\n"
                  + "\n".join(f"{i}. {s}" for i, s in enumerate(anchors, 1))
                  + "\n每个时间戳后面仍要用花括号包住对应的新正文。")
+    if _allow_keep(cand):
+        user += ("\n【原样保留】完整复算全段。核实无需改动的连续整行，优先在正文中用单独一行 "
+                 "@@KEEP L起行-L止行@@ 代替抄写（填原行号，两端包含，可同号）。"
+                 "只能引用待改区域，按原序、无重叠。需改动的行及受影响的推导写出修正后全文。"
+                 "展开后须是完整正文，不得省略未改行。")
     user += "\n验算最终答案，积分题请对结果求导核对。输出示例格式：\n<<<TEX\n完整正文\n>>>END"
     return [{"role": "system", "content":
              "你是数学讲义校订者。前两轮局部纠错均失败，请重新推导并重写完整例题或小节，"
@@ -906,7 +1045,7 @@ def parse_rewrite(cand, raw):
     if len(lines) < 3 or lines[0] != "<<<TEX" or lines[-1] != ">>>END" or (
             lines.count("<<<TEX") != 1 or lines.count(">>>END") != 1):
         raise PatchError("重写结果缺少唯一的完整 TeX 定界块")
-    replacement = "\n".join(lines[1:-1])
+    replacement = "\n".join(_restore_kept_rows(cand, lines[1:-1]))
     def anchors(text):
         # 多个相邻讲解句可以重组成一句，但每个不同的时间定位都必须保留。
         ordered = []
@@ -1076,8 +1215,47 @@ def check_digit_example(line: str) -> str:
     return line
 
 
+
+def _protect_exchange_direction(lines, start, end, replacement):
+    """不允许单独倒转有独立推导支持的热量交换方向。允许显式定义新的正向。"""
+    if "frac" not in replacement or r"\Delta" not in replacement:
+        return
+    def compact(s):
+        s = re.sub(r"\s|\\(?:left|right|[,;!])|&", "", s)
+        s = re.sub(r"\\[dt]frac", r"\\frac", s)
+        return re.sub(r"_\{([A-Za-z0-9])\}", r"_\1", s)
+    before = compact("".join(lines[start-1:end]))
+    after = compact(replacement)
+    term = re.compile(r"=\(\\frac\{1\}\{T_([A-Za-z0-9])\}-\\frac\{1\}\{T_([A-Za-z0-9])\}\)\\Delta([EUQ])(?![A-Za-z_])")
+    for recv, send, var in term.findall(before):
+        if recv == send:
+            continue
+        amount = r"\Delta" + var
+        gain = rf"\frac{{1}}{{T_{recv}}}"
+        loss = rf"\frac{{1}}{{T_{send}}}"
+        if f"=({loss}-{gain}){amount}" not in after:
+            continue
+        scope = compact("".join(lines[max(0,start-20):start-1]))
+        if r"\DeltaS" not in scope+before or re.search(r"反例|错误|误写|反设|反证|假设下式", scope):
+            continue
+        # Explicit convention change in this derivation takes precedence.
+        if any(s in scope+after for s in (f"{amount}=dE_{send}", f"{amount}=dU_{send}",
+                                         f"{recv}转移到系统{send}", f"{recv}流向{send}")):
+            continue
+        prior = compact("".join(lines[max(0,start-280):start-1]))
+        proof = f"=({gain}-{loss}){amount}"
+        pos = prior.rfind(proof)
+        if pos < 0:
+            continue
+        derivation = prior[max(0,pos-480):pos]
+        if (r"\DeltaS" in derivation and f"-{loss}{amount}" in derivation
+                and f"({gain}{amount}" in derivation and not re.search(r"反例|错误|误写|反证",derivation)):
+            raise PatchError("换热项与前文分系统熵变求和的推导相反，请先核实并明确交换量正方向")
+
+
 def _check_linked_scope(scan, cand, start, end, replacement):
     """紧邻条件或换算与公式整体复查，禁止截断、删改锚点或改坏换算。"""
+    _protect_exchange_direction(scan["lines"], start, end, replacement)
     linked = [(lo, hi) for lo, hi in cand.get("conversions", ()) if start <= hi and end >= lo]
     premises = [(lo, hi) for lo, hi in cand.get("premises", ()) if start <= hi and end >= lo]
     groups = [g for g in cand.get("limit_groups", ()) if start <= g["end"] and end >= g["start"]]
@@ -1188,7 +1366,7 @@ def validate(scan: dict, cand: dict, patch: dict) -> dict:
     effective, is_sub = _effective_replacement(original, quote, replacement, start, end)
     if is_sub and single_line_orig:
         _check_control_chars("replacement", replacement, original, inline_only=True)
-    replacement = check_digit_example(effective)
+    replacement = _sync_sum_product(scan, start, end, check_digit_example(effective))
     _check_linked_scope(scan, cand, start, end, replacement)
     if replacement.rstrip("\n") == original:
         raise PatchError("替换内容与原文完全相同，未做实质修改")
@@ -1498,7 +1676,8 @@ def extract_patch_targets(scan: dict, cand: dict, errors: list[dict]) -> tuple[s
     limits = [(g["start"], g["end"]) for g in cand.get("limit_groups", ())]
     claims = [(g["start"], g["end"]) for g in cand.get("joint_claims", ())
               if any(link["editable"] for link in g["links"])]
-    for lo, hi in (*cand.get("conversions", ()), *cand.get("premises", ()), *limits, *claims):
+    products = cand.get("sum_products", ())
+    for lo, hi in (*cand.get("conversions", ()), *cand.get("premises", ()), *limits, *claims, *products):
         hits = [span for span in matched_spans if lo <= span[1] and span[0] <= hi]
         if hits:
             key = min(lo, min(s for s, _ in hits)), max(hi, max(e for _, e in hits))
@@ -1526,7 +1705,7 @@ def extract_patch_targets(scan: dict, cand: dict, errors: list[dict]) -> tuple[s
 
     if len(targets) >= 2:
         return "tier3_atomic_joint", targets
-    if cand.get("conversions") or cand.get("premises") or limits or claims:
+    if cand.get("conversions") or cand.get("premises") or limits or claims or products:
         return "tier1_locked", targets
     if len(targets) == 1 and targets[0]["is_math_env"]:
         return "tier2_math_env", targets
@@ -1712,7 +1891,7 @@ def validate_targeted_patches(scan: dict, cand: dict, targets: list[dict],
                 "目标 %s (L%d–L%d) 原文哈希校验失败（版本已漂移，拒绝提交）"
                 % (t["target_id"], start, end)
             )
-        replacement = check_digit_example(item["replacement"].rstrip("\n"))
+        replacement = _sync_sum_product(scan, start, end, check_digit_example(item["replacement"].rstrip("\n")))
         _check_linked_scope(scan, cand, start, end, replacement)
         if replacement == cur_orig:
             raise PatchError("目标 %s 替换内容与原文完全相同，未做实质修改" % t["target_id"])

@@ -2,6 +2,32 @@
 import re
 
 
+def _simple_row_spans(text):
+    """Use native LaTeX for natural-width merged cells in regular-height tables."""
+    if r"\multirow" not in text or re.search(
+            r"\\(?:usepackage|RequirePackage)(?:\[[^]]*\])?\{[^}]*\bmultirow\b|"
+            r"\\(?:providecommand|newcommand|def)\s*\{?\\multirow\b", text):
+        return text
+
+    def convert(m):
+        count, value = int(m[1]), m[2]
+        if count == 1:
+            return "{"+value+"}"
+        # One tabular row has the height of the array strut. The continuation
+        # cells are already empty, so keep the group label centered over them.
+        return (r"\raisebox{-"+f"{(count-1)/2:g}"+r"\normalbaselineskip}"
+                r"[0pt][0pt]{"+value+"}")
+
+    def table(m):
+        if re.search(r"\\(?:begin|verb|multirow\s*\[)|(?<!\\)%", m[2]):
+            return m[0]
+        return m[1]+re.sub(r"\\multirow\s*\{([1-9]\d?)\}\s*\{\*\}\s*"
+                           r"\{((?:[^{}\n]|\{[^{}\n]*\})+)\}",convert,m[2])+m[3]
+
+    return re.sub(r"(\\begin\{tabular\}(?:\[[^\]]*\])?\s*\{[lcr| ]+\})(.*?)(\\end\{tabular\})",
+                  table, text, flags=re.S)
+
+
 def repair_tabular_columns(text: str) -> str:
     # Only plain l/c/r tables. Complex specs, nested environments and multicolumn
     # need a real TeX parser, so leave them untouched rather than guessing.
@@ -25,4 +51,4 @@ def repair_tabular_columns(text: str) -> str:
             return m.group(0)
         return head + spec + "c" * (width - declared) + close + body + tail
 
-    return pat.sub(fix, text)
+    return _simple_row_spans(pat.sub(fix, text))

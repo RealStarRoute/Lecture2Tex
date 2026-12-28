@@ -131,37 +131,43 @@ def erase_pip_region(img: np.ndarray, pip_box: list[int] | None,
     return out
 
 
-def calibrate(video: str, det, k: int = 16, *, progress=None) -> dict | None:
+def calibration_samples(video: str, k: int = 16, *, progress=None):
+    """只做 CPU 取帧和等比例缩放，可与模型加载并行。按原顺序在同一个解码器上 seek。"""
+    cap = cv2.VideoCapture(video)
+    frames = []
+    try:
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        for i in range(k):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * (i + 0.5) / k))
+            ok, f = cap.read()
+            if ok:
+                if not frames:
+                    orig_H, orig_W = f.shape[:2]
+                    scale = min(1.0, WS / orig_W)
+                    target = min(WS, orig_W), max(1, int(round(orig_H * scale)))
+                if scale < 1.0:
+                    f = cv2.resize(f, target, interpolation=cv2.INTER_AREA)
+                frames.append(f)
+            if progress:
+                progress(i + 1, k)
+    finally:
+        cap.release()
+    if not frames:
+        raise SystemExit("校准失败：无法读取视频帧")
+    return n, fps, orig_H, orig_W, scale, frames
+
+
+def calibrate(video: str, det, k: int = 16, *, progress=None, samples=None) -> dict | None:
     """两阶段视频画像校准（降采样到粗扫宽 WS + 批量检测，避免 1080p 逐帧重计算）：
     1. 先判断视频是否含 PPT（纯黑板 / 左右分栏 PPT / 画中画 PiP PPT）；
     2. 对画中画 PPT 定位现场小窗矩形；
     3. 对黑板区域严格排除亮银幕与底部同学/小窗，学习纯净板面 Lab 颜色与黑板 ROI。
     """
-    cap = cv2.VideoCapture(video)
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = float(cap.get(cv2.CAP_PROP_FPS))
-    raw_frames = []
-    for i in range(k):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * (i + 0.5) / k))
-        ok, f = cap.read()
-        if ok:
-            raw_frames.append(f)
-        if progress:
-            progress(i + 1, k)
-    cap.release()
-    if not raw_frames:
-        raise SystemExit("校准失败：无法读取视频帧")
-    orig_H, orig_W = raw_frames[0].shape[:2]
-    if orig_W > WS:
-        scale = WS / orig_W
-        Ws = WS
-        Hs = max(1, int(round(orig_H * scale)))
-        frames = [cv2.resize(f, (Ws, Hs), interpolation=cv2.INTER_AREA) for f in raw_frames]
-    else:
-        scale = 1.0
-        Hs, Ws = orig_H, orig_W
-        frames = raw_frames
-    H, W = Hs, Ws
+    if samples is None:
+        samples = calibration_samples(video, k, progress=progress)
+    n, fps, orig_H, orig_W, scale, frames = samples
+    H, W = frames[0].shape[:2]
     th_k = max(7, int(round(15 * scale)) | 1)
     per_k = max(11, int(round(31 * scale)) | 1)
     sample_step = max(10, int(round(40 * scale * scale)))

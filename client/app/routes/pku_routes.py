@@ -206,10 +206,10 @@ def dispatch(srv, handler, method: str, path: str, q: dict, cfg: dict,
         cid = str(body.get("pku_course_id") or "").strip()
         vid = str(body.get("video_id") or "").strip()
         stream_url = str(body.get("stream_url") or "").strip()
-        from app.editions import EDITIONS
-        edition = str(body.get("edition") or "")
-        if edition and (not local_client or edition not in EDITIONS):
-            handler._json({"error": "请从本地客户端选择讲义版本"}, 400)
+        from app.editions import LECTURE_EDITIONS, normalize_edition
+        edition = normalize_edition(str(body.get("edition") or ""))
+        if edition and (not local_client or edition not in LECTURE_EDITIONS):
+            handler._json({"error": "请从本地客户端选择讲义配色"}, 400)
             return True
         reuse = body.get("reuse_video") is True
         if not cid or not vid or (not stream_url and not reuse):

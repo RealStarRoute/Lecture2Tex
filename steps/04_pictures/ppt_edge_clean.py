@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""PPT 浅底裁片顶部/底部被切入的半截孤立文字残影无损擦除。
+"""PPT 浅底裁片边缘被切入的半截孤立文字残影无损擦除。
 
-只擦除满足以下全部保守条件的连通域，绝不横切图片、绝不伤主体图形（顶板/坐标轴/滑轮）：
+两侧仅清除贴边断笔、方形多笔画字和低位空心句号构成的孤立组。上下边缘规则：
 1. 浅色背景（85 分位灰度 >= 180）；
 2. 连通域必须直接接触顶边 (y == 0) 或底边 (y + h == H)——图内正常字母标注绝不动；
 3. 连通域高度 <= 11% 图高、宽度 <= 18% 图宽、面积 <= 1.2% 图面积（排除顶板/大图形）；
@@ -414,6 +414,71 @@ def _cut_vector_label(board, box, caption, ocr, neighbors):
     return found[0] if len(found) == 1 else None
 
 
+def _paired_flow_panel(board, box, caption, ocr, neighbors):
+    """两种介质的并排示意图。须同时找到截断的双标题、中央色块及两侧独立流向标记。"""
+    if not re.search(r"界面|边界|接触|介质|相邻", caption):
+        return None
+    labels = re.findall(r"(?<![A-Za-z\\])([A-Za-z]{3,15})\s+([A-Z])(?![a-zA-Z])", caption)
+    if len(labels) != 2 or labels[0][0] != labels[1][0] or labels[0][1] == labels[1][1]:
+        return None
+    title = " ".join(" ".join(label) for label in labels)
+    if sum(" ".join(line.split()) == title for line in ocr) != 1:
+        return None
+    x,y,r,b = box
+    height,width = board.shape[:2]
+    w,h = r-x,b-y
+    if not (0 < x < r <= width and .1*height < y < b < .9*height
+            and .12*width < w < .42*width and min(w,h) >= 180):
+        return None
+    gray = cv2.cvtColor(board,cv2.COLOR_BGR2GRAY)
+    paper = np.median(gray[::6,::6])
+    if paper < 210:
+        return None
+    ink = gray < paper-15
+
+    def spans(mask, gap=1):
+        u = np.flatnonzero(mask)
+        return [(int(v[0]),int(v[-1])+1) for v in np.split(u,np.flatnonzero(np.diff(u)>gap)+1) if v.size]
+
+    bands = spans(ink[:,x:r].any(axis=1))
+    cap = next((i for i,(a,z) in enumerate(bands) if a < y < z), None)
+    if cap is None or cap+1 >= len(bands):
+        return None
+    top,base = bands[cap]
+    body,bottom = bands[cap+1]
+    if not (top >= 7 and .03*h < base-top < .16*h and 0 < body-base < .08*h
+            and body < y+.22*h and b-.14*h < bottom <= b-5):
+        return None
+    words = spans(ink[top:base,x:r].any(axis=0), max(6,w//24))
+    if len(words)!=2 or not (words[0][0] > 0 and words[0][1] < .47*w
+                             and words[1][0] > .5*w and words[1][1] < w):
+        return None
+    columns = spans(ink[top:b].any(axis=0))
+    cores = [i for i,(a,z) in enumerate(columns) if a < x+.1*w and z > r-.23*w]
+    if len(cores) != 1 or cores[0] in (0,len(columns)-1):
+        return None
+    idx = cores[0]
+    (left,lend),(mid,mend),(right,finish) = columns[idx-1:idx+2]
+    if not (left >= 8 and finish+8 < width and .2*w < x-left < .6*w
+            and .1*w < finish-r < .5*w and 0 < mid-lend < .09*w and 0 < right-mend < .09*w
+            and right <= r and x <= mid+5 and ink[body:bottom,mid:mend].mean() > .62):
+        return None
+    for a,z in ((left,lend),(right,finish)):
+        part = board[top:b,a:z]
+        color = (np.ptp(part,axis=2)>50)
+        ys = np.flatnonzero(color.any(axis=1))
+        if (not .2*w < z-a < .58*w or color.mean()<.06 or not .15*h<ys[0]<ys[-1]<.8*h
+                or np.any(ink[top:base,a:z])):
+            return None
+    if (ink[top-7:top,left-7:finish+7].any() or ink[b-5:b,left-7:finish+7].any()
+            or ink[top:b,left-7:left].any() or ink[top:b,finish:finish+7].any()):
+        return None
+    rect = [left-6,top-6,finish+6,b]
+    if any(a<rect[2] and c>rect[0] and t<rect[3] and z>rect[1] for a,t,c,z in neighbors):
+        return None
+    return rect
+
+
 def _paired_picture_labels(board, box, caption, ocr):
     """2×2 示意图两侧的短标题须有整页文字佐证，且两排边界一致、上下有留白。"""
     if not re.search("示意图|关系图|对照图|概念图|结构图",caption):
@@ -515,6 +580,83 @@ def _plot_scale(mask, box, contours, clipped):
     return [left,top,right,bottom]
 
 
+def distinct_panel(board, box, caption, neighbors=(), *, clipped=None):
+    """修复多栏课件中截断的热源标注、夹入相邻栏的剖面图和坐标轴。
+    始终取自原页。邻图、留白和轮廓不支持唯一裁框时，不做猜测。
+    """
+    if not neighbors or not caption or min(board.shape[:2]) < 600:
+        return None
+    heat = re.search("低温热源|高温热源", caption) and re.search("做功|吸热|放热", caption)
+    section = re.search("剖面|剖视", caption)
+    cycle = re.search(r"循环", caption) and re.search(r"p\s*[-−–]\s*V", caption, re.I)
+    if not (heat or section or cycle):
+        return None
+    h,w = board.shape[:2]
+    x,y,r,b = box
+    if not (0 <= x < r <= w and 0 <= y < b <= h and min(r-x,b-y) > 150):
+        return None
+    mask = np.uint8(cv2.cvtColor(board,cv2.COLOR_BGR2GRAY) < 180)
+    shapes = [cv2.boundingRect(c) for c in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]]
+    if heat:
+        # 竖向能流图：上下两条平行热源框外，横向公式被原框从右侧截断。
+        items = [(l,t,a,k) for l,t,a,k in shapes if x<=l<r and y<=t<b and
+                 .60*(r-x)<a<1.2*(r-x) and .8*(b-y)<k<1.3*(b-y)]
+        if len(items)!=1:
+            return None
+        l,t,a,k = items[0]
+        if l+a>r+5 or t+k>h or not all(mask[v:v+int(.16*k),l:l+a].sum(1).max()>.65*a
+                                       for v in [t,t+int(.84*k)]):
+            return None
+        marks = [(u,v,c,d) for u,v,c,d in shapes if r-.08*a < u < r+.24*a
+                 and t<v<t+.5*k and 4<=d<.12*k and c<.15*a and d*c>=45]
+        if not marks or not any(u<=r<u+c+2 for u,v,c,d in marks):
+            return None
+        right = max(u+c for u,v,c,d in marks)
+        if (not r+5<right<=w-10 or mask[y:max(b,t+k),right:right+9].any()
+                or max(v+d for u,v,c,d in marks)-min(v for u,v,c,d in marks)>.13*k):
+            return None
+        rect = [max(0,x-6),max(0,y-3),right+7,min(h,max(b+12,t+k+10))]
+    else:
+        # 两个候选框重叠，检测器把中间栏的杂文同时框进左右两幅独立图。
+        if not any(min(r,R)>max(x,X) and min(b,B)-max(y,Y)>.45*(b-y)
+                   and ((X>x if section else X<x)) for X,Y,R,B in neighbors):
+            return None
+        items = [(l,t,a,k) for l,t,a,k in shapes if x<=l and l+a<=r and y<t and t+k<=b
+                 and .16*(r-x)<a<.60*(r-x)
+                 and ((.76*(b-y)<k and k>1.6*a) if section else (.44*(b-y)<k and a>k))]
+        if len(items)!=1:
+            return None
+        l,t,a,k = items[0]
+        if section:
+            if (l+a>x+.6*(r-x) or min(t,l,h-t-k,w-l-a)<12 or
+                    mask[t-10:t+k+10,l-10:l+a+10].sum()!=mask[t:t+k,l:l+a].sum()):
+                return None
+            rect = [l-10,t-10,l+a+10,t+k+10]
+        else:
+            # L 形坐标及内部闭合曲线都存在，连同轴端字母一起保留。
+            axes = mask[t:t+k,l:l+a]
+            if (l<x+.35*(r-x) or axes[:,:a//8].sum(0).max()<.88*k or
+                    axes[-k//8:].sum(1).max()<.88*a or
+                    not any(l<u and t<v and u+c<l+a and v+d<t+k and c>.42*a and d>.42*k
+                            for u,v,c,d in shapes)):
+                return None
+            rect = [l-23,t-10,l+a+5,t+k+24]
+            if min(rect[0],rect[1],w-rect[2],h-rect[3]) < 0:
+                return None
+            # 右上方紧挨中文说明，若切线穿字，绝不裁掉轴箭头。
+            if mask[t:t+k//2,l+a-5:l+a+5].any():
+                # 右边栏多行正文从图形右上方开始，与轴箭头在高度上不相交。
+                # 只有在空白隔带分开两者时，剔除边缘字头；绝不截去箭头。
+                x0 = l+a-5
+                split = t+k//2
+                if (clipped is None or mask[t-10:split,x0-16:x0].any()
+                        or mask[split-10:split+10,x0:rect[2]].any()
+                        or not mask[t:split,rect[2]:rect[2]+10].any()):
+                    return None
+                clipped.append((x0,t-10,rect[2],split))
+    return rect
+
+
 def context_crop(board, rect, clipped):
     """只处理另存的扩框裁片，原页与原始检测裁片保持原样。"""
     x,y,r,b = rect
@@ -534,6 +676,8 @@ def ppt_context_box(board, box, caption, ocr, neighbors=(), *, clipped=None):
         return None
     if re.search(r"照片|实物|封面|肖像|摄影|风景", caption):
         return None
+    if rect := _paired_flow_panel(board,box,caption,ocr,neighbors):
+        return rect
     if rect := _cut_vector_label(board, box, caption, ocr, neighbors):
         return rect
     if not neighbors and (rect := _cut_table_bottom(board, box, caption, ocr)):
@@ -634,6 +778,48 @@ def ppt_context_box(board, box, caption, ocr, neighbors=(), *, clipped=None):
     return None
 
 
+def _side_sentence(img, labels, stats):
+    """以边缘向内为正方向，须依次有断笔、完整方块字、低位空心句号。"""
+    h, w = labels.shape
+    for cid in np.unique(labels[:, 0]):
+        if not cid:
+            continue
+        x, y, a, b, _ = map(int, stats[cid])
+        if not (20 <= b <= min(.11*h, .08*w) and a <= .25*b and b < y < h-2*b):
+            continue
+        region = labels[y-b//2:y+b+b//2, :min(w//5, 3*b)]
+        runs = np.flatnonzero(np.diff(np.r_[False, region.any(axis=0), False]))
+        if len(runs) < 6:
+            continue
+        _, cut, start, end, dot, stop = runs[:6]
+        if not (cut == a and 2 <= start-cut <= .4*b and .8*b <= end-start <= 1.4*b
+                and 2 <= dot-end <= .4*b and stop <= .16*w
+                and (runs[6] if len(runs)>6 else region.shape[1])-stop >= .45*b):
+            continue
+        group = region[:, :stop]
+        glyph = group[:, start:end] > 0
+        rows = np.flatnonzero(glyph.any(axis=1))
+        if not (.8*b <= rows[-1]-rows[0]+1 <= 1.4*b and rows[0] >= b//5
+                and rows[-1] < len(group)-b//5 and .15 < glyph[rows].mean() < .55
+                and np.count_nonzero(np.diff(glyph, axis=0), axis=0).max() >= 8):
+            continue
+        ring = group[:, dot:stop] > 0
+        ys = np.flatnonzero(ring.any(axis=1))
+        ring = ring[ys[0]:ys[-1]+1]
+        dh, dw = ring.shape
+        if not (.16*b <= dh <= .36*b and .8*dh <= dw <= 1.25*dh
+                and 0 <= rows[-1]-ys[-1] <= .22*b and not ring[dh//2,dw//2]
+                and len(cv2.findContours(ring.astype(np.uint8), cv2.RETR_LIST,
+                                         cv2.CHAIN_APPROX_SIMPLE)[0]) == 2):
+            continue
+        # 仅擦浅底黑字，保留彩色坐标、标记和纹理背景。
+        patch = img[y-b//2:y+b+b//2, :stop]
+        if ((img.ndim == 3 and np.ptp(patch[group>0, :3], axis=1).max() > 22)
+                or np.percentile(patch[group==0], 5) < 190):
+            continue
+        yield from np.unique(group[group>0]).tolist()
+
+
 def clean_ppt_edge_text(img: np.ndarray) -> tuple[np.ndarray, int]:
     """返回 (处理后图像, 擦除的孤立残字连通域个数)。未命中时原样返回且 0 修改。"""
     if img is None or img.size == 0 or img.ndim < 2:
@@ -670,7 +856,8 @@ def clean_ppt_edge_text(img: np.ndarray) -> tuple[np.ndarray, int]:
         elif y + bh >= h - 1:
             bot_ids.append(cid)
 
-    erase_ids: list[int] = []
+    erase_ids = list(_side_sentence(img, labels, stats))
+    erase_ids.extend(_side_sentence(img[:, ::-1], labels[:, ::-1], stats))
     for edge_ids, is_top in ((top_ids, True), (bot_ids, False)):
         if len(edge_ids) < 2:
             continue

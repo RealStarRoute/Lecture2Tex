@@ -7,6 +7,7 @@ import re
 import sys
 import warnings
 from collections import Counter
+from contextlib import nullcontext
 from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 
 DIGITS = "零一二三四五六七八九"
@@ -330,6 +331,15 @@ def candidates(doc):
                        "spoken": m.group(), "prefix": text[:m.start()][-24:]}
 
 
+_ALIAS_MIN = 2
+
+
+def _can_match(hit):
+    # pairs() requires a matching suffix at least this long. Keep impossible
+    # matches in pending, including their timestamps for the full-slide pass.
+    return len(simplify(hit["prefix"])) >= _ALIAS_MIN
+
+
 def pairs(hit, first, second):
     """Never match on the number alone, or on table position alone."""
     def cells(rows):
@@ -354,7 +364,7 @@ def pairs(hit, first, second):
         if len(values) != 1 or values != other.get(key):
             continue
         name, symbol, unit, field = key
-        aliases = [x for x in (name, symbol) if len(x) >= 2]
+        aliases = [x for x in (name, symbol) if len(x) >= _ALIAS_MIN]
         if any(re.search(re.escape(x)+r"(?:的)?(?:是|为|约为|等于|大概是|约)?$", simplify(hit["prefix"]))
                for x in aliases):
             matched.append(dict(hit, name=name, symbol=symbol, unit=unit, field=field,
@@ -365,6 +375,9 @@ def pairs(hit, first, second):
 def verify(doc, read_frame):
     verified, pending = [], []
     for hit in candidates(doc):
+        if not _can_match(hit):
+            pending.append(hit)
+            continue
         t = hit["t"]
         first = read_frame(t)
         # Avoid a second paid call unless there is an unambiguous named cell.
@@ -378,7 +391,7 @@ def verify(doc, read_frame):
     return {"verified": verified, "pending": pending}
 
 
-def generate(work, media):
+def generate(work, media, *, gate=None):
     import cv2
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"03_ocr"))
     from api_base import APIClient, APIError
@@ -395,8 +408,9 @@ def generate(work, media):
                 return
         except (ValueError, KeyError, TypeError):
             pass
-    cap = cv2.VideoCapture(str(media))
-    client = APIClient() if cap.isOpened() and next(candidates(doc), None) else None
+    hits = [h for h in candidates(doc) if _can_match(h)]
+    cap = cv2.VideoCapture(str(media)) if hits else None
+    client = APIClient() if cap is not None and cap.isOpened() else None
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock
     video_lock = Lock()
@@ -418,7 +432,8 @@ def generate(work, media):
                           '"field":"物理量中文名或表格标题","unit":"原单位，无标注写1","value":"十进制数原值"}。'
                           '不要输出推导或科学计数法的系数，读不清和没有匹配均返回 []。')
                 try:
-                    raw, _ = client.chat_image(prompt, frame, max_tokens=2500)
+                    with gate if gate is not None else nullcontext():
+                        raw, _ = client.chat_image(prompt, frame, max_tokens=2500)
                     rows = json.loads(raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```"))
                     if not isinstance(rows, list):
                         raise ValueError("数值回查响应格式错误")
@@ -428,7 +443,6 @@ def generate(work, media):
             return frames[t]
         if os.getenv("L2T_GPU_ECONOMY") == "1":
             # 解码器串行定位，独立图片并发请求。只有命中具名对象才取第二帧。
-            hits = list(candidates(doc))
             with ThreadPoolExecutor(max_workers=_vision_workers()) as pool:
                 list(pool.map(read, dict.fromkeys(h["t"] for h in hits)))
                 extra = dict.fromkeys(h["t"] + 0.8 for h in hits
@@ -436,7 +450,8 @@ def generate(work, media):
                 list(pool.map(read, extra))
         result = verify(doc, read)
     finally:
-        cap.release()
+        if cap is not None:
+            cap.release()
     if missing:
         warnings.warn(f"{len(missing)} 帧未能完成视觉核对，保留待核，后续可重新检查")
     result.update(key=key, frames=len(frames), incomplete=sorted(missing))
@@ -499,12 +514,78 @@ VISION_PROMPT = (
 )
 
 
-def describe(work, refs):
+def _prefetch_candidates(work):
+    """Use the same image deduplication as fusion, without fabricating ASR anchors."""
+    from figure_selection import is_portal_screen
+    from importlib import import_module
+    base = work.resolve()
+    data = json.loads((work/"pictures.json").read_bytes())
+    pics = [p for p in data["pictures"] if isinstance(p, dict) and p.get("figure", True)]
+    for pic in pics:
+        rel = str(pic.get("image") or "").replace("\\", "/")
+        if not re.fullmatch(r"pictures/fig_\d+\.png", rel) or not (work/rel).resolve().is_relative_to(base):
+            return []
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"05_refine"))
+    try:
+        kept, _ = import_module("figures")._dedup_pictures(pics, work)
+    finally:
+        sys.path.pop(0)
+    result = []
+    for pic in kept:
+        audit = pic.get("refine") or {}
+        source = str(pic.get("source_image") or "").replace("\\", "/")
+        if (not pic.get("caption") or audit.get("reference_only") or audit.get("role") == "装饰"
+                or pic.get("reference_only") or not (work/pic["image"]).is_file()
+                or not re.fullmatch(r"boards/[\w.-]+\.png",source)
+                or is_portal_screen(work/"board_ocr_pass1", source)):
+            continue
+        result.append(pic)
+    return result
+
+
+def _series_image(work, pic):
+    """Read the complete verified plot instead of asking a model to extrapolate a clipped axis."""
+    if pic.get("figure_mode")!="ppt-direct" or pic.get("source")!="trained-diagram":
+        return
+    name = str(pic.get("source_image") or "").replace("\\","/")
+    rect = pic.get("bbox_native")
+    if (not re.fullmatch(r"boards/[\w.-]+\.png", name) or not isinstance(rect,list)
+            or len(rect)!=4 or not all(type(a) is int for a in rect)):
+        return
+    path = (work/name).resolve()
+    if not path.is_relative_to(work.resolve()) or not path.is_file():
+        return
+    import cv2
+    import numpy as np
+    from slide_context import verified_series, comparison_box
+    frame = cv2.imdecode(np.fromfile(path, np.uint8),cv2.IMREAD_COLOR)
+    if frame is None:
+        return
+    x,y,r,b = rect
+    if not (0<=x<r<=frame.shape[1] and 0<=y<b<=frame.shape[0]):
+        return
+    panel = verified_series(frame,pic)
+    if panel is None and re.search("方框|粒子|分子|前后对比",str(pic.get("caption"))):
+        bounds = comparison_box(frame,rect)
+        if bounds:
+            x,y,r,b = bounds
+            panel = frame[y:b,x:r]
+    if panel is not None and panel.size:
+        ok, image = cv2.imencode(".png",panel)
+        if ok:
+            return image.tobytes()
+
+
+def describe(work, refs, *, gate=None, prefetch=False):
     """识读结果按图像内容和提示词缓存。失败的识读不算作看过图。"""
     from concurrent.futures import ThreadPoolExecutor
     from figure_selection import collect_candidate_figures
     from api_base import APIClient
-    figures, _ = collect_candidate_figures(work)
+    figures = _prefetch_candidates(work) if prefetch else collect_candidate_figures(work)[0]
+    idx = {}
+    if figures and (work/"pictures.json").is_file():
+        from figure_selection import _load_pictures_index
+        idx = _load_pictures_index(work)
     # 课件补框后，正文中的图像 ID 仍指向原裁片。识读使用与排版一致的补框图。
     images = {r["path"]: r["path"] for r in refs}
     for fig in figures:
@@ -525,6 +606,21 @@ def describe(work, refs):
         path = (work/source).resolve()
         if not path.is_relative_to(base) or path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
             raise ValueError("讲次图片路径无效")
+        panel = _series_image(work, idx.get(name, {}))
+        if panel:
+            # Snapshots are deliberately outside pictures/: never change fusion or the original crop.
+            proof = cache/(hashlib.sha256(panel).hexdigest()+".png")
+            if not proof.resolve().is_relative_to(base):
+                raise ValueError("课件证据路径无效")
+            if not proof.is_file() or proof.read_bytes()!=panel:
+                from uuid import uuid4
+                tmp = proof.with_suffix("."+uuid4().hex+".tmp")
+                try:
+                    tmp.write_bytes(panel)
+                    tmp.replace(proof)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            path = proof
         key = hashlib.sha256(VISION_PROMPT.encode()+path.read_bytes()).hexdigest()
         keys[name] = key
         paths.setdefault(key, path)
@@ -536,7 +632,8 @@ def describe(work, refs):
             cached = dest.read_text("utf8").strip()
             if cached:
                 return key, cached
-        raw, _ = APIClient().chat_image(VISION_PROMPT, paths[key], max_tokens=2200)
+        with gate if gate is not None else nullcontext():
+            raw, _ = APIClient().chat_image(VISION_PROMPT, paths[key], max_tokens=2200)
         if not raw or not raw.strip():
             raise ValueError("课件图片识读为空，请重试")
         with tempfile.NamedTemporaryFile(dir=cache, delete=False) as handle:
@@ -557,7 +654,24 @@ def describe(work, refs):
 
 def prepare(work, media):
     """Preserve the raw file, store derived evidence and bind it to this exact lecture."""
-    generate(work, media)
+    # 图像识读只依赖已融合的裁片。与视频双帧回查共用并发预算，绝不复用
+    # 其他讲次的判定。引用帧在回查后才确定，仍逐张按提示词和图像哈希核对。
+    slots = _vision_workers()
+    if (slots >= 5 and not (work/NAME).exists() and (work/"pictures.json").is_file()
+            and os.environ.get("L2T_OVERLAP_VISION", "1") == "1"):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import BoundedSemaphore
+
+        gate = BoundedSemaphore(slots)
+        digest = hashlib.sha256((work/"fuse.json").read_bytes()).digest()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            vision = pool.submit(describe, work, [], gate=gate)
+            generate(work, media, gate=gate)
+            vision.result()
+        if hashlib.sha256((work/"fuse.json").read_bytes()).digest() != digest:
+            raise ValueError("并行读图期间讲义输入已变化")
+    else:
+        generate(work, media)
     result = json.loads((work/NAME).read_text("utf8"))
     raw = (work/"fuse.json").read_bytes()
     if result["key"][1] != hashlib.sha256(raw).hexdigest():
@@ -576,10 +690,25 @@ def prepare(work, media):
     print(f"分章输入已准备，{len(req['verified'])} 个双帧核实数值，保留原始转写", flush=True)
 
 
+def _measurement_rows(text):
+    """Expose vertical cell pairs without connecting unrelated rows or tables."""
+    for table in re.finditer(r"\\begin\{(tabular|array)\}\s*\{[^{}]*\}(.*?)\\end\{\1\}", text, re.S):
+        previous = []
+        for row in re.split(r"\\\\", table[2]):
+            row = re.sub(r"\\(?:toprule|bottomrule|midrule|hline)\b", "", row)
+            cells = re.split(r"(?<!\\)&", row.strip())
+            if len(cells) == len(previous) >= 2:
+                for label, cell in zip(previous, cells):
+                    if label.strip() and re.fullmatch(r"\s*(?:\$|\\\()?\s*\d+\.\d+\s*(?:\$|\\\))?\s*", cell):
+                        yield label.strip() + " & " + cell.strip()
+            previous = cells
+
+
 def check_anchors(text, anchors):
     """Fail on a missing visual value or a named row repeating the superseded spoken value."""
     # Remove link timestamps and normalize decimal zeros without rounding other quantities.
     text = re.sub(r"\\tsmark(?:copy)?\{[^}]*\}", "", text)
+    text = "\n".join([text, *_measurement_rows(text)])
     for hit in anchors:
         before = Decimal(hit["spoken"].translate(TRANS))
         after = Decimal(hit["value"])
@@ -591,9 +720,9 @@ def check_anchors(text, anchors):
         for line in text.splitlines():
             # Align inline references and table cells. Keep formula subscripts in substance names.
             plain = re.sub(r"\\(?:mathrm|text|ce|rm)\b", "", line)
-            plain = re.sub(r"[\\$()_{} ]", "", plain)
+            plain = re.sub(r"[\\$()_{}]", "", plain)
             for name in names:
-                for match in re.finditer(r"(?<![a-zA-Z])"+re.escape(name)+r"(?![a-zA-Z])", plain):
+                for match in re.finditer(r"(?<![a-zA-Z])"+re.escape(name)+r"(?![a-zA-Z0-9])", plain):
                     # Bind only the first measurement to this label, never a later row.
                     tail = re.split(r"[，；。、;]|\\\\", plain[match.end():], maxsplit=1)[0]
                     num = re.search(r"\d+\.\d+", tail)
@@ -1881,18 +2010,35 @@ def _check_wall_speed(tex, events, insertions):
     return "".join(rows)
 
 
+_COUNT_EXPR = re.compile(
+        r"(?m)^[ \t]*(?:N_\d+=\d+:[ \t]*\\quad[ \t]*&[ \t]*)?"
+        r"W(?:_(?:\{\d{1,4}\}|\d))?[ \t]*=[ \t]*"
+        r"\\[dt]?frac\{(\d{1,4})!\}\{(\d{1,4})!(?:\\,|[ \t])*(\d{1,4})!\}"
+        r"[ \t]*\\approx[ \t]*(?P<num>[1-9](?:\.\d{1,5})?[ \t]*\\times[ \t]*10\^\{(\d{1,3})\})"
+        r"(?=(?:[.,，。]?[ \t]*(?:\\\\)?|[,，][ \t]*\\q{1,2}uad)[ \t]*\r?$)")
+
+
+def _valid_count(m):
+    n, k, j = map(int, m.groups()[:3])
+    return n == k+j and n <= 1000
+
+
+def _counts_only(body):
+    # The generic unit parser cannot evaluate factorials. Defer to the
+    # exact checker only when every nonblank line is a supported count.
+    if "\n" not in body or body.partition("\n")[0].strip() or body.rpartition("\n")[2].strip():
+        return False
+    rows = [row for row in body.splitlines() if row.strip()]
+    return bool(rows) and all((m := _COUNT_EXPR.match(row)) and _valid_count(m) for row in rows)
+
+
 def _repair_counts(tex, events):
     """Only standalone numerical binomial evaluations, with no trailing factors."""
     from math import comb
-    pattern = re.compile(
-        r"(?m)^[ \t]*(?:N_\d+=\d+:[ \t]*\\quad[ \t]*&[ \t]*)?W[ \t]*=[ \t]*"
-        r"\\frac\{(\d{1,4})!\}\{(\d{1,4})!(?:\\,|[ \t])+(\d{1,4})!\}"
-        r"[ \t]*\\approx[ \t]*(?P<num>[1-9](?:\.\d{1,5})?[ \t]*\\times[ \t]*10\^\{(\d{1,3})\})"
-        r"(?=[.,，。]?[ \t]*(?:\\\\)?[ \t]*\r?$)")
     def check(m):
-        n,k,j = map(int,m.groups()[:3])
-        if n != k+j or n > 1000:
+        if not _valid_count(m):
             return m[0]
+        n,k = map(int,m.groups()[:2])
         exact = comb(n,k)
         old = m['num']
         coef = Decimal(old.split('\\')[0].strip())
@@ -1904,7 +2050,7 @@ def _repair_counts(tex, events):
         events.append(dict(line=tex.count('\n',0,m.start())+1,status='fixed',
                            before=old,after=new,reason=f'C({n},{k})={exact}'))
         return m[0][:-len(old)] + new
-    return pattern.sub(check,tex)
+    return _COUNT_EXPR.sub(check,tex)
 
 
 # 仅检查紧邻独立公式的正文结论，不改公式、题干、教师引语或练习。
@@ -2663,9 +2809,55 @@ def _reciprocal_axes(tex):
     return "".join(lines),events
 
 
+def _verified_exponents(tex, events):
+    """Only fix an exact decimal shift reproduced in the next substitution."""
+    displays = list(_DISPLAY.finditer(tex))
+    edits = []
+    for current, following in zip(displays, displays[1:]):
+        gap = tex[current.end():following.start()]
+        if len(gap) > 500 or re.search(r"section|例题|错误|反例|换算为体积|%", gap):
+            continue
+        intro = tex[max(0,current.start()-240):current.start()]
+        if not re.search(r"解[:：]", intro) or re.search(r"错|误解|反例|假设|%", intro):
+            continue
+        first = re.fullmatch(r"\s*([A-Za-z])\s*=\s*\\d?frac\{[a-zA-Z]+\}\{[a-zA-Z]+\}\s*"
+                             r"=\s*(\\d?frac.+?)\s*(?:=|\\approx)\s*("+_RESULT.pattern+r")\s*", current[1], re.S)
+        if not first or not _sci_environment(tex, current.start()):
+            continue
+        next_parts = following[1].split("=")
+        if len(next_parts) < 3 or not _FRAC.fullmatch(next_parts[1].strip()) or first[1] not in next_parts[1]:
+            continue
+        def add_terms(m):
+            return str(Decimal(m[1]) + Decimal(m[2]))
+        expr = re.sub(r"(?<=\\times)\s*\(("+_DECIMAL+r")\+("+_DECIMAL+r")\)(?=\s*\})",
+                      add_terms, first[2])
+        try:
+            exact = _sci_calculate(expr)
+        except (ValueError, ArithmeticError):
+            continue
+        reported = _sci_value(first)
+        if reported == exact or reported not in (exact * 10, exact / 10):
+            continue
+        corroborated = [m for m in _SCIENTIFIC.finditer(next_parts[2])
+                        if _sci_value(m) == exact and m["coef"] == first["coef"]
+                        and next_parts[2][:m.start()].rstrip().endswith((r"\times", r"\cdot", "{"))
+                        and next_parts[2][m.end():].lstrip().startswith(("}", r"\times", r"\cdot"))]
+        if len(corroborated) != 1:
+            continue
+        pos = current.start(1) + first.start("power")
+        replacement = corroborated[0]["power"]
+        edits.append((pos, pos+len(first["power"]), replacement))
+        events.append(dict(line=tex.count("\n",0,pos)+1, status="fixed", before=first["power"],
+                           after=replacement, reason=f"独立复算与下一式代入一致：{exact}"))
+    for start, end, value in reversed(edits):
+        tex = tex[:start]+value+tex[end:]
+    return tex
+
+
 def repair_scientific_chains(tex: str) -> tuple[str, list[dict]]:
     """纯内存验算独立显示式，返回原格式文本及逐项 fixed/pending 记录，行号从 1 起。"""
     tex, events = _spoken_echo_check(tex)
+    tex = _verified_exponents(tex, events)
     tex, axis_events = _reciprocal_axes(tex)
     events.extend(axis_events)
     edits = []
@@ -2706,7 +2898,7 @@ def repair_scientific_chains(tex: str) -> tuple[str, list[dict]]:
         skip = -1
         for i, block, following in _sci_candidates(tex):
             body = block[1]
-            if i == skip:
+            if i == skip or ("!" in body and _counts_only(body)):
                 continue
             if block.start() in sums:
                 hint, row = sums[block.start()]

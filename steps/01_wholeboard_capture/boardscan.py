@@ -35,6 +35,7 @@ from calibrate import (  # noqa: E402, F401
     _is_real_blackboard_det,
     _is_sidebar_ppt_frame,
     calibrate,
+    calibration_samples,
     detect_pip_corner,
     erase_pip_region,
 )
@@ -95,6 +96,7 @@ class CaptureProgress:
         self.pages = 0
         self.total = 0
         self.last_scan = -float("inf")
+        self.asr_notified = False
 
     def emit(self, points, label):
         print("BOARD_PROGRESS " + json.dumps([time.time(), points, label]), flush=True)
@@ -103,6 +105,15 @@ class CaptureProgress:
         self.emit(0.5 + done / total, f"校准黑板区域 · 抽样 {done}/{total} 帧")
 
     def scanning(self, done, total):
+        # 默认 1 fps。短视频收益有限，超长视频则避免过早进入 ASR 等待超时。
+        if not self.asr_notified and 1800 <= total <= 14400 and 3 * total <= 5 * done < 5 * total:
+            self.asr_notified = True
+            preview = os.environ.get("L2T_CAPTURE_PREVIEW_DIR")
+            if preview:
+                try:
+                    (Path(preview) / "asr.prepare").touch()
+                except OSError:
+                    pass  # 保留后续 render.started 和 boards.json 信号
         now = time.monotonic()
         if now - self.last_scan >= 2 or done == total:
             self.last_scan = now
@@ -142,8 +153,8 @@ def main(argv=None) -> int:
     from detect_board import load_detector
     progress = CaptureProgress()
     progress.emit(0, "加载板书检测模型")
-    det = load_detector(device=args.device)
     if args.reuse_scan and (out / "scan.npz").exists():
+        det = load_detector(device=args.device)
         progress.cached = True
         progress.emit(16, "读取已有扫描缓存")
         cal, sc = load_scan(out / "scan.npz")
@@ -153,8 +164,28 @@ def main(argv=None) -> int:
         )
         progress.emit(30, "整板采集完成")
         return 0
-    progress.emit(0.5, "校准黑板区域")
-    cal = calibrate(args.video, det, progress=progress.calibrating)
+    # 模型在主线程初始化，额外线程只读原视频，不并发调用 GPU。
+    if os.getenv("BOARDSCAN_READERS") in ("2", "3"):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def sampled(done, total):
+                if done == total:
+                    progress.emit(1.5, "已完成抽样，正在准备板书检测模型")
+                else:
+                    progress.calibrating(done, total)
+
+            sampling = pool.submit(calibration_samples, args.video, progress=sampled)
+            det = load_detector(device=args.device)
+            loaded = time.time()
+            samples = sampling.result()
+        progress.emit(1.5, "校准黑板区域")
+        cal = calibrate(args.video, det, samples=samples)
+        del sampling, samples
+    else:
+        det = load_detector(device=args.device)
+        loaded = time.time()
+        progress.emit(0.5, "校准黑板区域")
+        cal = calibrate(args.video, det, progress=progress.calibrating)
+    print(f"[校准分段] 加载模型 {loaded - t0:.1f}s，加载后校准 {time.time() - loaded:.1f}s", flush=True)
     if cal is None:
         write_board_manifest(out, args.video, [])
         print("[校准] 抽样帧未检出板面，交由流水线生成纯语音讲义", flush=True)

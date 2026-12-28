@@ -12,7 +12,329 @@ import efficient_writer as writer
 BODY = r"\section{矩阵}" + "\n" + r"设 \(A\) 是实对称矩阵，有正交特征向量组。" * 8 + "\n"
 
 
+class AdjacentArtTests(unittest.TestCase):
+    def test_only_exhaustive_repeated_table_is_removed(self):
+        table = r"""\begin{center}
+\begin{tabular}{cccccc}
+组别 & A & B & 硬币1 & 硬币2 & 具体情况个数\\
+1 & 2 & 0 & H & H & 1\\
+2 & 1 & 1 & H & T & 2\\
+ & & & T & H & \\
+3 & 0 & 2 & T & T & 1\\
+\end{tabular}
+\end{center}"""
+        gap = r"\section{硬币的概率}"
+        self.assertEqual(writer._deduplicate_toss_tables(table+gap+table),table+gap)
+        lead = gap+"具体结果如下。"
+        self.assertEqual(writer._deduplicate_toss_tables(table+lead+table),table+gap+"具体结果见前表。")
+        for other in (table.replace("T & H","H & T"),table.replace("T & 2","T & 3")):
+            self.assertEqual(writer._deduplicate_toss_tables(table+gap+other),table+gap+other)
+
+    def test_general_heat_engine_caption_needs_independent_slide_and_later_diagram(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pictures = [dict(image_clean="pictures/a.png",source_image="boards/a.png")]
+            body = ("\\includegraphics{pictures/a.png}\n"
+                    "\\quad PPT：图展示卡诺循环，含状态点。\n")
+            second = "\\quad PPT：卡诺热机正循环，包含等温线与绝热线。"
+            self.assertEqual(writer._cycle_captions(body+second,root,pictures),body+second)
+            (root/"ocr.json").write_text(json.dumps(dict(lines=[
+                dict(image="boards/a.png",text="卡诺与热机效率研究 工作效率")])),"utf8")
+            self.assertEqual(writer._cycle_captions(body,root,pictures),body)
+            out=writer._cycle_captions(body+second,root,pictures)
+            self.assertIn("一般热机循环",out)
+            self.assertEqual(out,writer._cycle_captions(out,root,pictures))
+
+    def test_split_chart_needs_same_slide_and_anchor(self):
+        import cv2
+        import numpy as np
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"boards").mkdir()
+            (root/"pictures").mkdir()
+            frame = np.zeros((500,400), np.uint8)
+            frame[50:490,10:370]=240
+            frame[50:490,120:123]=0
+            (root/"boards/b.png").write_bytes(cv2.imencode(".png", frame)[1].tobytes())
+            pics, tex = [], ""
+            for n,title,box in [(1,"曲线局部",[40,55,200,300]),(2,"曲线图",[80,250,360,470])]:
+                path = f"pictures/fig_{n:04d}_context.png"
+                pics.append(dict(image_clean=path,source_image="boards/b.png",bbox_native=box,
+                                 refine=dict(complete=False,answer=dict(anchor="Probability of finding"))))
+                tex += (r"\begin{center}"+"\n"+r"\includegraphics[width=3cm]{"+path+"}\n"
+                        +r"\\[2pt]{\small\textbf{图 "+str(n)+r"}\quad PPT："+title
+                        +r" \tstamp{1:20}{图}}\label{fig:"+str(n)+"}\n"+r"\end{center}"+"\n")
+            joined = writer._join_plot_fragments(root,tex,pics)
+            self.assertEqual(joined.count("includegraphics"),1)
+            self.assertIn("_panel.png",joined)
+            pics[1]["refine"]["answer"]["anchor"]="Different plot"
+            self.assertEqual(writer._join_plot_fragments(root,tex,pics),tex)
+
+
+class StatisticalSectionTests(unittest.TestCase):
+    def test_hopping_is_not_a_jump_discontinuity(self):
+        self.assertFalse(writer.continuity_checks("跨越势垒的热激活跳跃"))
+        self.assertIn("连续性",writer.continuity_checks("势垒函数的跳跃间断点"))
+        self.assertNotIn("线性代数验算",writer.writing_checks("气体分子在速度空间中的向量"))
+        self.assertIn("线性代数验算",writer.writing_checks("速度空间的矩阵和线性变换"))
+
+    def test_redundant_braces_in_gaussian_kernel(self):
+        row = r"1.0 formula ocr:B038L003 $\int_{0}^{\infty}v^{2}e^{-{\frac{mv^{2}}{2kT}}}dv$"
+        self.assertTrue(writer.has_gaussian_integrals(row))
+        for bad in (row.replace("-{", "{"), row.replace("}}}dv", "}}dv"),
+                    row.replace("dv", "dx"), row.replace("mv^{2}", "mv^{3}")):
+            self.assertFalse(writer.has_gaussian_integrals(bad))
+
+    def test_only_ignore_orphan_final_document_marker_after_clean_stop(self):
+        marker = r"\end{document}"
+        self.assertEqual(writer.parse(BODY+marker, [], 100, "stop"),
+                         writer.parse(BODY, [], 100, "stop"))
+        for raw, finish in ((BODY+marker, "length"), (BODY+marker+BODY, "stop"),
+                            (BODY+r"\begin{aligned}"+"\n"+BODY+marker, "stop"),
+                            (BODY+"未完成\n"+marker, "stop")):
+            with self.assertRaises(ValueError):
+                writer.parse(raw, [], 100, finish)
+
+    def test_coalesce_only_full_chapter_overlap(self):
+        text = ("平衡态统计物理。理想气体分子。麦克斯韦速率分布与概率密度、热容、温度、能量均分。\n"*26)
+        from os import environ
+        with patch.dict(environ, L2T_GPU_ECONOMY="1"):
+            self.assertTrue(writer._joint_physics_review(text,text))
+            self.assertFalse(writer._joint_physics_review(text,text[:520]))
+            self.assertFalse(writer._joint_physics_review("插图",text))
+            self.assertFalse(writer._joint_physics_review(text,text+"有理函数"))
+            with patch.object(writer,"thermal_excerpt",return_value="L1 热容"):
+                self.assertFalse(writer._joint_physics_review(text,text))
+        with patch.dict(environ,L2T_GPU_ECONOMY="0"):
+            self.assertFalse(writer._joint_physics_review(text,text))
+
+    def test_binomial_two_counts_and_repeated_result(self):
+        formula = r"W(53,47)=\frac{100!}{53!\,47!}\approx2.9\times10^{27},"
+        rhs = r"=N\ln2-\frac12\ln\frac{\pi N}{2}"
+        body = "\n".join([r"\[",formula,r"\]",r"\[",r"\ln W",rhs,rhs+".",r"\]"])
+        out = writer.check_display_arithmetic(body)
+        self.assertIn(r"8.4413\times10^{28}",out)
+        self.assertEqual(1,out.count(rhs))
+        self.assertIn(rhs+".",out)
+        self.assertEqual(out,writer.check_display_arithmetic(out))
+
+    def test_normalization_needs_a_measure(self):
+        text = ("玻尔兹曼因子。归一化后的能量分布函数为\n"
+                r"\[f_{MB}(E)=\frac{Ae^{-E/(k_BT)}}{\int Ae^{-E/(k_BT)}\,dE}\]")
+        fixed = writer.normalize_physics_claims(text)
+        self.assertIn("态密度",fixed)
+        self.assertEqual(fixed,writer.normalize_physics_claims(fixed))
+        for unchanged in ["判断正误："+text,text.replace("Ae","g(E)Ae"),"已假定态密度恒定。"+text]:
+            self.assertEqual(unchanged,writer.normalize_physics_claims(unchanged))
+
+    def test_probability_is_for_a_random_particle(self):
+        text = ("玻尔兹曼分布。\n" + r"具有能量 \(E_i\) 的状态被一个粒子占据的概率为" +
+                "\n" + r"\[P=\frac{\overline{n}_i}{N}\propto e^{-E_i/(k_BT)}\]")
+        self.assertIn("随机选取一个粒子",writer.statistical_language.repair(text))
+        other = text.replace("{N}", "{Z}")
+        self.assertEqual(other,writer.statistical_language.repair(other))
+
+    def test_failed_display_defers_whole_section(self):
+        body = "\\section{甲}\n这是原来的句子。\n\\[\na=b\n\\]\n\\subsection{乙}\n这是另一句话。"
+        obj = {"checks":"对本章逐式验证的计算过程如下。","edits":[
+            {"line":n,"new":v,"proof":"通过直接代入公式可验证。"} for n,v in (
+            (2,"这是修改后的句子。"),(4,r"a=\(b\)"),(7,"这是另一句话的修订。"))]}
+        stat = {}
+        result = writer._statistics_units(body,obj,stat)
+        self.assertEqual([e["line"] for e in result["edits"]],[7])
+        self.assertEqual(stat["precheck_deferred_sections"],[1])
+        with self.assertRaises(ValueError):
+            writer._statistics_units(body,dict(obj,edits=obj["edits"]*2),{})
+
+    def test_require_full_counts_and_matching_cap(self):
+        row = r"以 \(6\) 个粒子分布在 \(8E\) 为例，可分辨与不可分辨对应的计数不同。每个能级上最多允许 \(2\) 个粒子，因而只有三种可能。"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root/"board_ocr_pass1"
+            folder.mkdir()
+            nums = [6,30,30,60,30,120,60,15,120,60,180,30,60,90,180,120,6,15,60,15]
+            for weights in [nums,nums[:-1]]:
+                evidence = "6个可分辨粒子分布在8E" + "".join(f"({v})" for v in weights)
+                (folder/"a.board_ocr.json").write_text(json.dumps({"regions":[{"text":evidence}]}),"utf8")
+                out = writer.restore_particle_counts(row,root)
+                if weights == nums:
+                    self.assertIn("1287",out)
+                    self.assertIn("(20",out)
+                    self.assertEqual(writer.restore_particle_counts(out,root),out)
+                else:
+                    self.assertEqual(row,out)
+                wrong = row.replace("三种","四种")
+                self.assertEqual(writer.restore_particle_counts(wrong,root),wrong)
+
+
 class WriterTest(unittest.TestCase):
+    def test_cross_checks_ignore_adjacent_material_and_end_feedback(self):
+        row = "88.4 speech asr:u0111 电子气体中的能量用 meV 表示"
+        self.assertIn("meV→eV",writer.chapter_cross_checks("本章完整证据\n"+row))
+        self.assertFalse(writer.chapter_cross_checks(row+"\n本章完整证据\nEND\n"+row))
+        self.assertFalse(writer.chapter_cross_checks("本章完整证据\n"+row.replace("speech asr:u0111","figure figure:fig_0011")))
+
+    def test_reject_contradicted_product_but_not_partial_expressions(self):
+        self.assertTrue(writer._contradicted_product("x=0.0290×9.8×8844/(8.314×300)≈0.343，算得"))
+        for proof in ("a=1×2×3/(2×2)≈1.50。", "a=1×2×3≈6.01。", "a=2+3×4≈14。",
+                      "x=5×4≈2×10。","y=0.12×0.9≈0.1。","x=3×4/(4×0)≈1。"):
+            self.assertFalse(writer._contradicted_product(proof))
+
+    def test_same_height_without_vertical_scale(self):
+        evidence="峰值与蓝线同高。峰值与前两曲线同高。峰值高度保持不变。"
+        self.assertTrue(writer._changes_unit_peak(evidence,"图中峰值随粒子数升高"))
+        self.assertFalse(writer._changes_unit_peak("峰值与蓝线同高。","图中峰值随粒子数升高"))
+        self.assertFalse(writer._changes_unit_peak(evidence,"图中峰的宽度减小"))
+
+    def test_resume_single_list_after_figure_without_touching_legal_lists(self):
+        start=r"\begin{enumerate}[label=\arabic*.]"
+        end=r"\end{enumerate}"
+        old="\n".join([start,r"\item 一",r"\item 二",end,"%%FIG1%%","图中说明",r"\item 三",end])
+        new=old.replace(r"\item 三",start[:-1]+",start=3]\n"+r"\item 三")
+        self.assertEqual(writer._resume_split_list(old),new)
+        for text in [new,old.replace("%%FIG1%%",""),old.replace("图中说明",r"\section{新章}"),
+                     old.replace(r"\item 一",r"\item[甲] 一"),old.replace(r"\item 三","三")]:
+            self.assertEqual(writer._resume_split_list(text),text)
+
+    def test_grouped_metadata_preserves_each_word_and_timestamp(self):
+        rows = [f"{t}.09 u{t:04d} 取值 {t}" for t in range(7,13)]
+        after = ["10.12 式 B012L031 x=2", "【包2】", "12.58 B012L032 电势"]
+        grouped = writer._group_source_ids("\n".join(rows+after))
+        self.assertEqual(grouped.splitlines(), ["【u0007–0012，逐行】"] +
+                         [f"{t}.09 取值 {t}" for t in range(7,13)] + after)
+        for barrier in ("", "【包3】", "12.456 u0030 甲", "12.46 B001L009 数量"):
+            separated = "\n".join(rows[:3]+[barrier]+rows[3:])
+            self.assertEqual(separated, writer._group_source_ids(separated))
+
+    def test_arc_length_requires_verified_classroom_value_and_no_new_question(self):
+        raw = r"""\int_{0}^{1}\sqrt{1+u^2}\,du
+\[
+s=\left[\frac{u}{2}\sqrt{1+u^2}+\frac12\ln\left(u+\sqrt{1+u^2}\right)\right]_{0}^{1}
+\]
+数值上
+\[s=0.7\]
+课堂给出的数值为 \(1.14779\,\mathrm m\)，与上式复算结果不符，此处数值待核；保留后续。"""
+        out=writer.verify_arc_length(raw)
+        self.assertIn(r"\approx 1.14779",out)
+        self.assertTrue(out.endswith("保留后续。"))
+        for other in (raw.replace("1.14779","1.149"),raw.replace("数值上","数值上另解"),
+                      raw.replace("_{0}","_{2}",1)):
+            self.assertEqual(writer.verify_arc_length(other),other)
+
+    def test_prose_does_not_rewrite_questions_and_math(self):
+        tight = writer.dsh_writer._tight_prose
+        self.assertEqual(tight(r"在此条件下，\(x=1\) 可以表示为"),r"此时，\(x=1\) 可写为")
+        for line in (r"\item 在此条件下，如何解？",r"\(\text{在此条件下}\)","“在此条件下”"):
+            self.assertEqual(tight(line),line)
+
+    def test_strict_chase_limit_requires_both_inequalities(self):
+        chase = r"""a_2>\frac{10}{3}.
+\]
+因此人避免被狗追上的最小加速度为
+\[
+a_2=\frac{10}{3}
+\]
+判别式为零时会追上，严格避免要求 \(a_2>\dfrac{10}{3}\)。"""
+        self.assertIn(r"\inf a_2=",writer.reconcile_launch_bounds(chase))
+        wrong = chase.replace("10","11",1)
+        self.assertEqual(writer.reconcile_launch_bounds(wrong),wrong)
+
+    def test_oblique_substitution_requires_consistent_first_solution(self):
+        before = r"""(x,y)=(R\cos\theta,\ R\sin\theta)
+v_0^2=\frac{gR\cos^2\theta}{\sin(2\alpha+\theta)-\sin\theta}
+\alpha=\frac{\pi}{4}-\frac{\theta}{2}
+x=v_0t,\quad y=\dfrac12gt^2
+"""
+        second = r"""目标相对发射点的位移大小为 \(R\)，目标位移沿斜面。
+令 \(u=t^2\)，得到 \(gv_0\sin\alpha\,u^2\)。
+等腰三角形，两种方法所得最小速度结论一致。"""
+        repaired = writer.reconcile_launch_bounds(before+second)
+        self.assertIn(r"(gR\sin\theta-v_0^2)u+R^2",repaired)
+        self.assertIn("平分夹角",repaired)
+        for unchanged in (second, before+"阻力"+second,before+second.replace("等腰","%%FIG4%%等腰")):
+            self.assertEqual(writer.reconcile_launch_bounds(unchanged),unchanged)
+
+    def test_drag_linear_term_cancels_and_does_not_leak_across_sections(self):
+        raw = r"""\frac{m}{k}\left(v_0\sin\theta+\frac{mg}{k}\right)\frac{kx}{mv_0\cos\theta}
+y=x\tan\theta
++\frac{m^2g}{k^2}
+\ln\left(1-\frac{kx}{mv_0\cos\theta}\right).
+\to -\frac{m^2g}{k^2}\cdot\frac{kx}{mv_0\cos\theta}
+= -\frac{mgx}{kv_0\cos\theta}
+-\frac{gx^2}{2v_0^2\cos^2\theta}."""
+        fixed = writer.qualify_statistical_limits(raw)
+        self.assertIn(r"+\frac{mgx}{kv_0\cos\theta}",fixed)
+        self.assertEqual(fixed,writer.qualify_statistical_limits(fixed))
+        separate = raw.replace("y=x",r"\subsection{另一题}y=x")
+        self.assertEqual(separate,writer.qualify_statistical_limits(separate))
+
+    def test_remove_redundant_board_only_when_labelled_diagram_is_present(self):
+        figs = [{"placeholder":"%%FIG1%%","caption":"板书：一根杆，取微元 dx。"},
+                {"placeholder":"%%FIG2%%","caption":"细棒右侧受力图"}]
+        body = "已知线密度。\n%%FIG1%%\n在棒上取微元。\n%%FIG2%%"
+        self.assertEqual(writer.trim_redundant_slots(body, figs), body.replace("%%FIG1%%",""))
+        for unchanged in (body.replace("%%FIG2%%",""), "见图 1。"+body,
+                          body.replace("%%FIG2%%",r"\section{下一题}%%FIG2%%")):
+            self.assertEqual(writer.trim_redundant_slots(unchanged, figs), unchanged)
+        figs[0]["verified_blocks"] = ["ocr:1"]
+        self.assertEqual(writer.trim_redundant_slots(body, figs), body)
+
+    def test_exercise_number_must_match_statement_not_adjacent_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            statement = "求物体沿竖直方向的速度变化"
+            block = {"src":"ocr:B001", "text":"3-2. "+statement}
+            (root/"fuse.json").write_text(json.dumps({"sections":[{"blocks":[block]}]}),"utf8")
+            a = "\\subsection{习题 3-2：力矩}\n求杠杆力矩。\n"
+            b = "\\subsection{速度}\n"+statement+"\n"
+            for source in (a, a+b+b, a+statement+b):
+                self.assertEqual(writer.anchor_exercise_titles(source,root),source)
+            self.assertEqual(writer.anchor_exercise_titles(a+b,root),a.replace("习题 3-2：","")+b)
+
+    def test_repair_rotating_projection_keeps_following_problems(self):
+        bad = r"""球壳绕转轴，静摩擦力切向向上为正。
+取水平向心方向
+N\sin\theta-f\cos\theta=m\omega^2 R\sin\theta
+N\cos\theta+f\sin\theta-mg=0
+2\sin\theta\cos\theta
+2\sin^2\theta-\mu
+2\cos^2\theta+\mu
+"""
+        for text in (bad.replace("-f","+f"),bad+"另解",bad+"(2) 继续",bad+"%%FIG1%%"):
+            self.assertEqual(writer.repair_rotating_contact(text), text)
+        nxt = r"\subsection{另一题}证明原题。"
+        result = writer.qualify_statistical_limits(bad+nxt)
+        self.assertIn(r"=ms(g-\omega^2 Rc)",result)
+        self.assertIn(r"c>\mu s",result)
+        self.assertTrue(result.endswith(nxt))
+
+    def test_two_levels_use_energy_difference_and_explicit_normalization(self):
+        raw = r"""两个能级，高温 \(\varepsilon_2-\varepsilon_1\ll k_BT\)
+N_1=N A e^{-\frac{\varepsilon_1}{k_B T}},\qquad
+N_2=N A e^{-\frac{\varepsilon_2}{k_B T}}.
+平均能量为
+\frac{N_1\varepsilon_1+N_2\varepsilon_2}{N}
+e^{-\frac{\varepsilon_1}{k_B T}}\approx 1,\qquad
+e^{-\frac{\varepsilon_2}{k_B T}}\approx 1,
+\frac{\varepsilon_1+\varepsilon_2}{2}"""
+        out = writer.qualify_statistical_limits(raw)
+        self.assertIn(r"N_1+N_2=N",out)
+        self.assertIn(r"\frac{N_2}{N_1}",out)
+        self.assertEqual(writer.qualify_statistical_limits(out),out)
+        other = raw.replace("N A","N g A")
+        self.assertEqual(writer.qualify_statistical_limits(other),other)
+
+    def test_logarithmic_approximation_only_in_matching_solution(self):
+        question = r"硬币 \(W=\frac{N!}{N_1!(N-N_1)!}\)，求证 \(W_{\max}\approx e^{N\ln2}\)。"
+        solution = r"斯特林公式，\(N_1=\frac{N}{2}\)，\(\ln W_{\max}\approx N\ln 2\)。\[W_{\max}\approx e^{N\ln2}.\]"
+        result = writer.qualify_statistical_limits(question+solution)
+        self.assertTrue(result.startswith(question+solution))
+        self.assertEqual(result.count("对数主项"),1)
+        self.assertEqual(writer.qualify_statistical_limits(result),result)
+        split = question+r"\section{另一题}"+solution
+        self.assertEqual(writer.qualify_statistical_limits(split),split)
+
+
     def test_precheck_cannot_append_an_unasked_reverse_experiment(self):
         old = "等温膨胀对外做的功大于绝热膨胀"
         def edits(new):
@@ -103,6 +425,32 @@ class WriterTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "不完整"):
                 run([('{"groups":[]}', {}, "stop")])
 
+    def test_repaired_explanation_with_missing_quote_retries_only_incomplete_group(self):
+        from unittest.mock import Mock
+        from collections import Counter
+        body = "\n".join("第%d行条件" % n for n in range(1, 80))
+        edits = [dict(line=n, new="第%d行修正" % n) for n in (4, 41, 42)]
+        groups, keys, msgs = writer.paired_claims(body, edits, physics=True)
+        questions = json.loads(msgs[1]["content"])
+        votes = []
+        for entry, key in zip(questions,keys):
+            quotes = [v["excerpts"][key] for _,v in entry["lines"] if isinstance(v, dict)]
+            votes.append(dict(id=entry["id"],test="原式“符号”不符定义，取零检验",choice=key,selected=quotes))
+        second = json.dumps({"groups":[dict(votes[1], id=1)]}, ensure_ascii=False)
+        votes[1]["selected"].pop()
+        first = json.dumps({"groups":votes}, ensure_ascii=False).replace('”不符','"不符')
+        with tempfile.TemporaryDirectory() as tmp:
+            for reply, expected in ((second,edits),(second.replace("修正","误抄"),edits[:1])):
+                judge, stats = Mock(), Counter()
+                judge.chat.side_effect = [(first, {}, "stop"), (reply, {}, "stop")]
+                answer = writer._judge_pairs(judge,msgs,stats,Path(tmp),0,groups,keys,body,
+                                             True,writer.time.monotonic()+90,25)
+                self.assertEqual(answer,expected)
+                self.assertEqual(stats["pair_format_retry_groups"],1)
+                retry = judge.chat.call_args_list[1].args[0]
+                self.assertEqual(json.loads(retry[1]["content"]), [dict(questions[1],id=1)])
+                self.assertEqual(stats["llm_calls"],2)
+
     def test_physical_definitions_follow_source_scope(self):
         rules = writer.physics_constraints("热力学平衡，气体分子碰壁压强，微观状态概率与熵。")
         for cue in ("法向力", "净变化", "等概率代入"):
@@ -121,6 +469,46 @@ class WriterTest(unittest.TestCase):
                   text.replace("代入 F_d","代入 F_x"),text.replace("bv=ma","bv=0"),
                   text.replace("-bv","bv"),text.replace("向下",r"\subsection{向下}")):
             self.assertEqual(fix(x),x)
+
+    def test_independent_review_sections_overlap_but_merge_in_order(self):
+        import threading
+        import time
+        from collections import Counter
+        gate = threading.Barrier(2, timeout=4)
+        def chat(messages, **opts):
+            text = messages[1]["content"]
+            gate.wait()
+            if "甲" in text:
+                time.sleep(.015)
+            return text, {"prompt_tokens":8, "completion_tokens":2, "cost_cny":.01}, "stop"
+        stats = Counter()
+        parts = [(1,10,"L2|||甲"),(10,20,"L12|||乙")]
+        with patch.dict(writer.os.environ, CHAPTER_WRITER_WORKERS="3"), \
+                patch.object(writer,"load_api_config",return_value={}), patch.object(writer,"APIClient") as api:
+            api.return_value.chat.side_effect = chat
+            raw = writer._review_sections(parts, {}, stats, time.monotonic()+60)
+        self.assertEqual(raw,"L2|||甲\nL12|||乙")
+        self.assertEqual((stats["precheck_parallel"],stats["llm_calls"],stats["input_uncached_tokens"],
+                          stats["output_tokens"],stats["estimated_cost_cny"]),(2,2,16,4,.02))
+
+    def test_failed_review_batch_counts_every_reply_and_stops(self):
+        import time
+        from collections import Counter
+        stats = Counter()
+        parts = [(1,10,"L12|||越界"), (10,20,"OK"), (20,30,"OK")]
+        with patch.dict(writer.os.environ, CHAPTER_WRITER_WORKERS="3"), \
+                patch.object(writer,"load_api_config",return_value={}), patch.object(writer,"APIClient") as api:
+            api.return_value.chat.side_effect = lambda m,**kw: (m[1]["content"],{"cost_cny":1}, "stop")
+            with self.assertRaisesRegex(ValueError,"越界"):
+                writer._review_sections(parts, {}, stats, time.monotonic()+60)
+            self.assertEqual(stats["estimated_cost_cny"],2)
+            with patch.dict(writer.os.environ, CHAPTER_WRITER_WORKERS="1"):
+                self.assertEqual(writer._review_sections(parts[1:], {}, stats,time.monotonic()+60),"OK")
+            self.assertEqual(stats["precheck_parallel"],1)
+            self.assertEqual(stats["estimated_cost_cny"],4)
+            with self.assertRaisesRegex(ValueError, "时间不足"):
+                writer._review_sections(parts, {}, stats, time.monotonic()+2)
+            self.assertEqual(api.return_value.chat.call_count,4)
 
     def test_split_force_review_preserves_line_ids_and_joint_derivations(self):
         paragraph = "浮力、重力、张力和摩擦力的方向。按加速度方向进行受力分析。\n"*65
@@ -301,6 +689,12 @@ dm=\rho\,dV"""
         self.assertNotIn("时空间隔",classical)
         self.assertIn("时空间隔", cases("参照系之间的洛伦兹变换与狭义相对论光速不变原理"))
 
+    def test_signal_round_trip_scope(self):
+        check = writer.physics_constraints
+        self.assertIn("D²τ",check("相对论题：哥哥与弟弟分离，三十岁发送电报，收到后回信。"))
+        self.assertNotIn("D²τ",check("相对论题：双胞胎各自三十岁时飞船返航"))
+        self.assertNotIn("D²τ",check("光信号的折射率和光速"))
+
     def test_repeated_operand_accepts_only_consistent_changes(self):
         draft = "说明\n" + r"\(v+\mathrm dv-u\)" + "\n" * 7 + r"(v+\mathrm dv-u)=a"
         edits = [{"line":1,"new":"说明改动"},{"line":2,"new":r"\(v-u\)"}]
@@ -309,6 +703,19 @@ dm=\rho\,dV"""
         self.assertEqual(writer.coherent_operands(draft,complete),complete)
         separate = draft.replace("\n\n","\n\\section{下一题}\n",1)
         self.assertEqual(writer.coherent_operands(separate,edits),edits)
+
+    def test_review_cannot_double_a_wrapped_addend(self):
+        first = r"U = mgz"
+        extra = r"+ \frac{kx^2}{2}"
+        draft = "\n".join(["动能",r"\[",first,extra+".",r"\]"])
+        duplicate = [{"line":1,"new":"总能量"},{"line":3,"new":first+extra.replace(" ","")}]
+        self.assertEqual(writer.coherent_operands(draft, duplicate), [])
+        moved = duplicate + [{"line":4,"new":r"+\frac{mv^2}{2}."}]
+        self.assertEqual(writer.coherent_operands(draft, moved), moved)
+        fixed = [{"line":3,"new":first+r"+\frac{mv^2}{2}"}]
+        self.assertEqual(writer.coherent_operands(draft, fixed), fixed)
+        outside = draft.replace(r"\[","说明")
+        self.assertEqual(writer.coherent_operands(outside, duplicate), duplicate)
 
     def test_impulse_requires_two_consistent_neighbors(self):
         end = r"(-\mathrm dm)(v+\mathrm dv-u)"
@@ -882,6 +1289,13 @@ n=1\times10^{25}\ \mathrm{m^{-3}}.
         no_chart = page.copy()
         no_chart[410:505,550:1250] = 245
         self.assertIsNone(writer.main_diagram_box(no_chart,sidebar))
+        tall = page.copy()
+        tall[310:325,540:1230] = (195,95,30)
+        tall[670:690,570:1150] = (195,95,30)
+        self.assertIsNone(writer.main_diagram_box(tall,sidebar))
+        for edge in (360,510):
+            tall[edge-2:edge+2,30:230] = (50,55,180)
+        self.assertEqual(writer.main_diagram_box(tall,sidebar)[-1],750)
         page[:45,:] = 200
         self.assertIsNone(writer.main_diagram_box(page,sidebar))
 
@@ -1065,6 +1479,79 @@ P_a = 1,\qquad P_b = \frac{1}{2},\qquad P_c = \frac{12}{365}.
         for bad in (raw[:-1], raw.replace(r"\\sqrt",r"\sqrt"), raw.replace("test","choice")):
             with self.assertRaises(ValueError):
                 writer._pair_json(bad)
+
+    def test_pair_json_mixed_closing_quote_never_repairs_votes(self):
+        answer = r'{"groups":[{"id":1,"test":"按 \cdot 复算，“速度"，“加速度"。","selected":["\\sqrt{2}"],"choice":"A"}]}'
+        parsed = writer._pair_json(answer)["groups"][0]
+        self.assertEqual(parsed["test"], r"按 \cdot 复算，“速度”，“加速度”。")
+        self.assertEqual(parsed["selected"], [r"\sqrt{2}"])
+        for bad in (answer.replace('"test"', '"choice"'), answer.replace('"test"', '"selected"'),
+                    answer.replace('"，“','"abcdef“'), answer[:-1]):
+            with self.assertRaises(ValueError):
+                writer._pair_json(bad)
+
+    def test_mixed_quote_before_cjk_requires_intact_vote_and_exact_citation(self):
+        answer = r'{"groups":[{"id":1,"test":"候选“单位面积"符合这里给出的量纲","selected":["新式"],"choice":"B"}]}'
+        group = [[{"line":1, "new":"新式"}]]
+        self.assertEqual(writer.accepted_claims(group, ["B"], answer, "原式"), group[0])
+        self.assertEqual(writer.accepted_claims(group, ["A"], answer, "原式"), [])
+        self.assertEqual(writer.accepted_claims(group, ["B"], answer.replace("新式", "原式"), "原式"), [])
+        for bad in (answer.replace('"id":1,', ""), answer.replace('“', ''),
+                    answer.replace('新式', '“新"式'), answer.replace('"choice":', '"other":')):
+            with self.assertRaises(json.JSONDecodeError):
+                writer._pair_json(bad)
+
+    def test_grouped_ocr_keeps_formula_labels_and_nonmonotonic_offsets(self):
+        packet = ("1.230 B001L011 甲\n1.230 式 B001L012 y=x\n1.230 B001L013 待证\n"
+                  "1.231 B001L019 乙\n1.231 式 B001L016 x=1\n1.231 B001L016 丙\n"
+                  "1.231 B002L017 新板\n1.23 B002L018 新时间")
+        result = writer._group_source_ids(packet)
+        self.assertEqual(result, "【1.230秒 B001L011–013，逐行】\n甲\n式 y=x\n待证\n"
+                         "【1.231秒 B001】\nL019 乙\n式 L016 x=1\nL016 丙\n"
+                         "1.231 B002L017 新板\n1.23 B002L018 新时间")
+        self.assertEqual(writer._group_source_ids(result), result)
+
+    def test_redundant_titles_only_removed_on_exact_match(self):
+        head = ("本章索引（OCR题名可能残缺，按本章证据归纳标题）\n2 15–30 秒\n3 31–40 秒\n"
+                "前文公式（只读）\n本章候选图\n")
+        evidence = [{"id":"FIG001", "caption":r"甲式 \pi，乙式", "t":97.125, "evidence":"一\n二"}]
+        head += json.dumps(evidence, ensure_ascii=False)+"\n"
+        packet = "【包2】15–30 秒  板书 []\n【包3】31–40 秒"
+        result = writer._compact_chapter_header(head, packet)
+        self.assertNotIn("本章索引", result)
+        self.assertEqual(json.loads(result.splitlines()[-1]), evidence)
+        for other in (packet.replace("31–40", "31–41"), packet.replace("31–40 秒", "题目"),
+                      packet.splitlines()[0], "\n".join(reversed(packet.splitlines()))):
+            self.assertIn("本章索引", writer._compact_chapter_header(head, other))
+
+    def test_link_image_only_when_caption_and_time_are_unambiguous(self):
+        import json
+        def table(*rows):
+            return "本章候选图\n" + json.dumps(rows, ensure_ascii=False) + "\n"
+        entry = dict(timestamp=90.5, caption="PPT：斜面", placeholder="%%FIG2%%")
+        ref = "90.5 figure figure:fig_0087 PPT：斜面"
+        link = writer._link_picture_evidence
+        self.assertEqual(link(table(entry),ref), "90.5 图注见%%FIG2%%（源fig_0087）")
+        for head in (table(entry,dict(entry,placeholder="%%FIG3%%")), table(entry,entry),
+                     table(dict(entry,timestamp=90)), table(dict(entry,caption="PPT：斜面2")),
+                     table([]), "本章候选图\n[broken]"):
+            self.assertEqual(link(head,ref),ref)
+        speech = "90.5 u0451 "+ref
+        self.assertEqual(link(table(entry),speech),speech)
+
+    def test_compact_metadata_keeps_source_labels_titles_and_mixed_paths(self):
+        src = ("前接（只读）\n12.34 speech asr:u0221 甲。\n"
+               "本章完整证据（首列为秒数，speech 是口述，其余为课件或板书）\n"
+               "【包1】动能  板书 ['boards/b00e00_s07.png', 'boards/b00e00_s08.png']\n"
+               "13.1 formula ocr:B010L003 x=2\n"
+               "【包2】电路  板书 ['boards/b00e01_s01.png', 'example.png']\n"
+               "END\n16 speech asr:u010 不属于材料")
+        compact = writer.compact_packet_metadata(src)
+        self.assertIn("12.34 u0221 甲。",compact)
+        self.assertIn("【包1】动能 板:b00e00_s07,b00e00_s08",compact)
+        self.assertIn("13.1 式 B010L003 x=2",compact)
+        self.assertEqual(compact.split("【包2】")[1],src.split("【包2】")[1])
+        self.assertEqual(writer.compact_packet_metadata(compact),compact)
 
     def test_no_change_requires_real_source_and_complete_explanation(self):
         row = "L1|||温度|||温度|||量纲正确"
@@ -1474,6 +1961,17 @@ f_{MB}(\varepsilon)=C \exp(-\varepsilon/kT).
         with self.assertRaises(ValueError):
             writer.parse("离散型随机变量取值有限。",[],0,"stop")
 
+    def test_finite_table_example(self):
+        raw = ("离散型随机变量取值有限、分立，如抛硬币只有正、反两种结果，下棋只有赢、输两种结果。其表示方式为\n"
+               r"\[\begin{array}{cc}0&1\\p&1-p\end{array}\]")
+        fixed = writer.parse(raw,[],0,"stop")[0]
+        self.assertIn("可数无限", fixed)
+        self.assertIn("不计和棋", fixed)
+        self.assertIn(raw.splitlines()[-1],fixed)
+        self.assertEqual(writer.parse(fixed,[],0,"stop")[0],fixed)
+        with self.assertRaises(ValueError):
+            writer.parse(raw.splitlines()[0],[],0,"stop")
+
     def test_speed_distribution_rectangle_is_not_integral(self):
         ratio=r"\frac{\Delta N}{N}"
         text="麦克斯韦速率分布，窄区间近似\n"+ratio+r"=f(W)\Delta W=CW^2e^{-W^2}\Delta W."
@@ -1501,6 +1999,33 @@ f_{MB}(\varepsilon)=C \exp(-\varepsilon/kT).
         self.assertEqual(result["checks"],r"\(h\) 和 \(h\)")
         with self.assertRaises(ValueError):
             writer.parse_claims(r'{"checks":"\(h\)", "edits":[')
+
+    def test_claims_formula_escapes_keep_json_fields_and_latex_distinct(self):
+        raw = r'{"checks":"\u71b5","edits":[{"line":7,"proof":"\(x\to 1\) 时 \ln x","new":"\frac{\nu}{\\beta}\ \mathrm{eV}"}]}'
+        result = writer.parse_claims(raw)
+        self.assertEqual(result["checks"], "熵")
+        self.assertEqual(result["edits"], [dict(line=7, proof=r"\(x\to 1\) 时 \ln x",
+                                                 new=r"\frac{\nu}{\beta}\ \mathrm{eV}")])
+        with self.assertRaises(ValueError):
+            writer.parse_claims(r'{"line":"\ln","proof":"\ln"}')
+        with self.assertRaises(ValueError):
+            writer.parse_claims(r'{"new":"\frac{a}{b}"')
+
+    def test_invalid_optional_statistics_edits_preserve_draft_for_review(self):
+        facts = "气体分子速率分布与热容"
+        body = "\\section{热容}\n" + facts*90
+        stat = dict(llm_calls=0,input_uncached_tokens=0,cache_read_tokens=0,
+                    output_tokens=0,max_context_tokens=0,estimated_cost_cny=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd=Path(tmp)
+            (cwd/"chapter.tex").write_text(body,encoding="utf8")
+            with patch.object(writer,"load_api_config"),patch.object(writer,"APIClient") as api:
+                api.return_value.chat.return_value=('{"edits":[',{},"stop")
+                result=writer.review_chapter_claims(cwd,facts,[],160,stat,cwd)
+            self.assertIn("precheck_failure",result)
+            self.assertNotIn("failure",result)
+            self.assertEqual((cwd/"chapter.tex").read_text("utf8"),body)
+            self.assertFalse(list(cwd.glob("checked-*.json")))
 
     def test_statistics_proof_reloads_matched_figure_manifest(self):
         facts = "气体分子速率分布与热容"
@@ -2015,6 +2540,70 @@ A\alpha_1=\alpha_2,\quad A\alpha_n=A^n\alpha_1=-a_0\alpha_1-\cdots
             writer.check_scope(r"\subsection{高斯矩的验算}",algebra)
         writer.check_scope("高斯消元与矩阵",algebra)
         writer.check_scope("高斯积分","高斯积分")
+
+    def test_speed_scaling_does_not_assert_constant_is_one(self):
+        sample = r"""速度空间的球面面积
+\[
+f(v)\propto 4\pi v^2e^{-\frac{mv^2}{2kT}}
+=C\cdot4\pi v^2e^{-\frac{mv^2}{2kT}}.
+\]
+由归一化条件
+1=4\pi C\int_0^\infty v^2e^{-\frac{mv^2}{2kT}}\,dv"""
+        fixed = writer.clarify_speed_distribution(sample)
+        self.assertIn(r"f(v)=C\cdot4\pi", fixed)
+        for other in (sample.replace('归一化条件','其他'), '反例\n'+sample,
+                      sample.replace('mv^2','m_0v^2',1)):
+            self.assertEqual(writer.clarify_speed_distribution(other),other)
+
+    def test_zero_level_index_requires_same_numbering(self):
+        sample = r"""粒子可分辨，占据数 \(n_0,n_1,n_2\)，能级 \(E_0=0,E_1,E_2\)。
+N=\sum_i n_i
+W=\frac{N!}{N_1!N_2!\cdots N_n!}=\frac{N!}{\prod_{i=1}^{n}N_i!}
+\(N_i\) 与 \(n_i\) 同义。"""
+        fixed = writer.clarify_speed_distribution(sample)
+        self.assertIn('N_0!N_1!', fixed)
+        self.assertIn('i=0', fixed)
+        self.assertEqual(writer.clarify_speed_distribution(fixed), fixed)
+        for barrier in ('重新编号', '反例', r'\subsection{另一题}', '不计零能级'):
+            other = sample.replace("W=",barrier+"\nW=")
+            self.assertEqual(writer.clarify_speed_distribution(other), other)
+
+    def test_scope_qualifiers_do_not_change_quoted_counterexamples(self):
+        rows = r"""\subsection{等温大气}
+设分子数密度已知。温度 \(T\) 一定时分子动能一定，只需考虑重力势能的变化。
+\subsection{能量均分}
+对任意势能曲线 \(V(x)\)，在极小值 \(x_0\) 附近可作平方项近似（抛物线近似）。
+"""
+        fixed=writer.clarify_speed_distribution(rows)
+        self.assertIn("平动动能分布",fixed)
+        self.assertIn("二阶连续可导",fixed)
+        self.assertEqual(writer.clarify_speed_distribution(fixed),fixed)
+        negative=rows.replace("subsection{","subsection{反例")
+        self.assertEqual(writer.clarify_speed_distribution(negative),negative)
+
+    def test_partition_and_normal_center_in_context(self):
+        sample=r"""概率密度与统计平均值
+且各种可能发生的事件互斥时，其概率总和为 \(1\)：
+\[
+\sum_i P(A_i)=1.
+\]
+离散型随机变量取有限个分立值，可表示为
+\[X\]
+正态曲线关于 \(x=\mu\) 对称。\(\sigma\) 控制宽度。不同 \(\sigma\) 的曲线均关于 \(x=0\) 对称。
+"""
+        result=writer.reconcile_definitions(sample)
+        for phrase in ("覆盖所有可能结果","可数无限","均关于 "+r"\(x=\mu\)"):
+            self.assertIn(phrase,result)
+        self.assertEqual(result,writer.reconcile_definitions(result))
+        self.assertIn("x=0",writer.reconcile_definitions(sample.replace(r"x=\mu","x=0")))
+
+    def test_gaussian_normalization_visible_only_in_ocr(self):
+        source = r"101.5 formula ocr:B12L2 $1=4\pi C \int_0^\infty v^2 e^{-\frac{mv^2}{2kT}} dv$"
+        writer.check_scope("利用高斯积分",source)
+        for negative in (source.replace("formula ocr:", "speech asr:"),source.replace("mv^2","mv"),
+                         source.replace(" dv"," dx"),source.replace(r"\infty","1")):
+            with self.assertRaises(ValueError):
+                writer.check_scope("利用高斯积分",negative)
 
     def test_repeated_probabilities_require_same_order_and_count(self):
         table = writer.occupancy_table(3,2)

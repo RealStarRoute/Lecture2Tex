@@ -10,6 +10,44 @@ import numpy as np
 from extract_pictures import Candidate, merge_overlapping_ppt_candidates
 
 
+class LinkedBoxSequenceTest(unittest.TestCase):
+    def setUp(self):
+        self.path = Path("sequence.png")
+        self.page = np.full((640, 920, 3), 240, np.uint8)
+        self.cells = []
+        for y in (90, 250, 410):
+            for x in (80, 300):
+                cv2.rectangle(self.page, (x, y), (x+80, y+80), (0,0,0), 2)
+                cv2.putText(self.page, "X", (x+25, y+50), 0, .8, (0,0,0), 2)
+                self.cells.append(Candidate((x-8,y-8,x+88,y+88), .6, None,
+                                            "trained-diagram", image_path=self.path))
+            if y > 90:
+                cv2.line(self.page, (160,y+40), (300,y+40), (0,0,0), 8)
+                cv2.putText(self.page, "flow", (185,y+10), 0, .7, (0,0,0), 2)
+        self.peer = Candidate((600,100,800,300), .8, None, "trained-diagram", image_path=self.path)
+
+    def merge(self, mode="ppt"):
+        return merge_overlapping_ppt_candidates(self.cells+[self.peer],
+                                                 {self.path:mode}, {self.path:self.page})
+
+    def test_single_region_with_captions_and_untouched_peer(self):
+        original = self.page.copy()
+        panel, peer = self.merge()
+        self.assertEqual(peer, self.peer)
+        a,b,r,d = panel.box
+        for c in self.cells:
+            x,y,u,v = c.box
+            self.assertTrue(a <= x and b <= y and r >= u and d >= v)
+        np.testing.assert_array_equal(original, self.page)
+
+    def test_require_complete_sequence_and_continuous_bars(self):
+        self.assertEqual(len(self.merge("board")), 7)
+        self.page[280:300, 205:212] = 240
+        self.assertEqual(len(self.merge()), 7)
+        self.cells.pop()
+        self.assertEqual(len(self.merge()), 6)
+
+
 class RepeatedSymbolPanelsTest(unittest.TestCase):
     def setUp(self):
         self.path = Path("comparison.png")

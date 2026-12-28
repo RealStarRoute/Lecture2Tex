@@ -79,6 +79,78 @@ class JudgePrefixTests(unittest.TestCase):
         self.assertIn("L800| ", b)
         self.assertNotIn("L500| ", b)
 
+    def test_only_remote_gpu_focus_moves_premises_and_preserves_all_clues(self):
+        calls = []
+        def complete(messages):
+            calls.append(messages)
+            return '{"judgements":[{"id":1,"verdict":"reject","why":"平方和非负"}],"summary":"ok"}'
+
+        for remote, gpu in [(False, True), (True, False), (True, True)]:
+            complete.is_remote_http = remote
+            for start in (500, 800):
+                block = pgl.normalize_block(sample(start))
+                clues = [dict(tex_line=start, quote=block["lines"][0]["text"],
+                              categories=["formula_error"], reasons=["检验符号"], checks=["代入"])]
+                with patch.dict(os.environ, L2T_GPU_ECONOMY="1" if gpu else "0"):
+                    old = pgl.build_focus_messages(block, clues, evidence_text="复核证据")
+                    result = pgl.focus_review(complete, block, clues, evidence_text="复核证据")
+                self.assertEqual(result["status"], "ok")
+                if not remote or not gpu:
+                    self.assertEqual(calls[-1], old)
+                    continue
+                before, after = (messages[-1]["content"] for messages in (old, calls[-1]))
+                self.assertEqual(old[0], calls[-1][0])
+                self.assertNotEqual(before, after)
+                self.assertCountEqual(before.split("\n"), after.split("\n"))
+                self.assertEqual(before.partition("【讲义原文")[2], after.partition("【讲义原文")[2])
+                self.assertIn("复核证据", after)
+                self.assertIn("候选#1", after)
+        self.assertEqual(len(calls), 6)
+        self.assertGreater(len(os.path.commonprefix([m[-1]["content"] for m in calls[-2:]])), 512)
+
+    @patch.dict(os.environ, L2T_GPU_ECONOMY="1")
+    def test_shared_source_different_tasks_and_independent_verdicts(self):
+        calls = []
+        def primary(messages):
+            return '{"score":7,"summary":"ok","findings":[]}'
+        def second(messages):
+            calls.append(messages)
+            if len(calls) == 1:
+                return primary(messages)
+            return '{"judgements":[{"id":1,"verdict":"reject","why":"平方和非负"}]}'
+        primary.is_remote_http = second.is_remote_http = second.share_review_input = True
+        primary.second_judge = second
+        block = sample()
+        pgl.review(block, complete=primary, workflow="repeat-and-aggregate", runs=2)
+        clue = dict(tex_line=500, quote="u^2", categories=[], reasons=["线索正文"], checks=[])
+        result = pgl.focus_review(primary, block, [clue], prefer_other=True, evidence_text="对照来源")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], calls[1][0])
+        a,b = [x[-1]["content"] for x in calls]
+        self.assertIn("L500| " + block["lines"][0]["text"], os.path.commonprefix([a,b]))
+        self.assertNotIn("线索正文", a)
+        self.assertIn("线索正文", b)
+        self.assertIn("对照来源", b)
+        self.assertIn(pgl.GPU_JUDGE, a)
+        self.assertNotIn(pgl.GPU_JUDGE, b)
+        self.assertIn(pgl.GPU_FOCUS, b)
+        self.assertNotIn(pgl.GPU_FOCUS, a)
+
+    def test_short_ledger_can_share_symbols_without_losing_overlapping_lines(self):
+        block = sample()
+        # 前提表只有两行，记号表和前提表可能引用同一行。
+        symbols = "\n".join(f"- L{i} [记号/前提] " + "记号说明" * 12 for i in range(2, 12))
+        context = "\n".join(block["context"].splitlines()[:6] + ["补充核对方法。"])
+        context = context.replace("- L10 [记号/前提] 定义", symbols)
+        _, calls = review(dict(block, context=context))
+        user = calls[1][0][-1]["content"]
+        self.assertLess(user.index("L2 [假设"), user.index(symbols))
+        self.assertLess(user.index(symbols), user.index("前接："))
+        for invalid in ("L500 ", "L2 ", "L1 "):
+            _, calls = review(dict(block, context=context.replace("- L10 ", "- " + invalid)))
+            self.assertTrue(calls[1][0][-1]["content"].startswith("【片段位置】"))
+
     def test_no_change_for_unsupported_layouts_or_ambiguous_references(self):
         context = sample()["context"]
         for value in ("", "L1 前文", context.replace("后接：", ""),

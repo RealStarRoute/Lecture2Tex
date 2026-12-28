@@ -48,6 +48,49 @@ class DropProseTest(unittest.TestCase):
         self.assertEqual(out[20:30, 100:110].min(), 1.0)
 
 
+class AxisCleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.pic = {"board_mode": "classroom",
+                    "refine": {"answer": {"caption": "手绘函数 $y=x$ 的图像"}}}
+        self.box = [50, 20, 220, 163]
+        self.board = np.full((190, 340, 3), (73, 97, 45), np.uint8)
+        chalk = (211, 225, 214)
+        # Connected axes, curve, endpoint ticks, labels and dashed asymptote.
+        for p, q in [((64, 90), (191, 90)), ((104, 36), (104, 145)),
+                     ((70, 124), (157, 37)), ((166, 86), (166, 95))]:
+            cv2.line(self.board, p, q, chalk, 2)
+        for y in range(48, 135, 17):
+            cv2.line(self.board, (171, y), (171, y+8), chalk, 1)
+        cv2.putText(self.board, "x", (194, 101), 0, .44, chalk)
+        cv2.putText(self.board, "a", (161, 110), 0, .44, chalk)
+
+    def test_cross_border_row_preserves_labels_and_disconnected_dashes(self):
+        marked = self.board.copy()
+        cv2.putText(marked, "y = tangent", (198, 55), 0, .55, (218, 231, 219), 2)
+        rect, mask = B._axis_region(marked, self.box, self.pic)
+        self.assertEqual(rect, self.box)
+        self.assertGreater(mask[:85, 295:].sum(), 0)
+        self.assertEqual(mask[:, :290].sum(), 0)
+        self.assertEqual(mask[95:, :].sum(), 0)
+
+    def test_cut_off_external_enclosure_not_the_axis_label(self):
+        marked = self.board.copy()
+        chalk = (218, 231, 219)
+        cv2.ellipse(marked, (257, 90), (47, 28), 0, 0, 360, chalk, 2)
+        cv2.putText(marked, "f(x)", (222, 95), 0, .65, chalk, 1)
+        _, mask = B._axis_region(marked, self.box, self.pic)
+        self.assertGreater(mask[:, 310:].sum(), 0)
+        self.assertEqual(mask[:, :310].sum(), 0)
+
+    def test_keep_isolated_labels_and_skip_ambiguous_cases(self):
+        self.assertIsNone(B._axis_region(self.board, self.box, self.pic))
+        cv2.putText(self.board, "y = tangent", (198, 55), 0, .55, (218, 231, 219), 2)
+        self.assertIsNone(B._axis_region(self.board, self.box, dict(self.pic, board_mode="ppt")))
+        self.assertIsNone(B._axis_region(self.board, self.box, {"board_mode": "classroom"}))
+        self.pic["refine"]["answer"]["caption"] += "，含跳跃间断点"
+        self.assertIsNone(B._axis_region(self.board, self.box, self.pic))
+
+
 class PenTest(unittest.TestCase):
     def test_uneven_chalk_becomes_uniform_stroke(self):
         s = 6

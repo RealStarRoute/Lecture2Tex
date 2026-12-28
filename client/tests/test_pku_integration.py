@@ -170,7 +170,7 @@ class PkuIntegrationTest(unittest.TestCase):
             self.assertIsNone(store.claim_next(conn, "qa2"))
             params = store.params_of(job)
             self.assertEqual((params["mode"], params["backend"], params["edition"]),
-                             ("notes", "api", "full-blue"))
+                             ("notes", "api", "brief-blue"))
             self.assertEqual(cfgmod.project_path(params["work_dir"]), path.parent)
             self.assertEqual(cfgmod.project_path(job["media_path"]), path)
         finally:
@@ -229,7 +229,9 @@ class PkuIntegrationTest(unittest.TestCase):
             self.assertEqual(submit()[1], 409)
             srv.MGR.create.assert_not_called()
             body["pku_selection"] = ["classA", "b"]
+            body["edition"] = "full-blue"
             self.assertIn("job", submit()[0])
+            self.assertEqual(srv.MGR.create.call_args.args[1]["edition"], "brief-blue")
             self.assertEqual(pku_sync._read_meta(path.parent)["video_id"], "b")
             body.pop("pku_selection")
             with patch.object(pku_sync, "has_cloud_lecture", return_value=True):

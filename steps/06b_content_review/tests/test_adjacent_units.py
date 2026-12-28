@@ -11,6 +11,56 @@ import content_review as cr
 import local_patch as lp
 
 
+class OccupationTests(unittest.TestCase):
+    def test_cancel_only_identical_population_weights(self):
+        a, b = [rf"e^{{-\frac{{\varepsilon_{k}}}{{k_BT}}}}" for k in (1, 2)]
+        lines = ["N_1=NA"+a, "N_2=NA"+b, "N_1+N_2=N", f"1=A({a}+{b})",
+                 r"\[\overline{\varepsilon}=\frac{N_1\varepsilon_1+N_2\varepsilon_2}{N}",
+                 r"=\frac{1}{" + a + "+" + b + "}",
+                 r"(\varepsilon_1" + a + r"+\varepsilon_2" + b + r")\]"]
+        item = {"category":"formula_error", "reason":"分母漏乘 A"}
+        self.assertTrue(policy._normalized_pair_rebuttal(item,lines,6))
+        for i in (0,1,3,5,6):
+            modified = lines.copy()
+            modified[i] = lines[i].replace("e^","2e^",1)
+            self.assertFalse(policy._normalized_pair_rebuttal(item,modified,6))
+
+    def test_total_entropy_needs_two_complete_tables_and_fixed_energy(self):
+        text = r"""\begin{problem}
+两个可区分的粒子，\(E=2\varepsilon\)。
+\item 求总熵。
+\item 添加一个可区分粒子，熵增大至 \(1.63\) 倍。
+\end{problem}
+\begin{tabular}{ccccc}
+编号 & 0 & \varepsilon & 2\varepsilon & 微观态数目 \\
+1 & 1 & 0 & 1 & 2 \\
+2 & 0 & 2 & 0 & 1 \\
+\end{tabular}
+仍为 \(E=2\varepsilon\)。
+\begin{tabular}{ccccc}
+编号 & 0 & \varepsilon & 2\varepsilon & 微观态数目 \\
+1 & 2 & 0 & 1 & 3 \\
+2 & 1 & 2 & 0 & 3 \\
+\end{tabular}
+\frac{\ln 6}{\ln 3}\approx1.63"""
+        item = {"quote":text.splitlines()[3], "reason":"熵比有误", "check":"ln"}
+        check = lambda t: policy._entropy_ratio_rebuttal(item,t.splitlines(),4)
+        self.assertTrue(check(text))
+        for changed in (text.replace("总熵","熵"),text.replace("仍为","变为"),
+                        text.replace("& 3","& 4"),text.replace("ln 6","ln 7")):
+            self.assertFalse(check(changed))
+
+    def test_weight_check_and_guard(self):
+        table = r"""\begin{tabular}{ccccc}
+编号 & 0 & \epsilon & 2\epsilon & 微观态数目 \\
+1 & 2 & 0 & 1 & 3 \\
+2 & 1 & 2 & 0 & 3 \\
+\end{tabular}"""
+        self.assertIn("3+3=6",policy.occupation_evidence("可区分粒子"+table))
+        self.assertEqual("",policy.occupation_evidence("可区分粒子"+table.replace("2 & 0 & 3","2 & 1 & 3")))
+        self.assertEqual("",policy.occupation_evidence("玻色子"+table))
+
+
 class AdjacentUnitTests(unittest.TestCase):
     old = r"""\tsmarkcopy{12:15}{计算得}
 \[

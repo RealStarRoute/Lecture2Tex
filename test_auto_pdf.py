@@ -75,6 +75,62 @@ class AutoPdfTest(unittest.TestCase):
                 self.assertEqual(pipeline._run_to_log(["stub"], Path(tmp)/"content_review.log", env), 4)
                 self.assertEqual(run.call_args.kwargs["timeout"], 70)
 
+    def test_local_asr_and_pictures_use_verified_first_pass_only(self):
+        import json
+        import threading
+        for failure in (None, "board_ocr_pass1.log", "pictures.log"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / "v.mp4").touch()
+                images = [{"image": f"b{i}.png"} for i in range(12)]
+                for img in images:
+                    (work / img["image"]).touch()
+                (work / "boards.json").write_text(json.dumps({"boards": images}))
+                ready = threading.Event()
+                done = threading.Event()
+                calls = []
+
+                def simulate(cmd, log, env, **kwargs):
+                    if log.name == "asr.log":
+                        self.assertTrue(ready.wait(3))
+                        (work / "asr.json").write_text("{}")
+                        done.set()
+                    if log.name == "board_ocr_pass1.log":
+                        calls.append("first")
+                        if log.name == failure:
+                            ready.set()
+                            return 7
+                    if log.name == "collect_ocr.log":
+                        (work / "ocr.pass1.json").write_text("{}")
+                    if log.name == "pictures.log" and "extract_pictures.py" in cmd[2]:
+                        self.assertTrue((work / "ocr.pass1.json").exists())
+                        self.assertEqual(env["L2T_FIGURE_FIRST_ONLY"], "1")
+                        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "-1")
+                        self.assertIn("ocr.pass1.json", cmd)
+                        calls.append("pictures")
+                        ready.set()
+                        if log.name == failure:
+                            return 7
+                    if log.name == "board_ocr.log":
+                        self.assertTrue(done.is_set())
+                        self.assertIn("--asr", cmd)
+                        self.assertEqual(cmd[cmd.index("--workers")+1], "10")
+                        calls.append("final")
+                        return 8
+                    return 0
+                env = {"SKIP": "1", "ASR_BACKEND": "local", "L2T_GPU_ECONOMY": "1",
+                       "OCR_SOLO_WORKERS": "10"}
+                with patch.object(pipeline, "_prepare_base_env", return_value=env), \
+                     patch.object(pipeline, "IS_WIN", True), \
+                     patch.object(pipeline, "_total_ram_mb", return_value=32768), \
+                     patch.object(pipeline, "_resolve_runtime_paths", return_value=("python","python")), \
+                     patch.object(pipeline, "_run_to_log", side_effect=simulate), \
+                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc = pipeline.main([tmp, "v.mp4", "--OCRapi"])
+                self.assertEqual(rc, 7 if failure else 8)
+                self.assertEqual(calls, ["first","pictures","final"][:{
+                    None:3, "board_ocr_pass1.log":1, "pictures.log":2}[failure]])
+
     def test_filetrans_overlaps_only_first_ocr(self):
         import threading
         for fail in (False, True):

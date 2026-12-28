@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 import copy
 import os
 import json
+import re
 from pathlib import Path
 import sys
 import time
@@ -52,7 +53,7 @@ from board_regions import (  # noqa: E402
     parse_spotting_regions,
     split_oversized_groups,
 )
-from board_structure import recognize_region  # noqa: E402
+from board_structure import latex_diagnostics, recognize_region  # noqa: E402
 
 
 _API_PROMPTS = {
@@ -91,6 +92,21 @@ _ASR_HINT = (
     "符号的先后顺序、上下标、数字、等号与不等号的方向、lim 横线在上还是在下。"
     "板上写的数学即使看起来与讲话或常理不符，也照板上原样转写，不要替老师改正；"
     "板上没写的内容不要写进输出：\n"
+)
+
+# 仅用于清单确认的整页课件。保留逐行、细笔画和语音限制，避免把投影片当成黑板。
+_SLIDE_PROMPT = (
+    "课件OCR。逐行逐字转写全部中英文、编号(①②③、eg、证、Thm、Prop)、公式。"
+    "原行换行；分栏时先左后右，各自从上到下，栏间空一行。看不清写[?]。"
+    "文字原样，数学用行内LaTeX $...$。只输出原文，禁补改、推导、总结、解释、"
+    "添加标题、代码块或\\documentclass。"
+    "逐字核对m/n、u/v、p/q、1/l、c/C、上下标、分子分母、求和及极限上下限、"
+    "绝对值、撇号、帽子；集合用\\{ \\}，lim上横线写\\varlimsup，下横线写\\varliminf。"
+)
+_SLIDE_HINT = (
+    "\n\n以下语音识别可能有同音错字，仅助辨模糊字形(如ε和e、术语)。"
+    "数字、符号顺序、上下标、等号与不等号方向、lim横线位置只看图。"
+    "图中数学即使有错也照抄，不按讲话或常理改正，不添加图外内容：\n"
 )
 
 
@@ -141,10 +157,12 @@ class APIBoardModel:
             )
         task_name = task if task in _API_PROMPTS else "ocr"
         prompt = _API_PROMPTS[task_name]
+        slide = task_name == "board" and getattr(self, "_slide", False)
+        if slide:
+            image = slide_request_view(image)
+            prompt = _SLIDE_PROMPT
         if self.context and task_name == "board":
-            prompt += _ASR_HINT + self.context
-        if task_name == "board" and getattr(self, "_slide", False):
-            image = slide_view(image)
+            prompt += (_SLIDE_HINT if slide else _ASR_HINT) + self.context
         if self._upscale > 1.0:
             # 板页只有 ~990×210（1080p 画面里的一块板），粉笔的细横线、下标
             # 在 JPEG 压缩后只剩 1~2 像素；先放大再编码，模型更容易看清。
@@ -392,6 +410,130 @@ def slide_view(image):
     return image[min(top)-5:max(bottom)+6, min(left)-5:max(right)+6]
 
 
+def _editor_overflow_view(image):
+    """编辑器右上角的课堂小窗及越界贴图可能打断细框。只裁唯一可核实的画布。"""
+    from itertools import product
+
+    h, w = image.shape[:2]
+    if not 1.65 < w/h < 2:
+        return image
+    b, g, r = cv2.split(image[:h//30, :w*2//3])
+    if np.mean((r > 130) & (g < 120) & (b < 100)) < .55:
+        return image
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    # 与普通文本/表格区分：视频窗的左右、底部必须有相连的双像素暗边。
+    dark = gray[:round(.34*h)] < 85
+    cols = np.flatnonzero(dark[:h//8].all(axis=0))
+    if len(cols) < 4 or not .70*w < cols[0] < .83*w:
+        return image
+    u = int(cols[0])
+    rows = np.flatnonzero(dark[:, u:].all(axis=1))
+    if len(rows) < 2:
+        return image
+    v = int(rows[-1])+1
+    if not (1.60 < (w-u)/v < 2.1 and dark[:v, u:u+2].all() and dark[:v, -2:].all()
+            and dark[v-2:v, u:].all() and gray[:v, u:].std() > 30):
+        return image
+
+    def rails(a, lo, hi, direction):
+        # 沿边框全段取样，要求外侧相邻两处的灰底均匀，排除平行坐标轴。
+        ix = np.arange(round(lo*a.shape[1]), round(hi*a.shape[1]))
+        strip = a[a.shape[0]//6:5*a.shape[0]//6:3].astype(np.int16)
+        outside, ink = strip[:, ix+direction*7], strip[:, ix]
+        edge = ((np.abs(strip[:, ix+direction]-outside) <= 5) & (ink >= 121)
+                & (ink+7 < outside) & (outside >= 185) & (outside <= 227))
+        return ix[edge.mean(axis=0) > .38]
+
+    candidates = [rails(gray, .19, .36, -1), rails(gray, .76, .94, 1),
+                  rails(gray.T, .14, .22, -1), rails(gray.T, .80, .93, 1)]
+    if not all(0 < len(c) <= 4 for c in candidates):
+        return image
+    frames = [(x, r, y, b) for x, r, y, b in product(*candidates) if abs(3*(r-x)-4*(b-y)) <= 6]
+    if len(frames) != 1:
+        return image
+    x, r, y, b = frames[0]
+    if not (x < u < r and y < v < b and r+64 <= w):
+        return image
+    # 至少三边基本完整，第四边允许图片溢出。四边的背景都必须与左侧相符。
+    bg = int(np.median(gray[y:b, x-7]))
+    if not 188 <= bg <= 226:
+        return image
+    scores = []
+    for a, k, sg, start, end in ((gray, x, -1, y, b), (gray, r, 1, y, b),
+                                 (gray.T, y, -1, x, r), (gray.T, b, 1, x, r)):
+        out = a[start:end, k+sg*7].astype(np.int16)
+        ink = a[start:end, k].astype(np.int16)
+        scores.append(((np.abs(out-bg) <= 4) & (ink >= 121) & (ink+7 < out)).mean())
+    if min(scores) <= .44 or sorted(scores)[1] <= .80:
+        return image
+    left, right = x-64, r+64
+    # 不在幻灯片边界硬裁。外扩后若仍有非背景笔画，原样送整屏。
+    for band in (image[y-12:b+13, left:left+10], image[b+3:b+13, left:right],
+                 image[y-12:y-2, left:u-2], image[v+2:b+13, right-10:right]):
+        if not band.size or band.min() < bg-8 or band.max() > bg+8:
+            return image
+    # 备注窗内可能有授课材料。底部足够放备注或出现文字时保留整行，不尝试认字。
+    bottom = (b+24)//16*16
+    notes = image[b+13:round(.93*h), w//8:9*w//10]
+    if b < .91*h or (notes.size and (notes.min() < bg-8 or notes.max() > bg+8)):
+        left, right, bottom = 0, w, h
+    return image[(y-8)//16*16:bottom, left//16*16:(right+15)//16*16]
+
+
+def _compact_blank_band(view, paper):
+    """OCR only: shorten a uniform full-width gap above a separate footer."""
+    h, w = view.shape[:2]
+    # Keep the complete footer (including any handwritten annotations), at
+    # least 96 px separation, and every non-paper pixel, even a 1-level mark.
+    if h < 800:
+        return view
+    # The corner sample can differ from the uniform body by a compression
+    # level. Check the entire proposed band for a single neutral value.
+    flat = view.reshape(h, -1)
+    tone = flat[:, 0]
+    occupied = (flat.min(1) != flat.max(1)) | (tone < 200)
+    bands = np.flatnonzero(np.diff(np.r_[False, ~occupied, False])).reshape(-1, 2)
+    for start, stop in reversed(bands.tolist()):
+        if not (0 < start and .82*h < stop < h and stop-start >= 192
+                and np.ptp(tone[start:stop]) == 0 and abs(int(tone[start])-paper[0]) <= 2):
+            continue
+        # JPEG macroblocks and the 32px vision grid stay aligned. Do not
+        # make extreme panoramas which the provider may downsample again.
+        cut = (start+63)//32*32
+        removed = min(stop-cut-64, h-max(h//2, (w+2)//3))//32*32
+        if removed >= 64:
+            return np.concatenate((view[:cut], view[cut+removed:]), axis=0)
+    return view
+
+
+def slide_request_view(image):
+    """仅裁整页课件的纯色外边。保留 32 像素余量，按视觉网格和 JPEG 块对齐。"""
+    view = slide_view(image)
+    h, w = view.shape[:2]
+    if (view is not image or view.dtype != np.uint8 or view.ndim != 3 or view.shape[2] != 3
+            or min(w, h) < 1000 or max(w, h) > 2048):
+        return view
+    cropped = _editor_overflow_view(image)
+    if cropped is not image:
+        return cropped
+    color = tuple(map(int, view[0, 0]))
+    if min(color) < 200 or max(color) != min(color):
+        return view
+    # 所有被去掉的像素必须逐通道与左上角完全相同，连单像素浅色标记也不裁。
+    x, y, width, height = cv2.boundingRect(cv2.bitwise_not(cv2.inRange(view, color, color)))
+    if not width or not height:
+        return view
+
+    def inset(gap, size):
+        return max(0, min(gap - 32, size // 4)) // 32 * 32
+
+    left, right = inset(x, w), inset(w - x - width, w)
+    top, bottom = inset(y, h), inset(h - y - height, h)
+    if any((left, right, top, bottom)):
+        view = view[top:h-bottom, left:w-right]
+    return _compact_blank_band(view, color)
+
+
 def native_slides(manifest_path):
     """仅识别明确标为课件的整页，缺失清单时沿用粉笔字放大策略。"""
     if not manifest_path or os.getenv("L2T_GPU_ECONOMY") != "1":
@@ -401,6 +543,140 @@ def native_slides(manifest_path):
         return {b["stem"] for b in manifest["boards"] if b.get("mode") == "ppt"}
     except (KeyError, TypeError, AttributeError, OSError, ValueError):
         return set()
+
+
+def _classroom_stems(manifest_path) -> set[str]:
+    """仅允许清单里唯一的实拍板名。首轮预览和终稿各自核对模式。"""
+    if not manifest_path:
+        return set()
+    found, allowed = set(), set()
+    try:
+        for row in json.loads(Path(manifest_path).read_bytes())["boards"]:
+            stem = Path(row["image"]).stem
+            if stem not in found and row["mode"] == "classroom" and row["stem"] == stem:
+                allowed.add(stem)
+            else:
+                allowed.discard(stem)
+            found.add(stem)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        return set()
+    return allowed
+
+
+def _plain_green_panel(image) -> bool:
+    """仅确认四边完整、无孔洞、像素平滑的暗绿板，不把 [?] 当做空白证据。"""
+    h, w = image.shape[:2]
+    if h < 180 or w < 480 or not 2*h <= w <= 5*h:
+        return False
+    y = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    # 整张图都要检查，不能裁掉边缘的小字。边框以横/竖直线为主。
+    if y.max() > 165 or np.minimum(cv2.absdiff(y, cv2.blur(y, (5, 1))),
+                                  cv2.absdiff(y, cv2.blur(y, (1, 5)))).max() > 20:
+        return False
+    b, g, r = cv2.split(image.astype(np.int16))
+    green = ((g-r >= 9) & (g-b >= 1) & (g <= 74)).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(green, connectivity=8)
+    if n < 2:
+        return False
+    i = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+    x, top, width, height, area = map(int, stats[i])
+    if (width < .90*w or height < .65*h or area < .93*width*height
+            or min(x, top, w-x-width, h-top-height) < 2):
+        return False
+    mask = (labels == i).astype(np.uint8)
+    contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if len(contours) != 1:  # 白粉笔、破损或色斑留下的内孔，即使只有一个像素也保留。
+        return False
+    hull = cv2.convexHull(contours[0])
+    if area < .96*cv2.contourArea(hull):
+        return False
+    panel = cv2.fillConvexPoly(np.zeros_like(mask), hull, 1)
+    dist = cv2.distanceTransform(panel, cv2.DIST_L2, 5)
+    core = dist >= 9
+    # 在原始采样上取最大值，单个笔画不能被大面积空白稀释。凸包覆盖边缘凹陷。
+    if (not core.any() or np.any(g[dist >= 3] > 74)
+            or cv2.absdiff(image, cv2.medianBlur(image, 11))[dist >= 6].max() > 9
+            or cv2.morphologyEx(y, cv2.MORPH_GRADIENT, np.ones((7, 7), np.uint8))[core].max() > 10
+            or cv2.absdiff(y, cv2.blur(y, (31, 31)))[dist >= 16].max(initial=0) > 5):
+        return False
+    return True
+
+
+def _unreadable_whole(rows, size) -> bool:
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    # 原图直接给出 [?]，或原图空串、增强后仍只有 [?]。错误和有分歧的候选均重读。
+    choices = row.get("candidates")
+    if choices not in ([{"task": "board", "variant": "original", "text": "[?]"}],
+                       [{"task": "board", "variant": "original", "text": ""},
+                        {"task": "board", "variant": "enhanced", "text": "[?]"}]):
+        return False
+    return (row.get("text") == "[?]" and not row.get("latex") and not row.get("needs_review")
+            and row.get("bbox") == [0, 0, *size] and row.get("attempts") == len(choices))
+
+
+def _verified_empty(first: Path, image) -> str | None:
+    """旧缓存没有首轮指纹时不复用，同名临时路径也不能证明两轮看过同一张图。"""
+    try:
+        doc = json.loads(first.read_bytes())
+        size = [image.shape[1], image.shape[0]]
+        if (doc.get("mode") == "whole" and doc.get("task") == "board"
+                and doc.get("ocr_backend") == "api" and doc.get("image_size") == size
+                and doc.get("n_regions") == 1 and _unreadable_whole(doc.get("regions"), size)
+                and doc.get("classroom_bgr_sha256") == hashlib.sha256(image).hexdigest()
+                and _plain_green_panel(image)):
+            return doc["classroom_bgr_sha256"]
+    except (OSError, ValueError, TypeError, AttributeError, cv2.error):
+        pass
+    return None
+
+
+def _strip_speech_echo(rows, speech, first, image):
+    """Remove a copied ASR paragraph only for corroborated equation slides.
+
+    Preserve the raw API response in candidates, and all speech in ASR.
+    Never use a local similarity threshold on partial text.
+    """
+    if len(rows) != 1 or len(speech) < 150:
+        return
+    row = rows[0]
+    raw = row.get("text") or ""
+    prefix, sep, tail = raw.partition("\n\n")
+    if (not sep or "\n" in prefix or prefix.count("？") < 2 or prefix.count("。") < 5
+            or len(re.findall(r"[\u4e00-\u9fff]", prefix)) < 150
+            or row.get("needs_review") or row.get("latex") or row.get("attempts") != 1
+            or not row.get("candidates") or row["candidates"][0].get("text") != raw):
+        return
+    ref = "".join(speech.split())
+    text = re.sub(r"\$([a-zA-Z])_([1-9])\$",
+                  lambda m: m[1] + "零一二三四五六七八九"[int(m[2])], "".join(prefix.split()))
+    text = re.sub(r"\$([a-zA-Z])\\log\$", r"\1log", text)
+    if text != ref:
+        # Allow exactly one omitted spoken Chinese character. No added text.
+        i = next((j for j, (a, b) in enumerate(zip(text, ref)) if a != b), len(text))
+        if len(ref) != len(text)+1 or not "\u4e00" <= ref[i] <= "\u9fff" or ref[i+1:] != text[i:]:
+            return
+    try:
+        doc = json.loads(first.read_bytes())
+        if (doc["mode"] != "whole" or doc["task"] != "board" or doc["ocr_backend"] != "api"
+                or len(doc["regions"]) != 1 or doc["regions"][0]["needs_review"]
+                or doc["slide_bgr_sha256"] != hashlib.sha256(image).hexdigest()):
+            return
+        prior = "".join(doc["regions"][0]["text"].split())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    prior = prior.removesuffix("课堂教学视频受知识产权保护,未经北京大学授权,不得翻录转载,违者追究法律责任!")
+    compact = "".join(tail.split())
+    if not all(re.fullmatch(r"(?:\$[^$\u4e00-\u9fff]+\$)+", s) for s in (prior, compact)):
+        return
+    # Require a complete, distinctive formula fragment in both passes.
+    fractions = re.findall(r"\\frac\{[^{}]{6,}\}\{[^{}]+\}", compact)
+    if not any(f in prior for f in fractions):
+        return
+    diag = latex_diagnostics(tail)
+    if diag["balanced"] and not diag["truncated"] and not diag["repetition"]:
+        row.update(text=tail, diagnostics=diag, asr_echo_removed=True)
 
 
 def _board_speech(asr_path: str, boards_path: str | None) -> dict[str, str]:
@@ -503,6 +779,23 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _parallel_order(paths, outdir):
+    """Schedule slow pages early. Timing is a hint only, never a reason to skip a page."""
+    def estimate(path):
+        try:
+            if outdir.name == "board_ocr_pass1":
+                return path.stat().st_size
+            if outdir.name == "board_ocr":
+                data = json.loads((outdir.parent/"board_ocr_pass1"/f"{path.stem}.board_ocr.json").read_bytes())
+                value = data.get("recognition_seconds") if isinstance(data, dict) else None
+                if type(value) in (float, int) and 0 < value <= 3600:
+                    return value
+        except (OSError, ValueError, RecursionError):
+            pass
+        return 0
+    return sorted(paths, key=estimate, reverse=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     paths = _images(args.images)
@@ -563,6 +856,9 @@ def main(argv: list[str] | None = None) -> int:
         print("[warn] board 任务只有 API 提示词；本地后端退回 ocr 任务")
         args.task = "ocr"
     slides = native_slides(args.boards_json) if args.mode == "whole" else set()
+    classroom = (_classroom_stems(args.boards_json)
+                 if args.mode == "whole" and args.ocr_backend == "api" and args.task == "board"
+                 and not args.dry_run and not args.detect_only else set())
     speech = _board_speech(args.asr, args.boards_json) if args.asr else {}
 
     def quota_error():
@@ -605,6 +901,13 @@ def main(argv: list[str] | None = None) -> int:
         cv_image_io.imwrite(str(overlay_path), overlay)
 
         rows: list[dict[str, object]] = []
+        blank = None
+        if path.stem in classroom and outdir.name == "board_ocr" and not args.save_crops:
+            first = outdir.parent / "board_ocr_pass1" / f"{path.stem}.board_ocr.json"
+            blank = _verified_empty(first, image)
+            if blank:
+                print(f"{path.name}: 首轮 [?]，同图本地验证空绿板，保留原图与空记录")
+                regions = []
         crop_dir = outdir / f"{path.stem}.crops"
         if args.save_crops:
             crop_dir.mkdir(parents=True, exist_ok=True)
@@ -650,6 +953,18 @@ def main(argv: list[str] | None = None) -> int:
             "regions": rows,
             "overlay": overlay_path.name,
         }
+        if path.stem in slides and isinstance(model, APIBoardModel) and payload["task"] == "board":
+            if outdir.name == "board_ocr_pass1" and not model.context:
+                payload["slide_bgr_sha256"] = hashlib.sha256(image).hexdigest()
+            elif outdir.name == "board_ocr" and model.context:
+                first = outdir.parent / "board_ocr_pass1" / f"{path.stem}.board_ocr.json"
+                _strip_speech_echo(rows, model.context, first, image)
+        if blank:
+            payload.update(model=None, local_verification="empty_green_panel_v1",
+                           classroom_bgr_sha256=blank)
+        elif (path.stem in classroom and outdir.name == "board_ocr_pass1"
+              and _unreadable_whole(rows, payload["image_size"])):
+            payload["classroom_bgr_sha256"] = hashlib.sha256(image).hexdigest()
         if spotting_raw is not None:
             payload["spotting_raw"] = spotting_raw
         if quota_error():
@@ -660,6 +975,8 @@ def main(argv: list[str] | None = None) -> int:
                 if candidates and all(c.get("error") for c in candidates):
                     print(f"{path.name} 区域识别请求全部失败，未写入板书缓存")
                     return False
+        if outdir.name == "board_ocr_pass1" and isinstance(model, APIBoardModel):
+            payload["recognition_seconds"] = round(time.time()-t0, 3)
         output = outdir / f"{path.stem}.board_ocr.json"
         output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print(
@@ -687,6 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             from concurrent.futures import ThreadPoolExecutor
 
+            if args.mode == "whole" and args.task == "board" and len(paths) > workers:
+                paths = _parallel_order(paths, outdir)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for ok in pool.map(process, range(1, len(paths) + 1), paths):
                     all_ok &= ok

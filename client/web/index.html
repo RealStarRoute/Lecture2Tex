@@ -79,9 +79,12 @@
         <div>
           <label for="mode">任务类型</label>
           <select id="mode" aria-describedby="summaryInputHint" onchange="syncMode()">
-            <option value="notes">完整讲义 PDF</option>
+            <option value="notes">讲义 PDF</option>
             <option value="audio">仅语音讲义 PDF</option>
           </select>
+        </div>
+        <div>
+          <div id="lecturePalette"></div>
         </div>
         <div>
           <label for="backend">讲义处理方式</label>
@@ -474,6 +477,7 @@
 <script defer src="/assets/vendor/katex/katex.min.js"></script>
 <script defer src="/assets/vendor/katex/auto-render.min.js"></script>
 <script src="/assets/js/session.js"></script>
+<script src="/assets/js/editions.js"></script>
 <script src="/assets/js/workspace.js"></script>
 <script type="module" src="/assets/js/app.js"></script>
 </body>

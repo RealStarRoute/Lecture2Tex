@@ -189,6 +189,69 @@ class AsrQwenHelpersTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 asr_qwen._prepare_context(args)
 
+    def test_inference_scope_preserves_context_alignment_and_progress(self):
+        from contextlib import contextmanager, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        active = False
+
+        @contextmanager
+        def inference_mode():
+            nonlocal active
+            self.assertFalse(active)
+            active = True
+            try:
+                yield
+            finally:
+                active = False
+
+        def run(device, gpu, failure=""):
+            attempts = []
+            def align(audio, text, language):
+                self.assertFalse(active)
+                self.assertEqual(text, ["声速。", "声速。"])
+                return [SimpleNamespace(items=[SimpleNamespace(start_time=0.1, end_time=0.9)
+                                              for _ in phrase]) for phrase in text]
+
+            processor = SimpleNamespace(encode_timestamp=lambda text, lang: (list(text), None))
+            model = Mock(forced_aligner=SimpleNamespace(align=align, aligner_processor=processor))
+            engine = asr_qwen.QwenASR(device=device, batch_size=1, aligner=None)
+            engine._model = model
+
+            def recognize(audio, context, language):
+                attempts.append((active, context[0], len(audio[0][0]), language, model.max_new_tokens))
+                if failure and active:
+                    raise RuntimeError(failure)
+                return [SimpleNamespace(text="声速。", language="Chinese")]
+
+            model.transcribe.side_effect = recognize
+            stream = StringIO()
+            spans = [{"start": 0, "end": 3*16000}, {"start": 6*16000, "end": 7*16000}]
+            with (patch.dict(asr_qwen.os.environ, L2T_GPU_ECONOMY=gpu, ASR_MEMLOG=""),
+                  patch.object(asr_qwen, "_torch", SimpleNamespace(inference_mode=inference_mode)),
+                  patch.object(asr_qwen, "_decode_audio", return_value=np.zeros(8*16000, np.float32)),
+                  patch.object(asr_qwen, "_speech_spans", return_value=spans), redirect_stdout(stream)):
+                transcript = engine.transcribe("dummy", normalize=False,
+                                               context=lambda chunk: f"本题 {chunk.start} " + "波" * 340)
+            self.assertFalse(active)
+            self.assertIn("  转写 2/2 块", stream.getvalue().splitlines())
+            pieces = [(s.text, s.start, s.end) for s in transcript.segments]
+            return pieces, attempts
+
+        baseline, original = run("cuda:0", "0")
+        self.assertEqual([x[0] for x in original], [False, False])
+        self.assertEqual(run("cpu", "1"), (baseline, original))
+        fast, attempts = run("cuda:0", "1")
+        self.assertEqual(fast, baseline)
+        self.assertEqual(attempts, [(True, *x[1:]) for x in original])
+        restored, calls = run("cuda:0", "1", "Inference tensors do not track version counter.")
+        self.assertEqual(restored, baseline)
+        self.assertEqual(calls, [attempts[0], *original])
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
+            run("cuda:0", "1", "unexpected")
+
     def test_batch_oom_only_retries_unfinished_chunks_and_keeps_order(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch

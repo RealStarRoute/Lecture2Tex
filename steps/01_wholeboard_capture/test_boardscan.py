@@ -22,6 +22,73 @@ def edge_track(n, lines, H=240, val=60):
     return e
 
 
+class BeforeBlackoutTest(unittest.TestCase):
+    def test_sidebar_exit_only_recovers_unseen_stable_slide(self):
+        import render
+        clip = dict(t=np.arange(7.),gray=np.full((7,90,160),230,np.uint8))
+        clip["gray"][:4,:,120:] = 50
+        old = np.full((360,480,3),240,np.uint8)
+        old[120:160,200:245] = 0
+        frame = np.full((360,640,3),240,np.uint8)
+        frame[28:44,200:255] = frame[105:121,55:120] = 0
+        row = dict(mode="ppt",cause="slide",stem="b00e00_s00",t_picked=0.,t_done=0.,
+                   rect=[0,0,480,360])
+        buf = render._encode_png_fast(old)
+        with patch.object(render,"read_frames",return_value={0:frame,1:frame}) as read:
+            rows, _ = render._before_blackout("test",{},clip,[row],[buf])
+            self.assertEqual([r["t_picked"] for r in rows],[0.,3.48])
+            self.assertFalse(render._before_editor("test",{},clip,rows,[buf,buf]))
+            read.assert_called_once()
+            read.return_value={0:frame,1:np.full_like(frame,240)}
+            self.assertFalse(render._before_editor("test",{},clip,[row],[buf]))
+            repeated = render._encode_png_fast(frame[:,:480])
+            read.return_value={0:frame,1:frame}
+            self.assertFalse(render._before_editor("test",{},clip,[row],[repeated]))
+
+    def test_require_two_stable_samples_of_distinct_text(self):
+        import render
+        old = np.full((360,640,3), 245, np.uint8)
+        old[150:240,50:300] = 0
+        new = np.full_like(old, 245)
+        new[24:41,300:375] = 0
+        new[84:100,42:120] = 0
+        black = np.zeros_like(old)
+        self.assertTrue(render._short_slide(old, new, new))
+        for a,b in [(new,old),(old,old),(black,black),(new,black)]:
+            self.assertFalse(render._short_slide(old,a,b))
+        clip = dict(t=np.arange(4.),gray=np.full((4,90,160), 12,np.uint8))
+        clip['gray'][0] = 224
+        row = dict(mode='ppt',cause='slide',stem="b00e00_s00",t_picked=0.,t_done=0.,
+                   rect=[0,0,640,360])
+        buffers = [render._encode_png_fast(old)]
+        with patch.object(render,'read_frames',return_value={0:new,1:new}) as read:
+            rows, bufs = render._before_blackout("test",{},clip,[row],buffers)
+            self.assertEqual([r["stem"] for r in rows],["b00e00_s00","b00e00_s01"])
+            self.assertEqual(rows[-1]["t_picked"],1.)
+            self.assertEqual(len(bufs),2)
+            clip["gray"][2]=200
+            self.assertEqual(render._before_blackout("test",{},clip,[row],buffers)[0],[row])
+            read.assert_called_once()
+
+
+    def test_recheck_narrow_band_requires_distinct_stable_slides(self):
+        import paginate as pg
+        page=dict(cause="slide",rect=[0,0,220,110],roi=0,band=1,i0=0,i1=60)
+        box=[0,0,264,240]
+        a=np.zeros((60,66),bool)
+        a[3:14,5:30]=True
+        b=np.flipud(a).copy()
+        views=[dict(grid=a,i0=0,i1=29,t0=0.,t1=29.),
+               dict(grid=b,i0=30,i1=60,t0=30.,t1=60.)]
+        sc=dict(gray=np.full((61,60,90),235,np.uint8),dark=a)
+        with patch.object(pg,"slide_pages",return_value=views):
+            self.assertEqual(len(pg._full_slide_sections(page,box,sc)),2)
+            b |= a
+            self.assertFalse(pg._full_slide_sections(page,box,sc))
+            b[:] = np.flipud(a)
+            sc["gray"][27] = 0
+            self.assertFalse(pg._full_slide_sections(page,box,sc))
+
 class SidebarCaptureTest(unittest.TestCase):
     def test_classroom_roi_does_not_crop_recorded_slides(self):
         import paginate as pg
@@ -57,6 +124,29 @@ class ScanCacheTest(unittest.TestCase):
             self.assertEqual(actual, cal)
             for key, val in sc.items():
                 np.testing.assert_array_equal(val, fields[key])
+
+
+class SlideTitleTransitionTest(unittest.TestCase):
+    def pages(self, title, new):
+        masks = np.zeros((24, 20, 24), np.uint8)
+        masks[:11, :, :10] = 8
+        masks[11, :, title] = 8
+        masks[12:, :, new] = 8
+        sc = dict(t=np.arange(len(masks)), dark=masks, occ=np.zeros_like(masks),
+                  gray=np.full_like(masks, 220))
+        return B.slide_pages(dict(rect=[0,0,96,80], i0=0,i1=len(masks),roi=0,band=0),sc)
+
+    def test_title_belongs_to_next_slide(self):
+        pages = self.pages(slice(12,15),slice(12,24))
+        self.assertEqual([(p["t0"],p["t1"]) for p in pages],[(0,10),(11,23)])
+        self.assertEqual(pages[0]["cells"],200)
+
+    def test_same_slide_blink_does_not_split(self):
+        self.assertEqual(len(self.pages(slice(0,3),slice(0,10))),1)
+
+    def test_unrelated_intermediate_frame_not_assumed_to_be_title(self):
+        pages = self.pages(slice(9,12),slice(12,24))
+        self.assertEqual(pages[-1]["t0"],12)
 
 
 class GpuBatchesTest(unittest.TestCase):
@@ -546,6 +636,26 @@ class LayoutModeTest(unittest.TestCase):
         self.assertGreater(float(A.mean()), 0.9)
         C = B.layout_modes(cal, self._sc(left=80, right=80))
         self.assertLess(float(C.mean()), 0.1)
+
+    def test_dark_chart_in_editor_keeps_full_frame(self):
+        from paginate import _dark_editor_slide
+        sc = self._sc(n=12)
+        editor = sc["gray"][6:]
+        editor[:] = 212
+        editor[:, :8, :] = 100
+        editor[:, 10:18, ::4] = 162
+        editor[:, 35:121, 80:204] = 18
+        sc["dark"][6:, 35:121, 80:204] = 255
+        p = dict(i0=6, i1=11, roi=0, band=0, cause="slide", rect=[292,80,720,509])
+        result = B.apply_layout_modes({"size": [960,540]},sc,[dict(p)])
+        self.assertEqual([(q["mode"],q["rect"]) for q in result], [("ppt",[0,0,960,540])])
+        self.assertFalse(_dark_editor_slide(dict(p,cause="erase"),sc))
+        self.assertFalse(_dark_editor_slide(dict(p,roi=1),sc))
+        editor[0,:,216:] = 110
+        self.assertFalse(_dark_editor_slide(p,sc))
+        editor[0,:,216:] = 212
+        editor[:, :8] = 212
+        self.assertFalse(_dark_editor_slide(p,sc))
 
     def test_ppt_crop_stops_before_right_column(self):
         cal = {"size": [960, 540], "rois": [[0, 0, 640, 540], [650, 0, 960, 540]]}

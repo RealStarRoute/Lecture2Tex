@@ -92,7 +92,8 @@ def figure_tex(g: dict, base: Path) -> str:
                     "\\end{minipage}"]
     else:
         # 纸面图放大过 4 倍，宽给到 .6 行宽就够清楚；矮胖的数轴图按高度不会撑满页面
-        out.append("\\includegraphics[width=.55\\linewidth,height=.22\\textheight,"
+        width = ".34" if g.get("number_line") else ".55"
+        out.append("\\includegraphics[width=" + width + "\\linewidth,height=.22\\textheight,"
                    "keepaspectratio]{%s}" % img)
     out.append("\\\\[2pt]{\\small\\textbf{%s}\\quad %s}" % (head, cap))
     out.append("\\end{center}")

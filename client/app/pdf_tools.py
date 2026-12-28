@@ -500,11 +500,13 @@ def _compile_styled_tex(tex_path: Path, out_dir: Path) -> tuple[bool, str]:
 
 def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True, edition: str = "") -> dict[str, Any]:
     """导出单讲 PDF：标准阅读版（standard）、iPad 留白批注版（ipad）或打印省纸紧凑版（print）。"""
+    style = editions.normalize_edition(style)
+    edition = editions.normalize_edition(edition)
     if style not in ("standard", "ipad", "print", *editions.EDITIONS):
         raise ValueError("不支持的讲义版本或配色")
 
     if edition and (style not in ("ipad", "print") or edition not in editions.LECTURE_EDITIONS):
-        raise ValueError("导出版式只支持完整或精简讲义")
+        raise ValueError("请选择讲义配色后再导出")
     all_lecs = vault.list_lectures()
     meta = next((x for x in all_lecs if x["id"] == lecture_id), None)
     ldir = vault.resolve_lecture_dir(lecture_id)
@@ -595,7 +597,7 @@ def build_styled_pdf(lecture_id: str, style: str, *, compile_pdf: bool = True, e
         tmp_tex = Path(tmp.name)
     tmp_tex.write_text(styled_tex, encoding="utf-8")
 
-    sig = hashlib.sha1(f"{lecture_id}|{style}|{edition}|{tex_path.stat().st_mtime_ns}".encode("utf-8")).hexdigest()[:10]
+    sig = hashlib.sha1(f"dense-v8|{lecture_id}|{style}|{edition}|{tex_path.stat().st_mtime_ns}".encode("utf-8")).hexdigest()[:10]
     out_dir = STYLED_DIR / f"st_{sig}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
