@@ -1,70 +1,29 @@
-# 08_test —— 逐步骤评测算法
+# 回归测试导航
 
-> 📌 **路线图位置**：对应 `方案-挑战杯版.md` §5 **第 8 项**（建立自检评测算法 ——
-> 公式保真率、接地覆盖率、编译成功率、公式识别准确率、教学原子覆盖率）。
-> **状态**：🟡 **已有 1/5** —— `eval/asr_terms.py`（术语召回）、
-> `eval/repeat_tier2.py`（噪声地板）。
->
-> **五项指标的口径、算法与现状见 `../eval/README.md`。**
->
-> ⚠️ **第 0 项（获取优质的标注数据集）是这个文件夹的前提** ——
-> **没有真值就没有「变好了」**，能测的先测。
+本目录提供测试入口。用例与各自模块放在一起，便于修改代码时一起维护。先按[开发环境](../00_env/README.md)准备依赖，以下命令从仓库根目录执行。
 
-> ⚠️ **本步骤的程序尚未就位。**
-> **它不在 `run.sh` 里** —— 评测只测性能，**绝不能影响算法正常的运行流程**。
+## 按改动选择测试
 
-## 运行目标
+| 改动 | 建议先运行 |
+| --- | --- |
+| 任务依赖、配置和用量 | `python -m unittest test_pipeline_dag test_config_and_cost` |
+| 整板采集 | `python -m unittest discover -s steps/01_wholeboard_capture -p "test_*.py" -t steps/01_wholeboard_capture` |
+| 语音转写 | `python -m unittest discover -s steps/02_asr -p "test_*.py" -t steps/02_asr` |
+| 板书识别 | `python -m unittest discover -s steps/03_ocr -p "test_*.py" -t steps/03_ocr` |
+| 材料对齐 | `python -m unittest discover -s steps/05_refine/tests -p "test_*.py"` |
+| 写稿中的信号收发时间验算 | `python -m unittest discover -s steps/06_dsh_writer/tests -p test_signal_times.py` |
+| 局部纠错 | `python -m unittest discover -s steps/06b_content_review/tests -p test_local_patch.py` |
+| 编译与排版 | `python -m unittest discover -s steps/07_tex_to_pdf/tests -p "test_*.py"` |
+| 共享 PDF 和合订本 | `python -m unittest cloud_hub.test_server` |
 
-> 分别建立针对 step1–8 每个文件夹的评测算法，目标是测试算法性能且不会影响算法正常的运行流程。
+客户端测试在 `client` 目录执行，例如 `python -m unittest tests.test_queue tests.test_reader tests.test_review`。完整的持续集成环境、命令和平台划分见 [CI 配置](../../.github/workflows/ci.yml)。
 
-也就是说：`01_wholeboard_capture` … `07_tex_to_pdf` 每一步都要有**自己的、可重复的**评测，
-拿到真实数字，让后面每一次改动都有「变好还是变坏」的判断依据。
+## 发版前还要验证什么
 
-这对应路线图**第 8 项**（建立自检评测算法）。目前已落地的部分在 `../eval/`，
-本文件夹负责把它**按步骤铺开**。
+1. **启动与更新**。用隔离的旧版配置验证升级。分别检查已保存登录信息和首次使用两种情况，确认课程绑定与已有讲义仍可用。
+2. **视频与硬件**。核对同名课程、历史学期和相邻日期的录像身份。覆盖 Windows CUDA、无 CUDA、Apple 芯片和 Intel Mac，记录实际启用的识别路径和回退原因。
+3. **断点与交付**。中断一次任务再恢复。核对材料复用、审校、排版质检和实际导出的个人 PDF，打开文件检查目录、图文、公式与时间定位。
+4. **共享**。在隔离课程库验证首次上传、同稿重试、不同稿冲突、缺失 PDF 自动补齐和合订本更新，确认正式稿与正文对应。
+5. **分发**。按[发布流程](../../deploy/student_release.md)分别核对两端的版本、文件摘要和升级结果。标明哪些只测过构建，哪些已在真机验证。
 
-## 已有的评测（先看这些，别重复造）
-
-| 位置 | 评什么 | 现状 |
-|---|---|---|
-| `../eval/README.md` | **5 项指标**：公式保真率 / 证据溯源覆盖率 / 编译成功率 / 公式识别准确率 / 教学原子覆盖率 | 🟡 **1/5** 在算 |
-| `../eval/repeat_tier2.py` | ⑤→⑦ 的**噪声地板**：同一个 prompt 跑 N 次量抖动幅度 | ✅ 已有 |
-| `../eval/asr_terms.py` | ASR **术语召回**（`--hotwords` 把召回从 25% 提到 98% 就是它量出来的） | ✅ 已有 |
-
-**已量出的数字要沿用同一套口径**，不要另起炉灶。
-
-## 每一步该量什么（待补）
-
-| 步骤 | 评什么 | 真值从哪来 |
-|---|---|---|
-| `01_wholeboard_capture` | 行切得全不全（漏行率）、碎不碎（过分割率）、`t_first` 准不准 | 人工标若干块板的行数与位置 |
-| `02_asr` | 术语召回、幻觉率、时间戳偏差 | 术语表 + 人工抽查片段 |
-| `03_ocr` | 公式识别准确率、文本 CER | 标 200 行真值（第 0 项；`data/5/lines/` 已有 232 张现成裁片） |
-| `04_pictures` | 图找全没有、有没有把文字行误判成图、标注有没有被切掉 | 人工标图的位置与数量 |
-| `05_refine` | 自动改对/误改比例；图插对节的比例、该插没插的比例 | 人工标「哪些识别结果确实错」「每张图应进哪节」 |
-| `06_json_to_tex` | 公式保真率、结构校验、幻觉率、时间戳覆盖率 | 与 fuse.json 的块/时间逐条比对 |
-| `07_tex_to_pdf` | 编译成功率、PDF 与 TeX 的一致性 | 对 notes.tex 与 PDF 文本逐页比对 |
-
-## 两条必须守住的约定
-
-1. **只读，不写主流程的产物。**
-   评测可以读 `lines.json` / `ocr.json` / `asr.json` / `notes*.tex`，
-   但**不许改它们**，也不要往 `<工作目录>` 里丢文件 —— 否则 `run_incremental.py`
-   会把评测产物当成上游变化，触发无谓的重跑。
-2. **结果落在本文件夹或 `eval/` 下，并写明口径。**
-   一个数字不写清楚「在哪个视频、哪个参数、样本量多少」就没有意义。
-   `experience.md` §23 记了一次教训：**不要拿 n=1..6 的样本下结论，要先量噪声地板。**
-
-## 怎么跑
-
-```bash
-# 主流程照常跑，评测另外跑
-./run.sh <工作目录> <视频文件名>
-python steps/08_test/<某个评测>.py <工作目录> [--truth <真值文件>]
-```
-
-## 相关
-
-- 已有指标与算法口径：`../eval/README.md`
-- 评测方法论、噪声地板、踩过的坑：`../experience.md`（§20、§23）
-- 真值数据集（第 0 项）：`../方案-挑战杯版.md` §5
+需要比较耗时、费用和讲义质量时，按[评测说明](../../eval/README.md)留存证据。不要把真实课程、个人登录信息或生产凭据写入测试夹具。

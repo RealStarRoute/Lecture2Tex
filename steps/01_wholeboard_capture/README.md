@@ -1,27 +1,27 @@
-# 01_wholeboard_capture：整板采集
+# 整板采集与幻灯片分页
 
-阶段 ① 采用「先粗扫、后精修」的 v2 架构（`calibrate → scan → paginate → render`），由仓库根目录的 `run.sh`、`pipeline_dag.py` 和 `run_incremental.py` 统一调用 `boardscan.py`，单进程一步产出 `<工作目录>/boards/*.png`、`boards.json` 与粗扫缓存 `scan.npz`。
+[流水线](../README.md) · [后续板书识别](../03_ocr/README.md)
 
-## 目录结构
+这一阶段决定后续模型能看到哪些课堂画面。一块黑板可能经历书写、遮挡和擦除，连续几十秒的静止画面也可能只是同一张幻灯片。采集器要保留有教学内容的状态和时间范围，减少重复帧。
 
-- `boardscan.py`：统一 CLI 入口与对外兼容门面。
-- `scan_config.py`：全局分辨率、网格、分页与去重常量。
-- `calibrate.py`：视频画像校准（960 宽降采样 + 批量 YOLOE 检测，自动识别纯黑板 / 左右分栏 PPT / 画中画 PiP PPT 与板面颜色 ROI）。
-- `scanner.py`：1 fps 分段并行粗扫（ffmpeg 管道预缩放 + CPU/GPU 自适应批量人形检测 + PPT/静止帧跳过）及 `scan.npz` 读写。
-- `paginate.py`：布局分段、黑板擦除分页、分栏 PPT 翻页与画中画 PiP 混合课分页。
-- `render.py`：笔画/网格去重、多视角曝光对齐羽化精修、内存态幕布假板过滤（复调 `eval/filter_screen_boards.py`）与 `boards.json` 写出。
-- `detect_board.py`、`weights.py`：YOLOE-26 零样本板面/人形检测器（支持单帧与批量推理）及模型权重自动定位。
-- `test_boardscan.py`、`test_dedup_time_spans.py`、`test_filter_screen_boards.py`：本阶段单元测试套件。
+## 从视频到板页
 
-## 常用命令
+| 模块 | 负责的判断 |
+| --- | --- |
+| [calibrate.py](calibrate.py) · [detect_board.py](detect_board.py) | 板面、人物、画面布局与目标区域 |
+| [scanner.py](scanner.py) · [cpu_scan.py](cpu_scan.py) | 视频抽样、批量检测与扫描缓存 |
+| [paginate.py](paginate.py) · [mixed_capture.py](mixed_capture.py) | 擦板、换页、分栏及黑板和投影混合场景 |
+| [render.py](render.py) | 选帧、去重、板面合成并输出清单 |
 
-```bash
-# 运行整板采集（默认内置幕布假板过滤，可用 --no-filter-screen 或 FILTER_SCREEN_BOARDS=0 关闭）
-~/venvs/scinote/bin/python steps/01_wholeboard_capture/boardscan.py data/高等代数/1/1.mp4 --outdir data/高等代数/1
+## 在独立目录复现
 
-# 复用 scan.npz 仅重跑分页与精修渲染
-~/venvs/scinote/bin/python steps/01_wholeboard_capture/boardscan.py data/高等代数/1/1.mp4 --outdir data/高等代数/1 --reuse-scan
-
-# 运行单元测试
-~/venvs/scinote/bin/python -m unittest discover -s steps/01_wholeboard_capture -p 'test_*.py' -t steps/01_wholeboard_capture -v
+```sh
+python steps/01_wholeboard_capture/boardscan.py "data/演示课程/1/1.mp4" --outdir "data/演示课程/1"
+python steps/01_wholeboard_capture/boardscan.py "data/演示课程/1/1.mp4" --outdir "data/演示课程/1" --reuse-scan
 ```
+
+第二条用于调整分页或渲染后复用同一视频的 `scan.npz`。更换视频、检测器、采样策略或画面区域后请重新扫描。`--no-filter-screen` 可以在对照实验中关闭幕布过滤，需另存结果以便比较。
+
+## 如何检查
+
+先看 `logs/wholeboard_capture.log` 的已处理帧数，再抽查 `boards.json` 对应的原视频。分别选一次擦板、一次翻页和一次教师遮挡。核对公式末行、左右分栏、投影边缘以及分页前后的时间范围。扫描耗时应区分解码、推理和渲染；进度仍在增加时，先记录单位时间处理帧数再判断是否停滞。

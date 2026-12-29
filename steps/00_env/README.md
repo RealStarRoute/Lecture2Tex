@@ -1,69 +1,38 @@
-# 00_env —— 环境自检
+# 运行环境与依赖
 
-## 路线图位置
+[流水线](../README.md) · [Windows 学生版](../../client/windows/README.md) · [Mac 学生版](../../client/macos/README.md)
 
-> 对应 `方案-挑战杯版.md` §5 第 9 项（非 API 调用处的离线自检脚本）。**状态**：✅ 已有。本目录的 `test_env.py` / `download_models.sh` 是它的一部分；仓库根的 `offline_check.sh` 当前 12/12 通过。
+学生版通过客户端准备组件。本目录主要面向自行搭建环境、复现历史实验和维护构建机的开发者。请先选择要测试的路径，再安装相关依赖。
 
-## 运行目标
+| 工作 | 需要准备 | 如何判断可用 |
+| --- | --- | --- |
+| 读取录像 | FFmpeg、FFprobe 与可解码的媒体 | 能读出时长、视频流和音轨 |
+| 采集板书与插图 | Python 图像处理依赖、检测模型、设备后端 | 短样本能写出板面图片和清单 |
+| Windows 本地转写 | 可用的 CUDA 环境、Qwen3-ASR 及对齐模型 | 能输出有时间范围的中文分段 |
+| 云端转写 | 音频工具、可达的转写服务 | 任务完成并返回分段，不能只验证请求已提交 |
+| 识别、写稿和审校 | 配置好的模型接口，视觉请求需要图像输入能力 | 每个环节分别有成功响应和用量记录 |
+| 本地排版 | Tectonic、中文字体、宏包缓存 | 含中文、数学式和插图的样稿能编译 |
 
-**在跑任何流程之前，一次性确认这台机器具备跑完全程的条件。**
-带着坏环境往下做，后面每一个报错都会让你误以为是算法问题——所以这一步的唯一目标是
-**把环境问题和算法问题分开**。
+## 检查开发机
 
-自检不过就不要往下走。
+在仓库根目录确认实际可执行文件。桌面运行时可能使用打包解释器，因此终端检查只能说明当前命令行环境。
 
-## 输入 / 输出
-
-| | |
-|---|---|
-| 输入 | 无（只读环境与文件系统） |
-| 输出 | 终端报告；**不产出任何文件** |
-
-## 怎么跑
-
-```bash
-cd <仓库根>
-~/miniconda3/envs/20260930/bin/python steps/00_env/test_env.py
+```sh
+python -c "import sys; print(sys.executable, sys.version)"
+ffmpeg -version
+ffprobe -version
+tectonic --version
 ```
 
-过关标志是看到 `✅ GPU 矩阵运算成功`。
+Windows 源码安装入口见[平台说明](../../client/windows/README.md)。macOS 轻量版有自己的组件清单和解释器。Linux 或兼容环境可查看 [模型准备说明](MODELS.md)，核对脚本使用的路径、缓存和下载源后再执行下列检查。
 
-最后会打印一张**按实测结果计算**的验收表（`✅` 通过 / `❌` 不通 / `⚠️` 当前环境
-测不出来 —— 比如沙箱里看不到 GPU，那是隔离假象，不等于真有问题），并列出所有硬失败项。
-
-## 检查哪 7 项，以及为什么每一项值得单列
-
-| # | 检查 | 为什么这一项值得单列 |
-|---|---|---|
-| 1 | **PyTorch + GPU** | 不只看 `torch.cuda.is_available()`，而是**真跑一次矩阵乘法**。装错架构（如 RTX 5060 的 sm_120 装了非 cu130 版）时 `is_available()` 可能为真、一算就崩 |
-| 2 | 依赖包 | `faster-whisper` / `ultralytics` / `transformers` / `opencv` / `pymupdf` 是否齐 |
-| 3 | HuggingFace 镜像 | 是否设了 `HF_ENDPOINT`（国内直连 hf.co 基本不可用） |
-| 4 | 磁盘空间 | 模型缓存 + 中间产物很占地方 |
-| 5 | **WSL GPU 直通** | 检查 `/dev/dxg`。裸 WSL 有、容器/沙箱里没有——这是 `Failed to initialize NVML` 的真正原因 |
-| 6 | ffmpeg / ffprobe | 抽帧与音频解码的外部依赖 |
-| 7 | **外部资源** | 模型 / 权重 / **本地 LLM** / TeX 引擎齐不齐。**判据只由
-`download_models.sh` 维护一份**，本脚本调它、不另写一套，避免两处漂移（清单见 `MODELS.md`）|
-
-## 本目录的四个文件
-
-| 文件 | 干什么 |
-|---|---|
-| `test_env.py` | **基础环境 6 项 + 外部资源 1 项**自检，末尾给验收表 |
-| **`download_models.sh`** | **外部资源**（模型 / 权重 / LLM / tectonic）查缺与下载：`--check` 只看，不给参数就补齐，`--only <代号>` 只下一项 |
-| **`MODELS.md`** | 需要联网下载的资源清单 —— 由 `steps/` 各模块实际用到的模型反推得出，**含 ⑦ 的本地 LLM** |
-| `README.md` | 本文件 |
-
-**本机默认解释器是 conda 环境 `20260930`**（`run.sh` 自动解析，解析顺序见
-`run.sh` 头部注释）。详见 `../../experience.md` §3.8。
-
-```bash
-./download_models.sh --check      # 缺什么一目了然
-./download_models.sh              # 补齐（全下完约 10 GB）
+```sh
+python steps/00_env/test_env.py
+bash steps/00_env/download_models.sh --check
 ```
 
-## 相关
+[download_models.sh](download_models.sh) 去掉 `--check` 会尝试下载资源。[ms_to_hf_cache.sh](ms_to_hf_cache.sh) 用于已有缓存的转换，运行前请明确源目录和目标目录。历史环境检查可能包含当前路径用不到的模型，不能用于判定学生版是否可启动。
 
-- 装环境看 `../../experience.md` §1–§14
-- 资源清单与下载命令：`MODELS.md`；断网可跑性：`../../offline_check.sh`
-  （比本目录脚本更严格：在真 netns 里逐个模块实跑）
-- 整个流程怎么跑：`../../运行手册.md`
+## 配置原则
+
+用 [config_center.py](../config_center.py) 和调用模块核对配置来源。自建接口先参考 [OCR 配置示例](../03_ocr/api_config.example.json)，只把真实配置放在受控的本机环境。不同进程可能使用不同解释器或接口，遇到导入失败和鉴权失败时分别核对。不要在日志里打印整个环境变量表。
