@@ -261,6 +261,15 @@ a { color: inherit; text-decoration: none; }
   background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 16px;
   font-size: 13px; color: var(--muted);
 }
+#releaseStatus {color:var(--pku);font-size:12px}
+.dl-meta h3 {display:flex;align-items:center;justify-content:space-between;margin:10px 0 0;color:var(--ink)}
+.file-line {display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-variant-numeric:tabular-nums;margin-top:10px}
+.file-line span {font-size:12px}
+@media(max-width:520px) {
+  .file-line {display:grid;grid-template-columns:1fr auto;gap:1px 8px}
+  .file-line span {grid-row:2;grid-column:1/-1}
+}
+.dl-meta small {margin-left:auto;font-size:12px;color:var(--muted);font-weight:400}
 .sha-row {
   display: flex; align-items: center; gap: 6px; margin-top: 4px;
 }
@@ -303,6 +312,69 @@ footer {
   border-top: 1px solid var(--line); font-size: 13px; color: var(--muted);
   display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
 }
+/* Course benchmarks */
+#performance {scroll-margin-top:68px}
+.bench-top,.bench-legend,.bench-line,.bench-switch,.bench-key {display:flex;align-items:center}
+.bench-top,.bench-line,.bench-key {justify-content:space-between;gap:12px}
+.bench-top {flex-wrap:wrap;margin-bottom:20px}
+.bench-label {color:var(--pku);font-size:13px;font-weight:700;letter-spacing:.08em}
+.bench-label:before {content:"";display:inline-block;width:24px;height:2px;background:currentColor;vertical-align:middle;margin-right:10px}
+.bench-top h2 {margin:6px 0 0;font-size:clamp(23px,3vw,30px);letter-spacing:-.035em;line-height:1.4}
+.bench-switch {padding:4px;border:1px solid #dedbd5;background:#efede8;border-radius:12px;gap:4px}
+.bench-switch button {border:none;background:transparent;color:var(--muted);font:inherit;font-size:14px;font-weight:600;padding:9px 18px;border-radius:8px;cursor:pointer}
+.bench-switch button[aria-pressed=true] {background:white;color:var(--pku);box-shadow:0 1px 5px #35231d22}
+.bench-switch button:hover {color:var(--pku)}
+.bench-panel {border:1px solid var(--line);border-radius:20px;box-shadow:0 10px 32px #39251c09;overflow:hidden;background:white;font-variant-numeric:tabular-nums}
+.bench-grid {display:grid;grid-template-columns:1.55fr 1fr}
+.bench-plot,.bench-share {padding:30px 34px}
+.bench-legend {gap:16px;font-size:13px;color:var(--muted);flex-wrap:wrap}
+.bench-legend strong {margin-right:auto;color:var(--ink);font-size:16px}
+.bench-legend span:before {content:"";display:inline-block;width:10px;height:10px;border-radius:3px;background:#d4cfc8;margin-right:6px}
+.bench-legend span:last-child:before {background:var(--pku)}
+.bench-metric {margin-top:20px}
+.bench-metric b {font-size:14px}
+.bench-metric em {line-height:1.7;font-style:normal;font-size:13px;font-weight:700;color:var(--pku);background:var(--pku-soft);border-radius:6px;padding:1px 8px}
+.bench-bar {display:grid;grid-template-columns:1fr 5.5em;align-items:center;text-align:right;font-size:14px;line-height:1.5;color:#68625d}
+.bench-bar i {height:8px;border-radius:6px;background:#d4cfc8;transform-origin:left;transition:transform .42s ease}
+.bench-bar:last-child {color:var(--pku);font-weight:700;font-size:15px;grid-template-columns:1fr 5.1333em}
+.bench-bar:last-child i {background:var(--pku);transform:scaleX(var(--ratio))}
+.bench-share {color:white;background:radial-gradient(ellipse at top right,#aa2726,transparent 72%),#791318;position:relative;isolation:isolate;overflow:hidden}
+.bench-share:before {content:"";position:absolute;inset:-38% -35% 35% 24%;background:repeating-radial-gradient(ellipse,#fff0 0 11px,#ffffff17 12px 12.7px,#fff0 13px 17px);transform:rotate(-33deg);z-index:-1}
+.bench-share h3 {font-size:16px;margin:0}
+.bench-share strong {display:block;font:normal 74px/1.15 Georgia,serif;letter-spacing:-.04em;margin:12px 0 2px}
+.bench-share small {font-size:.52em;margin-left:3px}
+.bench-share p {margin:0 0 18px;font-size:14px;color:#ffefdf}
+.bench-share hr {border:0;border-top:1px solid #ffffff40;margin:17px 0}
+.bench-key {font-size:14px;margin:8px 0}
+.bench-key b {color:#ffe2ad}
+.bench-check {border-top:1px solid var(--line);padding:14px 34px;color:var(--muted);font-size:14px}
+.bench-check b {color:var(--ink);margin-right:12px}
+.bench-methods {display:grid;grid-template-columns:repeat(3,1fr);gap:36px;margin:30px 0 22px}
+.bench-methods h3 {display:flex;align-items:center;gap:10px;font-size:17px;margin:0 0 8px}
+.bench-methods svg {width:22px;height:22px;fill:none;stroke:var(--pku);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.bench-methods p,.bench-notes {margin:0;font-size:14px;color:var(--muted);line-height:1.8}
+.bench-notes {border-top:1px solid var(--line);padding-top:14px}
+.bench-notes summary {cursor:pointer;color:var(--pku);font-weight:600}
+.bench-notes a {text-decoration:underline}
+@media(max-width:820px){
+ .bench-grid,.bench-methods {grid-template-columns:1fr}
+ .bench-plot,.bench-share {padding:22px}
+ .bench-methods {gap:18px}
+ .bench-check {padding:14px 22px}
+ .bench-share strong {font-size:56px}
+ .bench-legend {gap:10px}
+ .bench-legend strong {width:100%}
+ .bench-switch {width:100%}
+ .bench-switch button {flex:1;padding:9px 2px}
+}
+@media(max-width:740px){
+ .nav-links a:not(.btn):not([href="#performance"]) {display:none}
+ .nav-links a[href="#performance"] {display:inline}
+ .nav-links {gap:12px}
+ .nav-inner {padding:12px 14px;gap:6px}
+}
+@media(prefers-reduced-motion:reduce){.bench-bar i {transition:none}html {scroll-behavior:auto}}
+
 </style>
 </head>
 <body>
@@ -316,6 +388,7 @@ footer {
     <nav class="nav-links">
       <a href="#demo">功能演示</a>
       <a href="#sample">讲义样例</a>
+      <a href="#performance">生成实测</a>
       <a href="#features">核心亮点</a>
       <a href="#download" class="btn btn-primary">下载客户端</a>
     </nav>
@@ -331,16 +404,16 @@ footer {
   </p>
   <div class="hero-cta">
     <a href="https://10.129.246.27/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg" id="heroWinBtn" onclick="return openCampusDownload(event, 'win')">
-      ⬇ 下载 Windows 版（EXE · 76 MB）
+      ⬇ 下载 Windows 版
     </a>
-    <a href="https://10.129.246.27/site/Jixue-macOS-0.2.0.zip" class="btn btn-outline btn-lg" id="heroMacBtn" onclick="return openCampusDownload(event, 'mac')">
-      ⬇ 下载 macOS 版（ZIP · 82 MB）
+    <a href="https://10.129.246.27/site/Jixue-macOS-latest.zip" class="btn btn-outline btn-lg" id="heroMacBtn" onclick="return openCampusDownload(event, 'mac')">
+      ⬇ 下载 macOS 版
     </a>
     <a href="#demo" class="btn btn-outline btn-lg">▶ 在线体验 Demo</a>
   </div>
   <div class="meta-row">
     <span>✓ Windows 10/11 &amp; macOS 14+ 通用</span>
-    <span>✓ 无独显轻薄本自动加速</span>
+    <a href="#performance" style="color:var(--pku);font-weight:600">两讲实测 · 每讲模型费用低于 1 元 ↓</a>
     <span>✓ 同班讲义云端共享秒开</span>
     <span>✓ 启动自动热更新</span>
   </div>
@@ -566,6 +639,111 @@ footer {
   </div>
 </section>
 
+<section class="section" id="performance" aria-labelledby="bench-title">
+  <div class="bench-top">
+    <div>
+      <div class="bench-label">生成实测 · 信息科学中的物理学（上）</div>
+      <h2 id="bench-title">同一节课，时间和费用省在哪？</h2>
+    </div>
+    <div class="bench-switch" role="group" aria-label="选择实测讲次">
+      <button type="button" aria-pressed="true">11 月 18 日</button>
+      <button type="button" aria-pressed="false">11 月 25 日</button>
+    </div>
+  </div>
+  <div class="bench-panel" aria-live="polite" aria-atomic="true">
+    <div class="bench-grid">
+      <div class="bench-plot">
+        <div class="bench-legend"><strong id="bench-pages"></strong><span>优化前</span><span>优化后</span></div>
+        <div class="bench-metric">
+          <div class="bench-line"><b>生成耗时</b><em></em></div>
+          <div class="bench-bar"><i></i><span></span></div>
+          <div class="bench-bar"><i></i><span></span></div>
+        </div>
+        <div class="bench-metric">
+          <div class="bench-line"><b>模型费用估算</b><em></em></div>
+          <div class="bench-bar"><i></i><span></span></div>
+          <div class="bench-bar"><i></i><span></span></div>
+        </div>
+        <div class="bench-metric">
+          <div class="bench-line"><b>模型调用次数</b><em></em></div>
+          <div class="bench-bar"><i></i><span></span></div>
+          <div class="bench-bar"><i></i><span></span></div>
+        </div>
+      </div>
+      <div class="bench-share">
+        <h3>省下的费用中</h3>
+        <strong><span id="bench-percent"></span><small>%</small></strong>
+        <p>来自局部纠错环节。只改有问题的段落，减少返工。</p>
+        <hr>
+        <div class="bench-key">纠错调用<b id="bench-calls"></b></div>
+        <div class="bench-key">纠错费用<b id="bench-cost"></b></div>
+        <div class="bench-key">整讲共节省<b id="bench-saved"></b></div>
+      </div>
+    </div>
+    <div class="bench-check"><b>内容审校</b><span id="bench-review"></span></div>
+  </div>
+  <div class="bench-methods">
+    <div>
+      <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M2 12h20M8 8h8m-8 8h5"/></svg>边采集，边识别</h3>
+      <p>先筛出有效板书，提前启动文字识别。转写语音时同步提取插图，再结合老师的讲解复读板书，核对公式和符号。</p>
+    </div>
+    <div>
+      <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h10v3H3zM7 11h14v3H7zM3 17h13v3H3z"/></svg>多章同时写稿</h3>
+      <p>按章分配板书、讲解和插图，减少重复阅读。Windows 显卡优化模式默认最多并行写 8 章。</p>
+    </div>
+    <div>
+      <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 21H5V3h14v9M9 8h6m-6 4h3m1 6 3 3 6-7"/></svg>结合推导，局部修正</h3>
+      <p>把短结论和前面的推导一起审查，对适用的算例用程序验算。修改逐项复核，未通过验收的补丁不会写入成品。</p>
+    </div>
+  </div>
+  <details class="bench-notes">
+    <summary>查看测试条件与计算方法</summary>
+    <p>两节课各选取优化前后一次成功生成 PDF 的记录。测试均在同一台 Windows 电脑上完成，使用 RTX 5060 Laptop GPU 和本地语音识别。同一讲的两次板书文件摘要一致。耗时按任务开始到结束计算，视频和运行组件已准备好。</p>
+    <p>费用按任务内全部模型调用的当时报价估算，包含纠错，不含电费和服务器固定开支。各组条形以该项优化前的数值为基准。纠错节省占比等于纠错费用差除以整讲费用差，百分比按未舍入数据计算。</p>
+    <p>这里展示两组历史样本，模型输出和网络状况会影响结果。数据不能代表其他设备的平均表现，也不能用来推算生成成功率或人工复核错误率。<a href="https://github.com/RealStarRoute/Lecture2Tex#技术优势与实测">查看完整对比与评测方法 ↗</a></p>
+  </details>
+</section>
+
+<script>
+(() => {
+  const runs = [
+    { day:18, pages:58, seconds:[896.525168,630.723657], cost:[1.682722,0.960990], calls:[540,340],
+      fixes:[204,36], fixCost:[0.649885,0.080719], review:'两版均生成了 PDF，内容审校均未通过。报告中仍需处理的问题从 12 条降至 5 条。' },
+    { day:25, pages:72, seconds:[679.304235,651.624747], cost:[1.301179,0.966551], calls:[464,358],
+      fixes:[102,13], fixCost:[0.279192,0.021924], review:'两版均生成了 PDF。优化前仍有 2 条确认问题，优化后经局部修补通过审校。' }
+  ];
+  const buttons = document.querySelectorAll('.bench-switch button');
+  const money = n => '¥' + n.toFixed(3);
+  const duration = n => Math.floor(Math.round(n)/60) + '分' + String(Math.round(n)%60).padStart(2,'0') + '秒';
+  const put = (id, text) => { document.getElementById('bench-' + id).textContent = text; };
+  function show(index) {
+    const r = runs[index];
+    buttons.forEach((b,i) => b.setAttribute('aria-pressed', String(i === index)));
+    put('pages', '11 月 ' + r.day + ' 日 · ' + r.pages + ' 页板书');
+    const formats = [duration, money, n => n + ' 次'];
+    document.querySelectorAll('.bench-metric').forEach((row,i) => {
+      const pair = [r.seconds,r.cost,r.calls][i];
+      const ratio = pair[1]/pair[0];
+      row.style.setProperty('--ratio',ratio);
+      row.querySelector('em').textContent = '↓ ' + ((1-ratio)*100).toFixed(1) + '%';
+      row.querySelectorAll('span').forEach((v,j) => {
+        v.textContent = formats[i](pair[j]);
+        v.parentElement.setAttribute('aria-label',(j ? '优化后 ' : '优化前 ') + v.textContent);
+      });
+    });
+    const saved = r.cost[0]-r.cost[1];
+    put('percent', ((r.fixCost[0]-r.fixCost[1])/saved*100).toFixed(1));
+    put('calls',r.fixes.join(' → ') + ' 次');
+    put('cost',r.fixCost.map(money).join(' → '));
+    put('saved',money(saved));
+    put('review',r.review);
+  }
+  buttons.forEach((b,i) => b.addEventListener('click',() => show(i)));
+  show(0);
+})();
+</script>
+
+
 <section class="section" id="features">
   <div class="sec-head">
     <h2>核心亮点</h2>
@@ -577,8 +755,8 @@ footer {
       <p>完整支持 Windows 10/11（含无独显轻薄本）与 macOS 14+（Apple 芯片 / Intel 通用），自动适配本机硬件。</p>
     </div>
     <div class="feat">
-      <h3>📖 联动回看 + 疑点标红不卡稿</h3>
-      <p>点击讲义里的蓝色时间戳直跳原视频；极少数存疑公式自动标红并直接交付可读 PDF，兼顾严谨与效率。</p>
+      <h3>📖 联动回看与内容审校</h3>
+      <p>点击蓝色时间戳回到授课现场。审校仍有疑点时可先阅读 PDF，再对照报告和原视频核查。</p>
     </div>
     <div class="feat">
       <h3>☁️ 同班云端共享秒开</h3>
@@ -595,16 +773,16 @@ footer {
   <div class="dl-card">
     <div>
       <div class="pill" style="margin-bottom:12px">Windows 10/11 (64-bit) · macOS 14+ · 校园网直连</div>
-      <h2 style="margin:0 0 10px;font-size:28px">立即下载最新版《记学》</h2>
+      <h2 style="margin:0 0 10px;font-size:28px">下载记学客户端</h2>
       <p id="releaseNotes" style="margin:0 0 18px;color:var(--muted);font-size:14.5px">
-        支持 Windows 与 macOS 双平台，新增全自动交付、疑点标红出稿、同班云端同步与无独显轻薄本自适应加速。
+        支持 Windows 与 macOS 双平台，新增全自动交付、局部纠错、同班云端同步与无独显轻薄本自适应加速。
       </p>
       <div style="display:flex;flex-wrap:wrap;gap:12px">
         <a href="https://10.129.246.27/jixue-assets/v1/Jixue-latest.exe" class="btn btn-primary btn-lg" id="dlWinBtn" onclick="return openCampusDownload(event, 'win')">
-          ⬇ Windows · 记学.exe（76 MB）
+          ⬇ Windows · 记学.exe
         </a>
-        <a href="https://10.129.246.27/site/Jixue-macOS-0.2.0.zip" class="btn btn-primary btn-lg" id="dlMacBtn" onclick="return openCampusDownload(event, 'mac')">
-          ⬇ macOS · 0.2.0 通用版（82 MB）
+        <a href="https://10.129.246.27/site/Jixue-macOS-latest.zip" class="btn btn-primary btn-lg" id="dlMacBtn" onclick="return openCampusDownload(event, 'mac')">
+          ⬇ macOS · 通用版
         </a>
         <a href="/site/demo-lecture.pdf" target="_blank" class="btn btn-outline btn-lg">
           📄 22 页样例讲义
@@ -618,27 +796,19 @@ footer {
       </ol>
     </div>
 
-    <div class="dl-meta">
-      <div><strong>Windows 最新版本：</strong><span id="metaVer">v2026.12.21.1134</span></div>
-      <div style="margin-top:4px"><strong>安装包体积：</strong><span>76 MB（增量更新约 4.6 MB）</span></div>
-      <div style="margin-top:6px"><strong>Windows 热更新 SHA-256</strong>
+    <div class="dl-meta" style="overflow-wrap:anywhere">
+      <div id="releaseStatus" role="status">正在读取发布信息…</div>
+      <template id="releaseRow">
+        <div class="file-line"><strong></strong><span></span><small></small></div>
         <div class="sha-row">
-          <code id="metaSha">202baaea90c6aaf5d1e5701ba5a9bd1a6ec11f3cb556518ac250f50a27d8fd3f</code>
-          <button class="copy-btn" onclick="copyText('metaSha', this)">复制</button>
+          <code></code><button type="button" class="copy-btn">复制</button>
         </div>
-      </div>
-
+      </template>
+      <h3>Windows <small>SHA-256</small></h3>
+      <div id="winFiles"></div>
       <div class="divider"></div>
-
-      <div><strong>macOS 版本：</strong><span id="macVer">0.2.0 内测版 · 在线热更新 #20008</span></div>
-      <div style="margin-top:4px"><strong>兼容设备：</strong><span>Apple 芯片与 Intel 通用 · macOS 14+ · 82 MB</span></div>
-      <div style="margin-top:6px"><strong>Mac 安装包 SHA-256</strong>
-        <div class="sha-row">
-          <code id="macPkgSha">2e54d864eae5aa4b1d764260e22a625edb42764bd96f93e552a983c9c5e13367</code>
-          <button class="copy-btn" onclick="copyText('macPkgSha', this)">复制</button>
-        </div>
-      </div>
-
+      <h3>macOS <small>SHA-256</small></h3>
+      <div id="macFiles"></div>
       <div class="divider"></div>
       <div><strong>下载通道：</strong><span style="color:var(--ok);font-weight:600">● 校内高速直连（需连接北大校园网）</span></div>
     </div>
@@ -753,45 +923,34 @@ function toggleAlerts() {
 }
 
 function copyText(id, btn) {
-  const txt = (document.getElementById(id)?.textContent || '').trim();
-  if (!txt || txt.includes('正在')) return;
-  navigator.clipboard?.writeText(txt).then(() => {
-    const old = btn.textContent;
+  const el = document.getElementById(id);
+  const text = el.textContent.trim();
+  const done = () => {
     btn.textContent = '已复制';
-    setTimeout(() => { btn.textContent = old; }, 1400);
-  }).catch(() => {});
-}
+    setTimeout(() => { btn.textContent = '复制'; }, 1400);
+  };
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(text).then(done).catch(selectHash);
+  } else selectHash();
 
-function shortWinVer(v) {
-  const parts = String(v || '').split('.');
-  return parts.length >= 3 ? parts.slice(0, 3).join('.') : String(v || '');
-}
-
-const CAMPUS_URLS = {
-  win: {
-    url: 'https://10.129.246.27/jixue-assets/v1/Jixue-latest.exe',
-    title: '下载 Windows 客户端（记学.exe · 76 MB）',
-    desc: '将跳转至北大校园网高速节点下载 记学.exe（Windows 10/11 64 位单文件版）。'
-  },
-  mac: {
-    url: 'https://10.129.246.27/site/Jixue-macOS-0.2.0.zip',
-    title: '下载 macOS 客户端（0.2.0 通用版 · 82 MB）',
-    desc: '将跳转至北大校园网高速节点下载 Jixue-macOS-0.2.0.zip（Apple 芯片 / Intel 通用）。'
+  function selectHash() {
+    const selection = window.getSelection();
+    selection.selectAllChildren(el);
+    if (document.execCommand('copy')) done();
+    else btn.textContent = '请手动复制';
   }
+}
+
+const campus = {
+  win: { name:'Windows', label:'记学.exe', format:'EXE', compat:'Windows 10/11 64 位', url:document.getElementById('dlWinBtn').href },
+  mac: { name:'macOS', label:'通用版', format:'ZIP', compat:'Apple 芯片 / Intel 通用', url:document.getElementById('dlMacBtn').href }
 };
-const IS_CAMPUS_HOST = location.hostname === '10.129.246.27';
-
 function openCampusDownload(ev, plat) {
-  const item = CAMPUS_URLS[plat];
-  if (!item) return true;
-  if (IS_CAMPUS_HOST) {
-    // 已在校园网内网节点时直接下载，不额外弹窗
-    ev.currentTarget.href = item.url;
-    return true;
-  }
+  const item = campus[plat];
+  if (location.hostname === new URL(item.url).hostname) return true;
   ev.preventDefault();
-  document.getElementById('modalTitle').textContent = item.title;
-  document.getElementById('modalDesc').textContent = item.desc;
+  document.getElementById('modalTitle').textContent = '下载 ' + item.name + ' 客户端' + (item.info || '');
+  document.getElementById('modalDesc').textContent = '将前往北大校园网下载 ' + item.label + '（' + item.compat + '）。';
   document.getElementById('modalGoBtn').href = item.url;
   document.getElementById('campusModal').classList.add('show');
   return false;
@@ -801,51 +960,78 @@ function closeCampusModal() {
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeCampusModal(); });
 
-let winBadge = 'Windows v2026.12.21';
-let macBadge = 'macOS 0.2.0';
-function refreshHeroPill() {
-  const parts = [];
-  if (winBadge) parts.push(winBadge);
-  if (macBadge) parts.push(macBadge);
-  if (parts.length) {
-    document.getElementById('heroVer').textContent = parts.join(' · ') + ' · 北大校园网下载';
+const statusLine = document.getElementById('releaseStatus');
+const sizeLabel = n => (n / 1048576).toFixed(1) + ' MiB';
+let lastRelease = null;
+function showRelease(doc) {
+  const changed = new Date(doc.changedAt);
+  if (!Number.isFinite(changed.getTime())) throw Error('invalid date');
+  for (const key of ['win','mac']) {
+    for (const kind of ['installer','update']) {
+      const file = doc[key][kind];
+      const validVersion = key === 'mac' && kind === 'update'
+        ? Number.isSafeInteger(file.version) && file.version > 0
+        : typeof file.version === 'string' && (key === 'win'
+          ? /^\d{4}\.\d{2}\.\d{2}\.\d{4}(?:\.\d+)?$/ : /^\d+\.\d+\.\d+$/).test(file.version);
+      if (!validVersion || !Number.isSafeInteger(file.size) || file.size <= 0 ||
+          !/^[a-f0-9]{64}$/.test(file.sha256)) throw Error('invalid release');
+    }
+  }
+  statusLine.textContent = '北京时间 · ' + changed.toLocaleString('zh-CN', {timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short',hour12:false});
+  if (lastRelease === doc.changedAt) return;
+  document.getElementById('heroVer').textContent = 'Windows v' + doc.win.update.version.split('.').slice(0,3).join('.') +
+    ' · macOS ' + doc.mac.installer.version + '（补丁 #' + doc.mac.update.version + '）';
+  for (const key of ['win','mac']) {
+    const item = campus[key];
+    const installer = doc[key].installer;
+    const size = sizeLabel(installer.size);
+    const suffix = key === 'win' ? 'WinBtn' : 'MacBtn';
+    const hero = document.getElementById('hero' + suffix);
+    const download = document.getElementById('dl' + suffix);
+    if (key === 'mac') {
+      item.url = new URL('/site/Jixue-macOS-' + installer.version + '.zip', item.url).href;
+      hero.href = download.href = item.url;
+    }
+    item.info = '（' + installer.version + ' · ' + size + '）';
+    hero.textContent = '⬇ 下载 ' + item.name + ' 版（' + item.format + ' · ' + size + '）';
+    download.textContent = '⬇ ' + item.name + ' · ' + item.label + '（' + size + '）';
+    const panel = document.getElementById(key + 'Files');
+    panel.replaceChildren();
+    for (const kind of ['installer','update']) {
+      const file = doc[key][kind];
+      const row = document.getElementById('releaseRow').content.cloneNode(true);
+      const isUpdate = kind === 'update';
+      row.querySelector('strong').textContent = isUpdate ? '热更新' : '安装包';
+      row.querySelector('span').textContent = (isUpdate && key === 'mac' ? '#' : 'v') + file.version;
+      const bytes = row.querySelector('small');
+      bytes.textContent = sizeLabel(file.size);
+      bytes.title = file.size.toLocaleString() + ' 字节';
+      const code = row.querySelector('code');
+      code.id = key + kind + 'Sha';
+      code.textContent = file.sha256;
+      const copy = row.querySelector('button');
+      copy.setAttribute('aria-label', '复制 ' + item.name + (isUpdate ? ' 热更新' : ' 安装包') + ' SHA-256');
+      copy.addEventListener('click', () => copyText(code.id, copy));
+      panel.append(row);
+    }
+  }
+  lastRelease = doc.changedAt;
+}
+async function syncRelease() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch('/site/releases.json', {cache:'no-store',signal:controller.signal});
+    if (!response.ok) throw Error('metadata unavailable');
+    showRelease(await response.json());
+  } catch {
+    statusLine.textContent = lastRelease ? '暂时无法刷新，以下为上次获取的信息。' : '版本信息暂不可用，仍可通过校园网下载安装包。';
+  } finally {
+    clearTimeout(timer);
   }
 }
-refreshHeroPill();
-
-if (IS_CAMPUS_HOST) {
-  fetch('/api/v1/client/latest', { cache: 'no-store' })
-    .then(r => r.ok ? r.json() : null)
-    .then(rel => {
-      if (!rel || !rel.version) return;
-      winBadge = 'Windows v' + shortWinVer(rel.version);
-      refreshHeroPill();
-      document.getElementById('metaVer').textContent = 'v' + rel.version;
-      if (rel.sha256) document.getElementById('metaSha').textContent = rel.sha256;
-      if (rel.notes) document.getElementById('releaseNotes').textContent = rel.notes;
-    })
-    .catch(() => {});
-
-  fetch('/jixue-assets/v1/mac/latest.json', { cache: 'no-store' })
-    .then(r => r.ok ? r.json() : null)
-    .then(async entry => {
-      if (!entry?.team_key) return entry;
-      try {
-        const r = await fetch('/jixue-assets/v1/mac/team.json', { cache: 'no-store' });
-        const team = r.ok ? await r.json() : null;
-        if (team?.team_key === entry.team_key && Number.isSafeInteger(team.version)
-            && team.version > entry.version) return team;
-      } catch {}
-      return entry;
-    })
-    .then(rel => {
-      if (!rel || !rel.version) return;
-      macBadge = 'macOS 0.2.0 (补丁 ' + rel.version + ')';
-      refreshHeroPill();
-      document.getElementById('macVer').textContent = '0.2.0 内测版 · 在线热更新 #' + rel.version;
-    })
-    .catch(() => {});
-}
+syncRelease();
+setInterval(() => { if (!document.hidden) syncRelease(); }, 300000);
 </script>
 </body>
 </html>

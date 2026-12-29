@@ -54,3 +54,18 @@ bash deploy/install_mac_publisher.sh "$ssh_alias" "$mac_directory" --key "$key_p
 ~~~bash
 python -m deploy.mac_publisher --preview /path/to/new-preview
 ~~~
+
+## 官网版本同步
+
+在能同时登录校园网入口和公网官网的 Windows 发布机上，使用现有 SSH 别名安装独立任务。
+
+```powershell
+./deploy/install_site_sync.ps1 -GatewaySsh $gatewayAlias -WebsiteSsh $websiteAlias
+```
+
+安装时立即同步一次。计划任务 Jixue-Site-Sync 在该用户登录期间每 5 分钟检查一次，关机或断网期间保留上次发布记录。恢复后自动重试。任务不依赖 CI，也不发布客户端。发布器、手工上传和回滚后的新版本共用同一检查流程。
+
+- 入口机使用 Python 3 读取实际 EXE 中的 app_version.txt，读取 Mac 通用 ZIP 中的 Info.plist。Mac 安装包按 Jixue-macOS-主.次.补丁.zip 命名，选择版本号最高的正式包。请先在目录外上传完整文件，再原子移入。同步任务维护 Jixue-macOS-latest.zip 相对链接，供网页数据尚未加载时下载。
+- Windows 更新取自入口机本地网关，Mac 更新检查 latest.json 与同一授权、同一基础包的 team.json。核对两份更新包的大小和 SHA-256 后，在两端的 /srv/jixue-site/ 原子写入 releases.json。首页只访问同源 /site/releases.json。表中时间是发布信息最后变更时间。不同平台、安装包与热更新的版本可以不同。
+- 两台主机均需已有受信任的 SSH 主机记录、非交互登录、Python 3 和站点目录写权限。入口机还需能读取发布文件。同步不需要将 Hub 管理令牌或签名密钥交给网站。网页显示的摘要供文件比对，客户端保留原有更新校验流程。
+- 日志位于 %LOCALAPPDATA%\JixueSiteSync\sync.log。可运行安装目录中的 python site_sync.py --check 只读查看，也可用 Start-ScheduledTask -TaskName Jixue-Site-Sync 立即同步。修改同步脚本后重新安装。页面改版仍需单独部署 site/index.html。

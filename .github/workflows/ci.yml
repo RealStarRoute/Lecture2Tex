@@ -41,7 +41,7 @@ jobs:
 
       - name: Run pipeline DAG & step 02/03/05/06/06b/07 & WebUI unit tests
         run: |
-          python -m unittest deploy.test_student_publisher test_pipeline_dag test_config_and_cost
+          python -m unittest deploy.test_student_publisher deploy.test_site_sync test_pipeline_dag test_config_and_cost
           python -m unittest discover -s steps/02_asr -p 'test_*.py' -t steps/02_asr
           python -m unittest discover -s steps/03_ocr -p 'test_*.py' -t steps/03_ocr
           python -m unittest discover -s steps/05_refine/tests -p 'test_*.py' -t steps/05_refine/tests
